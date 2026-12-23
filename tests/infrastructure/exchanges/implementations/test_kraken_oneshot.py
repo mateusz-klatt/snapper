@@ -118,7 +118,7 @@ async def _listed_pairs(client: KrakenExchangeClient) -> list[str] | None:
     try:
         return [order.terms.instrument for order in await client.read_wallet_open_orders()]
     except ValueError as exc:
-        assert str(exc) == "Invalid live wallet order terms"
+        assert str(exc).endswith(": Invalid live wallet order terms")
         return None
 
 

@@ -218,6 +218,7 @@ async def test_plan_executor_emit_trade_command_service_principal_path() -> None
 
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
+        "plan_type": "manual_once",
         "created_by_user_id": None,
         "wallet_public_id": "w1",
         "operator_public_id": None,
@@ -277,7 +278,8 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
     When: ``_emit_trade_command`` is invoked,
     Then: the enforcer's ``guard()`` method is used (not the
         service-principal bypass) — covers the user-bound branch
-        of ``_emit_trade_command``.
+        of ``_emit_trade_command``. The order of a one-time plan is not
+        marked as the close of a stop, so it keeps the user's limits.
     """
     guard_calls = {"n": 0}
 
@@ -298,6 +300,7 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
 
     plan_row: dict[str, Any] = {
         "public_id": "plan-1",
+        "plan_type": "manual_once",
         "created_by_user_id": "user-1",
         "wallet_public_id": "w1",
         "operator_public_id": "op-1",
@@ -315,6 +318,7 @@ async def test_plan_executor_emit_trade_command_user_bound_path_uses_guard() -> 
         plan=plan_row,
     )
     assert guard_calls["n"] == 1
+    assert stub_enforcer.guard.call_args.args[0].is_protective_close is False
     inserted = service.repository.insert_trade_command.await_args.args[0]
     assert inserted["submitted_notional_usd"] == 55.5
 

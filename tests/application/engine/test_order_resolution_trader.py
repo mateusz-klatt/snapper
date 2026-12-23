@@ -30,6 +30,7 @@ from snapper.application.engine.config import EngineConfigModel
 from snapper.application.engine.service import InstrumentSpec as EngineInstrumentSpec
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.trader import TraderCoordinator
+from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.trade.order_resolution import OrderResolutionGuard
@@ -1978,6 +1979,106 @@ async def test_futures_historical_multiplier_resolved_before_checkpoint_and_live
         "orders.events.kraken_futures.BTC-USD-PERP.executed", overflow_fill
     )
     assert guard_of(restarted).is_unresolved("cid-fut-ovf-new")
+
+
+@pytest.mark.parametrize("terms_cover_fill", [True, False])
+async def test_startup_recovery_holds_only_the_futures_shard_without_contract_terms(
+    monkeypatch: pytest.MonkeyPatch, repository: SQLAlchemyRepository, terms_cover_fill: bool
+) -> None:
+    """Hold only the futures shard whose fill has no contract terms while XRP-USD recovers.
+
+    Given: a healthy checkpointed XRP-USD shard next to a BTC-USD-PERP checkpoint that has not
+        consumed its one fill, and contract terms that cover the time of this fill or have a
+        hole there,
+    When: a restarted coordinator runs _recover_engine_state,
+    Then: recovery completes without raising or failing the whole certification, and XRP-USD is
+        trusted with its position in both cases. BTC-USD-PERP is trusted with its contracts only
+        when the terms cover the fill. With the hole it gets no engine, is the only failed
+        recovery identity and has its orders refused.
+    """
+    await seed_instrument(repository, XRP, "XRP-USD", None)
+    previous = coordinator(monkeypatch, repository)
+    xrp_socket = MagicMock()
+    xrp_socket.tracker = SequenceTracker()
+    xrp_engine = TradingEngineService(
+        "XRP-USD",
+        xrp_socket,
+        cfg=EngineConfigModel(initial_cash=10000.0),
+        exchange="kraken",
+        wallet_public_id=WALLET,
+    )
+    previous.engines["xrp"] = xrp_engine
+    xrp_shard = xrp_engine._shard_key
+    await _record_recovery_fill(
+        repository,
+        xrp_shard,
+        {
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-1",
+            "exchange_order_id": "native-xrp-1",
+            "exec_id": "E-xrp-1",
+            "trade_id": "T-xrp-1",
+            "venue_timestamp": NOW,
+            "fee": 0.0,
+            "fee_asset": "USD",
+        },
+    )
+    xrp_fill = fill("E-xrp-1").model_copy(
+        update={
+            "instrument": "XRP-USD",
+            "client_order_id": "cid-xrp-1",
+            "exchange_order_id": "native-xrp-1",
+        }
+    )
+    await previous._handle_execution_fill("orders.events.kraken.XRP-USD.executed", xrp_fill)
+
+    t0 = NOW - timedelta(hours=2)
+    t1 = NOW - timedelta(hours=1)
+    filled_at = t0 + timedelta(minutes=30)
+    first_terms_end = t1 if terms_cover_fill else t0 + timedelta(minutes=10)
+    fut_instrument = await _seed_futures_instrument_windows(
+        repository,
+        "BTC-USD-PERP",
+        [(t0, first_terms_end, Decimal("0.1")), (t1, KNOWN_TO_MAX, Decimal("1.0"))],
+    )
+    fut_shard = f"kraken_futures.BTC-USD-PERP.live.w{WALLET[-12:]}"
+    fut_checkpoint = checkpoint_row()
+    fut_checkpoint["shard_key"] = fut_shard
+    fut_checkpoint["last_venue_event_id"] = 0
+    fut_checkpoint["projection_calc_version"] = FUTURES_PROJECTION_CALC_VERSION
+    await repository.upsert_checkpoint(fut_checkpoint)
+    await _record_recovery_fill(
+        repository,
+        fut_shard,
+        {
+            "exchange": ExchangeEnum.KRAKEN_FUTURES,
+            "instrument": "BTC-USD-PERP",
+            "client_order_id": "cid-fut-1",
+            "exchange_order_id": "native-fut-1",
+            "exec_id": "E-fut-1",
+            "trade_id": "T-fut-1",
+            "sequence_id": 2,
+            "fill_size": 5.0,
+            "cum_fill_size": 5.0,
+            "fee": 0.0,
+            "fee_asset": "USD",
+            "venue_timestamp": filled_at,
+            "received_at": filled_at,
+            "timestamp": filled_at,
+        },
+    )
+
+    restarted = _restart_coordinator(monkeypatch, repository)
+    await restarted._recover_engine_state()
+
+    recovered = {xrp_shard: 1.0, fut_shard: 5.0} if terms_cover_fill else {xrp_shard: 1.0}
+    failed = set() if terms_cover_fill else {(fut_instrument, "live", WALLET)}
+    assert not restarted._recovery_certification_failed
+    assert restarted._trusted_recovery_shards == set(recovered)
+    assert {item._shard_key: item.position_qty for item in restarted.engines.values()} == recovered
+    assert restarted._failed_recovery_identities == failed
+    assert not restarted._refuse_failed_recovery_shard(xrp_shard)
+    assert restarted._refuse_failed_recovery_shard(fut_shard) == bool(failed)
 
 
 async def test_state_dependent_refusal_audit_persists_across_checkpoint_execution_and_paired_recovery(

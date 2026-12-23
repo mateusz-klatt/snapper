@@ -14,7 +14,11 @@ Pins the silent-exchange watchdog contract:
   ``system.heartbeats.marketdata.{exchange}`` spaced 2 s apart (the
   critical-system-error rule's 3-consecutive gate + the bridge's 1 s
   heartbeat throttle), domain sequence continuity, per-frame failure
-  swallowing, and the publisher-less detection-only mode.
+  swallowing, and the publisher-less detection-only mode;
+* fresh exchanges — one HEALTHY frame per tick, by which the rule tells a
+  second outage from a long one;
+* late feeds — which frames a verdict on a feed's delay sends, and that this
+  check and the silence checks can't hide each other.
 """
 
 import asyncio
@@ -28,6 +32,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from snapper.application.market_data_watchdog import watchdog as watchdog_module
+from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagStatus
 from snapper.application.market_data_watchdog.watchdog import DEFAULT_INTERVAL_SECONDS
 from snapper.application.market_data_watchdog.watchdog import DEFAULT_THRESHOLD_SECONDS
 from snapper.application.market_data_watchdog.watchdog import MIN_INTERVAL_SECONDS
@@ -463,19 +469,45 @@ class TestDetection:
         assert publisher.tracker.streams == ["system.heartbeats.marketdata.kraken"] * 3
 
     @pytest.mark.asyncio
-    async def test_fresh_exchange_stays_silent(self) -> None:
-        """Silence under the threshold publishes nothing.
+    async def test_fresh_exchange_gets_one_healthy_frame(self) -> None:
+        """Silence under the threshold is no problem, and the rule is told so.
 
         Given: kraken's newest candle minute ended 9 minutes ago
             against a 600 s threshold (silence 540 s),
         When: A tick runs,
-        Then: No frame is published.
+        Then: One HEALTHY frame goes out, and it reports no code as recovered,
+            so nobody gets a message.
         """
-        repo = _make_repo([_row("kraken", _NOW - timedelta(minutes=10))])
+        latest = _NOW - timedelta(minutes=10)
+        repo = _make_repo([_row("kraken", latest)])
         publisher = _make_publisher()
         wd = _make_watchdog(repo, publisher)
         await wd._tick(now=_NOW)
-        publisher.send.assert_not_awaited()
+        publisher.send.assert_awaited_once()
+        topic, frame = publisher.send.await_args.args
+        assert topic == "system.heartbeats.marketdata.kraken"
+        assert frame.status is HealthStatusEnum.HEALTHY
+        assert frame.lag_ms == 540_000
+        assert frame.meta == {
+            "synthetic": True,
+            "origin": "market_data_watchdog",
+            "exchange": "kraken",
+            "reason": "candles_fresh",
+            "latest_candle_open_at": latest.isoformat(),
+        }
+
+    @pytest.mark.asyncio
+    async def test_candle_of_the_running_minute_has_no_delay(self) -> None:
+        """A minute that isn't over yet doesn't give a negative delay.
+
+        Given: A candle whose minute started 20 seconds ago.
+        When: A tick runs.
+        Then: The HEALTHY frame reports a delay of zero.
+        """
+        publisher = _make_publisher()
+        wd = _make_watchdog(_make_repo([_row("kraken", _NOW - timedelta(seconds=20))]), publisher)
+        await wd._tick(now=_NOW)
+        assert publisher.send.await_args.args[1].lag_ms == 0
 
     @pytest.mark.asyncio
     async def test_silence_exactly_at_threshold_fires(
@@ -749,3 +781,160 @@ class TestLiveCandles:
         assert {call.args[1].meta["exchange"] for call in publisher.send.await_args_list} == {
             "walutomat"
         }
+
+
+class TestFeedLag:
+    """Reports on feeds whose candles are finished too late."""
+
+    @staticmethod
+    def _watchdog(
+        monkeypatch: pytest.MonkeyPatch, status: FeedLagStatus, *, threshold: int = 600
+    ) -> tuple[MarketDataWatchdog, MagicMock, MagicMock, MagicMock]:
+        """Build a watchdog with one verdict on Kraken and fresh candles."""
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+        repo = _make_repo([])
+        publisher = _make_publisher()
+        source = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        source.verdicts.return_value = [FeedLag("kraken", status, 245, _NOW)]
+        watchdog = _make_watchdog(repo, publisher, exchange_thresholds={"kraken": threshold})
+        watchdog.watch_feed_lag(source)
+        return watchdog, repo, publisher, source
+
+    @pytest.mark.asyncio
+    async def test_feed_that_is_behind_gets_a_warning_burst(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The burst passes the gate of the alert rule and names the problem.
+
+        Given: A feed that is 245 seconds behind.
+        When: A tick runs.
+        Then: Three WARNING heartbeats carry the code, the reason and the delay.
+        """
+        watchdog, _repo, publisher, _source = self._watchdog(monkeypatch, FeedLagStatus.BEHIND)
+        await watchdog._guarded_tick()
+        assert publisher.send.await_count == 3
+        topic, frame = publisher.send.await_args.args
+        assert topic == "system.heartbeats.marketdata.kraken"
+        assert frame.component == "marketdata.kraken"
+        assert frame.status is HealthStatusEnum.WARNING
+        assert frame.lag_ms == 245_000
+        assert frame.meta == {
+            "synthetic": True,
+            "origin": "market_data_watchdog",
+            "exchange": "kraken",
+            "lag_seconds": 245,
+            "completed_through": _NOW.isoformat(),
+            "reason": "candles_behind",
+            "degraded_code": "candles_behind",
+            "degraded_reason": "245 s behind",
+        }
+
+    @pytest.mark.asyncio
+    async def test_feed_that_has_caught_up_gets_one_healthy_frame(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A healthy tick costs one frame that names what is over.
+
+        Given: A feed that has caught up.
+        When: A tick runs.
+        Then: One HEALTHY heartbeat carries the recovered code and no degraded one.
+        """
+        watchdog, _repo, publisher, _source = self._watchdog(monkeypatch, FeedLagStatus.CAUGHT_UP)
+        await watchdog._guarded_tick()
+        publisher.send.assert_awaited_once()
+        frame = publisher.send.await_args.args[1]
+        assert frame.status is HealthStatusEnum.HEALTHY
+        assert frame.meta["recovered_code"] == "candles_behind"
+        assert frame.meta["recovered_reason"] == "candles have caught up, now 245 s behind"
+        assert "degraded_code" not in frame.meta
+
+    @pytest.mark.asyncio
+    async def test_silent_exchange_has_not_caught_up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Nothing healthy is said about an exchange without candles.
+
+        Given: A feed that has caught up, on an exchange that is silent.
+        When: A tick runs, and another one after a failed read of the candles.
+        Then: Only the silence is reported, and the failure doesn't change that.
+        """
+        watchdog, repo, publisher, _source = self._watchdog(monkeypatch, FeedLagStatus.CAUGHT_UP)
+        repo.get_latest_candle_open_at_by_exchange.return_value = [
+            _row("kraken", datetime(2020, 1, 1, tzinfo=UTC))
+        ]
+        await watchdog._guarded_tick()
+        assert [call.args[1].meta["reason"] for call in publisher.send.await_args_list] == [
+            "exchange_silent"
+        ] * 3
+        repo.get_latest_candle_open_at_by_exchange.side_effect = RuntimeError("statement timeout")
+        await watchdog._guarded_tick()
+        assert publisher.send.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", list(FeedLagStatus))
+    async def test_unmonitored_exchange_is_skipped(
+        self, monkeypatch: pytest.MonkeyPatch, status: FeedLagStatus
+    ) -> None:
+        """A threshold of zero turns off every check of an exchange.
+
+        Given: A verdict on Kraken, whose threshold is zero.
+        When: A tick runs.
+        Then: Nothing is sent.
+        """
+        watchdog, _repo, publisher, _source = self._watchdog(monkeypatch, status, threshold=0)
+        await watchdog._guarded_tick()
+        publisher.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_failed_read_of_the_candles_does_not_hide_a_late_feed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The delay doesn't come from the database.
+
+        Given: A feed that is behind and a database that can't be read.
+        When: A tick runs.
+        Then: The delay is still reported.
+        """
+        watchdog, repo, publisher, _source = self._watchdog(monkeypatch, FeedLagStatus.BEHIND)
+        repo.get_latest_candle_open_at_by_exchange.side_effect = RuntimeError("statement timeout")
+        await watchdog._guarded_tick()
+        assert publisher.send.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_broken_listener_does_not_hide_a_silent_exchange(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The silence checks work without the message broker.
+
+        Given: A listener that can't be started and an exchange that is silent.
+        When: Two ticks run.
+        Then: The silence is reported in both, and each tries the listener again.
+        """
+        watchdog, repo, publisher, source = self._watchdog(monkeypatch, FeedLagStatus.BEHIND)
+        source.start.side_effect = RuntimeError("no broker")
+        repo.get_latest_candle_open_at_by_exchange.return_value = [
+            _row("kraken", datetime(2020, 1, 1, tzinfo=UTC))
+        ]
+        await watchdog._guarded_tick()
+        await watchdog._guarded_tick()
+        assert source.start.await_count == 2
+        assert {call.args[1].meta["reason"] for call in publisher.send.await_args_list} == {
+            "exchange_silent"
+        }
+
+    @pytest.mark.asyncio
+    async def test_watchdog_owns_the_listener(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The listener lives as long as the watchdog.
+
+        Given: A watchdog with a listener.
+        When: It is started and stopped.
+        Then: So is the listener.
+        """
+        repo = _make_repo([])
+        source = MagicMock(start=AsyncMock(), stop=AsyncMock())
+        source.verdicts.return_value = []
+        watchdog = _make_watchdog(repo, None)
+        watchdog.watch_feed_lag(source)
+        await watchdog.start()
+        source.start.assert_awaited_once()
+        source.stop.assert_not_awaited()
+        await watchdog.stop()
+        source.stop.assert_awaited_once()

@@ -9,6 +9,8 @@ Two-method API:
     :meth:`guard` — user-bound path. Requires
       ``submission.user_public_id is not None`` and enforces all four
       caps (quantity, open orders, 24h USD notional, 60s cancels).
+      Only a live protective close that is proven to reduce the position
+      may exceed the first three, and only with the reduction opt-in.
     :meth:`guard_service_principal` — service-principal path. Applies
       the live wallet order cap and yields :class:`Guard` with its
       pre-generated UUID7. Quotes the admission-time USD notional
@@ -45,6 +47,7 @@ from datetime import timedelta
 from decimal import ROUND_UP
 from decimal import Decimal
 from decimal import InvalidOperation
+from typing import Final
 from uuid import uuid7
 
 from loguru import logger
@@ -52,6 +55,7 @@ from loguru import logger
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
+from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
@@ -71,6 +75,23 @@ from snapper.messaging.schemas.data import CapsViolationAfterAiApproveData
 
 ROLLING_NOTIONAL_WINDOW = timedelta(hours=24)
 ROLLING_CANCELS_WINDOW = timedelta(seconds=60)
+
+USER_LIMIT_REFUSAL_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "max_order_quantity_per_instrument",
+        "max_open_orders",
+        "max_daily_notional_usd",
+        "price_unavailable",
+        "prior_notional_unpriced",
+        LIVE_CAPS_ROW_REQUIRED,
+    }
+)
+"""Refusals of a submit by the limits of the user who is behind it.
+
+``price_unavailable`` and ``prior_notional_unpriced`` belong to the daily limit,
+which can't be checked without a price. All of them can pass later: another order
+ends, the 24 hours move on, a price returns, or a person changes the limit.
+"""
 
 _BUS_CAPS_VIOLATION_TOPIC = "bus.caps_violation_after_ai_approve"
 """Internal bus topic that
@@ -199,6 +220,19 @@ class Guard:
     submitted_notional_usd: float | None = None
     executable_quantity: float | None = None
     """Lot-sized live quantity to persist when admission owns rounding."""
+
+
+def _reduction_order(submission: TradeCommandSubmission, exchange: str) -> LiveHaltOrder:
+    """Describe a sized submission the way the proof of a reduction needs it."""
+    return LiveHaltOrder(
+        exchange=exchange,
+        wallet_public_id=submission.wallet_public_id,
+        side=submission.side,
+        quantity=submission.quantity,
+        instrument_public_id=submission.instrument_public_id,
+        leverage=submission.leverage,
+        reduce_only=submission.reduce_only,
+    )
 
 
 class TradingCapsEnforcer:
@@ -479,6 +513,34 @@ class TradingCapsEnforcer:
                 raise CapsViolationError(exc.refusal_reason) from exc
         submission = await self._require_live_notional(submission)
         valuation = await self._resolve_valuation(submission)
+        try:
+            quote = await self._check_user_limits(user_public_id, submission, caps, valuation)
+        except CapsViolationError as refusal:
+            await self._exempt_protective_close(submission, refusal)
+            quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
+        return submission, quote.storage
+
+    async def _check_user_limits(
+        self,
+        user_public_id: str,
+        submission: TradeCommandSubmission,
+        caps: UserTradingCapsRow | None,
+        valuation: _Valuation,
+    ) -> _NotionalQuote:
+        """Check a submit against the user's own limits and value it.
+
+        Args:
+            user_public_id: User whose limits apply.
+            submission: The submission being admitted.
+            caps: The user's active limits, if any.
+            valuation: Resolved source identity.
+
+        Returns:
+            The admission-time USD quote.
+
+        Raises:
+            CapsViolationError: When a limit is exceeded or can't be checked.
+        """
         if caps is not None:
             self._check_quantity_cap(submission, caps, valuation)
             await self._check_open_orders_cap(user_public_id, caps)
@@ -488,7 +550,39 @@ class TradingCapsEnforcer:
         )
         if notional_limit is not None and quote.comparison is not None:
             await self._check_notional_cap(user_public_id, quote.comparison, float(notional_limit))
-        return submission, quote.storage
+        return quote
+
+    async def _exempt_protective_close(
+        self, submission: TradeCommandSubmission, refusal: CapsViolationError
+    ) -> None:
+        """Let a proven protective close exceed the limits of the plan's creator.
+
+        The opt-in, the proof and the audit row are the ones of the EUR cap, see
+        :mod:`snapper.application.trade.live_cap_exemption`. Being the close of a
+        stop is not enough: without the proof it is refused like every other order.
+
+        Args:
+            submission: Sized submission that a user limit refused.
+            refusal: Refusal of that limit.
+
+        Raises:
+            CapsViolationError: The given refusal, or ``live_cap_reduction_unproven``
+                when the proof is missing for now.
+        """
+        exchange = submission.execution_exchange
+        if (
+            exchange is None
+            or not submission.is_protective_close
+            or not self._is_live_submit(submission)
+        ):
+            raise refusal
+        cap = LiveSubmitRefusalError(refusal.cap_type)
+        try:
+            await commit_exemption(self._repository, _reduction_order(submission, exchange), cap)
+        except LiveSubmitRefusalError as exc:
+            if exc is cap:
+                raise refusal from None
+            raise CapsViolationError(exc.refusal_reason) from exc
 
     @staticmethod
     def _is_live_submit(submission: TradeCommandSubmission) -> bool:
@@ -521,15 +615,7 @@ class TradingCapsEnforcer:
                 quantity = await executable_live_quantity(self._repository, terms)
                 submission = replace(submission, quantity=quantity)
                 terms = replace(terms, quantity=quantity)
-            order = LiveHaltOrder(
-                exchange=terms.exchange,
-                wallet_public_id=submission.wallet_public_id,
-                side=submission.side,
-                quantity=submission.quantity,
-                instrument_public_id=submission.instrument_public_id,
-                leverage=submission.leverage,
-                reduce_only=submission.reduce_only,
-            )
+            order = _reduction_order(submission, terms.exchange)
             await require_live_halt_admission(self._repository, order)
             await require_live_notional_or_reduction(self._repository, terms, order)
         except LiveSubmitRefusalError as exc:

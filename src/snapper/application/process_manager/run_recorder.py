@@ -7,6 +7,7 @@ process run records that track execution history.
 from datetime import UTC
 from datetime import datetime
 from typing import Any
+from typing import Final
 from uuid import uuid7
 
 from loguru import logger
@@ -15,6 +16,8 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.process_manager.manager_sessions import ManagerSession
+from snapper.application.process_manager.manager_sessions import dead_sessions
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
@@ -35,6 +38,12 @@ _TERMINAL_RUN_STATUSES: frozenset[str] = frozenset(
         ProcessRunStatusEnum.CANCELLED.value,
     }
 )
+
+_ORPHANED_RUN_ERROR: Final[str] = (
+    "The process manager ended without recording the end of this run. "
+    "The end time is when a later start found it."
+)
+"""Error of a run whose real end nobody has seen."""
 
 
 async def list_running_strategy_inputs(repository: Repository) -> set[str]:
@@ -105,6 +114,7 @@ class ProcessRunRecorder:
         """
         self.settings = settings
         self._tracker = SequenceTracker()
+        self._session = ManagerSession(self._tracker.session_id)
 
     async def create_run_record(
         self,
@@ -215,6 +225,42 @@ class ProcessRunRecorder:
             session.add(new_run)
             await session.commit()
             return True
+
+    async def close_orphaned_runs(self) -> int:
+        """Close the running rows that dead process managers have left.
+
+        This manager first shows that it is alive, so that no other one closes
+        its rows. Only a manager that is provably dead loses its rows, see
+        :mod:`snapper.application.process_manager.manager_sessions`.
+
+        Returns:
+            The number of closed runs.
+        """
+        self._session.claim()
+        closed = 0
+        for session_id in dead_sessions():
+            for public_id in await self._list_running(session_id):
+                closed += await self.update_run_record(
+                    public_id, ProcessRunStatusEnum.FAILED, error=_ORPHANED_RUN_ERROR
+                )
+        return closed
+
+    async def _list_running(self, session_id: str) -> list[str]:
+        """List the runs that one process manager has recorded as running.
+
+        Args:
+            session_id: Session ID of the manager.
+
+        Returns:
+            The public IDs of the runs.
+        """
+        statement = select(ProcessRun.public_id).where(
+            ProcessRun.session_id == session_id,
+            ProcessRun.status == ProcessRunStatusEnum.RUNNING.value,
+            where_current_revision(ProcessRun.known_to),
+        )
+        async with get_repository(self.settings.db_url).session() as session:
+            return list(await session.scalars(statement))
 
     async def get_recent_runs(
         self,

@@ -164,6 +164,12 @@ them to charge fees on fills. After changing one in `.env`, restart both
 services together. If you restart only one, the fee used for sizing can
 differ from the fee charged on fills.
 
+A backtest that names no commission uses the same settings. The API server
+and `snapper backtest-run` look the rate up once, when the run is created,
+and store it with the run. So restart the API server as well after a change.
+A backtest accepts at most 500 basis points. If the setting is higher, every
+new run has to name its own commission.
+
 Set a rate to `0` for fee-free fills. The rates must be finite and
 non-negative. Changing them leaves earlier trades and live orders
 unchanged.
@@ -240,6 +246,8 @@ underlying snapshots and the retention window math.
 | `MARKET_DATA_WATCHDOG_INTERVAL_SECONDS` | `60` | Poll cadence for the per-exchange candle-freshness check (floor 5) |
 | `MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS` | `600` | Whole-exchange silence threshold before the `critical_system_error` alert path fires (floor 120) |
 | `MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS` | unset | Per-exchange overrides as `exchange=seconds` CSV; `0` disables one exchange (e.g. `walutomat=1200,kraken_equities=900`) |
+| `MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS` | `180` | Delay of a feed's trade-built candles over which the feed counts as late (floor 120; see [late candles](observability.md#late-candles-of-a-feed-that-still-moves)) |
+| `MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS` | `120` | How long a feed must be late without a break before the `critical_system_error` alert path fires (floor 60) |
 | `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` | `60` | Coordinator-0 M1/M2 cadence, clamped to 30–60 seconds; page limits adapt independently after timeouts within bounds fixed in code (see [trade-integrity monitors](observability.md#trade-integrity-monitors)) |
 | `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` | `60` | Notify-sidecar cadence for scanning current open drift episodes whose owning users lack the lifetime `drift.<episode_public_id>` page; malformed or non-positive values use the default |
 | `EXIT_UNSETTLED_REMINDER_SECONDS` | `900` | Spacing between `critical_system_error` pages while a strategy heartbeat reports `degraded_code: exit_unsettled`; malformed, non-positive or over-24 h values use the default |
@@ -653,7 +661,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
 | `live_wallet_loss_limit_eur` | `50` | Cumulative EUR loss since sealing that triggers the [automatic live halt](operations.md#automatic-live-loss-halt). Accepts finite decimal strings greater than zero and at most 50. |
-| `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). Accepts the strings `"true"` and `"false"`. |
+| `live_cap_reduction_exemption_enabled` | `false` | Administrator opt-in for [proven position reductions to exceed live size caps](operations.md#live-caps-and-closing-orders). A stop may then also exceed the limits of the user or delegate who created it. Accepts the strings `"true"` and `"false"`. |
 | `live_wallet_settlement_delay_seconds` | `60` | Seconds after Kraken's report of a finished order before an account snapshot can confirm it. Accepts 30 to 3600. |
 
 Migration 0084 and the dev seed install `live_wallet_loss_limit_eur` in
@@ -814,6 +822,14 @@ Every AddOrder carries a `deadline` 30 seconds
 ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
+
+Right after a placement, Snapper waits at most 5 seconds for the wallet lock to
+store the Kraken order ID. An account reading often holds the lock for longer.
+Then the log says `Kraken ID of order ... is not stored yet`, and the next
+account reading stores the ID first. It waits up to 60 seconds for the lock.
+Only if that fails too, the alert `Kraken order ID could not be stored` goes
+out. There is no alert when the account reading itself has stored the ID in the
+meantime.
 
 An order whose send was never claimed closes without Kraken. The claim commits
 under the wallet fence before anything is sent, so while Snapper holds that
@@ -1241,6 +1257,8 @@ MARKET_DATA_WATCHDOG_DISABLED=false
 MARKET_DATA_WATCHDOG_INTERVAL_SECONDS=60
 MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS=600
 # MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS=
+MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS=180
+MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS=120
 
 # Incremental trade-integrity monitors (coordinator instance 0 only)
 TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS=60

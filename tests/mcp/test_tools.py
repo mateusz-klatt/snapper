@@ -423,6 +423,7 @@ class TestSubmitManualOrderTool:
         )
         repo.session = MagicMock()
         session = repo.session.return_value.__aenter__.return_value
+        session.begin_nested = MagicMock()
         rows = [live_halt_row(latched=latched)]
         session.scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=rows)))
         session.execute = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
@@ -2165,7 +2166,7 @@ class TestSubmitManualOrderTool:
             :class:`TradeCommandSubmission` handed to
             ``enforcer.guard`` carries ``ai_review_public_id``.
         """
-        review_pid = "review-ok-1"
+        review_pid = "019be5fa-5fda-7000-8000-0000000000a1"
         captured: dict[str, Any] = {}
 
         class _Ctx:
@@ -2231,7 +2232,7 @@ class TestSubmitManualOrderTool:
         repo.insert_trade_command = AsyncMock()
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-stranger",
+                "public_id": "019be5fa-5fda-7000-8000-0000000000a2",
                 "user_public_id": "u-OTHER",
                 "wallet_public_id": "wallet-1",
                 "status": "resolved_approved",
@@ -2255,7 +2256,7 @@ class TestSubmitManualOrderTool:
                     "quantity": 1.0,
                     "wallet_public_id": "wallet-1",
                     "idempotency_key": "idem-cit-stranger",
-                    "ai_review_public_id": "review-stranger",
+                    "ai_review_public_id": "019be5fa-5fda-7000-8000-0000000000a2",
                 },
             )
         assert "owner mismatch" in str(exc.value)
@@ -3510,6 +3511,30 @@ class TestGetOhlcvTool:
         assert kwargs["end"] is None
         assert kwargs["order"] == "desc"
         assert kwargs["limit"] == 200
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "bounds",
+        [{}, {"since": "2026-04-28T08:00:00Z", "until": "2026-04-28T12:00:00Z"}],
+        ids=["latest", "range"],
+    )
+    async def test_reads_the_current_rows_without_a_point_in_time(
+        self, bounds: dict[str, str]
+    ) -> None:
+        """A point in time keeps PostgreSQL from using the index with the timeframe.
+
+        Given: A request for the latest candles or for a range.
+        When: The tool reads them.
+        Then: It asks for the current rows and names no point in time.
+        """
+        repo = self._build_repo_with_candles([_CANDLE_ROW_FIXTURE.copy()])
+        result = await call_raw_tool(
+            _build_server(repository=repo),
+            "get_ohlcv",
+            {"exchange": "kraken", "instrument": "BTC-USD", "timeframe": "1d", **bounds},
+        )
+        assert _decode_envelope(result)["success"] is True
+        assert repo.get_candles.await_args.kwargs["as_of"] is None
 
     @pytest.mark.asyncio
     async def test_range_mode_uses_ascending_order(self) -> None:

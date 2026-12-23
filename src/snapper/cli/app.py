@@ -103,6 +103,7 @@ from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
+from snapper.application.backtest.config import resolve_commission_bps
 from snapper.application.backtest.direct_engine import DirectDbEngine
 from snapper.application.backtest.metrics import compute_metrics
 from snapper.application.backtest.result_collector import ResultCollector
@@ -2933,7 +2934,10 @@ def backtest_run(
     execution_mode: Annotated[str, typer.Option("--execution-mode")] = "direct_db",
     fill_model: Annotated[str, typer.Option("--fill-model")] = "market",
     slippage_bps: Annotated[float, typer.Option("--slippage-bps")] = 0.0,
-    commission_bps: Annotated[float, typer.Option("--commission-bps")] = 0.0,
+    commission_bps: Annotated[
+        float | None,
+        typer.Option("--commission-bps", help="Default: the exchange's paper trading fee"),
+    ] = None,
 ) -> None:
     """Run a backtest synchronously via CLI.
 
@@ -2954,10 +2958,13 @@ def backtest_run(
         execution_mode: Engine type (direct_db / zmq_replay).
         fill_model: Fill simulation model.
         slippage_bps: Per-fill slippage in basis points.
-        commission_bps: Per-fill commission in basis points.
+        commission_bps: Per-fill commission in basis points. Without it the run
+            pays the fee that paper trading charges for the exchange. Zero means
+            no fee.
     """
     start_dt = _parse_utc(start)
     end_dt = _parse_utc(end)
+    charged_bps = resolve_commission_bps(commission_bps, exchange)
     strategy_params: dict[str, Any] = json_mod.loads(params_json)
 
     async def run_backtest() -> None:
@@ -2992,7 +2999,7 @@ def backtest_run(
             execution_mode=BacktestExecutionMode(execution_mode),
             fill_model=BacktestFillModel(fill_model),
             slippage_bps=slippage_bps,
-            commission_bps=commission_bps,
+            commission_bps=charged_bps,
         )
         try:
             config_hash = compute_fingerprint(config, for_pairing=True)
@@ -3014,7 +3021,7 @@ def backtest_run(
                 "execution_mode": execution_mode,
                 "fill_model": fill_model,
                 "slippage_bps": slippage_bps,
-                "commission_bps": commission_bps,
+                "commission_bps": charged_bps,
                 "config_hash": config_hash,
                 "created_by_user_id": "cli",
                 "session_id": tracker.session_id,
@@ -3026,6 +3033,7 @@ def backtest_run(
             sequence_id=tracker.next_sequence("cli"),
         )
         typer.echo(f"Created backtest run: {public_id}")
+        typer.echo(f"Commission per fill: {charged_bps:g} bps")
 
         try:
             engine = DirectDbEngine(repo, now)

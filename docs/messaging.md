@@ -139,8 +139,8 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.executor.{exchange}` | Executor heartbeat for the single-wallet template path (4 segments) |
 | `system.heartbeats.executor.{exchange}.{wallet_short}` | Per-wallet executor heartbeat (5 segments). `wallet_short` is the **last** 12 lowercase hex characters of the wallet UUID (see `snapper.core.wallet_short`) |
 | `system.heartbeats.strategy.{name}` | Strategy heartbeat (e.g. `strategy.rsi_btc_1h`) |
-| `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`) |
-| `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate) |
+| `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`). The API-side market-data watchdog reads the delay of trade-built candles from it |
+| `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate). A feed whose trade-built candles come minutes late gets the same burst with `degraded_code: candles_behind`, and one HEALTHY frame per tick with `recovered_code` while it is on time. An exchange with fresh candles gets one HEALTHY frame per tick, so that a second outage alerts again |
 | `system.heartbeats.trade_integrity.{m1\|m2}` | Incremental trade-integrity monitor status; WARNING bursts report violations or excessive completed-coverage lag |
 | `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline |
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
@@ -168,6 +168,13 @@ strategy received that publisher's heartbeat.
 close observed on each exact live candle input topic. `null` means the input
 has no qualifying observation yet. Provisional candles, replay frames and
 database warm-up bars do not update this value.
+
+`meta.degraded_code` is `signal_write_hung` once the database has not answered
+a signal write within 10 seconds. `meta.degraded_reason` gives the time of the
+first such write. Both clear when a later signal is stored. If the strategy
+also reports a problem of its own, that problem keeps its code and the reason
+names both.
+
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still
@@ -358,6 +365,17 @@ lost frame cannot hide a stop. Recipients are the owners of every active live
 wallet and every user with `reset:live_halt`. The identity is
 `live_halt.<episode_id>`.
 
+Once a minute the sidecar also reads the live records of the futures target
+keeper from the `futures_keeper_records` table. If a position may still be open
+15 minutes after it had to be closed, the owners of its wallet and every user
+with `reset:live_halt` get a safety-critical `critical_system_error` alert. The
+alert repeats every 15 minutes until the records show that nothing is left. The
+scan needs only the database, so it works when the keeper itself is down.
+Closing the position by hand on Kraken does not end the alert. The keeper has to
+run again and record the end. The identity is
+`live_wallet_keeper.<client_order_id>.<n>`, where the ID is that of the opening
+order and `n` counts the quarters of an hour since the position had to be closed.
+
 Android provider messages are separate data-only hints containing opaque configuration,
 binding, registration and alert IDs plus a fixed expiry. They do not forward the
 private `AlertEventData` payload. The client fetches authorized details in the
@@ -472,7 +490,8 @@ Internal cross-service event bus over the shared broker.
 | `bus.ai_review_decision` | AI review decision recorded — fast-path fanout to the in-process AI review bus listener that resolves the strategy's await future (WS fanout of the operator's ack is the separate external `ai_reviews.<user>.<strategy>.decision_ack` topic). The matching `bus.ai_review_request` topic is intentionally NOT published today |
 | `bus.caps_violation_after_ai_approve` | Caps violation post-approval |
 | `bus.portfolio_drift_episode` | Notify-only committed drift episode `opened` / `resolved` transition; emitted after reconciliation commit and never used to trade, rebase, or mutate portfolio truth |
-| `bus.strategy_close_refused` | Notify-only notice that the coordinator refused a live strategy close before an order existed; a lost frame means no alert. While recovery is uncertified and no engine exists, a repeated flat target is reported even if nothing is open. A one-shot round trip sends it too, once, when it ends as an incident after its buy was admitted, for example at the exit deadline. For one leg of a broken pair the guard scanner sends it with `paired_leg` set: `waiting` when the leg is still open after 60 seconds, `manual` once only an operator can close the leg |
+| `bus.recovery_refusal` | Notify-only notice that the trader refuses every order, or the orders of one live market, until a restart: recovery could not verify the recorded positions, or a fill had no owner. The trader repeats it every minute, so a lost frame only delays the alert; the notifier stores one alert per user, start and cause |
+| `bus.strategy_close_refused` | Notify-only notice that the coordinator refused a live strategy close before an order existed; a lost frame means no alert. While recovery is uncertified and no engine exists, a repeated flat target is reported even if nothing is open. A one-shot round trip sends it too, once, when it ends as an incident after its buy was admitted, for example at the exit deadline. For one leg of a broken pair the guard scanner sends it with `paired_leg` set: `waiting` when the leg is still open after 60 seconds, `manual` once only an operator can close the leg. The plan service sends it with `stop` set for a live bracket or trailing-stop plan: `waiting` when a limit starts to refuse its close, and again every 16 minutes while that goes on, `ended` when the plan ends as `failed` before its close was stored. `plan_public_id` then names the plan |
 
 Shape: `bus.{name}` (2 segments) where `name` matches
 `[a-z][a-z0-9_]*` (snake_case). The payload's
@@ -1895,6 +1914,16 @@ resolve, the executor publishes `OrderData` on
 `orders.events.{exchange}.{instrument}.unknown` (non-terminal; the engine
 holds its in-flight guard) and the reconciliation loop re-verifies parked
 entries each cycle until the order resolves to accepted or rejected.
+
+An adopted order gets its `orders` row before its acceptance is published,
+because only an answered submit writes that row by itself. The row starts as
+open even if the order has already ended, and the booked fill or the end of
+the order closes it. A fill can also be reported before the venue has answered
+the submit. The executor keeps such early reports for five seconds, or for two
+minutes while any submit waits for its venue order id. Once the order has its
+id, its reports stay until they are booked. A report that was dropped is
+booked later from the order's totals, without its own trade id and without the
+venue's list of fees.
 
 When a cancel fails ambiguously (for example after an unconfirmed venue
 redirect raising `AmbiguousOrderCancelError`), the executor reads back

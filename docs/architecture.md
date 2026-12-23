@@ -1292,7 +1292,8 @@ retries inside a pass; normal executor reads retain their existing retry policy.
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
 refusal. Dispatch of `margin_ledger_replay` stays `error` /
-`margin_ledger_replay_not_implemented`.
+`margin_ledger_replay_not_implemented`. The account view shows exactly this
+reason as `unsupported`, because nothing failed: the check doesn't exist yet.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as
@@ -1456,10 +1457,10 @@ commit, stays an error. If an earlier chunk committed before
 a later failure or deferral, repair still reads the complete committed minute grid;
 partial input never proves a complete higher-timeframe candle.
 
-In a priority hour, catchup corrects false zeros before filling gaps.
-The independent repair worker can announce the hour as soon as the last gap
-closes, so deferring a correction must leave the gap open. For other history,
-catchup still inserts missing minutes first.
+Catchup corrects false zeros before filling gaps, in every window.
+The independent repair worker can announce a window as soon as the last gap
+closes, so deferring a correction must leave the gap open. The missing minutes
+of that batch then wait for the next pass too.
 
 A false zero is a current flat synthesized minute with zero volume and zero
 trades whose native row reports

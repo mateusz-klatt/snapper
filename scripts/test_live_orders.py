@@ -117,6 +117,8 @@ class LiveOrderProbe:
     repository: Repository
     settings_service: SettingsService
     _unstored_kraken_ids: set[str] = field(default_factory=set, init=False)
+    _pending_kraken_ids: dict[str, str] = field(default_factory=dict, init=False)
+    """Kraken order IDs that a gate could not store yet. Every gate of this probe retries them."""
 
     async def require_enabled(self) -> None:
         """Only an enabled, readable live mode admits a probe order."""
@@ -240,7 +242,13 @@ class LiveOrderProbe:
             or not isinstance(self.repository, SQLAlchemyRepository)
         ):
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
-        return KrakenWalletAdmission(self.repository, client, credential, self._record_wallet_issue)
+        return KrakenWalletAdmission(
+            self.repository,
+            client,
+            credential,
+            self._record_wallet_issue,
+            pending_order_ids=self._pending_kraken_ids,
+        )
 
     def _record_wallet_issue(self, issue: WalletSafetyIssue) -> None:
         """Remember a storage failure so the scenario can finish before it exits non-zero."""
@@ -252,6 +260,9 @@ class LiveOrderProbe:
     ) -> None:
         """Settle a probe reservation and report any failure after venue cleanup.
 
+        An order ID that could not be stored at the placement is stored here
+        again. Only a second failure is reported.
+
         Args:
             client: Connected client that placed the order.
             credential: Exact Kraken revision loaded by the probe.
@@ -259,14 +270,14 @@ class LiveOrderProbe:
         """
         gate = self._kraken_gate(client, credential)
         errors: list[str] = []
-        if client_id in self._unstored_kraken_ids:
-            errors.append(f"Kraken order ID could not be stored for {client_id}")
-            self._unstored_kraken_ids.remove(client_id)
         try:
             if not await gate.reconcile_probe(client_id):
                 errors.append(f"Kraken probe reservation {client_id} is still unresolved")
         except Exception as exc:
             errors.append(f"Kraken probe reservation {client_id} is still unresolved ({exc})")
+        if client_id in self._unstored_kraken_ids:
+            errors.insert(0, f"Kraken order ID could not be stored for {client_id}")
+            self._unstored_kraken_ids.remove(client_id)
         if errors:
             raise RuntimeError(". ".join(errors))
 

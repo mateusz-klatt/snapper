@@ -842,3 +842,196 @@ class TestDegradedCodes:
         Then: A usable value applies and anything else means 15 minutes.
         """
         assert _resolve_reminder(value) == timedelta(seconds=seconds)
+
+
+class _RecoveryHarness:
+    """A rule fed by one feed watchdog, with stored rows like ``alert_events``."""
+
+    def __init__(self, topic: str = "system.heartbeats.marketdata.kraken") -> None:
+        """Start with one operator and nothing stored.
+
+        Args:
+            topic: Heartbeat topic of the watched instance.
+        """
+        self.topic = topic
+        self.rule = CriticalSystemErrorRule()
+        self.stored: list[AlertEventInsertRow] = []
+        self.storing = True
+        self.repo = MagicMock()
+        self.repo.list_users_with_permission = AsyncMock(return_value=["operator"])
+        self.repo.list_alert_events_with_dedup_key = AsyncMock(side_effect=self._matching)
+
+    async def _matching(
+        self, user_public_id: str, dedup_key: str, since: datetime
+    ) -> list[AlertEventInsertRow]:
+        """Return the user's stored rows with the key at or after ``since``."""
+        return [
+            row
+            for row in self.stored
+            if row["user_public_id"] == user_public_id
+            and row["dedup_key"] == dedup_key
+            and row["timestamp"] >= since
+        ]
+
+    async def _send(self, at: datetime, status: str, meta: JsonObject) -> list[AlertEventInsertRow]:
+        """Feed one heartbeat and store the resulting rows."""
+        frame = HeartbeatData.model_validate_json(_heartbeat(status, "marketdata.kraken"))
+        payload = frame.model_copy(update={"meta": meta}).to_json().encode()
+        rows = await self.rule.evaluate(self.topic, payload, self.repo, at)
+        for row in rows:
+            row["timestamp"] = at
+        if self.storing:
+            self.stored.extend(rows)
+        return rows
+
+    async def behind(self, at: datetime) -> list[AlertEventInsertRow]:
+        """Feed the burst of a feed that is behind."""
+        rows: list[AlertEventInsertRow] = []
+        meta: JsonObject = {"degraded_code": "candles_behind", "degraded_reason": "245 s behind"}
+        for second in range(3):
+            rows.extend(await self._send(at + timedelta(seconds=second), "warning", meta))
+        return rows
+
+    async def recovered(
+        self, at: datetime, code: JsonValue = "candles_behind", reason: JsonValue = "caught up"
+    ) -> list[AlertEventInsertRow]:
+        """Feed one healthy heartbeat that names a recovered code."""
+        return await self._send(at, "healthy", {"recovered_code": code, "recovered_reason": reason})
+
+
+class TestRecovery:
+    """The one message that a reported problem is over."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("topic", "instance"),
+        [
+            ("system.heartbeats.marketdata.kraken", "marketdata.kraken"),
+            ("system.heartbeats.executor.kraken.abc123def456", "executor.kraken.abc123def456"),
+        ],
+    )
+    async def test_everyone_who_was_paged_is_told_once(self, topic: str, instance: str) -> None:
+        """The message goes to the same people as the alert, and only once.
+
+        Given: An alert to one operator, and another operator who came later.
+        When: The recovery is reported at three ticks.
+        Then: Only the first operator gets one message, under a key of its own
+            and in the thread of the alert, and the last tick reads nothing.
+        """
+        harness = _RecoveryHarness(topic)
+        start = _base_now()
+        alert = (await harness.behind(start))[0]
+        assert "(candles_behind: 245 s behind)" in alert["body"]
+        harness.repo.list_users_with_permission.return_value = ["operator", "newcomer"]
+        rows = await harness.recovered(start + timedelta(minutes=5))
+        assert [row["user_public_id"] for row in rows] == ["operator"]
+        component, name = instance.split(".", 1)
+        assert rows[0]["title"] == f"System recovered: {component}"
+        assert rows[0]["body"] == f"{component}/{name} has recovered: caught up"
+        assert rows[0]["dedup_key"] == f"sys_recovered#{instance}.candles_behind"
+        assert rows[0]["alert_type"] == alert["alert_type"]
+        assert rows[0]["priority"] == alert["priority"]
+        assert rows[0]["thread_key"] == alert["thread_key"]
+        assert rows[0]["is_safety_critical"] is False
+        payload = rows[0]["payload"]
+        assert payload is not None
+        assert payload["recovered_code"] == "candles_behind"
+        assert not [key for key in payload if "loc_key" in key]
+        assert await harness.recovered(start + timedelta(minutes=6)) == []
+        harness.repo.list_users_with_permission.reset_mock()
+        assert await harness.recovered(start + timedelta(minutes=7)) == []
+        harness.repo.list_users_with_permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_nobody_is_told_without_an_alert(self) -> None:
+        """A recovery needs something to recover from.
+
+        Given: No alert, or only one from more than a week ago.
+        When: A recovery is reported.
+        Then: No message is sent.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        assert await harness.recovered(start) == []
+        assert len(await harness.behind(start + timedelta(minutes=1))) == 1
+        assert await harness.recovered(start + timedelta(days=8)) == []
+
+    @pytest.mark.asyncio
+    async def test_a_message_that_was_not_stored_is_sent_again(self) -> None:
+        """A failed write doesn't swallow the recovery.
+
+        Given: An alert, and a store that fails when the recovery comes.
+        When: The next healthy heartbeat arrives with a working store.
+        Then: The message is built again, and only then it is done.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        await harness.behind(start)
+        harness.storing = False
+        assert len(await harness.recovered(start + timedelta(minutes=5))) == 1
+        harness.storing = True
+        assert len(await harness.recovered(start + timedelta(minutes=6))) == 1
+        assert await harness.recovered(start + timedelta(minutes=7)) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("restarted", [False, True])
+    async def test_a_new_problem_waits_for_the_hourly_floor(self, restarted: bool) -> None:
+        """After "recovered" a new problem must not stay unreported for a day.
+
+        Given: An alert and its recovery, with or without a restart since then.
+        When: The feed falls behind again after 50 minutes, and after 61 minutes.
+        Then: Only the second one pages, and it gets its own recovery.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        await harness.behind(start)
+        await harness.recovered(start + timedelta(minutes=5))
+        if restarted:
+            harness.rule = CriticalSystemErrorRule()
+        assert await harness.behind(start + timedelta(minutes=50)) == []
+        assert await harness.recovered(start + timedelta(minutes=55)) == []
+        assert len(await harness.behind(start + timedelta(minutes=61))) == 1
+        assert len(await harness.recovered(start + timedelta(minutes=70))) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_problem_that_goes_on_is_reminded_of_after_a_day(self) -> None:
+        """Without a recovery the usual 24 hours hold, also across a restart.
+
+        Given: An alert that no recovery followed, and a restarted sidecar.
+        When: The feed is still behind after two hours, and after 24 hours.
+        Then: Only the second one pages.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        await harness.behind(start)
+        harness.rule = CriticalSystemErrorRule()
+        assert await harness.behind(start + timedelta(hours=2)) == []
+        assert len(await harness.behind(start + timedelta(hours=24, minutes=1))) == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", [None, "", 7, "Not A Code", "no_fresh_price"])
+    async def test_other_codes_send_no_recovery(self, code: JsonValue) -> None:
+        """Only a code that announces its end can send the message.
+
+        Given: An alert for a late feed.
+        When: A healthy heartbeat names no code, a broken one or another one.
+        Then: No message is sent and nothing is read.
+        """
+        harness = _RecoveryHarness()
+        await harness.behind(_base_now())
+        harness.repo.list_users_with_permission.reset_mock()
+        assert await harness.recovered(_base_now() + timedelta(minutes=5), code) == []
+        harness.repo.list_users_with_permission.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_recovery_without_a_reason_names_the_code(self) -> None:
+        """The message says what is over even without a text.
+
+        Given: An alert for a late feed.
+        When: Its recovery comes without a reason.
+        Then: The message names the code.
+        """
+        harness = _RecoveryHarness()
+        await harness.behind(_base_now())
+        rows = await harness.recovered(_base_now() + timedelta(minutes=5), reason=None)
+        assert rows[0]["body"] == "marketdata/kraken has recovered: candles_behind"

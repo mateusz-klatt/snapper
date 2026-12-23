@@ -769,13 +769,13 @@ class OrderResolutionGuard:
 
     @staticmethod
     def _warn_reopened_guards(durable: Iterable[OpenGuard], added: set[GuardKey]) -> None:
-        """Warn when the mirror first adopts a released guard reopened by a late fill."""
+        """Warn when the mirror first adopts a released guard that later evidence reopened."""
         for guard in durable:
             key = guard.key
             if key in added and key.generation > 0 and guard.hold_kind is None:
                 logger.warning(
-                    "Fill for {} arrived after its guard was released. The guard reopened as "
-                    "generation {} and new exposure is refused until proof",
+                    "New evidence for order {} arrived after its guard was released. The guard "
+                    "reopened as generation {} and new exposure is refused until proof",
                     key.client_order_id,
                     key.generation,
                 )

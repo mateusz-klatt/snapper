@@ -19,6 +19,7 @@ import pytest
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.market_data_watchdog.feed_lag import FeedLagTracker
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.app import AppSettings
 from snapper.core.types import ProcessRestartPolicyEnum
@@ -1630,6 +1631,33 @@ class TestSpotCompletionOverrides:
         publisher._completion_through = None
         health = publisher._trade_candle_health()
         assert (health["completed_through"], health["consumer_lag_max_s"]) == (None, None)
+
+    @pytest.mark.asyncio
+    async def test_the_watchdog_reads_the_delay_from_a_real_heartbeat(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The alert for a late feed depends on the shape of this heartbeat.
+
+        Given a trade-built publisher whose newest finished minute ended ten
+            minutes ago,
+        When it sends one heartbeat,
+        Then the tracker of the market-data watchdog reads that minute and the
+            delay from it.
+        """
+        publisher = _trade_built_publisher()
+        through = datetime.now(UTC) - timedelta(minutes=10)
+        publisher._completion_clock = CompletionClock.PROGRESS
+        publisher._completion_through = through
+        publish = AsyncMock()
+        monkeypatch.setattr(publisher, "_publish_heartbeat", publish)
+        await publisher._heartbeat_tick("feed.kraken")
+        assert publish.await_args is not None
+        topic, heartbeat = publish.await_args.args
+        tracker = FeedLagTracker()
+        tracker.record(topic, heartbeat.publish_to(topic))
+        reading = tracker._observations["kraken"].newest
+        assert reading.completed_through == through
+        assert timedelta(minutes=10) <= reading.lag < timedelta(minutes=11)
 
     def test_a_reset_is_recorded_as_a_break_of_the_stream(self) -> None:
         """A feed break waits for the new generation and arms the emitter.

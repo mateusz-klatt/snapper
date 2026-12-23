@@ -45,6 +45,9 @@ from snapper.server.order_routes import router as order_router
 from tests.helpers.live_admission import live_halt_row
 from tests.helpers.live_admission import sell_limit_mark
 
+_CITED_REVIEW = "019be5fa-5fda-7000-8000-0000000000a4"
+"""ID of the review that an order cites. Only a UUID7 is looked up."""
+
 
 async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     """Disable application lifespan for endpoint-only tests."""
@@ -1379,7 +1382,7 @@ class TestCreateOrderAiReviewCitation:
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-ok-1",
+                "public_id": _CITED_REVIEW,
                 "user_public_id": "test_user",
                 "wallet_public_id": "wallet-1",
                 "instrument_public_id": "inst-1",
@@ -1402,15 +1405,15 @@ class TestCreateOrderAiReviewCitation:
         enforcer = MagicMock(spec=TradingCapsEnforcer)
         enforcer.guard = MagicMock(side_effect=_guard_capturing)
         body = _create_order_body()
-        body["payload"]["ai_review_public_id"] = "review-ok-1"
+        body["payload"]["ai_review_public_id"] = _CITED_REVIEW
         client = _create_client(repo)
         client.app.dependency_overrides[get_caps_enforcer_dependency] = lambda: enforcer
         response = client.post("/api/orders", json=body)
         assert response.status_code == 200
-        repo.get_ai_review.assert_awaited_once_with("review-ok-1")
-        assert captured["submission"].ai_review_public_id == "review-ok-1"
+        repo.get_ai_review.assert_awaited_once_with(_CITED_REVIEW)
+        assert captured["submission"].ai_review_public_id == _CITED_REVIEW
         cmd_row = repo.insert_trade_command.call_args.args[0]
-        assert cmd_row["ai_review_public_id"] == "review-ok-1"
+        assert cmd_row["ai_review_public_id"] == _CITED_REVIEW
         assert cmd_row["submitted_notional_usd"] == 123.45
         client.close()
 
@@ -1430,7 +1433,7 @@ class TestCreateOrderAiReviewCitation:
         _arm_execution_venue(repo)
         repo.get_ai_review = AsyncMock(return_value=None)
         body = _create_order_body()
-        body["payload"]["ai_review_public_id"] = "ghost-review"
+        body["payload"]["ai_review_public_id"] = _CITED_REVIEW
         client = _create_client(repo)
         response = client.post("/api/orders", json=body)
         assert response.status_code == 403
@@ -1468,7 +1471,7 @@ class TestCreateOrderAiReviewCitation:
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-1")
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-other-instrument",
+                "public_id": _CITED_REVIEW,
                 "user_public_id": "test_user",
                 "wallet_public_id": "wallet-1",
                 "instrument_public_id": "inst-SOMETHING-ELSE",
@@ -1476,7 +1479,7 @@ class TestCreateOrderAiReviewCitation:
             }
         )
         body = _create_order_body()
-        body["payload"]["ai_review_public_id"] = "review-other-instrument"
+        body["payload"]["ai_review_public_id"] = _CITED_REVIEW
         client = _create_client(repo)
 
         response = client.post("/api/orders", json=body)
@@ -1514,7 +1517,7 @@ class TestCreateOrderAiReviewCitation:
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-RESOLVED")
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-forged",
+                "public_id": _CITED_REVIEW,
                 "user_public_id": "test_user",
                 "wallet_public_id": "wallet-1",
                 "instrument_public_id": "inst-FORGED",
@@ -1522,7 +1525,7 @@ class TestCreateOrderAiReviewCitation:
             }
         )
         body = _create_order_body()
-        body["payload"]["ai_review_public_id"] = "review-forged"
+        body["payload"]["ai_review_public_id"] = _CITED_REVIEW
         body["payload"]["instrument_public_id"] = "inst-FORGED"
         client = _create_client(repo)
 
@@ -1552,14 +1555,14 @@ class TestCreateOrderAiReviewCitation:
         _arm_execution_venue(repo)
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-stranger",
+                "public_id": _CITED_REVIEW,
                 "user_public_id": "u-OTHER",
                 "wallet_public_id": "wallet-1",
                 "status": "resolved_approved",
             }
         )
         body = _create_order_body()
-        body["payload"]["ai_review_public_id"] = "review-stranger"
+        body["payload"]["ai_review_public_id"] = _CITED_REVIEW
         client = _create_client(repo)
         response = client.post("/api/orders", json=body)
         assert response.status_code == 403

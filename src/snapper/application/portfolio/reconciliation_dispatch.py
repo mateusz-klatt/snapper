@@ -8,6 +8,9 @@ from loguru import logger
 from snapper.application.portfolio import futures_reconciliation
 from snapper.application.portfolio import spot_reconciliation
 from snapper.application.portfolio.execution_chain import ExecutionChainError
+from snapper.application.portfolio.reconciliation_methods import (
+    MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED,
+)
 from snapper.application.portfolio.spot_reconciliation import SpotInstrumentIdentity
 from snapper.application.portfolio.spot_reconciliation import SpotReplayBoundary
 from snapper.application.portfolio.spot_reconciliation import SpotReplayExecutionRow
@@ -530,10 +533,8 @@ async def _dispatch_futures_reconciliation(
                 bundle.error,
             )
         return futures_reconciliation.evaluate(
-            bundle.projection,
+            bundle,
             account,
-            bundle.instrument_public_ids_by_symbol,
-            bundle.specs_by_instrument_public_id,
             context.position_capability,
             context.evaluated_at,
         )
@@ -605,7 +606,7 @@ async def dispatch_portfolio_reconciliation(
             evaluated_at,
             method,
             "error",
-            "margin_ledger_replay_not_implemented",
+            MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED,
         )
     context = _DispatchContext(
         repository=repository,

@@ -171,6 +171,16 @@ positive SELL signals can add to a short position up to 1x unencumbered
 capital when shorting is enabled, and each leg of a multi-leg signal
 executes independently.
 
+A new run that names no commission pays the paper trading fee of the venue
+that fills its orders: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and
+`PAPER_FEE_BPS` for every other one. The venue is
+`target_execution_exchange` if it is set. A `paper` target pays the fee of
+the source feed. `0` means no fee. The default is resolved once, when the
+run is created. The run stores the rate, includes it in its config hash and
+keeps it on a rerun, so a later change of the settings does not touch it.
+Runs from before this default keep the `0` that they were created with.
+`BacktestConfig` itself has no default and requires `commission_bps`.
+
 The close trade records realized PnL after entry and exit commissions.
 Win rate, profit factor, average trade PnL, expectancy, and total realized
 PnL all use those net results. Open positions contribute to marked equity
@@ -188,10 +198,13 @@ feed. Invalid or conflicting Polygon classification data fails the run
 with an error identifying the symbol.
 
 The engine uses the start-year US session count, with 252 sessions for
-years outside the repository calendar. Intraday annualization counts
-whole candle slots in a standard 6.5-hour session, rounding up for the
-final partial bar. That yields seven 1h bars or two 4h bars per session.
-Holidays and data gaps do not change the length of a standard session.
+years outside the repository calendar. Intraday annualization counts the
+candles that a standard 6.5-hour session touches, a partial one as a whole
+bar. Candles start at fixed UTC times, but New York changes its clocks. A
+session therefore has seven 1h bars all year, but two 4h bars in summer
+and three in winter. A run across a change of the clocks uses the average
+over its sessions. Holidays and data gaps do not change the length of a
+standard session.
 Weekly and monthly bars follow calendar cadence. CAGR uses elapsed
 calendar time.
 
@@ -372,6 +385,7 @@ BacktestConfig(
     start_date=..., end_date=...,
     wallet_public_id=...,
     initial_balance=10_000.0,
+    commission_bps=80.0,
     strategy_params={"fast_period": 12, "slow_period": 26, "min_candles": 30},
 )
 ```

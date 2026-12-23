@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from operator import itemgetter
 from uuid import UUID
 
 import ccxt
@@ -54,6 +55,22 @@ reads need several requests and wait for their turn behind other readers.
 """
 
 _REMEMBER_TIMEOUT_S = 5
+"""Bound on storing a Kraken order ID right after the placement.
+
+The answer of the placement waits for it, so it stays short. An account reading
+that holds the wallet fence often outlasts it. That is harmless: the ID is kept
+in memory and :meth:`KrakenWalletAdmission.refresh` stores it.
+"""
+
+_REMEMBER_RETRY_TIMEOUT_S = 2 * _VENUE_READ_TIMEOUT_S + 10
+"""Bound on storing all kept Kraken order IDs at the start of a refresh.
+
+It covers two fence holders in a row that each read the account for as long as
+they may, so a busy fence alone can't fail it. All kept IDs share this one bound,
+however many there are. The reconciliation cycle around a refresh allows 300
+seconds, and the refresh waits for the same fence right afterwards anyway.
+"""
+
 _PROBE_SETTLEMENT_WAIT_S = 90
 
 
@@ -63,9 +80,15 @@ class WalletReleaseRefusedError(Exception):
 
 @dataclass(frozen=True)
 class WalletSafetyIssue:
-    """A credential mismatch or an order whose venue ID could not be stored."""
+    """A credential mismatch, or one order that needs its owner.
+
+    Without an order it is the credential mismatch. With an order, the venue ID
+    of that order could not be stored, unless ``unsent`` is set. Then the order
+    never left Snapper and its reservation could not be closed.
+    """
 
     client_id: str | None = None
+    unsent: bool = False
 
 
 @dataclass(frozen=True)
@@ -147,10 +170,10 @@ class KrakenWalletAdmission:
         """Snapshot the account, then ask Kraken about every order still in doubt.
 
         The questions run after the snapshot committed and without the fence, so
-        a slow or failing lookup can neither block nor invalidate it.
+        a slow or failing lookup can neither block nor invalidate it. Order IDs
+        that could not be stored at their placement are stored first.
         """
-        for client_id, exchange_id in tuple(self.pending_order_ids.items()):
-            await self._remember_order(client_id, exchange_id)
+        await self._store_pending_order_ids()
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
@@ -411,15 +434,30 @@ class KrakenWalletAdmission:
         """Read open orders before positions, so a fill in between counts twice, not never.
 
         The order IDs are stored at once, so they survive a later failed read.
+        They are stored in ascending client order ID, because an ID that shows
+        up late takes the lock of its order.
         """
         account_id = await self.client.read_wallet_account_id()
-        orders = await self.client.read_wallet_open_orders()
-        for order in orders:
-            if order.client_id is not None:
-                await store.record_venue_order(order.client_id, order.exchange_id)
+        orders = await self.client.read_wallet_working_orders()
+        named = [
+            (item.client_id, item.exchange_id)
+            for item in orders.readable
+            if item.client_id is not None
+        ]
+        for client_id, exchange_id in sorted(named, key=itemgetter(0)):
+            await store.record_venue_order(client_id, exchange_id)
+        for foreign in orders.unreadable:
+            logger.warning(
+                "Kraken order {} on {} can't be read and blocks new exposure: {}",
+                foreign.exchange_id,
+                foreign.instrument or "an unknown pair",
+                foreign.reason,
+            )
         spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
-        evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)
+        evidence = WalletEvidence(
+            spot.held, margin, orders.readable, spot.unresolved, orders.unreadable
+        )
         return WalletSnapshot(requested_at, account_id, evidence)
 
     @staticmethod
@@ -526,22 +564,80 @@ class KrakenWalletAdmission:
     async def _remember_order(self, client_id: str, exchange_id: str) -> None:
         """Store the order ID of a placed order without failing the placement.
 
-        The next snapshot and the executor's own order row see the same ID.
+        The next snapshot and the executor's own order row see the same ID. A
+        failure here is no alert yet, because a running account reading often
+        holds the fence for longer than this may wait. The ID is kept for the
+        next refresh.
+        """
+        try:
+            await self._store_order_ids({client_id: exchange_id}, _REMEMBER_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning(
+                "Kraken ID of order {} is not stored yet, the next refresh retries: {!r}",
+                client_id,
+                exc,
+            )
+            self.pending_order_ids[client_id] = exchange_id
+
+    async def _store_order_ids(self, order_ids: dict[str, str], timeout_s: float) -> None:
+        """Store Kraken order IDs in one fenced transaction, or none of them.
+
+        The store opens without the credential on purpose. An ID has to be
+        stored even after the credential changed.
+        """
+        async with (
+            asyncio.timeout(timeout_s),
+            self.repository.live_wallet_writer(self._wallet_id) as session,
+        ):
+            store = await LiveWalletStore.open(session, self._wallet_id)
+            for client_id, exchange_id in order_ids.items():
+                await store.record_venue_order(client_id, exchange_id)
+            await session.commit()
+
+    async def _store_pending_order_ids(self) -> None:
+        """Store the kept order IDs again, and alert about each one that still fails.
+
+        This second attempt may wait longer than an account reading takes. If it
+        fails too, an ID that another path stored in the meantime is forgotten
+        without an alert. Every other ID stays kept and raises the alert, in
+        every refresh until it is stored.
+        """
+        kept = dict(self.pending_order_ids)
+        if not kept:
+            return
+        try:
+            await self._store_order_ids(kept, _REMEMBER_RETRY_TIMEOUT_S)
+        except Exception as exc:
+            logger.warning("Cannot store the Kraken IDs of orders {}: {!r}", sorted(kept), exc)
+            stored = await self._stored_order_ids(kept)
+        else:
+            stored = set(kept)
+        for client_id in kept:
+            if client_id in stored:
+                self.pending_order_ids.pop(client_id, None)
+            else:
+                self._signal(WalletSafetyIssue(client_id))
+
+    async def _stored_order_ids(self, order_ids: dict[str, str]) -> set[str]:
+        """Read without the fence which orders have nothing left to store.
+
+        The facts are append-only, so a committed ID stays. If this read fails,
+        no order counts as stored.
         """
         try:
             async with (
                 asyncio.timeout(_REMEMBER_TIMEOUT_S),
-                self.repository.live_wallet_writer(self._wallet_id) as session,
+                self.repository.session() as session,
             ):
-                store = await LiveWalletStore.open(session, self._wallet_id)
-                await store.record_venue_order(client_id, exchange_id)
-                await session.commit()
+                store = LiveWalletStore(session, self._wallet_id)
+                return {
+                    client_id
+                    for client_id in order_ids
+                    if await store.venue_order_recorded(client_id)
+                }
         except Exception as exc:
-            logger.warning("Cannot store the Kraken ID of order {}: {}", client_id, exc)
-            self.pending_order_ids[client_id] = exchange_id
-            self._signal(WalletSafetyIssue(client_id))
-        else:
-            self.pending_order_ids.pop(client_id, None)
+            logger.warning("Cannot read which Kraken order IDs are stored: {!r}", exc)
+            return set()
 
     async def _close_rejected(self, client_id: str) -> None:
         """Close a claimed send after a definitive refusal. Failure leaves it reserved."""

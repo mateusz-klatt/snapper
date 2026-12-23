@@ -75,6 +75,7 @@ from snapper.core.ids import is_uuid7
 from snapper.core.json_types import JsonObject
 from snapper.core.market_hours import CME_TZ
 from snapper.core.market_hours import is_cme_closed
+from snapper.core.market_hours import is_us_equity_market_closed
 from snapper.core.market_hours import last_cme_reopen
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExchangeEnum
@@ -411,7 +412,9 @@ def _macro_contract_symbols(contract: str, as_of: datetime) -> list[str]:
 
     Returns:
         The pinned symbol alone, or the nearest quarterly contracts whose
-        third-Friday expiry, 08:30 in Chicago, is still ahead, nearest first.
+        expiry is still ahead, nearest first. A contract expires at 08:30 in
+        Chicago on the third Friday, or on the last US trading day before it
+        when that Friday is a stock market holiday.
     """
     if "-" in contract:
         return [contract]
@@ -424,6 +427,8 @@ def _macro_contract_symbols(contract: str, as_of: datetime) -> list[str]:
         for month, code in MACRO_QUARTER_CODES.items():
             mid_month = expiry_clock.replace(year=year, month=month)
             expiry = mid_month + timedelta(days=(4 - mid_month.weekday()) % 7)
+            while is_us_equity_market_closed(expiry.date()):
+                expiry -= timedelta(days=1)
             if expiry > as_of:
                 symbols.append(f"{contract}{code}{year % 10}-CME")
     return symbols[:MACRO_CONTRACT_CANDIDATES]

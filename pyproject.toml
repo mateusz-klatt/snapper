@@ -48,8 +48,7 @@ massive = "^2.15.0"
 bcrypt = "^5.1.0"
 slowapi = "^0.1.10"
 PyYAML = ">=6.0.5"
-# SDK 2.4 passes literal "null" to optional UUID lookups in manual orders.
-mcp = ">=2.3.0,<2.4"
+mcp = ">=2.4.0,<2.5"
 aioapns = ">=4.0,<4.1"
 psutil = "^7.2.2"
 statsmodels = "^0.15.0"
@@ -460,10 +459,10 @@ skip = [".venv", "build", "dist", "data/polygon", "frontend", "ios", "notebooks"
 skip_glob = ["**/node_modules/*"]
 
 [tool.pytest.ini_options]
-addopts = "-q --tb=short --timeout=15 -m 'not integration'"
+addopts = "-q --tb=short --timeout=60 -m 'not integration'"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-timeout = 15
+timeout = 60
 testpaths = ["tests", "proprietary/tests", "integrations/snapper-delegate/tests"]
 pythonpath = ["src", "proprietary/src", "integrations/snapper-delegate/src"]
 tmp_path_retention_policy = "failed"

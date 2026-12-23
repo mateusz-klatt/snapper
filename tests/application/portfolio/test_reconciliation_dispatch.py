@@ -762,9 +762,8 @@ async def test_futures_dispatch_passes_exact_complete_bundle_to_evaluator() -> N
     When: Dispatch invokes the live futures evaluator.
     Then: The exact account, bundle, capability, and instant reach the evaluator.
     """
-    projection = [_projection()]
     bundle = FuturesReconciliationBundle(
-        projection=projection,
+        projection=[_projection()],
         instrument_public_ids_by_symbol={_SYMBOL: _INSTRUMENT},
         specs_by_instrument_public_id={_INSTRUMENT: None},
     )
@@ -795,14 +794,7 @@ async def test_futures_dispatch_passes_exact_complete_bundle_to_evaluator() -> N
         _NOW,
         {_SYMBOL},
     )
-    evaluator.assert_called_once_with(
-        projection,
-        account,
-        {_SYMBOL: _INSTRUMENT},
-        {_INSTRUMENT: None},
-        CapabilityStatus.SUPPORTED,
-        _NOW,
-    )
+    evaluator.assert_called_once_with(bundle, account, CapabilityStatus.SUPPORTED, _NOW)
     signal_read.assert_not_awaited()
 
 
@@ -836,7 +828,7 @@ async def test_futures_empty_projection_remains_complete() -> None:
     assert result is expected
     bundle_read.assert_awaited_once()
     evaluator.assert_called_once()
-    assert evaluator.call_args.args[0] == []
+    assert evaluator.call_args.args[0].projection == []
 
 
 async def test_futures_bundle_ambiguity_becomes_nonfull_without_evaluation() -> None:

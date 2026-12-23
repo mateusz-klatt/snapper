@@ -107,9 +107,9 @@ async def load_market(
                 )
                 if rows:
                     funding.rates[market] = deque(rows)
-    equity_year = config.start_date.year if has_equity_session else None
+    equity_run = (config.start_date, config.end_date) if has_equity_session else None
     return BacktestMarket(
-        periods_per_year(config.timeframe, equity_year),
+        periods_per_year(config.timeframe, equity_run),
         options,
         parse_timeframe(config.timeframe),
         funding,

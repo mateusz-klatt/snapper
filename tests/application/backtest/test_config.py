@@ -13,6 +13,9 @@ from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.config import BacktestExecutionMode
 from snapper.application.backtest.config import BacktestFillModel
 from snapper.application.backtest.config import compute_fingerprint
+from snapper.application.backtest.config import resolve_commission_bps
+from snapper.config.settings import get_bootstrap_settings
+from snapper.core.types import ExchangeEnum
 from snapper.strategies.base import BaseStrategy
 
 NOW = datetime(2026, 4, 13, tzinfo=UTC)
@@ -29,6 +32,7 @@ def _valid_config(**overrides: object) -> dict[str, object]:
         "start_date": NOW,
         "end_date": END,
         "wallet_public_id": "w-1",
+        "commission_bps": 0.0,
     }
     base.update(overrides)
     return base
@@ -126,6 +130,14 @@ class TestBacktestConfigValidation:
             BacktestConfig(**negative_commission_payload)
 
     @patch.dict("snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", MOCK_STRATEGIES)
+    def test_commission_has_no_silent_default(self) -> None:
+        """A config that names no commission is refused instead of running without fees."""
+        payload = _valid_config()
+        del payload["commission_bps"]
+        with pytest.raises(ValidationError, match="commission_bps"):
+            BacktestConfig(**payload)
+
+    @patch.dict("snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", MOCK_STRATEGIES)
     def test_slippage_above_cap(self) -> None:
         """slippage_bps above 500 raises ValidationError."""
         excessive_slippage_payload = _valid_config(slippage_bps=501)
@@ -151,6 +163,62 @@ class TestBacktestConfigValidation:
         excessive_poll_payload = _valid_config(cancel_poll_ms=60_001)
         with pytest.raises(ValidationError, match="cancel_poll_ms must be in"):
             BacktestConfig(**excessive_poll_payload)
+
+
+class TestResolveCommission:
+    """The commission of a new run: named by the caller, or the fee of its venue."""
+
+    @pytest.fixture(autouse=True)
+    def paper_fees(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Set both paper fees, so that a local ``.env`` does not matter."""
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 29.0)
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 3.0)
+
+    @pytest.mark.parametrize(
+        ("exchange", "target", "fee"),
+        [
+            (ExchangeEnum.KRAKEN, None, 29.0),
+            (ExchangeEnum.POLYGON, None, 29.0),
+            (ExchangeEnum.KRAKEN_FUTURES, None, 3.0),
+            (ExchangeEnum.KRAKEN, ExchangeEnum.KRAKEN_FUTURES, 3.0),
+            (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.KRAKEN, 29.0),
+            (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.PAPER, 3.0),
+            (ExchangeEnum.KRAKEN, ExchangeEnum.PAPER, 29.0),
+        ],
+    )
+    def test_default_is_the_fee_of_the_venue_that_fills(
+        self, exchange: str, target: str | None, fee: float
+    ) -> None:
+        """Take the target's fee, or the feed's when the target is paper or not set.
+
+        Given: Different fees for Kraken Futures and for everything else,
+        When: A run names no commission,
+        Then: It gets exactly the configured number of the venue that fills it.
+        """
+        assert resolve_commission_bps(None, exchange, target) == fee
+
+    @pytest.mark.parametrize("venue", list(ExchangeEnum))
+    def test_default_is_what_paper_trading_charges(self, venue: ExchangeEnum) -> None:
+        """Paper trading and a backtest charge the same rate on every venue."""
+        rate = resolve_commission_bps(None, venue) / 10_000.0
+        assert rate == get_bootstrap_settings().paper_fee_rate(venue)
+
+    @pytest.mark.parametrize("named", [0.0, 7.5])
+    def test_named_commission_wins(self, named: float) -> None:
+        """Keep what the caller named. Zero is a choice, not a missing value."""
+        assert resolve_commission_bps(named, ExchangeEnum.KRAKEN) == named
+
+    def test_fee_above_the_limit_is_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Refuse a configured fee that a run cannot store, unless a commission is named.
+
+        Given: A paper fee of 600 basis points, more than a backtest accepts,
+        When: A run names no commission,
+        Then: The error names the venue and its fee, and a named commission still works.
+        """
+        monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 600.0)
+        with pytest.raises(ValueError, match="fee of kraken is 600 bps"):
+            resolve_commission_bps(None, ExchangeEnum.KRAKEN)
+        assert resolve_commission_bps(500.0, ExchangeEnum.KRAKEN) == 500.0
 
 
 class TestFingerprint:

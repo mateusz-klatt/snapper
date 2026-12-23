@@ -78,6 +78,7 @@ from snapper.strategies.missing_candles import missing_candle_alert_enabled
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 from snapper.strategies.models import StrategySignalResult
+from snapper.strategies.signal_writes import SignalWrites
 from snapper.strategies.system_events import SystemMessageRouter
 
 __all__ = [
@@ -338,6 +339,7 @@ class BaseStrategy(ABC):
         self._feed_heartbeats: dict[str, dict[str, Any]] = {}
         self._last_data_ts: float | None = None
         self._is_paper_input = any(StrategyConfig._is_paper_or_replay(inp) for inp in self.inputs)
+        self._signal_writes = SignalWrites(config.name)
         self._health_monitor = StrategyHealthMonitor(self)
         self._system_router = SystemMessageRouter(self)
 
@@ -652,6 +654,9 @@ class BaseStrategy(ABC):
         would make an intentional stop look like a crash. Any exception
         the dying task raises during an intentional stop is suppressed.
 
+        A signal write that is still cleaning up gets a short moment and is then
+        left behind, so a dead database connection can't hold up the stop.
+
         The ZMQ context is always destroyed with ``linger=0`` in a ``finally``
         block so an unwrapped socket or cancellation during shutdown cannot
         leak the context or block the event loop.
@@ -672,6 +677,7 @@ class BaseStrategy(ABC):
                 self.publisher.setsockopt(zmq.LINGER, 0)
                 await _close_resource_async(self.publisher)
                 self.publisher = None
+            await self._signal_writes.settle()
         finally:
             self._release_zmq_context()
 
@@ -1437,7 +1443,8 @@ class BaseStrategy(ABC):
         resolves (PAPER legs use their ``source_exchange``), so the warmed bars
         match the live synthesized plane. ``complete=True`` restricts the read
         to final bars, so the latest-``count`` contract stays exact even on
-        deployments persisting provisional intermediate rows.
+        deployments persisting provisional intermediate rows. The read names no
+        point in time, because PostgreSQL would then read every timeframe.
 
         Args:
             repo: Repository handle.
@@ -1459,7 +1466,7 @@ class BaseStrategy(ABC):
             start=None,
             end=None,
             exchange=exchange,
-            as_of=datetime.now(UTC),
+            as_of=None,
             limit=count,
             order="desc",
             complete=True,
@@ -1678,6 +1685,7 @@ class BaseStrategy(ABC):
         A live target other than flat is stored before it is published, because
         the stored row is the proof that a fill belongs to this strategy. A flat
         target goes out first, so that a failed or hung write never blocks an exit.
+        A write that runs out of time counts as failed, so the bus loop goes on.
 
         Args:
             signal: The signal to emit.
@@ -1706,7 +1714,7 @@ class BaseStrategy(ABC):
 
         Raises:
             ValueError: If signal instrument is not in configured outputs.
-            RuntimeError: If a live target other than flat could not be stored.
+            RuntimeError: If a live target other than flat was not stored in time.
         """
         if signal.timestamp is None:
             ts = self._last_data_ts or time.time()
@@ -1768,16 +1776,17 @@ class BaseStrategy(ABC):
         )
 
     async def _store_signal(self, signal: StrategySignal, envelope: SignalData) -> str:
-        """Persist a signal under the identity of its envelope.
+        """Persist a signal under the identity of its envelope, within a time limit.
 
         Args:
             signal: The signal to store.
             envelope: The envelope that carries its identity and provenance.
 
         Returns:
-            The stored public ID, or an empty string when the write failed.
+            The stored public ID, or an empty string when the write failed or
+            ran out of time.
         """
-        return await signal_service.store_signal(
+        write = signal_service.store_signal(
             signal,
             exchange=self.exchange,
             strategy_name=self.name,
@@ -1791,6 +1800,7 @@ class BaseStrategy(ABC):
             operator_public_id=self.config.operator_public_id or None,
             paired_group_id=envelope.paired_group_id,
         )
+        return await self._signal_writes.run(write, envelope.public_id)
 
     async def _heartbeat_loop(self) -> None:
         """Background loop for emitting strategy heartbeats."""

@@ -50,11 +50,13 @@ from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
+from snapper.core.live_wallet_risk import WalletUnreadableOrder
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -1135,10 +1137,17 @@ async def _observe_competing_exit(repo: SQLAlchemyRepository, event: str) -> Non
             "partial": WalletOrderTerms("BTC-USD", "sell", "market", lot / 2, None, None),
         }[event]
         orders = (WalletVenueOrder(None, terms, Decimal(0), "external"),)
+    unreadable = WalletUnreadableOrder("external", "attached order", "BTC-USD")
+    evidence = WalletEvidence(
+        {"BTC": available},
+        {},
+        orders,
+        unreadable_orders=(unreadable,) if event == "unreadable" else (),
+    )
     async with repo.live_wallet_writer(_WALLET) as session:
         store = await LiveWalletStore.open(session, _WALLET)
         now = datetime.now(UTC)
-        snapshot = WalletSnapshot(now, ACCOUNT_A, WalletEvidence({"BTC": available}, {}, orders))
+        snapshot = WalletSnapshot(now, ACCOUNT_A, evidence)
         store.record_snapshot(now, snapshot)
         if event == "reserved":
             sibling = WalletOrderTerms(_INSTRUMENT, "sell", "market", lot, None, None)
@@ -1146,28 +1155,38 @@ async def _observe_competing_exit(repo: SQLAlchemyRepository, event: str) -> Non
         await session.commit()
 
 
-@pytest.mark.parametrize("event", ["reserved", "open", "spend"])
+@pytest.mark.parametrize(
+    ("event", "reason"),
+    [
+        ("reserved", LIVE_WALLET_EXIT_NOT_COVERED),
+        ("open", LIVE_WALLET_EXIT_NOT_COVERED),
+        ("spend", LIVE_WALLET_EXIT_NOT_COVERED),
+        ("unreadable", LIVE_WALLET_EXPOSURE_UNVERIFIABLE),
+    ],
+)
 async def test_capped_exit_deducts_competing_claims_before_reserving(
-    live_db: _Config, event: str
+    live_db: _Config, event: str, reason: str
 ) -> None:
     """Do not reserve the same strategy lot twice.
 
     Given: The wallet covers both sales, but only one lot belongs to the strategy.
-    When: A reservation or an open venue order already claims that lot.
-    Then: The capped close is refused before a second sale is inserted.
+    When: A reservation or an open venue order already claims that lot, or an open order of
+        unknown size may claim it.
+    Then: The capped close is refused before a second sale is inserted. Only the refusal for
+        the unknown order may clear up, so a protective exit retries that one.
     """
     trader = await _two_owner_close(live_db)
     await _observe_competing_exit(live_db.repo, event)
     signal = _signal(strength=0, max_close_base_qty=Decimal(str(_QUANTITY)))
     with pytest.raises(CapsViolationError) as refusal:
         await trader._route_signal(signal)
-    assert refusal.value.cap_type == LIVE_WALLET_EXIT_NOT_COVERED
+    assert refusal.value.cap_type == reason
     async with live_db.repo.session() as session:
         assert await session.scalar(select(func.count()).select_from(TradeCommand)) == 2
 
 
 @pytest.mark.parametrize(
-    "event", ["sold", "reserved", "open", "spend", "unrelated", "partial", "none"]
+    "event", ["sold", "reserved", "open", "spend", "unreadable", "unrelated", "partial", "none"]
 )
 @pytest.mark.parametrize("reviewed", [False, True])
 async def test_capped_exit_rechecks_the_reserved_owner_at_send(
@@ -1201,13 +1220,14 @@ async def test_capped_exit_rechecks_the_reserved_owner_at_send(
         client_id, WalletOrderTerms(_INSTRUMENT, "sell", "market", quantity, None, None)
     )
     covered = event in {"unrelated", "partial", "none"}
+    reason = LIVE_WALLET_EXIT_CONTESTED if event == "unreadable" else LIVE_WALLET_EXIT_NOT_COVERED
     async with live_db.repo.live_wallet_writer(_WALLET) as session:
         store = await LiveWalletStore.open(session, _WALLET)
         snapshot = await store.fresh_snapshot()
         if covered:
             await claim_wallet_send(live_db.repo, store, request, snapshot)
         else:
-            with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXIT_NOT_COVERED):
+            with pytest.raises(LiveSubmitRefusalError, match=reason):
                 await claim_wallet_send(live_db.repo, store, request, snapshot)
         await session.commit()
     async with live_db.repo.session() as session:

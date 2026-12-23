@@ -1,5 +1,6 @@
 """Type contracts for durable portfolio reconciliation classification."""
 
+from typing import Final
 from typing import Literal
 
 type RealPortfolioReconciliationMethod = Literal[
@@ -14,3 +15,6 @@ type PortfolioReconciliationMethod = Literal[
     "unclassified",
 ]
 type PortfolioAccountMode = Literal["live", "paper"]
+
+MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED: Final[str] = "margin_ledger_replay_not_implemented"
+"""Stored reason of every evaluation of the margin method, whose check doesn't exist yet."""

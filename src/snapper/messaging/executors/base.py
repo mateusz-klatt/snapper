@@ -116,7 +116,6 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
-from snapper.core.engine_orders import ENGINE_ORDER_IDS
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.execution_route_authority import ExecutionRouteSelection
 from snapper.core.execution_route_authority import client_selection_from_authority
@@ -315,6 +314,31 @@ def _classify_recovery_snapshot(snapshot: ExchangeOrderSnapshot) -> str:
     ):
         return "terminal"
     return "open"
+
+
+def _first_order_row_snapshot(
+    order: OrderRequestData, snapshot: ExchangeOrderSnapshot
+) -> ExchangeOrderSnapshot:
+    """Return what the first ``orders`` row of an adopted order says.
+
+    A snapshot built from the order's fills doesn't know the ordered size, so
+    the request supplies it. The row starts as open even when the venue has
+    already ended the order, because it has no filled quantity yet. The booked
+    fill or the terminal closes it, and until then a restart recovers it.
+
+    Args:
+        order: The original order request.
+        snapshot: The venue snapshot of the adopted order.
+
+    Returns:
+        The snapshot itself, or a copy with the size or the status replaced.
+    """
+    first = snapshot
+    if not snapshot.amount_is_order_size:
+        first = replace(first, amount=order.quantity, amount_decimal=str(order.quantity))
+    if _classify_recovery_snapshot(snapshot) == "terminal":
+        first = replace(first, status=ExchangeOrderStatusEnum.OPEN)
+    return first
 
 
 _EXEC_STREAM_BACKOFF_CAP_S = 60.0
@@ -762,10 +786,19 @@ _ORPHAN_MAX_FRAMES_PER_ORDER = 256
 
 An order that walks the book can fill in many trades before the venue
 acknowledges the submit, and every one of them must be booked, so the
-orphan buffer keeps a list per order. The 5 s TTL bounds it in time; this
+orphan buffer keeps a list per order. The TTL bounds it in time; this
 cap bounds one order's list in count. At the cap the oldest frame is
 dropped, counted and logged: a later cumulative frame still carries its
 quantity, and a last-quantity-only frame is left to reconciliation.
+"""
+
+_ORPHAN_UNANSWERED_SUBMIT_TTL_S = 120.0
+"""How long early frames are kept while a submit has no venue order id yet.
+
+Until the venue answers, or a lookup by client id finds the order, nothing says
+which order such a frame belongs to. A submit can take 30 s to fail and its
+lookups another 62 s. A fill dropped before that is booked from the order
+snapshot later, without its own exec id and without the venue's list of fees.
 """
 
 
@@ -824,25 +857,24 @@ def _exchange_order_request_from_core(
 
 
 def _closes_in_quote_fees(order: OrderRequestData, exchange_name: OrderExchange) -> bool:
-    """Decide whether an engine order should pay its fee in the quote asset.
+    """Decide whether an order should pay its fee in the quote asset.
 
     Kraken charges a spot sell in the sold asset by default. Selling a whole
     position then leaves nothing to pay the fee with, so the close can end
-    short. Kraken treats the flag as a preference, not a guarantee. Manual and
-    plan orders keep the venue default.
+    short. That holds for an order of the engine, of a plan and of the owner
+    alike. Kraken treats the flag as a preference, not a guarantee.
 
     Args:
         order: The order about to be submitted.
         exchange_name: Executor venue.
 
     Returns:
-        True for a Kraken spot sell placed by the trading engine.
+        True for a Kraken spot sell without leverage.
     """
     return (
         exchange_name == ExchangeEnum.KRAKEN
         and order.side == TradeSideEnum.SELL
         and order.leverage is None
-        and order.strategy_id in ENGINE_ORDER_IDS
     )
 
 
@@ -1344,6 +1376,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
         self._pending_kraken_order_ids: dict[str, str] = {}
+        self._unsent_closure_failing_since: dict[str, float] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -4695,6 +4728,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         only the spacing before each read changes. Nothing here is
         allowed to reject on a single ``None``.
 
+        The round right after the submit and one of the recon loop can
+        overlap. Once either has adopted the order, the other stops: a
+        second acceptance would follow the fill, and an older ``None``
+        must not reject the order.
+
         Args:
             order: The original order request.
             pending: The parked pending entry for the order.
@@ -4733,6 +4771,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 not_found_streak = 0
                 continue
+            if pending.exchange_order_id:
+                return True
             if snapshot is not None:
                 logger.warning(
                     f"[{exchange_name}] Order {order.client_order_id} VERIFIED on venue "
@@ -4745,7 +4785,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
-        return False
+        return bool(pending.exchange_order_id)
 
     async def _reject_verified_absent_order(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError | None
@@ -4901,10 +4941,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Adopt an order the venue confirmed exists under our client id.
 
         Shared by the ambiguous-submit verifier and the stale-frame
-        gate: records the venue id on the pending entry, finalizes
-        acceptance, and — for an already-terminal snapshot — drains any
-        buffered orphan fill inline before projecting through the
-        disappeared-order reconciler (full WS fidelity, no background
+        gate: records the venue id on the pending entry, writes the
+        ``orders`` row that only an answered submit writes by itself,
+        finalizes acceptance, and — for an already-terminal snapshot —
+        drains any buffered orphan fill inline before projecting through
+        the disappeared-order reconciler (full WS fidelity, no background
         interleaving).
 
         LIVE snapshots finalize with ``adopted=True`` so the ACCEPTED
@@ -4958,7 +4999,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             snapshot: The venue's order snapshot for the client id.
 
         Returns:
-            False when the snapshot's id or scope cannot bind to the order.
+            False when the snapshot's id or scope cannot bind to the order, or
+            when the fills that are booked for it already can't be read.
         """
         if not self._can_address_snapshot(
             snapshot, order.client_order_id, instrument=order.instrument
@@ -4967,6 +5009,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         pending.submit_ambiguous = False
         pending.exchange_order_id = snapshot.id
+        if pending.db_order_id is None and not await self._bind_adopted_order_row(
+            order, snapshot, pending
+        ):
+            pending.submit_ambiguous = True
+            pending.exchange_order_id = None
+            return False
         is_live = snapshot.status in (
             ExchangeOrderStatusEnum.PENDING,
             ExchangeOrderStatusEnum.PENDING_NEW,
@@ -4981,6 +5029,34 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
         return True
+
+    async def _bind_adopted_order_row(
+        self,
+        order: OrderRequestData,
+        snapshot: ExchangeOrderSnapshot,
+        pending: PendingOrderState,
+    ) -> bool:
+        """Give an adopted order its row, and take over what is booked already.
+
+        A new row starts without fills. A row that existed before can have some,
+        and with watermarks at zero the reconciler would book them a second time.
+
+        Args:
+            order: The original order request.
+            snapshot: The venue's order snapshot for the client id.
+            pending: The pending entry being adopted.
+
+        Returns:
+            False when the fills of an existing row can't be read. The adoption
+            then has to wait for the next lookup.
+        """
+        await self._repair_adopted_order_row(order, snapshot, pending)
+        if pending.published_total_record is None or await self._seed_adoption_watermarks(
+            pending, order.client_order_id, exchange_order_id=snapshot.id
+        ):
+            return True
+        pending.db_order_id = None
+        return False
 
     async def _handle_ambiguous_submit(
         self, order: OrderRequestData, error: AmbiguousOrderSubmitError
@@ -5027,7 +5103,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if await self._verify_ambiguous_submit(order, pending, error):
             return
         await self._record_submit_unknown(order, error, exchange_name)
-        await self._publish_unknown_until_confirmed(order, pending, exchange_name)
+        if not pending.exchange_order_id:
+            await self._publish_unknown_until_confirmed(order, pending, exchange_name)
 
     def _ensure_pending_order(self, order: OrderRequestData) -> PendingOrderState:
         """Return the existing pending state for an order or create it."""
@@ -6545,6 +6622,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 wallet_public_id=self.wallet_public_id,
                 revision="missing" if revision is None else revision.timestamp.isoformat(),
                 client_order_id=issue.client_id,
+                unsent=issue.unsent,
             )
             await publisher.send(LIVE_WALLET_SAFETY_TOPIC, notice, flags=zmq.NOBLOCK)
         except Exception as exc:
@@ -9290,14 +9368,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 pending.published_total_record = filled
                 return
             request = _exchange_order_request_from_core(order, self.wallet_public_id)
-            durable_snapshot = snapshot
-            if not snapshot.amount_is_order_size:
-                durable_snapshot = replace(
-                    snapshot,
-                    amount=order.quantity,
-                    amount_decimal=str(order.quantity),
-                )
-            logged = await self.exchange_client._log_order_to_db(request, durable_snapshot)
+            logged = await self.exchange_client._log_order_to_db(
+                request, _first_order_row_snapshot(order, snapshot)
+            )
             if logged is not None:
                 pending.db_order_id, pending.order_public_id = logged
         except Exception as e:
@@ -10649,24 +10722,31 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Each buffered frame expires on its own arrival time, so a fresh
         frame for an order outlives an older one; every dropped frame is
-        counted in ``orphan_drop_count``.
+        counted in ``orphan_drop_count``. While a submit has no venue
+        order id yet, the longer ``_ORPHAN_UNANSWERED_SUBMIT_TTL_S``
+        applies, because the frames may belong to that order. Once a
+        tracked order has the id, its frames don't expire: they are booked
+        as soon as its row and its acceptance are written, and the
+        heartbeat must not drop them in between.
 
         Called from two sites:
 
-        - The scheduled 60s cleanup task — handles steady-state cases
+        - The heartbeat, every second — handles steady-state cases
           where no new orphans arrive to trigger lazy eviction.
         - The inline insert path in :meth:`_resolve_execution_order` —
           drops stale entries BEFORE adding a new one so the dict
-          stays bounded by the 5s TTL window rather than the 60s
-          cleanup-task period. Without this lazy eviction a sustained
-          stream of unmapped executions plus a hung cleanup task would
-          let ``orphaned_executions`` grow unbounded.
+          stays bounded by the TTL window even when the heartbeat
+          hangs. Without this lazy eviction a sustained stream of
+          unmapped executions would let ``orphaned_executions`` grow
+          unbounded.
         """
         now = time.monotonic()
+        tracked = {entry.exchange_order_id for entry in self.pending_orders.values()}
+        ttl_s = self.orphan_ttl_seconds if all(tracked) else _ORPHAN_UNANSWERED_SUBMIT_TTL_S
         dropped = 0
-        for key in list(self.orphaned_executions):
+        for key in self.orphaned_executions.keys() - tracked:
             frames = self.orphaned_executions[key]
-            fresh = [entry for entry in frames if now - entry[1] <= self.orphan_ttl_seconds]
+            fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)
             if fresh:
                 self.orphaned_executions[key] = fresh

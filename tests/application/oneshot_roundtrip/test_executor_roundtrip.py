@@ -27,6 +27,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSpotTotals
 from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.data.models import KNOWN_TO_MAX
@@ -92,7 +93,7 @@ class _Venue:
         self.balances = {"BTC": Decimal(0)}
         monkeypatch.setattr(self.client, "create_order", self.create)
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
-        monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
+        monkeypatch.setattr(self.client, "read_wallet_working_orders", self.working_orders)
         monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
         monkeypatch.setattr(self.client, "read_wallet_margin_sizes", AsyncMock(return_value={}))
         monkeypatch.setattr(
@@ -103,24 +104,26 @@ class _Venue:
         )
         monkeypatch.setattr(self.client, "get_order", self.get_order)
 
-    async def open_orders(self) -> tuple[WalletVenueOrder, ...]:
+    async def working_orders(self) -> WalletWorkingOrders:
         """Return the mocked Kraken account's current working identities and quantities."""
-        return tuple(
-            WalletVenueOrder(
-                order.client_order_id,
-                WalletOrderTerms(
-                    order.symbol,
-                    order.side.value,
-                    order.type.value,
-                    Decimal(str(order.amount)),
-                    None if order.price is None else Decimal(str(order.price)),
-                    None,
-                ),
-                Decimal(str(order.filled)),
-                order.id,
+        return WalletWorkingOrders(
+            tuple(
+                WalletVenueOrder(
+                    order.client_order_id,
+                    WalletOrderTerms(
+                        order.symbol,
+                        order.side.value,
+                        order.type.value,
+                        Decimal(str(order.amount)),
+                        None if order.price is None else Decimal(str(order.price)),
+                        None,
+                    ),
+                    Decimal(str(order.filled)),
+                    order.id,
+                )
+                for order in self.orders
+                if order.status == ExchangeOrderStatusEnum.OPEN
             )
-            for order in self.orders
-            if order.status == ExchangeOrderStatusEnum.OPEN
         )
 
     async def spot_totals(self) -> WalletSpotTotals:

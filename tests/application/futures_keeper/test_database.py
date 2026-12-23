@@ -1,0 +1,318 @@
+"""Verify the database side of the futures target keeper on a real SQLite file."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from collections.abc import Awaitable
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from snapper.application.futures_keeper import database
+from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import read_target
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonValue
+from snapper.core.live_order_risk import LIVE_TRADING_MODE
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import TradeSideEnum
+from snapper.data.models import Signal
+from snapper.data.models import Symbol
+from snapper.data.repository import SQLAlchemyRepository
+from tests.application.futures_keeper.fakes import BTC
+from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOT
+from tests.application.futures_keeper.fakes import MIDNIGHT
+from tests.application.futures_keeper.fakes import TARGET
+from tests.application.futures_keeper.fakes import FakeSettings
+from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import scope_of
+
+BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
+SESSION = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+
+
+@pytest.fixture
+async def repository(tmp_path: Path) -> AsyncIterator[SQLAlchemyRepository]:
+    """Provide an empty database whose stop is released."""
+    opened = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'tables.db').as_posix()}")
+    await opened.create_all()
+    try:
+        yield opened
+    finally:
+        await opened.engine.dispose()
+
+
+@pytest.fixture
+def settings() -> FakeSettings:
+    """Provide settings with live trading enabled."""
+    service = FakeSettings()
+    service.values[LIVE_TRADING_MODE] = "enabled"
+    return service
+
+
+@pytest.fixture
+def tables(repository: SQLAlchemyRepository, settings: FakeSettings) -> KeeperTables:
+    """Provide the object under test."""
+    return KeeperTables(repository, settings)
+
+
+def _target() -> KeeperTarget:
+    """Return the target for ETH that all tests of the loop use."""
+    target = read_target({ETH: TARGET}, scope_of())
+    assert target is not None
+    return target
+
+
+async def _market(repository: SQLAlchemyRepository, contract: str = ETH) -> tuple[str, str]:
+    """Create a contract on paper and at Kraken, and return the IDs of both instruments."""
+    symbol = Symbol(
+        native_symbol=contract,
+        base=contract[:3],
+        quote="USD",
+        created_at=MIDNIGHT,
+        timestamp=MIDNIGHT,
+        session_id=SESSION,
+        sequence_id=1,
+    )
+    async with repository.session() as session:
+        session.add(symbol)
+        await session.commit()
+    _, paper = await repository.ensure_instrument(
+        symbol.public_id, ExchangeEnum.PAPER, SESSION, 2, MIDNIGHT
+    )
+    _, kraken = await repository.ensure_instrument(
+        symbol.public_id, ExchangeEnum.KRAKEN_FUTURES, SESSION, 3, MIDNIGHT
+    )
+    return paper, kraken
+
+
+def _signal(
+    instrument: str,
+    clock: str,
+    side: TradeSideEnum = SELL,
+    strength: float = 1.0,
+    strategy: str = "example",
+) -> Signal:
+    """Return a signal whose reason is its time."""
+    fired_at = at(clock)
+    return Signal(
+        instrument_public_id=instrument,
+        wallet_public_id=scope_of().wallet_public_id,
+        fired_at=fired_at,
+        timestamp=fired_at,
+        side=side.value,
+        strength=strength,
+        reason=clock,
+        strategy_name=strategy,
+        session_id=SESSION,
+        sequence_id=4,
+    )
+
+
+async def _store(repository: SQLAlchemyRepository, *signals: Signal) -> None:
+    """Store signals."""
+    async with repository.session() as session:
+        session.add_all(signals)
+        await session.commit()
+
+
+async def test_instructions_come_from_the_database(
+    tables: KeeperTables, settings: FakeSettings
+) -> None:
+    """Read the three settings as they are, without the cache.
+
+    Given: A switch, targets and a request in the database, and a platform that is ready.
+    When: The instructions are read.
+    Then: They have the raw values, and nothing speaks against a live order.
+    """
+    settings.values |= {
+        FUTURES_KEEPER_SWITCH: "on",
+        FUTURES_KEEPER_TARGETS: {ETH: TARGET},
+        FUTURES_KEEPER_REQUEST: {"side": "buy"},
+    }
+    expected = KeeperInstructions("on", {ETH: TARGET}, {"side": "buy"}, None)
+    assert await tables.read_instructions() == expected
+
+
+async def test_empty_database_switches_nothing_on(
+    tables: KeeperTables, settings: FakeSettings
+) -> None:
+    """Do nothing in an installation that has never heard of the keeper.
+
+    Given: No setting at all.
+    When: The instructions are read.
+    Then: The switch is off, and live trading isn't enabled either.
+    """
+    settings.values.clear()
+    expected = KeeperInstructions("off", None, None, "live trading is not enabled")
+    assert await tables.read_instructions() == expected
+
+
+@pytest.mark.parametrize("mode", ["halted", "reduce_only", "ENABLED", True, None])
+async def test_other_trading_modes_are_an_obstacle(
+    tables: KeeperTables, settings: FakeSettings, mode: JsonValue
+) -> None:
+    """Open live positions only in the mode ``enabled``.
+
+    Given: Another trading mode, a wrong value or none.
+    When: The instructions are read.
+    Then: They name the obstacle.
+    """
+    settings.values[LIVE_TRADING_MODE] = mode
+    assert (await tables.read_instructions()).obstacle == "live trading is not enabled"
+
+
+async def test_stop_is_an_obstacle(tables: KeeperTables, repository: SQLAlchemyRepository) -> None:
+    """Open nothing while the stop is set.
+
+    Given: Live trading is enabled, and then somebody sets the stop.
+    When: The instructions are read.
+    Then: They name the stop.
+    """
+    async with repository.session() as session:
+        await latch_live_halt(session, "a test", LiveHaltActor("operator", "test", "cli"))
+        await session.commit()
+    assert (await tables.read_instructions()).obstacle == "the stop is set"
+
+
+async def test_newest_signal_of_the_strategy_counts(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Follow the newest signal that the strategy had given at the time of the look.
+
+    Given: Two signals of the strategy on one day.
+    When: The wish is read before the first, at both, and after the second.
+    Then: It is the newest one of that moment, with its side, time and reason.
+    """
+    paper, _ = await _market(repository)
+    await _store(repository, _signal(paper, "9:02", SELL))
+    await _store(repository, _signal(paper, "9:40", BUY))
+    first = KeeperWish(SELL, at("9:02"), "9:02")
+    second = KeeperWish(BUY, at("9:40"), "9:40")
+    wishes = {"9:01:59": None, "9:02": first, "9:39:59": first, "9:40": second, "14:00": second}
+    for clock, wish in wishes.items():
+        assert await tables.read_wish(_target(), at(clock)) == wish
+
+
+@pytest.mark.parametrize("strength", [0.0, -1.0])
+async def test_signal_without_strength_wants_no_position(
+    tables: KeeperTables, repository: SQLAlchemyRepository, strength: float
+) -> None:
+    """Close the position when the strategy leaves its own.
+
+    Given: An entry of the strategy and then its exit, which has a side but no strength.
+    When: The wish is read.
+    Then: It is no position, although the exit is a buy.
+    """
+    paper, _ = await _market(repository)
+    await _store(repository, _signal(paper, "9:02", SELL))
+    await _store(repository, _signal(paper, "11:30", BUY, strength))
+    wish = await tables.read_wish(_target(), at("11:31"))
+    assert wish == KeeperWish(None, at("11:30"), "11:30")
+
+
+async def test_foreign_signals_are_not_heard(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Follow exactly one strategy in exactly one contract, on paper.
+
+    Given: Signals of another strategy, for another contract, from a real venue, and from
+        before the opening time, but none of the strategy itself.
+    When: The wish is read.
+    Then: There is none.
+    """
+    paper, kraken = await _market(repository)
+    other, _ = await _market(repository, BTC)
+    await _store(repository, _signal(paper, "9:10", strategy="another"))
+    await _store(repository, _signal(paper, "8:59:59"))
+    await _store(repository, _signal(other, "9:10"))
+    await _store(repository, _signal(kraken, "9:10"))
+    assert await tables.read_wish(_target(), at("9:20")) is None
+    await _store(repository, _signal(paper, "9:00"))
+    wish = await tables.read_wish(_target(), at("9:20"))
+    assert wish is not None
+    assert wish.reason == "9:00"
+
+
+async def test_records_are_stored_once(tables: KeeperTables) -> None:
+    """Tell a new record from one that is known.
+
+    Given: The first record of a round.
+    When: It is saved twice and loaded.
+    Then: Only the first time it is new, and only its own mode has it.
+    """
+    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 0, "open", 1)
+    record = KeeperRecord(order, SENT, BUY, LOT, at("9:03"), ends_at=at("15:00"))
+    assert await tables.save([record]) == 1
+    assert await tables.save([record]) == 0
+    assert await tables.load("live") == {scope_of(): [record]}
+    assert await tables.load("dry_run") == {}
+
+
+async def test_keeper_can_only_turn_itself_off(
+    tables: KeeperTables, settings: FakeSettings
+) -> None:
+    """Set the switch to off and say who did it.
+
+    Given: A keeper that is on.
+    When: It turns itself off.
+    Then: The setting is off, and its writer is the keeper.
+    """
+    settings.values[FUTURES_KEEPER_SWITCH] = "on"
+    await tables.turn_off()
+    assert (await tables.read_instructions()).switch == "off"
+    assert settings.writers == {FUTURES_KEEPER_SWITCH: "futures_keeper"}
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda tables: tables.read_instructions(),
+        lambda tables: tables.read_wish(_target(), at("9:20")),
+        lambda tables: tables.load("live"),
+        lambda tables: tables.save([]),
+        lambda tables: tables.turn_off(),
+    ],
+    ids=["read_instructions", "read_wish", "load", "save", "turn_off"],
+)
+async def test_hanging_database_costs_little_time(
+    tables: KeeperTables,
+    repository: SQLAlchemyRepository,
+    settings: FakeSettings,
+    monkeypatch: pytest.MonkeyPatch,
+    call: Callable[[KeeperTables], Awaitable[object]],
+) -> None:
+    """Give up on a database that doesn't answer.
+
+    The loop has to go on, because it may have a position to close.
+
+    Given: Settings, signals and records that never come.
+    When: Any of the calls is made.
+    Then: It ends with a TimeoutError after its patience.
+    """
+
+    async def hang(*_: object, **__: object) -> None:
+        """Wait for ever."""
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(database, "DATABASE_PATIENCE", 0.05)
+    monkeypatch.setattr(database, "load_records", hang)
+    monkeypatch.setattr(database, "store_records", hang)
+    monkeypatch.setattr(repository, "get_signals", hang)
+    monkeypatch.setattr(settings, "get_setting_fresh", hang)
+    monkeypatch.setattr(settings, "update_setting", hang)
+    async with asyncio.timeout(5) as patience:
+        with pytest.raises(TimeoutError):
+            await call(tables)
+    assert not patience.expired()

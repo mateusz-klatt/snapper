@@ -415,6 +415,19 @@ class BootstrapSettingsLoader(BaseSettings):
             )
         return self
 
+    def venue_fee_bps(self, venue: str | None) -> float:
+        """Pick the simulated fee of one venue, for paper trades and backtests.
+
+        Args:
+            venue: Exchange that the simulated fill stands for, or None if
+                unknown.
+
+        Returns:
+            Fee in basis points, exactly as configured.
+        """
+        futures = venue == ExchangeEnum.KRAKEN_FUTURES
+        return self.paper_futures_fee_bps if futures else self.paper_fee_bps
+
     def paper_fee_rate(self, venue: str | None) -> float:
         """Convert the paper fee of one venue from basis points.
 
@@ -425,8 +438,7 @@ class BootstrapSettingsLoader(BaseSettings):
         Returns:
             Fraction of filled notional charged on each paper trade.
         """
-        futures = venue == ExchangeEnum.KRAKEN_FUTURES
-        return (self.paper_futures_fee_bps if futures else self.paper_fee_bps) / 10_000.0
+        return self.venue_fee_bps(venue) / 10_000.0
 
     @property
     def requires_explicit_secrets(self) -> bool:

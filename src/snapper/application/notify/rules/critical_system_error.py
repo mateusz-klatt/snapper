@@ -11,10 +11,14 @@ from loguru import logger
 
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import RECOVERED_CODE_META_KEY
+from snapper.core.degraded_codes import RECOVERED_REASON_META_KEY
+from snapper.core.degraded_codes import RECOVERY_REPORTED_CODES
 from snapper.core.degraded_codes import UNPROTECTED_POSITION_CODES
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -49,6 +53,11 @@ A closed episode may page again sooner than the 24 h reminder, but never
 within an hour of the previous page, so oscillation cannot page more often
 than the former hourly cap."""
 
+_RECOVERY_LOOKBACK_SECONDS = 7 * 86400
+"""How far back a recovery looks for the page it answers. While a problem lasts,
+a page repeats every 24 hours, so only a component that sent nothing at all in
+the meantime can have an older one."""
+
 DEFAULT_EXIT_UNSETTLED_REMINDER_SECONDS: Final[float] = 900.0
 """Spacing between pages while a live exit stays unsettled."""
 
@@ -56,6 +65,11 @@ _EXIT_UNSETTLED_REMINDER_ENV_VAR: Final[str] = "EXIT_UNSETTLED_REMINDER_SECONDS"
 ENV_VARS: Final[frozenset[str]] = frozenset({_EXIT_UNSETTLED_REMINDER_ENV_VAR})
 
 _DEGRADED_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_CODES_WITH_REASON: Final[frozenset[str]] = frozenset(
+    {DEGRADED_CANDLES_BEHIND, DEGRADED_MISSING_CLOSED_CANDLE}
+)
+"""Codes whose alert text also shows the reported reason."""
+
 _PERMISSION_FOR_FAN_OUT = "read:system_status"
 
 type InstanceKey = tuple[str, str]
@@ -85,26 +99,68 @@ def _resolve_reminder(env_value: str | None) -> timedelta:
     return timedelta(seconds=parsed)
 
 
-def _degraded_code(meta: JsonObject | None) -> str:
-    """Read the component's stable degradation code.
+def _reported_code(meta: JsonObject | None, key: str) -> str:
+    """Read a stable degradation code.
 
     Args:
         meta: Heartbeat metadata.
+        key: Entry that holds the code.
 
     Returns:
         The code, or an empty string when absent or malformed.
     """
-    code = (meta or {}).get(DEGRADED_CODE_META_KEY)
+    code = (meta or {}).get(key)
     if isinstance(code, str) and _DEGRADED_CODE_PATTERN.fullmatch(code):
         return code
     return ""
 
 
 def _degraded_label(name: str, code: str, reason: JsonValue) -> str:
-    """Include the missed window in the existing localized instance label."""
-    if code == DEGRADED_MISSING_CLOSED_CANDLE and isinstance(reason, str) and reason:
+    """Include the code, and the reason where it helps, in the localized instance label."""
+    if code in _CODES_WITH_REASON and isinstance(reason, str) and reason:
         return f"{name} ({code}: {reason})"
     return f"{name} ({code})" if code else name
+
+
+def _page_key(state_key: EpisodeKey) -> str:
+    """Return the dedup key that all pages of an episode share."""
+    component, name, code = state_key
+    return f"sys_error#{component}.{name}.{code}" if code else f"sys_error.{component}.{name}"
+
+
+def _recovery_key(state_key: EpisodeKey) -> str:
+    """Return the dedup key of the message that an episode is over."""
+    return f"sys_recovered#{'.'.join(state_key)}"
+
+
+async def _unanswered_page_at(
+    repo: Repository, user_public_id: str, state_key: EpisodeKey, since: datetime
+) -> datetime | None:
+    """Return when a user was last paged, unless a recovery message followed.
+
+    Args:
+        repo: Repository for the ``alert_events`` lookups.
+        user_public_id: Recipient being checked.
+        state_key: ``(component, name, code)`` identity of the episode.
+        since: Oldest page to consider.
+
+    Returns:
+        Time of the newest page, or ``None`` without a page or when the user has
+        already been told that the problem is over.
+    """
+    pages = await repo.list_alert_events_with_dedup_key(
+        user_public_id=user_public_id, dedup_key=_page_key(state_key), since=since
+    )
+    if not pages:
+        return None
+    paged_at = max(page["timestamp"] for page in pages)
+    answered = await check_dedup_since(
+        repo=repo,
+        user_public_id=user_public_id,
+        dedup_key=_recovery_key(state_key),
+        since=paged_at,
+    )
+    return None if answered else paged_at
 
 
 class CriticalSystemErrorRule(AlertRule):
@@ -137,6 +193,12 @@ class CriticalSystemErrorRule(AlertRule):
     ``EXIT_UNSETTLED_REMINDER_SECONDS`` (15 minutes) for as long as it lasts,
     and that spacing also replaces its hourly floor after a recovery.
 
+    For a code in ``RECOVERY_REPORTED_CODES`` a HEALTHY heartbeat can name the
+    code as recovered. Everybody whose last page for it has no answer yet then
+    gets one message, and the episode closes at once. Both are read from
+    ``alert_events``, so a restart neither loses nor repeats the message, and
+    after it a new problem has to wait for the hourly floor only.
+
     ``is_safety_critical`` is decided per alert: codes in
     ``UNPROTECTED_POSITION_CODES`` mean a live position may have no working
     stop or exit, so they also page during quiet hours. The class attribute
@@ -161,6 +223,7 @@ class CriticalSystemErrorRule(AlertRule):
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
+        self._settled: set[EpisodeKey] = set()
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
         """Reset the rolling window and close paged episodes on HEALTHY.
@@ -238,6 +301,95 @@ class CriticalSystemErrorRule(AlertRule):
         closed_at = self._episode_closed_at.get(state_key)
         return last_fired is not None and closed_at is not None and closed_at > last_fired
 
+    async def _holds_back(
+        self, repo: Repository, user_public_id: str, state_key: EpisodeKey, now: datetime
+    ) -> bool:
+        """Return whether an earlier page to this user suppresses a new one.
+
+        A page that a recovery message answered holds back a new one for the
+        hourly floor only, also when a restart has lost the close in memory.
+
+        Args:
+            repo: Repository for the ``alert_events`` lookups.
+            user_public_id: Recipient being checked.
+            state_key: ``(component, name, code)`` identity of the episode.
+            now: Timestamp of the heartbeat that opened the gate.
+
+        Returns:
+            True when the user must not be paged now.
+        """
+        since = self._episode_since(state_key, now)
+        if state_key[2] in RECOVERY_REPORTED_CODES:
+            if await _unanswered_page_at(repo, user_public_id, state_key, since) is not None:
+                return True
+            since = max(since, now - self._reopen_floor(state_key))
+        return await check_dedup_since(
+            repo=repo,
+            user_public_id=user_public_id,
+            dedup_key=_page_key(state_key),
+            since=since,
+        )
+
+    async def _recovery_rows(
+        self, topic: str, data: HeartbeatData, repo: Repository, now: datetime
+    ) -> list[AlertEventInsertRow]:
+        """Return one message per user who was paged for a problem that is over.
+
+        The check stops once nobody is left to tell, until the code is reported
+        again. It doesn't stop right after the messages, so a message that
+        couldn't be stored is built again at the next heartbeat.
+
+        Args:
+            topic: Heartbeat topic, already checked by :meth:`evaluate`.
+            data: The HEALTHY heartbeat.
+            repo: Repository for the fan-out and the ``alert_events`` lookups.
+            now: Entry-boundary timestamp threaded from the sidecar.
+
+        Returns:
+            The messages; empty when the heartbeat reports no recovery or
+            everybody has been told.
+        """
+        code = _reported_code(data.meta, RECOVERED_CODE_META_KEY)
+        component, name = topic.split(".", 3)[2:]
+        state_key = (component, name, code)
+        if code not in RECOVERY_REPORTED_CODES or state_key in self._settled:
+            return []
+        if not self._episode_closed(state_key):
+            self._episode_closed_at[state_key] = now
+        since = now - timedelta(seconds=_RECOVERY_LOOKBACK_SECONDS)
+        reason = data.meta.get(RECOVERED_REASON_META_KEY)
+        rows: list[AlertEventInsertRow] = []
+        for user_public_id in await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT):
+            if await _unanswered_page_at(repo, user_public_id, state_key, since) is None:
+                continue
+            rows.append(
+                AlertEventInsertRow(
+                    user_public_id=user_public_id,
+                    operator_public_id=None,
+                    wallet_public_id=None,
+                    alert_type=self.alert_type,
+                    priority=self.priority,
+                    is_safety_critical=False,
+                    title=f"System recovered: {component}",
+                    body=f"{component}/{name} has recovered: {reason or code}",
+                    payload={
+                        "deep_link_path": "/system",
+                        "component": component,
+                        "name": name,
+                        "status": data.status,
+                        "recovered_code": code,
+                        "recovered_reason": reason,
+                        "body_suppressed": False,
+                    },
+                    dedup_key=_recovery_key(state_key),
+                    thread_key=f"{self.thread_key_prefix}.{component}.{name}",
+                    source_topic=topic,
+                )
+            )
+        if not rows:
+            self._settled.add(state_key)
+        return rows
+
     async def evaluate(
         self,
         topic: str,
@@ -257,8 +409,9 @@ class CriticalSystemErrorRule(AlertRule):
         Returns:
             One ``AlertEventInsertRow`` per admin user with
             ``READ_SYSTEM_STATUS`` when the rolling window shows 3
-            consecutive non-HEALTHY heartbeats. Empty list on HEALTHY
-            (window reset), under-threshold counts, topic / payload
+            consecutive non-HEALTHY heartbeats. On HEALTHY (window
+            reset) only the messages of :meth:`_recovery_rows`. Empty
+            list on under-threshold counts, topic / payload
             malformation, empty admin set, or hour-bucket dedup hits.
 
             Both 4-segment (``system.heartbeats.{component}.{name}``)
@@ -283,9 +436,10 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         if data.status == HealthStatusEnum.HEALTHY:
             self._record_healthy((component, name), now)
-            return []
-        code = _degraded_code(data.meta)
+            return await self._recovery_rows(topic, data, repo, now)
+        code = _reported_code(data.meta, DEGRADED_CODE_META_KEY)
         state_key = (component, name, code)
+        self._settled.discard(state_key)
         self._healthy_streak.pop((component, name), None)
         window = self._rolling_window.setdefault((component, name), [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
@@ -303,10 +457,6 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         reason = (data.meta or {}).get(DEGRADED_REASON_META_KEY)
         label = _degraded_label(name, code, reason)
-        dedup_key = (
-            f"sys_error#{component}.{name}.{code}" if code else f"sys_error.{component}.{name}"
-        )
-        since = self._episode_since(state_key, now)
         admin_user_ids = await repo.list_users_with_permission(_PERMISSION_FOR_FAN_OUT)
         if not admin_user_ids:
             logger.info(
@@ -318,12 +468,7 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         rows: list[AlertEventInsertRow] = []
         for admin_user_id in admin_user_ids:
-            if await check_dedup_since(
-                repo=repo,
-                user_public_id=admin_user_id,
-                dedup_key=dedup_key,
-                since=since,
-            ):
+            if await self._holds_back(repo, admin_user_id, state_key, now):
                 continue
             body_args: list[JsonValue] = [
                 component,
@@ -357,7 +502,7 @@ class CriticalSystemErrorRule(AlertRule):
                         "body_loc_key": "alerts.body.critical_system_error",
                         "body_loc_args": body_args,
                     },
-                    dedup_key=dedup_key,
+                    dedup_key=_page_key(state_key),
                     thread_key=f"{self.thread_key_prefix}.{component}.{name}",
                     source_topic=topic,
                 )

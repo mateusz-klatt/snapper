@@ -50,6 +50,7 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOP
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_halt_admission
 from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
@@ -95,6 +96,7 @@ from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSpotTotals
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -946,9 +948,8 @@ async def test_order_kraken_ever_named_is_never_closed_by_absence(
             wallet_case.venue.failing = {"Balance"}
         with monkeypatch.context() as patched:
             if seen == "lookup":
-                patched.setattr(
-                    wallet_case.client, "read_wallet_open_orders", AsyncMock(return_value=())
-                )
+                nothing = AsyncMock(return_value=WalletWorkingOrders())
+                patched.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
             await wallet_case.refresh_after(1)
         wallet_case.venue.open.clear()
         wallet_case.venue.closed.clear()
@@ -970,7 +971,8 @@ async def test_order_found_open_by_the_lookup_stays_reserved(
     await wallet_case.observation("0")
     await wallet_case.place(wallet_case.request(0.2))
     client_id = wallet_case.venue.sent().client_order_id
-    monkeypatch.setattr(wallet_case.client, "read_wallet_open_orders", AsyncMock(return_value=()))
+    nothing = AsyncMock(return_value=WalletWorkingOrders())
+    monkeypatch.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
     await wallet_case.refresh_after(1)
     assert await wallet_case.facts(client_id) == {"started"}
 
@@ -1281,6 +1283,74 @@ async def test_order_that_got_too_old_during_the_account_read_is_not_claimed(
     assert newest is not None and newest.account_id is not None
 
 
+async def test_order_without_a_signal_time_is_claimed_at_any_age(wallet_case: WalletCase) -> None:
+    """Apply the dispatch TTL only to an order that says when it was signaled.
+
+    Given: An order without a signal time, and a dispatch TTL that is far too short for the read.
+    When: The order is submitted.
+    Then: It is claimed and sent, as before the age was checked here.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    assert request.signaled_at is None
+    await wallet_case.command(request)
+
+    await replace(wallet_case.gate(), dispatch_ttl_s=1e-9).submit(request)
+
+    wallet_case.venue.create_order.assert_awaited_once()
+
+
+async def _assert_failed_proof_leaves_the_transaction(
+    case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Break one evidence read in the database and use the same transaction afterwards."""
+    await _store_cash_position(case, 0.2)
+
+    async def broken(session: AsyncSession, *_arguments: object) -> None:
+        """Send a statement that the database refuses."""
+        await session.execute(text("SELECT missing FROM no_such_table"))
+
+    read = AsyncMock(side_effect=broken)
+    monkeypatch.setattr(live_halt_admission, "live_position_quantity", read)
+    order = LiveHaltOrder(
+        "kraken",
+        case.credential.wallet_public_id,
+        "sell",
+        0.1,
+        native_instrument=case.request(0.1).symbol,
+    )
+    async with case.primary.session() as session:
+        assert await live_halt_admission.order_verdict(session, order) == "unproven"
+        read.assert_awaited_once()
+        assert await session.scalar(text("SELECT 1")) == 1
+
+
+async def test_failed_proof_leaves_the_transaction_usable(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the caller's transaction usable after an unreadable proof.
+
+    Given: A cash position, and a database error in one of the reads that prove a reduction.
+    When: A sell asks for its verdict.
+    Then: It is unproven, and the next statement of the same transaction still works.
+    """
+    await _assert_failed_proof_leaves_the_transaction(wallet_case, monkeypatch)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_failed_proof_leaves_the_postgresql_transaction_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the caller's transaction usable where one error blocks every later statement.
+
+    Given: The same database error on PostgreSQL.
+    When: A sell asks for its verdict.
+    Then: It is unproven, and the next statement of the same transaction still works.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await _assert_failed_proof_leaves_the_transaction(case, monkeypatch)
+
+
 @pytest.mark.parametrize("with_halt_and_exemption", [False, True])
 async def test_admission_and_send_need_one_connection(
     wallet_case: WalletCase, with_halt_and_exemption: bool
@@ -1351,8 +1421,8 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
 
     Given: A database that fails right after Kraken accepted an order.
     When: Periodic refreshes run during and after the database fault.
-    Then: The caller gets the answer, and retries alert until they store the ID. An answer
-        without an ID stores nothing.
+    Then: The caller gets the answer without an alert. The retry of each refresh alerts
+        until one stores the ID. An answer without an ID stores nothing.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -1375,12 +1445,13 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
     assert placed.id == "O1" and await wallet_case.venue_id(request.client_order_id) is None
     wallet_case.venue.create_order.assert_awaited_once()
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    publisher.send.assert_awaited_once()
-    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
-    await executor._refresh_kraken_wallet_exposure()
-    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    assert publisher.send.await_count == 2
-    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
+    publisher.send.assert_not_awaited()
+    for failures in (1, 2):
+        await executor._refresh_kraken_wallet_exposure()
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+        assert publisher.send.await_count == failures
+        page = publisher.send.await_args.args[1]
+        assert page.client_order_id == request.client_order_id and not page.unsent
     assert await wallet_case.venue_id(request.client_order_id) is None
     monkeypatch.setattr(wallet_case.rival, "live_wallet_writer", writer)
     await executor._refresh_kraken_wallet_exposure()

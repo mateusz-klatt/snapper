@@ -38,8 +38,10 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.data.order_locks import canonical_wallet
+from snapper.data.order_locks import lock_orders
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import current_creates
+from snapper.data.order_resolution_store import reopen_released_guard
 from snapper.data.order_resolution_store import scoped_events
 from snapper.infrastructure.security.encryption import decrypt_if_encrypted
 
@@ -200,14 +202,39 @@ class LiveWalletStore(WalletInventory):
             Whether the order is closed without ever having been claimed, by
             this call or by an earlier one.
         """
-        if not await self._is_reserved_without(client_id, _SENT_FACTS):
-            return False
-        if await self._has_venue_evidence(client_id):
+        if not await self.never_sent(client_id):
             return False
         if not await self.has_closed_fact(client_id):
             self.record_fact(client_id, "closed", {"basis": "never_sent"})
             await self.session.flush()
         return True
+
+    async def never_sent(self, client_id: str) -> bool:
+        """Check that a reservation exists and nothing shows its order at Kraken.
+
+        Only a caller that holds the wallet fence may take this for proof. Without
+        the fence it tells what the ledger says at this moment.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the order is reserved without a send claim or venue evidence.
+        """
+        return await self._is_reserved_without(
+            client_id, _SENT_FACTS
+        ) and not await self._has_venue_evidence(client_id)
+
+    async def venue_order_recorded(self, client_id: str) -> bool:
+        """Check whether :meth:`record_venue_order` has nothing left to store.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the order has its venue ID, or has no reservation that could take one.
+        """
+        return not await self._is_reserved_without(client_id, ("accepted",))
 
     async def _is_reserved_without(self, client_id: str, facts: Sequence[str]) -> bool:
         """Check in one read that a reservation exists and carries none of the facts."""
@@ -268,17 +295,33 @@ class LiveWalletStore(WalletInventory):
     async def record_venue_order(self, client_id: str, exchange_id: str) -> None:
         """Keep the first venue order ID of a reservation, whichever answer showed it.
 
+        A reservation that closed without any ID was closed because the order
+        never got to Kraken. If Kraken shows the order after all, that proof was
+        wrong, so a guard that was released on it closes again in the same
+        transaction. The order lock makes this wait for a proof that still runs,
+        because that proof may have read the wallet before the ID was here.
+
         Args:
             client_id: Client order ID.
             exchange_id: Kraken's transaction ID.
         """
         key = (self.wallet_id, client_id)
         if (
-            await self.session.get(LiveWalletReservation, key) is not None
-            and await self.session.get(LiveWalletReservationFact, (*key, "accepted")) is None
+            await self.session.get(LiveWalletReservation, key) is None
+            or await self.session.get(LiveWalletReservationFact, (*key, "accepted")) is not None
         ):
-            self.record_fact(client_id, "accepted", {"exchange_id": exchange_id})
-            await self.session.flush()
+            return
+        self.record_fact(client_id, "accepted", {"exchange_id": exchange_id})
+        await self.session.flush()
+        if await self.has_closed_fact(client_id):
+            dialect = self.session.get_bind().dialect.name
+            await lock_orders(self.session, dialect, self.wallet_id, [client_id])
+            await reopen_released_guard(
+                self.session,
+                GuardKey(self.wallet_id, _VENUE, client_id),
+                datetime.now(UTC),
+                check_replay=False,
+            )
 
     async def require_resolved_account(self, account_id: str) -> None:
         """Refuse a new account while orders sent to another one are unresolved.

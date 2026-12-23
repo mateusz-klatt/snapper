@@ -1699,12 +1699,25 @@ authoritative, and carries no evidence. For a persisted state, the read surface
 revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
+An account with the method `margin_ledger_replay` has
+`effective_status="unsupported"`, because that check doesn't exist yet. Its raw
+`evaluation_status` stays `error` with the reason
+`margin_ledger_replay_not_implemented`.
 A valid verdict becomes `clock_error` when its evaluation stamp is more than
 five seconds in the future and `stale` after 900 seconds. Only a fresh, fully
 revalidated current `matched` or `mismatched` verdict is authoritative. Stale
 views retain their validated `expected`, `actual`, `difference`, and
 `tolerance` JSON objects and continue to surface an open drift episode; raw
 persisted JSON strings are never exposed.
+
+For Kraken Futures the expected quantity has a second source. The orders of the
+futures target keeper bypass the fill projection, so what its own records say it
+holds is added to `signed_qty`. The instrument then also names this share as
+`keeper_signed_qty`, with the bounds `keeper_lowest_qty` and
+`keeper_highest_qty`. They only differ while the answer to one of the keeper's
+orders is missing. A difference within the bounds makes the account `incomplete`
+instead of `mismatched`, unless another instrument is mismatched. From 15 minutes
+after the planned end of its position on, the keeper's share no longer counts.
 
 ## Portfolio P&L
 
@@ -2828,6 +2841,12 @@ List historical process runs. Requires `read:processes` permission.
 | --------- | ---- | -------- | ----------- |
 | `limit` | int | no | Number of runs to return (default 50) |
 | `name` | string | no | Filter by process name |
+
+A run is `running` until it becomes `succeeded`, `failed` or `cancelled`. If its
+process manager was killed, the next start of any process manager with the same
+`data` directory sets the run to `failed`. `completed_at` is then the time of
+that start. A run stays `running` if nobody can prove that its manager is dead,
+for example because the manager ran on another computer.
 
 **Response (200):**
 
@@ -4391,13 +4410,23 @@ creates a pending run row, and starts a one-shot `BacktestRunnerProcess`.
         "execution_mode": "direct_db",
         "fill_model": "market",
         "slippage_bps": 0.0,
-        "commission_bps": 0.0,
+        "commission_bps": null,
         "target_execution_exchange": null
     }
 }
 ```
 
-**Response:** `BacktestRunResponse` with the created run details.
+`commission_bps` is the fee per fill in basis points, from 0 to 500. If it
+is missing or `null`, the run pays what paper trading charges for the venue
+that fills its orders: `PAPER_FUTURES_FEE_BPS` for `kraken_futures` and
+`PAPER_FEE_BPS` for every other one. That venue is
+`target_execution_exchange`, or `exchange` if the target is `null` or
+`paper`. `0` means no fee. If the venue's fee is above 500 basis points, the
+request fails with 422 and has to name a commission.
+
+**Response:** `BacktestRunResponse` with the created run details. Its
+`commission_bps` is the rate that the run charges, also when the request
+named none.
 
 ### GET /api/backtests
 
@@ -4457,7 +4486,8 @@ state. Requires `manage:backtests`.
 ### POST /api/backtests/{run_id}/rerun
 
 Create a new backtest run with the same configuration as the original.
-Requires `manage:backtests`.
+The new run keeps the original's stored `commission_bps`, even if the fee of
+the venue has changed since. Requires `manage:backtests`.
 
 ### GET /api/backtests/{run_id}/trades
 

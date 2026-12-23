@@ -1,0 +1,203 @@
+"""Store and read the records of the futures target keeper.
+
+The table only grows. A record is identified by its order and its event, so storing one again
+changes nothing. When two processes store the same order at the same time, only one of them
+is told that its record is new, and only that one may send the order.
+"""
+
+from collections.abc import Iterable
+from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
+from datetime import UTC
+from datetime import date
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from typing import Final
+from typing import Protocol
+from typing import TypedDict
+from typing import cast
+
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPurpose
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import read_rounds
+from snapper.core.types import TradeSideEnum
+from snapper.data.models import FuturesKeeperRecord
+
+_CURRENT_DAYS: Final[timedelta] = timedelta(days=2)
+"""How far back a round can have begun that isn't overdue yet, whatever its time zone."""
+
+
+class KeeperRepository(Protocol):
+    """The part of the repository that the store needs."""
+
+    def session(self) -> AbstractAsyncContextManager[AsyncSession]:
+        """Open a session."""
+        ...
+
+    @property
+    def dialect_name(self) -> str:
+        """Return the database dialect name."""
+        ...
+
+
+class _Row(TypedDict):
+    """The columns of one record."""
+
+    client_order_id: str
+    event: str
+    wallet_public_id: str
+    mode: str
+    instrument: str
+    trading_day: date
+    round_number: int
+    purpose: str
+    attempt: int
+    side: str
+    size: str
+    price: str | None
+    fee: str | None
+    reason: str
+    ends_at: datetime | None
+    happened_at: datetime
+    recorded_at: datetime
+
+
+def _to_row(record: KeeperRecord, recorded_at: datetime) -> _Row:
+    """Write a record as columns. Amounts become text, so that they stay exact."""
+    order = record.order
+    return {
+        "client_order_id": order.client_order_id,
+        "event": record.event,
+        "wallet_public_id": order.scope.wallet_public_id,
+        "mode": order.scope.mode,
+        "instrument": order.scope.instrument,
+        "trading_day": order.trading_day,
+        "round_number": order.round_number,
+        "purpose": order.purpose,
+        "attempt": order.attempt,
+        "side": record.side,
+        "size": str(record.size),
+        "price": None if record.price is None else str(record.price),
+        "fee": None if record.fee is None else str(record.fee),
+        "reason": record.reason,
+        "ends_at": record.ends_at,
+        "happened_at": record.happened_at,
+        "recorded_at": recorded_at,
+    }
+
+
+def _to_record(row: FuturesKeeperRecord) -> KeeperRecord:
+    """Read a record from its columns."""
+    scope = KeeperScope(row.wallet_public_id, cast(KeeperMode, row.mode), row.instrument)
+    purpose = cast(KeeperPurpose, row.purpose)
+    return KeeperRecord(
+        order=KeeperOrder(scope, row.trading_day, row.round_number, purpose, row.attempt),
+        event=row.event,
+        side=TradeSideEnum(row.side),
+        size=Decimal(row.size),
+        happened_at=row.happened_at,
+        price=None if row.price is None else Decimal(row.price),
+        fee=None if row.fee is None else Decimal(row.fee),
+        reason=row.reason,
+        ends_at=row.ends_at,
+    )
+
+
+def _by_scope(rows: Iterable[FuturesKeeperRecord]) -> dict[KeeperScope, list[KeeperRecord]]:
+    """Read records from their columns, separate for each wallet, mode and contract."""
+    found: dict[KeeperScope, list[KeeperRecord]] = {}
+    for row in rows:
+        record = _to_record(row)
+        found.setdefault(record.order.scope, []).append(record)
+    return found
+
+
+async def store_records(repository: KeeperRepository, records: Sequence[KeeperRecord]) -> int:
+    """Store the records that are not stored yet, and commit.
+
+    An opening order may leave only after this has returned 1 for its ``sent`` record alone.
+    After an error nobody knows whether the record is stored, so the order must not leave.
+
+    Args:
+        repository: Database of the records.
+        records: Records to store, at least one.
+
+    Returns:
+        How many of them were new.
+    """
+    recorded_at = datetime.now(UTC)
+    insert = pg_insert if repository.dialect_name == "postgresql" else sqlite_insert
+    statement = (
+        insert(FuturesKeeperRecord)
+        .values([_to_row(record, recorded_at) for record in records])
+        .on_conflict_do_nothing(index_elements=["client_order_id", "event"])
+        .returning(FuturesKeeperRecord.event)
+    )
+    async with repository.session() as session:
+        new = (await session.scalars(statement)).all()
+        await session.commit()
+    return len(new)
+
+
+async def load_records(
+    repository: KeeperRepository, mode: KeeperMode
+) -> dict[KeeperScope, list[KeeperRecord]]:
+    """Read everything the keeper has ever recorded in one mode.
+
+    Args:
+        repository: Database of the records.
+        mode: ``live`` or ``dry_run``.
+
+    Returns:
+        The records per wallet and contract, oldest first.
+    """
+    query = (
+        select(FuturesKeeperRecord)
+        .where(FuturesKeeperRecord.mode == mode)
+        .order_by(FuturesKeeperRecord.happened_at)
+    )
+    async with repository.session() as session:
+        rows = (await session.scalars(query)).all()
+    return _by_scope(rows)
+
+
+async def load_current_rounds(
+    session: AsyncSession, wallet_public_id: str, now: datetime
+) -> tuple[KeeperRound, ...]:
+    """Read the live rounds that can explain a position of the wallet.
+
+    The caller brings the session, so that the rounds belong to the same snapshot as
+    everything else that it reads. An overdue round explains nothing any more. Somebody has
+    to hear about its position, even if the loop that should have closed it is dead. That's
+    why older days aren't read at all. A broken record among them can't stop the caller.
+
+    Args:
+        session: Session of the caller.
+        wallet_public_id: Wallet with the futures account, the way the database returns it.
+        now: Current time.
+
+    Returns:
+        The rounds of all contracts that can hold something and are neither over nor overdue.
+    """
+    query = select(FuturesKeeperRecord).where(
+        FuturesKeeperRecord.mode == "live",
+        FuturesKeeperRecord.wallet_public_id == wallet_public_id,
+        FuturesKeeperRecord.trading_day >= (now - _CURRENT_DAYS).date(),
+    )
+    rows = (await session.scalars(query)).all()
+    return tuple(
+        item
+        for records in _by_scope(rows).values()
+        for item in read_rounds(records)
+        if item.possible and not item.is_over and not item.is_overdue(now)
+    )

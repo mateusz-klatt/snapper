@@ -273,8 +273,8 @@ the poll and waits.
 | `credential` | The executor to publish the credential revision that it loaded |
 | `cash-proof` | An attested credential, enough free quote funds, no base position and no margin |
 | `venue-evidence` | A current read of the whole account that finds nothing in the way |
-| `open-order` | Another position, live order or unresolved venue event on the scope to end |
-| `position-unproven` | Exactly one position checkpoint. A pair with earlier live orders gets its first one only after a fill |
+| `open-order` | Another position, live order or unresolved venue event on the scope to end. An order that Kraken refused or never got counts until its reservation is closed and its guard is released |
+| `position-unproven` | Exactly one position checkpoint. The first run on a pair writes it, if every earlier live order there provably ended without a fill |
 | `price-stale` | A newer price, because this one aged while the evidence was read |
 | `checkpoint-behind` | The checkpoint to cover every venue event of the buy |
 
@@ -603,6 +603,11 @@ On a live venue, a target other than flat is stored before it is published,
 because the stored row proves which fills belong to the strategy. If it can't be
 stored, it raises and is not published. A flat target is published first, so a
 failed or hung write never blocks an exit. Paper always publishes first.
+
+A write gets 10 seconds. After that it counts as failed, so the strategy goes on
+with the next bar. Its heartbeat reports `signal_write_hung` until a later signal
+is stored. The row can still reach the database afterwards. Its public ID is
+unique, so it can't appear twice.
 
 ## Built-in Strategies
 

@@ -665,6 +665,8 @@ def _scan_job_violations(
         violations.append(f"{job_name}: workflow-level env reaches the scanner")
     if "env" in job:
         violations.append(f"{job_name}: job-level env reaches the scanner")
+    if "container" in job:
+        violations.append(f"{job_name}: a job container can bring its own env to the scanner")
     violations.extend(_scan_trigger_and_identity_violations(relative_path, document, job_name, job))
     violations.extend(_scan_job_control_violations(relative_path, job_name, job))
     violations.extend(
@@ -1200,6 +1202,28 @@ def test_scan_contract_rejects_conditional_or_soft_failing_scan(
     mutated = original.replace(anchor, f"{insertion}{anchor}", 1)
     assert mutated != original
     assert _scan_contract_violations(_FRONTEND_SCAN_WORKFLOW, mutated) != []
+
+
+@pytest.mark.parametrize("workflow_path", sorted(_SONAR_WORKFLOWS), ids=str)
+def test_scan_contract_rejects_a_container_on_the_scan_job(workflow_path: Path) -> None:
+    """Refuse a job container, because its image and its ``env`` reach the scanner.
+
+    Given: each workflow that runs the scanner, with a container on the scan job whose
+        ``env`` overrides a scanner property,
+    When: the decoded scan contract is checked,
+    Then: the container is the only thing reported.
+    """
+    document = _load_unique_yaml((_REPO_ROOT / workflow_path).read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    scan_jobs = [name for name, job in document["jobs"].items() if _scan_steps(job)]
+    assert len(scan_jobs) == 1
+    document["jobs"][scan_jobs[0]]["container"] = {
+        "image": "node:24",
+        "env": {"SONAR_SCANNER_JSON_PARAMS": '{"sonar.cpd.exclusions":"**/*"}'},
+    }
+    assert _scan_contract_violations(workflow_path, yaml.safe_dump(document)) == [
+        f"{scan_jobs[0]}: a job container can bring its own env to the scanner"
+    ]
 
 
 def test_scan_contract_rejects_altered_android_job_condition() -> None:

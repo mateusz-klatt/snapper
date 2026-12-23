@@ -796,7 +796,8 @@ root `MNQ` (Micro Nasdaq-100 future). A product root needs no quarterly
 action: the strategy reads the two nearest quarterly contracts and uses the
 nearer one until its newest candle lags the next contract by more than
 `macro_stale_after_minutes` (default `10.0`) or it expires (third Friday,
-08:30 in Chicago). A full symbol such as `MNQH7-CME` pins one contract and
+08:30 in Chicago, or the last US trading day before it when that Friday is a
+stock market holiday). A full symbol such as `MNQH7-CME` pins one contract and
 never rolls. The macro section is omitted when the newest candle is too
 old: from before the last session while CME is closed, or from before the
 previous session while it is open. An expired contract therefore never
