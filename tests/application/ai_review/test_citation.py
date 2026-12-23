@@ -13,6 +13,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from typing import Final
+from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
@@ -122,11 +123,38 @@ async def test_unknown_review_id_raises_citation_error(tmp_path: Path) -> None:
     with pytest.raises(AiReviewCitationError, match="not found"):
         await validate_ai_review_citation(
             repo,
-            ai_review_public_id="ghost-review-id",
+            ai_review_public_id=str(uuid7()),
             expected_user_public_id=expected_user_pid,
             expected_wallet_public_id=expected_wallet_pid,
             expected_instrument_public_id=_INSTRUMENT,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cited", ["null", "", "ghost-review-id", "019e1111-1111-7111-8111"])
+async def test_text_that_is_no_uuid_never_reaches_the_database(cited: str) -> None:
+    """PostgreSQL raises on such text, so both validators refuse it before the query.
+
+    Given: A repository that fails the test when it is asked for a review.
+    When: An order and a strategy cite text that is not a UUID7.
+    Then: Both get the ordinary "not found" refusal.
+    """
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    with pytest.raises(AiReviewCitationError, match="not found"):
+        await validate_ai_review_citation(
+            repo,
+            ai_review_public_id=cited,
+            expected_user_public_id=str(uuid7()),
+            expected_wallet_public_id=str(uuid7()),
+            expected_instrument_public_id=_INSTRUMENT,
+        )
+    with pytest.raises(AiReviewCitationError, match="not found"):
+        await validate_ai_review_citation_for_strategy(
+            repo,
+            ai_review_public_id=cited,
+            expected_wallet_public_id=str(uuid7()),
+        )
+    repo.get_ai_review.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -240,6 +240,8 @@ underlying snapshots and the retention window math.
 | `MARKET_DATA_WATCHDOG_INTERVAL_SECONDS` | `60` | Poll cadence for the per-exchange candle-freshness check (floor 5) |
 | `MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS` | `600` | Whole-exchange silence threshold before the `critical_system_error` alert path fires (floor 120) |
 | `MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS` | unset | Per-exchange overrides as `exchange=seconds` CSV; `0` disables one exchange (e.g. `walutomat=1200,kraken_equities=900`) |
+| `MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS` | `180` | Delay of a feed's trade-built candles over which the feed counts as late (floor 120; see [late candles](observability.md#late-candles-of-a-feed-that-still-moves)) |
+| `MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS` | `120` | How long a feed must be late without a break before the `critical_system_error` alert path fires (floor 60) |
 | `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` | `60` | Coordinator-0 M1/M2 cadence, clamped to 30–60 seconds; page limits adapt independently after timeouts within bounds fixed in code (see [trade-integrity monitors](observability.md#trade-integrity-monitors)) |
 | `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` | `60` | Notify-sidecar cadence for scanning current open drift episodes whose owning users lack the lifetime `drift.<episode_public_id>` page; malformed or non-positive values use the default |
 | `EXIT_UNSETTLED_REMINDER_SECONDS` | `900` | Spacing between `critical_system_error` pages while a strategy heartbeat reports `degraded_code: exit_unsettled`; malformed, non-positive or over-24 h values use the default |
@@ -815,6 +817,14 @@ ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
+Right after a placement, Snapper waits at most 5 seconds for the wallet lock to
+store the Kraken order ID. An account reading often holds the lock for longer.
+Then the log says `Kraken ID of order ... is not stored yet`, and the next
+account reading stores the ID first. It waits up to 60 seconds for the lock.
+Only if that fails too, the alert `Kraken order ID could not be stored` goes
+out. There is no alert when the account reading itself has stored the ID in the
+meantime.
+
 An order whose send was never claimed closes without Kraken. The claim commits
 under the wallet fence before anything is sent, so while Snapper holds that
 fence a missing claim proves that the order never left. A closed reservation
@@ -1241,6 +1251,8 @@ MARKET_DATA_WATCHDOG_DISABLED=false
 MARKET_DATA_WATCHDOG_INTERVAL_SECONDS=60
 MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS=600
 # MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS=
+MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS=180
+MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS=120
 
 # Incremental trade-integrity monitors (coordinator instance 0 only)
 TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS=60

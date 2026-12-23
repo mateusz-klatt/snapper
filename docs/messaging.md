@@ -139,8 +139,8 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.executor.{exchange}` | Executor heartbeat for the single-wallet template path (4 segments) |
 | `system.heartbeats.executor.{exchange}.{wallet_short}` | Per-wallet executor heartbeat (5 segments). `wallet_short` is the **last** 12 lowercase hex characters of the wallet UUID (see `snapper.core.wallet_short`) |
 | `system.heartbeats.strategy.{name}` | Strategy heartbeat (e.g. `strategy.rsi_btc_1h`) |
-| `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`) |
-| `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate) |
+| `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`). The API-side market-data watchdog reads the delay of trade-built candles from it |
+| `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate). A feed whose trade-built candles come minutes late gets the same burst with `degraded_code: candles_behind`, and one HEALTHY frame per tick with `recovered_code` while it is on time. An exchange with fresh candles gets one HEALTHY frame per tick, so that a second outage alerts again |
 | `system.heartbeats.trade_integrity.{m1\|m2}` | Incremental trade-integrity monitor status; WARNING bursts report violations or excessive completed-coverage lag |
 | `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline |
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
@@ -168,6 +168,13 @@ strategy received that publisher's heartbeat.
 close observed on each exact live candle input topic. `null` means the input
 has no qualifying observation yet. Provisional candles, replay frames and
 database warm-up bars do not update this value.
+
+`meta.degraded_code` is `signal_write_hung` once the database has not answered
+a signal write within 10 seconds. `meta.degraded_reason` gives the time of the
+first such write. Both clear when a later signal is stored. If the strategy
+also reports a problem of its own, that problem keeps its code and the reason
+names both.
+
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still
@@ -357,6 +364,17 @@ latched episode once, whatever triggered it. No bus event is involved, so a
 lost frame cannot hide a stop. Recipients are the owners of every active live
 wallet and every user with `reset:live_halt`. The identity is
 `live_halt.<episode_id>`.
+
+Once a minute the sidecar also reads the live records of the futures target
+keeper from the `futures_keeper_records` table. If a position may still be open
+15 minutes after it had to be closed, the owners of its wallet and every user
+with `reset:live_halt` get a safety-critical `critical_system_error` alert. The
+alert repeats every 15 minutes until the records show that nothing is left. The
+scan needs only the database, so it works when the keeper itself is down.
+Closing the position by hand on Kraken does not end the alert. The keeper has to
+run again and record the end. The identity is
+`live_wallet_keeper.<client_order_id>.<n>`, where the ID is that of the opening
+order and `n` counts the quarters of an hour since the position had to be closed.
 
 Android provider messages are separate data-only hints containing opaque configuration,
 binding, registration and alert IDs plus a fixed expiry. They do not forward the

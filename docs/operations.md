@@ -319,6 +319,13 @@ at-most-once ZMQ bus:
   in general, so an event that never reached rule evaluation can be missed.
   Portfolio-drift pages additionally have a durable database recovery scan.
 
+A normal restart records the end of every run in `process_runs` as `cancelled`.
+After a kill, the next start of a process manager sets the open runs of the dead
+one to `failed`. It recognizes a dead manager by its lock file in
+`data/process-managers/`, so all containers need the same `./data` directory.
+Don't delete files there while containers run. Otherwise their runs stay
+`running` after a kill.
+
 Android delivery is disabled by default. For a configured backend, inspect
 `snapper android-push-state` before changing the runtime JSON. Activation or global
 disable requires the current `expected_configuration_revision`; removing the file
@@ -1034,6 +1041,18 @@ Two kinds of unsent orders end differently:
 - An order whose stored terms can't be read or proven only gets its reservation
     closed. It is never sent, but its guard also stays until an owner reset.
 
+If the reservation of an unsent order can't be closed, the log says `Cannot
+close unsent Kraken order ...` in each cycle and the order keeps its share of
+the wallet. After more than 10 minutes of this, the wallet owners and the users
+who may reset the live halt get one safety-critical alert for that order:
+`Unsent Kraken order still blocks wallet room`. Check the executor log for the
+order and restart the executor. If the closure still fails, free the order with
+[`live-wallet-release`](cli.md#live-wallet-release). The 10 minutes are counted
+in the executor's memory, so a restart starts them again. An order that was
+claimed for sending never gets this alert. The alert needs a notify container
+of the same release or a newer one. An older one drops the notice with the
+warning `Ignoring malformed live wallet safety page`.
+
 The sweep identifies each order by wallet, exchange, client order ID and
 guard generation. When wallets share a client order ID, the coordinator
 defers an ambiguous notification to the next scoped sweep. A proof that
@@ -1410,6 +1429,11 @@ instance. `exit_unsettled`, a live position whose exit does not complete,
 pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
+`signal_write_hung` means that the database didn't answer within 10 seconds while
+a strategy stored a signal. The strategy goes on, and the code clears when a later
+signal is stored. If the strategy reports a problem of its own at the same time,
+that problem keeps its code and the reason names both.
+
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
 delivered during quiet hours; every other code respects them.
@@ -1588,6 +1612,9 @@ the feed heartbeat:
     than 10 s.
 3. `queue_depth`, `consumer_lag_s` and `consumer_lag_max_s` show the backlog.
     `overflows`, `discards` and `lost_bars` stay at 0 in normal operation.
+4. When `completed_through` stays more than three minutes behind, the market-data
+    watchdog sends an alert, and one message when the feed has caught up; see
+    [observability.md](observability.md#late-candles-of-a-feed-that-still-moves).
 
 Rollback, without a restart: `spot_completion_follows_consumer=false` returns
 the sweep and the flush to the wall clock, and windows to processing-time

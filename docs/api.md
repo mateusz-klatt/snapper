@@ -1699,6 +1699,10 @@ authoritative, and carries no evidence. For a persisted state, the read surface
 revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
+An account with the method `margin_ledger_replay` has
+`effective_status="unsupported"`, because that check doesn't exist yet. Its raw
+`evaluation_status` stays `error` with the reason
+`margin_ledger_replay_not_implemented`.
 A valid verdict becomes `clock_error` when its evaluation stamp is more than
 five seconds in the future and `stale` after 900 seconds. Only a fresh, fully
 revalidated current `matched` or `mismatched` verdict is authoritative. Stale
@@ -2828,6 +2832,12 @@ List historical process runs. Requires `read:processes` permission.
 | --------- | ---- | -------- | ----------- |
 | `limit` | int | no | Number of runs to return (default 50) |
 | `name` | string | no | Filter by process name |
+
+A run is `running` until it becomes `succeeded`, `failed` or `cancelled`. If its
+process manager was killed, the next start of any process manager with the same
+`data` directory sets the run to `failed`. `completed_at` is then the time of
+that start. A run stays `running` if nobody can prove that its manager is dead,
+for example because the manager ran on another computer.
 
 **Response (200):**
 

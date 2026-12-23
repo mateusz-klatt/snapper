@@ -340,6 +340,21 @@ def _pending_reclassification_context(
     return context
 
 
+def _margin_error_context(reason: str) -> PortfolioReconciliationReadContextRow:
+    """Build the stored error of a margin account, which never carries evidence."""
+    context = _unclassified_context()
+    state = _required_state(context)
+    observation = _current_observation(context)
+    state["method"] = "margin_ledger_replay"
+    state["current_evaluation_status"] = "error"
+    state["error"] = reason
+    observation["method"] = "margin_ledger_replay"
+    observation["evaluation_status"] = "error"
+    observation["error"] = reason
+    context["config"] = _method_config("margin_ledger_replay")
+    return context
+
+
 def _assert_corrupt(view: PortfolioReconciliationView) -> None:
     """Assert the evidence-free corruption boundary."""
     assert view.effective_status == "corrupt"
@@ -521,6 +536,59 @@ def test_error_current_status_requires_reason_and_retains_evidence() -> None:
     assert view.effective_status == "error"
     assert view.error == "venue timeout"
     assert view.is_authoritative is False
+
+
+def test_missing_margin_check_is_unsupported_and_keeps_its_stored_reason() -> None:
+    """An account isn't shown as failed only because nobody wrote its check.
+
+    Given: A margin account with the reason that the dispatcher stores for it.
+    When: The view is built.
+    Then: It is unsupported and not authoritative, and the raw status and reason stay.
+    """
+    view = build_portfolio_reconciliation_view(
+        _margin_error_context("margin_ledger_replay_not_implemented"), _NOW
+    )
+
+    assert view.method == "margin_ledger_replay"
+    assert view.effective_status == "unsupported"
+    assert view.is_authoritative is False
+    assert view.evaluation_status == "error"
+    assert view.error == "margin_ledger_replay_not_implemented"
+
+
+def test_any_other_error_stays_an_error() -> None:
+    """Only the missing check of the margin method loses its error status.
+
+    Given: A margin account with another reason, and a futures account with the same one.
+    When: Both views are built.
+    Then: Both are errors.
+    """
+    margin = _margin_error_context("ledger_read_failed")
+    futures = _incomplete_context("error")
+    _required_state(futures)["error"] = "margin_ledger_replay_not_implemented"
+    _current_observation(futures)["error"] = "margin_ledger_replay_not_implemented"
+
+    for context in (margin, futures):
+        assert build_portfolio_reconciliation_view(context, _NOW).effective_status == "error"
+
+
+@pytest.mark.parametrize(
+    ("read_at", "expected"),
+    [(_NOW + timedelta(seconds=901), "stale"), (_NOW - timedelta(seconds=6), "clock_error")],
+)
+def test_missing_margin_check_can_still_be_stale(read_at: datetime, expected: str) -> None:
+    """The age of the verdict still counts for a check that doesn't exist.
+
+    Given: The stored reason of the missing margin check.
+    When: The view is read too long after it, or before it.
+    Then: The view says so, as for every other verdict.
+
+    Args:
+        read_at: Instant of the read.
+        expected: Status that the age leads to.
+    """
+    context = _margin_error_context("margin_ledger_replay_not_implemented")
+    assert build_portfolio_reconciliation_view(context, read_at).effective_status == expected
 
 
 def test_no_state_is_well_defined_incomplete_truth() -> None:

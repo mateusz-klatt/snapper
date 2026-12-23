@@ -1420,8 +1420,8 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
 
     Given: A database that fails right after Kraken accepted an order.
     When: Periodic refreshes run during and after the database fault.
-    Then: The caller gets the answer, and retries alert until they store the ID. An answer
-        without an ID stores nothing.
+    Then: The caller gets the answer without an alert. The retry of each refresh alerts
+        until one stores the ID. An answer without an ID stores nothing.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -1444,12 +1444,13 @@ async def test_unstored_venue_id_does_not_fail_the_placement(
     assert placed.id == "O1" and await wallet_case.venue_id(request.client_order_id) is None
     wallet_case.venue.create_order.assert_awaited_once()
     await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    publisher.send.assert_awaited_once()
-    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
-    await executor._refresh_kraken_wallet_exposure()
-    await asyncio.gather(*executor._portfolio_drift_notification_tasks)
-    assert publisher.send.await_count == 2
-    assert publisher.send.await_args.args[1].client_order_id == request.client_order_id
+    publisher.send.assert_not_awaited()
+    for failures in (1, 2):
+        await executor._refresh_kraken_wallet_exposure()
+        await asyncio.gather(*executor._portfolio_drift_notification_tasks)
+        assert publisher.send.await_count == failures
+        page = publisher.send.await_args.args[1]
+        assert page.client_order_id == request.client_order_id and not page.unsent
     assert await wallet_case.venue_id(request.client_order_id) is None
     monkeypatch.setattr(wallet_case.rival, "live_wallet_writer", writer)
     await executor._refresh_kraken_wallet_exposure()

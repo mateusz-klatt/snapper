@@ -28,6 +28,9 @@ from snapper.application.portfolio.reconciliation_invariants import (
 from snapper.application.portfolio.reconciliation_invariants import (
     validate_portfolio_reconciliation_spot_anchor_lineage,
 )
+from snapper.application.portfolio.reconciliation_methods import (
+    MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED,
+)
 from snapper.application.portfolio.reconciliation_methods import PortfolioReconciliationMethod
 from snapper.application.portfolio.reconciliation_methods import RealPortfolioReconciliationMethod
 from snapper.core.json_types import JsonObject
@@ -258,6 +261,22 @@ def _build_open_episode(
     )
 
 
+def _status_to_show(
+    state: PortfolioReconciliationStateRow, status: PortfolioReconciliationEvaluationStatus
+) -> PortfolioReconciliationEvaluationStatus:
+    """Tell a check that doesn't exist yet from a check that failed.
+
+    The database accepts only ``error`` for the margin method, so the missing check
+    is stored like a failure. Only its exact reason is shown as ``unsupported``. Any
+    other error of the method stays an error.
+    """
+    missing = (
+        state["method"] == "margin_ledger_replay"
+        and state["error"] == MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED
+    )
+    return "unsupported" if missing else status
+
+
 def _derive_effective_status(
     status: PortfolioReconciliationEvaluationStatus,
     evaluated_at: datetime,
@@ -382,7 +401,9 @@ def build_portfolio_reconciliation_view(
             PortfolioReconciliationEvaluationStatus,
             state["current_evaluation_status"],
         )
-        effective_status = _derive_effective_status(status, state["timestamp"], now)
+        effective_status = _derive_effective_status(
+            _status_to_show(state, status), state["timestamp"], now
+        )
         is_current_full = (
             status in ("matched", "mismatched")
             and state["current_observation_id"] == state["last_full_observation_id"]

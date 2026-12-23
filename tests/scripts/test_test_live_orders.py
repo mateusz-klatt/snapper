@@ -1626,6 +1626,26 @@ async def test_probe_reports_a_stale_credential_as_a_submit_refusal(
     assert not policy._unstored_kraken_ids
 
 
+def test_probe_gates_share_the_kept_order_ids() -> None:
+    """Let the reconciling gate retry what the placing gate could not store.
+
+    Given: A probe whose placing gate kept a Kraken order ID that it could not store.
+    When: The probe builds the gate that reconciles the order.
+    Then: That gate sees the kept ID, so its refresh stores it again.
+    """
+    policy, _, _ = _probe_policy()
+    credential = CredentialVersion(
+        "revision",
+        "00000000-0000-7000-8000-000000000001",
+        "kraken",
+        "api_key_secret",
+        datetime.now(UTC),
+    )
+    client = AsyncMock(spec=KrakenExchangeClient)
+    policy._kraken_gate(client, credential).pending_order_ids["probe"] = "O1"
+    assert policy._kraken_gate(client, credential).pending_order_ids == {"probe": "O1"}
+
+
 def test_main_emits_runner_exceptions(capsys: pytest.CaptureFixture[str]) -> None:
     """Verify main captures runner exceptions as JSON fixtures.
 
@@ -1679,7 +1699,8 @@ def test_kraken_probe_reports_wallet_result_after_cancel(
 ) -> None:
     """Report wallet failures after the venue cleanup has already run.
 
-    Given: A probe with a successful or failed reservation reconciliation.
+    Given: A probe with a successful or failed reservation reconciliation. In one case its
+        order ID can't be stored in the second attempt, which the reconciliation makes.
     When: The script places and cancels that order.
     Then: The cancel happens once, and failures report the client ID and exit non-zero.
     """
@@ -1696,16 +1717,20 @@ def test_kraken_probe_reports_wallet_result_after_cancel(
         _make_ticker("BTC-EUR", 50_000.0, 50_000.0), [snapshot], [], [snapshot]
     )
     gate = MagicMock(spec=KrakenWalletAdmission, credential=credential)
-    gate.reconcile_probe = AsyncMock(
-        return_value=state in {"resolved", "unstored"},
-        side_effect=TimeoutError("fixture") if state == "failed_read" else None,
-    )
+
+    async def reconcile(client_id: str) -> bool:
+        """Settle the probe, or fail to store its order ID a second time."""
+        if state == "failed_read":
+            raise TimeoutError("fixture")
+        if state == "unstored":
+            policy._record_wallet_issue(WalletSafetyIssue(client_id))
+        return state in {"resolved", "unstored"}
+
+    gate.reconcile_probe = AsyncMock(side_effect=reconcile)
 
     async def place(request: ExchangeOrderRequest, *, probe: bool) -> ExchangeOrderSnapshot:
-        """Return the accepted order while recording the injected wallet write failure."""
+        """Return the accepted order."""
         assert probe
-        if state == "unstored":
-            policy._record_wallet_issue(WalletSafetyIssue(request.client_order_id))
         await client.create_order(request)
         return snapshot
 

@@ -36,6 +36,11 @@ the watchdog therefore also checks the newest candle built from live
 trades, and reports ``live_candles_stopped`` with the newest received
 trade, so an operator can tell a stopped stream from late trades.
 
+A slow feed that still moves passes both checks. The third one listens to the
+feed heartbeats through :meth:`MarketDataWatchdog.watch_feed_lag` and reports
+``candles_behind`` while the candles of a feed are finished minutes too late;
+see :mod:`snapper.application.market_data_watchdog.feed_lag`.
+
 Known limitation: candle write recency is an end-to-end signal — a
 ``MarketPersistPolicy`` that legitimately skipped ALL candle writes
 for an exchange would read as silence. In practice every live
@@ -45,11 +50,18 @@ CME closures are suppressed via the shared calendar), which is
 exactly the invariant this watchdog exists to defend.
 
 Alert cadence: the check is level-triggered — a silent exchange gets
-one 3-frame WARNING burst per tick — and the critical-system-error
-rule's rolling cooldown plus hour-bucket dedup cap operator pages at
-about one per hour per exchange for the duration of the outage. No
-recovery frame is sent when data resumes: the bursts simply stop, the
-rule's rolling window ages out, and the alert trail ends.
+one 3-frame WARNING burst per tick — and the critical-system-error rule
+turns an outage into one page, repeated every 24 hours while it lasts.
+Every tick on which an exchange has fresh candles sends one HEALTHY frame.
+Three in a row end the outage for the rule, so the next one pages again,
+at the earliest an hour after the last page. Without them a second outage
+within 24 hours would look like the first one and page nobody. Nobody gets
+a message that data has resumed.
+A feed that was behind is different, because an operator can't see that it
+has caught up. Every tick on which it has sends one HEALTHY frame that names
+the code, and the rule turns the first one after an alert into one message.
+Kraken Spot with trade-built candles gets its HEALTHY frames only from this
+check, because refilled candles look fresh while its live stream stands still.
 
 Configuration (env, infra-tier):
 
@@ -64,6 +76,9 @@ Configuration (env, infra-tier):
     overrides as ``exchange=seconds`` CSV, e.g.
     ``walutomat=1200,kraken_equities=900``; ``0`` disables monitoring
     for that exchange; malformed entries are ignored.
+  * ``MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS`` and
+    ``MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS`` — see
+    :mod:`snapper.application.market_data_watchdog.feed_lag`.
 """
 
 import asyncio
@@ -81,6 +96,15 @@ from typing import Protocol
 from typing import get_args
 from uuid import uuid7
 
+from snapper.application.market_data_watchdog.feed_lag import ENV_VARS as FEED_LAG_ENV_VARS
+from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSource
+from snapper.application.market_data_watchdog.feed_lag import FeedLagStatus
+from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import RECOVERED_CODE_META_KEY
+from snapper.core.degraded_codes import RECOVERED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.market_hours import is_cme_closed
 from snapper.core.market_hours import last_cme_reopen
@@ -132,15 +156,13 @@ _INTERVAL_ENV_VAR: Final = "MARKET_DATA_WATCHDOG_INTERVAL_SECONDS"
 _THRESHOLD_ENV_VAR: Final = "MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS"
 _EXCHANGE_THRESHOLDS_ENV_VAR: Final = "MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS"
 
-ENV_VARS: Final[frozenset[str]] = frozenset(
-    {
-        _DISABLED_ENV_VAR,
-        _INTERVAL_ENV_VAR,
-        _THRESHOLD_ENV_VAR,
-        _EXCHANGE_THRESHOLDS_ENV_VAR,
-    }
-)
-"""Public allowlist of env vars this module reads via ``os.environ``.
+ENV_VARS: Final[frozenset[str]] = FEED_LAG_ENV_VARS | {
+    _DISABLED_ENV_VAR,
+    _INTERVAL_ENV_VAR,
+    _THRESHOLD_ENV_VAR,
+    _EXCHANGE_THRESHOLDS_ENV_VAR,
+}
+"""Public allowlist of env vars the watchdog reads via ``os.environ``.
 
 Consumed by :mod:`snapper.config.env_contract` to validate ``.env``
 keys against the union of every subsystem's contract.
@@ -353,6 +375,8 @@ class MarketDataWatchdog:
         self._sequences: dict[str, int] = {}
         self._live_candle_exchanges: Callable[[], frozenset[str]] = _no_exchanges
         self._live_candle_seen: dict[str, datetime] = {}
+        self._feed_lag: FeedLagSource | None = None
+        self._silent: frozenset[str] = frozenset()
         self._stopping = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
 
@@ -396,6 +420,15 @@ class MarketDataWatchdog:
         """
         self._live_candle_exchanges = exchanges
 
+    def watch_feed_lag(self, source: FeedLagSource) -> None:
+        """Also report the feeds whose candles are finished too late.
+
+        Args:
+            source: Listener for the feed heartbeats. The watchdog starts it,
+                keeps it running and stops it.
+        """
+        self._feed_lag = source
+
     async def start(self) -> None:
         """Take one eager (defensive) tick then spawn the poll loop.
 
@@ -424,6 +457,8 @@ class MarketDataWatchdog:
             with contextlib.suppress(asyncio.CancelledError):
                 await task
         self._loop_task = None
+        if self._feed_lag is not None:
+            await self._feed_lag.stop()
 
     async def _loop(self) -> None:
         """Sleep the interval then tick; repeat until stopped."""
@@ -434,11 +469,22 @@ class MarketDataWatchdog:
             await self._guarded_tick()
 
     async def _guarded_tick(self) -> None:
-        """Run one tick, logging instead of raising on any failure."""
+        """Run one tick, logging instead of raising on any failure.
+
+        The delay of the feeds is checked on its own, so that a failed read of
+        the database doesn't hide it, and a broken listener doesn't hide a
+        silent exchange.
+        """
         try:
             await self._tick()
         except Exception:
             logger.exception("MarketDataWatchdog tick failed; continuing on next tick")
+        if self._feed_lag is None:
+            return
+        try:
+            await self._check_feed_lag(self._feed_lag)
+        except Exception:
+            logger.exception("MarketDataWatchdog: feed lag check failed; continuing on next tick")
 
     async def _tick(self, now: datetime | None = None) -> None:
         """Evaluate every watched exchange once and burst for silent ones.
@@ -458,11 +504,14 @@ class MarketDataWatchdog:
             exchanges=self._watched, now=reference_now
         )
         live_exchanges = self._live_candle_exchanges()
+        silent: set[str] = set()
         for row in rows:
             silence = self._exchange_silence(row, reference_now)
             if silence is None and row["exchange"] in live_exchanges:
                 silence = await self._guarded_live_candle_silence(row, reference_now)
             if silence is None:
+                if row["exchange"] not in live_exchanges:
+                    await self._report_fresh(row, reference_now)
                 continue
             logger.warning(
                 "MarketDataWatchdog: exchange %s silent for %ds (threshold %ds, "
@@ -473,7 +522,82 @@ class MarketDataWatchdog:
                 silence.latest_open_at.isoformat(),
                 silence.reason,
             )
+            silent.add(silence.exchange)
             await self._publish_silence_burst(silence)
+        self._silent = frozenset(silent)
+
+    async def _report_fresh(self, row: MarketDataFreshnessRow, now: datetime) -> None:
+        """Send one HEALTHY frame for an exchange that receives candles.
+
+        An unmonitored exchange gets none, nor does one whose market is closed
+        for longer than the threshold: its silence may only be on hold.
+
+        Args:
+            row: Newest candle of an exchange that is not silent.
+            now: Reference instant of the tick.
+        """
+        exchange = row["exchange"]
+        latest_open_at = row["latest_open_at"]
+        if latest_open_at is None:
+            return
+        age_seconds = max(int((now - latest_open_at).total_seconds()) - _CANDLE_MINUTE_SECONDS, 0)
+        if age_seconds >= self.threshold_for(exchange):
+            return
+        meta: JsonObject = {
+            "reason": "candles_fresh",
+            "latest_candle_open_at": latest_open_at.isoformat(),
+        }
+        await self._publish_frames(exchange, HealthStatusEnum.HEALTHY, age_seconds, meta)
+
+    async def _check_feed_lag(self, source: FeedLagSource) -> None:
+        """Report every feed that is behind or has caught up.
+
+        Args:
+            source: Listener for the feed heartbeats, started when it isn't
+                running.
+        """
+        await source.start()
+        for lag in source.verdicts():
+            if self.threshold_for(lag.exchange) > 0:
+                await self._report_feed_lag(lag)
+
+    async def _report_feed_lag(self, lag: FeedLag) -> None:
+        """Send the heartbeats for one feed's delay.
+
+        A feed that is behind gets the same burst as a silent exchange, with a
+        code that makes it an episode of its own. A feed that has caught up gets
+        one HEALTHY frame per tick, but never while the exchange is silent: its
+        candles have stopped then, whatever the delay says.
+
+        Args:
+            lag: Verdict on the feed.
+        """
+        meta: JsonObject = {
+            "lag_seconds": lag.lag_seconds,
+            "completed_through": lag.completed_through.isoformat(),
+        }
+        if lag.status is FeedLagStatus.BEHIND:
+            logger.warning(
+                "MarketDataWatchdog: candles of %s are %ds behind (finished through %s)",
+                lag.exchange,
+                lag.lag_seconds,
+                lag.completed_through.isoformat(),
+            )
+            meta["reason"] = DEGRADED_CANDLES_BEHIND
+            meta[DEGRADED_CODE_META_KEY] = DEGRADED_CANDLES_BEHIND
+            meta[DEGRADED_REASON_META_KEY] = f"{lag.lag_seconds} s behind"
+            await self._publish_frames(
+                lag.exchange, HealthStatusEnum.WARNING, lag.lag_seconds, meta
+            )
+        elif lag.exchange not in self._silent:
+            meta["reason"] = "candles_caught_up"
+            meta[RECOVERED_CODE_META_KEY] = DEGRADED_CANDLES_BEHIND
+            meta[RECOVERED_REASON_META_KEY] = (
+                f"candles have caught up, now {lag.lag_seconds} s behind"
+            )
+            await self._publish_frames(
+                lag.exchange, HealthStatusEnum.HEALTHY, lag.lag_seconds, meta
+            )
 
     def _exchange_silence(self, row: MarketDataFreshnessRow, now: datetime) -> _Silence | None:
         """Return the silence of an exchange that receives no candles of any kind.
@@ -571,24 +695,45 @@ class MarketDataWatchdog:
         )
 
     async def _publish_silence_burst(self, silence: _Silence) -> None:
-        """Publish one 3-frame synthetic WARNING heartbeat burst.
-
-        Mirrors the launcher's park-heartbeat mechanics: 3 frames
-        because the critical-system-error rule gates on 3 consecutive
-        non-HEALTHY beats, spaced 2 s apart to clear the bridge's 1 s
-        heartbeat throttle. Send failures are swallowed per frame —
-        the detection path must never raise; the next tick re-bursts
-        (level-triggered).
+        """Publish one WARNING heartbeat burst for a silent exchange.
 
         Args:
             silence: The silence to report.
         """
-        exchange = silence.exchange
+        meta: JsonObject = {
+            "reason": silence.reason,
+            "silent_seconds": silence.silent_seconds,
+            "threshold_seconds": silence.threshold_seconds,
+            "latest_candle_open_at": silence.latest_open_at.isoformat(),
+            **silence.details,
+        }
+        await self._publish_frames(
+            silence.exchange, HealthStatusEnum.WARNING, silence.silent_seconds, meta
+        )
+
+    async def _publish_frames(
+        self, exchange: str, status: HealthStatusEnum, lag_seconds: int, details: JsonObject
+    ) -> None:
+        """Publish the synthetic heartbeats of one exchange.
+
+        A WARNING mirrors the launcher's park-heartbeat mechanics: 3 frames
+        because the critical-system-error rule gates on 3 consecutive
+        non-HEALTHY beats, spaced 2 s apart to clear the bridge's 1 s
+        heartbeat throttle. A HEALTHY status needs one frame. Send failures
+        are swallowed per frame — the detection path must never raise; the
+        next tick sends again (level-triggered).
+
+        Args:
+            exchange: Exchange to report on.
+            status: Status of the heartbeats.
+            lag_seconds: Reported delay or silence.
+            details: Entries of ``meta`` that depend on the report.
+        """
         publisher = self._msg_publisher
         if publisher is None:
             return
         topic = heartbeat_topic(WATCHDOG_HEARTBEAT_COMPONENT, exchange)
-        for frame_index in range(_BURST_FRAME_COUNT):
+        for frame_index in range(1 if status == HealthStatusEnum.HEALTHY else _BURST_FRAME_COUNT):
             if frame_index:
                 await asyncio.sleep(_BURST_FRAME_SPACING_S)
             try:
@@ -598,12 +743,8 @@ class MarketDataWatchdog:
                 meta: JsonObject = {
                     "synthetic": True,
                     "origin": "market_data_watchdog",
-                    "reason": silence.reason,
                     "exchange": exchange,
-                    "silent_seconds": silence.silent_seconds,
-                    "threshold_seconds": silence.threshold_seconds,
-                    "latest_candle_open_at": silence.latest_open_at.isoformat(),
-                    **silence.details,
+                    **details,
                 }
                 frame = HeartbeatData(
                     public_id=str(uuid7()),
@@ -612,10 +753,10 @@ class MarketDataWatchdog:
                     sequence_id=tracker.next_sequence(topic),
                     component=f"{WATCHDOG_HEARTBEAT_COMPONENT}.{exchange}",
                     sequence=sequence,
-                    status=HealthStatusEnum.WARNING,
-                    lag_ms=silence.silent_seconds * 1000,
+                    status=status,
+                    lag_ms=lag_seconds * 1000,
                     meta=meta,
                 )
                 await publisher.send(topic, frame)
             except Exception:
-                logger.exception("MarketDataWatchdog: silence heartbeat for %s failed", exchange)
+                logger.exception("MarketDataWatchdog: heartbeat for %s failed", exchange)
