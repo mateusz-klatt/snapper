@@ -636,6 +636,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "financial_publication_intents",
         "futures_inventory_read_attempts",
         "futures_inventory_read_outcomes",
+        "futures_keeper_records",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
         "native_account_read_attempts",
@@ -697,6 +698,9 @@ deliberately out of the demo seed's scope.
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
 must not invent a buy or an exit.
+
+``futures_keeper_records`` (migration 0088) stays out for the same reason. Only the
+futures target keeper writes it, and a seeded order would look like an open position.
 """
 
 WALLET_SCOPED_SEED_TABLES = frozenset(

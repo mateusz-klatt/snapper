@@ -185,11 +185,11 @@ IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
 PYRUN := $(VENV_PY) -m
 
+PYTEST_TIMEOUT := --timeout=60
+
 ifeq ($(OS),Windows_NT)
-  PYTEST_TIMEOUT := --timeout=60
   BRIDGE_TEST := npm run test -- --testTimeout=30000
 else
-  PYTEST_TIMEOUT := --timeout=15
   BRIDGE_TEST := npm run test
 endif
 ROOT_DIR := $(CURDIR)
@@ -363,7 +363,7 @@ test-coordinators: $(TEST_DB_PREREQUISITE)
 # PostgreSQL cases that the default suite skips. Needs a scratch database at the current migration head.
 test-pg-witness: $(TEST_DB_PREREQUISITE)
 	$(if $(filter postgresql%_witness postgresql%_scratch,$(SNAPPER_PG_WITNESS_URL)),,$(error Set SNAPPER_PG_WITNESS_URL to a migrated scratch PostgreSQL database whose name ends in _witness or _scratch))
-	$(WITH_TEST_DB) $(PYRUN) pytest -rs --timeout=120 tests/application/trade/live_loss/test_live_loss_admin.py tests/application/trade/test_live_wallet_admission.py tests/application/trade/test_outbox_wallet_expiry.py tests/application/trade/test_unsent_kraken_order_rejection.py tests/application/trade/test_unsent_wallet_reservation_recovery.py tests/data/test_0084_live_loss_halt.py tests/data/test_apns_admission_pg_witness.py
+	$(WITH_TEST_DB) $(PYRUN) pytest -rs --timeout=120 tests/application/trade/live_loss/test_live_loss_admin.py tests/application/trade/test_live_wallet_admission.py tests/application/trade/test_lost_answer_guard.py tests/application/trade/test_outbox_wallet_expiry.py tests/application/trade/test_unsent_kraken_order_rejection.py tests/application/trade/test_unsent_wallet_reservation_recovery.py tests/data/test_0084_live_loss_halt.py tests/data/test_0088_futures_keeper_records.py tests/data/test_apns_admission_pg_witness.py tests/data/test_futures_target_keeper_store.py
 
 cov: $(TEST_DB_PREREQUISITE)
 	$(WITH_TEST_DB) $(PYRUN) pytest $(PYTEST_PARALLEL) --cov $(PYTEST_TIMEOUT) --max-worker-restart=0

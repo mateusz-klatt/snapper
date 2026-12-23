@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from operator import itemgetter
 from uuid import UUID
 
 import ccxt
@@ -411,12 +412,16 @@ class KrakenWalletAdmission:
         """Read open orders before positions, so a fill in between counts twice, not never.
 
         The order IDs are stored at once, so they survive a later failed read.
+        They are stored in ascending client order ID, because an ID that shows
+        up late takes the lock of its order.
         """
         account_id = await self.client.read_wallet_account_id()
         orders = await self.client.read_wallet_open_orders()
-        for order in orders:
-            if order.client_id is not None:
-                await store.record_venue_order(order.client_id, order.exchange_id)
+        named = [
+            (item.client_id, item.exchange_id) for item in orders if item.client_id is not None
+        ]
+        for client_id, exchange_id in sorted(named, key=itemgetter(0)):
+            await store.record_venue_order(client_id, exchange_id)
         spot = await self.client.read_wallet_spot_totals()
         margin = await self.client.read_wallet_margin_sizes()
         evidence = WalletEvidence(spot.held, margin, orders, spot.unresolved)

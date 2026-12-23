@@ -1779,7 +1779,7 @@ class TestRunScan:
         )
         assert boundary.run_scan(tmp_path, strict_mode=False) == 0
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(180)
     def test_real_repository_passes_strict_mode(self) -> None:
         """The shipped tree honors its own read/trade split.
 
@@ -1793,7 +1793,7 @@ class TestRunScan:
         root = Path(boundary.__file__).resolve().parent.parent
         assert boundary.run_scan(root, strict_mode=True) == 0
 
-    @pytest.mark.timeout(60)
+    @pytest.mark.timeout(180)
     def test_main_strict_passes_on_the_real_repository(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -33,6 +33,7 @@ class _Terms:
     side: TradeSide = "sell"
     leverage: int | None = None
     reduce_only: bool = False
+    instrument: str = "BTC-USD"
 
 
 def _rejected(
@@ -49,7 +50,7 @@ def _rejected(
             public_id="019dbb34-f439-77bd-afa8-ee5321d60307",
             timestamp=NOW,
             client_order_id="strategy-order",
-            instrument="BTC-USD",
+            instrument=terms.instrument,
             exchange=terms.exchange,
             mode=terms.mode,
             side=terms.side,
@@ -161,6 +162,7 @@ async def test_close_without_owners_falls_back_to_system_observers(
         (_Terms(exchange="paper"), False),
         (_Terms(mode="paper"), False),
         (_Terms(exchange="kraken_futures"), False),
+        (_Terms(instrument="EUR-USD"), False),
         (_Terms(side="buy", leverage=2, reduce_only=True), True),
         (_Terms(exchange="kraken_futures", side="buy", reduce_only=True), True),
     ],
@@ -170,6 +172,7 @@ async def test_close_without_owners_falls_back_to_system_observers(
         "paper venue",
         "paper mode",
         "futures entry",
+        "cash sell of euros",
         "margin cover",
         "futures cover",
     ],

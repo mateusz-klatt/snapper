@@ -1003,8 +1003,18 @@ quantity, keep the guard open. This is on purpose: no later report can show
 which total was right, so the guard stays open until an owner reset. A first
 report without a quantity is no contradiction, and a later one may supply it.
 An uncontradicted rejection can
-also end the order. A Kraken send claim requires the wallet's definitive
-rejection record as well. Conflicting wallet activity requires review.
+also end the order. After a Kraken send claim the wallet has to agree: its
+reservation closes with `rejected` after a definitive refusal, or with
+`never_accepted` when Kraken lists the order nowhere after its deadline and the
+settlement delay. Until then the guard waits. With the default delay of 60
+seconds, an order that Kraken never received ends by itself within about three
+minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
+that, and so does every failed account read. A warning after two minutes that the
+order `has been unresolved` is normal for such an order. If Kraken
+lists the order as open after all, the guard closes again with that account
+reading and stays closed until an owner reset. An order that shows up late but
+fills or ends before the next reading isn't noticed that way, because a closed
+reservation is not looked up again. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
@@ -2470,6 +2480,11 @@ Trading mode still applies, and so do the caps as described under
 | `live_halt_latched` | The order does not only reduce a position | refused |
 | `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
+
+If a leg of a paired group ends refused with one of these codes, the group is
+never flattened automatically, not even after a reset. That includes
+`live_halt_state_unavailable`: nobody could tell whether a stop was set at that
+moment, so a person decides.
 
 An empty latch table reads as unavailable, never as released. Migration 0083
 seeds a release only when creating the table. Replaying the migration

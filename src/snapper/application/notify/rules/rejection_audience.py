@@ -78,6 +78,7 @@ def _is_live_reduction(data: OrderData) -> bool:
             wallet_public_id=data.wallet_public_id,
             side=data.side,
             quantity=data.size,
+            native_instrument=data.instrument,
             leverage=data.leverage,
             reduce_only=data.reduce_only,
         )

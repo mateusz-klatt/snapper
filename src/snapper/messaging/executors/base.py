@@ -116,7 +116,6 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
-from snapper.core.engine_orders import ENGINE_ORDER_IDS
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.execution_route_authority import ExecutionRouteSelection
 from snapper.core.execution_route_authority import client_selection_from_authority
@@ -824,25 +823,24 @@ def _exchange_order_request_from_core(
 
 
 def _closes_in_quote_fees(order: OrderRequestData, exchange_name: OrderExchange) -> bool:
-    """Decide whether an engine order should pay its fee in the quote asset.
+    """Decide whether an order should pay its fee in the quote asset.
 
     Kraken charges a spot sell in the sold asset by default. Selling a whole
     position then leaves nothing to pay the fee with, so the close can end
-    short. Kraken treats the flag as a preference, not a guarantee. Manual and
-    plan orders keep the venue default.
+    short. That holds for an order of the engine, of a plan and of the owner
+    alike. Kraken treats the flag as a preference, not a guarantee.
 
     Args:
         order: The order about to be submitted.
         exchange_name: Executor venue.
 
     Returns:
-        True for a Kraken spot sell placed by the trading engine.
+        True for a Kraken spot sell without leverage.
     """
     return (
         exchange_name == ExchangeEnum.KRAKEN
         and order.side == TradeSideEnum.SELL
         and order.leverage is None
-        and order.strategy_id in ENGINE_ORDER_IDS
     )
 
 
