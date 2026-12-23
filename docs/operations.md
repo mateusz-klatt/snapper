@@ -1048,6 +1048,10 @@ reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
 was never sent to Kraken`.
 
+The share of the wallet that such an order had reserved is free before that. As soon
+as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the
+wallet can use it. That order doesn't wait for the next account reading.
+
 Two kinds of unsent orders end differently:
 
 - A fired protective stop goes back to its plan. The command becomes `failed`

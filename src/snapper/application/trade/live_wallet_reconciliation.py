@@ -493,10 +493,8 @@ class KrakenWalletAdmission:
         }
         for client_id, reservation in _oldest_report_first(await store.reservations()):
             if reservation.send is None:
-                if not (
-                    reservation.accepted or reservation.settled or client_id in open_orders
-                ) and await store.command_failed_before_send(client_id):
-                    store.record_fact(client_id, "closed", {"basis": "never_sent"})
+                if client_id not in open_orders:
+                    await store.retire_failed_command(reservation)
                 continue
             fact = reservation.next_fact(previous, snapshot, delay)
             closes_fill = fact == "closed" and reservation.settled
