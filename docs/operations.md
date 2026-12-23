@@ -1006,9 +1006,12 @@ An uncontradicted rejection can
 also end the order. After a Kraken send claim the wallet has to agree: its
 reservation closes with `rejected` after a definitive refusal, or with
 `never_accepted` when Kraken lists the order nowhere after its deadline and the
-settlement delay. Until then the guard waits, so an order that Kraken never
-received ends by itself within about three minutes of the send. Conflicting
-wallet activity requires review.
+settlement delay. Until then the guard waits. With the default delay of 60
+seconds, an order that Kraken never received ends by itself within about three
+minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
+that. A warning in the meantime that the dispatched command has no venue
+evidence is normal for such an order. Conflicting wallet activity requires
+review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
