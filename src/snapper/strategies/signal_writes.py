@@ -10,6 +10,7 @@ goes on.
 
 import asyncio
 import logging
+import time
 from collections.abc import Coroutine
 from datetime import UTC
 from datetime import datetime
@@ -23,13 +24,16 @@ WRITE_TIMEOUT_SECONDS: Final[float] = 10.0
 STOP_GRACE_SECONDS: Final[float] = 1.0
 """Longest time a stopping strategy waits for the cleanup of its cancelled writes."""
 
+HUNG_REPORT_SECONDS: Final[float] = 7200.0
+"""How long a strategy reports its last hung write when none succeeds afterwards.
+
+The next signal can be days away, and the write is over. A strategy that warned all
+that time would never close its other alerts, because that takes healthy heartbeats.
+"""
+
 
 class SignalWrites:
-    """Limit the signal writes of one strategy and remember when one has hung.
-
-    Attributes:
-        hung_reason: Says that a write ran out of time, until a later one succeeds.
-    """
+    """Limit the signal writes of one strategy and remember when one has hung."""
 
     def __init__(self, strategy_name: str) -> None:
         """Start without a hung write.
@@ -37,8 +41,21 @@ class SignalWrites:
         Args:
             strategy_name: Name of the strategy in log messages.
         """
-        self.hung_reason: str | None = None
+        self._hung_reason: str | None = None
+        self._last_hung_at = 0.0
         self._strategy_name = strategy_name
+
+    @property
+    def hung_reason(self) -> str | None:
+        """Say that a write ran out of time.
+
+        Returns:
+            A sentence with the time of the first such write, or ``None`` once a
+            later one has succeeded or none has hung for ``HUNG_REPORT_SECONDS``.
+        """
+        if time.monotonic() - self._last_hung_at >= HUNG_REPORT_SECONDS:
+            return None
+        return self._hung_reason
 
     async def run(self, write: Coroutine[object, object, str], signal_id: str) -> str:
         """Wait for one write, but never longer than the time limit.
@@ -62,7 +79,7 @@ class SignalWrites:
             return ""
         stored_id = task.result()
         if stored_id:
-            self.hung_reason = None
+            self._hung_reason = None
         return stored_id
 
     async def settle(self) -> None:
@@ -85,10 +102,11 @@ class SignalWrites:
             f"{WRITE_TIMEOUT_SECONDS:.0f} s; it may still reach the database"
         )
         if self.hung_reason is None:
-            self.hung_reason = (
+            self._hung_reason = (
                 f"signal write hung at {datetime.now(UTC):%Y-%m-%d %H:%M:%S} UTC, "
                 "none has succeeded since"
             )
+        self._last_hung_at = time.monotonic()
 
     def _leave_behind(self, task: asyncio.Task[str]) -> None:
         """Cancel a write without waiting for its cleanup.

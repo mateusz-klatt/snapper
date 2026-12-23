@@ -1,4 +1,4 @@
-"""Run the round trip through a submit whose answer comes late or never (snapper#927)."""
+"""Run the round trip through a submit whose answer comes late or never (snapper#927, #961)."""
 
 import asyncio
 from datetime import UTC
@@ -7,6 +7,7 @@ from datetime import datetime
 import pytest
 from sqlalchemy import select
 
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import Order
@@ -32,6 +33,7 @@ async def _dispatch(run: _RoundTrip, answer: str | None, monkeypatch: pytest.Mon
     A late or lost answer comes after the live fill, and later than the usual time limit
     for reports of an unknown order. A lookup by client id finds an order without answer.
     The heartbeat, which drops expired reports, beats before every event that is stored.
+    A kept order is accepted and filled only after the first lookups have not found it.
     """
     index = len(run.venue.orders)
     if answer is None:
@@ -51,8 +53,8 @@ async def _dispatch(run: _RoundTrip, answer: str | None, monkeypatch: pytest.Mon
         await run.venue.fill(index, str(QUANTITY), str(QUANTITY))
         return order
 
-    async def lose(request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
-        """Fill the order at the venue, report the fill and lose the answer."""
+    async def fill_unanswered(request: ExchangeOrderRequest) -> None:
+        """Accept and fill the order at the venue, and report only the fill."""
         order = ExchangeOrderSnapshot(
             id=f"sim-{index + 1}",
             client_order_id=request.client_order_id,
@@ -68,33 +70,49 @@ async def _dispatch(run: _RoundTrip, answer: str | None, monkeypatch: pytest.Mon
         )
         run.venue.orders.append(order)
         await run.venue.fill(index, str(QUANTITY), str(QUANTITY))
+
+    kept: list[ExchangeOrderRequest] = []
+
+    async def lose(request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Lose the answer to an order that the venue fills at once or keeps waiting."""
+        if answer == "kept":
+            kept.append(request)
+        else:
+            await fill_unanswered(request)
         raise AmbiguousOrderSubmitError(request.client_order_id, request.symbol, "answer lost")
 
-    async def find(client_order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+    async def find(client_order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot | None:
         """Return the order that the venue lists under the client id."""
         return next(
-            order
-            for order in run.venue.orders
-            if order.client_order_id == client_order_id and order.symbol == symbol
+            (
+                order
+                for order in run.venue.orders
+                if order.client_order_id == client_order_id and order.symbol == symbol
+            ),
+            None,
         )
 
     with monkeypatch.context() as patch:
         patch.setattr(run.executor, "_record_venue_event", beat_and_store)
-        patch.setattr(run.venue.client, "create_order", lose if answer == "lost" else answer_late)
+        patch.setattr(run.venue.client, "create_order", answer_late if answer == "late" else lose)
         patch.setattr(run.venue.client, "find_order_by_client_id", find)
-        patch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0,))
+        patch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0, 0.0, 0.0))
         await run.outbox._dispatch_batch()
+        for request in kept:
+            await fill_unanswered(request)
+            await run.executor._resolve_ambiguous_reconciliation_batch(ExchangeEnum.KRAKEN)
         await asyncio.gather(*run.executor._background_tasks)
 
 
-@pytest.mark.parametrize("answer", ["late", "lost"])
+@pytest.mark.parametrize("answer", ["late", "lost", "kept"])
 @pytest.mark.parametrize("side", ["buy", "sell"])
 async def test_round_trip_survives_a_late_or_lost_answer(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, answer: str
 ) -> None:
     """Finish the run although Kraken's answer to one of its orders comes late or never.
 
-    Given: A run whose purchase or sale is filled before its answer, or without any.
+    Given: A run whose purchase or sale is filled before its answer, or without any. A
+        kept one isn't known to Kraken yet when Snapper asks for it.
     When: The answer arrives, or Snapper finds the order by its client id.
     Then: Both orders and both fills are stored, and the run ends as a success.
     """

@@ -283,7 +283,7 @@ async def test_heartbeat_reports_a_hung_write_until_one_succeeds(store: _Store) 
     assert first.meta[DEGRADED_CODE_META_KEY] == DEGRADED_SIGNAL_WRITE_HUNG
     assert "signal write hung at" in str(first.meta[DEGRADED_REASON_META_KEY])
 
-    strategy._signal_writes.hung_reason = "the first one"
+    strategy._signal_writes._hung_reason = "the first one"
     await strategy.emit_signal(_signal(0.5))
     store.failing = 1
     await strategy.emit_signal(_signal(0.5))
@@ -294,6 +294,38 @@ async def test_heartbeat_reports_a_hung_write_until_one_succeeds(store: _Store) 
     assert recovered.status == HealthStatusEnum.HEALTHY
     assert DEGRADED_CODE_META_KEY not in recovered.meta
     assert DEGRADED_REASON_META_KEY not in recovered.meta
+
+
+async def test_hung_write_is_not_reported_forever(
+    store: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A strategy that rarely signals becomes healthy again after a slow write.
+
+    Given: A strategy whose write hung.
+    When: Another one hangs just before two hours are over, and then nothing is
+        written for two hours.
+    Then: The first time stays until then, and the heartbeat is healthy again. A
+        later hung write is reported with its own time.
+    """
+    clock = 1_000_000.0
+    monkeypatch.setattr(signal_writes, "time", MagicMock(monotonic=lambda: clock))
+    strategy, _ = _strategy()
+    store.hanging = 3
+    await strategy.emit_signal(_signal(0.5))
+    strategy._signal_writes._hung_reason = "the first one"
+    clock += signal_writes.HUNG_REPORT_SECONDS - 1
+    assert _heartbeat(strategy).meta[DEGRADED_REASON_META_KEY] == "the first one"
+
+    await strategy.emit_signal(_signal(0.5))
+    clock += signal_writes.HUNG_REPORT_SECONDS - 1
+    assert _heartbeat(strategy).meta[DEGRADED_REASON_META_KEY] == "the first one"
+    clock += 1
+    healthy = _heartbeat(strategy)
+    assert healthy.status == HealthStatusEnum.HEALTHY
+    assert DEGRADED_CODE_META_KEY not in healthy.meta
+
+    await strategy.emit_signal(_signal(0.5))
+    assert "signal write hung at" in str(_heartbeat(strategy).meta[DEGRADED_REASON_META_KEY])
 
 
 async def test_own_problem_keeps_its_code_beside_a_hung_write(

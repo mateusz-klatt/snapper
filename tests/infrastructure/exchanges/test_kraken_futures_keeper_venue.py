@@ -1311,6 +1311,31 @@ async def test_a_second_route_gets_a_fresh_clock(scene: _Scene, vpn: _VpnRoute) 
     )
 
 
+async def test_a_running_closing_order_may_leave_after_the_limit(
+    scene: _Scene, vpn: _VpnRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The limit ends the waiting, not a request that is already running.
+
+    Given: A closing order that is running on a VPN route when the time is over.
+    When: The VPN fails afterwards, before anything was sent.
+    Then: The order still leaves on the direct route. The answer promised nothing else.
+    """
+    scene.reply("sendorder", ConnectTimeout(), _status("filled", _execution(0.018, 3000.5)))
+    monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(seconds=0.2))
+    scene.kraken.held = "sendorder"
+
+    with _as_vpn_executor():
+        answer = await scene.venue.send(_sent(_CLOSE))
+    assert scene.kraken.paths == ["sendorder"]
+    scene.kraken.release.set()
+    monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(seconds=40))
+    await scene.venue.read_fills([_CLOSE])
+
+    assert answer == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder", "sendorder", "fills"]
+    assert vpn.events[-1] == "released"
+
+
 async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> None:
     """The time is checked for every try.
 

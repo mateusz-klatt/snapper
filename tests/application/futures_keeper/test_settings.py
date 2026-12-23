@@ -150,6 +150,20 @@ def test_wrong_target_is_refused(raw: JsonValue, message: str) -> None:
         read_target(raw, scope_of())
 
 
+def test_error_does_not_quote_the_setting() -> None:
+    """Name the field, but keep its value out of the text.
+
+    The loop writes these errors into its log.
+
+    Given: A target with a wrong value in one field.
+    When: It is read.
+    Then: The error names the field and not the value.
+    """
+    with pytest.raises(ValueError, match="value_usd") as caught:
+        read_target({ETH: {**TARGET, "value_usd": "private words"}}, scope_of())
+    assert "private words" not in str(caught.value)
+
+
 def test_request_is_read_exactly() -> None:
     """Read a test by hand.
 

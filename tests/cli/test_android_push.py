@@ -1,5 +1,6 @@
 """CLI composition tests with synthetic transports and no network sockets."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -71,6 +72,7 @@ def test_fcm_only_notify_does_not_load_apns_and_closes_owned_sender(
     monkeypatch.setattr(app_module, "apply_hwm", MagicMock())
     context = MagicMock()
     monkeypatch.setattr(app_module.zmq.asyncio, "Context", lambda: context)
+    monkeypatch.setattr(app_module, "_shutdown_event", asyncio.Event)
     result = CliRunner().invoke(app_module.app, ["notify"])
     assert result.exit_code == 0
     assert constructor.call_args.kwargs["apns"] is None
@@ -79,4 +81,4 @@ def test_fcm_only_notify_does_not_load_apns_and_closes_owned_sender(
     sidecar.stop.assert_awaited_once()
     sender.aclose.assert_awaited_once()
     apns.assert_not_called()
-    context.term.assert_called_once()
+    context.destroy.assert_called_once_with(linger=app_module._NOTIFY_LINGER_MS)

@@ -43,7 +43,8 @@ async def _lose_the_answer(
     """Send one live buy through the real executor and lose Kraken's answer to it.
 
     The executor then asks Kraken twice for the order and finds nothing, so it
-    rejects the order while the wallet still counts it.
+    rejects the order while the wallet still counts it. The minute that it waits
+    before it may do that is skipped.
     """
     await case.observation("0")
     executor = wallet_admission_tests._wallet_executor(case)
@@ -54,6 +55,7 @@ async def _lose_the_answer(
     monkeypatch.setattr(executor, "_resolve_dispatch_ttl", lambda: 30.0)
     monkeypatch.setattr(case.client, "find_order_by_client_id", lookup)
     monkeypatch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0, 0.0))
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", 0.0)
     request = case.request(0.2)
     case.venue.create_order.side_effect = AmbiguousOrderSubmitError(
         request.client_order_id, request.symbol, "lost"

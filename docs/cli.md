@@ -2375,6 +2375,11 @@ snapper archive --table instruments --day 2024-03-15
 - `candles-audit` always groups CSVs by `open_at` date. A close-time window
   can therefore add rows to CSVs for older candle dates. Run passes that
   share an output directory sequentially so each pass merges the prior files.
+- `candles-audit` files end with the columns `source`, `complete` and
+  `price_basis`. Older files don't have them. The next export into such a
+  file adds the columns and leaves them empty for the older rows, which
+  means unknown. The export stops before it changes or purges anything if
+  an existing file has another header or an incomplete row.
 
 For an incremental weekly purge, use a seven-day close window with a
 seven-day delay. With GNU `date`, the following example uses UTC midnight
@@ -2440,6 +2445,10 @@ snapper restore --table candles --dir data/archive/candles/polygon/BTC-USD/
   `known_to` counts as `skipped_known_to_differs` and is not inserted. An old
   active archive copy therefore cannot re-activate a closed version, while an
   entirely absent version can still be restored.
+- **Candles without a source:** archives from before the columns `source`,
+  `complete` and `price_basis` can still be restored. The table has no value
+  for an unknown source, so such a version is stored as `native`, but as not
+  complete, and the command says how many there were.
 - Candle restore holds the same blocking fence as other candle writers; run it
   in quiet hours.
 - **Execution exception (restore refused):** `snapper restore --table
@@ -2568,8 +2577,8 @@ snapper notify
 ```
 
 Run under systemd / K8s with `Restart=always` — the sidecar exits
-only on unhandled errors or SIGINT; the outbox drain on the next
-start recovers any queued deliveries left behind. Drift recovery is
+only on unhandled errors, SIGINT or SIGTERM (`docker stop`); the outbox
+drain on the next start recovers any queued deliveries left behind. Drift recovery is
 notify-only: it reads episode/ownership/dedup evidence and writes only the
 normal alert/delivery outbox rows; it never trades, rebases, or mutates
 portfolio truth.

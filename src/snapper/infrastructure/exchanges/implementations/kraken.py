@@ -534,6 +534,11 @@ def _resolve_ccxt_fill_price(ccxt_order: dict[str, Any]) -> float | None:
     price = ccxt_order.get("price")
     if price:
         return float(price)
+    return _resolve_ccxt_average_price(ccxt_order)
+
+
+def _resolve_ccxt_average_price(ccxt_order: dict[str, Any]) -> float | None:
+    """Return the venue's average over the fills of a CCXT order, once it has any."""
     average = ccxt_order.get("average")
     if not average:
         return None
@@ -5394,6 +5399,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             type=_resolve_ccxt_order_type(ccxt_order),
             amount=_reported_float(raw_amount),
             price=_resolve_ccxt_fill_price(ccxt_order),
+            average_price=_resolve_ccxt_average_price(ccxt_order),
             status=_CCXT_STATUS_MAP[ccxt_order["status"]],
             filled=_reported_float(raw_filled),
             remaining=_reported_float(raw_remaining),
@@ -5466,6 +5472,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             type=order_type,
             amount=amount,
             price=price,
+            average_price=_resolve_native_order_price(0.0, filled, average_price),
             status=_CCXT_STATUS_MAP[str(payload["status"])],
             filled=filled,
             remaining=max(0.0, amount - filled),

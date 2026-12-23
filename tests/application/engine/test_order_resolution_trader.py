@@ -1887,7 +1887,7 @@ async def test_futures_historical_multiplier_resolved_before_checkpoint_and_live
     base_cp["cash"] = 10000.0
     base_cp["peak_equity"] = 10000.0
     base_cp["last_venue_event_id"] = 0
-    base_cp["projection_calc_version"] = 3
+    base_cp["projection_calc_version"] = FUTURES_PROJECTION_CALC_VERSION
     await repository.upsert_checkpoint(base_cp)
 
     await _record_recovery_fill(
@@ -1914,6 +1914,7 @@ async def test_futures_historical_multiplier_resolved_before_checkpoint_and_live
     restarted = _restart_coordinator(monkeypatch, repository)
     await restarted._recover_engine_state()
     assert not restarted._recovery_certification_failed
+    assert fut_shard in restarted._checkpoint_recovered_shard_keys
     assert fut_shard in restarted._trusted_recovery_shards
     recovered = next(item for item in restarted.engines.values() if item._shard_key == fut_shard)
     assert recovered.position_qty == 1e150

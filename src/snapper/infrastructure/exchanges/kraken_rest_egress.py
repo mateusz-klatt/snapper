@@ -3,6 +3,7 @@
 import contextlib
 import errno
 import socket
+import sys
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
@@ -17,6 +18,8 @@ from urllib.parse import urlsplit
 
 import requests
 import urllib3.exceptions
+from kraken.base_api import FuturesClient
+from kraken.base_api import SpotClient
 from urllib3.connectionpool import HTTPSConnectionPool
 
 from snapper.infrastructure.network.egress_context import TrafficClass
@@ -635,8 +638,29 @@ def _execute_with_proxy[ResultT](
     sync_call: Callable[[], ResultT],
 ) -> ResultT:
     """Execute ``sync_call`` with the target client's proxy state scoped."""
-    with proxy_lock, _scoped_proxy(target, proxy_url):
+    with proxy_lock, _kept_session(target.client), _scoped_proxy(target, proxy_url):
         return sync_call()
+
+
+@contextmanager
+def _kept_session(client: object) -> Iterator[None]:
+    """Let the Kraken SDK replace an old session now, and none until the call has ended.
+
+    The SDK replaces a session after five minutes, and it does so inside a request. The route
+    is set on the old session by then, so the request would follow a proxy from the
+    environment instead, if there is one.
+    """
+    if not isinstance(client, SpotClient | FuturesClient):
+        yield
+        return
+    owner = "SpotClient" if isinstance(client, SpotClient) else "FuturesClient"
+    getattr(client, f"_{owner}__check_renew_session", lambda: None)()
+    age = client.MAX_SESSION_AGE
+    client.MAX_SESSION_AGE = sys.maxsize
+    try:
+        yield
+    finally:
+        client.MAX_SESSION_AGE = age
 
 
 @contextmanager
