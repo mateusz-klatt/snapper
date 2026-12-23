@@ -912,19 +912,32 @@ class TestBuildMacroSnapshot:
             )
 
     @pytest.mark.asyncio
-    async def test_contract_expires_at_the_chicago_settlement_time(self) -> None:
+    @pytest.mark.parametrize(
+        ("symbol", "expiry"),
+        [
+            pytest.param(
+                "MNQZ6-CME", datetime(2026, 12, 18, 14, 30, tzinfo=UTC), id="third-friday"
+            ),
+            pytest.param(
+                "MNQM7-CME", datetime(2027, 6, 17, 13, 30, tzinfo=UTC), id="day-before-a-holiday"
+            ),
+        ],
+    )
+    async def test_contract_expires_at_the_chicago_settlement_time(
+        self, symbol: str, expiry: datetime
+    ) -> None:
         """Expiry takes effect at 08:30 in Chicago, not at the end of the day.
 
-        Given: Only the December contract has data on its expiry Friday,
+        Given: Only the expiring contract has data on its last day, the third
+            Friday or the Thursday before a Friday holiday,
         When: The snapshot is built one minute before and exactly at 08:30,
         Then: The contract is used before expiry and refused from then on.
         """
-        expiry = datetime(2026, 12, 18, 14, 30, tzinfo=UTC)
-        repo = self._contract_repo({"MNQZ6-CME": expiry - timedelta(minutes=2)})
+        repo = self._contract_repo({symbol: expiry - timedelta(minutes=2)})
         snapshot = await _build_macro_snapshot(
             repo, "MNQ", expiry - timedelta(minutes=1), DEFAULT_MACRO_STALE_AFTER_MINUTES
         )
-        assert snapshot["symbol"] == "MNQZ6-CME"
+        assert snapshot["symbol"] == symbol
         with pytest.raises(ValueError, match="No complete macro candles available"):
             await _build_macro_snapshot(repo, "MNQ", expiry, DEFAULT_MACRO_STALE_AFTER_MINUTES)
 
