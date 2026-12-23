@@ -233,8 +233,12 @@ One monitor's timeout does not prevent the other monitor from running.
 Findings or excessive completed-coverage lag publish three WARNING
 heartbeats, two seconds apart, on
 `system.heartbeats.trade_integrity.{m1|m2}`. Clean passes publish one
-HEALTHY frame. The existing `critical_system_error` rule handles the
-three-frame gate, hourly deduplication, and operator fan-out. With
+HEALTHY frame. A WARNING frame carries `meta.degraded_code`:
+`integrity_findings` when recorded trades contradict each other, also
+when the check is behind as well, or `monitor_lagged` when it is only
+behind. The existing `critical_system_error` rule handles the
+three-frame gate, deduplication for each code, and operator fan-out, so
+an alert about lag never hides a later finding. With
 successful calls and an available publisher, a committed worklog
 identity with no backlog is reported by the next call of its monitor
 that reads the worklog. M1 runs before M2 in every tick without
