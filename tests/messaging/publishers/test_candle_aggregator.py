@@ -741,6 +741,164 @@ class TestForwardFillBounds:
         assert len(agg._warned_fill_overflow) <= 1
 
 
+_FRIDAY = datetime(2026, 12, 18, tzinfo=UTC)
+"""A winter Friday: CME closes at 22:00 UTC and reopens on Sunday at 23:00 UTC."""
+
+_CLOSE = _FRIDAY + timedelta(hours=22)
+_MIDNIGHT = _FRIDAY + timedelta(days=1)
+_REOPEN = _FRIDAY + timedelta(days=2, hours=23)
+
+
+def _trade_until(agg: CandleAggregator, symbol: str, last_minute: datetime) -> None:
+    """Fold a sparse Friday session of one symbol that ends with ``last_minute``."""
+    for begin in (_FRIDAY, last_minute - timedelta(minutes=1), last_minute):
+        agg.fold(_candle(symbol, begin))
+
+
+def _friday_session(timeframes: list[str], *symbols: str) -> CandleAggregator:
+    """Build an aggregator that observed the whole Friday session of each symbol."""
+    agg = CandleAggregator(timeframes, live_epoch=_FRIDAY)
+    for symbol in symbols:
+        _trade_until(agg, symbol, _CLOSE - timedelta(minutes=1))
+    return agg
+
+
+def _any_symbol(_symbol: str) -> bool:
+    """Treat every symbol as one that follows the closed session."""
+    return True
+
+
+class TestSealSession:
+    """Windows that end inside a scheduled closure are emitted without a later 1m."""
+
+    def test_window_ending_at_the_close_is_sealed(self) -> None:
+        """The last hour of a session is emitted during the closure that follows it."""
+        agg = _friday_session(["1h"], "ESH7-CME")
+        sealed = agg.seal_session(_CLOSE, _CLOSE + timedelta(minutes=25), _any_symbol)
+        assert [(label, bar.interval_begin) for label, bar in sealed] == [
+            ("1h", _FRIDAY + timedelta(hours=21))
+        ]
+        assert sealed[0][1].complete is True
+
+    def test_longer_windows_wait_for_their_own_end(self) -> None:
+        """The daily bar appears at midnight UTC, not when the session closes.
+
+        Given: a finished Friday session with open 4h and 1d windows,
+        When: the closure is sealed before and then at midnight UTC,
+        Then: nothing is emitted early and both bars are emitted at their end.
+        """
+        agg = _friday_session(["4h", "1d"], "ESH7-CME")
+        assert agg.seal_session(_CLOSE, _MIDNIGHT - timedelta(seconds=1), _any_symbol) == []
+        sealed = agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol)
+        assert [(label, bar.interval_begin) for label, bar in sealed] == [
+            ("4h", _FRIDAY + timedelta(hours=20)),
+            ("1d", _FRIDAY),
+        ]
+
+    def test_weekend_feed_break_no_longer_loses_the_friday_bar(self) -> None:
+        """A Saturday reconnect finds nothing left to void.
+
+        Given: a Friday session sealed at midnight UTC,
+        When: the feed breaks on Saturday and trading resumes on Sunday,
+        Then: no Friday window is voided and none is emitted a second time.
+        """
+        agg = _friday_session(["1h", "4h", "1d"], "ESH7-CME")
+        assert len(agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol)) == 3
+        voided = agg.suspend_across_feed_break(_MIDNIGHT + timedelta(hours=9))
+        assert [begin for _symbol, _tf, begin in voided if begin < _MIDNIGHT] == []
+        agg.fold(_candle("ESH7-CME", _REOPEN))
+        assert agg.fold(_candle("ESH7-CME", _REOPEN + timedelta(minutes=1))) == []
+
+    def test_closure_is_never_filled(self) -> None:
+        """No bar is made up for the hours and days in which nothing traded."""
+        agg = _friday_session(["1h", "1d"], "ESH7-CME")
+        agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol)
+        assert agg.seal_session(_CLOSE, _REOPEN - timedelta(minutes=1), _any_symbol) == []
+
+    def test_unobserved_last_minute_seals_nothing(self) -> None:
+        """A feed that died before the close cannot pass its windows off as whole.
+
+        Given: a session whose newest observed minute is two minutes before the
+            close, for every symbol,
+        When: the closure is sealed,
+        Then: nothing is emitted and the windows stay open for the data path.
+        """
+        agg = CandleAggregator(["1h"], live_epoch=_FRIDAY)
+        _trade_until(agg, "ESH7-CME", _CLOSE - timedelta(minutes=2))
+        assert agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol) == []
+        agg.fold(_candle("ESH7-CME", _REOPEN))
+        emitted = agg.fold(_candle("ESH7-CME", _REOPEN + timedelta(minutes=1)))
+        assert [bar.interval_begin for _label, bar in emitted] == [_FRIDAY + timedelta(hours=21)]
+
+    def test_quiet_contract_is_sealed_on_the_evidence_of_a_busy_one(self) -> None:
+        """One symbol trading in the last minute proves the feed for all of them."""
+        agg = _friday_session(["1h"], "ESH7-CME")
+        _trade_until(agg, "ZRH7-CBOT", _FRIDAY + timedelta(hours=20, minutes=5))
+        sealed = agg.seal_session(_CLOSE, _CLOSE + timedelta(minutes=25), _any_symbol)
+        assert [(bar.symbol, bar.interval_begin) for _label, bar in sealed] == [
+            ("ESH7-CME", _FRIDAY + timedelta(hours=21)),
+            ("ZRH7-CBOT", _FRIDAY + timedelta(hours=20)),
+        ]
+
+    def test_symbol_outside_the_session_is_left_alone(self) -> None:
+        """A venue that trades through the closure keeps its windows open.
+
+        Given: a CME contract and a contract of a venue that is still trading,
+        When: the CME closure is sealed,
+        Then: only the CME contract's window is emitted.
+        """
+        agg = _friday_session(["1h"], "ESH7-CME", "PBTCURZ0-BTNL")
+        sealed = agg.seal_session(
+            _CLOSE, _CLOSE + timedelta(minutes=25), lambda symbol: symbol.endswith("-CME")
+        )
+        assert [bar.symbol for _label, bar in sealed] == ["ESH7-CME"]
+
+    def test_other_venue_is_no_evidence_for_the_session(self) -> None:
+        """A venue still trading says nothing about whether the closed one was heard."""
+        agg = CandleAggregator(["1h"], live_epoch=_FRIDAY)
+        _trade_until(agg, "ESH7-CME", _CLOSE - timedelta(minutes=2))
+        _trade_until(agg, "PBTCURZ0-BTNL", _CLOSE + timedelta(minutes=20))
+        sealed = agg.seal_session(
+            _CLOSE, _CLOSE + timedelta(minutes=25), lambda symbol: symbol.endswith("-CME")
+        )
+        assert sealed == []
+
+    def test_windows_seeded_by_a_restart_are_sealed(self) -> None:
+        """A restart between the close and midnight keeps the daily bar.
+
+        Given: an aggregator restarted after the close, seeded with the session's
+            persisted minutes,
+        When: the closure is sealed at midnight UTC,
+        Then: the seeded daily window is emitted as complete.
+        """
+        agg = CandleAggregator(["1d"], live_epoch=_CLOSE + timedelta(minutes=30))
+        agg.seed_1m("1d", _candle("ESH7-CME", _FRIDAY))
+        agg.seed_1m("1d", _candle("ESH7-CME", _CLOSE - timedelta(minutes=1)))
+        sealed = agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol)
+        assert [(label, bar.interval_begin) for label, bar in sealed] == [("1d", _FRIDAY)]
+
+    def test_truncated_window_is_not_published(self) -> None:
+        """A window joined midway stays suppressed when its session closes."""
+        agg = CandleAggregator(["1d"], live_epoch=_FRIDAY + timedelta(hours=12))
+        _trade_until(agg, "ESH7-CME", _CLOSE - timedelta(minutes=1))
+        assert agg.seal_session(_CLOSE, _MIDNIGHT, _any_symbol) == []
+
+    def test_minute_in_progress_is_not_finalized(self) -> None:
+        """A contract trading past an encoded halt keeps its current minute open.
+
+        Given: a session that the calendar ends while one contract still trades,
+        When: the closure is sealed during one of that contract's minutes,
+        Then: the minute is still held and takes its later, final frame.
+        """
+        agg = _friday_session(["1h"], "ESH7-CME")
+        still_open = _CLOSE + timedelta(minutes=25)
+        agg.fold(_candle("ESH7-CME", still_open, volume=1.0))
+        agg.seal_session(_CLOSE, still_open + timedelta(seconds=30), _any_symbol)
+        agg.fold(_candle("ESH7-CME", still_open, volume=7.0))
+        sealed = agg.seal_session(_CLOSE, _CLOSE + timedelta(hours=1), _any_symbol)
+        assert [bar.volume for _label, bar in sealed] == [7.0]
+
+
 class TestSuspendAcrossFeedBreak:
     """Re-arming the live epoch around a feed break, failing closed.
 

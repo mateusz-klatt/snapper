@@ -12,6 +12,8 @@ from unittest.mock import patch
 import pytest
 
 from snapper.config.settings import AppSettings
+from snapper.core.types import ExchangeEnum
+from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.implementations import kraken_equities as ke
 from snapper.infrastructure.exchanges.implementations.kraken_equities import (
     KrakenEquitiesExchangeClient,
@@ -21,7 +23,9 @@ from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import EgressPool
+from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers import kraken_equities as equities_module
+from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_equities import KrakenEquitiesMarketDataPublisher
 from snapper.messaging.publishers.kraken_equities import _is_cme_closed
 
@@ -567,3 +571,128 @@ class TestKrakenEquitiesMarketDataPublisher:
             await publisher.start()
 
         assert _CURRENT_PUBLISHER.get() is None
+
+
+_FRIDAY = datetime(2026, 12, 18, tzinfo=UTC)
+"""A winter Friday: CME closes at 22:00 UTC and reopens on Sunday at 23:00 UTC."""
+
+_CLOSE = _FRIDAY + timedelta(hours=22)
+
+
+def _minute(symbol: str, begin: datetime) -> CandleUpdate:
+    """Build a flat one-minute candle of ``symbol``."""
+    return CandleUpdate(
+        symbol=symbol,
+        open=100.0,
+        high=100.0,
+        low=100.0,
+        close=100.0,
+        vwap=100.0,
+        trades=1,
+        volume=1.0,
+        interval_begin=begin,
+        interval=60,
+    )
+
+
+def _friday_aggregator(*symbols: str) -> CandleAggregator:
+    """Build an aggregator that observed the last two minutes of a Friday session."""
+    aggregator = CandleAggregator(["1h", "4h", "1d"], live_epoch=_FRIDAY)
+    for symbol in symbols:
+        for begin in (_FRIDAY, _CLOSE - timedelta(minutes=2), _CLOSE - timedelta(minutes=1)):
+            aggregator.fold(_minute(symbol, begin))
+    return aggregator
+
+
+class TestSessionCloseSealing:
+    """Higher-timeframe windows that a CME closure ends are published during it."""
+
+    def test_flush_loop_runs_for_session_closures(self) -> None:
+        """Verify the publisher asks for the flush loop although it never fills.
+
+        Given: A Kraken Equities publisher,
+        When: Its flush-loop and forward-fill capabilities are read,
+        Then: Closures need the loop and forward-fill stays refused.
+        """
+        publisher = KrakenEquitiesMarketDataPublisher(symbols=["ESH7-CME"])
+        assert publisher._seals_closed_sessions() is True
+        assert publisher._supports_forward_fill() is False
+
+    @pytest.mark.parametrize(
+        "now",
+        [
+            _CLOSE - timedelta(seconds=1),
+            _CLOSE,
+            _CLOSE + timedelta(minutes=24, seconds=59),
+            _FRIDAY + timedelta(days=2, hours=23),
+        ],
+    )
+    def test_nothing_is_sealed_while_minutes_are_still_due(self, now: datetime) -> None:
+        """Verify windows wait while CME trades or its delayed minutes arrive.
+
+        Given: A Friday session with open windows,
+        When: A flush tick falls before the close, before the settle has passed or
+            after the reopen,
+        Then: No bar is emitted.
+        """
+        publisher = KrakenEquitiesMarketDataPublisher(symbols=["ESH7-CME"])
+        assert publisher._flush_ended_windows(_friday_aggregator("ESH7-CME"), now) == []
+
+    def test_friday_bars_are_published_before_the_weekend(self) -> None:
+        """Verify each window of a Friday is emitted at its end, not on Sunday.
+
+        Given: A Friday session that ended at 22:00 UTC,
+        When: Flush ticks fall 25 minutes later and at midnight UTC,
+        Then: The first emits the last hour, the second the last four hours and
+            the day.
+        """
+        publisher = KrakenEquitiesMarketDataPublisher(symbols=["ESH7-CME"])
+        aggregator = _friday_aggregator("ESH7-CME")
+        settled = publisher._flush_ended_windows(aggregator, _CLOSE + timedelta(minutes=25))
+        midnight = publisher._flush_ended_windows(aggregator, _FRIDAY + timedelta(days=1))
+        assert [(tf, bar.interval_begin) for tf, bar in settled] == [
+            ("1h", _FRIDAY + timedelta(hours=21))
+        ]
+        assert [(tf, bar.interval_begin) for tf, bar in midnight] == [
+            ("4h", _FRIDAY + timedelta(hours=20)),
+            ("1d", _FRIDAY),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_flush_loop_publishes_the_friday_day_at_midnight(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Verify the running loop publishes the bars that a closure ended.
+
+        Given: A running publisher whose aggregator holds a finished Friday,
+        When: The flush loop ticks once at midnight UTC,
+        Then: Friday's daily bar is published, two days before the reopen.
+        """
+        publisher = KrakenEquitiesMarketDataPublisher(symbols=["ESH7-CME"])
+        publisher.running = True
+        publisher._candle_aggregator = _friday_aggregator("ESH7-CME")
+        published: list[tuple[str, datetime]] = []
+
+        async def publish(candle: CandleUpdate, _exchange: str, timeframe: str) -> None:
+            """Record the bar and stop the loop after this tick."""
+            published.append((timeframe, candle.interval_begin))
+            publisher.running = False
+
+        monkeypatch.setattr(publisher, "_publish_synthesized_candle", publish)
+        monkeypatch.setattr(base_module.asyncio, "sleep", AsyncMock())
+        with patch.object(base_module, "datetime") as clock:
+            clock.now.return_value = _FRIDAY + timedelta(days=1)
+            await publisher._candle_flush_loop(ExchangeEnum.KRAKEN_EQUITIES)
+        assert ("1d", _FRIDAY) in published
+
+    def test_contracts_that_trade_through_the_closure_are_not_sealed(self) -> None:
+        """Verify a Bitnomial contract keeps its windows for the live path.
+
+        Given: A CME and a Bitnomial contract that share the feed,
+        When: A flush tick falls in the settled CME closure,
+        Then: Only the CME contract's bars are emitted.
+        """
+        publisher = KrakenEquitiesMarketDataPublisher(symbols=["ESH7-CME", "PBTCURZ0-BTNL"])
+        aggregator = _friday_aggregator("ESH7-CME", "PBTCURZ0-BTNL")
+        sealed = publisher._flush_ended_windows(aggregator, _FRIDAY + timedelta(days=1))
+        assert {bar.symbol for _tf, bar in sealed} == {"ESH7-CME"}

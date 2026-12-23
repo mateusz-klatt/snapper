@@ -448,6 +448,64 @@ class CandleAggregator:
             return []
         return self._seal_through(through, fill_at=produced_at)
 
+    def seal_session(
+        self, closed_at: datetime, now: datetime, in_session: Callable[[str], bool]
+    ) -> list[tuple[str, CandleUpdate]]:
+        """Emit the windows that ended after a venue's session closed, filling none.
+
+        :meth:`fold` closes a window when a later 1m arrives. After a scheduled
+        close the next one comes with the next session, so a window that ends in
+        the closure would stay open until then: 49 hours for the Friday 1d bar of
+        a futures contract. A feed break or a restart in that time loses it.
+
+        A closure proves that no trade follows the session, not that every trade
+        before it was received. The windows are therefore sealed only when the
+        session's last minute was observed for at least one of its symbols.
+        Without that the feed may have died before the close, and the windows
+        stay open for the data path or a feed break to resolve.
+
+        The caller leaves enough time after ``closed_at`` for the venue to deliver
+        the session's last minutes. A minute that is later still is recorded as
+        late, like any other minute of a sealed window.
+
+        Args:
+            closed_at: When the session closed.
+            now: Current wall-clock time (UTC).
+            in_session: Whether a symbol trades only in the session that closed.
+
+        Returns:
+            Closed higher-TF bars as ``(timeframe_label, candle)`` pairs, per symbol
+            in ascending-timeframe order.
+        """
+        observed = self._folded_minute.keys() | self._open_minutes.keys()
+        symbols = [sym for sym in sorted(observed) if in_session(sym)]
+        last_minute_ts = int(closed_at.timestamp()) - 60
+        if not any(self._newest_minute(sym) >= last_minute_ts for sym in symbols):
+            return []
+        minute_floor_ts = int(self._floor(now, 60).timestamp())
+        for sym in symbols:
+            self._finalize_ended_minutes(sym, minute_floor_ts)
+        now_ts = now.timestamp()
+        ended = {
+            sym for sym, tf, begin_ts in self._buckets if begin_ts + self._tf_seconds[tf] <= now_ts
+        }
+        out: list[tuple[str, CandleUpdate]] = []
+        for sym in symbols:
+            if sym in ended:
+                out += self._emit_closed(sym, ended_by=now)
+        return out
+
+    def _newest_minute(self, sym: str) -> int:
+        """Return the newest minute observed for a symbol, finalized or still held.
+
+        Args:
+            sym: Symbol to look up.
+
+        Returns:
+            UNIX start of that minute, or ``0`` when none was observed.
+        """
+        return max((self._folded_minute.get(sym, 0), *self._open_minutes.get(sym, ())))
+
     def certify(self, through: datetime, produced_at: datetime) -> None:
         """Record a completion mark's certification on the windows it newly reaches.
 
@@ -515,11 +573,7 @@ class CandleAggregator:
         out: list[tuple[str, CandleUpdate]] = []
         minute_floor_ts = int(self._floor(effective, 60).timestamp())
         for sym in self._open_minutes:
-            open_minutes = self._open_minutes[sym]
-            to_finalize = sorted(minute for minute in open_minutes if minute < minute_floor_ts)
-            for minute in to_finalize:
-                self._finalize_minute(open_minutes.pop(minute))
-            if to_finalize:
+            if self._finalize_ended_minutes(sym, minute_floor_ts):
                 out += self._emit_closed(sym)
         self._earliest_ended = self._index_earliest_ended(effective)
         for sym in self._symbols_with_state():
@@ -783,6 +837,22 @@ class CandleAggregator:
             Monotonic count of dropped late frames since construction.
         """
         return self._late_rolls_after_close
+
+    def _finalize_ended_minutes(self, sym: str, minute_floor_ts: int) -> bool:
+        """Finalize every held minute of a symbol that has ended.
+
+        Args:
+            sym: Symbol whose held minutes are evaluated.
+            minute_floor_ts: UNIX start of the oldest minute that has not ended.
+
+        Returns:
+            Whether any minute was finalized.
+        """
+        open_minutes = self._open_minutes.get(sym, {})
+        ended = sorted(minute for minute in open_minutes if minute < minute_floor_ts)
+        for minute in ended:
+            self._finalize_minute(open_minutes.pop(minute))
+        return bool(ended)
 
     def _finalize_minute(self, final_1m: CandleUpdate) -> None:
         """Fold a now-final 1m minute into every higher timeframe.
@@ -1051,26 +1121,33 @@ class CandleAggregator:
         voids, self._grid_voids = self._grid_voids, []
         return voids
 
-    def _emit_closed(self, sym: str) -> list[tuple[str, CandleUpdate]]:
+    def _emit_closed(
+        self, sym: str, ended_by: datetime | None = None
+    ) -> list[tuple[str, CandleUpdate]]:
         """Emit and remove every closed bucket for one symbol.
 
         A bucket ``[begin, begin + tf_seconds)`` is closed when its end is at or
-        before the symbol's watermark minus grace. Closed buckets are processed
-        in ascending window order so the per-timeframe frontier
-        (``_closed_window``) only ever ADVANCES — a removed bucket at or below the
-        existing frontier (a stranded pre-epoch / already-sealed window) is dropped
-        WITHOUT emitting and WITHOUT rewinding the frontier or carried close, so the
-        data and :meth:`flush` paths never disagree and never double-emit. A
-        complete emit advances the frontier, carried close, and last-real-window
-        marks together.
+        before the symbol's watermark minus grace, or at or before ``ended_by``
+        when the caller knows that no minute before it is still due. Closed
+        buckets are processed in ascending window order so the per-timeframe
+        frontier (``_closed_window``) only ever ADVANCES — a removed bucket at or
+        below the existing frontier (a stranded pre-epoch / already-sealed window)
+        is dropped WITHOUT emitting and WITHOUT rewinding the frontier or carried
+        close, so the data and :meth:`flush` paths never disagree and never
+        double-emit. A complete emit advances the frontier, carried close, and
+        last-real-window marks together.
 
         Args:
             sym: Symbol whose buckets are evaluated.
+            ended_by: Boundary up to which every minute was delivered, or ``None``
+                to rely on the watermark alone.
 
         Returns:
             Closed bars as ``(label, candle)`` pairs, ascending timeframe.
         """
         cutoff = self._watermark[sym].timestamp() - self._grace_s
+        if ended_by is not None:
+            cutoff = max(cutoff, ended_by.timestamp())
         closed: list[_HtfBucket] = []
         to_remove: list[tuple[str, str, int]] = []
         for key, bucket in self._buckets.items():

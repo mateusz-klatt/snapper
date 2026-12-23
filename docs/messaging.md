@@ -1122,9 +1122,32 @@ Key properties:
     minute; a minute is folded into the higher timeframes exactly once, with its
     final value, when a later minute is observed (per symbol).
 - **Emit on close** — a higher-TF bar is published only when its window has
-    closed (a finalized 1m at or after the window end). `open_at` is the window
-    START; consumers must treat `closed_at = open_at + timeframe` as the true
-    close — do not act on a bar before then.
+    closed (a finalized 1m at or after the window end, or a scheduled market
+    closure, see below). `open_at` is the window START; consumers must treat
+    `closed_at = open_at + timeframe` as the true close — do not act on a bar
+    before then.
+- **Session closes seal their windows** — on a venue with sessions no later 1m
+    arrives for a window that ends inside a closure until the next session. The
+    Friday `1d` bar of a CME future would wait 49 hours in memory, and a restart
+    or a feed break in that time loses it for good. The Kraken Equities publisher
+    therefore checks its CME-group contracts every 30s while CME is closed
+    (`snapper.core.market_hours`), and emits each window as soon as it ends: the
+    `4h` and `1d` bars of a Friday at midnight UTC. Nothing is filled, so a
+    closure still produces no bars of its own. Three conditions keep a truncated
+    bar out:
+    - the closure is at least 25 minutes old, because the public feed delivers
+      the session's last trades up to about 20 minutes late. The last `1h` bar of
+      every session is therefore published 25 minutes after the close, not after
+      the reopen;
+    - the last minute of the session was observed for at least one CME-group
+      contract. Otherwise the feed may have died before the close, and the
+      windows stay open for the live path or a feed break to resolve;
+    - the contract belongs to the CME group. Bitnomial contracts (`-BTNL`) share
+      the feed but trade through the closure, so only the live path closes theirs.
+
+    A restart in the first 25 minutes of a closure can still lose the bars of
+    windows that ended at the close, because a restart rebuilds only windows that
+    are still open.
 - **Persisted (provenance-tagged)** — synthesized bars are published to ZMQ and,
     when a higher timeframe is configured for persistence (off by default —
     `timeframes` defaults to `["1m"]`), also written to the `candles` table tagged
