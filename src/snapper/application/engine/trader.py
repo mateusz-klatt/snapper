@@ -57,6 +57,7 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
+from snapper.application.notify.recovery_refusal_paging import RecoveryRefusal
 from snapper.application.notify.recovery_refusal_paging import RecoveryRefusalPage
 from snapper.application.notify.rules.strategy_close_refused import CLOSE_NOT_SENT
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
@@ -292,7 +293,7 @@ def _compute_pending_boundaries(
 _ACCRUAL_POLL_SECONDS: float = 60.0
 
 _RECOVERY_REFUSAL_REPEAT_SECONDS: float = 60.0
-"""Pause between two notices that recovery left orders refused."""
+"""Pause between two notices that orders are refused until a restart."""
 
 _FUNDING_TYPE_TO_ACCRUAL_TYPE: dict[str, Literal["funding", "rollover", "borrow"]] = {
     "spot_margin_rollover": "rollover",
@@ -9153,39 +9154,45 @@ class TraderCoordinator(RegisterableProcess):
             logger.warning("Could not report a refused close: {}", type(exc).__name__)
 
     async def _report_recovery_refusals(self) -> None:
-        """Keep telling the notify service which orders recovery left refused.
+        """Keep telling the notify service which orders are refused until a restart.
 
         The notifier starts after this process and a frame can be lost, so the
         notice repeats. The send never waits, and no failure here reaches trading.
         """
-        publisher: MessagePublisher | None = getattr(self, "msg_publisher", None)
+        publisher = self.msg_publisher
         while publisher is not None:
             try:
-                for market, wallet_public_id in self._recovery_refusals():
+                for refusal in self._recovery_refusals():
                     page = RecoveryRefusalPage(
                         sequence_id=self._tracker.next_sequence(RECOVERY_REFUSAL_TOPIC),
                         public_id=str(uuid7()),
                         timestamp=datetime.now(UTC),
                         session_id=self._tracker.session_id,
-                        market=market,
-                        wallet_public_id=wallet_public_id,
+                        refusal=refusal,
                     )
                     await publisher.send(RECOVERY_REFUSAL_TOPIC, page, flags=zmq.NOBLOCK)
             except Exception as exc:
                 logger.warning("Could not report a recovery refusal: {}", type(exc).__name__)
             await asyncio.sleep(_RECOVERY_REFUSAL_REPEAT_SECONDS)
 
-    def _recovery_refusals(self) -> list[tuple[str | None, str | None]]:
-        """Name each refused market and its wallet, or no market when all are refused."""
+    def _recovery_refusals(self) -> list[RecoveryRefusal]:
+        """Name every refused live market, or no market at all when all orders are refused."""
         if self._recovery_certification_failed:
-            return [(None, None)]
-        return [
-            (
-                f"{instrument} on {exchange} ({mode}, wallet {short or 'unknown'})",
-                self._wallet_short_to_id.get(short),
+            return [RecoveryRefusal()]
+        failed = [
+            RecoveryRefusal(
+                market=f"{instrument} on {exchange} (wallet {short or 'unknown'})",
+                wallet_public_id=self._wallet_short_to_id.get(short),
             )
             for exchange, instrument, mode, short in sorted(self._failed_recovery_shard_prefixes)
+            if mode == ExecutionModeEnum.LIVE
         ]
+        unowned = [
+            RecoveryRefusal(market=f"{instrument} on {exchange} (all wallets)", unowned_fill=True)
+            for exchange, instrument in sorted(self._unowned_fill_scopes)
+            if exchange != ExchangeEnum.PAPER
+        ]
+        return failed + unowned
 
     async def _routing_guard_outcome(
         self, signal: SignalData, context: SignalRoutingContext

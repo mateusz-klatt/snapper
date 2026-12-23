@@ -39,6 +39,7 @@ from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
+from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.sidecar import _NETWORK_BACKOFF_CAP_S
@@ -1798,6 +1799,7 @@ class TestSidecarStart:
             "admin.user_deactivated",
             "admin.membership_revoked",
             LIVE_WALLET_SAFETY_TOPIC,
+            RECOVERY_REFUSAL_TOPIC,
         }
 
     @pytest.mark.asyncio
