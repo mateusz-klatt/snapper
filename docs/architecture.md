@@ -1292,7 +1292,8 @@ retries inside a pass; normal executor reads retain their existing retry policy.
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
 refusal. Dispatch of `margin_ledger_replay` stays `error` /
-`margin_ledger_replay_not_implemented`.
+`margin_ledger_replay_not_implemented`. The account view shows exactly this
+reason as `unsupported`, because nothing failed: the check doesn't exist yet.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as

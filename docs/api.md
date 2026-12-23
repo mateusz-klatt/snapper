@@ -1699,6 +1699,10 @@ authoritative, and carries no evidence. For a persisted state, the read surface
 revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
+An account with the method `margin_ledger_replay` has
+`effective_status="unsupported"`, because that check doesn't exist yet. Its raw
+`evaluation_status` stays `error` with the reason
+`margin_ledger_replay_not_implemented`.
 A valid verdict becomes `clock_error` when its evaluation stamp is more than
 five seconds in the future and `stale` after 900 seconds. Only a fresh, fully
 revalidated current `matched` or `mismatched` verdict is authoritative. Stale
