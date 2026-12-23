@@ -50,6 +50,7 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOP
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_halt_admission
 from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
@@ -1279,6 +1280,74 @@ async def test_order_that_got_too_old_during_the_account_read_is_not_claimed(
             select(LiveWalletObservation).order_by(LiveWalletObservation.id.desc()).limit(1)
         )
     assert newest is not None and newest.account_id is not None
+
+
+async def test_order_without_a_signal_time_is_claimed_at_any_age(wallet_case: WalletCase) -> None:
+    """Apply the dispatch TTL only to an order that says when it was signaled.
+
+    Given: An order without a signal time, and a dispatch TTL that is far too short for the read.
+    When: The order is submitted.
+    Then: It is claimed and sent, as before the age was checked here.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    assert request.signaled_at is None
+    await wallet_case.command(request)
+
+    await replace(wallet_case.gate(), dispatch_ttl_s=1e-9).submit(request)
+
+    wallet_case.venue.create_order.assert_awaited_once()
+
+
+async def _assert_failed_proof_leaves_the_transaction(
+    case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Break one evidence read in the database and use the same transaction afterwards."""
+    await _store_cash_position(case, 0.2)
+
+    async def broken(session: AsyncSession, *_arguments: object) -> None:
+        """Send a statement that the database refuses."""
+        await session.execute(text("SELECT missing FROM no_such_table"))
+
+    read = AsyncMock(side_effect=broken)
+    monkeypatch.setattr(live_halt_admission, "live_position_quantity", read)
+    order = LiveHaltOrder(
+        "kraken",
+        case.credential.wallet_public_id,
+        "sell",
+        0.1,
+        native_instrument=case.request(0.1).symbol,
+    )
+    async with case.primary.session() as session:
+        assert await live_halt_admission.order_verdict(session, order) == "unproven"
+        read.assert_awaited_once()
+        assert await session.scalar(text("SELECT 1")) == 1
+
+
+async def test_failed_proof_leaves_the_transaction_usable(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the caller's transaction usable after an unreadable proof.
+
+    Given: A cash position, and a database error in one of the reads that prove a reduction.
+    When: A sell asks for its verdict.
+    Then: It is unproven, and the next statement of the same transaction still works.
+    """
+    await _assert_failed_proof_leaves_the_transaction(wallet_case, monkeypatch)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_failed_proof_leaves_the_postgresql_transaction_usable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the caller's transaction usable where one error blocks every later statement.
+
+    Given: The same database error on PostgreSQL.
+    When: A sell asks for its verdict.
+    Then: It is unproven, and the next statement of the same transaction still works.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await _assert_failed_proof_leaves_the_transaction(case, monkeypatch)
 
 
 @pytest.mark.parametrize("with_halt_and_exemption", [False, True])
