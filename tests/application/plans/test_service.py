@@ -4029,24 +4029,39 @@ class TestCycleCloseDispatchGuard:
     @pytest.mark.asyncio
     @patch("snapper.application.plans.service.get_settings")
     @patch("snapper.application.plans.service.get_repository")
-    async def test_cycle_lookup_error_cancels_bracket(
-        self, mock_repo_fn: MagicMock, mock_settings: MagicMock
+    @pytest.mark.parametrize(
+        ("plan_type", "mode", "is_refusal"),
+        [("bracket", "live", True), ("bracket", "paper", False), ("manual_once", "live", False)],
+    )
+    async def test_cycle_lookup_error_cancels_nothing(
+        self,
+        mock_repo_fn: MagicMock,
+        mock_settings: MagicMock,
+        plan_type: str,
+        mode: str,
+        is_refusal: bool,
     ) -> None:
-        """DB error on cycle lookup → fail-closed, bracket cancelled."""
+        """DB error on cycle lookup → plan stays armed, and a live stop counts a refusal."""
         mock_repo = AsyncMock()
-        mock_repo.get_instrument_capabilities = AsyncMock(return_value=[])
         mock_repo.get_position_cycle_by_public_id = AsyncMock(side_effect=RuntimeError("DB"))
-        mock_repo.update_execution_plan_status = AsyncMock(return_value=1)
-        mock_repo.insert_execution_plan_decision = AsyncMock(return_value="d1")
         mock_repo_fn.return_value = mock_repo
         service = PlanExecutorService()
-        plan = _make_plan_row(status="armed", native_instrument="BTC-USD")
+        plan = _make_plan_row(plan_type=plan_type, status="armed", child_client_order_id=None)
         plan["position_cycle_public_id"] = "cycle-1"
         service._register_plan(plan, ManualOnceEvaluator())
-        await service._dispatch_commands(
-            "plan-1", [{"instrument": "BTC-USD", "side": "sell", "quantity": 0.5}]
-        )
-        assert service.plans.get("plan-1") is None
+        plan["mode"] = mode
+        is_fine = AsyncMock(return_value=False)
+        with (
+            patch.object(service, "_fail_dispatch_for_invalid_route", is_fine),
+            patch.object(service, "_fail_dispatch_for_missing_capabilities", is_fine),
+        ):
+            await service._dispatch_commands_safely(
+                plan_public_id="plan-1", commands=[{"side": "sell"}], trigger="tick"
+            )
+        assert service.plans["plan-1"]["status"] == "armed"
+        assert ("plan-1" in service._halt_retry_state) == is_refusal
+        mock_repo.update_execution_plan_status.assert_not_awaited()
+        mock_repo.insert_trade_command.assert_not_awaited()
 
 
 class TestSweepCycleClosures:
@@ -4226,15 +4241,16 @@ class TestIsCycleOpen:
     @pytest.mark.asyncio
     @patch("snapper.application.plans.service.get_settings")
     @patch("snapper.application.plans.service.get_repository")
-    async def test_db_error_returns_false(
+    async def test_db_error_reaches_the_caller(
         self, mock_repo_fn: MagicMock, mock_settings: MagicMock
     ) -> None:
-        """DB error returns False (fail-closed)."""
+        """A failed lookup is no answer, so it doesn't count as a closed cycle."""
         mock_repo = AsyncMock()
         mock_repo.get_position_cycle_by_public_id = AsyncMock(side_effect=RuntimeError("DB"))
         mock_repo_fn.return_value = mock_repo
         service = PlanExecutorService()
-        assert await service._is_cycle_open("c1") is False
+        with pytest.raises(RuntimeError, match="DB"):
+            await service._is_cycle_open("c1")
 
 
 class TestTransitionPlanEdgeCases:

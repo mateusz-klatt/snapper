@@ -2423,22 +2423,17 @@ class PlanExecutorService(RegisterableProcess):
     async def _is_cycle_open(self, cycle_public_id: str) -> bool:
         """Check if a position cycle is still open.
 
+        A failed lookup reaches the caller, because it is no answer. Taking it for a
+        closed position would cancel a stop at the moment it fires.
+
         Args:
             cycle_public_id: Cycle to check.
 
         Returns:
             True if cycle exists and status is open, False otherwise.
         """
-        try:
-            cycle = await self.repository.get_position_cycle_by_public_id(
-                cycle_public_id, as_of=None
-            )
-        except Exception as exc:
-            logger.error("Cycle lookup failed for {}: {}", cycle_public_id, exc)
-            return False
-        if cycle is None:
-            return False
-        return cycle["status"] == "open"
+        cycle = await self.repository.get_position_cycle_by_public_id(cycle_public_id, as_of=None)
+        return cycle is not None and cycle["status"] == "open"
 
     async def _sweep_cycle_closures(self) -> None:
         """Check armed plans for closed cycles.
@@ -2848,7 +2843,12 @@ class PlanExecutorService(RegisterableProcess):
         commands: list[JsonObject],
         trigger: str,
     ) -> None:
-        """Dispatch evaluator-emitted commands without aborting caller flow."""
+        """Dispatch evaluator-emitted commands without aborting caller flow.
+
+        An error before the close of a live stop was stored leaves its plan armed. It
+        counts as a refusal: the next try waits a little and operators hear after a
+        minute. A paper stop tries again too, but it risks nothing and nobody is alerted.
+        """
         if not commands:
             return
         try:
@@ -2856,6 +2856,17 @@ class PlanExecutorService(RegisterableProcess):
                 await self._dispatch_commands(plan_public_id, commands)
         except Exception as exc:
             logger.error("dispatch failed for plan {} on {}: {}", plan_public_id, trigger, exc)
+            plan = self.plans.get(plan_public_id)
+            if (
+                plan is not None
+                and self._is_protective_plan(plan)
+                and plan["mode"] == ExecutionModeEnum.LIVE
+                and plan["status"] == ExecutionPlanStatusEnum.ARMED
+                and not self._extract_child_ids(plan["params"])
+            ):
+                await self._record_retryable_halt_block(
+                    plan_public_id, type(exc).__name__, datetime.now(UTC)
+                )
 
     @staticmethod
     def _classify_fill_update(
