@@ -2471,6 +2471,11 @@ Trading mode still applies, and so do the caps as described under
 | `live_halt_reduction_unproven` | It may reduce, but the evidence is missing or late, or an unsettled sibling still claims what the wallet holds | retried |
 | `live_halt_state_unavailable` | The latch is missing or unreadable | retried |
 
+If a leg of a paired group ends refused with one of these codes, the group is
+never flattened automatically, not even after a reset. That includes
+`live_halt_state_unavailable`: nobody could tell whether a stop was set at that
+moment, so a person decides.
+
 An empty latch table reads as unavailable, never as released. Migration 0083
 seeds a release only when creating the table. Replaying the migration
 preserves a missing current row. A stop repairs it into a latched episode.

@@ -1,5 +1,6 @@
 """Exits that Snapper refused before the venue saw them go back to the poll."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -85,6 +86,12 @@ async def _bought(
     return run, strategy
 
 
+async def _every_hold_ended(run: _RoundTrip) -> None:
+    """Wait until the executor holds no exit, because one hold can start the next."""
+    while holds := tuple(run.executor._live_halt_retry_tasks):
+        await asyncio.gather(*holds)
+
+
 async def test_contested_exit_is_sold_once_after_the_claim_ends(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -108,9 +115,9 @@ async def test_contested_exit_is_sold_once_after_the_claim_ends(
         first = await journal(repo)
         assert first is not None and first.sell_command_public_id is not None
         await run.outbox._dispatch_batch()
-        [held] = run.executor._live_halt_retry_tasks
+        assert run.executor._live_halt_retry_tasks
         contested.setattr(run.executor.settings, "trade_command_dispatch_ttl_s", 1e-6)
-        await held
+        await _every_hold_ended(run)
     await run.reconciler._reconcile_cycle()
     assert len(run.venue.orders) == 1
 

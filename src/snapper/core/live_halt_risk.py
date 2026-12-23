@@ -22,6 +22,12 @@ The last two are in :data:`LIVE_HALT_RETRYABLE_CODES`. A system reduction
 retries them instead of treating them as a final answer. Every other order is
 refused.
 
+:data:`LIVE_HALT_STATE_UNAVAILABLE` counts as evidence of a stop on purpose,
+although it only says that nobody could read the latch. A stop may have been set
+at that moment. If such an order ends refused, its paired group is never
+flattened automatically, and a person decides. The other mistake would be worse:
+closing a position by itself while the owner has stopped live trading.
+
 :data:`LIVE_CAP_REDUCTION_UNPROVEN` is retryable too. A size cap raises it for a
 possible reduction it cannot prove yet. It says nothing about the latch, so it
 is not in :data:`LIVE_HALT_REFUSAL_CODES`, which count as evidence of a stop.

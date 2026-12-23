@@ -324,16 +324,26 @@ async def test_refused_sibling_without_venue_evidence_claims_nothing(
 
 
 @pytest.mark.parametrize(
-    ("instrument", "reduces"), [("BTC-EUR", True), (None, True), ("EUR-USD", False)]
+    ("exchange", "instrument", "reduces"),
+    [
+        ("kraken", "BTC-EUR", True),
+        ("kraken", None, True),
+        ("kraken", "EUR-USD", False),
+        ("walutomat", "EUR-USD", True),
+    ],
 )
-def test_cash_sell_of_euros_adds_exposure(instrument: str | None, reduces: bool) -> None:
+def test_cash_sell_of_euros_adds_exposure(
+    exchange: str, instrument: str | None, reduces: bool
+) -> None:
     """Treat a sell that pays with the settlement currency as an entry.
 
-    Given: A cash sell at Kraken without leverage.
+    Given: A cash sell without leverage, at Kraken or at a venue without a live wallet in euros.
     When: Its pair names euros as the base, another base, or isn't known yet.
-    Then: Only the sell of euros can't be a reduction, because it buys the other currency.
+    Then: Only the sell of euros at Kraken can't be a reduction, because it buys the other
+        currency with what the wallet counts in.
     """
-    assert may_only_reduce(replace(_SELL, native_instrument=instrument)) is reduces
+    order = replace(_SELL, exchange=exchange, native_instrument=instrument)
+    assert may_only_reduce(order) is reduces
 
 
 async def test_futures_reduction_needs_a_fenced_claim(halt_repo: SQLAlchemyRepository) -> None:
