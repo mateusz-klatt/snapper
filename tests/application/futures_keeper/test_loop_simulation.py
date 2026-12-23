@@ -30,8 +30,8 @@ from tests.application.futures_keeper.fakes import WALLET
 from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeTables
 from tests.core import test_futures_target_keeper_simulation as rules
-
-_Faults, _Kraken = rules._Faults, rules._Kraken
+from tests.core.test_futures_target_keeper_simulation import _Faults
+from tests.core.test_futures_target_keeper_simulation import _Kraken
 
 
 class _Restart(BaseException):

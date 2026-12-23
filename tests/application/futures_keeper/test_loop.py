@@ -69,7 +69,7 @@ class _World:
 
     async def passes(self, *moments: str) -> list[str]:
         """Make a pass at each of these times and return what each did with ETH."""
-        notes = []
+        notes: list[str] = []
         for moment in moments:
             self.clock.move_to(moment)
             await self.keeper.make_pass()

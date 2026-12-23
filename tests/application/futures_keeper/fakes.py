@@ -8,11 +8,13 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Final
+from typing import override
 from zoneinfo import ZoneInfo
 
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.services.settings import SettingsService
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FILL_PREFIX
@@ -28,6 +30,7 @@ from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 
 WALLET: Final = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
@@ -74,6 +77,37 @@ class FakeClock:
     def move_to(self, clock: str) -> None:
         """Set the time of the day."""
         self.now = at(clock)
+
+
+class FakeSettings(SettingsService):
+    """Settings in memory that remember who changed them."""
+
+    def __new__(cls) -> FakeSettings:
+        """Bypass the singleton of the real service."""
+        return object.__new__(cls)
+
+    def __init__(self) -> None:
+        """Start without any setting and without a connection to anything."""
+        self.values: dict[str, JsonValue] = {}
+        self.writers: dict[str, str | None] = {}
+
+    async def get_setting_fresh(self, key: str) -> JsonValue:
+        """Return the stored value, or None. The cache isn't available here."""
+        return self.values.get(key)
+
+    @override
+    async def update_setting(
+        self,
+        key: str,
+        value: JsonValue,
+        category: str = "system",
+        description: str | None = None,
+        updated_by: str | None = None,
+        force_encrypt_cleartext: bool = True,
+    ) -> None:
+        """Store a value and its writer."""
+        self.values[key] = value
+        self.writers[key] = updated_by
 
 
 class FakeTables(KeeperTables):

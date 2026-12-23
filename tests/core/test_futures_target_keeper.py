@@ -932,6 +932,77 @@ def test_troubles_after_a_test_by_hand(
     assert find_troubles(rounds, look) == codes
 
 
+def _test_before_the_strategy(ends: str, *closings: KeeperRecord) -> list[KeeperRecord]:
+    """Return a test by hand of 08:30, still open, and the strategy's position of 09:03."""
+    test = [
+        _record(SENT, "0.015", "08:30"),
+        _record(ACCEPTED, "0.015", "08:30"),
+        *closings,
+    ]
+    first, *others = (replace(item, order=replace(item.order, round_number=1)) for item in test)
+    return [replace(first, ends_at=_at(ends)), *others, *_held()]
+
+
+@pytest.mark.parametrize(
+    ("records", "look", "codes"),
+    [
+        (_test_before_the_strategy("09:15"), _look("09:29:59", "0.030"), ()),
+        (_test_before_the_strategy("09:15"), _look("09:30", "0.030"), ("still_open",)),
+        (
+            _test_before_the_strategy("09:25", *_closing(None, clock="09:29:01")),
+            _look("09:30", "0.040"),
+            (),
+        ),
+        (
+            _test_before_the_strategy("09:25", *_closing(None, clock="09:29")),
+            _look("09:30", "0.040"),
+            ("foreign_position",),
+        ),
+    ],
+)
+def test_troubles_of_an_earlier_round(
+    records: list[KeeperRecord], look: KeeperLook, codes: tuple[str, ...]
+) -> None:
+    """Look at every open round, not only at the newest one.
+
+    Given: A test by hand that is still open when the strategy opens its own position.
+    When: The test is overdue, or its closing order left less than a minute ago.
+    Then: The first is a trouble. After the second, Kraken's position may still change, so a
+        wrong size is a trouble only a moment later.
+    """
+    rounds = read_rounds(records)
+    assert [item.first.round_number for item in rounds] == [1, 0]
+    assert find_troubles(rounds, look) == codes
+
+
+@pytest.mark.parametrize(
+    ("shown", "codes"),
+    [("-0.015", ()), ("-0.016", ("foreign_position",)), ("0.015", ("foreign_position",))],
+)
+def test_troubles_of_a_short_position(shown: str, codes: tuple[str, ...]) -> None:
+    """Expect a short position below zero.
+
+    Given: A round that sold and got its whole size.
+    When: Kraken shows that size short, too much of it, or the same size long.
+    Then: Only the first is right.
+    """
+    records = [replace(item, side=SELL) for item in _held()]
+    assert find_troubles(read_rounds(records), _look("12:00", shown)) == codes
+
+
+def test_last_attempt_that_fails_is_reported_at_once() -> None:
+    """Don't wait for another opening order that can't come.
+
+    Given: An opening order that came too late, and then the same with the last attempt.
+    When: Less than a minute has passed.
+    Then: After the first there is still hope. After the last one the owner hears about it.
+    """
+    attempts = [_record(event, attempt=number) for number in (1, 2) for event in (SENT, EXPIRED)]
+    look = _look("09:03:59")
+    assert find_troubles(read_rounds(attempts[:2]), look) == ()
+    assert find_troubles(read_rounds(attempts), look) == ("opening_failed",)
+
+
 def test_client_order_id_names_one_order() -> None:
     """Give the same order the same ID everywhere, and every other order another one.
 
