@@ -26,7 +26,10 @@ from snapper.application.trade.reconciler import ReconciliationLoop
 from snapper.application.trade.trade_service import TradeService
 from snapper.config.credentials import CredentialVersion
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletCredentialChangedError
@@ -668,6 +671,22 @@ async def test_stale_frame_is_rejected_while_kraken_is_down(outage: _Outage) -> 
     assert await fence_tests._is_closed_as_never_sent(outage.case, request.client_order_id)
 
 
+async def _expired_exit(
+    outage: _Outage, monkeypatch: pytest.MonkeyPatch
+) -> tuple[ExchangeOrderRequest, PendingOrderState]:
+    """Track a covered sell whose frame is 40 seconds old while Kraken answers nothing."""
+    case = outage.case
+    case.venue.failing.clear()
+    await case.observation("0.2")
+    case.venue.failing = {"GetApiKeyInfo", "OpenOrders", "Balance", "OpenPositions"}
+    request = case.request(0.2, OrderSideEnum.SELL)
+    await outage.dispatched(request, created_s=40, dispatched_s=39)
+    pending = PendingOrderState(request=await outage.frame(request), live_halt_deferrals=15)
+    outage.executor.pending_orders[request.client_order_id] = pending
+    monkeypatch.setattr(executor_base, "_LIVE_HALT_RETRY_DELAY_S", 0)
+    return request, pending
+
+
 async def test_held_exit_ends_when_its_frame_expires(
     outage: _Outage, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -678,17 +697,9 @@ async def test_held_exit_ends_when_its_frame_expires(
     Then: The exit is rejected, so its owner can sell again, and the executor drops the frame.
     """
     case = outage.case
-    case.venue.failing.clear()
-    await case.observation("0.2")
-    case.venue.failing = {"GetApiKeyInfo", "OpenOrders", "Balance", "OpenPositions"}
-    request = case.request(0.2, OrderSideEnum.SELL)
-    await outage.dispatched(request, created_s=40, dispatched_s=39)
-    frame = await outage.frame(request)
-    pending = PendingOrderState(request=frame, live_halt_deferrals=15)
-    outage.executor.pending_orders[request.client_order_id] = pending
-    monkeypatch.setattr(executor_base, "_LIVE_HALT_RETRY_DELAY_S", 0)
+    request, pending = await _expired_exit(outage, monkeypatch)
 
-    await outage.executor._retry_deferred_reduction(frame, pending)
+    await outage.executor._retry_deferred_reduction(pending.request, pending)
 
     outage.lookup.assert_not_awaited()
     assert outage.published() == [_REJECTED_TOPIC]
@@ -697,6 +708,54 @@ async def test_held_exit_ends_when_its_frame_expires(
     case.venue.failing.clear()
     assert await case.command(replace(request, client_order_id=str(uuid7())))
     case.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("codes", "cause"),
+    [
+        (
+            [LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
+            "the account could not be read in time. Try again",
+        ),
+        (
+            [
+                LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+                LIVE_WALLET_EXIT_CONTESTED,
+                LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+            ],
+            "an earlier order still reserves this quantity. Try again in a few minutes",
+        ),
+        (
+            [LIVE_HALT_STATE_UNAVAILABLE, LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
+            LIVE_HALT_STATE_UNAVAILABLE,
+        ),
+    ],
+    ids=["account-not-read", "still-reserved", "code-without-a-text"],
+)
+async def test_rejection_of_a_held_exit_says_why(
+    outage: _Outage, monkeypatch: pytest.MonkeyPatch, codes: list[str], cause: str
+) -> None:
+    """The owner learns what held the order, in the alert and next to the order.
+
+    Given: A covered sell that the executor held back for one or more reasons.
+    When: Its frame expires before it could be sent.
+    Then: The published and the stored rejection name the cause. A reservation of an
+        earlier order wins over the others, because the owner has to wait for its end.
+    """
+    request, pending = await _expired_exit(outage, monkeypatch)
+    pending.live_halt_deferrals = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(outage.executor, "_retry_deferred_reduction", AsyncMock())
+        held = [outage.executor._defer_possible_reduction(pending.request, code) for code in codes]
+        await asyncio.gather(*outage.executor._live_halt_retry_tasks)
+
+    await outage.executor._retry_deferred_reduction(pending.request, pending)
+
+    assert held == [True] * len(codes)
+    reason = f"{_NEVER_SENT}: {cause}"
+    assert outage.published() == [_REJECTED_TOPIC]
+    assert [call.args[1].reason for call in outage.send.await_args_list] == [reason]
+    assert await outage.rejections(request) == [reason]
 
 
 @pytest.mark.parametrize("gate", ["ttl_disabled", "legacy_frame", "fresh_frame"])

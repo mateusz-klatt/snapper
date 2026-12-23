@@ -1046,7 +1046,9 @@ has since expired. Elapsed time alone never releases a guard. A dispatched
 Kraken order without that marker never left. The executor closes its
 reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
-was never sent to Kraken`.
+was never sent to Kraken`. If the executor held a closing order before, the line
+also says why, for example `an earlier order still reserves this quantity. Try
+again in a few minutes`. The alert carries the same text.
 
 Two kinds of unsent orders end differently:
 

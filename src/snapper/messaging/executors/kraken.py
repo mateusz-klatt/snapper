@@ -39,6 +39,8 @@ from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -61,6 +63,12 @@ A held wallet fence can use up a pass. The orders behind it wait for the next on
 """
 
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
+_NOT_SENT_BECAUSE = {
+    LIVE_WALLET_EXIT_CONTESTED: (
+        "an earlier order still reserves this quantity. Try again in a few minutes"
+    ),
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE: "the account could not be read in time. Try again",
+}
 
 _UNSENT_PAGE_AFTER_S = 600.0
 """How long the closure of one unsent order may keep failing before its owner is paged.
@@ -317,7 +325,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         if not await self._disposition_stale_protective_child(
             order, pending=pending, command=command
         ):
-            await self._reject_unsent_order(order)
+            await self._reject_unsent_order(order, pending)
         elif not await self._is_refused(client_id):
             logger.warning(
                 "Protective Kraken order {} never left, but its plan can't take it back", client_id
@@ -369,10 +377,20 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             else:
                 self._unsent_closure_failing_since.setdefault(client_id, time.monotonic())
 
-    async def _reject_unsent_order(self, order: OrderRequestData) -> None:
-        """Release the engine's intent, and record the rejection once that is published."""
+    async def _reject_unsent_order(
+        self, order: OrderRequestData, pending: PendingOrderState | None
+    ) -> None:
+        """Release the engine's intent, and record the rejection once that is published.
+
+        The owner reads the reason in the alert and next to the order. If the
+        order was held, it also says why and what to do.
+        """
         client_id = order.client_order_id
-        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+        reason = _NEVER_SENT_ERROR
+        if pending is not None and pending.held_because is not None:
+            cause = _NOT_SENT_BECAUSE.get(pending.held_because, pending.held_because)
+            reason = f"{reason}: {cause}"
+        if not await self._publish_order_status(order, OrderEventEnum.REJECTED, reason=reason):
             logger.warning("Rejection of unsent Kraken order {} is not published yet", client_id)
             return
         try:
@@ -383,7 +401,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                     "instrument": order.instrument,
                     "client_order_id": client_id,
                     "side": order.side,
-                    "error": _NEVER_SENT_ERROR,
+                    "error": reason,
                     "strategy_tag": order.strategy_tag,
                 }
             )
@@ -393,7 +411,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
             return
         self._dispatched_absence_counts.pop(client_id, None)
-        logger.warning("Rejected Kraken order {}: {}", client_id, _NEVER_SENT_ERROR)
+        logger.warning("Rejected Kraken order {}: {}", client_id, reason)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.
