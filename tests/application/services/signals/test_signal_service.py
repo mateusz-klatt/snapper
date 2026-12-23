@@ -675,6 +675,35 @@ class TestSignalServiceCoverage:
             assert inst.symbol_public_id == BTC_USD_SYMBOL_PUBLIC_ID
             assert inst.exchange == "testexchange"
 
+    @pytest.mark.parametrize(
+        ("exchange", "source"), [("paper", "kraken_futures"), ("kraken", None)]
+    )
+    async def test_first_paper_signal_records_the_price_source(
+        self, signal_service: SignalReadService, exchange: str, source: str | None
+    ) -> None:
+        """The signal that creates a paper instrument also names its live venue.
+
+        Given: A symbol that only Kraken Futures lists,
+        When: A strategy stores its first signal, which wants no position,
+        Then: A new paper instrument takes its prices from Kraken Futures. A live
+            instrument has its own prices and names no source.
+        """
+        repo = signal_service.repo
+        tracker = SequenceTracker()
+        await repo.ensure_instrument(
+            BTC_USD_SYMBOL_PUBLIC_ID, "kraken_futures", tracker.session_id, 1, FIXED_TEST_TIME
+        )
+        signal = StrategySignal("BTC-USD", "sell", 0.0, "no position", 50000.0)
+        stored = await signal_service.store_signal(
+            signal, exchange, tracker.session_id, 1, tracker, FIXED_TEST_TIME
+        )
+        assert len(stored) == 36
+        async with repo.session() as session:
+            sources = await session.scalars(
+                select(Instrument.source_exchange).where(Instrument.exchange == exchange)
+            )
+            assert sources.all() == [source]
+
     async def test_store_signal_error_handling(
         self, signal_service: SignalReadService, sample_signal: StrategySignal
     ) -> None:

@@ -9,12 +9,12 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketSubscribeExchange
 from snapper.data.models import Instrument
 from snapper.data.models import where_current_revision
-from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import Repository
 
 _LIVE_VENUES = frozenset(get_args(MarketSubscribeExchange))
 
 
-async def new_paper_source(repo: SQLAlchemyRepository, symbol_public_id: str) -> str | None:
+async def new_paper_source(repo: Repository, symbol_public_id: str) -> str | None:
     """Name the source venue for a paper instrument that is about to be created.
 
     A paper instrument has no prices of its own. Without a source its position
@@ -22,6 +22,10 @@ async def new_paper_source(repo: SQLAlchemyRepository, symbol_public_id: str) ->
     applies. Kraken Spot wins if it lists the symbol, as in migration 0080.
     Otherwise exactly one live venue must list it, because anything else would
     be a guess.
+
+    Two processes create paper instruments: a strategy when it stores its first
+    signal, and the trader when it handles that signal. Either can be first, so
+    both ask here.
 
     A paper instrument that exists already is left alone, even without a source.
     A source that starts now would split the price history of its older fills,
