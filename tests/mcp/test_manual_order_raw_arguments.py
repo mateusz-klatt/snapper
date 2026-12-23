@@ -286,22 +286,56 @@ async def test_complete_registered_schema_and_original_metadata_are_preserved(
     assert tool.fn_metadata.convert_result(result) == original.convert_result(result)
 
 
-@pytest.mark.parametrize("field", ["wallet_public_id", "operator_public_id", "ai_review_public_id"])
-def test_optional_identifier_preprocessing_is_unchanged(boundary: _Boundary, field: str) -> None:
-    """Non-numeric nullable identifiers retain SDK JSON-string preprocessing.
+_IDENTIFIERS = ("wallet_public_id", "operator_public_id", "ai_review_public_id")
+_VALID_ID = "019be5fa-5fda-7000-8000-000000000001"
 
-    Given a manual-order optional identifier containing null text,
-    When preprocessing runs with the numeric boundary installed,
-    Then the identifier still becomes genuine None while numeric strings remain raw.
+
+@pytest.mark.parametrize("field", _IDENTIFIERS)
+@pytest.mark.parametrize(
+    ("sent", "expected"),
+    [
+        (None, None),
+        ("null", None),
+        (" null\n", None),
+        (_VALID_ID, _VALID_ID),
+        ("nullable", "nullable"),
+        ("NULL", "NULL"),
+        ("", ""),
+    ],
+)
+def test_text_null_is_no_identifier(
+    boundary: _Boundary, field: str, sent: str | None, expected: str | None
+) -> None:
+    """Only a real null and the text ``null`` mean that no ID was given.
+
+    Given: A manual order with one optional ID, and a price sent as the text ``null``.
+    When: The registered tool prepares and validates its arguments.
+    Then: The ID is ``None`` for null in both forms and unchanged for any other text,
+        the price stays text, and the caller's arguments are not modified.
     """
+    metadata = _manual_tool(boundary.server).fn_metadata
     arguments = _arguments()
-    arguments[field] = "null"
+    arguments[field] = sent
+    assert metadata.validate_arguments(arguments)[field] == expected
     arguments["price"] = "null"
     snapshot = arguments.copy()
-    parsed = _manual_tool(boundary.server).fn_metadata.pre_parse_json(arguments)
-    assert parsed[field] is None
+    parsed = metadata.pre_parse_json(arguments)
+    assert parsed[field] == expected
     assert parsed["price"] == "null"
     assert arguments == snapshot
+
+
+def test_omitted_identifiers_stay_absent(boundary: _Boundary) -> None:
+    """An ID that was not sent is not added as an explicit null.
+
+    Given: A manual order without any optional ID.
+    When: The registered tool prepares its arguments.
+    Then: The three keys stay absent, and validation fills in ``None``.
+    """
+    metadata = _manual_tool(boundary.server).fn_metadata
+    assert not set(_IDENTIFIERS) & metadata.pre_parse_json(_arguments()).keys()
+    validated = metadata.validate_arguments(_arguments())
+    assert [validated[field] for field in _IDENTIFIERS] == [None, None, None]
 
 
 class _Output(BaseModel):
@@ -368,7 +402,7 @@ async def test_output_schema_and_conversion_survive_metadata_replacement(shape: 
 
 
 def _container_tool(items: list[int], optional_id: str | None = None) -> JsonObject:
-    """Expose ordinary SDK encoded-container and nullable-identifier preprocessing."""
+    """Expose how the SDK itself reads an encoded container and the text ``null``."""
     return {"items": list(items), "optional_id": optional_id}
 
 
@@ -390,7 +424,7 @@ async def test_unrelated_tool_keeps_sdk_preprocessing(boundary: _Boundary) -> No
     result = await call_raw_tool(
         boundary.server, "container_probe", {"items": "[1, 2]", "optional_id": "null"}
     )
-    assert result == {"items": [1, 2], "optional_id": None}
+    assert result == {"items": [1, 2], "optional_id": "null"}
     boundary.repository.assert_not_called()
     boundary.caps.assert_not_called()
 

@@ -2165,7 +2165,7 @@ class TestSubmitManualOrderTool:
             :class:`TradeCommandSubmission` handed to
             ``enforcer.guard`` carries ``ai_review_public_id``.
         """
-        review_pid = "review-ok-1"
+        review_pid = "019be5fa-5fda-7000-8000-0000000000a1"
         captured: dict[str, Any] = {}
 
         class _Ctx:
@@ -2231,7 +2231,7 @@ class TestSubmitManualOrderTool:
         repo.insert_trade_command = AsyncMock()
         repo.get_ai_review = AsyncMock(
             return_value={
-                "public_id": "review-stranger",
+                "public_id": "019be5fa-5fda-7000-8000-0000000000a2",
                 "user_public_id": "u-OTHER",
                 "wallet_public_id": "wallet-1",
                 "status": "resolved_approved",
@@ -2255,7 +2255,7 @@ class TestSubmitManualOrderTool:
                     "quantity": 1.0,
                     "wallet_public_id": "wallet-1",
                     "idempotency_key": "idem-cit-stranger",
-                    "ai_review_public_id": "review-stranger",
+                    "ai_review_public_id": "019be5fa-5fda-7000-8000-0000000000a2",
                 },
             )
         assert "owner mismatch" in str(exc.value)

@@ -1,4 +1,4 @@
-"""Preserve manual-order scalar inputs at the MCP SDK boundary."""
+"""Keep manual-order arguments independent of how the MCP SDK reads text."""
 
 from typing import Any
 
@@ -6,24 +6,35 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 
 _MANUAL_ORDER_NUMERIC_FIELDS = ("quantity", "price", "stop_price", "leverage")
+_MANUAL_ORDER_OPTIONAL_IDS = ("wallet_public_id", "operator_public_id", "ai_review_public_id")
 
 
 class ManualOrderMetadata(FuncMetadata):
-    """Retain raw numeric values before existing strict argument validation."""
+    """Read numbers strictly, and the text ``null`` in an optional ID as no ID."""
 
     def pre_parse_json(self, data: dict[str, Any]) -> dict[str, Any]:
-        """Preserve numeric inputs while keeping SDK parsing of other arguments.
+        """Prepare raw arguments for the strict validation that follows.
+
+        AI clients write the text ``null`` for an optional ID they leave out.
+        SDK 2.3 turned it into a real null, SDK 2.4 passes the text on, and
+        then it would be looked up as the ID of a wallet, an operator or a
+        review. Numbers stay exactly as they were sent.
 
         Args:
             data: Raw arguments supplied to the registered tool.
 
         Returns:
-            SDK-preparsed arguments with the supplied numeric inputs restored.
+            SDK-preparsed arguments with the supplied numeric inputs restored
+            and every optional ID sent as the text ``null`` set to ``None``.
         """
         parsed = super().pre_parse_json(data)
         for name in _MANUAL_ORDER_NUMERIC_FIELDS:
             if name in data:
                 parsed[name] = data[name]
+        for name in _MANUAL_ORDER_OPTIONAL_IDS:
+            value = parsed.get(name)
+            if isinstance(value, str) and value.strip() == "null":
+                parsed[name] = None
         return parsed
 
 
