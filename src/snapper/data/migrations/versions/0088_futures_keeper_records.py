@@ -25,6 +25,8 @@ _CHECKS = {
     "event": "event IN ('sent', 'accepted', 'expired', 'refused', 'empty', 'finished')"
     " OR event LIKE 'fill:%'",
     "end": "(event = 'sent' AND purpose = 'open') = (ends_at IS NOT NULL)",
+    "round": "round_number >= 0",
+    "attempt": "attempt >= 1",
 }
 
 

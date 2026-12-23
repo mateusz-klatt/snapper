@@ -77,6 +77,11 @@ CK_FUTURES_KEEPER_EVENT: Final[str] = (
     " OR event LIKE 'fill:%'"
 )
 CK_FUTURES_KEEPER_END: Final[str] = "(event = 'sent' AND purpose = 'open') = (ends_at IS NOT NULL)"
+CK_FUTURES_KEEPER_ROUND: Final[str] = "round_number >= 0"
+CK_FUTURES_KEEPER_ATTEMPT: Final[str] = "attempt >= 1"
+
+MAX_EVENT_LENGTH: Final[int] = 80
+"""Longest event that the table can store."""
 
 SEND_WINDOW: Final[timedelta] = timedelta(seconds=20)
 """An opening order that could not leave for this long is dropped and counts as expired.
@@ -121,6 +126,9 @@ ALARM_AFTER: Final[timedelta] = timedelta(minutes=15)
 
 ALARM_CLOSINGS: Final[int] = 3
 
+NEWS_TIME: Final[timedelta] = timedelta(hours=1)
+"""Time for which a trouble of a round is still reported after the round is over."""
+
 TAKER_FEE: Final[Decimal] = Decimal("0.0005")
 """Fee that is assumed for an execution as long as its fill doesn't name one."""
 
@@ -130,8 +138,15 @@ MAX_VALUE_USD: Final[Decimal] = Decimal(25)
 _CLIENT_ORDER_IDS: Final[UUID] = UUID("0a73a192-dfb7-448c-ad39-c1a0c081a786")
 
 _NOTHING: Final[Decimal] = Decimal(0)
+_NO_TIME: Final[timedelta] = timedelta(0)
 
 _ANSWERS: Final[tuple[str, ...]] = (ACCEPTED, EXPIRED, REFUSED, EMPTY)
+
+
+def _require_finite(*amounts: Decimal | None) -> None:
+    """Refuse NaN and infinity, which can't be compared with a limit."""
+    if any(amount is not None and not amount.is_finite() for amount in amounts):
+        raise ValueError("an amount must be a finite number")
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,7 +155,8 @@ class KeeperContract:
 
     Attributes:
         step: Smallest size and smallest difference between two sizes.
-        max_size: Largest size, whatever the price says. It protects against a wrong price.
+        max_size: Largest size of a position with the largest allowed value, whatever the
+            price says. It protects against a wrong price.
     """
 
     step: Decimal
@@ -211,6 +227,7 @@ class KeeperPlan:
             ValueError: The contract is unknown, an amount is out of bounds or the times are
                 not in order.
         """
+        _require_finite(self.value_usd, self.equity_floor_usd, self.loss_limit_usd)
         if self.scope.instrument not in KEEPER_CONTRACTS:
             raise ValueError(f"{self.scope.instrument} is not a contract of the target keeper")
         if not _NOTHING < self.value_usd <= MAX_VALUE_USD:
@@ -234,18 +251,23 @@ class KeeperPlan:
         """
         return datetime.combine(day, clock, self.zone)
 
-    def size_at(self, price: Decimal) -> Decimal:
+    def size_at(self, price: Decimal, largest: Decimal | None = None) -> Decimal:
         """Return the size that has the wanted value.
+
+        A plan over a smaller value has a smaller largest size too, so a wrong price can't
+        multiply it either.
 
         Args:
             price: Last price of the contract in USD, above zero.
+            largest: Size of a test by hand, or None.
 
         Returns:
-            A multiple of the step, rounded down. Zero if one step is worth too much.
+            A multiple of the step, rounded down. Zero if one step is too much.
         """
         contract = KEEPER_CONTRACTS[self.scope.instrument]
-        steps = (self.value_usd / price / contract.step).to_integral_value(ROUND_FLOOR)
-        return min(steps * contract.step, contract.max_size)
+        limit = contract.max_size * self.value_usd / MAX_VALUE_USD
+        size = min(self.value_usd / price, limit, limit if largest is None else largest)
+        return (size / contract.step).to_integral_value(ROUND_FLOOR) * contract.step
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,12 +288,22 @@ class KeeperOrder:
     purpose: KeeperPurpose
     attempt: int
 
+    def __post_init__(self) -> None:
+        """Refuse numbers that no order can have.
+
+        Raises:
+            ValueError: The round is below 0 or the attempt below 1.
+        """
+        if self.round_number < 0 or self.attempt < 1:
+            raise ValueError("rounds are counted from 0 and attempts from 1")
+
     @property
     def client_order_id(self) -> str:
         """Return the ID that Kraken gets with the order.
 
         The same order has the same ID in every process and with every database, and Kraken
-        refuses a second order with an ID that it knows.
+        refuses a second order with an ID that it knows. This doesn't protect against two
+        processes that open different rounds.
 
         Returns:
             A UUID made from the identity.
@@ -298,7 +330,7 @@ class KeeperRecord:
         side: Side of the order.
         size: Wanted size of a sent order, and executed size of an accepted one or of a
             fill. Zero for every other event.
-        happened_at: When it happened.
+        happened_at: When it happened, by our clock. A fill has Kraken's time.
         price: Last known price of a sent order, and average price of an execution.
         fee: Fee of a fill in USD, if Kraken named one.
         reason: Why the order was sent, or what Kraken answered.
@@ -316,14 +348,18 @@ class KeeperRecord:
     ends_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        """Refuse an execution without a size or a price.
+        """Refuse an execution without a size or a price, and what can't be stored.
 
         An unknown price would falsify the result. A size of zero would end a round although
         nobody knows whether its order was executed.
 
         Raises:
-            ValueError: Size or price of an execution is missing or not above zero.
+            ValueError: Size or price of an execution is missing or not above zero, an amount
+                is not finite, or the event is too long.
         """
+        _require_finite(self.size, self.price, self.fee)
+        if len(self.event) > MAX_EVENT_LENGTH:
+            raise ValueError("the event is too long")
         is_execution = self.event == ACCEPTED or self.event.startswith(FILL_PREFIX)
         if is_execution and (self.size <= 0 or self.price is None or self.price <= 0):
             raise ValueError("an execution must have a size and a price")
@@ -376,6 +412,14 @@ class KeeperWish:
     round_number: int = 0
     size: Decimal | None = None
 
+    def __post_init__(self) -> None:
+        """Refuse a size that is no number.
+
+        Raises:
+            ValueError: The size is not finite.
+        """
+        _require_finite(self.size)
+
 
 @dataclass(frozen=True, slots=True)
 class KeeperPosition:
@@ -392,6 +436,14 @@ class KeeperPosition:
     read_at: datetime
     server_time: datetime
     repeats: int
+
+    def __post_init__(self) -> None:
+        """Refuse a size that is no number.
+
+        Raises:
+            ValueError: The size is not finite.
+        """
+        _require_finite(self.size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +463,14 @@ class KeeperAccount:
     equity_usd: Decimal
     last_price: Decimal
     price_at: datetime
+
+    def __post_init__(self) -> None:
+        """Refuse an amount that is no number.
+
+        Raises:
+            ValueError: The value of the account or the price is not finite.
+        """
+        _require_finite(self.equity_usd, self.last_price)
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,7 +514,7 @@ class KeeperOrderState:
         order: The order.
         side: Its side.
         size: Its wanted size.
-        sent_at: When it was sent.
+        sent_at: When it was sent, or the time of its oldest record if that one was lost.
         outcome: Event of Kraken's answer, or None without an answer.
         executed: Size that was certainly executed.
         value_usd: Value of that size at the price it was executed at.
@@ -500,12 +560,12 @@ class KeeperRound:
     Attributes:
         openings: The opening orders, first attempt first. There is always one.
         closings: The closing orders, first attempt first.
-        is_finished: Whether a record says that nothing is left.
+        finished_at: Time of the record that says that nothing is left, or None without it.
     """
 
     openings: tuple[KeeperOrderState, ...]
     closings: tuple[KeeperOrderState, ...]
-    is_finished: bool
+    finished_at: datetime | None
 
     @property
     def first(self) -> KeeperOrder:
@@ -533,6 +593,16 @@ class KeeperRound:
             Time of its first record.
         """
         return max(state.sent_at for state in (*self.openings, *self.closings))
+
+    @property
+    def last_closing(self) -> int:
+        """Return the number of the last closing order that the records know.
+
+        Returns:
+            Its attempt, or 0 without one. The records of an order that was sent while the
+            database was away can be lost, so there may be fewer orders than this.
+        """
+        return self.closings[-1].order.attempt if self.closings else 0
 
     @property
     def held(self) -> Decimal:
@@ -573,7 +643,7 @@ class KeeperRound:
         Returns:
             True once it is finished, and when no opening order can have executed anything.
         """
-        return self.is_finished or not any(state.possible for state in self.openings)
+        return self.finished_at is not None or not any(state.possible for state in self.openings)
 
     @property
     def result_usd(self) -> Decimal:
@@ -623,27 +693,28 @@ def _executed(states: Iterable[KeeperOrderState]) -> Decimal:
     return sum((state.executed for state in states), _NOTHING)
 
 
-def _order_state(order: KeeperOrder, records: Sequence[KeeperRecord]) -> KeeperOrderState:
+def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> KeeperOrderState:
     """Put the records of one order together.
 
     Kraken's answer and its fills report the same executions. The fills name the fee, but
     they may arrive late, so the larger of the two sums counts.
     """
-    events = {record.event: record for record in records}
+    records = events.values()
+    first = events.get(SENT) or min(records, key=lambda record: record.happened_at)
     fills = [record for record in records if record.event.startswith(FILL_PREFIX)]
     accepted = [events[ACCEPTED]] if ACCEPTED in events else []
     filled, answered = (sum((item.size for item in some), _NOTHING) for some in (fills, accepted))
     best = fills if filled >= answered else accepted
     return KeeperOrderState(
         order=order,
-        side=records[0].side,
+        side=first.side,
         size=max(record.size for record in records),
-        sent_at=min(record.happened_at for record in records),
+        sent_at=first.happened_at,
         outcome=next((name for name in _ANSWERS if name in events), None),
         executed=max(filled, answered),
         value_usd=sum((record.value_usd for record in best), _NOTHING),
         fee_usd=sum((record.fee_usd for record in best), _NOTHING),
-        ends_at=next((record.ends_at for record in records if record.ends_at), None),
+        ends_at=first.ends_at,
     )
 
 
@@ -651,15 +722,16 @@ def read_rounds(records: Iterable[KeeperRecord]) -> tuple[KeeperRound, ...]:
     """Turn the records of one contract into its rounds.
 
     Args:
-        records: Records in any order, all with the same scope.
+        records: Records in any order, all with the same scope. A record that comes twice,
+            for example from the memory and from the database, counts once.
 
     Returns:
         The rounds in the order in which they were opened. A test by hand can come before
         the round of the strategy on the same day, or after it.
     """
-    orders: dict[KeeperOrder, list[KeeperRecord]] = {}
+    orders: dict[KeeperOrder, dict[str, KeeperRecord]] = {}
     for record in records:
-        orders.setdefault(record.order, []).append(record)
+        orders.setdefault(record.order, {}).setdefault(record.event, record)
     groups: dict[tuple[date, int], list[KeeperOrder]] = {}
     for order in sorted(orders, key=lambda item: item.attempt):
         groups.setdefault((order.trading_day, order.round_number), []).append(order)
@@ -668,9 +740,11 @@ def read_rounds(records: Iterable[KeeperRecord]) -> tuple[KeeperRound, ...]:
         states = [_order_state(order, orders[order]) for order in members]
         openings = tuple(state for state in states if state.order.purpose == "open")
         closings = tuple(state for state in states if state.order.purpose == "close")
-        is_finished = any(item.event == FINISHED for order in members for item in orders[order])
+        ends = [
+            orders[order][FINISHED].happened_at for order in members if FINISHED in orders[order]
+        ]
         if openings:
-            rounds.append(KeeperRound(openings, closings, is_finished))
+            rounds.append(KeeperRound(openings, closings, min(ends, default=None)))
     return tuple(sorted(rounds, key=lambda item: item.openings[0].sent_at))
 
 
@@ -697,6 +771,15 @@ def decide(
     Nothing may be sent if that record exists already, because then another process has sent
     the order.
 
+    Two more things are up to the caller:
+
+    - It asks for the fills of every order without an answer before it asks for the next
+      step. A closing order without an answer and without a fill counts as not executed,
+      so it is sent again. That could close a position that somebody else holds.
+    - Only one loop may open positions of a wallet. Two loops that see different wishes
+      would open two different rounds. Such rounds are closed one after the other, each at
+      its own end.
+
     Args:
         plan: Plan of the contract, or None without valid settings. Then nothing is opened,
             but an open position is still closed.
@@ -706,13 +789,18 @@ def decide(
     Returns:
         A record to store, or the reason to do nothing.
     """
-    current = next((item for item in rounds if not item.is_over), None)
-    if current is None:
+    unfinished = [item for item in rounds if not item.is_over]
+    if not unfinished:
         return KeeperWait("there is no plan") if plan is None else _open(plan, rounds, look)
-    reason = _reason_to_close(current, look)
-    if reason is None:
-        return KeeperWait(f"holding until {current.ends_at:%Y-%m-%d %H:%M %Z}")
-    return _close(current, look, reason)
+    steps = [
+        _close(item, rounds, look, reason)
+        for item in unfinished
+        if (reason := _reason_to_close(item, look)) is not None
+    ]
+    if not steps:
+        ends_at = min(item.ends_at for item in unfinished)
+        return KeeperWait(f"holding until {ends_at:%Y-%m-%d %H:%M %Z}")
+    return next((step for step in steps if isinstance(step, KeeperRecord)), steps[0])
 
 
 def _reason_to_close(current: KeeperRound, look: KeeperLook) -> str | None:
@@ -725,9 +813,11 @@ def _reason_to_close(current: KeeperRound, look: KeeperLook) -> str | None:
     return None if wish.side == current.side else wish.reason
 
 
-def _close(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord | KeeperWait:
+def _close(
+    current: KeeperRound, rounds: Sequence[KeeperRound], look: KeeperLook, reason: str
+) -> KeeperRecord | KeeperWait:
     """Close what is left of a round, or finish it once nothing is left."""
-    if _is_too_soon([current], look):
+    if _is_too_soon(rounds, look):
         return KeeperWait("the last order is less than 15 seconds old")
     age = look.clock - current.last_sent_at
     position = look.position
@@ -746,7 +836,7 @@ def _close(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord 
 def _is_too_soon(rounds: Iterable[KeeperRound], look: KeeperLook) -> bool:
     """Report whether the pause after the last order isn't over yet."""
     ages = (look.clock - item.last_sent_at for item in rounds)
-    return any(timedelta(0) <= age < ORDER_PAUSE for age in ages)
+    return any(_NO_TIME <= age < ORDER_PAUSE for age in ages)
 
 
 def _close_unseen(current: KeeperRound, look: KeeperLook, reason: str) -> KeeperRecord | KeeperWait:
@@ -769,7 +859,7 @@ def _closing_order(
     """Build the record of the next closing order."""
     first = current.first
     order = KeeperOrder(
-        first.scope, first.trading_day, first.round_number, "close", len(current.closings) + 1
+        first.scope, first.trading_day, first.round_number, "close", current.last_closing + 1
     )
     is_long = current.side == TradeSideEnum.BUY
     side = TradeSideEnum.SELL if is_long else TradeSideEnum.BUY
@@ -797,8 +887,8 @@ def _open(
         return KeeperWait(look.obstacle)
     if position is None or account is None:
         return KeeperWait("Kraken could not be read")
-    wanted = plan.size_at(account.last_price) if account.last_price > 0 else _NOTHING
-    size = wanted if wish.size is None else min(wanted, wish.size)
+    price = account.last_price
+    size = plan.size_at(price, wish.size) if price > 0 else _NOTHING
     obstacle = _find_obstacle(plan, look, position, account, size)
     if obstacle is not None:
         return KeeperWait(obstacle)
@@ -809,7 +899,7 @@ def _open(
         wish.side,
         size,
         look.now,
-        account.last_price,
+        price,
         reason=wish.reason,
         ends_at=look.now + TEST_DURATION if is_test else plan.moment(day, plan.close_at),
     )
@@ -820,7 +910,7 @@ def _next_attempt(rounds: Sequence[KeeperRound], day: date, number: int) -> int 
     for item in rounds:
         if (item.first.trading_day, item.first.round_number) == (day, number):
             is_unsent = all(state.outcome == EXPIRED for state in item.openings)
-            used = len(item.openings)
+            used = item.openings[-1].order.attempt
             return used + 1 if is_unsent and used < MAX_OPENING_ATTEMPTS else None
     return 1
 
@@ -828,7 +918,7 @@ def _next_attempt(rounds: Sequence[KeeperRound], day: date, number: int) -> int 
 def _is_opening_time(plan: KeeperPlan, wish: KeeperWish, day: date, now: datetime) -> bool:
     """Report whether a wish of this day may still be fulfilled."""
     if wish.round_number > 0:
-        return now - wish.decided_at < TEST_PATIENCE
+        return _NO_TIME <= now - wish.decided_at < TEST_PATIENCE
     start = plan.moment(day, plan.open_from)
     return start <= wish.decided_at and start <= now < plan.moment(day, plan.open_until)
 
@@ -849,18 +939,36 @@ def _find_obstacle(
         (look.result_usd <= -plan.loss_limit_usd, "the loss limit is reached"),
         (account.equity_usd < plan.equity_floor_usd, "the account holds too little"),
         (look.now - account.price_at > MAX_PRICE_AGE, "the last price is too old"),
-        (size <= 0, "there is no usable price"),
+        (size <= 0, "there is no usable price or size"),
     )
     return next((reason for is_true, reason in checks if is_true), None)
 
 
 def _has_failed(item: KeeperRound, now: datetime) -> bool:
     """Report whether a round executed nothing and hasn't got another opening order in time."""
-    if item.is_finished or not item.is_over:
+    if item.finished_at is not None or not item.is_over:
         return False
     first = item.first
     is_last = _next_attempt([item], first.trading_day, first.round_number) is None
     return is_last or now - item.last_sent_at >= SETTLE_TIME
+
+
+def _is_unanswered(item: KeeperRound, now: datetime) -> bool:
+    """Report whether nobody knows what became of the last opening order of a round."""
+    last = item.openings[-1]
+    return last.outcome is None and not last.executed and last.is_settled(now)
+
+
+def _has_unknown_result(item: KeeperRound) -> bool:
+    """Report whether a round ended although the records don't say what it traded."""
+    possible = sum((state.possible for state in item.openings), _NOTHING)
+    opened, closed = _executed(item.openings), _executed(item.closings)
+    return item.finished_at is not None and not possible == opened == closed
+
+
+def _signed(item: KeeperRound, size: Decimal) -> Decimal:
+    """Return a size of a round as Kraken shows it, below zero for a short position."""
+    return size if item.side == TradeSideEnum.BUY else -size
 
 
 def _clock_gap(position: KeeperPosition) -> timedelta:
@@ -876,21 +984,39 @@ def find_troubles(rounds: Sequence[KeeperRound], look: KeeperLook) -> tuple[str,
         look: The current look.
 
     Returns:
-        Stable codes, the most urgent first. Each stays as long as its cause.
+        Stable codes, the most urgent first. Each stays as long as its cause, and for an hour
+        if the round is over.
     """
-    current = next((item for item in rounds if not item.is_over), None)
-    position = look.position
-    is_steady = position is not None and position.repeats >= STEADY_LOOKS
-    if rounds and look.now - rounds[-1].last_sent_at < SETTLE_TIME:
-        is_steady = False
-    size = position.size if position is not None and is_steady else None
-    own = _NOTHING if current is None or position is None else _own_part(current, position)
+    unfinished = [item for item in rounds if not item.is_over]
+    news = [
+        item
+        for item in rounds[-1:]
+        if look.now - (item.finished_at or item.last_sent_at) < NEWS_TIME
+    ]
+    size = _steady_size(rounds, look)
+    parts = [_signed(item, item.possible) for item in unfinished]
+    lowest, highest = (
+        sum((pick(part, _NOTHING) for part in parts), _NOTHING) for pick in (min, max)
+    )
+    held = sum((_signed(item, item.held) for item in unfinished), _NOTHING)
+    gap = _NO_TIME if look.position is None else _clock_gap(look.position)
     checks = (
-        (current is not None and current.is_overdue(look.clock), "still_open"),
-        (current is not None and len(current.closings) >= ALARM_CLOSINGS, "closing_fails"),
-        (size is not None and abs(size) != own, "foreign_position"),
-        (size == 0 and current is not None and current.held > 0, "position_missing"),
-        (bool(rounds) and _has_failed(rounds[-1], look.now), "opening_failed"),
-        (position is not None and _clock_gap(position) > MAX_CLOCK_GAP, "clocks_differ"),
+        (any(item.is_overdue(look.clock) for item in unfinished), "still_open"),
+        (any(item.last_closing >= ALARM_CLOSINGS for item in unfinished), "closing_fails"),
+        (size is not None and not lowest <= size <= highest, "foreign_position"),
+        (size == 0 and held != 0, "position_missing"),
+        (any(_is_unanswered(item, look.now) for item in unfinished), "opening_unanswered"),
+        (any(_has_failed(item, look.now) for item in news), "opening_failed"),
+        (any(_has_unknown_result(item) for item in news), "result_unknown"),
+        (gap > MAX_CLOCK_GAP, "clocks_differ"),
     )
     return tuple(code for is_true, code in checks if is_true)
+
+
+def _steady_size(rounds: Sequence[KeeperRound], look: KeeperLook) -> Decimal | None:
+    """Return Kraken's position, or None while it is unknown or may still change."""
+    position = look.position
+    if position is None or position.repeats < STEADY_LOOKS:
+        return None
+    is_quiet = all(look.now - item.last_sent_at >= SETTLE_TIME for item in rounds)
+    return position.size if is_quiet else None

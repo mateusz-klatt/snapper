@@ -37,10 +37,12 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_ATTEMPT
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_END
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_EVENT
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_MODE
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_PURPOSE
+from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_ROUND
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_SIDE
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -4469,6 +4471,8 @@ class FuturesKeeperRecord(Base):
         CheckConstraint(CK_FUTURES_KEEPER_SIDE, name="ck_futures_keeper_records_side"),
         CheckConstraint(CK_FUTURES_KEEPER_EVENT, name="ck_futures_keeper_records_event"),
         CheckConstraint(CK_FUTURES_KEEPER_END, name="ck_futures_keeper_records_end"),
+        CheckConstraint(CK_FUTURES_KEEPER_ROUND, name="ck_futures_keeper_records_round"),
+        CheckConstraint(CK_FUTURES_KEEPER_ATTEMPT, name="ck_futures_keeper_records_attempt"),
     )
 
     client_order_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)

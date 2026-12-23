@@ -100,6 +100,7 @@ class _Kraken:
         self.late: list[tuple[datetime, KeeperRecord]] = []
         self.fills: list[KeeperRecord] = []
         self.opened = 0
+        self.traded = {"open": NOTHING, "close": NOTHING}
 
     def pass_time(self, now: datetime) -> None:
         """Execute the late orders whose time has come."""
@@ -118,11 +119,13 @@ class _Kraken:
         return self.before if self.faults.happens("position old") else self.position
 
     def send(self, sent: KeeperRecord) -> KeeperRecord | None:
-        """Take an order and return the answer, if one arrives."""
+        """Take an order and return the answer, if one arrives.
+
+        An ID that Kraken knows gets none, because the first order with it may have been
+        executed.
+        """
         name = sent.order.client_order_id
-        if name in self.known:
-            return self._answer(sent, REFUSED)
-        if self.faults.happens("request lost"):
+        if name in self.known or self.faults.happens("request lost"):
             return None
         if self.faults.happens("deadline passed"):
             return self._answer(sent, EXPIRED)
@@ -130,7 +133,7 @@ class _Kraken:
         if self.faults.happens("market suspended"):
             return self._answer(sent, REFUSED)
         if self.faults.happens("executed late"):
-            delay = timedelta(seconds=self.faults.random.randint(1, 30))
+            delay = timedelta(seconds=self.faults.random.randint(1, 59))
             self.late.append((self.now + delay, sent))
             return None
         executed = self._execute(sent)
@@ -152,6 +155,7 @@ class _Kraken:
         else:
             self.opened += 1
         self.position += sign * size
+        self.traded[sent.order.purpose] += size
         if size and not self.faults.happens("fill never seen"):
             fill = self._answer(sent, f"{FILL_PREFIX}{len(self.fills)}", size)
             self.fills.append(fill)
@@ -247,7 +251,7 @@ def _simulate(seed: int) -> tuple[_Faults, _Loop]:
     sign = 1 if side == TradeSideEnum.BUY else -1
     decided = MIDNIGHT + timedelta(hours=9, minutes=2)
     changed = MIDNIGHT + timedelta(minutes=faults.random.randint(9 * 60 + 3, 20 * 60))
-    troubles: tuple[str, ...] = ()
+    troubles: set[str] = set()
     for now in _moments():
         faults.are_over = now >= MIDNIGHT + REPAIR
         kraken.pass_time(now)
@@ -255,14 +259,20 @@ def _simulate(seed: int) -> tuple[_Faults, _Loop]:
             loop.restart()
         is_wanted = now < changed and not faults.happens("strategy wavers")
         wish = KeeperWish(side if is_wanted else None, now, "simulated") if now >= decided else None
-        troubles = loop.step(now, wish)
+        troubles.update(loop.step(now, wish))
         assert 0 <= sign * kraken.position <= LOT
         assert kraken.opened <= 1
         if kraken.position and now >= MIDNIGHT + ALARM:
             assert any(item.is_overdue(now) for item in read_rounds(loop.stored))
     assert kraken.position == 0
-    assert all(item.is_over for item in read_rounds(loop.stored))
-    assert troubles in ((), ("opening_failed",))
+    rounds = read_rounds(loop.stored)
+    assert all(item.is_over for item in rounds)
+    assert set(loop.step(now, None)) <= {"opening_failed", "result_unknown"}
+    if "result_unknown" not in troubles:
+        states = [state for item in rounds for state in (*item.openings, *item.closings)]
+        for purpose, size in kraken.traded.items():
+            known = [state.executed for state in states if state.order.purpose == purpose]
+            assert sum(known, NOTHING) == size
     return faults, loop
 
 
@@ -275,12 +285,25 @@ def test_every_bad_day_ends_without_a_position(block: int) -> None:
     Then: The position never exceeds the lot and never turns around. There is one opening at
         most. Whoever reads the records after the closing time is told about an open position.
         Five minutes after the last fault nothing is left, and every kind of fault happened.
+        The records know everything that was traded, or the owner was told that they don't.
     """
     seen: Counter[str] = Counter()
     for seed in range(60 * block, 60 * (block + 1)):
         faults, _ = _simulate(seed)
         seen += faults.seen
     assert set(seen) == set(FAULTS)
+
+
+@pytest.mark.parametrize("seed", [308, 1262])
+def test_lost_closing_order_does_not_block_the_next_one(seed: int) -> None:
+    """Close the position on two days that once ended with one.
+
+    Given: Days on which the records of a closing order are lost in a restart, and a later
+        closing order is stored.
+    When: The keeper counted its closing orders, the next one had an ID that Kraken knew.
+    Then: Now it counts on from the last one, and every promise is kept.
+    """
+    _simulate(seed)
 
 
 def test_good_day_needs_two_orders(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -294,7 +317,7 @@ def test_good_day_needs_two_orders(monkeypatch: pytest.MonkeyPatch) -> None:
     _, loop = _simulate(0)
     assert loop.sent == 2
     [item] = read_rounds(loop.stored)
-    assert item.is_finished
+    assert item.finished_at is not None
     assert (len(item.openings), len(item.closings), item.held) == (1, 1, NOTHING)
 
 
