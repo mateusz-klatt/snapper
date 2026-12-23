@@ -4,9 +4,12 @@ import errno
 import ssl
 import threading
 from collections.abc import Callable
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from io import BytesIO
 from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -15,6 +18,9 @@ import ccxt
 import pytest
 import requests
 import urllib3.exceptions
+from kraken.futures import User as FuturesUser
+from kraken.spot import User as SpotUser
+from requests.adapters import HTTPAdapter
 
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -35,6 +41,7 @@ from snapper.infrastructure.exchanges.kraken_rest_egress import _is_executor_vpn
 from snapper.infrastructure.exchanges.kraken_rest_egress import _is_proxy_hop_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
 from snapper.infrastructure.exchanges.kraken_rest_egress import classify_kraken_rest_operation
+from snapper.infrastructure.exchanges.kraken_rest_egress import futures_sdk_proxy_target
 from snapper.infrastructure.exchanges.kraken_rest_egress import is_provable_presend_connect_error
 from snapper.infrastructure.exchanges.kraken_rest_egress import route_kraken_rest_sync_call
 from snapper.infrastructure.exchanges.kraken_rest_egress import spot_sdk_proxy_target
@@ -1334,6 +1341,125 @@ def test_spot_sdk_proxy_target_scopes_url_proxy_and_session_proxy() -> None:
     assert seen_session_proxies == [{"http": "socks5h://ie:1081", "https": "socks5h://ie:1081"}]
     assert getattr(client, "_SpotClient__proxy") is None
     assert session.proxies == {}
+
+
+@dataclass(frozen=True)
+class _SdkUser:
+    """A client of the real SDK, and one request that it can make."""
+
+    client: SpotUser | FuturesUser
+    target: RestProxyTarget
+    request: Callable[[], object]
+
+    @property
+    def session(self) -> object:
+        """Return the session that the next request would use."""
+        return getattr(self.client, self.target.session_attr)
+
+    def let_session_age(self) -> None:
+        """Make the session older than the SDK allows."""
+        setattr(self.client, f"{self.target.session_attr}_start_time", 0.0)
+
+    def route(self, kind: KrakenRestOperationKind, call: Callable[[], object]) -> None:
+        """Send a call through the router."""
+        route_kraken_rest_sync_call(
+            exchange="kraken",
+            operation="session_age",
+            kind=kind,
+            target=self.target,
+            proxy_lock=threading.RLock(),
+            sync_call=call,
+        )
+
+
+@pytest.fixture(params=["spot", "futures"])
+def sdk_user(request: pytest.FixtureRequest) -> _SdkUser:
+    """Create a client of each kind."""
+    if request.param == "spot":
+        spot = SpotUser("key", "c2VjcmV0")
+        return _SdkUser(spot, spot_sdk_proxy_target(spot), spot.get_account_balance)
+    futures = FuturesUser("key", "c2VjcmV0")
+    return _SdkUser(futures, futures_sdk_proxy_target(futures), futures.get_wallets)
+
+
+@pytest.fixture
+def used_proxies(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, str]]:
+    """Name a proxy in the environment, and collect the proxies that requests really use."""
+    used: list[dict[str, str]] = []
+
+    def answer(
+        _adapter: HTTPAdapter, _request: requests.PreparedRequest, **options: object
+    ) -> requests.Response:
+        proxies = options["proxies"]
+        assert isinstance(proxies, Mapping)
+        used.append({str(scheme): str(url) for scheme, url in proxies.items()})
+        response = requests.Response()
+        response.status_code = 200
+        response.headers["Content-Type"] = "application/json"
+        response.raw = BytesIO(b'{"result": "success", "error": []}')
+        return response
+
+    monkeypatch.setattr(HTTPAdapter, "send", answer)
+    monkeypatch.setenv("HTTPS_PROXY", "http://environment.invalid:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    return used
+
+
+_VPN_PROXIES = {"http": "socks5h://ie:1081", "https": "socks5h://ie:1081"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"), [("private_mutation", {}), ("public_read", _VPN_PROXIES)]
+)
+def test_old_sdk_session_is_replaced_before_the_route_is_set(
+    sdk_user: _SdkUser,
+    used_proxies: list[dict[str, str]],
+    kind: KrakenRestOperationKind,
+    expected: dict[str, str],
+) -> None:
+    """The SDK replaces an old session, and its first request still follows our route.
+
+    Given: A proxy in the environment, and a session that is too old for the SDK.
+    When: Two requests are routed.
+    Then: Both follow the route, on the same new session.
+    """
+    configure_egress_pool(_private_fallback_config())
+    first = sdk_user.session
+    sdk_user.let_session_age()
+
+    sdk_user.route(kind, sdk_user.request)
+    second = sdk_user.session
+    sdk_user.route(kind, sdk_user.request)
+
+    assert used_proxies == [expected] * 2
+    assert second is not first
+    assert sdk_user.session is second
+
+
+def test_sdk_session_that_gets_too_old_during_a_call_stays(
+    sdk_user: _SdkUser, used_proxies: list[dict[str, str]]
+) -> None:
+    """A call with several requests keeps its route until it ends.
+
+    Given: A proxy in the environment, and a call that reads two pages.
+    When: The session becomes too old between the pages.
+    Then: Both pages follow the route. The next call gets a new session.
+    """
+
+    def read_two_pages() -> None:
+        sdk_user.request()
+        sdk_user.let_session_age()
+        sdk_user.request()
+
+    first = sdk_user.session
+
+    sdk_user.route("private_mutation", read_two_pages)
+    assert sdk_user.session is first
+    sdk_user.route("private_mutation", sdk_user.request)
+
+    assert sdk_user.session is not first
+    assert used_proxies == [{}] * 3
 
 
 def test_proxy_target_without_requests_session_scopes_sdk_proxy_only() -> None:

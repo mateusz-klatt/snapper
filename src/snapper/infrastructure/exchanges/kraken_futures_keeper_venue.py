@@ -418,9 +418,10 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
     Every method has to be called inside the executor's private egress identity. All requests
     share one thread and leave in the order in which they were asked for.
 
-    Nobody waits longer than the time limit for a request. If it hasn't left by then, it never
-    will. If it is running, it can't be stopped and keeps the thread until it ends, so the
-    requests behind it may run out of time as well.
+    Nobody waits longer than the time limit for a request. If it still waits for its turn then,
+    it never leaves. If it is running, it can't be stopped and keeps the thread until it ends, so
+    the requests behind it may run out of time as well. A closing order that failed on its first
+    route before anything was sent may then still leave on the second one.
     """
 
     def __init__(
