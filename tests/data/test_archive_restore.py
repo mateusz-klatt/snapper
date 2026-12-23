@@ -16,6 +16,7 @@ import pytest
 from sqlalchemy import JSON
 from sqlalchemy import DateTime
 from sqlalchemy import select
+from sqlalchemy import update
 from typer.testing import CliRunner
 
 from snapper.application.updaters.historical.candle_void import version_key
@@ -1124,6 +1125,74 @@ def test_round_trip_purge_restore_candle_audit(tmp_path: Path) -> None:
     repo.dispose()
 
 
+def _round_trip_with_source(
+    tmp_path: Path, is_older_archive: bool
+) -> tuple[RestoreResult, list[tuple[str, bool, str | None]]]:
+    """Archive a calculated, incomplete version, delete it and restore it.
+
+    Args:
+        tmp_path: Folder for the database and the archive.
+        is_older_archive: Whether the file loses its last three columns first.
+
+    Returns:
+        The result, and the source, completeness and price basis stored afterwards.
+    """
+    repo, _, _ = _make_db_with_candle_versions(tmp_path)
+    closed = Candle.known_to != KNOWN_TO_MAX
+    with repo.get_session() as session:
+        session.execute(
+            update(Candle)
+            .where(closed)
+            .values(source="calculated", complete=False, price_basis="quote_mid")
+        )
+        session.commit()
+    output_dir = tmp_path / "closed"
+    output_dir.mkdir()
+    day = date(2024, 1, 1)
+    CandleAuditArchiver(repo, output_dir).export(
+        timeframe="1m", day_start=day, day_end=day, closed_only=True, purge=True
+    )
+    [path] = output_dir.rglob("*.csv")
+    if is_older_archive:
+        with path.open(encoding="utf-8", newline="") as handle:
+            rows = [row[:15] for row in csv.reader(handle)]
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            csv.writer(handle, lineterminator="\n").writerows(rows)
+    result = ArchiveRestorer(repo).restore(table="candles", paths=[path])
+    with repo.get_session() as session:
+        stored = session.execute(
+            select(Candle.source, Candle.complete, Candle.price_basis).where(closed)
+        ).all()
+    repo.dispose()
+    return result, [(row[0], row[1], row[2]) for row in stored]
+
+
+def test_archived_candle_keeps_its_source(tmp_path: Path) -> None:
+    """An archived candle comes back with everything the database knew about it.
+
+    Given: A closed version that was calculated, isn't complete and has a price basis.
+    When: It is archived, deleted and restored.
+    Then: All three values are the same as before.
+    """
+    result, stored = _round_trip_with_source(tmp_path, is_older_archive=False)
+
+    assert (result.rows_inserted, result.rows_without_source) == (1, 0)
+    assert stored == [("calculated", False, "quote_mid")]
+
+
+def test_older_archive_restores_no_candle_as_complete(tmp_path: Path) -> None:
+    """A candle of unknown source is neither lost nor taken for a proven one.
+
+    Given: An archive from before the source of a candle was kept.
+    When: It is restored.
+    Then: The version is back, isn't complete, and counts as one without a source.
+    """
+    result, stored = _round_trip_with_source(tmp_path, is_older_archive=True)
+
+    assert (result.rows_inserted, result.rows_without_source) == (1, 1)
+    assert stored == [("native", False, None)]
+
+
 async def test_pre_void_audit_export_does_not_reactivate_versions(tmp_path: Path) -> None:
     """A pre-void audit export restores no active copy after the void.
 
@@ -1196,9 +1265,10 @@ def test_cache_projection_is_refused_by_audit_restore_header(
 def test_cli_restore(tmp_path: Path) -> None:
     """CLI restore distinguishes exact duplicates from versions with a changed known_to.
 
-    Given: A restorer that skipped versions with a different stored known_to,
+    Given: A restorer that skipped versions with a different stored known_to, and read
+        some that don't name their source,
     When: The candle restore command returns its summary,
-    Then: The operator sees both skipped counts and the restorer is called once.
+    Then: The operator sees all three counts and the restorer is called once.
     """
     csv_path = tmp_path / "test.csv"
     csv_path.write_text(
@@ -1211,6 +1281,7 @@ def test_cli_restore(tmp_path: Path) -> None:
         rows_inserted=5,
         rows_skipped=3,
         skipped_known_to_differs=2,
+        rows_without_source=4,
     )
     with (
         patch("snapper.cli.app.BootstrapSettingsLoader") as mock_bootstrap,
@@ -1227,6 +1298,7 @@ def test_cli_restore(tmp_path: Path) -> None:
     assert "5 inserted" in result.output
     assert "3 exact duplicates skipped" in result.output
     assert "2 skipped with different known_to" in result.output
+    assert "Unknown source: 4 archived candles" in result.output
     mock_restorer.restore.assert_called_once()
 
 

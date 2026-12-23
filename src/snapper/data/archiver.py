@@ -23,7 +23,6 @@ from collections import defaultdict
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Iterator
-from collections.abc import Mapping
 from collections.abc import Sequence
 from compression import zstd
 from dataclasses import dataclass
@@ -876,6 +875,32 @@ def _write_event_csv(
             os.fsync(handle.fileno())
 
 
+def _read_candle_audit_csv(path: Path) -> list[tuple[str, ...]]:
+    """Read archived candle versions in the current columns.
+
+    The export rewrites this file and then deletes the versions from the database.
+    So a file that it can't read completely stops the export.
+
+    Args:
+        path: File of one day, which may not exist yet.
+
+    Returns:
+        The rows. Those of an older file have empty fields for the missing columns.
+
+    Raises:
+        ValueError: If the header is unknown or a row has a wrong number of fields.
+    """
+    header, rows = _read_existing_csv_with_header(path)
+    if header is None:
+        return []
+    if tuple(header) not in (_CANDLE_AUDIT_COLUMNS, _SOURCELESS_CANDLE_AUDIT_COLUMNS):
+        raise ValueError(f"Unknown header in the candle archive {path}: {header}")
+    if any(len(row) != len(header) for row in rows):
+        raise ValueError(f"Incomplete row in the candle archive {path}")
+    unknown = ("",) * (len(_CANDLE_AUDIT_COLUMNS) - len(header))
+    return [(*row, *unknown) for row in rows]
+
+
 def _publish_candle_audit_csv(path: Path, rows: list[tuple[str, ...]], base_dir: Path) -> None:
     """Validate destination, stage, fsync, replace, and sync directory chain.
 
@@ -1280,7 +1305,12 @@ _CANDLE_AUDIT_COLUMNS = (
     "volume",
     "vwap",
     "trades",
+    "source",
+    "complete",
+    "price_basis",
 )
+_SOURCELESS_CANDLE_AUDIT_COLUMNS = _CANDLE_AUDIT_COLUMNS[:-3]
+"""Columns of older files. They don't say where a candle came from."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1316,6 +1346,10 @@ class CandleAuditArchiver:
 
     Date grouping uses ``open_at`` (candle time), so a correction at T+1
     for open_at=T archives with T's day file, even for a close window.
+
+    Files from before the columns ``source``, ``complete`` and ``price_basis``
+    get them with the next export. The fields stay empty for the older rows,
+    because nobody knows their values any more.
     """
 
     def __init__(
@@ -1453,10 +1487,19 @@ class CandleAuditArchiver:
     def _publish_day(
         self, day: date, archive_partition: tuple[str, str], rows: list[tuple[str, ...]]
     ) -> None:
-        """Publish the merged CSV and refuse conflicting windowed archive rows."""
+        """Publish the merged CSV and refuse conflicting windowed archive rows.
+
+        An archived row without a source gives way to the same version with one.
+        """
         path = _resolve_event_path(self._base_dir, "candles", day, *archive_partition)
         _validate_archive_destination(path, self._base_dir)
-        existing = _read_existing_csv(path)
+        width = len(_SOURCELESS_CANDLE_AUDIT_COLUMNS)
+        exported = {row[:width] for row in rows}
+        existing = [
+            row
+            for row in _read_candle_audit_csv(path)
+            if any(row[width:]) or row[:width] not in exported
+        ]
         merged = _merge_and_dedup_events(existing, rows)
         if self._closed_window is not None and len(merged) != len(set(chain(existing, rows))):
             raise ValueError(f"Conflicting candle audit versions in archive destination {path}")
@@ -1926,7 +1969,7 @@ def _restore_headers_for_table(table: str) -> list[tuple[str, ...]]:
     if event_spec is not None:
         return [event_spec.columns]
     if table == "candles":
-        return [_CANDLE_AUDIT_COLUMNS]
+        return [_CANDLE_AUDIT_COLUMNS, _SOURCELESS_CANDLE_AUDIT_COLUMNS]
     state_spec = STATE_TABLES.get(table)
     if state_spec is not None:
         return [_get_model_archive_columns(state_spec.model)]
@@ -2046,12 +2089,15 @@ class RestoreResult:
         rows_skipped: Number of exact archive identities already present.
         skipped_known_to_differs: Candle rows skipped because the database
             already stores their version with another ``known_to``.
+        rows_without_source: Candle rows read from archives that don't say
+            where a candle came from, inserted or not.
     """
 
     files_processed: int
     rows_inserted: int
     rows_skipped: int
     skipped_known_to_differs: int = 0
+    rows_without_source: int = 0
 
 
 class ArchiveRestorer:
@@ -2069,10 +2115,13 @@ class ArchiveRestorer:
     Candle batches are classified and inserted under the candle writer
     fence by version identity ``(public_id, timestamp)`` instead, so an
     archived copy never re-activates a version the database has closed.
+    Older candle archives don't name the source of a version. Such a version
+    is stored as not complete, so no reader takes it for a proven candle.
 
     Attributes:
         _repo: Sync database repository.
         _batch_size: Maximum CSV rows retained and inserted per batch.
+        _rows_without_source: Candle rows without a source in this restore.
     """
 
     def __init__(
@@ -2094,6 +2143,7 @@ class ArchiveRestorer:
             raise ValueError("Archive restore batch_size must be positive")
         self._repo = repo
         self._batch_size = batch_size
+        self._rows_without_source = 0
 
     def restore(
         self,
@@ -2144,6 +2194,7 @@ class ArchiveRestorer:
             raise ValueError(f"Restore source '{source}' not yet supported (use 'audit')")
 
         expected_headers = _restore_headers_for_table(table)
+        self._rows_without_source = 0
         total_inserted = 0
         total_skipped = 0
         total_differs = 0
@@ -2165,6 +2216,7 @@ class ArchiveRestorer:
             rows_inserted=total_inserted,
             rows_skipped=total_skipped,
             skipped_known_to_differs=total_differs,
+            rows_without_source=self._rows_without_source,
         )
 
     def _restore_file(
@@ -2266,6 +2318,9 @@ class ArchiveRestorer:
     ) -> tuple[int, int, int]:
         """Restore one candle batch by version identity under the candle writer fence.
 
+        The column ``source`` has no value for unknown. A version without one gets
+        the default of the column, but it isn't stored as complete.
+
         Args:
             header: Previously validated exact column names.
             parsers: Typed CSV parsers aligned with ``header``.
@@ -2275,9 +2330,13 @@ class ArchiveRestorer:
             Tuple of (rows_inserted, rows_skipped, skipped_known_to_differs).
         """
         ordered = sorted(raw_rows, key=_archive_key)
-        rows: list[Mapping[str, object]] = [
+        rows: list[dict[str, object]] = [
             {name: parser(value) for name, parser, value in zip(header, parsers, raw, strict=True)}
             for raw in ordered
         ]
+        for row in rows:
+            if not row.get("source"):
+                row.update(source="native", complete=False)
+                self._rows_without_source += 1
         counts = self._repo.restore_candle_archive_batch(rows)
         return counts.inserted, counts.skipped_exact, counts.skipped_known_to_differs
