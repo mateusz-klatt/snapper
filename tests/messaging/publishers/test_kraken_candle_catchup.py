@@ -3270,31 +3270,31 @@ async def test_publisher_catchup_corrects_zero_only_with_trades_and_replays_quie
 
 
 @pytest.mark.asyncio
-async def test_committed_insert_still_repairs_when_the_following_correction_fails() -> None:
-    """An acknowledged insert schedules repairs even if the chunk's correction step fails.
+async def test_committed_correction_still_repairs_when_the_following_insert_fails() -> None:
+    """An acknowledged correction schedules repairs even if the chunk's insert step fails.
 
-    Given: A chunk whose absent minutes commit and whose correction then defers.
+    Given: A chunk whose false zeros are corrected and whose insertion then defers.
     When: The symbol is reconciled.
-    Then: The deferral propagates, and the committed insert still schedules repairs.
+    Then: The deferral propagates, and the committed correction still schedules repairs.
     """
     fixture = _Fixture()
-    fixture.repository.insert_missing_candles.side_effect = lambda rows: list(rows)
-    fixture.repository.correct_false_zero_candles.side_effect = [
-        [fixture.worker()._row(_candle(), INSTRUMENT_ID, NOW)],
-        CatchupDeferredError("live writer outstanding=1"),
-    ]
+    zero = fixture.worker()._row(_candle(), INSTRUMENT_ID, NOW)
+    fixture.repository.correct_false_zero_candles.side_effect = [[zero], [zero]]
+    fixture.repository.insert_missing_candles.side_effect = CatchupDeferredError(
+        "live writer outstanding=1"
+    )
     with pytest.raises(CatchupDeferredError):
         await fixture.worker()._reconcile_symbol("BTC-USD", START, NOW)
     fixture.committed.assert_awaited_once_with("BTC-USD", START, NOW, frozenset({START}))
 
 
 @pytest.mark.asyncio
-async def test_default_reconciliation_inserts_before_correcting_and_repairs_a_correction() -> None:
-    """Without a publisher callback the worker still inserts first, then corrects.
+async def test_default_reconciliation_corrects_before_inserting_and_repairs_a_correction() -> None:
+    """Without a publisher callback the worker still corrects first, then inserts.
 
     Given: A repository that inserts nothing and corrects every row of the chunk.
     When: One symbol is reconciled through the worker's own repository boundary.
-    Then: Insertion precedes correction and the correction alone schedules repairs.
+    Then: Correction precedes insertion and the correction alone schedules repairs.
     """
     fixture = _Fixture()
     order: list[str] = []
@@ -3313,7 +3313,7 @@ async def test_default_reconciliation_inserts_before_correcting_and_repairs_a_co
     fixture.repository.insert_missing_candles.side_effect = insert
     fixture.repository.correct_false_zero_candles.side_effect = correct
     await fixture.worker()._reconcile_symbol("BTC-USD", START, NOW)
-    assert order == ["insert", "correct"]
+    assert order == ["correct", "insert"]
     fixture.committed.assert_awaited_once_with("BTC-USD", START, NOW, frozenset({START}))
 
 
@@ -3655,7 +3655,8 @@ async def test_correction_takes_the_gate_and_releases_the_corrected_identity() -
 
     Given: A correctable zero whose public ID is still a pending live reservation.
     When: The publisher correction step runs.
-    Then: The repository corrects under the gate and the reservation is released.
+    Then: The repository corrects under the gate and the reservation is released, so
+        the insert step after it has no stored identity to look up.
     """
     publisher, repository = _identity_publisher()
     row = _native_identity_row(publisher)
@@ -3676,7 +3677,7 @@ async def test_correction_takes_the_gate_and_releases_the_corrected_identity() -
     repository.correct_false_zero_candles.side_effect = correct
     repository.filter_missing_candles = AsyncMock(return_value=[])
     await _reconcile_identity_minute(publisher)
-    repository.get_canonical_candle_public_id.assert_awaited_once_with(*key)
+    repository.get_canonical_candle_public_id.assert_not_awaited()
     assert repository.correct_false_zero_candles.await_count == 2
     assert key not in publisher._pending_candle_identities
     assert not publisher._candle_identity_gate.locked()
@@ -4213,15 +4214,20 @@ def _mock_mixed_hour(publisher: KrakenMarketDataPublisher, failure: str) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["correct", "insert"])
-async def test_mixed_hour_never_announces_a_false_zero_after_deferral(failure: str) -> None:
+@pytest.mark.parametrize("strategies", [frozenset({"BTC-USD"}), frozenset()], ids=["used", "idle"])
+async def test_mixed_hour_never_announces_a_false_zero_after_deferral(
+    strategies: frozenset[str], failure: str
+) -> None:
     """Keep the minute grid incomplete until its known false zero is corrected.
 
-    Given: The first minute is absent and the last is a synthesized false zero.
+    Given: The first minute is absent and the last is a synthesized false zero, for a
+        symbol that a strategy uses and for one that none uses.
     When: One write defers and the independent repair worker runs before the retry.
     Then: The only announcement includes the corrected close and all trades.
     """
     publisher, send = _live_hour_publisher()
     worker = await _hour_catchup(publisher)
+    publisher._strategy_symbols = _KrakenStrategySymbols(strategies)
     client = cast(MagicMock, worker._client)
     client.get_closed_1m_candles.return_value = [_hour_minute(i) for i in range(60)]
     _mock_mixed_hour(publisher, failure)
