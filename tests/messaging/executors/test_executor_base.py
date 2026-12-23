@@ -13889,6 +13889,7 @@ class TestRecoveryWatermarkSeeding:
             filled=snap_filled,
             remaining=max(0.0, order_size - snap_filled),
             price=100.0,
+            average_price=None,
             status=snap_status,
         )
         if snap_status == ExchangeOrderStatusEnum.OPEN:
@@ -14400,12 +14401,14 @@ class TestStatusOnlyTerminalDelta:
             id="ex-big",
             filled=100000.00000004,
             price=100.0,
+            average_price=None,
             status=ExchangeOrderStatusEnum.OPEN,
         )
         snap2 = SimpleNamespace(
             id="ex-big",
             filled=100000.00000008,
             price=100.0,
+            average_price=None,
             status=ExchangeOrderStatusEnum.OPEN,
         )
         await ex._reconcile_fill_gap("kraken", "ex-big", pending, snap1)

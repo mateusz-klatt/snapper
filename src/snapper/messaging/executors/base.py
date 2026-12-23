@@ -10076,7 +10076,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Price exactly the part of an order that a corrective still has to book.
 
         The venue's average over the whole order counts, not its limit, because a
-        limit order often fills at a better price. Fills that are booked already
+        limit order often fills at a better price. The summary of the fills can
+        stand in for the average. It is read later than the snapshot, so it only
+        counts while it covers the same quantity. Fills that are booked already
         take their own amount out of that average, so the rest gets what was paid
         for it. If the booked amount can't be proven, or leaves a price far from
         the average, the average itself is the closest honest price.
@@ -10089,12 +10091,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Returns:
             The price of the missing part. The snapshot's own price when the venue
-            reports no average, and None when it has none either.
+            reports no usable average, and None when it has none either.
         """
-        average = exchange_order.average_price
-        if average is None and resolution.summary is not None:
-            average = resolution.summary.vwap
-        if average is None:
+        average, summary = exchange_order.average_price, resolution.summary
+        if (
+            not is_positive_finite(average)
+            and summary is not None
+            and math.isclose(summary.covered_qty, exchange_order.filled, rel_tol=1e-6)
+        ):
+            average = summary.vwap
+        if not is_positive_finite(average):
             return resolution.fill_price
         booked = await self._booked_amount(pending, exchange_order.filled - gap)
         if booked is None:
@@ -10131,7 +10137,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"the whole order: {exc!r}"
             )
             return None
-        return amount if math.isclose(stored, quantity, rel_tol=1e-6) else None
+        if math.isclose(stored, quantity, rel_tol=1e-6):
+            return amount
+        logger.warning(
+            f"[{self._get_exchange_name()}] Recon: the booked fills of "
+            f"{pending.request.client_order_id} add up to {stored}, not to {quantity}, using the "
+            f"average price of the whole order"
+        )
+        return None
 
     def _maybe_defer_fee_source(
         self,
@@ -10325,8 +10338,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> _GapResult:
         """Emit a corrective fill if exchange shows more fills than local.
 
-        Uses the exchange order's reported price as the approximate fill
-        price for the corrective ExecutionUpdate.
+        :meth:`_corrective_price` finds out what the missing part cost.
 
         Known limitation — market orders without price:
             If the exchange reports a market order whose snapshot has
@@ -10377,7 +10389,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             approximate inside Snapper — the skip is the correct behaviour.
 
         A blocked fill recovery defers until :meth:`_retry_blocked_recovery`
-        proves the published prefix exactly.
+        proves the published prefix exactly. If the venue reports a fill while
+        the price is looked up, that price belongs to another quantity, so the
+        rest waits for the next cycle.
         """
         if pending.recovery_blocked is not None and not await self._retry_blocked_recovery(
             pending, exchange_oid, exchange_order
@@ -10398,7 +10412,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"(local={pending.last_seen_cum_qty}); keeping tracking for clean read-back"
             )
             return "deferred"
-        gap = exchange_order.filled - pending.last_seen_cum_qty
+        booked = pending.last_seen_cum_qty
+        gap = exchange_order.filled - booked
         snapshot_has_fee = self._snapshot_has_fee(exchange_order)
         resolution = await self._resolve_fill_summary(
             exchange_name,
@@ -10408,6 +10423,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             snapshot_has_fee,
         )
         fill_price = await self._corrective_price(pending, exchange_order, gap, resolution)
+        if pending.last_seen_cum_qty != booked:
+            return "no_gap" if self._corrective_committed(pending, exchange_order) else "deferred"
         if fill_price is None:
             logger.error(
                 f"[{exchange_name}] Recon: fill gap for {exchange_oid} "
