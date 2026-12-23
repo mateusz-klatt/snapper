@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -664,7 +665,8 @@ async def test_rejection_cannot_override_wallet_activity(
 
     Given: A send is still open or the wallet has evidence of venue activity.
     When: A venue rejection is observed for the same order.
-    Then: Dispatch and proof both hold the order for reconciliation.
+    Then: Dispatch and proof both hold the order for reconciliation. Only evidence of
+        activity turns the wait into a hold that needs an owner.
     """
     await repository.insert_trade_command(command_row("cid-1", "created"))
     await _started(repository, "cid-1")
@@ -688,17 +690,49 @@ async def test_rejection_cannot_override_wallet_activity(
     await add_event(repository, "order_rejected")
     with pytest.raises(DispatchGuardUnavailableError, match="conflicting"):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
-    assert not (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released
+    proof = await OrderResolutionStore(repository).prove_and_release(key(), NOW)
+    assert proof.outcome == ("not_terminal" if fact == "started" else "rejection_contradicted")
 
 
+@pytest.mark.parametrize(
+    ("basis", "delay_s"), [("operator", 0), ("snapshot", 0), ("never_accepted", -1)]
+)
+async def test_other_wallet_closures_do_not_prove_absence(
+    repository: SQLAlchemyRepository, basis: str, delay_s: int
+) -> None:
+    """Only a refusal or a proven absence after the claim explains a rejection.
+
+    Given: A claimed send that an operator or a snapshot closed, or a close from before it.
+    When: The order also has a rejection and the proof runs.
+    Then: The order is held for its owner.
+    """
+    await repository.insert_trade_command(command_row("cid-1", "created"))
+    await _started(repository, "cid-1")
+    async with repository.session() as session:
+        session.add(
+            LiveWalletReservationFact(
+                wallet_id=WALLET,
+                client_id="cid-1",
+                fact="closed",
+                recorded_at=NOW + timedelta(seconds=delay_s),
+                detail={"basis": basis},
+            )
+        )
+        await session.commit()
+    await add_event(repository, "order_rejected")
+    proof = await OrderResolutionStore(repository).prove_and_release(key(), NOW)
+    assert proof.outcome == "rejection_contradicted"
+
+
+@pytest.mark.parametrize("basis", ["rejected", "never_accepted"])
 async def test_verified_rejection_may_resolve_an_earlier_unknown(
-    repository: SQLAlchemyRepository,
+    repository: SQLAlchemyRepository, basis: str
 ) -> None:
     """Verification is directional.
 
     Given: an uncertain submission and a subsequent verified venue rejection.
     When: the outbox and proof loop inspect the order before and after wallet closure.
-    Then: both require the definitive rejection to be recorded by the wallet as well.
+    Then: both wait for the wallet to record that the order is not at the venue.
     """
     await repository.insert_trade_command(command_row("cid-1", "created"))
     await _started(repository, "cid-1")
@@ -706,6 +740,8 @@ async def test_verified_rejection_may_resolve_an_earlier_unknown(
     await add_event(repository, "order_rejected")
     with pytest.raises(DispatchGuardUnavailableError, match="conflicting"):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
+    pending = await OrderResolutionStore(repository).prove_and_release(key(), NOW)
+    assert pending.outcome == "not_terminal"
     async with repository.session() as session:
         session.add(
             LiveWalletReservationFact(
@@ -713,7 +749,7 @@ async def test_verified_rejection_may_resolve_an_earlier_unknown(
                 client_id="cid-1",
                 fact="closed",
                 recorded_at=NOW,
-                detail={"basis": "rejected"},
+                detail={"basis": basis},
             )
         )
         await session.commit()

@@ -93,6 +93,11 @@ _CONTRADICTING_TYPES: Final = frozenset(
     {"order_accepted", "order_terminal", "order_terminal_quantity", "fill_observed"}
 )
 _NEVER_DISPATCHED_STATUSES: Final = frozenset({"expired", "cancelled"})
+_ABSENT_AT_VENUE: Final[tuple[JsonObject, ...]] = (
+    {"basis": "rejected"},
+    {"basis": "never_accepted"},
+)
+"""Reservation closes that prove an order claimed for sending is not at the venue."""
 _CREATE_COMMAND_TYPES: Final = frozenset({"create", "submit"})
 TERMINAL_WITHOUT_CUMULATIVE: Final = "terminal_without_cumulative"
 """Proof outcome for a terminal report that carries no venue cumulative fill."""
@@ -177,6 +182,7 @@ class VenueEvidence:
     terminal_cums: tuple[float, ...] = ()
     conflicting: bool = False
     executions: tuple[_Execution, ...] = ()
+    send_pending: bool = False
 
     def matches_finals(self, quantity: float) -> bool:
         """Check the quantity directly against every reported final cumulative.
@@ -238,7 +244,9 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
     A rejection counts as terminal only while nothing contradicts it. An
     accepted fact, a terminal report or a fill after a rejection means the
     order may have existed while the engine believed it refused, so the
-    order stays unresolved until an audited owner reset.
+    order stays unresolved until an audited owner reset. While the wallet
+    still waits for the outcome of a claimed send, a rejection proves nothing
+    either way, so a later attempt decides.
 
     A terminal report or a ``filled`` fill is terminal only with the venue's
     cumulative fill on the same row: without it, a cancel that overtook a
@@ -256,8 +264,10 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
     types = evidence.event_types
     if evidence.conflicting or not evidence.matches_finals(evidence.venue_cum):
         return REJECTION_CONTRADICTED if types & _REJECTION_TYPES else "ambiguous_evidence"
+    if types & _REJECTION_TYPES and types & _CONTRADICTING_TYPES:
+        return REJECTION_CONTRADICTED
     if types & _REJECTION_TYPES:
-        return REJECTION_CONTRADICTED if types & _CONTRADICTING_TYPES else None
+        return "not_terminal" if evidence.send_pending else None
     if evidence.never_dispatched:
         return None
     if evidence.terminal_cums:
@@ -594,7 +604,9 @@ async def _conflicting_history(
     return conflicting_disposition(
         rows,
         types,
-        started=bool(types & _REJECTION_TYPES) and await unresolved_send(session, key),
+        started=bool(types & _REJECTION_TYPES)
+        and await unresolved_send(session, key)
+        and not await _send_is_pending(session, key),
         venue_id=command.exchange_order_id if command else None,
     )
 
@@ -722,6 +734,7 @@ async def read_venue_evidence(
             and await _conflicting_history(session, key, rows, types, observed_total)
         ),
         executions or (),
+        bool(types & _REJECTION_TYPES) and await _send_is_pending(session, key),
     )
 
 
@@ -758,11 +771,13 @@ async def send_started(session: AsyncSession, key: GuardKey) -> bool:
 
 
 async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
-    """Distinguish a local rejection after a claim from an uncertain venue call.
+    """Return whether an order that was claimed for sending may still exist at the venue.
 
-    A circuit breaker can reject the attempt after the wallet claimed the send.
-    Only the durable close from the definitive rejection handler can establish
-    this outcome. The initial marker still prohibits a second send.
+    Two closes of its reservation prove that it doesn't. The executor writes
+    ``rejected`` after a definitive refusal, or when a circuit breaker stopped
+    the attempt after the claim. Wallet reconciliation writes ``never_accepted``
+    when Kraken lists the order nowhere after its deadline and the settlement
+    delay. The initial marker still prohibits a second send.
 
     Args:
         session: Locked session.
@@ -771,25 +786,39 @@ async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
     Returns:
         True if a refusal cannot settle the wallet's outstanding send evidence.
     """
-    facts = {
-        row.fact: row
-        for row in await session.scalars(
-            select(LiveWalletReservationFact).where(
-                LiveWalletReservationFact.wallet_id == key.wallet_public_id,
-                LiveWalletReservationFact.client_id == key.client_order_id,
-            )
-        )
-    }
+    facts = await _reservation_facts(session, key)
     if facts.keys() & {"accepted", "terminal", "settled", "unusable_report"}:
         return True
     started = facts.get("started")
     closed = facts.get("closed")
     return started is not None and not (
         closed is not None
-        and closed.detail == {"basis": "rejected"}
+        and closed.detail in _ABSENT_AT_VENUE
         and closed.recorded_at >= started.recorded_at
         and facts.keys() == {"started", "closed"}
     )
+
+
+async def _send_is_pending(session: AsyncSession, key: GuardKey) -> bool:
+    """Return whether the wallet still waits to learn what became of a claimed send.
+
+    The next account reads end this state. The order then shows up at the
+    venue, or its reservation closes because Kraken lists it nowhere.
+    """
+    return (await _reservation_facts(session, key)).keys() == {"started"}
+
+
+async def _reservation_facts(
+    session: AsyncSession, key: GuardKey
+) -> dict[str, LiveWalletReservationFact]:
+    """Read everything the wallet recorded about the send of one order."""
+    rows = await session.scalars(
+        select(LiveWalletReservationFact).where(
+            LiveWalletReservationFact.wallet_id == key.wallet_public_id,
+            LiveWalletReservationFact.client_id == key.client_order_id,
+        )
+    )
+    return {row.fact: row for row in rows}
 
 
 async def _command_never_dispatched(session: AsyncSession, key: GuardKey) -> bool:
