@@ -1,6 +1,7 @@
 """Permission policy for the authenticated MCP tool catalog."""
 
 from collections.abc import Callable
+from functools import partial
 
 from mcp.types import Tool as MCPTool
 
@@ -22,6 +23,28 @@ def _is_ai_review_decision_visible(claims: TokenClaims) -> bool:
     )
 
 
+def _is_history_visible(claims: TokenClaims, permission: Permission) -> bool:
+    """Admit a login that reads, but no agent that writes reviews or market views.
+
+    Such an agent keeps the tools of its own job. The rule looks at what the
+    login may do and not at its role, like every other rule in this module.
+
+    Args:
+        claims: Authenticated token claims for the current request.
+        permission: Permission that the history tool needs.
+
+    Returns:
+        Whether the login may see and call the history tool.
+    """
+    granted = get_effective_permissions(
+        claims.role,
+        claims.permissions,
+        claims.permission_scope_version,
+    )
+    is_agent = Permission.SUBMIT_MARKET_VIEW in granted or _is_ai_review_decision_visible(claims)
+    return permission in granted and not is_agent
+
+
 MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "list_instruments": Permission.READ_MARKET_DATA,
     "get_order_instrument": Permission.READ_MARKET_DATA,
@@ -36,6 +59,7 @@ MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "list_positions": Permission.READ_POSITIONS,
     "list_venue_account_states": Permission.READ_ACCOUNT_STATE,
     "get_position_cycle": Permission.READ_POSITIONS,
+    "list_ai_reviews": partial(_is_history_visible, permission=Permission.READ_SIGNALS),
     "get_ai_review_aftermath": Permission.READ_SIGNALS,
     "cancel_order": Permission.CANCEL_ORDERS,
     "get_ohlcv": Permission.READ_MARKET_DATA,

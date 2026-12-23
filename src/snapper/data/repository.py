@@ -243,6 +243,7 @@ from snapper.core.paired_execution import compute_paired_group_key
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.partitioning import ShardOwnershipError
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
+from snapper.core.types import TERMINAL_AI_REVIEW_STATUSES
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import AllExchange
@@ -434,6 +435,9 @@ from snapper.data.repository_types import AiResearchRoundRow
 from snapper.data.repository_types import AiReviewAftermathExecutionRow
 from snapper.data.repository_types import AiReviewAftermathRow
 from snapper.data.repository_types import AiReviewEventInsertRow
+from snapper.data.repository_types import AiReviewHistoryPage
+from snapper.data.repository_types import AiReviewHistoryQuery
+from snapper.data.repository_types import AiReviewHistoryRow
 from snapper.data.repository_types import AiReviewInsertRow
 from snapper.data.repository_types import AiReviewPositionCycleTransitionRow
 from snapper.data.repository_types import AiReviewRow
@@ -11518,6 +11522,25 @@ class Repository(ABC):
         book's reviews; ``None`` (admin) returns every operator's rows.
         An empty list matches nothing (an operator with no memberships
         sees no reviews).
+        """
+        ...
+
+    @abstractmethod
+    async def list_finished_ai_reviews_for_delegate(
+        self, query: AiReviewHistoryQuery
+    ) -> AiReviewHistoryPage:
+        """List the finished AI reviews that one delegate may open, newest first.
+
+        It applies the grant rule of :meth:`has_grant_for_delegate` inside the
+        query. So neither a page nor the total count tells anything about
+        reviews outside of the delegate's grants. :meth:`list_ai_reviews` is the
+        list of the web app, which checks operators instead.
+
+        Args:
+            query: The delegate, the filters and the page.
+
+        Returns:
+            The page and the number of all reviews that match and may be opened.
         """
         ...
 
@@ -45322,6 +45345,92 @@ class SQLAlchemyRepository(Repository):
                 projected["instrument"] = native_symbol
                 results.append(projected)
             return results
+
+    async def list_finished_ai_reviews_for_delegate(
+        self, query: AiReviewHistoryQuery
+    ) -> AiReviewHistoryPage:
+        """List the finished AI reviews that one delegate may open, newest first.
+
+        Args:
+            query: The delegate, the filters and the page.
+
+        Returns:
+            The page and the number of all reviews that match and may be opened.
+        """
+        now = datetime.now(UTC)
+        visible = (
+            select(
+                AiReview.public_id,
+                AiReview.status,
+                AiReview.decision,
+                AiReview.created_at,
+                AiReview.deadline,
+                AiReview.resolved_at,
+                AiReview.wallet_public_id,
+                Instrument.exchange,
+                Symbol.native_symbol.label("instrument"),
+                AiReview.instrument_public_id,
+                AiReview.strategy_public_id,
+            )
+            .outerjoin(
+                Instrument,
+                and_(
+                    AiReview.instrument_public_id == Instrument.public_id,
+                    *where_active(Instrument, now),
+                ),
+            )
+            .outerjoin(
+                Symbol,
+                and_(Instrument.symbol_public_id == Symbol.public_id, *where_active(Symbol, now)),
+            )
+            .where(*self._finished_ai_review_conditions(query))
+        )
+        page = (
+            visible.order_by(AiReview.created_at.desc(), AiReview.id.desc())
+            .limit(query["limit"])
+            .offset(query["offset"])
+        )
+        async with self.session() as s:
+            total_count = await s.scalar(select(func.count()).select_from(visible.subquery()))
+            rows = (await s.execute(page)).mappings().all()
+        return {
+            "reviews": [cast(AiReviewHistoryRow, dict(row)) for row in rows],
+            "total_count": total_count or 0,
+        }
+
+    def _finished_ai_review_conditions(
+        self, query: AiReviewHistoryQuery
+    ) -> list[ColumnElement[bool]]:
+        """Combine the access rule of the review history with the caller's filters.
+
+        Args:
+            query: The delegate and the filters.
+
+        Returns:
+            Conditions that a review must meet to be listed and to be counted.
+        """
+        conditions: list[ColumnElement[bool]] = [
+            AiReview.status.in_(TERMINAL_AI_REVIEW_STATUSES),
+            self._delegate_scope_grant_exists(
+                query["delegate_public_id"],
+                AiReview.wallet_public_id,
+                AiReview.instrument_public_id,
+                None,
+            ),
+            AiReview.created_at < query["until"],
+        ]
+        if query["since"] is not None:
+            conditions.append(AiReview.created_at >= query["since"])
+        filters = (
+            (AiReview.wallet_public_id, query["wallet_public_id"]),
+            (Instrument.exchange, query["exchange"]),
+            (Symbol.native_symbol, query["instrument"]),
+            (AiReview.strategy_public_id, query["strategy_public_id"]),
+            (AiReview.status, query["status"]),
+            (AiReview.decision, query["decision"]),
+        )
+        conditions.extend(column == value for column, value in filters if value is not None)
+        return conditions
 
     async def list_decidable_ai_reviews(
         self, *, delegate_public_id: str, now: datetime, limit: int

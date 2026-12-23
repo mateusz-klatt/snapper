@@ -9,6 +9,8 @@ from mcp.server import MCPServer
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.mcp.oauth.scopes import SNAPPER_READ
+from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
 from snapper.mcp.server import TOKEN_CLAIMS_CTX
 from snapper.mcp.server import PermissionAwareMCPServer
 from snapper.mcp.server import get_current_claims
@@ -190,3 +192,37 @@ async def test_ai_researcher_sees_research_tools_without_review_or_trading_tools
         "cancel_order",
         "market_data_health",
     }.isdisjoint(visible_names)
+
+
+@pytest.mark.asyncio
+async def test_assistant_with_read_scope_sees_the_history_and_no_write_tool() -> None:
+    """The assistant of the owner sees every read tool of the scope and nothing else.
+
+    Given: An AI_DELEGATE token with the permissions of the OAuth scope snapper.read.
+    When: The permission-aware MCPServer list handler builds its catalog.
+    Then: The history tools are visible next to the other read tools. No tool that
+        writes, and no tool of the review and research agents, is there.
+    """
+    server = _build_catalog_server()
+    claims = _make_claims(
+        UserRole.AI_DELEGATE,
+        sorted(permission.value for permission in permissions_for_oauth_scopes([SNAPPER_READ])),
+        permission_scope_version=4,
+    )
+
+    visible_names = await _listed_tool_names(server, claims)
+
+    assert visible_names == {
+        "list_instruments",
+        "get_order_instrument",
+        "get_latest_research",
+        "list_orders",
+        "get_order_status",
+        "list_positions",
+        "get_position_cycle",
+        "list_ai_reviews",
+        "get_ai_review_aftermath",
+        "get_ohlcv",
+        "list_recent_signals",
+        "market_data_health",
+    }

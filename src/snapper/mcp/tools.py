@@ -11,7 +11,7 @@ matches the action:
 - ``READ_POSITIONS`` for ``list_positions`` and ``get_position_cycle``.
 - ``READ_ACCOUNT_STATE`` for ``list_venue_account_states``.
 - ``READ_SYSTEM_STATUS`` for ``market_data_health``.
-- ``READ_SIGNALS`` for ``list_recent_signals`` and
+- ``READ_SIGNALS`` for ``list_recent_signals``, ``list_ai_reviews`` and
   ``get_ai_review_aftermath``.
 - ``READ_MARKET_VIEWS`` for ``get_latest_research``.
 - ``SUBMIT_MARKET_VIEW`` for ``submit_market_view`` and ``list_pending_research_rounds``.
@@ -99,8 +99,8 @@ from snapper.core.idempotency import validate_idempotency_key
 from snapper.core.json_types import JsonObject
 from snapper.core.order_numbers import OrderLeverage
 from snapper.core.order_numbers import PositiveOrderNumber
+from snapper.core.types import TERMINAL_AI_REVIEW_STATUSES
 from snapper.core.types import AiReviewDecisionEnum
-from snapper.core.types import AiReviewStatusEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import OrderStatusEnum
@@ -127,6 +127,7 @@ from snapper.mcp._tool_arguments import install_argument_reading
 from snapper.mcp.auth import ensure_operator_in_claims
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
+from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
@@ -266,14 +267,6 @@ _LIST_ORDERS_LIMIT_CAP = 200
 _LIST_SIGNALS_LIMIT_CAP = 200
 _OHLCV_LIMIT_CAP = 1000
 _VALID_OHLCV_TIMEFRAMES: frozenset[str] = frozenset({"1m", "5m", "15m", "1h", "4h", "1d"})
-_TERMINAL_AI_REVIEW_STATUSES = frozenset(
-    {
-        AiReviewStatusEnum.RESOLVED_APPROVED.value,
-        AiReviewStatusEnum.RESOLVED_REJECTED.value,
-        AiReviewStatusEnum.TIMEOUT.value,
-        AiReviewStatusEnum.SUPERSEDED.value,
-    }
-)
 _MARKET_VIEW_INSERT_ERROR_CODES: dict[str, str] = {
     "market view requires at least one source": "invalid_market_view",
     "market view rationale must not exceed 2048 UTF-8 bytes": "invalid_market_view",
@@ -1900,7 +1893,7 @@ async def _get_ai_review_aftermath_tool(
             message=_REVIEW_AFTERMATH_NOT_FOUND_MESSAGE,
             details=sanitize_output({"review_public_id": review_public_id}),
         )
-    if review["status"] not in _TERMINAL_AI_REVIEW_STATUSES:
+    if review["status"] not in TERMINAL_AI_REVIEW_STATUSES:
         return to_call_tool_result(
             success=False,
             error_code="review_not_terminal",
@@ -2318,6 +2311,11 @@ def register_mcp_tools(
     _tracker_getter: Callable[[], SequenceTracker | None] = tracker_getter or (lambda: None)
     register_order_instrument_tools(mcp_server, repository_getter, claims_getter)
     register_market_data_health_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
+    register_history_tools(
         mcp_server,
         repository_getter=repository_getter,
         claims_getter=claims_getter,

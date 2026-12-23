@@ -543,6 +543,32 @@ to `caps_enforcer_getter` at registration.
     Requires `READ_MARKET_VIEWS`. When no causally eligible, unexpired view
     exists, the successful envelope carries `details.market_view = null`.
 
+- **`list_ai_reviews(filters?, since?, until?, limit=20, offset=0)`** —
+    finished AI reviews, newest first. The list has exactly the reviews that
+    `get_ai_review_aftermath` opens for the same login: the review is finished
+    and the delegate holds an active grant for its wallet and instrument now.
+    The database checks this in the query itself, so neither a page nor
+    `total_count` tells that there are other reviews.
+
+    - `filters` is an object. All of its fields are optional and all that are
+        set must match: `wallet_public_id`, `exchange`, `instrument`,
+        `strategy_public_id`, `status` (`resolved_approved`,
+        `resolved_rejected`, `timeout` or `superseded`) and `decision`
+        (`approve` or `reject`). An unknown field is an error. A wallet outside
+        the grants and a wallet that doesn't exist both give an empty list.
+    - `since` and `until` limit the time of creation. They are ISO 8601 times
+        with a zone. `since` belongs to the range, `until` doesn't. Without
+        `until` the range ends now.
+    - `limit` is 1 to 100, `offset` is 0 to 10000. The answer names the `until`
+        that it used. Send it with the next page, then new reviews don't move
+        the pages.
+
+    Each review has `review_public_id`, `status`, `decision`, `created_at`,
+    `deadline`, `resolved_at`, `wallet_public_id`, `exchange`, `instrument`,
+    `instrument_public_id` and `strategy_public_id`. The prompt, the signal and
+    the reasons of the AI are never in the list. Requires `READ_SIGNALS` and a
+    registered AI delegate. See [who sees the history](#who-sees-the-history).
+
 - **`get_ai_review_aftermath(review_public_id: str)`** — read-only
     projection for a terminal CONSULT round. Returns the complete persisted
     review plus orders, executions/fills, position-cycle transitions, and
@@ -1178,6 +1204,7 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_orders` | `read:orders` | Paged order history across accessible wallets |
 | `get_order_status` | `read:orders` | Single-order state and execution history |
 | `list_recent_signals` | `read:signals` | Strategy signals fired after a UTC `since` timestamp |
+| `list_ai_reviews` | `read:signals` | Finished AI reviews that `get_ai_review_aftermath` would open, without prompt and signal |
 | `get_ai_review_aftermath` | `read:signals` | Terminal CONSULT review aftermath (requires an active scope grant for that wallet and instrument) |
 | `get_latest_research` | `read:market_views` | Latest eligible market-view artifact and citations |
 | `market_data_health` | `read:system_status` | Persisted per-feed health (`healthy`, `stale`, `unknown`) with explicit observation and data timestamps |
@@ -1189,6 +1216,15 @@ because it requires `snapper.account.read` (outside the `snapper.read`
 ceiling) and `read:account_state`. See
 [Available tools](#available-tools) for argument contracts and response
 envelopes.
+
+### Who sees the history
+
+`list_ai_reviews` is for an assistant that only reads. A login that may decide
+on AI reviews (`submit:ai_review_decision`) or submit market views
+(`submit:market_view`) doesn't see it, and a direct call returns
+`permission_denied`. So the agents for reviews and research keep the tools of
+their own job. The rule uses effective permissions and not roles, so it also
+applies to an `admin` token and to an `ai_delegate` token with all permissions.
 
 ### Operator prerequisites
 
