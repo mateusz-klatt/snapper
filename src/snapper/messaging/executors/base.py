@@ -818,7 +818,7 @@ The notifier stores one alert per order, so further copies change nothing.
 """
 
 _UNMATCHED_FILL_READ_TIMEOUT_S = 10.0
-"""Longest wait for the booked fills before a dropped fill is reported unchecked."""
+"""Longest read of the booked fills before a dropped fill is reported unchecked."""
 
 
 _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
@@ -1403,6 +1403,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
+        self._unmatched_fills: dict[str, list[ExecutionUpdate]] = {}
+        self._unmatched_fill_read_lock = asyncio.Lock()
         self._pending_kraken_order_ids: dict[str, str] = {}
         self._unsent_closure_failing_since: dict[str, float] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
@@ -3043,7 +3045,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         closed, so a socket that escaped the explicit closes above would
         hang this release path forever, while ``destroy`` closes any
         straggler first.
+
+        A notice that was queued after the drain in ``stop()`` can't be sent any
+        more, so it is cancelled. A notice that never began can't forget its
+        order itself, and a restarted service must report that order again.
         """
+        for notice in self._portfolio_drift_notification_tasks:
+            notice.cancel()
+        self._unmatched_fills.clear()
         if self.subscriber is not None:
             self.subscriber.setsockopt(zmq.LINGER, 0)
             self.subscriber.close()
@@ -10890,7 +10899,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Queue a page when a live wallet drops a fill, without waiting for it.
 
         Only a trade frame with a quantity is a fill. A status frame, or a
-        trade frame that only ends an order, reports nothing new.
+        trade frame that only ends an order, reports nothing new. A later
+        fill joins the notice of its order while that one is still repeated.
 
         Args:
             exchange_order_id: Exchange-assigned order ID of the frames.
@@ -10905,6 +10915,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ]
         if not fills:
             return
+        if exchange_order_id in self._unmatched_fills:
+            self._unmatched_fills[exchange_order_id].extend(fills)
+            return
+        self._unmatched_fills[exchange_order_id] = fills
         task = asyncio.create_task(
             self._publish_unmatched_fill_page(self.msg_publisher, exchange_order_id, fills)
         )
@@ -10917,52 +10931,91 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str,
         fills: list[ExecutionUpdate],
     ) -> None:
-        """Repeat the notice until the fills are booked, keeping every error out of execution."""
-        for pause_s in _UNMATCHED_FILL_NOTICE_PAUSES_S:
-            await asyncio.sleep(pause_s)
-            try:
-                unbooked = await self._unbooked_fills(exchange_order_id, fills)
-                if not unbooked:
-                    return
-                quantity = sum((Decimal(str(fill.last_qty)) for fill in unbooked), Decimal())
-                page = UnmatchedFillPage(
-                    sequence_id=publisher.tracker.next_sequence(UNMATCHED_FILL_TOPIC),
-                    public_id=str(uuid7()),
-                    timestamp=datetime.now(UTC),
-                    session_id=publisher.tracker.session_id,
-                    wallet_public_id=self.wallet_public_id,
-                    exchange=self._get_exchange_name(),
-                    exchange_order_id=exchange_order_id,
-                    instrument=unbooked[0].symbol,
-                    side=TradeSideEnum(unbooked[0].side.value),
-                    quantity=f"{quantity:f}",
-                )
-                await publisher.send(UNMATCHED_FILL_TOPIC, page, flags=zmq.NOBLOCK)
-            except Exception as exc:
-                logger.warning(
-                    f"[{self._get_exchange_name()}] Could not publish the alert about the dropped "
-                    f"fill of {exchange_order_id}: {exc!r}"
-                )
+        """Repeat the notice until the fills are booked, keeping every error out of execution.
 
-    async def _unbooked_fills(
-        self, exchange_order_id: str, fills: list[ExecutionUpdate]
-    ) -> list[ExecutionUpdate]:
-        """Leave out fills that the venue reported again after they were booked.
+        Args:
+            publisher: Sender of this run of the executor.
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order. Later ones join this list.
+        """
+        try:
+            for pause_s in _UNMATCHED_FILL_NOTICE_PAUSES_S:
+                await asyncio.sleep(pause_s)
+                try:
+                    page = await self._build_unmatched_fill_page(
+                        publisher.tracker, exchange_order_id, fills
+                    )
+                    if page is None:
+                        return
+                    await publisher.send(UNMATCHED_FILL_TOPIC, page, flags=zmq.NOBLOCK)
+                except Exception as exc:
+                    logger.warning(
+                        f"[{self._get_exchange_name()}] Could not publish the alert about the "
+                        f"dropped fill of {exchange_order_id}: {exc!r}"
+                    )
+        finally:
+            self._unmatched_fills.pop(exchange_order_id, None)
+
+    async def _build_unmatched_fill_page(
+        self, tracker: SequenceTracker, exchange_order_id: str, fills: list[ExecutionUpdate]
+    ) -> UnmatchedFillPage | None:
+        """Describe the dropped fills of one order that are not booked.
 
         Reconciliation books a missing quantity under an ID of its own that names
         the order. The venue's own report can still follow, so such an order
-        counts as booked. If the read fails, every fill counts as unbooked: an
+        counts as booked. If nobody can look, every fill counts as unbooked: an
         alert too many is better than a wrong position that nobody knows about.
 
         Args:
+            tracker: Source of the message's session and sequence.
             exchange_order_id: Exchange-assigned order ID of the fills.
             fills: Dropped fills of this order.
 
         Returns:
-            The fills that no stored fill covers, each execution ID once.
+            The notice, or None if every fill is booked by now.
+        """
+        pair = next((fill.symbol for fill in fills if fill.symbol), None)
+        booked = None if pair is None else await self._read_booked_fill_ids(exchange_order_id, pair)
+        ids = booked or set()
+        if any(exec_id.startswith(f"recon-{exchange_order_id}-") for exec_id in ids):
+            return None
+        unbooked = {
+            fill.exec_id or position: fill
+            for position, fill in enumerate(fills)
+            if fill.exec_id not in ids
+        }
+        if not unbooked:
+            return None
+        quantity = sum((Decimal(str(fill.last_qty)) for fill in unbooked.values()), Decimal())
+        return UnmatchedFillPage(
+            sequence_id=tracker.next_sequence(UNMATCHED_FILL_TOPIC),
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+            session_id=tracker.session_id,
+            wallet_public_id=self.wallet_public_id,
+            exchange=self._get_exchange_name(),
+            exchange_order_id=exchange_order_id,
+            instrument=pair,
+            side=TradeSideEnum(fills[0].side.value),
+            quantity=f"{quantity:f}",
+            is_checked=booked is not None,
+        )
+
+    async def _read_booked_fill_ids(self, exchange_order_id: str, pair: str) -> set[str] | None:
+        """Read the IDs of the booked fills of a market, for one dropped order at a time.
+
+        Many unknown orders at once must not take the connections that the
+        booking of other fills needs.
+
+        Args:
+            exchange_order_id: Order to name in the log.
+            pair: Market of its fills.
+
+        Returns:
+            The IDs, or None if the read failed.
         """
         shard_key = compute_shard_key(
-            instrument=fills[0].symbol,
+            instrument=pair,
             exchange=self._get_exchange_name(),
             mode=ExecutionModeEnum.LIVE,
             wallet_public_id=self.wallet_public_id,
@@ -10970,17 +11023,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         try:
             repository = self._require_sqlalchemy_repository()
-            async with asyncio.timeout(_UNMATCHED_FILL_READ_TIMEOUT_S):
-                booked = await repository.get_fill_exec_ids_for_shard(shard_key)
+            async with (
+                self._unmatched_fill_read_lock,
+                asyncio.timeout(_UNMATCHED_FILL_READ_TIMEOUT_S),
+            ):
+                return await repository.get_fill_exec_ids_for_shard(shard_key)
         except Exception as exc:
             logger.warning(
                 f"[{self._get_exchange_name()}] Could not check whether the dropped fill of "
                 f"{exchange_order_id} is booked, alerting anyway: {exc!r}"
             )
-            booked = set()
-        if any(exec_id.startswith(f"recon-{exchange_order_id}-") for exec_id in booked):
-            return []
-        return list({fill.exec_id: fill for fill in fills if fill.exec_id not in booked}.values())
+            return None
 
     async def _flush_orphaned_inline(self, exchange_order_id: str) -> None:
         """Process a buffered orphan execution synchronously, in caller order.
