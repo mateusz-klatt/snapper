@@ -195,10 +195,10 @@ before retrying. After the parent merge, verify that each module's `HEAD`,
 `origin/master` and the parent gitlink agree and that the checked-out
 branch is `master` with upstream `origin/master`.
 
-Make's test and coverage targets allow 60 seconds per test on native Windows
-and 15 seconds on POSIX hosts. This includes fixture setup: cold subprocess
-startup and the session's complete SQLite migration chain exceed 15 seconds on
-Windows. Explicit per-test timeout markers still take precedence.
+Every test may take 60 seconds, fixture setup included. The limit is there to
+end a test that hangs, not to measure speed: with coverage on a busy computer,
+tests that need five seconds alone have needed more than 15. Explicit per-test
+timeout markers still take precedence.
 Bridge tests allow 30 seconds on Windows for filesystem operations and retain
 their 10-second default on POSIX hosts.
 

@@ -811,7 +811,7 @@ class TestPatchedReconnect:
         connector = _make_spot_connector()
         connector._recover_subscriptions = _instant
         connector._ConnectSpotWebsocketBase__run = _instant
-        await asyncio.wait_for(_patched_reconnect(connector), timeout=1.0)
+        await asyncio.wait_for(_patched_reconnect(connector), timeout=10.0)
         assert connector.state == WSState.CLOSED
 
     @pytest.mark.asyncio
@@ -833,7 +833,7 @@ class TestPatchedReconnect:
         connector = _make_spot_connector()
         connector._recover_subscriptions = tracker.hanging_child("recover")
         connector._ConnectSpotWebsocketBase__run = _failing_run
-        await asyncio.wait_for(_patched_reconnect(connector), timeout=1.0)
+        await asyncio.wait_for(_patched_reconnect(connector), timeout=10.0)
         assert tracker.cancelled["recover"] is True
         assert connector.state == WSState.CLOSED
 
@@ -926,7 +926,7 @@ class TestPatchedFuturesReconnect:
             "recover"
         )
         connector._ConnectFuturesWebsocket__run = _failing_run
-        await asyncio.wait_for(_patched_futures_reconnect(connector), timeout=1.0)
+        await asyncio.wait_for(_patched_futures_reconnect(connector), timeout=10.0)
         assert getattr(connector, "_ConnectFuturesWebsocket__challenge_ready") is False
         assert tracker.cancelled["recover"] is True
         assert connector.state == WSState.CLOSED

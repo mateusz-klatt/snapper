@@ -460,10 +460,10 @@ skip = [".venv", "build", "dist", "data/polygon", "frontend", "ios", "notebooks"
 skip_glob = ["**/node_modules/*"]
 
 [tool.pytest.ini_options]
-addopts = "-q --tb=short --timeout=15 -m 'not integration'"
+addopts = "-q --tb=short --timeout=60 -m 'not integration'"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-timeout = 15
+timeout = 60
 testpaths = ["tests", "proprietary/tests", "integrations/snapper-delegate/tests"]
 pythonpath = ["src", "proprietary/src", "integrations/snapper-delegate/src"]
 tmp_path_retention_policy = "failed"
