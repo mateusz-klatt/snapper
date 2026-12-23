@@ -16,6 +16,7 @@ from uuid import uuid7
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_SIGNAL_WRITE_HUNG
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import HealthStatusEnum
@@ -164,6 +165,21 @@ class StrategyHealthMonitor:
             feed_health[feed_key] = entry
         return feed_health
 
+    def _degradation(self) -> tuple[str, str | None] | None:
+        """Combine the strategy's own problem with a signal write that has hung.
+
+        The own problem can concern an open position, so it keeps its code and
+        the hung write is only added to its reason.
+
+        Returns:
+            The reason and its code, or ``None`` when there is no problem.
+        """
+        hung: str | None = self.strategy._signal_writes.hung_reason
+        reason = self.strategy.degraded_reason
+        if isinstance(reason, str):
+            return (f"{reason}; {hung}" if hung else reason), self.strategy.degraded_code
+        return (hung, DEGRADED_SIGNAL_WRITE_HUNG) if hung else None
+
     def build_heartbeat_envelope(self, lag_ms: int, topic: str) -> HeartbeatData:
         """Build a heartbeat envelope with current strategy state.
 
@@ -186,10 +202,9 @@ class StrategyHealthMonitor:
             "expected_feeds": [*self.feed_heartbeat_topics.values()],
             "closed_candle_age_ms": self._closed_candle_ages(now),
         }
-        reason = self.strategy.degraded_reason
-        if isinstance(reason, str):
-            meta[DEGRADED_REASON_META_KEY] = reason
-            meta[DEGRADED_CODE_META_KEY] = self.strategy.degraded_code
+        degradation = self._degradation()
+        if degradation is not None:
+            meta[DEGRADED_REASON_META_KEY], meta[DEGRADED_CODE_META_KEY] = degradation
             if status == HealthStatusEnum.HEALTHY:
                 status = HealthStatusEnum.WARNING
         candles: MissingCandleTracker | None = self.strategy._missing_candles

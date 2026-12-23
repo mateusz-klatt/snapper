@@ -168,6 +168,13 @@ strategy received that publisher's heartbeat.
 close observed on each exact live candle input topic. `null` means the input
 has no qualifying observation yet. Provisional candles, replay frames and
 database warm-up bars do not update this value.
+
+`meta.degraded_code` is `signal_write_hung` once the database has not answered
+a signal write within 10 seconds. `meta.degraded_reason` gives the time of the
+first such write. Both clear when a later signal is stored. If the strategy
+also reports a problem of its own, that problem keeps its code and the reason
+names both.
+
 The per-wallet executor heartbeat envelope additionally carries
 `meta.wallet_public_id` so
 subscribers that prefix-match the 4-segment parent topic can still
