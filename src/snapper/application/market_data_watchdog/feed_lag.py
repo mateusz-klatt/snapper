@@ -113,7 +113,11 @@ class FeedLagSource(Protocol):
         """Stop receiving heartbeats."""
 
     def verdicts(self) -> list[FeedLag]:
-        """Return every feed whose recent readings allow a verdict."""
+        """Return every feed whose recent readings allow a verdict.
+
+        Returns:
+            Feeds that are behind or have caught up.
+        """
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,7 +136,11 @@ class _Reading:
 
     @property
     def lag(self) -> timedelta:
-        """Return how far the feed was behind when it sent the heartbeat."""
+        """Return how far the feed was behind when it sent the heartbeat.
+
+        Returns:
+            Time between the end of the newest finished minute and the heartbeat.
+        """
         return self.read_at - self.completed_through
 
     def continues(self, earlier: Self) -> bool:
@@ -295,12 +303,20 @@ class FeedLagTracker:
 
     @property
     def threshold_seconds(self) -> int:
-        """Return the delay over which a feed counts as late."""
+        """Return the delay over which a feed counts as late.
+
+        Returns:
+            Threshold in seconds.
+        """
         return int(self._threshold.total_seconds())
 
     @property
     def duration_seconds(self) -> int:
-        """Return how long a feed must be late before it is behind."""
+        """Return how long a feed must be late before it is behind.
+
+        Returns:
+            Duration in seconds.
+        """
         return int(self._duration.total_seconds())
 
     def record(self, topic: str, payload: bytes) -> None:

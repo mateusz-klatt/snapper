@@ -47,7 +47,11 @@ class FeedLagListener:
         self._listen_task: asyncio.Task[None] | None = None
 
     def verdicts(self) -> list[FeedLag]:
-        """Return the tracker's verdicts, see :meth:`FeedLagTracker.verdicts`."""
+        """Return every feed whose recent readings allow a verdict.
+
+        Returns:
+            The result of :meth:`FeedLagTracker.verdicts`.
+        """
         return self._tracker.verdicts()
 
     async def start(self) -> None:
