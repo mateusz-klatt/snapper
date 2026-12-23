@@ -1027,3 +1027,171 @@ class TestListAiReviewsRoute:
         client = _create_client(repo=repo, principal=_operator_principal())
         response = client.get("/api/ai-reviews?limit=0")
         assert response.status_code == 422
+
+    @pytest.mark.parametrize(
+        ("direct", "envelope", "expected"),
+        [
+            ("BTC-USD", {"instrument": "ETH-USD", "symbol": "SOL-USD"}, "BTC-USD"),
+            (None, {"instrument": "ETH-USD", "symbol": "SOL-USD"}, "ETH-USD"),
+            ("", {"symbol": "SOL-USD"}, "SOL-USD"),
+            (None, {"instrument": "", "symbol": 123}, None),
+            (None, None, None),
+        ],
+    )
+    def test_instrument_resolution_and_envelope_fallback(
+        self,
+        direct: str | None,
+        envelope: dict[str, Any] | None,
+        expected: str | None,
+    ) -> None:
+        """Resolve ``instrument`` from joined row before envelope fallbacks.
+
+        Given: Review rows with varying joined ``instrument`` and envelope values,
+        When: An operator lists AI reviews,
+        Then: Direct joined tickers win, followed by ``instrument`` and
+            ``symbol`` envelope keys, and invalid shapes yield ``None``.
+        """
+        repo = AsyncMock()
+        repo.list_ai_reviews = AsyncMock(
+            return_value=[_admin_review_row(instrument=direct, signal_envelope=envelope)]
+        )
+        client = _create_client(repo=repo, principal=_operator_principal())
+        response = client.get("/api/ai-reviews")
+        assert response.status_code == 200
+        assert response.json()["items"][0]["instrument"] == expected
+
+
+def _detail_aftermath_row(review: dict[str, Any]) -> dict[str, Any]:
+    """Build an empty-activity aftermath payload around a review row dict.
+
+    Args:
+        review: Terminal review row returned by repository mocks.
+
+    Returns:
+        Aftermath projection matching :class:`AiReviewAftermathResponse`.
+    """
+    return {
+        "review": review,
+        "window_started_at": review["created_at"],
+        "as_of": review["resolved_at"] or review["created_at"],
+        "orders": [],
+        "executions": [],
+        "position_cycle_transitions": [],
+        "current_positions": [],
+    }
+
+
+class TestAiReviewDetailRoute:
+    """``GET /api/ai-reviews/{review_public_id}/detail`` operator audit surface."""
+
+    def test_operator_reads_own_terminal_review_detail(self) -> None:
+        """Allow non-delegate operators to inspect terminal reviews in scope.
+
+        Given: A resolved review belonging to the operator's book,
+        When: The operator requests ``GET /api/ai-reviews/rev-1/detail``,
+        Then: The route returns 200 with the aftermath projection instead of 422.
+        """
+        review = _admin_review_row(operator_public_id="op-1", status="resolved_approved")
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock(return_value=review)
+        repo.get_ai_review_aftermath = AsyncMock(return_value=_detail_aftermath_row(review))
+        client = _create_client(repo=repo, principal=_operator_principal())
+
+        response = client.get("/api/ai-reviews/rev-1/detail")
+
+        assert response.status_code == 200
+        assert response.json()["review"]["public_id"] == "rev-1"
+        assert response.json()["orders"] == []
+
+    def test_global_reader_reads_foreign_operator_review_detail(self) -> None:
+        """Allow global readers to inspect terminal reviews across books.
+
+        Given: A resolved review belonging to another operator book,
+        When: An ADMIN requests ``GET /api/ai-reviews/rev-1/detail``,
+        Then: The route returns 200 with the aftermath projection.
+        """
+        review = _admin_review_row(operator_public_id="op-foreign", status="resolved_rejected")
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock(return_value=review)
+        repo.get_ai_review_aftermath = AsyncMock(return_value=_detail_aftermath_row(review))
+        client = _create_client(repo=repo, principal=_admin_principal())
+
+        response = client.get("/api/ai-reviews/rev-1/detail")
+
+        assert response.status_code == 200
+        assert response.json()["review"]["operator_public_id"] == "op-foreign"
+
+    def test_missing_or_foreign_operator_review_returns_404(self) -> None:
+        """Hide unknown and out-of-scope reviews behind one 404 response.
+
+        Given: First a missing review and then a review owned by another operator,
+        When: A scoped operator requests detail for each,
+        Then: Both calls return 404 and skip the aftermath projection query.
+        """
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock(return_value=None)
+        repo.get_ai_review_aftermath = AsyncMock()
+        client = _create_client(repo=repo, principal=_operator_principal())
+
+        missing = client.get("/api/ai-reviews/missing/detail")
+        assert missing.status_code == 404
+        repo.get_ai_review_aftermath.assert_not_awaited()
+
+        repo.get_ai_review = AsyncMock(
+            return_value=_admin_review_row(operator_public_id="op-foreign")
+        )
+        foreign = client.get("/api/ai-reviews/foreign/detail")
+        assert foreign.status_code == 404
+        assert foreign.json()["detail"]["error_code"] == missing.json()["detail"]["error_code"]
+        repo.get_ai_review_aftermath.assert_not_awaited()
+
+    def test_pending_review_returns_409(self) -> None:
+        """Reject non-terminal reviews with conflict status.
+
+        Given: An in-scope review still in ``pending`` status,
+        When: An operator requests detail for that review,
+        Then: The route returns 409 ``review_not_terminal``.
+        """
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock(return_value=_admin_review_row(status="pending"))
+        repo.get_ai_review_aftermath = AsyncMock()
+        client = _create_client(repo=repo, principal=_operator_principal())
+
+        response = client.get("/api/ai-reviews/rev-1/detail")
+
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_code"] == "review_not_terminal"
+        repo.get_ai_review_aftermath.assert_not_awaited()
+
+    def test_vanished_aftermath_returns_404(self) -> None:
+        """Return 404 if the review disappears before projection read.
+
+        Given: A terminal review present during lookup whose aftermath returns ``None``,
+        When: An operator requests detail for that review,
+        Then: The route returns 404 ``review_not_found``.
+        """
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock(return_value=_admin_review_row(status="timeout"))
+        repo.get_ai_review_aftermath = AsyncMock(return_value=None)
+        client = _create_client(repo=repo, principal=_operator_principal())
+
+        response = client.get("/api/ai-reviews/rev-1/detail")
+
+        assert response.status_code == 404
+        assert response.json()["detail"]["error_code"] == "review_not_found"
+
+    def test_delegate_is_forbidden_from_detail_route(self) -> None:
+        """Deny callers lacking ``READ_AI_REVIEWS`` before repository reads.
+
+        Given: An AI_DELEGATE principal without ``READ_AI_REVIEWS``,
+        When: The delegate requests ``GET /api/ai-reviews/rev-1/detail``,
+        Then: The route returns 403 and performs zero repository reads.
+        """
+        repo = AsyncMock()
+        repo.get_ai_review = AsyncMock()
+        client = _create_client(repo=repo, principal=_delegate_principal())
+
+        response = client.get("/api/ai-reviews/rev-1/detail")
+
+        assert response.status_code == 403
+        repo.get_ai_review.assert_not_awaited()

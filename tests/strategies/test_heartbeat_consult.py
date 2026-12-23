@@ -1758,6 +1758,8 @@ class TestHeartbeatConsultConsult:
         )
         assert request.signal_envelope == {
             "kind": "heartbeat",
+            "instrument": "BTC-USD",
+            "strategy": strategy.name,
             "open_at": candle.open_at.isoformat(),
             "close": candle.close,
             "proposed_side": "buy",

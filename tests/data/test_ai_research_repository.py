@@ -465,3 +465,92 @@ async def test_replay_excludes_future_authored_and_expired_views(
         submitted_at=replay_at - timedelta(minutes=30),
     )
     assert await repository.get_latest_market_view(replay_at=replay_at) is None
+
+
+@pytest.mark.asyncio
+async def test_list_market_views_returns_empty_and_newest_first_with_sources(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """List immutable market views newest-first with grouped ordered citations.
+
+    Given: An empty repository followed by two completed views across rounds,
+    When: ``list_market_views`` is called with and without a tight limit,
+    Then: Empty reads return ``[]`` and populated reads preserve submission
+        order and per-view source citation ordering.
+    """
+    assert await repository.list_market_views(limit=10) == []
+
+    first_round = await repository.create_ai_research_round(_round_row("periodic", _T0))
+    first_view_id = await repository.insert_market_view(
+        _view_row(first_round, as_of=_T0, valid_until=_T0 + timedelta(hours=2)),
+        _sources(_T0),
+        submitted_at=_T0 + timedelta(minutes=1),
+    )
+
+    second_round = await repository.create_ai_research_round(
+        _round_row("market_move", _T0 + timedelta(minutes=5))
+    )
+    second_view_id = await repository.insert_market_view(
+        _view_row(
+            second_round,
+            as_of=_T0 + timedelta(minutes=5),
+            valid_until=_T0 + timedelta(hours=3),
+            rationale="Updated thesis.",
+        ),
+        _sources(_T0 + timedelta(minutes=5)),
+        submitted_at=_T0 + timedelta(minutes=6),
+    )
+
+    listed = await repository.list_market_views(limit=10)
+    assert [view["public_id"] for view in listed] == [second_view_id, first_view_id]
+    assert [source["ordinal"] for source in listed[0]["sources"]] == [0, 1]
+    assert [source["ordinal"] for source in listed[1]["sources"]] == [0, 1]
+
+    limited = await repository.list_market_views(limit=1)
+    assert [view["public_id"] for view in limited] == [second_view_id]
+
+
+@pytest.mark.asyncio
+async def test_list_ai_research_rounds_returns_all_states_newest_first(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """List research rounds across lifecycle states newest-first with limit.
+
+    Given: An empty repository followed by superseded, completed, expired, and
+        pending rounds created in chronological order,
+    When: ``list_ai_research_rounds`` queries with full and bounded limits,
+    Then: Empty reads return ``[]`` and populated reads include every status
+        ordered newest-first.
+    """
+    assert await repository.list_ai_research_rounds(limit=10) == []
+
+    r1 = await repository.create_ai_research_round(_round_row("periodic", _T0))
+    r2 = await repository.create_ai_research_round(
+        _round_row("market_move", _T0 + timedelta(minutes=1))
+    )
+    await repository.insert_market_view(
+        _view_row(r2, as_of=_T0 + timedelta(minutes=1), valid_until=_T0 + timedelta(hours=1)),
+        _sources(_T0 + timedelta(minutes=1)),
+        submitted_at=_T0 + timedelta(minutes=2),
+    )
+    r3 = await repository.create_ai_research_round(
+        _round_row("periodic", _T0 + timedelta(minutes=3))
+    )
+    assert await repository.transition_ai_research_round_status(
+        r3,
+        expected_status="pending",
+        new_status="expired",
+        transitioned_at=_T0 + timedelta(minutes=4),
+    )
+    r4 = await repository.create_ai_research_round(_round_row("manual", _T0 + timedelta(minutes=5)))
+
+    listed = await repository.list_ai_research_rounds(limit=10)
+    assert [(row["public_id"], row["status"]) for row in listed] == [
+        (r4, "pending"),
+        (r3, "expired"),
+        (r2, "completed"),
+        (r1, "superseded"),
+    ]
+
+    limited = await repository.list_ai_research_rounds(limit=2)
+    assert [row["public_id"] for row in limited] == [r4, r3]

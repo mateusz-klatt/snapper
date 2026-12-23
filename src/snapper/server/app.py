@@ -264,6 +264,7 @@ from snapper.server.live_loss_routes import router as live_loss_router
 from snapper.server.market_cache_routes import router as market_cache_router
 from snapper.server.market_coverage_routes import router as market_coverage_router
 from snapper.server.market_feed_health_routes import router as market_feed_health_router
+from snapper.server.market_view_routes import router as market_view_router
 from snapper.server.mcp_oauth_routes import OAuthProtocolError
 from snapper.server.mcp_oauth_routes import build_oauth_service
 from snapper.server.mcp_oauth_routes import oauth_protocol_error_handler
@@ -1545,6 +1546,12 @@ def _include_device_routers(app: FastAPI) -> None:
     app.include_router(device_router, prefix=API_PREFIX)
 
 
+def _include_ai_review_routers(app: FastAPI) -> None:
+    """Register AI-review and read-only market-view observability routes."""
+    app.include_router(ai_review_router, prefix=API_PREFIX)
+    app.include_router(market_view_router, prefix=API_PREFIX)
+
+
 def _mount_mcp(app: FastAPI) -> None:
     """Register the dark OAuth surfaces, then mount the MCP Streamable HTTP sub-app.
 
@@ -1634,7 +1641,7 @@ def create_app() -> FastAPI:
     app.include_router(settings_router, prefix=API_PREFIX)
     app.include_router(ai_delegate_router, prefix=API_PREFIX)
     app.include_router(ai_researcher_router, prefix=API_PREFIX)
-    app.include_router(ai_review_router, prefix=API_PREFIX)
+    _include_ai_review_routers(app)
     app.include_router(process_router, prefix=API_PREFIX)
     app.include_router(strategy_router, prefix=API_PREFIX)
     app.include_router(wallet_router, prefix=API_PREFIX)

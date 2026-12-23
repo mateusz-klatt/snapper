@@ -16,6 +16,12 @@ Routes
       elapsed). Optional ``limit`` query param caps the snapshot.
     ``GET /api/ai-reviews/{review_public_id}/aftermath`` — return one
       terminal review plus exact-scope trading activity since creation.
+    ``GET /api/ai-reviews`` — list recent AI reviews for permitted
+      observability clients scoped to operator memberships unless the
+      caller holds global read authority.
+    ``GET /api/ai-reviews/{review_public_id}/detail`` — return one
+      terminal review's exact-scope aftermath for operator/admin audit
+      clients without requiring a delegate principal.
 
 Permission gates
     ``POST .../decision`` requires AI-review decision capability via
@@ -40,6 +46,9 @@ Permission gates
     ``GET .../aftermath`` uses the same permission and delegate identity
       requirement, then revalidates the delegate's active wallet and
       instrument grant before reading the projection.
+    ``GET /api/ai-reviews`` and ``GET .../detail`` require
+      :data:`Permission.READ_AI_REVIEWS` and narrow non-global callers to
+      their ``AuthPrincipal.operator_public_ids`` memberships.
 """
 
 from datetime import UTC
@@ -78,6 +87,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.types import AiReviewDecisionEnum
 from snapper.core.types import AiReviewStatusEnum
 from snapper.data.repository import Repository
+from snapper.data.repository_types import AiReviewRow
 from snapper.data.repository_types import PendingReviewSummary
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
@@ -225,6 +235,7 @@ class AdminAiReviewItem(StrictBody):
     instrument_public_id: str
     selected_delegate_public_id: str
     responding_delegate_public_id: str | None
+    instrument: str | None = None
     status: str
     decision: str | None
     rationale: str | None
@@ -556,6 +567,26 @@ async def get_ai_review_aftermath_route(
                 "details": {"review_public_id": review_public_id},
             },
         )
+    return await _read_terminal_aftermath(repo, review_public_id, review, as_of)
+
+
+async def _read_terminal_aftermath(
+    repo: Repository, review_public_id: str, review: AiReviewRow, as_of: datetime
+) -> AiReviewAftermathResponse:
+    """Read the aftermath once the route has established access to the review.
+
+    Args:
+        repo: Repository providing the scoped activity projection.
+        review_public_id: Requested review identifier.
+        review: Review already checked against the caller's access.
+        as_of: Upper time bound captured before the review lookup.
+
+    Returns:
+        Validated activity for the terminal review.
+
+    Raises:
+        HTTPException: If the review is still pending or the projection is missing.
+    """
     if review["status"] not in _TERMINAL_AI_REVIEW_STATUSES:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -581,6 +612,88 @@ async def get_ai_review_aftermath_route(
             },
         )
     return AiReviewAftermathResponse.model_validate(aftermath)
+
+
+def _resolve_review_instrument(row: AiReviewRow) -> str | None:
+    """Resolve an instrument ticker from the joined column or signal envelope.
+
+    Args:
+        row: Persisted AI-review row returned by ``Repository.list_ai_reviews``.
+
+    Returns:
+        Non-empty instrument ticker string, or ``None`` when unavailable.
+    """
+    direct = row.get("instrument")
+    if isinstance(direct, str) and direct:
+        return direct
+    envelope = row.get("signal_envelope")
+    if not isinstance(envelope, dict):
+        return None
+    for key in ("instrument", "symbol"):
+        candidate = envelope.get(key)
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    return None
+
+
+@router.get(
+    "/{review_public_id}/detail",
+    responses={
+        status.HTTP_403_FORBIDDEN: {"description": "Caller lacks AI-review read access"},
+        status.HTTP_404_NOT_FOUND: {
+            "description": "Review unknown or outside the caller's operator scope"
+        },
+        status.HTTP_409_CONFLICT: {"description": "Review is not terminal"},
+    },
+)
+async def get_ai_review_detail_route(
+    review_public_id: str,
+    principal: Annotated[
+        AuthPrincipal,
+        Depends(require_permission(Permission.READ_AI_REVIEWS)),
+    ],
+    repo: Annotated[Repository, Depends(get_repository_dependency)],
+) -> AiReviewAftermathResponse:
+    """Return one terminal review's aftermath for operator and admin audit clients.
+
+    Unlike ``/{review_public_id}/aftermath``, this surface admits non-delegate
+    principals holding ``READ_AI_REVIEWS`` and enforces operator-book scoping
+    unless the caller holds global read authority. Unknown and out-of-scope
+    review identifiers share the same 404 response to avoid enumeration.
+
+    Args:
+        review_public_id: Public identifier of the terminal review.
+        principal: Authenticated caller holding ``READ_AI_REVIEWS``.
+        repo: Repository handle used for review lookup and aftermath reads.
+
+    Returns:
+        Full terminal review, window bounds, orders, executions, cycle
+        transitions, and current positions.
+
+    Raises:
+        HTTPException: If the review is missing or outside operator scope, if
+            it is not terminal, or if it disappears before projection read.
+    """
+    as_of = datetime.now(UTC)
+    review = await repo.get_ai_review(review_public_id)
+    has_global = has_global_read_permission(
+        principal.role,
+        principal.permissions,
+        principal.permission_scope_version,
+    )
+    if review is None or (
+        not has_global and review["operator_public_id"] not in principal.operator_public_ids
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail={
+                "success": False,
+                "error_code": ERROR_REVIEW_NOT_FOUND,
+                "message": _REVIEW_AFTERMATH_NOT_FOUND_MESSAGE,
+                "details": {"review_public_id": review_public_id},
+            },
+        )
+    return await _read_terminal_aftermath(repo, review_public_id, review, as_of)
 
 
 @router.get(
@@ -655,6 +768,7 @@ async def list_ai_reviews_route(
             instrument_public_id=row["instrument_public_id"],
             selected_delegate_public_id=row["selected_delegate_public_id"],
             responding_delegate_public_id=row["responding_delegate_public_id"],
+            instrument=_resolve_review_instrument(row),
             status=row["status"],
             decision=row["decision"],
             rationale=row["rationale"],

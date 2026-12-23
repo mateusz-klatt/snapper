@@ -580,6 +580,51 @@ async def test_list_ai_reviews_filters_by_operator_membership(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(TEST_TIMEOUT)
+async def test_list_ai_reviews_resolves_active_instrument_symbol(tmp_path: Path) -> None:
+    """Resolve native symbol via active Instrument and Symbol outer joins.
+
+    Given: One review referencing an active seeded Instrument/Symbol and one
+        review referencing an unknown instrument identifier,
+    When: ``list_ai_reviews`` loads the reviews,
+    Then: The matching review carries ``instrument == "BTC-USD"`` and the
+        unmatched review carries ``instrument is None``.
+    """
+    repo = await _build_repo(tmp_path, "list_reviews_instrument.db")
+    now = _now()
+    ids = await _seed_user_operator_wallet_instrument(repo, as_of=now)
+    matched_id = str(uuid7())
+    await repo.insert_ai_review(
+        {
+            "public_id": matched_id,
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "user_public_id": ids["user_public_id"],
+            "operator_public_id": ids["operator_public_id"],
+            "wallet_public_id": ids["wallet_public_id"],
+            "instrument_public_id": ids["instrument_public_id"],
+            "strategy_public_id": str(uuid7()),
+            "selected_delegate_public_id": str(uuid7()),
+            "status": "pending",
+            "signal_envelope": {"side": "buy"},
+            "signal_snapshot_hash": "h",
+            "instrument_metadata": {},
+            "deadline": now + timedelta(seconds=60),
+            "fanout_after": now + timedelta(seconds=30),
+            "dispatch_version": 0,
+            "created_at": now + timedelta(seconds=1),
+            "updated_at": now + timedelta(seconds=1),
+        }
+    )
+    unmatched_id = await _insert_review_row(repo, as_of=now)
+
+    rows = await repo.list_ai_reviews(limit=10)
+    by_id = {row["public_id"]: row for row in rows}
+    assert by_id[matched_id]["instrument"] == "BTC-USD"
+    assert by_id[unmatched_id]["instrument"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(TEST_TIMEOUT)
 async def test_get_ai_delegate_by_user_public_id_returns_none_when_unknown(
     tmp_path: Path,
 ) -> None:

@@ -1,5 +1,6 @@
 """Validation contracts for submitted AI-research market views."""
 
+from datetime import datetime
 from typing import Annotated
 from typing import Literal
 
@@ -67,3 +68,54 @@ class SubmittedMarketView(StrictBody):
         if len(value.encode("utf-8")) > 2048:
             raise ValueError("rationale must not exceed 2048 UTF-8 bytes")
         return value
+
+
+class MarketViewSourceItem(StrictBody):
+    """Persisted external source citation attached to a market view."""
+
+    public_id: str
+    market_view_public_id: str
+    ordinal: int
+    url: str
+    title: str
+    retrieved_at: datetime
+
+
+class MarketViewReadItem(StrictBody):
+    """Read-side projection of an immutable market view for operator dashboards."""
+
+    public_id: str
+    research_round_public_id: str
+    trigger: str
+    status: str
+    as_of: datetime
+    submitted_at: datetime
+    valid_until: datetime
+    is_active: bool
+    regime: str
+    bias: str
+    confidence: float
+    horizon_hours: int
+    key_risks: list[str]
+    next_events: list[MarketViewNextEvent]
+    rationale: str
+    sources: list[MarketViewSourceItem]
+
+
+class AiResearchRoundItem(StrictBody):
+    """Read-side projection of one AI-research round lifecycle row."""
+
+    public_id: str
+    trigger: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    resolved_at: datetime | None
+
+
+class MarketViewOverviewResponse(StrictBody):
+    """Snapshot combining the active market view, recent views, and recent rounds."""
+
+    active_view: MarketViewReadItem | None
+    views: list[MarketViewReadItem]
+    recent_rounds: list[AiResearchRoundItem]

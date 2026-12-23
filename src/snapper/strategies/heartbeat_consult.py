@@ -949,6 +949,8 @@ class HeartbeatConsult(BaseStrategy):
                 return None
             signal_envelope: JsonObject = {
                 "kind": "heartbeat",
+                "instrument": instrument,
+                "strategy": self.name,
                 "open_at": candle.open_at.isoformat(),
                 "close": float(candle.close),
                 "proposed_side": TradeSideEnum.BUY.value,
