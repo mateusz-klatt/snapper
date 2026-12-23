@@ -5,12 +5,19 @@ import threading
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from decimal import ROUND_HALF_EVEN
+from decimal import ROUND_HALF_UP
+from decimal import Decimal
+from decimal import Underflow
+from decimal import getcontext
+from decimal import localcontext
 from typing import Any
 from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import ccxt
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -456,6 +463,33 @@ async def test_dispatch_blocking_propagates_log_context_var() -> None:
 
     await client._dispatch_blocking(read_context)
     assert seen == ["ctx-probe"]
+    client._shutdown_rest_pool()
+
+
+@pytest.mark.asyncio
+async def test_ccxt_does_not_change_the_decimal_context_of_the_caller() -> None:
+    """A blocking call works on a copy of the caller's ``Decimal`` context.
+
+    Given: A caller with a precision of its own, and the ccxt function that formats
+        amounts, which sets another rounding and a trap,
+    When: That function runs on the pool thread,
+    Then: It works with the caller's precision, and the caller still rounds as before.
+    """
+    client = DummyExchangeClient()
+
+    def format_amount() -> tuple[str, int, str]:
+        amount = ccxt.kraken().decimal_to_precision("0.125", ccxt.ROUND, 2)
+        context = getcontext()
+        assert context.traps[Underflow]
+        return str(amount), context.prec, context.rounding
+
+    with localcontext(prec=17, rounding=ROUND_HALF_EVEN) as context:
+        seen = await client._dispatch_blocking(format_amount)
+        assert seen == ("0.13", 17, ROUND_HALF_UP)
+        assert getcontext() is context
+        assert (context.prec, context.rounding) == (17, ROUND_HALF_EVEN)
+        assert not context.traps[Underflow]
+        assert round(Decimal("0.125"), 2) == Decimal("0.12")
     client._shutdown_rest_pool()
 
 
