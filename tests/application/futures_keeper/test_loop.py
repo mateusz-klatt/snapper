@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
@@ -98,11 +99,15 @@ class _World:
 
 
 @pytest.fixture
-def world() -> _World:
-    """Provide a loop with the switch on and a strategy that wants a long position."""
+def world() -> Iterator[_World]:
+    """Provide a loop with the switch on and a strategy that wants a long position.
+
+    No test may end with an order that should never have arrived.
+    """
     created = _World()
     created.tables.signal = LONG
-    return created
+    yield created
+    assert created.kraken.forbidden == []
 
 
 def _opened(
@@ -120,6 +125,7 @@ async def test_day_with_one_position(world: _World) -> None:
     Given: A strategy that wants a long position all day, and a Kraken without faults.
     When: The loop makes its passes.
     Then: One order opens and one closes, every record is stored, and nothing is reported.
+        The account is read once, before the opening order.
     """
     notes = await world.passes("08:59", "09:03", "09:04", "14:59", "15:00", "15:01", "15:01:15")
 
@@ -141,7 +147,7 @@ async def test_day_with_one_position(world: _World) -> None:
         ("open", 1, FINISHED),
     ]
     assert world.troubles() == ()
-    assert world.kraken.asked == []
+    assert (world.kraken.asked, world.kraken.accounts_read) == ([], 1)
 
 
 async def test_status_shows_position_and_result(world: _World) -> None:
@@ -191,6 +197,22 @@ async def test_nothing_happens_while_the_switch_is_off(world: _World) -> None:
     world.clock.move_to("09:03")
     assert not await world.keeper.make_pass()
     assert world.keeper.statuses == ()
+
+
+async def test_nothing_is_opened_while_the_stop_is_set(world: _World) -> None:
+    """Respect the reason that the settings give against an opening order.
+
+    Given: A strategy that wants a position, and a stop that was set long ago.
+    When: The loop makes a pass, and another one after the stop was released.
+    Then: Only the second one opens.
+    """
+    allowed = world.tables.instructions
+    world.tables.instructions = replace(allowed, obstacle="the stop is set")
+    assert await world.passes("09:03") == ["the stop is set"]
+    assert (world.kraken.sent, world.tables.records) == ([], [])
+    world.tables.instructions = allowed
+    assert await world.passes("09:03:15") == [LONG.reason]
+    assert len(world.kraken.sent) == 1
 
 
 async def test_open_position_is_closed_although_the_switch_is_off(world: _World) -> None:
@@ -700,6 +722,19 @@ async def test_switch_is_turned_off_until_it_works(world: _World) -> None:
     assert not world.tables.is_turned_off
 
 
+def _lost() -> list[KeeperRecord]:
+    """Return the records of a finished round in the other contract that lost 20 USD."""
+    [sent, accepted] = _opened(sent_at=at("08:00"))
+    order = replace(sent.order, scope=scope_of(BTC))
+    closing = replace(accepted, order=replace(order, purpose="close"), side=SELL)
+    return [
+        replace(sent, order=order),
+        replace(accepted, order=order, size=Decimal("0.1")),
+        replace(closing, size=Decimal("0.1"), price=PRICE - 200),
+        replace(accepted, order=order, event=FINISHED, size=NOTHING),
+    ]
+
+
 async def test_loss_limit_is_reported(world: _World) -> None:
     """Open nothing more once the keeper has lost as much as it may.
 
@@ -707,18 +742,29 @@ async def test_loss_limit_is_reported(world: _World) -> None:
     When: The strategy wants a position.
     Then: Nothing is opened, and the owner is told.
     """
-    [sent, accepted] = _opened(sent_at=at("08:00"))
-    order = replace(sent.order, scope=scope_of(BTC))
-    closing = replace(accepted, order=replace(order, purpose="close"), side=SELL)
-    world.tables.records = [
-        replace(sent, order=order),
-        replace(accepted, order=order, size=Decimal("0.1")),
-        replace(closing, size=Decimal("0.1"), price=PRICE - 200),
-        replace(accepted, order=order, event=FINISHED, size=NOTHING),
-    ]
+    world.tables.records = _lost()
     assert await world.passes("09:03") == ["the loss limit is reached"]
     assert world.troubles() == (loop.LOSS_LIMIT_REACHED,)
     assert world.kraken.sent == []
+
+
+async def test_loss_limit_counts_to_the_cent(world: _World) -> None:
+    """Stop at the limit, not only behind it.
+
+    Given: A finished round of the other contract, whose loss includes fees.
+    When: The limit is exactly that loss, and then one cent more.
+    Then: The first limit is reported and opens nothing. The second one allows the order.
+    """
+    world.tables.records = _lost()
+    await world.passes("09:02")
+    loss = -world.keeper.statuses[0].result_usd
+    assert loss > 20
+    for limit, troubles in ((loss, (loop.LOSS_LIMIT_REACHED,)), (loss + Decimal("0.01"), ())):
+        target = {**TARGET, "loss_limit_usd": str(limit)}
+        world.tables.instructions = replace(world.tables.instructions, targets={ETH: target})
+        await world.passes("09:03:15")
+        assert world.troubles() == troubles
+    assert len(world.kraken.sent) == 1
 
 
 async def test_error_in_one_contract_leaves_the_other_alone(

@@ -173,6 +173,10 @@ class FakeKraken:
     Attributes:
         sizes: Positions, below zero for short ones.
         sent: Orders that arrived.
+        forbidden: Orders that should never have arrived. The loop catches every error of
+            its venue, so an exception here would look like a lost reply. Every test has to
+            check this list instead.
+        accounts_read: How often the account was read.
         asked: Orders whose fills were asked for.
         fills: List of fills. Only orders without an answer get into it.
         failures: Names of the methods that fail right now.
@@ -185,6 +189,8 @@ class FakeKraken:
         self.tables, self.clock = tables, clock
         self.sizes = {ETH: NOTHING, BTC: NOTHING}
         self.sent: list[KeeperRecord] = []
+        self.forbidden: list[KeeperRecord] = []
+        self.accounts_read = 0
         self.asked: list[list[KeeperOrder]] = []
         self.fills: list[KeeperRecord] = []
         self.failures: set[str] = set()
@@ -202,6 +208,7 @@ class FakeKraken:
 
     async def read_account(self, instrument: str) -> KeeperAccount:
         """Return an account that allows an opening order."""
+        self.accounts_read += 1
         self.answer("read_account")
         return KeeperAccount(self.clock(), 0, Decimal(60), PRICE, self.clock())
 
@@ -213,8 +220,9 @@ class FakeKraken:
 
     async def send(self, record: KeeperRecord) -> KeeperAnswer:
         """Execute an order. The record of an opening order has to be stored already."""
-        assert record.event == SENT
-        assert record.order.purpose == "close" or record in self.tables.records
+        is_stored = record.order.purpose == "close" or record in self.tables.records
+        if record.event != SENT or not is_stored:
+            self.forbidden.append(record)
         self.sent.append(record)
         if "send" in self.failures:
             raise RuntimeError("a mistake in the venue")
