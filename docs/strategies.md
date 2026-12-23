@@ -604,6 +604,11 @@ because the stored row proves which fills belong to the strategy. If it can't be
 stored, it raises and is not published. A flat target is published first, so a
 failed or hung write never blocks an exit. Paper always publishes first.
 
+A write gets 10 seconds. After that it counts as failed, so the strategy goes on
+with the next bar. Its heartbeat reports `signal_write_hung` until a later signal
+is stored. The row can still reach the database afterwards. Its public ID is
+unique, so it can't appear twice.
+
 ## Built-in Strategies
 
 ### RSIReversion

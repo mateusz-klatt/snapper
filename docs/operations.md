@@ -1400,6 +1400,11 @@ instance. `exit_unsettled`, a live position whose exit does not complete,
 pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
+`signal_write_hung` means that the database didn't answer within 10 seconds while
+a strategy stored a signal. The strategy goes on, and the code clears when a later
+signal is stored. If the strategy reports a problem of its own at the same time,
+that problem keeps its code and the reason names both.
+
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
 delivered during quiet hours; every other code respects them.
