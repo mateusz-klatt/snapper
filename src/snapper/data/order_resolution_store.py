@@ -22,6 +22,7 @@ order for recovery review (held until an owner reset).
 
 from collections.abc import Collection
 from collections.abc import Iterable
+from collections.abc import Mapping
 from collections.abc import Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
@@ -589,8 +590,9 @@ async def _conflicting_history(
     session: AsyncSession,
     key: GuardKey,
     rows: list[VenueEvent],
-    types: frozenset[str],
     observed_total: float,
+    *,
+    started: bool,
 ) -> bool:
     """Apply the dispatch identity and refusal rules to release as well."""
     commands = await current_creates(session, key)
@@ -603,10 +605,8 @@ async def _conflicting_history(
         return True
     return conflicting_disposition(
         rows,
-        types,
-        started=bool(types & _REJECTION_TYPES)
-        and await unresolved_send(session, key)
-        and not await _send_is_pending(session, key),
+        frozenset(str(row.event_type) for row in rows),
+        started=started,
         venue_id=command.exchange_order_id if command else None,
     )
 
@@ -692,6 +692,10 @@ async def read_venue_evidence(
     ended before dispatch, or when the executor recorded a refusal before
     any send and no dispatch marker exists.
 
+    The wallet is read only once. It writes under a lock of its own, so on
+    PostgreSQL two reads in one proof could see different states, and together
+    they could open the guard of an accepted order.
+
     Args:
         session: Open session.
         key: Order identity.
@@ -722,6 +726,8 @@ async def read_venue_evidence(
     )
     observed_total = max(highest, summed)
     never_dispatched = not rows and await _never_reached_venue(session, key, refused_before_send)
+    facts = await _reservation_facts(session, key) if types & _REJECTION_TYPES else {}
+    send_pending = facts.keys() == {"started"}
     return VenueEvidence(
         types,
         observed_total,
@@ -731,10 +737,16 @@ async def read_venue_evidence(
         executions is None
         or (
             (bool(rows) or never_dispatched)
-            and await _conflicting_history(session, key, rows, types, observed_total)
+            and await _conflicting_history(
+                session,
+                key,
+                rows,
+                observed_total,
+                started=_may_exist_at_venue(facts) and not send_pending,
+            )
         ),
         executions or (),
-        bool(types & _REJECTION_TYPES) and await _send_is_pending(session, key),
+        send_pending,
     )
 
 
@@ -786,7 +798,11 @@ async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
     Returns:
         True if a refusal cannot settle the wallet's outstanding send evidence.
     """
-    facts = await _reservation_facts(session, key)
+    return _may_exist_at_venue(await _reservation_facts(session, key))
+
+
+def _may_exist_at_venue(facts: Mapping[str, LiveWalletReservationFact]) -> bool:
+    """Apply the rule of :func:`unresolved_send` to what the wallet recorded."""
     if facts.keys() & {"accepted", "terminal", "settled", "unusable_report"}:
         return True
     started = facts.get("started")
@@ -797,15 +813,6 @@ async def unresolved_send(session: AsyncSession, key: GuardKey) -> bool:
         and closed.recorded_at >= started.recorded_at
         and facts.keys() == {"started", "closed"}
     )
-
-
-async def _send_is_pending(session: AsyncSession, key: GuardKey) -> bool:
-    """Return whether the wallet still waits to learn what became of a claimed send.
-
-    The next account reads end this state. The order then shows up at the
-    venue, or its reservation closes because Kraken lists it nowhere.
-    """
-    return (await _reservation_facts(session, key)).keys() == {"started"}
 
 
 async def _reservation_facts(

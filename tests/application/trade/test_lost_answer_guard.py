@@ -11,7 +11,9 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data.order_resolution_admission import REFUSAL_CODE
+from snapper.data.order_resolution_store import REJECTION_CONTRADICTED
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import unresolved_reason
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
@@ -59,6 +61,14 @@ async def _lose_the_answer(
     return outage, request
 
 
+async def _reason(case: WalletCase, request: ExchangeOrderRequest) -> str | None:
+    """Read why the order is unresolved: "open" while it waits, or the kind of its hold."""
+    async with case.primary.session() as session:
+        return await unresolved_reason(
+            session, case.credential.wallet_public_id, "kraken", request.client_order_id
+        )
+
+
 async def _never_accepted(
     outage: _Outage, request: ExchangeOrderRequest, guard: OrderResolutionGuard
 ) -> None:
@@ -88,6 +98,7 @@ async def _accepted(
     await guard.sweep()
 
     assert guard.unresolved_orders() == [request.client_order_id]
+    assert await _reason(case, request) == REJECTION_CONTRADICTED
     with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
         await case.command(case.request(0.1))
 
@@ -98,8 +109,10 @@ async def _assert_guard_follows_kraken(
     """Prove that the rejection alone opens nothing, then check one outcome at Kraken."""
     outage, request = await _lose_the_answer(case, monkeypatch)
     guard = OrderResolutionGuard(OrderResolutionStore(case.primary))
-    await guard.sweep()
+    for _ in range(3):
+        await guard.sweep()
     assert guard.unresolved_orders() == [request.client_order_id]
+    assert await _reason(case, request) == "open"
     with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
         await case.command(case.request(0.1))
 

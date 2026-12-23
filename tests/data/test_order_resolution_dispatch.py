@@ -19,6 +19,7 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import claim_wallet_send
 from snapper.application.trade.outbox import OutboxDispatcher
+from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletMarginSize
@@ -26,6 +27,7 @@ from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import WalletVenueOrder
 from snapper.data import order_resolution_dispatch as dispatch
+from snapper.data import order_resolution_store as store
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
 from snapper.data.models import LiveWalletReservation
@@ -39,6 +41,7 @@ from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.order_resolution_dispatch import DispatchRejectedError
 from snapper.data.order_resolution_dispatch import require_dispatch_guard
 from snapper.data.order_resolution_dispatch import require_wallet_dispatch_guard
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.order_resolution_store import current_creates
 from snapper.data.order_resolution_store import scoped_events
@@ -756,6 +759,63 @@ async def test_verified_rejection_may_resolve_an_earlier_unknown(
     with pytest.raises(DispatchRejectedError):
         await require_dispatch_guard(repository, key(), "BTC-USD", "buy", 1.0)
     assert (await OrderResolutionStore(repository).prove_and_release(key(), NOW)).released
+
+
+@pytest.mark.parametrize("reads_before", [1, 2])
+@pytest.mark.parametrize(
+    ("news", "final"),
+    [
+        (("accepted", None), "rejection_contradicted"),
+        (("closed", {"basis": "never_accepted"}), "released"),
+    ],
+)
+async def test_one_proof_never_combines_two_states_of_the_wallet(
+    repository: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    reads_before: int,
+    news: tuple[str, JsonObject | None],
+    final: str,
+) -> None:
+    """What the wallet learns during a proof counts from the next proof on.
+
+    On PostgreSQL another session can store it between two statements of a proof.
+    SQLite would make that session wait, so here the proof's own session stores it.
+
+    Given: A rejected order whose send is still open in the wallet.
+    When: The wallet stores what became of the order right after a proof has read it.
+    Then: That proof still waits, and the next one decides.
+    """
+    await repository.insert_trade_command(command_row("cid-1", "created"))
+    await _started(repository, "cid-1")
+    await add_event(repository, "order_rejected")
+    read, reads = store._reservation_facts, 0
+
+    async def read_before_the_news(
+        session: AsyncSession, order: GuardKey
+    ) -> dict[str, LiveWalletReservationFact]:
+        """Read the wallet and store the news right after the chosen read."""
+        nonlocal reads
+        reads += 1
+        facts = await read(session, order)
+        if reads == reads_before:
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=WALLET,
+                    client_id="cid-1",
+                    fact=news[0],
+                    recorded_at=NOW,
+                    detail=news[1],
+                )
+            )
+            await session.flush()
+        return facts
+
+    monkeypatch.setattr(store, "_reservation_facts", read_before_the_news)
+    guards = OrderResolutionStore(repository)
+    outcomes = [
+        (await guards.prove_and_release(key(), NOW)).outcome for _ in range(reads_before + 1)
+    ]
+    assert outcomes == ["not_terminal"] * reads_before + [final]
 
 
 @pytest.mark.parametrize("alias", [WALLET.upper(), WALLET.replace("-", "")])
