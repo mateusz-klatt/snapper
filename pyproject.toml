@@ -49,7 +49,7 @@ bcrypt = "^5.1.0"
 slowapi = "^0.1.10"
 PyYAML = ">=6.0.5"
 # SDK 2.4 passes literal "null" to optional UUID lookups in manual orders.
-mcp = ">=2.3.0,<2.4"
+mcp = ">=2.4.0,<2.5"
 aioapns = ">=4.0,<4.1"
 psutil = "^7.2.2"
 statsmodels = "^0.15.0"
