@@ -242,6 +242,11 @@ ownership still fails global certification; cancels remain available for repair.
 Shards with a recorded startup recovery failure also refuse new execution;
 creating a manual owner cannot replace their uncertified position with flat state.
 
+If the trader runs in the API's process, the `status` of `GET /api/health` shows
+such a refusal of live orders: `error` when it refuses every order, `warning`
+when it refuses single markets. The HTTP code stays 200, so Docker keeps the
+container healthy.
+
 The trader sends one alert per start and cause while it refuses live orders this
 way. If it refuses every order, or a fill had no owner, the alert goes to the
 owners of all live wallets and to everyone who may reset a live halt. If the
