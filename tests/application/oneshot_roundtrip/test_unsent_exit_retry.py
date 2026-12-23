@@ -8,6 +8,7 @@ from uuid import uuid7
 
 import pytest
 from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.records import AdvanceResult
@@ -16,10 +17,12 @@ from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
 from snapper.application.oneshot_roundtrip.workflow import advance_oneshot
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletVenueOrder
+from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import OneshotRoundtripJournal
@@ -250,8 +253,18 @@ async def check_unsent_exit_is_sold_again(
         (SellEnd("expired", _OUTBOX_EXPIRY), False),
         (SellEnd("failed", LIVE_HALT_STATE_UNAVAILABLE, "order_interlock_blocked"), False),
         (SellEnd("failed", LIVE_WALLET_EXPOSURE_UNVERIFIABLE, "order_interlock_blocked"), False),
+        (SellEnd("failed", LIVE_WALLET_EXIT_CONTESTED, "order_interlock_blocked"), False),
+        (SellEnd("failed", "Circuit breaker open", "order_breaker_open"), False),
     ],
-    ids=["stale", "already-closed", "outbox-expiry", "unread-latch", "unread-wallet"],
+    ids=[
+        "stale",
+        "already-closed",
+        "outbox-expiry",
+        "unread-latch",
+        "unread-wallet",
+        "contested",
+        "breaker-open",
+    ],
 )
 async def test_unsent_exit_is_sold_again(
     repo: SQLAlchemyRepository, end: SellEnd, reconciled: bool
@@ -298,6 +311,33 @@ async def test_exit_that_is_decided_or_unproven_is_not_sold_again(
     assert ended.outcome == "incident"
     row = await sell_journal(repo)
     assert (row.incident_reason, row.sell_command_public_id) == (end.status, sent[1])
+    assert await closing_fact(repo, sent[0]) is None
+
+
+async def test_send_claim_that_wins_the_fence_stops_the_retry(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Look for the send claim only while the wallet fence is held.
+
+    Given: An exit whose command ended, and an executor that claims it for sending
+        while the poll still waits for the wallet fence.
+    When: The poll gets the fence.
+    Then: It sees the claim and ends the round trip instead of selling again.
+    """
+    await _prove_buy(repo)
+    sent = await send_exit(repo)
+    await end_exit(repo, sent, STALE)
+    take_fence = repo._acquire_execution_fence_lock
+
+    async def after_the_claim(session: AsyncSession, wallet: str) -> None:
+        """Hand the fence over once the executor's claim is stored."""
+        await take_fence(session, wallet)
+        LiveWalletStore(session, WALLET).record_fact(sent[0], "started")
+        await session.flush()
+
+    monkeypatch.setattr(repo, "_acquire_execution_fence_lock", after_the_claim)
+    assert (await poll_exit(repo, 2)).outcome == "incident"
+    assert (await sell_journal(repo)).sell_command_public_id == sent[1]
     assert await closing_fact(repo, sent[0]) is None
 
 
@@ -381,9 +421,10 @@ async def test_late_frame_of_an_expired_exit_never_reaches_the_venue(
     """Refuse the first exit for good once the journal has given it up.
 
     Given: An exit that the outbox expired, which leaves no venue event.
-    When: The strategy takes the exit back, and an executor that is already past its
-        own checks goes on with the old command.
-    Then: The closed reservation refuses the send, and the next exit sells the lot once.
+    When: The strategy takes the exit back. Then the old command arrives late at one
+        executor, and another one passed its dispatch guard before the command ended.
+    Then: The guard stops the first, the send claim is refused to the second, and the
+        next exit sells the lot once.
     """
     run, strategy = await _bought(repo, monkeypatch)
     await strategy._poll_once()
@@ -406,7 +447,13 @@ async def test_late_frame_of_an_expired_exit_never_reaches_the_venue(
     assert (await sell_journal(repo)).phase == "buy_filled"
     with monkeypatch.context() as racing:
         racing.setattr(run.executor, "_refuse_before_live_submit", AsyncMock(return_value=False))
+        claims = AsyncMock(side_effect=LiveWalletStore.has_send_claim)
+        racing.setattr(LiveWalletStore, "has_send_claim", claims)
         await run.send_order(late)
+        claims.assert_not_awaited()
+        racing.setattr(run.executor, "_require_dispatch_guard", AsyncMock())
+        await run.send_order(late)
+        claims.assert_awaited_once()
     assert len(run.venue.orders) == 1
 
     await run.observe_venue()

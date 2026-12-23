@@ -5,6 +5,7 @@ from uuid import uuid7
 import pytest
 
 from snapper.data.models import LiveWalletReservation
+from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import VenueEvent
 from snapper.data.repository import OneshotScope
 from snapper.data.repository import SQLAlchemyRepository
@@ -162,6 +163,23 @@ async def test_refusal_that_may_have_reached_the_venue_stays_unresolved(
     Then: The order counts as open and its event has to be covered.
     """
     event = await _refused(repo, event_type, facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+async def test_refusal_is_not_resolved_by_another_wallet(repo: SQLAlchemyRepository) -> None:
+    """Judge a refusal only by the reservation of its own wallet.
+
+    Given: A refused order that is still reserved, and another wallet that closed a
+        reservation with the same client id.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its event has to be covered.
+    """
+    other = {"wallet_id": str(uuid7()), "client_id": "client-order"}
+    await persist(repo, LiveWalletReservation(**other, intent={}, upper_eur="1"))
+    await persist(repo, LiveWalletReservationFact(**other, fact="closed", recorded_at=NOW))
+    event = await _refused(repo, "order_rejected", ())
     async with repo.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1

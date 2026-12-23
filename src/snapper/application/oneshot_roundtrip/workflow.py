@@ -811,11 +811,13 @@ async def _release_unsent_exit(
 ) -> bool:
     """Let another exit follow a sell that provably never left Snapper.
 
-    The executor claims a send under the same wallet fence. Without that claim
-    nothing reached the venue, and closing the reservation here means that a
-    late attempt on the old command can't reach it either. A sell that was
-    claimed for sending, that somebody cancelled, or whose refusal is final
-    keeps its journal reference and ends as an incident.
+    The executor claims a send under the same wallet fence and never claims a
+    command that has ended. So if there is no claim once this transaction holds
+    the fence, nothing reached the venue and nothing will. Closing the
+    reservation records that for good, and the refusal stops counting as an
+    open order. A sell that was claimed for sending, that somebody cancelled,
+    or whose refusal is final keeps its journal reference and ends as an
+    incident.
 
     Args:
         repository: Repository that owns the wallet fence.
