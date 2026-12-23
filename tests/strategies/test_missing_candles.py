@@ -21,6 +21,7 @@ from snapper.application.process_manager.process_parameters import StrategyProce
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_SIGNAL_WRITE_HUNG
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
@@ -37,7 +38,6 @@ from snapper.messaging.schemas.data import HeartbeatData
 from snapper.strategies import base
 from snapper.strategies import health
 from snapper.strategies.base import BaseStrategy
-from snapper.strategies.health import _apply_missing_candle
 from snapper.strategies.missing_candles import MissingCandle
 from snapper.strategies.missing_candles import MissingCandleTracker
 from snapper.strategies.models import StrategyConfig
@@ -604,16 +604,29 @@ async def test_live_start_arms_after_warmup_and_records_before_callback(
 
 
 @pytest.mark.parametrize(
-    ("lag_ms", "status"), [(0, HealthStatusEnum.WARNING), (10000, HealthStatusEnum.ERROR)]
+    ("lag_ms", "status", "reason"),
+    [
+        (
+            0,
+            HealthStatusEnum.WARNING,
+            f"existing reason; {MissingCandle(TOPIC, START + HOUR).reason}",
+        ),
+        (10000, HealthStatusEnum.ERROR, "existing reason"),
+    ],
 )
 def test_existing_strategy_degradation_takes_precedence(
-    clock: type[_Clock], monkeypatch: pytest.MonkeyPatch, lag_ms: int, status: HealthStatus
+    clock: type[_Clock],
+    monkeypatch: pytest.MonkeyPatch,
+    lag_ms: int,
+    status: HealthStatus,
+    reason: str,
 ) -> None:
     """Heartbeat metadata retains the original degradation.
 
     Given: An opted-in strategy with an existing degradation reason and code.
     When: An overdue candle and the existing degradation coincide.
-    Then: Keep the strategy's metadata and preserve any lag ERROR.
+    Then: Keep the strategy's code and preserve any lag ERROR. Without lag the
+        reason also names the candle.
     """
     strategy, _ = _publishing_strategy([TOPIC])
     monkeypatch.setattr(type(strategy), "degraded_reason", "existing reason")
@@ -623,7 +636,7 @@ def test_existing_strategy_degradation_takes_precedence(
     heartbeat = strategy._health_monitor.build_heartbeat_envelope(lag_ms, HEARTBEAT_TOPIC)
     assert heartbeat.status == status
     assert heartbeat.meta[DEGRADED_CODE_META_KEY] == "existing"
-    assert heartbeat.meta[DEGRADED_REASON_META_KEY] == "existing reason"
+    assert heartbeat.meta[DEGRADED_REASON_META_KEY] == reason
 
 
 @pytest.mark.parametrize(
@@ -646,22 +659,6 @@ def test_missing_candle_keeps_lag_heartbeat_uncoded(
     assert heartbeat.status == status
     assert DEGRADED_CODE_META_KEY not in heartbeat.meta
     assert DEGRADED_REASON_META_KEY not in heartbeat.meta
-
-
-@pytest.mark.parametrize("key", [DEGRADED_CODE_META_KEY, DEGRADED_REASON_META_KEY])
-def test_missing_candle_preserves_empty_degradation_metadata(key: str) -> None:
-    """Existing keys reserve the heartbeat's degradation metadata.
-
-    Given: A healthy heartbeat with an explicitly empty degradation field.
-    When: The missing-candle alert tries to add its own degradation.
-    Then: Preserve the original value and severity.
-    """
-    meta: JsonObject = {key: ""}
-    missing = MissingCandle(TOPIC, START + HOUR)
-    assert (
-        _apply_missing_candle(HealthStatusEnum.HEALTHY, meta, missing) == HealthStatusEnum.HEALTHY
-    )
-    assert meta == {key: ""}
 
 
 @pytest.mark.parametrize("reason", [None, "", 42])
@@ -728,6 +725,36 @@ async def test_two_topics_clear_after_four_successfully_published_beats(
     assert (await _next_heartbeat(strategy, sent)).status == HealthStatusEnum.HEALTHY
 
 
+async def test_missing_candle_is_paged_although_an_old_signal_write_hung(
+    clock: type[_Clock],
+) -> None:
+    """One slow write in the morning doesn't hide that the candles have stopped.
+
+    Given: A strategy that still reports a hung signal write, and an operator who
+        has been paged for it.
+    When: A candle is overdue.
+    Then: The heartbeat has the code of the candle and names both problems. The
+        third one pages the operator again, and the gap counts as reported.
+    """
+    strategy, sent = _publishing_strategy([TOPIC])
+    strategy._signal_writes._report_hung("signal-1")
+    hung = strategy._signal_writes.hung_reason
+    rule, repo = CriticalSystemErrorRule(), _paging_repository()
+    assert [len(await _next_alerts(rule, repo, sent, strategy)) for _ in range(3)] == [0, 0, 1]
+    assert sent.call_args.args[1].meta[DEGRADED_CODE_META_KEY] == DEGRADED_SIGNAL_WRITE_HUNG
+
+    clock.current += 2 * HOUR
+    await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
+    pages = [await _next_alerts(rule, repo, sent, strategy) for _ in range(4)]
+
+    assert [len(rows) for rows in pages] == [0, 0, 1, 0]
+    assert pages[2][0]["dedup_key"] == f"sys_error#strategy.candle_test.{CODE}"
+    meta = sent.call_args.args[1].meta
+    assert meta[DEGRADED_CODE_META_KEY] == CODE
+    assert meta[DEGRADED_REASON_META_KEY] == f"{MissingCandle(TOPIC, START + HOUR).reason}; {hung}"
+    assert (await _next_heartbeat(strategy, sent)).meta[DEGRADED_REASON_META_KEY] == hung
+
+
 async def test_masked_gap_waits_for_its_own_four_published_heartbeats(
     clock: type[_Clock], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -741,15 +768,9 @@ async def test_masked_gap_waits_for_its_own_four_published_heartbeats(
     clock.current += 2 * HOUR
     await strategy._handle_bus_frame(TOPIC, _bar(START + HOUR).to_json())
 
-    def apply_existing_code(
-        status: HealthStatus, meta: JsonObject, missing: MissingCandle | None
-    ) -> HealthStatus:
-        """Simulate a pre-existing degradation before merging candle metadata."""
-        meta[DEGRADED_CODE_META_KEY] = "existing"
-        return _apply_missing_candle(status, meta, missing)
-
     with monkeypatch.context() as patch:
-        patch.setattr(health, "_apply_missing_candle", apply_existing_code)
+        patch.setattr(type(strategy), "degraded_reason", "existing reason")
+        patch.setattr(type(strategy), "degraded_code", "existing")
         for _ in range(4):
             clock.current += timedelta(seconds=2)
             message = await _next_heartbeat(strategy, sent)
@@ -769,6 +790,18 @@ async def _next_alerts(
     return await rule.evaluate(HEARTBEAT_TOPIC, message.to_json().encode(), repo, message.timestamp)
 
 
+def _paging_repository() -> Repository:
+    """Provide one operator who hasn't been paged before."""
+    return cast(
+        Repository,
+        Mock(
+            spec=Repository,
+            list_users_with_permission=AsyncMock(return_value=["operator"]),
+            list_alert_events_with_dedup_key=AsyncMock(return_value=[]),
+        ),
+    )
+
+
 @pytest.mark.parametrize("dropped_beats", [0, 1])
 async def test_real_rule_pages_once_and_closes_after_recovery(
     clock: type[_Clock], dropped_beats: int
@@ -780,14 +813,7 @@ async def test_real_rule_pages_once_and_closes_after_recovery(
     Then: The third delivered warning pages once and the healthy streak closes the episode.
     """
     strategy, sent = _publishing_strategy([TOPIC])
-    repo = cast(
-        Repository,
-        Mock(
-            spec=Repository,
-            list_users_with_permission=AsyncMock(return_value=["operator"]),
-            list_alert_events_with_dedup_key=AsyncMock(return_value=[]),
-        ),
-    )
+    repo = _paging_repository()
     rule = CriticalSystemErrorRule()
     episode = ("strategy", "candle_test", CODE)
 
