@@ -820,6 +820,10 @@ used locally in additional build and smoke stages:
 6.  `make cov-xml` — Export coverage XML, consumed by the SonarCloud scan step
 7.  Docker smoke stage — `make docker-build-dev`, `make docker-migrate-dev`, `docker compose up` for the `snapper` and `snapper-web` services, then a `make server-check` health check
 
+A new push to a pull request cancels the run for its previous commit, because only the
+newest commit can be merged. Runs on `master` are never cancelled. A run usually takes
+35 to 50 minutes and is stopped after 75.
+
 SonarCloud analyzes checked-out backend code, data, migrations, and tooling without
 coverage, duplication, or issue suppressions. The parent project excludes
 `frontend/`, `integrations/snapper-mcp/`, `integrations/snapper-delegate/`,
