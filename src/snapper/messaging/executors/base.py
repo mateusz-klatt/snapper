@@ -481,7 +481,9 @@ _GAP_LATER_FILLS_MAX = 2
 """Recon cycles a fill-gap corrective may wait for a snapshot as new as its fills.
 
 Normally the next cycle reads both again and they agree. If a venue never lets
-them agree, the position must not stay wrong for the sake of its price."""
+them agree, the position must not stay wrong for the sake of its price. Cycles
+that waited for the fee count as well: the engine gives up on an order after
+``TERMINAL_FILL_TIMEOUT_SECONDS``, whatever the order waits for."""
 
 _GapResult = Literal["emitted", "no_gap", "deferred", "skipped"]
 """Outcome of one fill-gap reconciliation attempt.
@@ -10511,8 +10513,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             resolution.summary,
         )
         await self._process_execution(corrective)
-        self._gap_fee_deferrals.pop(exchange_oid, None)
-        if not self._corrective_committed(pending, exchange_order):
+        if not self._gap_is_closed(exchange_oid, pending, exchange_order):
             logger.warning(
                 f"[{exchange_name}] Recon: corrective for {exchange_oid} did not "
                 f"COMMIT (publish failed or the fill was orphan-buffered) — treating "

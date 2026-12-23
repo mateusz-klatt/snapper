@@ -1054,6 +1054,10 @@ def _given_command_materials(repository: MagicMock, commands: tuple[TradeCommand
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=_proof)
 
 
+_LATER_FILLS = OrderFillSummary(vwap=97.0, covered_qty=0.8, fee_total=0.6, fee_currency="USD")
+"""Fills that cover more than a snapshot of 0.5, as if the order had filled further meanwhile."""
+
+
 def _make_sweep_executor() -> Any:
     """Build an executor wired for Phase E sweep tests."""
     ex = _make_executor()
@@ -3855,31 +3859,51 @@ class TestCorrectivePrice:
             limit only after that. An order without one, or with an average of its own, is
             booked at once.
         """
-        ex = _make_sweep_executor()
-        ex._process_execution = AsyncMock()
-        ex.exchange_client.get_order_fill_summary = AsyncMock(
-            return_value=OrderFillSummary(
-                vwap=97.0, covered_qty=0.8, fee_total=0.6, fee_currency="USD"
-            )
-        )
         pending = _make_pending()
+        ex = _make_sweep_executor()
+        ex.exchange_client.get_order_fill_summary = AsyncMock(return_value=_LATER_FILLS)
+
+        async def book(report: ExecutionUpdate) -> None:
+            """Take the correction into the books."""
+            pending.last_seen_cum_qty = report.cum_qty
+
+        ex._process_execution = AsyncMock(side_effect=book)
         snapshot = replace(_make_order_snapshot(filled=0.5), **known)
         outcomes: list[str] = []
-        while not ex._process_execution.await_count:
+        for _ in range(4):
             outcomes.append(await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot))
             snapshot = replace(snapshot, filled=filled)
-        assert outcomes[:-1] == ["deferred"] * waited
+        assert outcomes == ["deferred"] * waited + ["emitted"] + ["no_gap"] * (3 - waited)
         corrective = ex._process_execution.await_args.args[0]
         assert (corrective.last_price, corrective.last_qty) == (price, filled)
         assert ex._gap_fee_deferrals == {}
+
+    async def test_order_that_waited_long_enough_is_not_held_again(self) -> None:
+        """Keep the whole wait of an order below the time that the engine gives it.
+
+        Given: An order that has already waited two cycles, for example for its fee, and
+            whose fills cover more than its snapshot.
+        When: Two cycles find the gap, and the first can't publish the correction.
+        Then: Both try to book it at the limit. Neither waits for a better price.
+        """
+        ex = _make_sweep_executor()
+        ex.exchange_client.get_order_fill_summary = AsyncMock(return_value=_LATER_FILLS)
+        ex._process_execution = AsyncMock()
+        ex._gap_fee_deferrals["ex-1"] = 2
+        snapshot = _make_order_snapshot(filled=0.5, price=100.0)
+        for _ in range(2):
+            await ex._reconcile_fill_gap("kraken", "ex-1", _make_pending(), snapshot)
+        prices = [call.args[0].last_price for call in ex._process_execution.await_args_list]
+        assert prices == [100.0, 100.0]
 
     async def test_fill_that_is_being_booked_right_now_is_not_priced_twice(self) -> None:
         """Leave the rest alone while a live fill of the order is on its way into the books.
 
         Given: An order that the venue filled, and a live fill that holds the order's lock
             until it is published.
-        When: The reconciliation finds the gap.
-        Then: It books nothing in this cycle, because the live fill makes the gap smaller.
+        When: The reconciliation finds the gap, and again after the lock is free.
+        Then: It books nothing in the first cycle, because the live fill makes the gap
+            smaller. The next cycle books what is still missing.
         """
         ex = _make_sweep_executor()
         ex._process_execution = AsyncMock()
@@ -3891,6 +3915,8 @@ class TestCorrectivePrice:
             outcome = await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
         assert outcome == "deferred"
         ex._process_execution.assert_not_awaited()
+        await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
+        ex._process_execution.assert_awaited_once()
 
     @pytest.mark.parametrize(
         ("live_qty", "outcome"),
