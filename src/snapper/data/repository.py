@@ -390,6 +390,7 @@ from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
 from snapper.data.order_resolution_store import LOCAL_REFUSALS
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import fully_released
 from snapper.data.order_resolution_store import quantities_match
 from snapper.data.order_resolution_store import record_contradiction
 from snapper.data.order_resolution_store import reopen_released_guard
@@ -49316,7 +49317,8 @@ async def oneshot_live_venue_count(
         VenueEvent.mode == "live",
         VenueEvent.known_to == KNOWN_TO_MAX,
         ~_oneshot_superseded_acceptance(),
-        ~_oneshot_unsent_refusal(scope.wallet_public_id),
+        ~_oneshot_ended_refusal(scope.wallet_public_id),
+        ~_oneshot_unfilled_order(),
     )
     owned = []
     if exclude_command_id is not None:
@@ -49600,14 +49602,19 @@ _ONESHOT_REFUSAL_EVENT_TYPES: tuple[str, ...] = (
 )
 """Events that end an order Snapper refused. ``order_rejected`` carries no status."""
 
+_ONESHOT_END_EVENT_TYPES: tuple[str, ...] = ("order_terminal", "order_terminal_quantity")
+"""Events that end an order at the venue. The second adds a quantity that was proven later."""
 
-def _oneshot_unsent_refusal(wallet_public_id: str) -> ColumnElement[bool]:
-    """Recognize the refusal of an order that never left Snapper and never can.
 
-    The wallet reservation is closed and was never claimed for sending. A closed
-    reservation can't be claimed any more, so the refusal leaves nothing to
-    consume or resolve. Any other event of the same order contradicts that and
-    still counts.
+def _oneshot_ended_refusal(wallet_public_id: str) -> ColumnElement[bool]:
+    """Recognize the refusal of an order that can't change the position any more.
+
+    A closed wallet reservation can't be claimed for sending again. If it never
+    was, the order never left Snapper. If it was, it closed because Kraken refused
+    the order for good, reported its end or still didn't know it after the last
+    moment to send it, or because the operator closed it. Then every generation of
+    the order's guard has to be released too, because a later sign of the order
+    opens a new one. Any other event of the same order still counts by itself.
     """
     fact = LiveWalletReservationFact
 
@@ -49627,7 +49634,51 @@ def _oneshot_unsent_refusal(wallet_public_id: str) -> ColumnElement[bool]:
     return and_(
         VenueEvent.event_type.in_(_ONESHOT_REFUSAL_EVENT_TYPES),
         recorded("closed"),
-        ~recorded("started"),
+        or_(
+            ~recorded("started"),
+            fully_released(wallet_public_id, VenueEvent.exchange, VenueEvent.client_order_id),
+        ),
+    )
+
+
+def _oneshot_unfilled_order() -> ColumnElement[bool]:
+    """Recognize the events of an order that ended at the venue with nothing filled.
+
+    The venue proved the end with a filled quantity of exactly zero, and no other
+    event of the same order reports a fill. Such an order never moved the position,
+    so no checkpoint has to cover it. It isn't open either, even if its acceptance
+    was stored after its end. An end without a proven quantity and an order that
+    still works keep counting, and so does every fill.
+    """
+    other = aliased(VenueEvent)
+
+    def reported(*conditions: ColumnElement[bool]) -> ColumnElement[bool]:
+        """Match another event with both identities of this order."""
+        return (
+            select(1)
+            .where(
+                other.wallet_public_id == VenueEvent.wallet_public_id,
+                other.exchange == VenueEvent.exchange,
+                other.instrument == VenueEvent.instrument,
+                other.mode == VenueEvent.mode,
+                other.client_order_id == VenueEvent.client_order_id,
+                other.client_order_id != "",
+                other.known_to == KNOWN_TO_MAX,
+                *conditions,
+            )
+            .correlate(VenueEvent)
+            .exists()
+        )
+
+    return and_(
+        VenueEvent.event_type.in_(("order_accepted", *_ONESHOT_END_EVENT_TYPES)),
+        reported(
+            other.event_type.in_(_ONESHOT_END_EVENT_TYPES),
+            other.exchange_order_id == VenueEvent.exchange_order_id,
+            other.exchange_order_id != "",
+            other.cum_fill_size == 0,
+        ),
+        ~reported(or_(other.cum_fill_size > 0, other.fill_size > 0)),
     )
 
 
@@ -49653,7 +49704,8 @@ async def oneshot_scope_venue_max_id(
             VenueEvent.mode == "live",
             VenueEvent.known_to == KNOWN_TO_MAX,
             ~_oneshot_superseded_acceptance(),
-            ~_oneshot_unsent_refusal(wallet_public_id),
+            ~_oneshot_ended_refusal(wallet_public_id),
+            ~_oneshot_unfilled_order(),
         )
     )
     if value is None:

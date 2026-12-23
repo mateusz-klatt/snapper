@@ -39,6 +39,7 @@ from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import InstrumentedAttribute
 
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
@@ -286,6 +287,33 @@ def _fact_exists(fact: str) -> ColumnElement[bool]:
         OrderResolutionFact.generation == OrderResolutionGuard.generation,
         OrderResolutionFact.fact == fact,
     )
+
+
+def fully_released(
+    wallet_public_id: str,
+    exchange: InstrumentedAttribute[str],
+    client_order_id: InstrumentedAttribute[str | None],
+) -> ColumnElement[bool]:
+    """Match an order of the enclosing query whose guard is released in every generation.
+
+    A late fill or a contradicted rejection opens the next generation, so the
+    order stops matching until that one is released too. An order without a
+    guard never matches, because nothing proved how it ended.
+
+    Args:
+        wallet_public_id: Wallet of the order.
+        exchange: Exchange column of the enclosing query.
+        client_order_id: Client order ID column of the enclosing query.
+
+    Returns:
+        The condition on the enclosing row.
+    """
+    guard = exists().where(
+        OrderResolutionGuard.wallet_public_id == canonical_wallet(wallet_public_id),
+        OrderResolutionGuard.exchange == exchange,
+        OrderResolutionGuard.client_order_id == client_order_id,
+    )
+    return and_(guard, ~guard.where(~_fact_exists(RELEASED)))
 
 
 async def begin_guard_transaction(

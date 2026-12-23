@@ -273,8 +273,8 @@ the poll and waits.
 | `credential` | The executor to publish the credential revision that it loaded |
 | `cash-proof` | An attested credential, enough free quote funds, no base position and no margin |
 | `venue-evidence` | A current read of the whole account that finds nothing in the way |
-| `open-order` | Another position, live order or unresolved venue event on the scope to end |
-| `position-unproven` | Exactly one position checkpoint. A pair with earlier live orders gets its first one only after a fill |
+| `open-order` | Another position, live order or unresolved venue event on the scope to end. An order that Kraken refused or never got counts until its reservation is closed and its guard is released |
+| `position-unproven` | Exactly one position checkpoint. The first run on a pair writes it, if every earlier live order there provably ended without a fill |
 | `price-stale` | A newer price, because this one aged while the evidence was read |
 | `checkpoint-behind` | The checkpoint to cover every venue event of the buy |
 
