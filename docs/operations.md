@@ -1578,6 +1578,9 @@ the feed heartbeat:
     than 10 s.
 3. `queue_depth`, `consumer_lag_s` and `consumer_lag_max_s` show the backlog.
     `overflows`, `discards` and `lost_bars` stay at 0 in normal operation.
+4. When `completed_through` stays more than three minutes behind, the market-data
+    watchdog sends an alert, and one message when the feed has caught up; see
+    [observability.md](observability.md#late-candles-of-a-feed-that-still-moves).
 
 Rollback, without a restart: `spot_completion_follows_consumer=false` returns
 the sweep and the flush to the wall clock, and windows to processing-time
