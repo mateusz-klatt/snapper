@@ -63,6 +63,7 @@ from tests.application.oneshot_roundtrip.test_venue_events import SCOPE
 from tests.application.oneshot_roundtrip.test_venue_events import guard
 from tests.application.oneshot_roundtrip.test_venue_events import guard_fact
 from tests.application.oneshot_roundtrip.test_venue_events import refused
+from tests.application.oneshot_roundtrip.test_venue_events import unfilled_end
 from tests.application.oneshot_roundtrip.test_venue_events import venue_event
 from tests.helpers.live_admission import live_halt_row
 
@@ -278,6 +279,23 @@ async def test_refused_order_counts_until_its_guard_is_released_on_postgresql(
         assert newest == refusal.id
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
     await guard_fact(repository, "released", "owner_reset")
+    async with repository.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+async def test_order_that_ended_unfilled_is_resolved_on_postgresql(
+    postgres_repo: tuple[SQLAlchemyRepository, str],
+) -> None:
+    """The events of one order can be compared with each other on PostgreSQL.
+
+    Given: An end with a filled quantity of zero, and an acceptance stored after it.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order asks for neither.
+    """
+    repository, _name = postgres_repo
+    await persist(repository, unfilled_end())
+    await persist(repository, venue_event("order_accepted", "venue-order", "client-order"))
     async with repository.session() as session:
         assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0

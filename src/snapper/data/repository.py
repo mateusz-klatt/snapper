@@ -49318,6 +49318,7 @@ async def oneshot_live_venue_count(
         VenueEvent.known_to == KNOWN_TO_MAX,
         ~_oneshot_superseded_acceptance(),
         ~_oneshot_ended_refusal(scope.wallet_public_id),
+        ~_oneshot_unfilled_order(),
     )
     owned = []
     if exclude_command_id is not None:
@@ -49609,10 +49610,11 @@ def _oneshot_ended_refusal(wallet_public_id: str) -> ColumnElement[bool]:
     """Recognize the refusal of an order that can't change the position any more.
 
     A closed wallet reservation can't be claimed for sending again. If it never
-    was, the order never left Snapper. If it was, Kraken's own reports closed it,
-    and the guard of the order must be released as well, by proof or by the owner.
-    Then the refusal leaves nothing to consume or resolve. Any other event of the
-    same order still counts, and a late fill opens the guard again.
+    was, the order never left Snapper. If it was, it closed because Kraken refused
+    the order for good, reported its end or still didn't know it after the last
+    moment to send it, or because the operator closed it. Then every generation of
+    the order's guard has to be released too, because a later sign of the order
+    opens a new one. Any other event of the same order still counts by itself.
     """
     fact = LiveWalletReservationFact
 
@@ -49643,9 +49645,10 @@ def _oneshot_unfilled_order() -> ColumnElement[bool]:
     """Recognize the events of an order that ended at the venue with nothing filled.
 
     The venue proved the end with a filled quantity of exactly zero, and no other
-    event of the same order proves more. Such an order never moved the position, so
-    no checkpoint has to cover it. An end without a proven quantity and an order
-    that still works keep counting, and so does every fill.
+    event of the same order reports a fill. Such an order never moved the position,
+    so no checkpoint has to cover it. It isn't open either, even if its acceptance
+    was stored after its end. An end without a proven quantity and an order that
+    still works keep counting, and so does every fill.
     """
     other = aliased(VenueEvent)
 
@@ -49675,7 +49678,7 @@ def _oneshot_unfilled_order() -> ColumnElement[bool]:
             other.exchange_order_id != "",
             other.cum_fill_size == 0,
         ),
-        ~reported(other.cum_fill_size > 0),
+        ~reported(or_(other.cum_fill_size > 0, other.fill_size > 0)),
     )
 
 

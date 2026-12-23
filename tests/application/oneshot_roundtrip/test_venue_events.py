@@ -114,6 +114,56 @@ async def test_acceptance_without_exact_terminal_fill_stays_unresolved(
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
 
 
+def unfilled_end() -> VenueEvent:
+    """Build the end of an order with a proven filled quantity of zero."""
+    end = venue_event("order_terminal", "venue-order", "client-order", "canceled")
+    end.cum_fill_size = 0.0
+    return end
+
+
+@pytest.mark.parametrize("accepted_first", [True, False], ids=["before", "after"])
+async def test_order_that_ended_unfilled_is_resolved(
+    repo: SQLAlchemyRepository, accepted_first: bool
+) -> None:
+    """Ignore an order that the venue ended with nothing filled.
+
+    Given: An end with a filled quantity of zero, and the acceptance of the same
+        order, stored before or after it.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order asks for neither.
+    """
+    accepted = venue_event("order_accepted", "venue-order", "client-order")
+    for event in (accepted, unfilled_end()) if accepted_first else (unfilled_end(), accepted):
+        await persist(repo, event)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+@pytest.mark.parametrize(
+    ("cumulative", "size"),
+    [(0.00002, None), (None, 0.00002)],
+    ids=["cumulative-quantity", "size-of-the-fill"],
+)
+async def test_end_that_contradicts_a_fill_stays_unresolved(
+    repo: SQLAlchemyRepository, cumulative: float | None, size: float | None
+) -> None:
+    """Count an order whose end says that nothing was filled, although a fill exists.
+
+    Given: A partial fill, and a later end of the same order with a quantity of zero.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its end has to be covered.
+    """
+    fill = venue_event("fill_observed", "venue-order", "client-order", "partial")
+    fill.cum_fill_size, fill.fill_size = cumulative, size
+    await persist(repo, fill)
+    end = unfilled_end()
+    await persist(repo, end)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == end.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
 async def refused(
     repo: SQLAlchemyRepository, event_type: str, facts: tuple[str, ...]
 ) -> VenueEvent:
@@ -214,7 +264,7 @@ async def guard(repo: SQLAlchemyRepository, *facts: tuple[str, str], key: GuardK
         [("released", "proof")],
         [("hold", "rejection_contradicted"), ("released", "owner_reset")],
     ],
-    ids=["refused-by-the-venue", "never-arrived-and-reset-by-the-owner"],
+    ids=["refused-by-the-venue", "held-and-reset-by-the-owner"],
 )
 async def test_refusal_is_resolved_once_nothing_is_kept_for_the_order(
     repo: SQLAlchemyRepository, facts: list[tuple[str, str]]
