@@ -81,6 +81,7 @@ from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
 from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
 from tests.helpers.kraken_account import ACCOUNT_A
 from tests.helpers.kraken_account import ACCOUNT_B
+from tests.helpers.kraken_account import raw_order_by_hand
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
@@ -223,6 +224,7 @@ async def test_seal_confirm_reanchor_history(wallet_case: WalletCase) -> None:
         ("different", "sample_unusable"),
         ("no_sample", "sample_unusable"),
         ("working", "orders_unresolved"),
+        ("unreadable", "orders_unresolved"),
         ("send", "orders_unresolved"),
         ("invalid", "sample_unusable"),
     ],
@@ -242,6 +244,9 @@ async def test_seal_requires_reviewable_evidence(
         await case.place(case.request(0.1))
         if condition == "working":
             await case.gate().refresh()
+    if condition == "unreadable":
+        case.venue.open["HAND"] = raw_order_by_hand(case.request(0.1))
+        await case.gate().refresh()
     request = _request(case) if condition == "mode" else await _unseal(case)
     async with case.primary.session() as session:
         if condition == "mode":

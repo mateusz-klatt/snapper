@@ -34,6 +34,7 @@ from decimal import InvalidOperation
 from decimal import localcontext
 
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import on_step
 from snapper.core.live_halt_risk import remaining_claim
@@ -280,6 +281,49 @@ class WalletVenueOrder:
 
 
 @dataclass(frozen=True)
+class WalletUnreadableOrder:
+    """An open order that was placed outside Snapper and whose open size is unknown.
+
+    Attributes:
+        exchange_id: Kraken's order ID.
+        reason: Why the order can't be read.
+        instrument: Native symbol of its pair, or None when that is unknown too.
+    """
+
+    exchange_id: str
+    reason: str
+    instrument: str | None = None
+
+    def may_claim(self, holding: tuple[str, str]) -> bool:
+        """Tell whether this order can take a part of a holding.
+
+        An order uses the currencies or the margin position of its own pair. An
+        order on an unknown pair can use anything.
+
+        Args:
+            holding: Key from :attr:`WalletOrderTerms.reduces`.
+
+        Returns:
+            Whether any part of the holding may belong to this order already.
+        """
+        if self.instrument is None:
+            return True
+        return holding[0] in {self.instrument, *self.instrument.split("-")}
+
+
+type WalletExitClaim = WalletOrderTerms | WalletUnreadableOrder
+"""What another order may take from a holding: a stated quantity, or any part of it."""
+
+
+@dataclass(frozen=True)
+class WalletWorkingOrders:
+    """Kraken's complete open set, split by whether the open size of an order is known."""
+
+    readable: tuple[WalletVenueOrder, ...] = ()
+    unreadable: tuple[WalletUnreadableOrder, ...] = ()
+
+
+@dataclass(frozen=True)
 class WalletOrderReport:
     """Kraken's own answer about one order. ``filled`` is None when it was not stated."""
 
@@ -318,16 +362,31 @@ class WalletSpotTotals:
 
 @dataclass(frozen=True)
 class WalletEvidence:
-    """Account quantities and the complete open order set from one read."""
+    """Account quantities and the complete open order set from one read.
+
+    An unreadable order can open any amount, so no order that adds exposure may
+    pass beside it. An exit may, unless the unreadable order can claim the same
+    holding, see :func:`exit_claims`.
+    """
 
     inventory: dict[str, Decimal]
     margin: dict[str, WalletMarginSize]
     orders: tuple[WalletVenueOrder, ...] = ()
     unresolved: dict[str, str] = field(default_factory=dict)
+    unreadable_orders: tuple[WalletUnreadableOrder, ...] = ()
 
     def __post_init__(self) -> None:
         """Reject overlapping usable and unresolved currency identities."""
         _require_disjoint_unresolved(self.inventory, self.unresolved)
+
+    @property
+    def shows_open_orders(self) -> bool:
+        """Tell whether any order works at Kraken, readable or not.
+
+        Returns:
+            True as soon as Kraken lists a single open order.
+        """
+        return bool(self.orders or self.unreadable_orders)
 
     def held(self, holding: tuple[str, str]) -> Decimal:
         """Read the size of one reducible holding.
@@ -394,13 +453,24 @@ class WalletEvidence:
         """Serialize quantities without a binary floating-point conversion.
 
         A null inventory value makes readers that predate unresolved assets
-        reject the snapshot instead of treating a missing balance as zero.
+        reject the snapshot instead of treating a missing balance as zero. A
+        null order does the same for readers that predate unreadable orders.
 
         Returns:
             Account and open order quantities as exact decimal strings.
         """
         inventory: JsonObject = {key: str(value) for key, value in self.inventory.items()}
         inventory.update(dict.fromkeys(self.unresolved))
+        orders: list[JsonValue] = [
+            {
+                "client_id": order.client_id,
+                "terms": order.terms.document(),
+                "filled": str(order.filled),
+                "exchange_id": order.exchange_id,
+            }
+            for order in self.orders
+        ]
+        orders.extend(None for _ in self.unreadable_orders)
         return {
             "inventory": inventory,
             "unresolved": dict(self.unresolved),
@@ -408,14 +478,14 @@ class WalletEvidence:
                 key: {"long": str(value.long), "short": str(value.short)}
                 for key, value in self.margin.items()
             },
-            "orders": [
+            "orders": orders,
+            "unreadable_orders": [
                 {
-                    "client_id": order.client_id,
-                    "terms": order.terms.document(),
-                    "filled": str(order.filled),
                     "exchange_id": order.exchange_id,
+                    "reason": order.reason,
+                    "instrument": order.instrument,
                 }
-                for order in self.orders
+                for order in self.unreadable_orders
             ],
         }
 
@@ -429,9 +499,11 @@ class WalletEvidence:
         Returns:
             Validated account quantities and open orders.
         """
-        orders = document["orders"]
-        if not isinstance(orders, list):
+        orders, unreadable = document["orders"], document.get("unreadable_orders", [])
+        if not isinstance(orders, list) or not isinstance(unreadable, list):
             raise ValueError("Wallet snapshot order list is missing")
+        if orders.count(None) != len(unreadable):
+            raise ValueError("Wallet snapshot does not name each unreadable order")
         margin = {
             key: _decimal_values(sizes) for key, sizes in _mapping(document["margin"]).items()
         }
@@ -444,8 +516,9 @@ class WalletEvidence:
         return cls(
             _decimal_values(inventory),
             {key: WalletMarginSize(sizes["long"], sizes["short"]) for key, sizes in margin.items()},
-            tuple(_venue_order(_mapping(order)) for order in orders),
+            tuple(_venue_order(_mapping(order)) for order in orders if order is not None),
             unresolved,
+            tuple(_unreadable_order(_mapping(order)) for order in unreadable),
         )
 
 
@@ -469,6 +542,16 @@ def _venue_order(document: JsonObject) -> WalletVenueOrder:
         WalletOrderTerms.from_document(_mapping(document["terms"])),
         wallet_decimal(document["filled"]),
         str(document["exchange_id"]),
+    )
+
+
+def _unreadable_order(document: JsonObject) -> WalletUnreadableOrder:
+    """Parse one named order of unknown size from a snapshot."""
+    instrument = document["instrument"]
+    return WalletUnreadableOrder(
+        str(document["exchange_id"]),
+        str(document["reason"]),
+        None if instrument is None else str(instrument),
     )
 
 
@@ -617,7 +700,7 @@ def pending_quantities(
 
 def exit_claims(
     evidence: WalletEvidence, reservations: Iterable[WalletReservation]
-) -> list[WalletOrderTerms]:
+) -> list[WalletExitClaim]:
     """List what every other order may still take from the held quantities.
 
     A reservation claims everything it sent, or everything it reserved when
@@ -625,21 +708,24 @@ def exit_claims(
     Kraken's report of the end of the order shrinks that claim, because the
     balance may not show the execution yet. An exit that the rest does not
     cover waits for the reservation to close. Open orders placed outside
-    Snapper claim their working remainder. Exposure still counts what
-    :func:`pending_quantities` counts.
+    Snapper claim their working remainder, or anything on their pair when they
+    can't be read. Kraken would reject an exit that such an order blocks, and a
+    protective plan ends with the rejection of its exit. So the exit waits here.
+    Exposure still counts what :func:`pending_quantities` counts.
 
     Args:
         evidence: Current account snapshot.
         reservations: Reservations that still claim, without the candidate.
 
     Returns:
-        The terms of every claim at its full quantity.
+        The terms of every claim at its full quantity, and every unreadable order.
     """
     held = list(reservations)
-    claims = [
+    claims: list[WalletExitClaim] = [
         item.terms if item.send is None else replace(item.terms, quantity=item.send.quantity)
         for item in held
     ]
+    claims.extend(evidence.unreadable_orders)
     for order in evidence.orders:
         remainder = order.terms.quantity - order.filled
         if remainder > 0 and not any(item.holds(order) for item in held):
@@ -685,7 +771,7 @@ def ended_evidence(terminal: WalletTerminal, execution: OrderExecution) -> str:
 
 
 def uncovered_quantity(
-    evidence: WalletEvidence, terms: WalletOrderTerms, pending: Sequence[WalletOrderTerms]
+    evidence: WalletEvidence, terms: WalletOrderTerms, pending: Sequence[WalletExitClaim]
 ) -> Decimal:
     """Return the part of an order that held inventory does not cover.
 
@@ -694,7 +780,8 @@ def uncovered_quantity(
         terms: Order asking to reduce a holding.
         pending: Every other counted order. Those that can use up the same
             holding are subtracted from it first. An unpriced buy sharing
-            the quote custody makes the entire candidate quantity unproven.
+            the quote custody, or an unreadable order that can claim the
+            holding, makes the entire candidate quantity unproven.
 
     Returns:
         Zero for an exit covered in full, otherwise the uncovered part in units
@@ -713,11 +800,14 @@ def uncovered_quantity(
     return max(Decimal(0), terms.consumed - available)
 
 
-def _holding_claim(order: WalletOrderTerms, holding: tuple[str, str]) -> Decimal | None:
-    """Measure an order's custody claim, with None for an unpriced cash buy.
+def _holding_claim(order: WalletExitClaim, holding: tuple[str, str]) -> Decimal | None:
+    """Measure an order's custody claim, with None for a claim of unknown size.
 
-    A buy can spend its quote asset even when it opens exposure in its base.
+    A buy can spend its quote asset even when it opens exposure in its base. An
+    unpriced cash buy and an unreadable order don't tell how much they claim.
     """
+    if isinstance(order, WalletUnreadableOrder):
+        return None if order.may_claim(holding) else Decimal(0)
     if order.leverage is None and order.side == "buy":
         _, _, quote = order.instrument.partition("-")
         if (quote, "spot") != holding:

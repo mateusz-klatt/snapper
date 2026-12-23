@@ -96,6 +96,7 @@ from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSpotTotals
+from snapper.core.live_wallet_risk import WalletWorkingOrders
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -947,9 +948,8 @@ async def test_order_kraken_ever_named_is_never_closed_by_absence(
             wallet_case.venue.failing = {"Balance"}
         with monkeypatch.context() as patched:
             if seen == "lookup":
-                patched.setattr(
-                    wallet_case.client, "read_wallet_open_orders", AsyncMock(return_value=())
-                )
+                nothing = AsyncMock(return_value=WalletWorkingOrders())
+                patched.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
             await wallet_case.refresh_after(1)
         wallet_case.venue.open.clear()
         wallet_case.venue.closed.clear()
@@ -971,7 +971,8 @@ async def test_order_found_open_by_the_lookup_stays_reserved(
     await wallet_case.observation("0")
     await wallet_case.place(wallet_case.request(0.2))
     client_id = wallet_case.venue.sent().client_order_id
-    monkeypatch.setattr(wallet_case.client, "read_wallet_open_orders", AsyncMock(return_value=()))
+    nothing = AsyncMock(return_value=WalletWorkingOrders())
+    monkeypatch.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
     await wallet_case.refresh_after(1)
     assert await wallet_case.facts(client_id) == {"started"}
 

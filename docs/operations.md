@@ -996,6 +996,16 @@ refused paired compensation goes to an operator at once, and a refused one-shot
 buy is an incident. Other orders are refused at once.
 Paper commands and cancels do not require a live CREATE guard.
 
+An open order placed by hand at Kraken can have a form that Snapper can't read, for
+example with an attached close order. The log names it: `Kraken order ... can't be read
+and blocks new exposure`. Until it is gone, the wallet refuses every order that adds
+exposure with `live_wallet_exposure_unverifiable`. An exit still passes, unless the order
+can use the same holding, which is one of the two currencies of its pair or the margin
+position on it. Then the exit waits like above. If Snapper doesn't know the pair, every
+exit waits. An unreadable order with a client ID can be Snapper's own, so the whole account
+reading fails, as it does for a one-shot round trip beside any unreadable order. Cancel the
+order at Kraken to end this.
+
 The outbox and executor both check the original admission. A legacy command
 without a matching guard remains blocked. Never create a replacement guard
 to authorize a replay. Kraken checks again in the wallet transaction before
