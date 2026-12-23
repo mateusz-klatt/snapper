@@ -1,0 +1,240 @@
+"""A database, a Kraken and a clock for the tests of the futures target keeper's loop."""
+
+from collections.abc import Collection
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from typing import Final
+from typing import override
+from zoneinfo import ZoneInfo
+
+from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.services.settings import SettingsService
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import EMPTY
+from snapper.core.futures_target_keeper import FILL_PREFIX
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperAccount
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperPosition
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.futures_target_keeper_venue import NO_REPLY
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
+from snapper.core.futures_target_keeper_venue import KeeperVenueError
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.core.types import TradeSideEnum
+
+WALLET: Final = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+ZONE: Final = ZoneInfo("Europe/Berlin")
+MIDNIGHT: Final = datetime(2026, 12, 16, tzinfo=ZONE).astimezone(UTC)
+ETH: Final = "ETH-USD-PERP"
+BTC: Final = "BTC-USD-PERP"
+PRICE: Final = Decimal(1600)
+LOT: Final = Decimal("0.015")
+NOTHING: Final = Decimal(0)
+TARGET: Final[JsonObject] = {
+    "strategy_name": "example",
+    "value_usd": "25",
+    "zone": "Europe/Berlin",
+    "open_from": "09:00",
+    "open_until": "10:00",
+    "close_at": "15:00",
+    "equity_floor_usd": "50",
+    "loss_limit_usd": "20",
+}
+
+
+def at(clock: str) -> datetime:
+    """Return a moment of the day on which every test plays."""
+    hour, minute, *second = (int(part) for part in clock.split(":"))
+    return MIDNIGHT + timedelta(hours=hour, minutes=minute, seconds=sum(second))
+
+
+def scope_of(instrument: str = ETH, mode: KeeperMode = "live") -> KeeperScope:
+    """Return the scope of the only wallet."""
+    return KeeperScope(WALLET, mode, instrument)
+
+
+@dataclass(slots=True)
+class FakeClock:
+    """A clock that stands still until a test moves it."""
+
+    now: datetime = MIDNIGHT
+
+    def __call__(self) -> datetime:
+        """Return the time that the test has set."""
+        return self.now
+
+    def move_to(self, clock: str) -> None:
+        """Set the time of the day."""
+        self.now = at(clock)
+
+
+class FakeSettings(SettingsService):
+    """Settings in memory that remember who changed them."""
+
+    def __new__(cls) -> FakeSettings:
+        """Bypass the singleton of the real service."""
+        return object.__new__(cls)
+
+    def __init__(self) -> None:
+        """Start without any setting and without a connection to anything."""
+        self.values: dict[str, JsonValue] = {}
+        self.writers: dict[str, str | None] = {}
+
+    async def get_setting_fresh(self, key: str) -> JsonValue:
+        """Return the stored value, or None. The cache isn't available here."""
+        return self.values.get(key)
+
+    @override
+    async def update_setting(
+        self,
+        key: str,
+        value: JsonValue,
+        category: str = "system",
+        description: str | None = None,
+        updated_by: str | None = None,
+        force_encrypt_cleartext: bool = True,
+    ) -> None:
+        """Store a value and its writer."""
+        self.values[key] = value
+        self.writers[key] = updated_by
+
+
+class FakeTables(KeeperTables):
+    """The database side in memory.
+
+    Attributes:
+        instructions: What the settings say.
+        signal: What the strategy has decided.
+        records: The table.
+        failures: Names of the methods that fail right now.
+    """
+
+    def __init__(self) -> None:
+        """Start with the switch on and one target, for ETH."""
+        self.instructions = KeeperInstructions("on", {ETH: TARGET}, None, None)
+        self.signal: KeeperWish | None = None
+        self.records: list[KeeperRecord] = []
+        self.failures: set[str] = set()
+        self.is_turned_off = False
+
+    def answer(self, method: str) -> None:
+        """Fail if the test wants this method to fail."""
+        if method in self.failures:
+            raise TimeoutError(method)
+
+    async def read_instructions(self) -> KeeperInstructions:
+        """Return what the test has set."""
+        self.answer("read_instructions")
+        return self.instructions
+
+    async def read_wish(self, target: KeeperTarget, now: datetime) -> KeeperWish | None:
+        """Return the signal of the strategy in the target."""
+        self.answer("read_wish")
+        assert target.strategy_name == "example"
+        return self.signal
+
+    async def load(self, mode: KeeperMode) -> dict[KeeperScope, list[KeeperRecord]]:
+        """Return the records of a mode."""
+        self.answer("load")
+        found: dict[KeeperScope, list[KeeperRecord]] = {}
+        for record in self.records:
+            if record.order.scope.mode == mode:
+                found.setdefault(record.order.scope, []).append(record)
+        return found
+
+    async def save(self, records: Sequence[KeeperRecord]) -> int:
+        """Store what is new."""
+        self.answer("save")
+        known = {(record.order, record.event) for record in self.records}
+        news = [record for record in records if (record.order, record.event) not in known]
+        self.records.extend(news)
+        return len(news)
+
+    async def turn_off(self) -> None:
+        """Remember that the switch was turned off."""
+        self.answer("turn_off")
+        self.is_turned_off = True
+
+
+class FakeKraken:
+    """A Kraken that executes every order at one price.
+
+    Attributes:
+        sizes: Positions, below zero for short ones.
+        sent: Orders that arrived.
+        asked: Orders whose fills were asked for.
+        fills: List of fills. Only orders without an answer get into it.
+        failures: Names of the methods that fail right now.
+        problem: Problem that comes with the answers, or None. ``NO_REPLY`` means that the
+            order is executed but its answer gets lost.
+    """
+
+    def __init__(self, tables: FakeTables, clock: FakeClock) -> None:
+        """Start without a position."""
+        self.tables, self.clock = tables, clock
+        self.sizes = {ETH: NOTHING, BTC: NOTHING}
+        self.sent: list[KeeperRecord] = []
+        self.asked: list[list[KeeperOrder]] = []
+        self.fills: list[KeeperRecord] = []
+        self.failures: set[str] = set()
+        self.problem: str | None = None
+
+    def answer(self, method: str) -> None:
+        """Fail if the test wants this method to fail."""
+        if method in self.failures:
+            raise KeeperVenueError(f"{method} has no reply")
+
+    async def read_position(self, instrument: str) -> KeeperPosition:
+        """Return the position of a contract."""
+        self.answer("read_position")
+        return KeeperPosition(self.sizes[instrument], self.clock(), self.clock(), 1)
+
+    async def read_account(self, instrument: str) -> KeeperAccount:
+        """Return an account that allows an opening order."""
+        self.answer("read_account")
+        return KeeperAccount(self.clock(), 0, Decimal(60), PRICE, self.clock())
+
+    async def read_fills(self, orders: Collection[KeeperOrder]) -> tuple[KeeperRecord, ...]:
+        """Return the known fills of some orders."""
+        self.answer("read_fills")
+        self.asked.append(list(orders))
+        return tuple(fill for fill in self.fills if fill.order in orders)
+
+    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+        """Execute an order. The record of an opening order has to be stored already."""
+        assert record.event == SENT
+        assert record.order.purpose == "close" or record in self.tables.records
+        self.sent.append(record)
+        if "send" in self.failures:
+            raise RuntimeError("a mistake in the venue")
+        size = self._execute(record)
+        event = ACCEPTED if size else EMPTY
+        answer = KeeperRecord(record.order, event, record.side, size, self.clock(), PRICE)
+        if self.problem != NO_REPLY:
+            return KeeperAnswer(answer, self.problem)
+        name = f"{FILL_PREFIX}{len(self.fills)}"
+        if size:
+            self.fills.append(
+                KeeperRecord(record.order, name, record.side, size, self.clock(), PRICE)
+            )
+        return KeeperAnswer(None, NO_REPLY)
+
+    def _execute(self, record: KeeperRecord) -> Decimal:
+        """Change the position and return by how much. Closing orders only reduce it."""
+        instrument, size = record.order.scope.instrument, record.size
+        sign = 1 if record.side == TradeSideEnum.BUY else -1
+        if record.order.purpose == "close":
+            size = min(size, max(NOTHING, -sign * self.sizes[instrument]))
+        self.sizes[instrument] += sign * size
+        return size
