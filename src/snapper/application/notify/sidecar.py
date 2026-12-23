@@ -83,6 +83,9 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
+from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
+from snapper.application.notify.unmatched_fill_paging import build_unmatched_fill_alert_rows
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.json_types import JsonObject
 from snapper.data.models import KNOWN_TO_MAX
@@ -438,6 +441,7 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe("admin.membership_revoked")
             self._subscriber.subscribe(LIVE_WALLET_SAFETY_TOPIC)
             self._subscriber.subscribe(RECOVERY_REFUSAL_TOPIC)
+            self._subscriber.subscribe(UNMATCHED_FILL_TOPIC)
             await self._drain_outbox(self._clock())
             await self._live_halt_paging_scanner.start()
             await self._live_loss_paging_scanner.start()
@@ -611,6 +615,9 @@ class NotifySidecar(RegisterableProcess):
         if topic == RECOVERY_REFUSAL_TOPIC:
             await self._dispatch_recovery_refusal(payload, now)
             return
+        if topic == UNMATCHED_FILL_TOPIC:
+            await self._dispatch_unmatched_fill(payload, now)
+            return
         if await self._dispatch_admin_revocation(topic, payload, now):
             return
         matching = self._registry.get_longest_match(topic)
@@ -663,6 +670,20 @@ class NotifySidecar(RegisterableProcess):
                 await self._persist_and_fanout_row(row, now)
             except Exception as exc:
                 logger.warning("Could not page a recovery refusal: {}", type(exc).__name__)
+
+    async def _dispatch_unmatched_fill(self, payload: bytes, now: datetime) -> None:
+        """Page a dropped fill once per user; the executor's next copy retries a failure."""
+        try:
+            page = UnmatchedFillPage.model_validate_json(payload)
+            rows = await build_unmatched_fill_alert_rows(self._repo, page, now)
+        except Exception as exc:
+            logger.warning("Could not read an unmatched fill: {}", type(exc).__name__)
+            return
+        for row in rows:
+            try:
+                await self._persist_and_fanout_row(row, now)
+            except Exception as exc:
+                logger.warning("Could not page an unmatched fill: {}", type(exc).__name__)
 
     async def _dispatch_admin_revocation(
         self,

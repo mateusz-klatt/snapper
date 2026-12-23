@@ -248,6 +248,10 @@ owners of all live wallets and to everyone who may reset a live halt. If the
 recovery of one live market failed, it goes to the owners of that wallet and to
 the same resetters. A refused paper market is only logged.
 
+If a live executor gets a fill that matches no order and is not booked, the
+owners of that wallet and the same resetters get "Kraken filled an unknown
+order": unless somebody traded there by hand, compare the position with Kraken.
+
 Restart recovery can restore a filled manual spot position from persisted
 executions or fully attributed venue fill events. It does not submit another
 order, close the position, or replace missing or corrupt execution evidence.

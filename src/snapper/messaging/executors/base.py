@@ -38,6 +38,8 @@ from loguru import logger
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
+from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
@@ -800,6 +802,16 @@ which order such a frame belongs to. A submit can take 30 s to fail and its
 lookups another 62 s. A fill dropped before that is booked from the order
 snapshot later, without its own exec id and without the venue's list of fees.
 """
+
+_UNMATCHED_FILL_NOTICE_PAUSES_S = (0.0, 60.0, 300.0)
+"""Pause before each copy of the notice about one dropped fill.
+
+The notifier may start later than the executor, and a bus frame can be lost.
+The notifier stores one alert per order, so further copies change nothing.
+"""
+
+_UNMATCHED_FILL_READ_TIMEOUT_S = 10.0
+"""Longest wait for the booked fills before a dropped fill is reported unchecked."""
 
 
 _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
@@ -10741,7 +10753,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         applies, because the frames may belong to that order. Once a
         tracked order has the id, its frames don't expire: they are booked
         as soon as its row and its acceptance are written, and the
-        heartbeat must not drop them in between.
+        heartbeat must not drop them in between. The owners of a live
+        wallet are told about a dropped fill that is not booked.
 
         Called from two sites:
 
@@ -10762,6 +10775,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             frames = self.orphaned_executions[key]
             fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)
+            self._schedule_unmatched_fill_page(
+                key, [frame for frame, arrived in frames if now - arrived > ttl_s]
+            )
             if fresh:
                 self.orphaned_executions[key] = fresh
             else:
@@ -10773,6 +10789,104 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Dropped {dropped} orphaned executions after TTL "
                 f"(total drops: {self.orphan_drop_count})"
             )
+
+    def _schedule_unmatched_fill_page(
+        self, exchange_order_id: str, expired: list[ExecutionUpdate]
+    ) -> None:
+        """Queue a page when a live wallet drops a fill, without waiting for it.
+
+        Only a trade frame with a quantity is a fill. A status frame, or a
+        trade frame that only ends an order, reports nothing new.
+
+        Args:
+            exchange_order_id: Exchange-assigned order ID of the frames.
+            expired: Frames that found no order in time.
+        """
+        if self.msg_publisher is None or self._account_mode() == "paper":
+            return
+        fills = [
+            frame
+            for frame in expired
+            if frame.exec_type == "trade" and is_positive_finite(frame.last_qty)
+        ]
+        if not fills:
+            return
+        task = asyncio.create_task(
+            self._publish_unmatched_fill_page(self.msg_publisher, exchange_order_id, fills)
+        )
+        self._portfolio_drift_notification_tasks.add(task)
+        task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
+
+    async def _publish_unmatched_fill_page(
+        self,
+        publisher: MessagePublisher,
+        exchange_order_id: str,
+        fills: list[ExecutionUpdate],
+    ) -> None:
+        """Repeat the notice until the fills are booked, keeping every error out of execution."""
+        for pause_s in _UNMATCHED_FILL_NOTICE_PAUSES_S:
+            await asyncio.sleep(pause_s)
+            try:
+                unbooked = await self._unbooked_fills(exchange_order_id, fills)
+                if not unbooked:
+                    return
+                quantity = sum((Decimal(str(fill.last_qty)) for fill in unbooked), Decimal())
+                page = UnmatchedFillPage(
+                    sequence_id=publisher.tracker.next_sequence(UNMATCHED_FILL_TOPIC),
+                    public_id=str(uuid7()),
+                    timestamp=datetime.now(UTC),
+                    session_id=publisher.tracker.session_id,
+                    wallet_public_id=self.wallet_public_id,
+                    exchange=self._get_exchange_name(),
+                    exchange_order_id=exchange_order_id,
+                    instrument=unbooked[0].symbol,
+                    side=TradeSideEnum(unbooked[0].side.value),
+                    quantity=f"{quantity:f}",
+                )
+                await publisher.send(UNMATCHED_FILL_TOPIC, page, flags=zmq.NOBLOCK)
+            except Exception as exc:
+                logger.warning(
+                    f"[{self._get_exchange_name()}] Could not publish the alert about the dropped "
+                    f"fill of {exchange_order_id}: {exc!r}"
+                )
+
+    async def _unbooked_fills(
+        self, exchange_order_id: str, fills: list[ExecutionUpdate]
+    ) -> list[ExecutionUpdate]:
+        """Leave out fills that the venue reported again after they were booked.
+
+        Reconciliation books a missing quantity under an ID of its own that names
+        the order. The venue's own report can still follow, so such an order
+        counts as booked. If the read fails, every fill counts as unbooked: an
+        alert too many is better than a wrong position that nobody knows about.
+
+        Args:
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order.
+
+        Returns:
+            The fills that no stored fill covers, each execution ID once.
+        """
+        shard_key = compute_shard_key(
+            instrument=fills[0].symbol,
+            exchange=self._get_exchange_name(),
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=self.wallet_public_id,
+            strategy_tag=None,
+        )
+        try:
+            repository = self._require_sqlalchemy_repository()
+            async with asyncio.timeout(_UNMATCHED_FILL_READ_TIMEOUT_S):
+                booked = await repository.get_fill_exec_ids_for_shard(shard_key)
+        except Exception as exc:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Could not check whether the dropped fill of "
+                f"{exchange_order_id} is booked, alerting anyway: {exc!r}"
+            )
+            booked = set()
+        if any(exec_id.startswith(f"recon-{exchange_order_id}-") for exec_id in booked):
+            return []
+        return list({fill.exec_id: fill for fill in fills if fill.exec_id not in booked}.values())
 
     async def _flush_orphaned_inline(self, exchange_order_id: str) -> None:
         """Process a buffered orphan execution synchronously, in caller order.
