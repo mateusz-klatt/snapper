@@ -409,7 +409,9 @@ def _strategy_submit() -> TradeCommandSubmission:
 
 
 @pytest.mark.parametrize(
-    ("citation", "has_enforcer"), [(None, True), ("review", True), (None, False)]
+    ("citation", "has_enforcer"),
+    [(None, True), ("019be5fa-5fda-7000-8000-0000000000a5", True), (None, False)],
+    ids=["service", "review", "no-enforcer"],
 )
 async def test_live_strategy_caps_both_principals(
     risk_repository: AsyncMock, citation: str | None, has_enforcer: bool
