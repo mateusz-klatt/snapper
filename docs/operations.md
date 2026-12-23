@@ -1009,10 +1009,12 @@ reservation closes with `rejected` after a definitive refusal, or with
 settlement delay. Until then the guard waits. With the default delay of 60
 seconds, an order that Kraken never received ends by itself within about three
 minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
-that. A warning in the meantime that the dispatched command has no venue
-evidence is normal for such an order. If Kraken shows the order after all, the
-guard closes again with the next account reading and stays closed until an owner
-reset. Conflicting wallet activity requires review.
+that, and so does every failed account read. A warning in the meantime that the
+order `has been unresolved for 120s` is normal for such an order. If Kraken
+lists the order as open after all, the guard closes again with that account
+reading and stays closed until an owner reset. An order that shows up late but
+fills or ends before the next reading isn't noticed that way, because a closed
+reservation is not looked up again. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command

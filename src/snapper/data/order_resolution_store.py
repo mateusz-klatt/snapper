@@ -265,8 +265,6 @@ def assess_evidence(evidence: VenueEvidence) -> str | None:
     types = evidence.event_types
     if evidence.conflicting or not evidence.matches_finals(evidence.venue_cum):
         return REJECTION_CONTRADICTED if types & _REJECTION_TYPES else "ambiguous_evidence"
-    if types & _REJECTION_TYPES and types & _CONTRADICTING_TYPES:
-        return REJECTION_CONTRADICTED
     if types & _REJECTION_TYPES:
         return "not_terminal" if evidence.send_pending else None
     if evidence.never_dispatched:

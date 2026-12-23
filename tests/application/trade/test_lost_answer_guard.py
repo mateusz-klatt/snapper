@@ -1,18 +1,26 @@
 """A lost answer to a live order, from the send until the order guard opens or stays."""
 
+import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from datetime import UTC
+from datetime import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.order_resolution import OrderResolutionGuard
 from snapper.data.order_resolution_admission import REFUSAL_CODE
+from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.order_resolution_store import REJECTION_CONTRADICTED
+from snapper.data.order_resolution_store import RELEASED
+from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
+from snapper.data.order_resolution_store import ResolutionProof
 from snapper.data.order_resolution_store import unresolved_reason
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
@@ -124,6 +132,26 @@ async def _shown_after_the_release(
     assert await _reason(case, request) == REJECTION_CONTRADICTED
 
 
+async def _shown_during_the_next_send(
+    outage: _Outage, request: ExchangeOrderRequest, guard: OrderResolutionGuard
+) -> None:
+    """Kraken shows the order while the next buy claims its send, so that buy stays here."""
+    case = outage.case
+    await case.refresh_after(100)
+    await guard.sweep()
+    following = case.request(0.1)
+    assert await case.command(following)
+    case.venue.accept(case.venue.sent())
+
+    with pytest.raises(DispatchGuardUnavailableError, match="another order is unresolved"):
+        await case.gate().submit(following)
+
+    assert "started" not in await case.facts(following.client_order_id)
+    await guard.sweep()
+    assert request.client_order_id in guard.unresolved_orders()
+    assert await _reason(case, request) == REJECTION_CONTRADICTED
+
+
 async def _assert_guard_follows_kraken(
     case: WalletCase, monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -145,7 +173,10 @@ async def _assert_guard_follows_kraken(
     case.venue.create_order.assert_awaited_once()
 
 
-@pytest.mark.parametrize("outcome", [_never_accepted, _accepted, _shown_after_the_release])
+_OUTCOMES = [_never_accepted, _accepted, _shown_after_the_release, _shown_during_the_next_send]
+
+
+@pytest.mark.parametrize("outcome", _OUTCOMES)
 async def test_guard_after_a_lost_answer_follows_kraken(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -160,7 +191,7 @@ async def test_guard_after_a_lost_answer_follows_kraken(
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
-@pytest.mark.parametrize("outcome", [_never_accepted, _accepted, _shown_after_the_release])
+@pytest.mark.parametrize("outcome", _OUTCOMES)
 async def test_guard_after_a_lost_answer_follows_kraken_on_postgresql(
     monkeypatch: pytest.MonkeyPatch, outcome: Outcome
 ) -> None:
@@ -173,3 +204,48 @@ async def test_guard_after_a_lost_answer_follows_kraken_on_postgresql(
     """
     async with wallet_admission_tests._postgresql_case(monkeypatch) as case:
         await _assert_guard_follows_kraken(case, monkeypatch, outcome)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_late_order_waits_for_a_running_proof_on_postgresql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proof that read the wallet too early can't leave the guard open.
+
+    Given: A proof that has read the closed reservation and hasn't committed its release.
+    When: The wallet sees the order open at Kraken.
+    Then: The wallet waits for the proof, closes the guard again, and the next buy is refused.
+    """
+    async with wallet_admission_tests._postgresql_case(monkeypatch) as case:
+        _, request = await _lose_the_answer(case, monkeypatch)
+        await case.refresh_after(100)
+        decided, commit = asyncio.Event(), asyncio.Event()
+        prove = OrderResolutionStore._prove
+
+        async def held_proof(
+            store: OrderResolutionStore, session: AsyncSession, key: GuardKey
+        ) -> ResolutionProof:
+            """Stop the proof between its decision and its release."""
+            proof = await prove(store, session, key)
+            decided.set()
+            await commit.wait()
+            return proof
+
+        with monkeypatch.context() as held:
+            held.setattr(OrderResolutionStore, "_prove", held_proof)
+            key = GuardKey(case.credential.wallet_public_id, "kraken", request.client_order_id)
+            async with asyncio.TaskGroup() as tasks:
+                proof = tasks.create_task(
+                    OrderResolutionStore(case.primary).prove_and_release(key, datetime.now(UTC))
+                )
+                await decided.wait()
+                case.venue.accept(case.venue.sent())
+                wallet = tasks.create_task(case.gate(case.rival).refresh())
+                await asyncio.wait({wallet}, timeout=1)
+                assert not wallet.done()
+                commit.set()
+        assert proof.result().outcome == RELEASED
+
+        assert await _reason(case, request) == "open"
+        with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+            await case.command(case.request(0.1))

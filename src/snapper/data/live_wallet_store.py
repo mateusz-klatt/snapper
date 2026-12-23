@@ -273,7 +273,8 @@ class LiveWalletStore(WalletInventory):
         A reservation that closed without any ID was closed because the order
         never got to Kraken. If Kraken shows the order after all, that proof was
         wrong, so a guard that was released on it closes again in the same
-        transaction.
+        transaction. The order lock makes this wait for a proof that still runs,
+        because that proof may have read the wallet before the ID was here.
 
         Args:
             client_id: Client order ID.
