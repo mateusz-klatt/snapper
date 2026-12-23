@@ -1,6 +1,8 @@
 """Shared bar scheduling, execution, and artifact recording for both replay modes."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import datetime
 from typing import NamedTuple
 from typing import cast
@@ -10,6 +12,8 @@ from snapper.application.backtest.calendar import candle_close_time
 from snapper.application.backtest.calendar import parse_timeframe
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.fill_model import DelayedFill
+from snapper.application.backtest.fill_model import MarketFillRequest
+from snapper.application.backtest.fill_model import execute_market_fill
 from snapper.application.backtest.fill_model import simulate_market_fill
 from snapper.application.backtest.options import backtest_options
 from snapper.application.backtest.progress import BacktestProgressEmitter
@@ -70,6 +74,7 @@ class _BatchExecution:
     collector: ResultCollector
     tracker: SequenceTracker
     snapshot_as_of: datetime
+    latest_marks: Mapping[str, float] = field(default_factory=dict)
 
     @property
     def interval(self) -> tuple[int, str]:
@@ -77,21 +82,53 @@ class _BatchExecution:
         market = self.collector.market
         return market.interval if market is not None else parse_timeframe(self.config.timeframe)
 
-    def fill_order(self, order: DelayedFill, price: float, when: datetime) -> None:
+    @property
+    def allow_short(self) -> bool:
+        """Return whether short entries are enabled for this run."""
+        market = self.collector.market
+        if market is not None:
+            return market.options.allow_short
+        return backtest_options(self.config.strategy_params).allow_short
+
+    def fill_order(
+        self,
+        order: DelayedFill,
+        price: float,
+        when: datetime,
+        marks: Mapping[str, float] | None = None,
+    ) -> None:
         """Execute at the supplied bar price and link the trade to its signal."""
         signal = order.signal
-        fill = simulate_market_fill(
-            exchange=order.exchange,
-            instrument=signal.instrument,
-            side=str(signal.side),
-            close_price=price,
-            fill_at=when,
-            portfolio=self.portfolio,
-            slippage_bps=self.config.slippage_bps,
-            commission_bps=self.config.commission_bps,
-            signal_strength=signal.strength,
-            signal_reason=signal.reason,
-        )
+        if self.allow_short:
+            fill = execute_market_fill(
+                MarketFillRequest(
+                    order.exchange,
+                    signal.instrument,
+                    str(signal.side),
+                    price,
+                    when,
+                    self.config.slippage_bps,
+                    self.config.commission_bps,
+                    signal.strength,
+                    signal.reason,
+                    marks,
+                ),
+                self.portfolio,
+                allow_short=True,
+            )
+        else:
+            fill = simulate_market_fill(
+                exchange=order.exchange,
+                instrument=signal.instrument,
+                side=str(signal.side),
+                close_price=price,
+                fill_at=when,
+                portfolio=self.portfolio,
+                slippage_bps=self.config.slippage_bps,
+                commission_bps=self.config.commission_bps,
+                signal_strength=signal.strength,
+                signal_reason=signal.reason,
+            )
         if fill is None:
             return
         market = self.collector.market
@@ -121,6 +158,10 @@ class _BatchExecution:
                 market.funding.advance(
                     candle_close_time(when, market.interval), closes, self.portfolio
                 )
+        open_marks = {
+            **self.latest_marks,
+            **{event.instrument: float(event.row["open"]) for event in batch},
+        }
         for key, price in opens.items():
             pending = self.collector.pending_fills.pop(key, [])
             remaining = []
@@ -128,7 +169,7 @@ class _BatchExecution:
                 if when >= order.ready_at:
                     order.bars_remaining -= 1
                 if order.bars_remaining == 0:
-                    self.fill_order(order, price, when)
+                    self.fill_order(order, price, when, open_marks)
                 else:
                     remaining.append(order)
             if remaining:
@@ -151,7 +192,7 @@ class _BatchExecution:
             if price is None:
                 self.collector.increment_blocked_fill(reason="missing_target_close")
             else:
-                self.fill_order(order, price, event.open_at)
+                self.fill_order(order, price, event.open_at, latest_closes)
         else:
             self._schedule_order(order, event)
         self.collector.record_signal(
@@ -217,7 +258,13 @@ async def process_time_batch(
         emitter: Optional progress reporting.
     """
     execution = _BatchExecution(
-        run_public_id, config, portfolio, collector, tracker, snapshot_as_of
+        run_public_id,
+        config,
+        portfolio,
+        collector,
+        tracker,
+        snapshot_as_of,
+        latest_closes,
     )
     open_at = batch[0].open_at
     active = open_at >= config.start_date
