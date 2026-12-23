@@ -131,6 +131,8 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionMode
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import FillStatusEnum
+from snapper.core.types import HealthStatus
+from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderCommandEnum
 from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
@@ -9193,6 +9195,20 @@ class TraderCoordinator(RegisterableProcess):
             if exchange != ExchangeEnum.PAPER
         ]
         return failed + unowned
+
+    def get_health(self) -> HealthStatus:
+        """Say whether live orders are refused until a restart.
+
+        The workers start once recovery is over. Before that, another recovery
+        attempt can still withdraw a refusal, so nothing is reported yet.
+
+        Returns:
+            "error" when every order is refused, "warning" when single markets are.
+        """
+        refusals = self._recovery_refusals() if self._lifetime.workers else []
+        if any(refusal.market is None for refusal in refusals):
+            return HealthStatusEnum.ERROR
+        return HealthStatusEnum.WARNING if refusals else HealthStatusEnum.HEALTHY
 
     async def _routing_guard_outcome(
         self, signal: SignalData, context: SignalRoutingContext
