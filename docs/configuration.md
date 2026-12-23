@@ -175,12 +175,13 @@ example, buying and selling the same amount of BTC for 1,000 EUR each way
 costs 8 EUR per fill at 80 basis points. Cash and net P&L both fall by
 16 EUR.
 
-The venue is the `source_exchange` of the paper instrument. When the
-trader creates the instrument, it records Kraken Spot if Kraken Spot lists
-the symbol, and otherwise the only live venue that does. If several other
-venues list it, or none, it records nothing and logs a warning. Such an
-instrument pays `PAPER_FEE_BPS` and has no market value in the P&L. The
-trader never changes a paper instrument that exists already.
+The venue is the `source_exchange` of the paper instrument. The strategy's
+first stored signal creates the instrument, or the trader if it is faster.
+Both record Kraken Spot if Kraken Spot lists the symbol, and otherwise the
+only live venue that does. If several other venues list it, or none, they
+record nothing and log a warning. Such an instrument pays `PAPER_FEE_BPS`
+and has no market value in the P&L. A paper instrument that exists already
+is never changed.
 
 Derivative fees follow the same paper cash model as order sizing and
 portfolio accounting. Paper trading values both linear and inverse

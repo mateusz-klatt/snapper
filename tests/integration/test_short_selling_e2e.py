@@ -19,6 +19,7 @@ import zmq
 import zmq.asyncio
 from sqlalchemy import select
 
+from snapper.application.services.signals.service import SignalReadService
 from snapper.core.partitioning import compute_shard_key
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import Execution
@@ -30,9 +31,11 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderRequestData
 from snapper.messaging.schemas.data import SignalData
+from snapper.strategies.models import StrategySignal
 from tests.integration.conftest import PaperE2EStack
 
 pytestmark = pytest.mark.integration
@@ -282,6 +285,16 @@ async def _trade(bus: _PaperBus, target: _Target, *, previous: float = 0.0) -> N
     stack.assert_running()
 
 
+async def _store_flat_signal(bus: _PaperBus) -> None:
+    """Store a signal without a position, as a strategy does with its first bar."""
+    service = SignalReadService()
+    assert service.repo is bus.stack.repository
+    tracker = SequenceTracker()
+    signal = StrategySignal(bus.instrument, "sell", 0.0, "no position", 5000.0)
+    now = datetime.now(UTC)
+    assert await service.store_signal(signal, "paper", tracker.session_id, 1, tracker, now)
+
+
 _SHORT = _Target(-1.0, 5000.0, 14995.0, -5.0)
 _LONG = _Target(1.0, 5000.0, 4995.0, -5.0)
 
@@ -318,14 +331,21 @@ class TestShortSellingE2E:
         await _trade(paper_bus, _Target(0.0, 4900.0, 10090.1, 90.1), previous=-1.0)
 
     @pytest.mark.parametrize("paper_bus", ["BTC-USD-PERP"], indirect=True)
-    async def test_perpetual_short_pays_the_futures_fee(self, paper_bus: _PaperBus) -> None:
+    @pytest.mark.parametrize("is_strategy_first", [True, False])
+    async def test_perpetual_short_pays_the_futures_fee(
+        self, paper_bus: _PaperBus, is_strategy_first: bool
+    ) -> None:
         """A perpetual pays 5 basis points a side and gets its price source by itself.
 
         Given: A perpetual that only Kraken Futures lists, without a paper instrument.
+            Either the strategy creates that one, by storing a signal that wants no
+            position, or the trader does it with the first order.
         When: A strategy sells one unit at 5,000 USD and closes at 4,900 USD.
         Then: Both fills pay the futures fee, and the new paper instrument names
             Kraken Futures as its source, so that its position has a market value.
         """
+        if is_strategy_first:
+            await _store_flat_signal(paper_bus)
         await _trade(paper_bus, _Target(-1.0, 5000.0, 14997.5, -2.5))
         await _trade(paper_bus, _Target(0.0, 4900.0, 10095.05, 95.05), previous=-1.0)
         async with paper_bus.stack.repository.session() as session:

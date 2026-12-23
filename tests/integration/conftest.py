@@ -30,11 +30,15 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.config.app import AppSettings
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.types import ExchangeEnum
 from snapper.data.models import Instrument
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.security.encryption import get_encryption_service
+from snapper.infrastructure.symbols.functions import invalidate_available_symbols_cache
+from snapper.infrastructure.symbols.mapper import CapabilityInfo
+from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.broker import ZmqBrokerThread
 from snapper.messaging.schemas.data import SignalData
@@ -235,6 +239,20 @@ async def _seed_paper_scope(repository: SQLAlchemyRepository) -> tuple[str, str]
     return wallet["public_id"], operator["public_id"]
 
 
+def _list_perpetual() -> None:
+    """Let the symbol mapper know that Kraken Futures lists the perpetual.
+
+    The table of test symbols has none. The coordinator would drop its signals and the bus
+    would refuse its topics. The mapper is thrown away after each test.
+    """
+    mapper = SymbolMapperService.get_instance()
+    venue = ExchangeEnum.KRAKEN_FUTURES
+    mapper.native_to_kraken_futures_ws["BTC-USD-PERP"] = "PF_XBTUSD"
+    mapper.forward[venue, "ws"] = mapper.native_to_kraken_futures_ws
+    mapper.capabilities["BTC-USD-PERP", venue] = CapabilityInfo(True, True, "test", None)
+    invalidate_available_symbols_cache()
+
+
 async def _stop_paper_service(
     service: PaperOrderExecutor | TraderCoordinator, task: asyncio.Task[None]
 ) -> None:
@@ -280,6 +298,7 @@ async def paper_e2e_stack(
         cleanup.push_async_callback(repository.engine.dispose)
         await repository.create_all()
         wallet_id, operator_id = await _seed_paper_scope(repository)
+        _list_perpetual()
 
         client_context = zmq.asyncio.Context()
         cleanup.callback(client_context.destroy, linger=0)
