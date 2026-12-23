@@ -81,10 +81,20 @@ watchdog publishes a synthetic 3-frame WARNING heartbeat burst on
 `system.heartbeats.marketdata.{exchange}` (frames spaced 2 s to clear
 the bridge's 1 s heartbeat throttle). The existing
 `critical_system_error` rule then supplies the 3-consecutive gate,
-rolling hourly cooldown, hour-bucket dedup, and fan-out to every user
-with `read:system_status` — about one page per hour per silent
-exchange, with `meta` carrying `silent_seconds`, `threshold_seconds`,
-and `latest_candle_open_at` for forensics.
+the dedup, and the fan-out to every user with `read:system_status`. An
+outage is one page, repeated every 24 hours while it lasts, with `meta`
+carrying `silent_seconds`, `threshold_seconds`, and
+`latest_candle_open_at` for forensics.
+
+While an exchange has fresh candles, each tick sends one HEALTHY
+heartbeat for it. Three in a row end the outage, so the next one pages
+again, at the earliest an hour after the last page. Nobody gets a message
+that the candles are back. A restart of the notify sidecar in between
+forgets that the first outage is over, and a second one within 24 hours
+of the page then stays quiet. `kraken` with `spot_candle_source =
+trade_built` gets its HEALTHY heartbeats only from the check for
+[late candles](#late-candles-of-a-feed-that-still-moves), because refilled
+candles look fresh while the live stream stands still.
 
 With `spot_candle_source = trade_built`, a second check covers `kraken`.
 The history catch-up keeps inserting venue candles while the live stream
@@ -115,6 +125,48 @@ disabled with `0`) via `MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS`
 parks the watchdog entirely. Detection runs level-triggered — an
 exchange that stays silent keeps re-bursting each tick, so a notify
 sidecar restart cannot permanently miss an ongoing outage.
+
+### Late candles of a feed that still moves
+
+With `spot_candle_source = trade_built` the `kraken` feed builds its candles
+from live trades and works through a queue. When it can't keep up, its candles
+stay correct but come minutes late. The checks above don't see that while
+candles still arrive, and the database hides it, because a late row carries the
+arrival time of its data. The feed's own heartbeat shows it:
+`meta.venue.trade_candles.completed_through` is the end of the newest minute
+that the feed has finished.
+
+The API process therefore listens to `system.heartbeats.feed.` for the
+market-data watchdog. The delay is the heartbeat's `timestamp` minus
+`completed_through`. Both come from the clock of the feed, so a slow delivery or
+another clock in the API process doesn't matter. The minute end moves once a
+minute, so a healthy feed shows up to about 80 seconds.
+
+- **Alert.** When every heartbeat for `MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS`
+    (default 120, floor 60) showed more than
+    `MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS` (default 180, floor 120), the
+    next tick sends the WARNING burst on
+    `system.heartbeats.marketdata.{exchange}` with
+    `degraded_code = candles_behind`. The `critical_system_error` alert then
+    names the exchange and the delay. It is an episode of its own, so a feed that
+    is more than five minutes behind can also cause the alert for
+    `live_candles_stopped`.
+- **Caught up.** When every heartbeat for one minute showed at most 120 seconds,
+    each tick sends one HEALTHY heartbeat with `recovered_code = candles_behind`.
+    Everybody who got the alert then gets exactly one message, "System recovered:
+    marketdata". It has the same alert type and is in English for every user.
+- **Neither.** A restart of the feed, a missing or unusable value, and a pause of
+    more than 60 seconds between two heartbeats start the time again. Without
+    heartbeats the feed is neither behind nor caught up, and the checks for
+    silence take over. Nothing is said about catching up while the exchange is
+    silent.
+- **Repeats.** While the feed stays behind, the alert comes again after 24 hours.
+    After a recovery, a new delay alerts at the earliest one hour after the last
+    alert.
+
+The check needs `spot_completion_follows_consumer` on, because the heartbeat has
+no `completed_through` without it. An exchange with the threshold `0` is left
+out.
 
 ### Trade-integrity monitors
 

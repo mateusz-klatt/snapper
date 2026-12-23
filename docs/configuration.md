@@ -240,6 +240,8 @@ underlying snapshots and the retention window math.
 | `MARKET_DATA_WATCHDOG_INTERVAL_SECONDS` | `60` | Poll cadence for the per-exchange candle-freshness check (floor 5) |
 | `MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS` | `600` | Whole-exchange silence threshold before the `critical_system_error` alert path fires (floor 120) |
 | `MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS` | unset | Per-exchange overrides as `exchange=seconds` CSV; `0` disables one exchange (e.g. `walutomat=1200,kraken_equities=900`) |
+| `MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS` | `180` | Delay of a feed's trade-built candles over which the feed counts as late (floor 120; see [late candles](observability.md#late-candles-of-a-feed-that-still-moves)) |
+| `MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS` | `120` | How long a feed must be late without a break before the `critical_system_error` alert path fires (floor 60) |
 | `TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS` | `60` | Coordinator-0 M1/M2 cadence, clamped to 30–60 seconds; page limits adapt independently after timeouts within bounds fixed in code (see [trade-integrity monitors](observability.md#trade-integrity-monitors)) |
 | `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` | `60` | Notify-sidecar cadence for scanning current open drift episodes whose owning users lack the lifetime `drift.<episode_public_id>` page; malformed or non-positive values use the default |
 | `EXIT_UNSETTLED_REMINDER_SECONDS` | `900` | Spacing between `critical_system_error` pages while a strategy heartbeat reports `degraded_code: exit_unsettled`; malformed, non-positive or over-24 h values use the default |
@@ -1241,6 +1243,8 @@ MARKET_DATA_WATCHDOG_DISABLED=false
 MARKET_DATA_WATCHDOG_INTERVAL_SECONDS=60
 MARKET_DATA_WATCHDOG_THRESHOLD_SECONDS=600
 # MARKET_DATA_WATCHDOG_EXCHANGE_THRESHOLDS=
+MARKET_DATA_WATCHDOG_LAG_THRESHOLD_SECONDS=180
+MARKET_DATA_WATCHDOG_LAG_DURATION_SECONDS=120
 
 # Incremental trade-integrity monitors (coordinator instance 0 only)
 TRADE_INTEGRITY_MONITOR_INTERVAL_SECONDS=60

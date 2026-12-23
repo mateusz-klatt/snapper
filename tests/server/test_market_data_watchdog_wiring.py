@@ -120,6 +120,34 @@ async def test_start_passes_on_the_exchanges_that_need_live_candles(
     assert exchanges() == frozenset()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["tcp://127.0.0.1:5556", ""])
+async def test_start_watches_the_feed_heartbeats_with_a_broker(
+    monkeypatch: pytest.MonkeyPatch, endpoint: str
+) -> None:
+    """The delay of the feeds is checked wherever a broker is configured.
+
+    Given: A watchdog stand-in, with and without a broker endpoint.
+    When: The startup helper runs.
+    Then: Only with an endpoint the watchdog gets a listener for it.
+    """
+    watchdog = MagicMock(start=AsyncMock())
+    listener = MagicMock()
+    monkeypatch.setattr("snapper.server.app.MarketDataWatchdog", MagicMock(return_value=watchdog))
+    monkeypatch.setattr("snapper.server.app.FeedLagListener", listener)
+    monkeypatch.setattr("snapper.server.app.get_repository", MagicMock())
+    await _start_market_data_watchdog(
+        SimpleNamespace(state=SimpleNamespace()),
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xpub=endpoint,
+    )
+    if endpoint:
+        listener.assert_called_once_with(endpoint)
+        watchdog.watch_feed_lag.assert_called_once_with(listener.return_value)
+    else:
+        watchdog.watch_feed_lag.assert_not_called()
+
+
 class TestStopMarketDataWatchdogHelper:
     """Lifespan shutdown helper — tolerates partial-init."""
 

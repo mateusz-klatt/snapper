@@ -2,13 +2,21 @@
 
 A component reports its free-text reason under ``DEGRADED_REASON_META_KEY``
 and one of these codes under ``DEGRADED_CODE_META_KEY``. The
-system-degradation alert pages each code as its own episode.
+system-degradation alert pages each code as its own episode. For a code in
+``RECOVERY_REPORTED_CODES`` a healthy heartbeat can say that the problem is
+over, with the code under ``RECOVERED_CODE_META_KEY`` and a free text under
+``RECOVERED_REASON_META_KEY``.
 """
 
 from typing import Final
 
 DEGRADED_REASON_META_KEY: Final[str] = "degraded_reason"
 DEGRADED_CODE_META_KEY: Final[str] = "degraded_code"
+RECOVERED_REASON_META_KEY: Final[str] = "recovered_reason"
+RECOVERED_CODE_META_KEY: Final[str] = "recovered_code"
+
+DEGRADED_CANDLES_BEHIND: Final[str] = "candles_behind"
+"""A feed finishes the candles it builds from live trades minutes too late."""
 
 DEGRADED_EXIT_UNSETTLED: Final[str] = "exit_unsettled"
 """A live position is still open although its exit was emitted repeatedly."""
@@ -49,3 +57,6 @@ UNPROTECTED_POSITION_CODES: Final[frozenset[str]] = frozenset(
     }
 )
 """Codes that mean a live position may have no working stop or exit."""
+
+RECOVERY_REPORTED_CODES: Final[frozenset[str]] = frozenset({DEGRADED_CANDLES_BEHIND})
+"""Codes whose end is announced once to everybody who got the alert."""
