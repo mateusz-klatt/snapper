@@ -48294,6 +48294,9 @@ class DatabaseRepository:
             Candle.volume,
             Candle.vwap,
             Candle.trades,
+            Candle.source,
+            Candle.complete,
+            Candle.price_basis,
         ]
         stmt = (
             select(*cols)

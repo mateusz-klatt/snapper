@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 
 from snapper.cli.app import app
 from snapper.data.archiver import _CANDLE_AUDIT_COLUMNS
+from snapper.data.archiver import _SOURCELESS_CANDLE_AUDIT_COLUMNS
 from snapper.data.archiver import CandleAuditArchiver
 from snapper.data.archiver import ExportResult
 from snapper.data.archiver import _directory_fsync_supported
@@ -92,6 +93,9 @@ def _make_candle_audit_row(
         1234.0,
         103.0,
         42,
+        "native",
+        True,
+        None,
     )
 
 
@@ -100,9 +104,11 @@ def test_candle_audit_columns_count() -> None:
 
     Given: _CANDLE_AUDIT_COLUMNS,
     When: Length is checked,
-    Then: Has 15 columns (temporal + domain).
+    Then: Has 18 columns (temporal + domain), and older files have the first 15.
     """
-    assert len(_CANDLE_AUDIT_COLUMNS) == 15
+    assert len(_CANDLE_AUDIT_COLUMNS) == 18
+    assert _CANDLE_AUDIT_COLUMNS[:15] == _SOURCELESS_CANDLE_AUDIT_COLUMNS
+    assert _CANDLE_AUDIT_COLUMNS[15:] == ("source", "complete", "price_basis")
     assert _CANDLE_AUDIT_COLUMNS[0] == "public_id"
     assert _CANDLE_AUDIT_COLUMNS[6] == "open_at"
     assert _CANDLE_AUDIT_COLUMNS[14] == "trades"
@@ -348,18 +354,21 @@ def test_candle_audit_export_multi_day(tmp_path: Path) -> None:
 
 
 def test_candle_audit_export_merges_with_existing(tmp_path: Path) -> None:
-    """Export merges new rows with existing CSV file.
+    """Export merges new rows with an existing file that has no sources yet.
 
-    Given: Existing CSV with one row and DB with two rows (one overlapping),
+    Given: An older CSV with two rows, and a DB with two rows (one overlapping),
     When: export is called,
-    Then: Merged file has two unique rows.
+    Then: The merged file has three unique rows. The overlapping one gets its source
+        from the DB, and the source of the other older one stays unknown.
     """
     csv_dir = tmp_path / "archive" / "candles" / "polygon" / "BTC-USD" / "2024"
     csv_dir.mkdir(parents=True)
     csv_path = csv_dir / "2024-01-01.csv"
     csv_path.write_text(
-        ",".join(_CANDLE_AUDIT_COLUMNS) + "\n"
-        "pub-1,2024-01-01T15:00:00+00:00,9999-12-31T23:59:59+00:00,s1,1,inst-1,"
+        ",".join(_SOURCELESS_CANDLE_AUDIT_COLUMNS) + "\n"
+        f"pub-1,2024-01-01T15:00:00+00:00,{KNOWN_TO_MAX.isoformat()},test-session,1,inst-1,"
+        "2024-01-01T14:30:00+00:00,1m,100,110,90,105,1234,103,42\n"
+        "pub-0,2024-01-01T14:59:00+00:00,2024-01-01T15:00:00+00:00,test-session,7,inst-1,"
         "2024-01-01T14:30:00+00:00,1m,100,110,90,105,1234,103,42\n",
         encoding="utf-8",
     )
@@ -388,10 +397,49 @@ def test_candle_audit_export_merges_with_existing(tmp_path: Path) -> None:
         day_end=date(2024, 1, 1),
     )
     with csv_path.open(encoding="utf-8") as f:
-        reader = csv.reader(f)
-        next(reader)
-        data = list(reader)
-    assert len(data) == 2
+        header, *data = csv.reader(f)
+    assert header == list(_CANDLE_AUDIT_COLUMNS)
+    assert [(row[0], row[15:]) for row in data] == [
+        ("pub-0", ["", "", ""]),
+        ("pub-1", ["native", "True", ""]),
+        ("pub-2", ["native", "True", ""]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("header", "message"),
+    [
+        (("timestamp", "open", "close"), "Unknown header"),
+        (_CANDLE_AUDIT_COLUMNS, "Incomplete row"),
+        (_SOURCELESS_CANDLE_AUDIT_COLUMNS, "Incomplete row"),
+    ],
+)
+def test_candle_audit_export_stops_at_a_file_it_cannot_read(
+    tmp_path: Path, header: tuple[str, ...], message: str
+) -> None:
+    """Export neither rewrites a broken archive nor purges anything.
+
+    Given: An existing file with an unknown header or with a row that was cut off,
+    When: export with purge is called for the same day,
+    Then: It raises, and the file and the closed version in the DB are untouched.
+    """
+    repo, instrument_id = _make_db_with_candle_versions(tmp_path)
+    csv_path = tmp_path / "archive/candles/polygon/BTC-USD/2024/2024-01-01.csv"
+    csv_path.parent.mkdir(parents=True)
+    content = ",".join(header) + "\npub-0,2024-01-01T14:59:00+00:00\n"
+    csv_path.write_text(content, encoding="utf-8")
+    day = date(2024, 1, 1)
+    before = repo.get_candle_versions_for_archive(instrument_id, "1m", day, day)
+    try:
+        with pytest.raises(ValueError, match=message):
+            CandleAuditArchiver(repo, tmp_path).export(
+                timeframe="1m", day_start=day, day_end=day, closed_only=True, purge=True
+            )
+        assert csv_path.read_text(encoding="utf-8") == content
+        assert repo.get_candle_versions_for_archive(instrument_id, "1m", day, day) == before
+        assert len(before) == 2
+    finally:
+        repo.dispose()
 
 
 def _make_db_with_candle_versions(
@@ -719,6 +767,9 @@ def test_candle_audit_interrupted_csv_write_preserves_purged_history(tmp_path: P
                     "2468",
                     "206",
                     "84",
+                    "native",
+                    "True",
+                    "",
                 ],
             ]
     finally:

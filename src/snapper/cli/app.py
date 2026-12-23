@@ -2830,6 +2830,11 @@ def restore_data(
         f"{result.skipped_known_to_differs} skipped with different known_to "
         f"({result.files_processed} files)"
     )
+    if result.rows_without_source:
+        typer.echo(
+            f"Unknown source: {result.rows_without_source} archived candles don't say where "
+            "they came from. The new ones are stored as not complete."
+        )
     repo.dispose()
 
 

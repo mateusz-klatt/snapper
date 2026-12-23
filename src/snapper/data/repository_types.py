@@ -281,6 +281,9 @@ type CandleArchiveRow = tuple[
     float,
     float | None,
     int | None,
+    str,
+    bool,
+    str | None,
 ]
 """Physical id followed by the columns in candle audit CSV order."""
 
