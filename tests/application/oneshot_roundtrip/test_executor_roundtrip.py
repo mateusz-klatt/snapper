@@ -421,12 +421,13 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
         client: KrakenExchangeClient,
         revision: CredentialVersion,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         assert repository is repo
         assert client is run.venue.client
         assert revision == run.revision
         assert now.tzinfo is UTC
         run.executor.running = False
+        return True
 
     proof = AsyncMock(side_effect=collect)
     monkeypatch.setattr("snapper.messaging.executors.kraken.refresh_venue_evidence", proof)

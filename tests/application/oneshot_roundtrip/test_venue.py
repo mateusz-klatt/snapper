@@ -1,5 +1,6 @@
 """Private open-order and fee evidence for journaled one-shot legs."""
 
+import asyncio
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import datetime
@@ -7,6 +8,7 @@ from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import ccxt
 import pytest
@@ -15,6 +17,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.oneshot_roundtrip import venue
 from snapper.application.oneshot_roundtrip.records import AdmissionResult
 from snapper.application.oneshot_roundtrip.venue import BuyVenueProbe
 from snapper.application.oneshot_roundtrip.venue import OneShotVenue
@@ -25,6 +28,7 @@ from snapper.application.oneshot_roundtrip.venue import _buy_prefix
 from snapper.application.oneshot_roundtrip.venue import _key
 from snapper.application.oneshot_roundtrip.venue import _record_observation
 from snapper.application.oneshot_roundtrip.venue import is_oneshot_client
+from snapper.application.oneshot_roundtrip.venue import keep_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import venue_evidence
 from snapper.application.oneshot_roundtrip.workflow import admit_oneshot
@@ -51,6 +55,7 @@ from tests.application.oneshot_roundtrip.support import admission
 from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import later
+from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import record_venue_observation
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
@@ -185,8 +190,8 @@ async def test_invalid_or_future_observations_cannot_admit_sell(repo: SQLAlchemy
     await record_venue_observation(repo, leg.command_id, "ready", future)
     assert await _read(repo, leg) == "waiting"
     assert await _read(repo, leg, future) == "ready"
-    assert await _read(repo, leg, future + timedelta(seconds=60)) == "ready"
-    assert await _read(repo, leg, future + timedelta(seconds=61)) == "waiting"
+    assert await _read(repo, leg, future + timedelta(seconds=30)) == "ready"
+    assert await _read(repo, leg, future + timedelta(seconds=31)) == "waiting"
 
 
 async def test_verified_fees_are_kept_while_the_account_is_read_again(
@@ -217,7 +222,7 @@ async def test_verified_fees_are_kept_while_the_account_is_read_again(
     await refresh_venue_evidence(repo, client, leg.revision, refreshed_at)
     assert client.read_wallet_open_orders.await_count == 2
     client.verify_oneshot_quote_fees.assert_awaited_once()
-    assert await _read(repo, leg, refreshed_at + timedelta(seconds=60)) == "ready"
+    assert await _read(repo, leg, refreshed_at + timedelta(seconds=30)) == "ready"
     async with repo.session() as session:
         versions = await session.scalar(
             select(func.count(Setting.id)).where(Setting.key == _key(leg.journal_id))
@@ -229,6 +234,110 @@ async def test_verified_fees_are_kept_while_the_account_is_read_again(
         VenueObservation(command_id=leg.command_id, checked_at=NOW, verdict="open-order"),
     )
     assert await _read(repo, leg, refreshed_at) == "open-order"
+
+
+async def test_each_refresh_makes_one_round_of_reads(repo: SQLAlchemyRepository) -> None:
+    """Leave the connection to other readers after one leg, whatever else is due.
+
+    Given: A filled buy without evidence, and a second scope of the same wallet
+        that waits for its account read before it may buy.
+    When: The executor looks for due evidence three times in the same moment.
+    Then: It proves the exit's fees first, answers the buy next, and then has
+        nothing to ask.
+    """
+    leg = await _filled_buy(repo)
+    await _forget_buy_probe(repo)
+    prefix = _buy_prefix(WALLET, EXCHANGE, (leg.revision.public_id, leg.revision.timestamp))
+    probe = BuyVenueProbe(instrument="ETH-EUR", checked_at=NOW, verdict="requested")
+    clock = {"session_id": str(uuid7()), "sequence_id": 1, "timestamp": NOW}
+    key = _buy_key(prefix, "ETH-EUR")
+    await persist(repo, Setting(key=key, value=probe.model_dump_json(), category="risk", **clock))
+    client = _client()
+    asked = [await refresh_venue_evidence(repo, client, leg.revision, NOW)]
+    client.verify_oneshot_quote_fees.assert_awaited_once()
+    client.read_wallet_open_orders.assert_not_awaited()
+    asked += [await refresh_venue_evidence(repo, client, leg.revision, NOW) for _ in range(2)]
+    client.verify_oneshot_quote_fees.assert_awaited_once()
+    client.read_wallet_open_orders.assert_awaited_once()
+    assert asked == [True, True, False]
+
+
+async def test_leg_without_evidence_goes_before_one_that_is_due_again(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Serve the leg that has waited longest, so none is left out.
+
+    Given: Two legs that need private evidence, and the first one was read before.
+    When: The executor makes one round of reads.
+    Then: The round belongs to the leg that was never read.
+    """
+    leg = await _filled_buy(repo)
+    read = VenueObservation(command_id="read", checked_at=_PROVEN_AT, verdict="waiting")
+    targets = [
+        (venue._VenueTarget(leg.journal_id, name, name, INSTRUMENT, QUANTITY), seen)
+        for name, seen in (("read", read), ("unread", None))
+    ]
+    monkeypatch.setattr(venue, "_venue_work", AsyncMock(return_value=targets))
+    client = _client()
+    assert await refresh_venue_evidence(repo, client, leg.revision, NOW)
+    client.verify_oneshot_quote_fees.assert_awaited_once_with("unread", INSTRUMENT, QUANTITY)
+
+
+@pytest.mark.parametrize("asked", [True, False], ids=["round-of-reads", "nothing-due"])
+async def test_loss_guard_gets_its_sample_between_two_rounds(
+    monkeypatch: pytest.MonkeyPatch, asked: bool
+) -> None:
+    """Hold the next round back until the loss guard has read the account.
+
+    Given: An executor that looks for due evidence, and a loss guard that stores
+        a valid sample at every third look.
+    When: Every look finds something to ask Kraken, or none does.
+    Then: One sample lies between two rounds, but looks without a round go on
+        at once.
+    """
+    monkeypatch.setattr(venue, "_LOOP_PAUSE", 0.0)
+    events: list[str] = []
+    looks = iter(range(9))
+
+    async def refresh() -> bool:
+        """Note one look for due evidence."""
+        events.append("look")
+        return asked
+
+    def running() -> bool:
+        """Let the loss guard finish a sample after every third pass of the loop."""
+        look = next(looks, None)
+        if look is not None and look % 3 == 2:
+            events.append("sample")
+        return look is not None
+
+    await keep_venue_evidence(refresh, lambda: events.count("sample"), running)
+    looked = ["look", "sample", "look"] if asked else ["look", "look", "sample", "look"]
+    assert events[: len(looked)] == looked
+    assert events.count("look") == (4 if asked else 9)
+
+
+async def test_loss_guard_that_cannot_read_does_not_hold_the_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Go on with the evidence when no loss sample comes at all.
+
+    Given: A loss guard that never stores a valid sample.
+    When: The executor waits for one after a round of reads.
+    Then: The next round starts once the longest wait is over, and not before.
+    """
+    monkeypatch.setattr(venue, "_LOOP_PAUSE", 0.001)
+    monkeypatch.setattr(venue, "_GUARD_TURN_LIMIT", 0.05)
+    clock = asyncio.get_running_loop().time
+    rounds: list[float] = []
+
+    async def refresh() -> bool:
+        """Note when a round of reads starts."""
+        rounds.append(clock())
+        return True
+
+    await keep_venue_evidence(refresh, lambda: 0, lambda: len(rounds) < 2)
+    assert rounds[1] - rounds[0] >= 0.05
 
 
 async def test_completed_leg_still_listed_as_open_does_not_block(
@@ -494,7 +603,7 @@ async def test_transient_failure_keeps_ready_until_it_expires(
     Given: A filled buy with a READY exit observation.
     When: The next account read times out, loses its connection or meets the
         venue's rate limit.
-    Then: The earlier READY stands until a minute after its own read.
+    Then: The earlier READY stands until 30 seconds after its own read.
     """
     leg = await _filled_buy(repo)
     client = _client()
@@ -502,9 +611,8 @@ async def test_transient_failure_keeps_ready_until_it_expires(
     client.read_wallet_open_orders.side_effect = error
     await refresh_venue_evidence(repo, client, leg.revision, NOW)
     assert client.read_wallet_open_orders.await_count == 2
-    assert await _read(repo, leg) == "ready"
-    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=60)) == "ready"
-    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=61)) == "waiting"
+    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=30)) == "ready"
+    assert await _read(repo, leg, _PROVEN_AT + timedelta(seconds=31)) == "waiting"
 
 
 async def test_unbound_order_or_credential_never_reaches_private_client(
@@ -542,8 +650,8 @@ async def test_sell_claim_keeps_buy_evidence_current_until_admission(
     Then: The first refresh checks the buy, and the second waits for a filled sell.
     """
     leg = await _filled_buy(repo)
-    await record_venue_observation(repo, leg.command_id, "ready", _PROVEN_AT)
     now = NOW + timedelta(seconds=6)
+    await record_venue_observation(repo, leg.command_id, "ready", now - timedelta(seconds=30))
     monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: now)
     claimed = await advance_oneshot(repo, request(Poll(now=now)))
     assert claimed.envelope is not None and claimed.phase == "sell_sent"

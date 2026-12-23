@@ -42,20 +42,25 @@ from snapper.data.repository import oneshot_open_orders
 from snapper.data.repository import oneshot_recent_buy_probes
 from snapper.data.repository import upsert_scd2
 
-_MAX_AGE = timedelta(seconds=60)
+_MAX_AGE = timedelta(seconds=30)
 """Longest age of a clean account read, counted from before its first request.
 
-It covers one repeat that is due after ``_REFRESH_AGE`` and takes all of
-``_ACCOUNT_READ_LIMIT``, so a slow connection alone never expires the proof.
-The executor reads the whole account again before it sends the order.
-"""
-_REFRESH_AGE = timedelta(seconds=30)
-"""Time between the starts of two clean account reads.
-
-The loss sampler needs the same connection for most of every 20 seconds.
+It outlasts the slowest read, ``_ACCOUNT_READ_LIMIT``, by a few polls of the
+strategy. Another order or a margin position that appears on the account in
+this time does not stop the leg, because the wallet check before the send only
+covers the caps, the holding and the financing of the pair. The read that
+completes the run finds whatever is still open.
 """
 _RETRY_AGE = timedelta(seconds=5)
-"""Pause after a read that proved nothing."""
+"""Shortest time between the starts of two reads when the first proved nothing."""
+_LOOP_PAUSE = 1.0
+"""Seconds between two looks for evidence that is due."""
+_GUARD_TURN_LIMIT = 60.0
+"""Longest wait for a loss sample after a round of private reads, in seconds.
+
+The loss guard tries every 20 seconds for up to 15, so a failed attempt or two
+still fit. A guard that can't read the account at all must not hold the exit.
+"""
 _ACCOUNT_READ_LIMIT = 25.0
 _FEE_READ_LIMIT = 35.0
 """Seconds for two account or three fee requests.
@@ -66,6 +71,7 @@ first and take turns with this one.
 """
 VENUE_INCIDENTS = frozenset({"open-order", "fee-asset", "margin"})
 _INCIDENTS = VENUE_INCIDENTS
+_NEVER: Final = datetime.min.replace(tzinfo=UTC)
 _ACCOUNT_SCOPE: Final = "account-v1"
 AccountVerdict = Literal["ready", "open-order", "margin"]
 VenueVerdict = Literal["ready", "waiting", "open-order", "fee-asset", "margin"]
@@ -264,13 +270,13 @@ async def require_buy_venue_read(
     return False
 
 
-async def _refresh_buy_probes(
+async def _refresh_buy_probe(
     repository: SQLAlchemyRepository,
     client: OneShotVenue,
     revision: CredentialVersion,
     now: datetime,
-) -> None:
-    """Service recent BUY probes outside the strategy's write transaction."""
+) -> bool:
+    """Service one recent BUY probe outside the strategy's write transaction, if any waits."""
     prefix = _buy_prefix(
         revision.wallet_public_id, revision.exchange, (revision.public_id, revision.timestamp)
     )
@@ -284,7 +290,8 @@ async def _refresh_buy_probes(
             and timedelta(0) <= now - probe.checked_at <= _MAX_AGE
         ):
             await _observe_buy_probe(repository, client, row, probe, now)
-            break
+            return True
+    return False
 
 
 async def _observe_buy_probe(
@@ -576,7 +583,7 @@ def _read_is_due(previous: VenueObservation | None, now: datetime) -> bool:
         return True
     if previous.verdict in _INCIDENTS:
         return False
-    return now - previous.checked_at >= (_REFRESH_AGE if _is_proven(previous) else _RETRY_AGE)
+    return now - previous.checked_at >= (_MAX_AGE if _is_proven(previous) else _RETRY_AGE)
 
 
 async def refresh_venue_evidence(
@@ -584,16 +591,51 @@ async def refresh_venue_evidence(
     client: OneShotVenue,
     revision: CredentialVersion,
     now: datetime,
-) -> None:
-    """Refresh active exits first, then service pending BUY probes.
+) -> bool:
+    """Make at most one round of private reads, for an active exit before a BUY probe.
 
     Args:
         repository: Repository for journals, commands, and venue evidence.
         client: Executor's authenticated private venue client.
         revision: Credential revision loaded by this client.
         now: Time captured before the private observation cycle.
+
+    Returns:
+        Whether something was due, so that Kraken was asked.
     """
-    for target, previous in await _venue_work(repository, revision, now):
-        if _read_is_due(previous, now):
-            await _prove_leg(repository, client, target, previous, now)
-    await _refresh_buy_probes(repository, client, revision, now)
+    due = [
+        (target, previous)
+        for target, previous in await _venue_work(repository, revision, now)
+        if _read_is_due(previous, now)
+    ]
+    if not due:
+        return await _refresh_buy_probe(repository, client, revision, now)
+    longest_unread = min(due, key=lambda leg: leg[1].checked_at if leg[1] else _NEVER)
+    await _prove_leg(repository, client, *longest_unread, now)
+    return True
+
+
+async def keep_venue_evidence(
+    refresh: Callable[[], Awaitable[bool]],
+    valid_samples: Callable[[], int],
+    running: Callable[[], bool],
+) -> None:
+    """Refresh the evidence until the executor stops, and let the loss guard read in between.
+
+    Both need the only private connection, and the guard stands back while any
+    other read waits. Rounds in a row would cost it every sample, and without
+    one for two minutes the wallet takes no new exposure. So the next round
+    starts after the guard has stored a valid sample, or after
+    ``_GUARD_TURN_LIMIT`` seconds.
+
+    Args:
+        refresh: One look for due evidence that says whether it asked Kraken.
+        valid_samples: How many valid samples the loss guard has stored so far.
+        running: Whether the executor still runs.
+    """
+    clock = asyncio.get_running_loop().time
+    seen, latest = valid_samples(), clock()
+    while running():
+        if (valid_samples() != seen or clock() >= latest) and await refresh():
+            seen, latest = valid_samples(), clock() + _GUARD_TURN_LIMIT
+        await asyncio.sleep(_LOOP_PAUSE)
