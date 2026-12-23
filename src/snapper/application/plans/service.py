@@ -25,6 +25,9 @@ import zmq
 import zmq.asyncio
 from loguru import logger
 
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StopState
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.evaluator import PlanEvaluator
 from snapper.application.plans.manual_once import ManualOnceEvaluator
@@ -52,6 +55,7 @@ from snapper.application.trade.cancel_target import CancelTargetIdentityReader
 from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.cancel_target import target_end_time
+from snapper.application.trade.caps_enforcer import USER_LIMIT_REFUSAL_CODES
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
@@ -65,8 +69,10 @@ from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -132,6 +138,29 @@ _HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
 _HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
 _HALT_HEARTBEAT_COMPONENT = "strategy.plan_executor"
 _HALT_WARNING_BURST_FRAMES = 3
+_LIVE_STOP_LIMIT_CODES: frozenset[str] = USER_LIMIT_REFUSAL_CODES | {
+    LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
+    LIVE_WALLET_EXPOSURE_CAP_EXCEEDED,
+}
+"""Limits that keep a live stop armed, besides :data:`EXIT_RETRYABLE_CODES`.
+
+The close can pass later: a person changes a limit, a price returns, or a new
+account reading covers it. The EUR cap per order also refuses while no current price
+is known. The wallet cap refuses only a close that the wallet's position doesn't
+cover. Other refusals mean that the close no longer fits the position. Then the plan
+ends, and the wallet's owners are told.
+"""
+_STOP_NOTICE_CODES: frozenset[str] = _LIVE_STOP_LIMIT_CODES | {LIVE_CAP_REDUCTION_UNPROVEN}
+"""Refusals of a live stop that the wallet's owners hear about at once.
+
+A limit refuses the close, and nothing proves that it may pass.
+"""
+_STOP_NOTICE_INTERVAL = timedelta(minutes=16)
+"""Time between two notices that the same refusal goes on.
+
+It is a little longer than the spacing of the alerts, so that no repeated notice is
+dropped there.
+"""
 
 
 @dataclass(slots=True)
@@ -227,6 +256,7 @@ class PlanExecutorService(RegisterableProcess):
         self._caps_enforcer = caps_enforcer
         self._decision_outbox_task: asyncio.Task[None] | None = None
         self._halt_retry_state: dict[str, _HaltRetryState] = {}
+        self._stop_notices: dict[str, dict[str, datetime]] = {}
         self._halt_heartbeat_sequence = 0
         self._halt_alert_active = False
 
@@ -1033,6 +1063,7 @@ class PlanExecutorService(RegisterableProcess):
             round_to_lot=True,
             leverage=row.get("leverage"),
             reduce_only=row.get("reduce_only", False),
+            is_protective_close=command_type != "cancel" and self._is_protective_plan(plan),
         )
         guard = (
             self._caps_enforcer.guard
@@ -1395,6 +1426,7 @@ class PlanExecutorService(RegisterableProcess):
             error_text,
         )
         self._unregister_plan(public_id)
+        await self._report_lost_stop(row, refusal.error_code)
         now = datetime.now(UTC)
         try:
             await self.repository.update_execution_plan_status(
@@ -1552,6 +1584,7 @@ class PlanExecutorService(RegisterableProcess):
         self._last_checkpoint_signatures.pop(public_id, None)
         self._plan_locks.pop(public_id, None)
         self._halt_retry_state.pop(public_id, None)
+        self._stop_notices.pop(public_id, None)
         self._registered_route_bindings.pop(public_id, None)
         registered_key = self._registered_symbol_keys.pop(public_id, None)
         if registered_key is not None:
@@ -1638,9 +1671,84 @@ class PlanExecutorService(RegisterableProcess):
         return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
 
     @staticmethod
-    def _is_retryable_halt_refusal(exc: Exception) -> bool:
-        """Return whether later evidence can clear the refusal of a protective close."""
-        return isinstance(exc, CapsViolationError) and exc.cap_type in EXIT_RETRYABLE_CODES
+    def _is_retryable_refusal(plan: ExecutionPlanRow, exc: Exception) -> bool:
+        """Return whether a refused protective close waits instead of ending its plan.
+
+        Later evidence can clear the retryable codes. A limit can free up or be
+        changed, and a live position must not lose its stop until then. A paper
+        position risks nothing, so its plan still ends and nobody is alerted.
+
+        Args:
+            plan: Protective plan whose close was refused.
+            exc: What the dispatch raised.
+
+        Returns:
+            True when the plan stays armed, tries again and alerts.
+        """
+        if not isinstance(exc, CapsViolationError):
+            return False
+        return exc.cap_type in EXIT_RETRYABLE_CODES or (
+            plan["mode"] == ExecutionModeEnum.LIVE and exc.cap_type in _LIVE_STOP_LIMIT_CODES
+        )
+
+    @staticmethod
+    def _failure_code(exc: Exception) -> str:
+        """Return a short code for an alert, never an error text with database details."""
+        return exc.cap_type if isinstance(exc, CapsViolationError) else type(exc).__name__
+
+    async def _report_lost_stop(self, plan: ExecutionPlanRow, reason: str) -> None:
+        """Tell the owners that a live stop ended before its close was stored.
+
+        A plan whose end couldn't be stored stays registered and tries again, so
+        it isn't lost yet.
+
+        Args:
+            plan: Plan that ended as failed.
+            reason: Short code without database details.
+        """
+        if plan["public_id"] not in self.plans:
+            await self._report_stop(plan, reason, "ended")
+
+    async def _report_stop(self, plan: ExecutionPlanRow, reason: str, state: StopState) -> None:
+        """Ask the notify service to tell the owners that a live stop didn't close.
+
+        No order exists that could cause an alert. The send never waits, and a
+        failed report never reaches the dispatch path.
+
+        Args:
+            plan: Plan whose close was refused.
+            reason: Short code without database details.
+            state: Whether the plan tries again or is over.
+        """
+        if (
+            self._publisher is None
+            or plan["mode"] != ExecutionModeEnum.LIVE
+            or not self._is_protective_plan(plan)
+        ):
+            return
+        try:
+            page = StrategyCloseRefusedPage(
+                sequence_id=self.tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=self.tracker.session_id,
+                strategy_name=plan["plan_type"],
+                wallet_public_id=plan["wallet_public_id"] or "",
+                exchange=plan["exchange"],
+                instrument=str(
+                    plan["params"].get("native_instrument") or plan["instrument_public_id"]
+                ),
+                reason=reason,
+                stop=state,
+                plan_public_id=plan["public_id"],
+            )
+            await self._publisher.send_multipart(
+                topic=STRATEGY_CLOSE_REFUSED_TOPIC,
+                payload=page.publish_to(STRATEGY_CLOSE_REFUSED_TOPIC),
+                flags=zmq.NOBLOCK,
+            )
+        except Exception as exc:
+            logger.warning("Could not report a refused stop: {}", type(exc).__name__)
 
     def _build_dispatch_row(
         self,
@@ -1761,6 +1869,28 @@ class PlanExecutorService(RegisterableProcess):
             now,
         )
 
+    async def _report_waiting_stop(self, plan_public_id: str, code: str, now: datetime) -> None:
+        """Tell the owners when a limit starts to refuse a stop, and while that goes on.
+
+        Waiting for the usual minute isn't enough: the price can cross the stop for a
+        few seconds at a time, and a limit doesn't go away by itself. The time of the
+        last notice survives a price that recovers. So a price that swings around the
+        stop doesn't send a notice with every crossing.
+
+        Args:
+            plan_public_id: Protective plan whose close was refused.
+            code: Refusal.
+            now: Time of the attempt.
+        """
+        plan = self.plans.get(plan_public_id)
+        if plan is None or code not in _STOP_NOTICE_CODES:
+            return
+        notices = self._stop_notices.setdefault(plan_public_id, {})
+        last = notices.get(code)
+        if last is None or now - last >= _STOP_NOTICE_INTERVAL:
+            notices[code] = now
+            await self._report_stop(plan, code, "waiting")
+
     async def _record_retryable_halt_block(
         self,
         plan_public_id: str,
@@ -1768,6 +1898,7 @@ class PlanExecutorService(RegisterableProcess):
         now: datetime,
     ) -> None:
         """Record backoff and alert when a protective plan hits a retryable refusal."""
+        await self._report_waiting_stop(plan_public_id, code, now)
         existing = self._halt_retry_state.get(plan_public_id)
         if existing is None:
             state = _HaltRetryState(
@@ -1934,7 +2065,7 @@ class PlanExecutorService(RegisterableProcess):
                     emitted_command_public_id=client_order_id,
                 )
         except Exception as exc:
-            if not child_ids and is_protective and self._is_retryable_halt_refusal(exc):
+            if not child_ids and is_protective and self._is_retryable_refusal(plan, exc):
                 await self._record_retryable_halt_block(
                     plan_public_id, cast(CapsViolationError, exc).cap_type, now
                 )
@@ -1947,6 +2078,7 @@ class PlanExecutorService(RegisterableProcess):
                     ExecutionPlanStatusEnum.FAILED,
                     f"Command insert failed: {exc}",
                 )
+                await self._report_lost_stop(plan, self._failure_code(exc))
             return
         if child_ids and not is_protective:
             await self._record_emitted_children(plan, child_ids, datetime.now(UTC))
@@ -2075,6 +2207,7 @@ class PlanExecutorService(RegisterableProcess):
             ExecutionPlanStatusEnum.FAILED,
             f"Capability revoked: {missing_caps}",
         )
+        await self._report_lost_stop(plan, "capability_revoked")
         return True
 
     async def _cancel_dispatch_for_closed_cycle(

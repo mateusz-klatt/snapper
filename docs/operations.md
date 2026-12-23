@@ -2072,9 +2072,51 @@ for other orders on the same side. An oversized order keeps the cap on its
 full quantity. Missing, stale or slow evidence never lets an order through.
 While the opt-in is on or cannot be read, a possible reduction without a
 complete proof is refused with `live_cap_reduction_unproven`, and system
-reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off,
+the cap's own refusal is final, except for the close of a live stop (see below). The
 [reduction proof](#orders-while-the-latch-is-set) applies even when the latch
 is released.
+
+A stop or trailing stop that a person or a delegate created also counts
+against that user's own limits when it fires: `max_order_quantity_per_instrument`,
+`max_open_orders` and `max_daily_notional_usd`. With the opt-in on, its close may
+exceed them, too, but only with the same proof. An order that the user or delegate
+places directly always keeps their limits. Two consequences of the opt-in:
+
+- A delegate can create a stop that fires at once. So a delegate can close a whole
+    position, whatever their limits say. They can't add exposure that way.
+- If the USD price is missing, the exempted close is stored without a value. With a
+    daily limit, that user's later orders are then refused for 24 hours with
+    `prior_notional_unpriced`, also a close by hand. Remove the daily limit for that
+    time if they have to trade.
+
+Without the opt-in or the proof, the plan of a live stop stays armed. It tries again
+after at most 30 seconds, for as long as new prices arrive and they are beyond the
+stop. The EUR cap per order and the wallet exposure cap keep a live stop armed in the
+same way. The wallet's owners get a safety-critical alert ("Stop waiting") at the
+first refusal, and about every 16 minutes while the refusals go on. Each plan alerts
+on its own. The alert names the reason:
+
+| Reason | What it means for a stop | What helps |
+|---|---|---|
+| `max_order_quantity_per_instrument`, `max_open_orders`, `max_daily_notional_usd` | A limit of the user who created the stop | Raise the limit |
+| `price_unavailable`, `prior_notional_unpriced` | That user's daily limit can't be checked without a USD price | A current price, or no daily limit |
+| `live_caps_row_required` | That user has no limits at all, which live orders need | Set the limits |
+| `live_order_notional_cap_exceeded` | The close is worth more than the EUR cap per order. The code is the same when there is no current price or no lot size, or when the quantity is less than one lot | Raise the cap. Less than one lot never passes, so cancel such a stop |
+| `live_wallet_exposure_cap_exceeded` | The wallet's position doesn't cover the whole close, for example after a sale by hand or because another exit claims it | Check the position, then set a new stop for what is left |
+| `live_cap_reduction_unproven` | The opt-in is on, but nothing proves yet that the close only reduces | Usually the next account reading |
+
+If the price stays beyond the stop for a minute, users with `read:system_status` also
+get an `exit_unsettled` alert, repeated every 15 minutes.
+
+Any other final refusal ends the plan of a live stop as `failed`, for example when
+the close is larger than the position, when the market can't be routed any more,
+when the venue took a capability away or when the close can't be stored. Nothing
+closes the position then, so the wallet's owners get a safety-critical alert at once
+("Stop ended"), one for each plan. Check the position, then set a new stop or close it
+by hand.
+
+The plan of a paper stop ends as `failed` in all these cases and nobody is alerted.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and

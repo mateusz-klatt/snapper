@@ -1,8 +1,9 @@
-"""Alert for a live strategy close that was refused before an order existed.
+"""Alert for a live close that was refused before an order existed.
 
-The coordinator can refuse a signal while it routes, sizes or admits it. No
-order is stored then, so there is no ``rejected`` event. It publishes this
-internal notice instead.
+The coordinator can refuse a signal while it routes, sizes or admits it, and a
+bracket or trailing-stop plan can end before its close is stored. There is no
+order then, so there is no ``rejected`` event. This internal notice is published
+instead.
 """
 
 from datetime import datetime
@@ -15,6 +16,7 @@ from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.rejection_audience import RefusedReduction
 from snapper.application.notify.rules.rejection_audience import resolve_reduction_audience
+from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -28,11 +30,15 @@ _TEMPORARY_REASONS: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {CLOSE_N
 """Refusals that a later attempt may overcome."""
 
 
+StopState = Literal["waiting", "ended"]
+"""What became of a stop whose close was refused."""
+
+
 class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"]]):
-    """Internal notice of a live close that the coordinator refused.
+    """Internal notice of a live close that was refused.
 
     Attributes:
-        strategy_name: Strategy that asked for the close.
+        strategy_name: Strategy or type of plan that asked for the close.
         wallet_public_id: Wallet that holds the position.
         exchange: Execution venue.
         instrument: Instrument symbol.
@@ -40,6 +46,10 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
         paired_leg: Set when the close compensates one leg of a broken pair:
             ``waiting`` while it is retried, ``manual`` once only an operator
             can close it.
+        stop: Set when the close belongs to a bracket or trailing-stop plan:
+            ``waiting`` while a limit refuses it and the plan tries again,
+            ``ended`` once the plan is over and nothing closes the position.
+        plan_public_id: That plan, or an empty string.
     """
 
     type: Literal["strategy_close_refused"] = "strategy_close_refused"
@@ -49,6 +59,8 @@ class StrategyCloseRefusedPage(StrictDataSchema[Literal["strategy_close_refused"
     instrument: str
     reason: str
     paired_leg: Literal["waiting", "manual"] | None = None
+    stop: StopState | None = None
+    plan_public_id: str = ""
 
 
 def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
@@ -56,6 +68,21 @@ def _is_temporary(page: StrategyCloseRefusedPage) -> bool:
     if page.paired_leg is not None:
         return page.paired_leg == "waiting"
     return page.reason in _TEMPORARY_REASONS
+
+
+def _stop_body(page: StrategyCloseRefusedPage, place: str) -> str:
+    """Say which kind of stop didn't close, why, and what the owner can do."""
+    plan = f"The {page.strategy_name.replace('_', ' ')} plan for {place}"
+    if page.stop == "waiting":
+        return (
+            f"{plan} can't close the position yet: {page.reason}. "
+            "Snapper tries again while the price is beyond the stop. "
+            "Check the position and the limits, or close it by hand."
+        )
+    return (
+        f"{plan} has ended without closing the position: {page.reason}. "
+        "Check the position, then set a new stop or close it by hand."
+    )
 
 
 def _body(page: StrategyCloseRefusedPage) -> str:
@@ -71,6 +98,8 @@ def _body(page: StrategyCloseRefusedPage) -> str:
             f"{page.strategy_name} stopped trying to close one leg of a broken pair, {place}: "
             f"{page.reason}. The leg is open and unhedged. An operator must close it."
         )
+    if page.stop is not None:
+        return _stop_body(page, place)
     return (
         f"{page.strategy_name} could not close {place}: "
         f"{page.reason}. The position may still be open."
@@ -78,11 +107,12 @@ def _body(page: StrategyCloseRefusedPage) -> str:
 
 
 class StrategyCloseRefusedRule(AlertRule):
-    """Tell the wallet's owners that a strategy could not close a live position.
+    """Tell the wallet's owners that a live position could not be closed.
 
     A final refusal shares the recipients and the 15-minute spacing with a
     close that the executor refused, so one stuck position does not page twice.
-    A refusal that may still be retried is spaced on its own.
+    A refusal that may still be retried is spaced on its own. A stop that waits
+    or ended is spaced for each plan, so one stop never hides another one.
     """
 
     alert_type = "order_rejected"
@@ -122,10 +152,15 @@ class StrategyCloseRefusedRule(AlertRule):
                 page.instrument,
                 temporary=_is_temporary(page),
                 paired=page.paired_leg is not None,
+                stop=page.stop,
+                plan_public_id=page.plan_public_id,
             ),
             repo,
             now,
         )
+        details: JsonObject = {"reason": page.reason, "body_suppressed": False}
+        if page.plan_public_id:
+            details["plan_public_id"] = page.plan_public_id
         return [
             AlertEventInsertRow(
                 user_public_id=user,
@@ -134,9 +169,9 @@ class StrategyCloseRefusedRule(AlertRule):
                 alert_type=self.alert_type,
                 priority=self.priority,
                 is_safety_critical=self.is_safety_critical,
-                title="Strategy close refused",
+                title="Strategy close refused" if page.stop is None else f"Stop {page.stop}",
                 body=_body(page),
-                payload={"reason": page.reason, "body_suppressed": False},
+                payload=details,
                 dedup_key=audience.dedup_key,
                 thread_key=f"{self.thread_key_prefix}.{page.wallet_public_id}",
                 source_topic=topic,
