@@ -125,7 +125,6 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
-from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_SUBMIT_REFUSAL_CODES
@@ -1017,8 +1016,7 @@ class PendingOrderState:
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
-        held_because: Code of the refusal that first held a possible reduction back.
-            A contested exit replaces it, because it says best what to wait for.
+        held_because: Code of the refusal that last held a possible reduction back.
         cancel_reported_filled: Active cancel-fill floor holding a confirmed
             cancel until local bookings catch up (set to
             ``cancel_proven_filled`` once a venue-proven final total exists, or
@@ -3848,8 +3846,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return False
         pending.live_halt_deferrals += 1
-        if pending.held_because is None or reason == LIVE_WALLET_EXIT_CONTESTED:
-            pending.held_because = reason
+        pending.held_because = reason
         task = asyncio.create_task(self._retry_deferred_reduction(order, pending))
         self._live_halt_retry_tasks.add(task)
         task.add_done_callback(self._live_halt_retry_tasks.discard)

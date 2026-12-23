@@ -65,9 +65,12 @@ A held wallet fence can use up a pass. The orders behind it wait for the next on
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
 _NOT_SENT_BECAUSE = {
     LIVE_WALLET_EXIT_CONTESTED: (
-        "an earlier order still reserves this quantity. Try again in a few minutes"
+        "an earlier order for this quantity is not settled yet."
+        " Check whether it was filled before you try again"
     ),
-    LIVE_WALLET_EXPOSURE_UNVERIFIABLE: "the account could not be read in time. Try again",
+    LIVE_WALLET_EXPOSURE_UNVERIFIABLE: (
+        f"Snapper could not verify the account ({LIVE_WALLET_EXPOSURE_UNVERIFIABLE})"
+    ),
 }
 
 _UNSENT_PAGE_AFTER_S = 600.0

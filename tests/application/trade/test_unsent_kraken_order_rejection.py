@@ -715,22 +715,21 @@ async def test_held_exit_ends_when_its_frame_expires(
     [
         (
             [LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
-            "the account could not be read in time. Try again",
+            "Snapper could not verify the account (live_wallet_exposure_unverifiable)",
         ),
         (
-            [
-                LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
-                LIVE_WALLET_EXIT_CONTESTED,
-                LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
-            ],
-            "an earlier order still reserves this quantity. Try again in a few minutes",
+            [LIVE_WALLET_EXPOSURE_UNVERIFIABLE, LIVE_WALLET_EXIT_CONTESTED],
+            (
+                "an earlier order for this quantity is not settled yet."
+                " Check whether it was filled before you try again"
+            ),
         ),
         (
-            [LIVE_HALT_STATE_UNAVAILABLE, LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
+            [LIVE_WALLET_EXIT_CONTESTED, LIVE_HALT_STATE_UNAVAILABLE],
             LIVE_HALT_STATE_UNAVAILABLE,
         ),
     ],
-    ids=["account-not-read", "still-reserved", "code-without-a-text"],
+    ids=["account-not-verified", "earlier-order-not-settled", "code-without-a-text"],
 )
 async def test_rejection_of_a_held_exit_says_why(
     outage: _Outage, monkeypatch: pytest.MonkeyPatch, codes: list[str], cause: str
@@ -739,8 +738,8 @@ async def test_rejection_of_a_held_exit_says_why(
 
     Given: A covered sell that the executor held back for one or more reasons.
     When: Its frame expires before it could be sent.
-    Then: The published and the stored rejection name the cause. A reservation of an
-        earlier order wins over the others, because the owner has to wait for its end.
+    Then: The published and the stored rejection name the last cause, because that one
+        kept the order back until it was too old.
     """
     request, pending = await _expired_exit(outage, monkeypatch)
     pending.live_halt_deferrals = 0

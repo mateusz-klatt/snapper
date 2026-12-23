@@ -1047,8 +1047,10 @@ Kraken order without that marker never left. The executor closes its
 reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
 was never sent to Kraken`. If the executor held a closing order before, the line
-also says why, for example `an earlier order still reserves this quantity. Try
-again in a few minutes`. The alert carries the same text.
+also says what held it last, for example `an earlier order for this quantity is
+not settled yet. Check whether it was filled before you try again`. The alert
+carries the same text. A restart forgets the cause, and then only the first
+sentence is left.
 
 Two kinds of unsent orders end differently:
 
