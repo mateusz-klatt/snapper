@@ -59,6 +59,8 @@ class RefusedReduction:
             window of its own, so it never hides a final one.
         paired: Whether the position is one leg of a broken pair. Its alerts
             have windows of their own, so a rejected order never hides them.
+        stop_ended: Whether the stop of the position ended. This has a window of
+            its own, too, because an earlier alert didn't say that the stop is gone.
     """
 
     wallet_public_id: str
@@ -66,6 +68,7 @@ class RefusedReduction:
     instrument: str
     temporary: bool = False
     paired: bool = False
+    stop_ended: bool = False
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -116,10 +119,12 @@ async def resolve_reduction_audience(
 
     Returns:
         The wallet's owners, or the system observers when it has none, without
-        users who got an alert of the same kind, temporary or final, about
-        this position in the last 15 minutes.
+        users who got an alert of the same kind (temporary, final or the end of
+        a stop) about this position in the last 15 minutes.
     """
     kind = "temporary" if position.temporary else "final"
+    if position.stop_ended:
+        kind = "stop_ended"
     key = ".".join(
         (
             REFUSED_REDUCTION_KEY_PREFIX,

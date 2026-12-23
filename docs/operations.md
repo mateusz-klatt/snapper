@@ -2038,7 +2038,8 @@ for other orders on the same side. An oversized order keeps the cap on its
 full quantity. Missing, stale or slow evidence never lets an order through.
 While the opt-in is on or cannot be read, a possible reduction without a
 complete proof is refused with `live_cap_reduction_unproven`, and system
-reductions retry it. This code never counts as evidence of a stop. With the opt-in off, the cap's own refusal is final. The
+reductions retry it. This code never counts as evidence of a stop. With the opt-in off,
+the cap's own refusal is final, except for the close of a live stop (see below). The
 [reduction proof](#orders-while-the-latch-is-set) applies even when the latch
 is released.
 
@@ -2053,9 +2054,17 @@ Without the opt-in or the proof, the plan of a live stop stays armed and tries a
 after at most 30 seconds, for as long as the price is beyond the stop. After one
 minute it causes an `exit_unsettled` alert that names the limit, repeated every
 15 minutes. The same happens when the limits can't be checked because a price is
-missing, or when the user has no limits at all, which live orders need. To let the
-stop close, give the user more room, or close the position by hand. The plan of a
-paper stop ends as `failed` and nobody is alerted.
+missing, or when the user has no limits at all, which live orders need. The EUR cap
+per order and the wallet exposure cap keep a live stop armed in the same way. The EUR
+cap also refuses while no current price is known. To let the stop close, raise the
+limit or turn the opt-in on, or close the position by hand. The plan of a paper stop
+ends as `failed` and nobody is alerted.
+
+Any other final refusal ends the plan of a live stop as `failed`, for example when
+the close is larger than the position, when the market can't be routed any more or
+when the venue took a capability away. Nothing closes the position then, so the
+wallet's owners get a safety-critical alert at once ("Stop ended"). Check the
+position, then set a new stop or close it by hand.
 
 Each exemption adds a `live-cap-exemption` control audit row with reason
 code `live_cap_exempt_reduction` and the cap it passed. Kraken cash sells and

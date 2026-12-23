@@ -25,6 +25,8 @@ import zmq
 import zmq.asyncio
 from loguru import logger
 
+from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
+from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.plans.bracket import BracketEvaluator
 from snapper.application.plans.evaluator import PlanEvaluator
 from snapper.application.plans.manual_once import ManualOnceEvaluator
@@ -68,6 +70,7 @@ from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -133,6 +136,17 @@ _HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
 _HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
 _HALT_HEARTBEAT_COMPONENT = "strategy.plan_executor"
 _HALT_WARNING_BURST_FRAMES = 3
+_LIVE_STOP_LIMIT_CODES: frozenset[str] = USER_LIMIT_REFUSAL_CODES | {
+    LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
+    LIVE_WALLET_EXPOSURE_CAP_EXCEEDED,
+}
+"""Limits that keep a live stop armed, besides :data:`EXIT_RETRYABLE_CODES`.
+
+They only say how large an order may be, so closing the position stays right. The
+EUR cap per order also refuses while no current price is known. Other refusals
+mean that the close no longer fits the position. Then the plan ends, and the
+wallet's owners are told.
+"""
 
 
 @dataclass(slots=True)
@@ -1397,6 +1411,7 @@ class PlanExecutorService(RegisterableProcess):
             error_text,
         )
         self._unregister_plan(public_id)
+        await self._report_lost_stop(row, refusal.error_code)
         now = datetime.now(UTC)
         try:
             await self.repository.update_execution_plan_status(
@@ -1643,10 +1658,9 @@ class PlanExecutorService(RegisterableProcess):
     def _is_retryable_refusal(plan: ExecutionPlanRow, exc: Exception) -> bool:
         """Return whether a refused protective close waits instead of ending its plan.
 
-        Later evidence can clear the retryable codes. The limits of the plan's
-        creator can free up or be changed, and a live position must not lose its
-        stop silently until then. A paper position risks nothing, so its plan
-        still ends and nobody is alerted.
+        Later evidence can clear the retryable codes. A limit can free up or be
+        changed, and a live position must not lose its stop until then. A paper
+        position risks nothing, so its plan still ends and nobody is alerted.
 
         Args:
             plan: Protective plan whose close was refused.
@@ -1658,8 +1672,54 @@ class PlanExecutorService(RegisterableProcess):
         if not isinstance(exc, CapsViolationError):
             return False
         return exc.cap_type in EXIT_RETRYABLE_CODES or (
-            plan["mode"] == ExecutionModeEnum.LIVE and exc.cap_type in USER_LIMIT_REFUSAL_CODES
+            plan["mode"] == ExecutionModeEnum.LIVE and exc.cap_type in _LIVE_STOP_LIMIT_CODES
         )
+
+    @staticmethod
+    def _failure_code(exc: Exception) -> str:
+        """Return a short code for an alert, never an error text with database details."""
+        return exc.cap_type if isinstance(exc, CapsViolationError) else type(exc).__name__
+
+    async def _report_lost_stop(self, plan: ExecutionPlanRow, reason: str) -> None:
+        """Ask the notify service to tell the owners that a live stop is gone.
+
+        The plan ended before its close was stored, so no order exists that could
+        cause an alert, and nothing closes the position any more. The send never
+        waits, and a failed report never reaches the dispatch path.
+
+        Args:
+            plan: Plan that ended as failed.
+            reason: Short code without database details.
+        """
+        if (
+            self._publisher is None
+            or plan["public_id"] in self.plans
+            or plan["mode"] != ExecutionModeEnum.LIVE
+            or not self._is_protective_plan(plan)
+        ):
+            return
+        try:
+            page = StrategyCloseRefusedPage(
+                sequence_id=self.tracker.next_sequence(STRATEGY_CLOSE_REFUSED_TOPIC),
+                public_id=str(uuid7()),
+                timestamp=datetime.now(UTC),
+                session_id=self.tracker.session_id,
+                strategy_name=plan["plan_type"],
+                wallet_public_id=plan["wallet_public_id"] or "",
+                exchange=plan["exchange"],
+                instrument=str(
+                    plan["params"].get("native_instrument") or plan["instrument_public_id"]
+                ),
+                reason=reason,
+                stop_ended=True,
+            )
+            await self._publisher.send_multipart(
+                topic=STRATEGY_CLOSE_REFUSED_TOPIC,
+                payload=page.publish_to(STRATEGY_CLOSE_REFUSED_TOPIC),
+                flags=zmq.NOBLOCK,
+            )
+        except Exception as exc:
+            logger.warning("Could not report a lost stop: {}", type(exc).__name__)
 
     def _build_dispatch_row(
         self,
@@ -1966,6 +2026,7 @@ class PlanExecutorService(RegisterableProcess):
                     ExecutionPlanStatusEnum.FAILED,
                     f"Command insert failed: {exc}",
                 )
+                await self._report_lost_stop(plan, self._failure_code(exc))
             return
         if child_ids and not is_protective:
             await self._record_emitted_children(plan, child_ids, datetime.now(UTC))
@@ -2094,6 +2155,7 @@ class PlanExecutorService(RegisterableProcess):
             ExecutionPlanStatusEnum.FAILED,
             f"Capability revoked: {missing_caps}",
         )
+        await self._report_lost_stop(plan, "capability_revoked")
         return True
 
     async def _cancel_dispatch_for_closed_cycle(
