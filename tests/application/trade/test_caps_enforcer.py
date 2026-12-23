@@ -43,6 +43,9 @@ from snapper.data.repository_types import UserRecentSubmitRow
 from snapper.data.repository_types import UserTradingCapsRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
+_CITED_REVIEW = "019be5fa-5fda-7000-8000-0000000000a3"
+"""ID of a review that a strategy cites. Only a UUID7 is looked up."""
+
 
 @pytest.mark.parametrize("evidence", [False, None])
 @pytest.mark.parametrize("price", [None, 100.0])
@@ -987,7 +990,7 @@ class TestGuardWithAiReviewAttribution:
         repo = MagicMock()
         repo.resolve_source_instrument_public_id = AsyncMock(side_effect=_echo_pid)
         repo.get_ai_review = AsyncMock(
-            return_value=_ai_review_row(review_public_id="rev-strat", dispatch_version=2)
+            return_value=_ai_review_row(review_public_id=_CITED_REVIEW, dispatch_version=2)
         )
         repo.get_user_trading_caps = AsyncMock(return_value=None)
         repo.count_user_open_commands = AsyncMock(return_value=0)
@@ -997,11 +1000,11 @@ class TestGuardWithAiReviewAttribution:
         submission = _submission(user=None)
         async with enforcer.guard_with_ai_review_attribution(
             submission,
-            ai_review_public_id="rev-strat",
+            ai_review_public_id=_CITED_REVIEW,
             ai_review_dispatch_version=2,
         ) as guard:
             assert guard.submission.user_public_id == "user-1"
-            assert guard.submission.ai_review_public_id == "rev-strat"
+            assert guard.submission.ai_review_public_id == _CITED_REVIEW
             assert guard.submission.ai_review_dispatch_version == 2
 
     @pytest.mark.asyncio
@@ -1035,7 +1038,7 @@ class TestGuardWithAiReviewAttribution:
         with pytest.raises(CapsViolationError, match="missing_wallet_for_ai_review_attribution"):
             async with enforcer.guard_with_ai_review_attribution(
                 empty_wallet,
-                ai_review_public_id="rev-strat",
+                ai_review_public_id=_CITED_REVIEW,
                 ai_review_dispatch_version=1,
             ):
                 pass
@@ -1053,7 +1056,7 @@ class TestGuardWithAiReviewAttribution:
         repo = MagicMock()
         repo.resolve_source_instrument_public_id = AsyncMock(side_effect=_echo_pid)
         repo.get_ai_review = AsyncMock(
-            return_value=_ai_review_row(review_public_id="rev-strat", dispatch_version=5)
+            return_value=_ai_review_row(review_public_id=_CITED_REVIEW, dispatch_version=5)
         )
         repo.get_user_trading_caps = AsyncMock(return_value=caps)
         repo.count_user_open_commands = AsyncMock(return_value=0)
@@ -1066,13 +1069,13 @@ class TestGuardWithAiReviewAttribution:
         with pytest.raises(CapsViolationError):
             async with enforcer.guard_with_ai_review_attribution(
                 big_submission,
-                ai_review_public_id="rev-strat",
+                ai_review_public_id=_CITED_REVIEW,
                 ai_review_dispatch_version=999,
             ):
                 pass
         publisher.send.assert_awaited_once()
         _, payload = publisher.send.await_args.args
-        assert payload.review_public_id == "rev-strat"
+        assert payload.review_public_id == _CITED_REVIEW
         assert payload.dispatch_version == 5
 
     @pytest.mark.asyncio
@@ -1086,7 +1089,7 @@ class TestGuardWithAiReviewAttribution:
         repo = MagicMock()
         repo.resolve_source_instrument_public_id = AsyncMock(side_effect=_echo_pid)
         repo.get_ai_review = AsyncMock(
-            return_value=_ai_review_row(review_public_id="rev-strat", dispatch_version=1)
+            return_value=_ai_review_row(review_public_id=_CITED_REVIEW, dispatch_version=1)
         )
         repo.get_user_trading_caps = AsyncMock(return_value=None)
         repo.count_user_open_commands = AsyncMock(return_value=0)
@@ -1096,7 +1099,7 @@ class TestGuardWithAiReviewAttribution:
         submission = _submission(user=None)
         async with enforcer.guard_with_ai_review_attribution(
             submission,
-            ai_review_public_id="rev-strat",
+            ai_review_public_id=_CITED_REVIEW,
             ai_review_dispatch_version=42,
         ) as guard:
             assert guard.submission.ai_review_dispatch_version == 42
