@@ -631,7 +631,7 @@ a `settings` row, not an env var, seeded `halted` under category `risk`.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. |
+| `live_trading_mode` | `halted` | Live-trading interlock: `halted`, `reduce_only`, or `enabled`. Only `enabled` admits non-paper submits. Saving any other text is refused, even with an extra space or line break. |
 | `live_max_order_notional_eur` | `25` | Maximum EUR notional per live order. Accepts a finite, strictly positive decimal. |
 | `live_market_order_notional_buffer` | `0.01` | Fraction added to the market mark when estimating the EUR notional bound. Accepts a finite, nonnegative decimal. |
 | `live_wallet_max_exposure_eur` | `100` | Maximum gross EUR exposure of each live Kraken spot wallet, shared by every principal using it. Accepts a finite, strictly positive decimal. |
@@ -659,11 +659,12 @@ duplicate active row, a missing row, or a value that is not exactly one
 of the three accepted strings — blocks the submit with reason
 `live_trading_mode_unavailable`, a blocking sentinel distinct from a
 deliberate `halted`. Currently, `reduce_only` blocks like `halted` (differing
-only in the observability reason). A blocked submit
-gets a durable `order_interlock_blocked` disposition and is then
+only in the observability reason). A submit blocked by `halted` or
+`reduce_only` gets a durable `order_interlock_blocked` disposition and is then
 REJECTED, so a replayed frame can never execute after the mode later
-flips to `enabled`. Flipping to `enabled` is an explicit operator
-money-risk action.
+flips to `enabled`. After a failed read the executor holds the order instead,
+because no operator chose to block it. Flipping to `enabled` is an explicit
+operator money-risk action.
 
 The database migration installs the two notional settings in the `risk`
 category. Live admission reads the applicable values fresh. A buy limit

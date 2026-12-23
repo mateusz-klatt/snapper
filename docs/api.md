@@ -3117,6 +3117,10 @@ X-CSRF-Token: <csrf_token>
 }
 ```
 
+**Errors:** 422 when the value of `live_trading_mode` or of another live limit
+is outside its [accepted range](configuration.md#live-trading-interlock-kill-switch).
+The stored value then stays as it was.
+
 ### POST /api/settings/{key}/remove
 
 Soft-delete a setting by key (sets `known_to` to current time).
