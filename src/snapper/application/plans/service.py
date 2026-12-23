@@ -2861,6 +2861,7 @@ class PlanExecutorService(RegisterableProcess):
                 plan is not None
                 and self._is_protective_plan(plan)
                 and plan["mode"] == ExecutionModeEnum.LIVE
+                and plan["status"] == ExecutionPlanStatusEnum.ARMED
                 and not self._extract_child_ids(plan["params"])
             ):
                 await self._record_retryable_halt_block(
@@ -2986,8 +2987,9 @@ class PlanExecutorService(RegisterableProcess):
 
         Every error after the refused child was found leaves a fired stop without a
         working order. So it counts as a refusal, with a wait before the next try and
-        an alert after a minute. A failed look for that child doesn't count, because
-        its order may be working.
+        an alert after a minute. If the new order was stored before the error, the plan
+        takes it over at once, because its fill may come during that wait. A failed look
+        for the refused child doesn't count, because its order may be working.
         """
         plan = self.plans.get(public_id)
         state = self._halt_retry_state.get(public_id)
@@ -3013,7 +3015,7 @@ class PlanExecutorService(RegisterableProcess):
         except Exception as exc:
             logger.error("Protective child replacement failed for plan {}: {}", public_id, exc)
             await self._record_retryable_halt_block(public_id, type(exc).__name__, now)
-            return
+            current = None
         if current is None:
             await self._refresh_dispatch_state(public_id)
             return

@@ -4030,8 +4030,13 @@ class TestCycleCloseDispatchGuard:
     @patch("snapper.application.plans.service.get_settings")
     @patch("snapper.application.plans.service.get_repository")
     @pytest.mark.parametrize(
-        ("plan_type", "mode", "is_refusal"),
-        [("bracket", "live", True), ("bracket", "paper", False), ("manual_once", "live", False)],
+        ("plan_type", "mode", "status", "is_refusal"),
+        [
+            ("bracket", "live", "armed", True),
+            ("bracket", "live", "active", False),
+            ("bracket", "paper", "armed", False),
+            ("manual_once", "live", "armed", False),
+        ],
     )
     async def test_cycle_lookup_error_cancels_nothing(
         self,
@@ -4039,14 +4044,19 @@ class TestCycleCloseDispatchGuard:
         mock_settings: MagicMock,
         plan_type: str,
         mode: str,
+        status: str,
         is_refusal: bool,
     ) -> None:
-        """DB error on cycle lookup → plan stays armed, and a live stop counts a refusal."""
+        """DB error on cycle lookup → plan stays as it is, and an armed live stop counts it.
+
+        An active stop has fired already. Without a stored close it never fires again, so
+        nothing would ever end its alert.
+        """
         mock_repo = AsyncMock()
         mock_repo.get_position_cycle_by_public_id = AsyncMock(side_effect=RuntimeError("DB"))
         mock_repo_fn.return_value = mock_repo
         service = PlanExecutorService()
-        plan = _make_plan_row(plan_type=plan_type, status="armed", child_client_order_id=None)
+        plan = _make_plan_row(plan_type=plan_type, status=status, child_client_order_id=None)
         plan["position_cycle_public_id"] = "cycle-1"
         service._register_plan(plan, ManualOnceEvaluator())
         plan["mode"] = mode
@@ -4058,7 +4068,7 @@ class TestCycleCloseDispatchGuard:
             await service._dispatch_commands_safely(
                 plan_public_id="plan-1", commands=[{"side": "sell"}], trigger="tick"
             )
-        assert service.plans["plan-1"]["status"] == "armed"
+        assert service.plans["plan-1"]["status"] == status
         assert ("plan-1" in service._halt_retry_state) == is_refusal
         mock_repo.update_execution_plan_status.assert_not_awaited()
         mock_repo.insert_trade_command.assert_not_awaited()

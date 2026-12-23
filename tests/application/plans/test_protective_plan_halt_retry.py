@@ -852,8 +852,8 @@ async def test_fired_stop_alerts_while_its_position_cannot_be_read(
 ) -> None:
     """Report a fired stop that gets no new order because the database doesn't answer.
 
-    Given: A fired stop whose close expired without being sent.
-    When: Its position can't be read for more than a minute, and then it can again.
+    Given: A stop that fired two minutes ago, and whose close expired without being sent.
+    When: Its position can't be read twice, and then it can again.
     Then: The plan stays active, the tries are spaced and one alert goes out. Afterwards the
         stop gets its new order.
     """
@@ -861,7 +861,14 @@ async def test_fired_stop_alerts_while_its_position_cannot_be_read(
     monkeypatch.setattr(_ExitClock, "held_at", datetime.now(UTC))
     service = fired_exit.service
     health = _record_heartbeats(service)
-    service.plans[fired_exit.plan_id]["position_cycle_public_id"] = str(uuid7())
+    async with fired_exit.repo.session() as session:
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == fired_exit.plan_id)
+            .values(position_cycle_public_id=str(uuid7()))
+        )
+        await session.commit()
+    await service._refresh_dispatch_state(fired_exit.plan_id)
     lookup = AsyncMock(side_effect=[OSError("down"), OSError("down"), {"status": "open"}])
     monkeypatch.setattr(fired_exit.repo, "get_position_cycle_by_public_id", lookup)
     await fired_exit.wallet.refresh()
@@ -883,6 +890,71 @@ async def test_fired_stop_alerts_while_its_position_cannot_be_read(
     await _end_unsent_exit(fired_exit, frame, "accepted")
     await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
     assert health[3:] == [HealthStatusEnum.HEALTHY]
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+async def test_fired_stop_takes_over_an_order_that_was_stored_before_an_error(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Know the new order of a fired stop at once, although the database lost its answer.
+
+    Given: A fired stop whose close expired without being sent.
+    When: Its new order is stored, but the answer of the database gets lost.
+    Then: The plan follows the new order without waiting, so a fill isn't dropped, and
+        never sends another one. The alert ends when Kraken accepts the order.
+    """
+    await _settle_sibling(fired_exit)
+    monkeypatch.setattr(_ExitClock, "held_at", datetime.now(UTC))
+    service = fired_exit.service
+    health = _record_heartbeats(service)
+    store = plan_service.replace_refused_protective_child
+
+    async def lose_answer(*args: object, **kwargs: object) -> None:
+        """Store the replacement and fail afterwards."""
+        await store(*args, **kwargs)
+        raise OSError("answer lost")
+
+    replace_child = AsyncMock(side_effect=lose_answer)
+    monkeypatch.setattr(plan_service, "replace_refused_protective_child", replace_child)
+    await fired_exit.wallet.refresh()
+    outbox = OutboxDispatcher(fired_exit.repo, publish_fn=AsyncMock(), dispatch_ttl_s=30.0)
+    await outbox._dispatch_batch()
+
+    await service._dispatch_clock_commands(_ExitClock.now(UTC))
+
+    frame = await _latest_frame(fired_exit)
+    assert service._client_order_id_index[frame.client_order_id] == fired_exit.plan_id
+    plan = service.plans[fired_exit.plan_id]
+    assert service._extract_child_ids(plan["params"]) == [frame.client_order_id]
+    _ExitClock.elapsed += timedelta(seconds=10)
+    await service._dispatch_clock_commands(_ExitClock.now(UTC))
+    replace_child.assert_awaited_once()
+    assert len(await fired_exit.children()) == 2
+    await _end_unsent_exit(fired_exit, frame, "accepted")
+    await service._alert_stalled_halt_blocks(_ExitClock.now(UTC))
+    assert health[-1] == HealthStatusEnum.HEALTHY
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("fired_exit", ["outbox"], indirect=True)
+async def test_fired_stop_whose_order_cannot_be_looked_up_counts_no_refusal(
+    fired_exit: _FiredExit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Don't call a stop refused while nobody knows whether its order is working.
+
+    Given: A fired stop.
+    When: The state of its order can't be read.
+    Then: Nothing counts as refused, and no second order is stored.
+    """
+    lookup = AsyncMock(side_effect=OSError("down"))
+    monkeypatch.setattr(plan_service, "load_protective_retry_source", lookup)
+
+    await fired_exit.service._dispatch_clock_commands(_ExitClock.now(UTC))
+
+    lookup.assert_awaited_once()
+    assert fired_exit.service._halt_retry_state == {}
+    assert len(await fired_exit.children()) == 1
 
 
 @pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
