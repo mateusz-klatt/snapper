@@ -67,7 +67,7 @@ ruff = "^0.17.8"
 black = {extras = ["jupyter"], version = "^26.12.0"}
 isort = "^9.0.2"
 mypy = "^2.5.0"
-types-PyYAML = ">=6.0.12.20261217"
+types-PyYAML = ">=6.0.12.20261220"
 pytest = "^9.2.0"
 pytest-asyncio = "^1.5.0"
 pytest-timeout = "^2.4.0"
