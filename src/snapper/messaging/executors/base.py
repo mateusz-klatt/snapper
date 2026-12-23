@@ -10690,24 +10690,27 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         frame for an order outlives an older one; every dropped frame is
         counted in ``orphan_drop_count``. While a submit has no venue
         order id yet, the longer ``_ORPHAN_UNANSWERED_SUBMIT_TTL_S``
-        applies, because the frames may belong to that order.
+        applies, because the frames may belong to that order. Once a
+        tracked order has the id, its frames don't expire: they are booked
+        as soon as its row and its acceptance are written, and the
+        heartbeat must not drop them in between.
 
         Called from two sites:
 
-        - The scheduled 60s cleanup task — handles steady-state cases
+        - The heartbeat, every second — handles steady-state cases
           where no new orphans arrive to trigger lazy eviction.
         - The inline insert path in :meth:`_resolve_execution_order` —
           drops stale entries BEFORE adding a new one so the dict
-          stays bounded by the TTL window rather than the 60s
-          cleanup-task period. Without this lazy eviction a sustained
-          stream of unmapped executions plus a hung cleanup task would
-          let ``orphaned_executions`` grow unbounded.
+          stays bounded by the TTL window even when the heartbeat
+          hangs. Without this lazy eviction a sustained stream of
+          unmapped executions would let ``orphaned_executions`` grow
+          unbounded.
         """
         now = time.monotonic()
-        unanswered = any(not entry.exchange_order_id for entry in self.pending_orders.values())
-        ttl_s = _ORPHAN_UNANSWERED_SUBMIT_TTL_S if unanswered else self.orphan_ttl_seconds
+        tracked = {entry.exchange_order_id for entry in self.pending_orders.values()}
+        ttl_s = self.orphan_ttl_seconds if all(tracked) else _ORPHAN_UNANSWERED_SUBMIT_TTL_S
         dropped = 0
-        for key in list(self.orphaned_executions):
+        for key in self.orphaned_executions.keys() - tracked:
             frames = self.orphaned_executions[key]
             fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)

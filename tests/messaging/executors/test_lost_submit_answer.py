@@ -19,8 +19,13 @@ from tests.messaging.executors.test_executor_reconciliation import _make_sweep_e
 
 @pytest.mark.parametrize(
     ("venue_id", "age_s", "kept"),
-    [(None, 100.0, True), (None, 121.0, False), ("ex-2", 100.0, False)],
-    ids=["still-waits", "waits-too-long", "answered"],
+    [
+        (None, 100.0, True),
+        (None, 121.0, False),
+        ("ex-2", 100.0, False),
+        ("ex-1", 1000.0, True),
+    ],
+    ids=["still-waits", "waits-too-long", "other-order", "about-to-be-booked"],
 )
 def test_early_fill_is_kept_while_a_submit_waits_for_its_answer(
     venue_id: str | None, age_s: float, kept: bool
@@ -29,8 +34,8 @@ def test_early_fill_is_kept_while_a_submit_waits_for_its_answer(
 
     Given: A fill for an unknown order and one submit, with or without a venue order id.
     When: Expired reports are cleaned up.
-    Then: The fill outlives the usual five seconds only while the submit waits, and
-        never two minutes.
+    Then: The fill outlives the usual five seconds only while the submit waits, up to two
+        minutes, or once the submit turns out to be its order.
     """
     executor = MergedDummyExecutor()
     pending = PendingOrderState(request=make_order(), exchange_order_id=venue_id)

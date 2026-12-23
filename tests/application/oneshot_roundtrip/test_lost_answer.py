@@ -1,5 +1,6 @@
-"""Run the round trip through a submit whose answer never comes back (snapper#927)."""
+"""Run the round trip through a submit whose answer comes late or never (snapper#927)."""
 
+import asyncio
 from datetime import UTC
 from datetime import datetime
 
@@ -10,6 +11,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import Order
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import RecordVenueEventParams
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -23,17 +25,30 @@ from tests.application.oneshot_roundtrip.test_executor_roundtrip import _roundtr
 from tests.application.oneshot_roundtrip.test_review_fixes import _ready
 
 
-async def _dispatch(run: _RoundTrip, lost: bool, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Send the next order and fill it, with or without an answer from the venue.
+async def _dispatch(run: _RoundTrip, answer: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send the next order and fill it, with a normal, a late or a lost answer.
 
-    A lost answer comes after the live fill, and later than the usual time limit for
-    reports of an unknown order. A lookup by client id then finds the filled order.
+    A late or lost answer comes after the live fill, and later than the usual time limit
+    for reports of an unknown order. A lookup by client id finds an order without answer.
+    The heartbeat, which drops expired reports, beats before every event that is stored.
     """
     index = len(run.venue.orders)
-    if not lost:
+    if answer is None:
         await run.outbox._dispatch_batch()
         await run.venue.fill(index, str(QUANTITY), str(QUANTITY))
         return
+    store = run.executor._record_venue_event
+
+    async def beat_and_store(params: RecordVenueEventParams) -> None:
+        """Drop expired reports as the heartbeat does, then store the event."""
+        run.executor._cleanup_expired_orphans()
+        await store(params)
+
+    async def answer_late(request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
+        """Accept and fill the order, and answer only after the fill is reported."""
+        order = await run.venue.create(request)
+        await run.venue.fill(index, str(QUANTITY), str(QUANTITY))
+        return order
 
     async def lose(request: ExchangeOrderRequest) -> ExchangeOrderSnapshot:
         """Fill the order at the venue, report the fill and lose the answer."""
@@ -52,7 +67,6 @@ async def _dispatch(run: _RoundTrip, lost: bool, monkeypatch: pytest.MonkeyPatch
         )
         run.venue.orders.append(order)
         await run.venue.fill(index, str(QUANTITY), str(QUANTITY))
-        run.executor._cleanup_expired_orphans()
         raise AmbiguousOrderSubmitError(request.client_order_id, request.symbol, "answer lost")
 
     async def find(client_order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
@@ -64,24 +78,23 @@ async def _dispatch(run: _RoundTrip, lost: bool, monkeypatch: pytest.MonkeyPatch
         )
 
     with monkeypatch.context() as patch:
-        patch.setattr(run.venue.client, "create_order", lose)
+        patch.setattr(run.executor, "_record_venue_event", beat_and_store)
+        patch.setattr(run.venue.client, "create_order", lose if answer == "lost" else answer_late)
         patch.setattr(run.venue.client, "find_order_by_client_id", find)
         patch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0,))
         await run.outbox._dispatch_batch()
+        await asyncio.gather(*run.executor._background_tasks)
 
 
-@pytest.mark.parametrize(
-    ("buy_lost", "sell_lost"),
-    [(True, False), (False, True)],
-    ids=["purchase", "sale"],
-)
-async def test_round_trip_survives_a_lost_answer(
-    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, buy_lost: bool, sell_lost: bool
+@pytest.mark.parametrize("answer", ["late", "lost"])
+@pytest.mark.parametrize("side", ["buy", "sell"])
+async def test_round_trip_survives_a_late_or_lost_answer(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, side: str, answer: str
 ) -> None:
-    """Finish the run although Kraken's answer to one of its orders gets lost.
+    """Finish the run although Kraken's answer to one of its orders comes late or never.
 
-    Given: A run whose purchase or sale is filled at once, but never answered.
-    When: Snapper finds the order by its client id.
+    Given: A run whose purchase or sale is filled before its answer, or without any.
+    When: The answer arrives, or Snapper finds the order by its client id.
     Then: Both orders and both fills are stored, and the run ends as a success.
     """
     await _add_catalog_scope(repo)
@@ -90,12 +103,12 @@ async def test_round_trip_survives_a_lost_answer(
     strategy = await _ready(monkeypatch, repo, run.on_signal)
     await run.observe_venue()
     await strategy._poll_once()
-    await _dispatch(run, buy_lost, monkeypatch)
+    await _dispatch(run, answer if side == "buy" else None, monkeypatch)
     await run.reconciler._reconcile_cycle()
     await strategy._poll_once()
     await run.observe_venue()
     await strategy._poll_once()
-    await _dispatch(run, sell_lost, monkeypatch)
+    await _dispatch(run, answer if side == "sell" else None, monkeypatch)
     await run.reconciler._reconcile_cycle()
     await run.observe_venue()
     await strategy._poll_once()
