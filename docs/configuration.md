@@ -815,6 +815,14 @@ ahead, after which Kraken's matching engine rejects a late request. The
 deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
+Right after a placement, Snapper waits at most 5 seconds for the wallet lock to
+store the Kraken order ID. An account reading often holds the lock for longer.
+Then the log says `Kraken ID of order ... is not stored yet`, and the next
+account reading stores the ID first. It waits up to 60 seconds for the lock.
+Only if that fails too, the alert `Kraken order ID could not be stored` goes
+out. There is no alert when the account reading itself has stored the ID in the
+meantime.
+
 An order whose send was never claimed closes without Kraken. The claim commits
 under the wallet fence before anything is sent, so while Snapper holds that
 fence a missing claim proves that the order never left. A closed reservation

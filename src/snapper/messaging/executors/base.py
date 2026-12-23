@@ -1344,6 +1344,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
         self._pending_kraken_order_ids: dict[str, str] = {}
+        self._unsent_closure_failing_since: dict[str, float] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_tasks: set[asyncio.Task[None]] = set()
         self._spot_precision_evidence_active_tasks: dict[str, asyncio.Task[None]] = {}
@@ -6545,6 +6546,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 wallet_public_id=self.wallet_public_id,
                 revision="missing" if revision is None else revision.timestamp.isoformat(),
                 client_order_id=issue.client_id,
+                unsent=issue.unsent,
             )
             await publisher.send(LIVE_WALLET_SAFETY_TOPIC, notice, flags=zmq.NOBLOCK)
         except Exception as exc:

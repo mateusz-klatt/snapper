@@ -1024,6 +1024,18 @@ Two kinds of unsent orders end differently:
 - An order whose stored terms can't be read or proven only gets its reservation
     closed. It is never sent, but its guard also stays until an owner reset.
 
+If the reservation of an unsent order can't be closed, the log says `Cannot
+close unsent Kraken order ...` in each cycle and the order keeps its share of
+the wallet. After more than 10 minutes of this, the wallet owners and the users
+who may reset the live halt get one safety-critical alert for that order:
+`Unsent Kraken order still blocks wallet room`. Check the executor log for the
+order and restart the executor. If the closure still fails, free the order with
+[`live-wallet-release`](cli.md#live-wallet-release). The 10 minutes are counted
+in the executor's memory, so a restart starts them again. An order that was
+claimed for sending never gets this alert. The alert needs a notify container
+of the same release or a newer one. An older one drops the notice with the
+warning `Ignoring malformed live wallet safety page`.
+
 The sweep identifies each order by wallet, exchange, client order ID and
 guard generation. When wallets share a client order ID, the coordinator
 defers an ambiguous notification to the next scoped sweep. A proof that

@@ -200,14 +200,39 @@ class LiveWalletStore(WalletInventory):
             Whether the order is closed without ever having been claimed, by
             this call or by an earlier one.
         """
-        if not await self._is_reserved_without(client_id, _SENT_FACTS):
-            return False
-        if await self._has_venue_evidence(client_id):
+        if not await self.never_sent(client_id):
             return False
         if not await self.has_closed_fact(client_id):
             self.record_fact(client_id, "closed", {"basis": "never_sent"})
             await self.session.flush()
         return True
+
+    async def never_sent(self, client_id: str) -> bool:
+        """Check that a reservation exists and nothing shows its order at Kraken.
+
+        Only a caller that holds the wallet fence may take this for proof. Without
+        the fence it tells what the ledger says at this moment.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the order is reserved without a send claim or venue evidence.
+        """
+        return await self._is_reserved_without(
+            client_id, _SENT_FACTS
+        ) and not await self._has_venue_evidence(client_id)
+
+    async def venue_order_recorded(self, client_id: str) -> bool:
+        """Check whether :meth:`record_venue_order` has nothing left to store.
+
+        Args:
+            client_id: Client order ID in this wallet.
+
+        Returns:
+            Whether the order has its venue ID, or has no reservation that could take one.
+        """
+        return not await self._is_reserved_without(client_id, ("accepted",))
 
     async def _is_reserved_without(self, client_id: str, facts: Sequence[str]) -> bool:
         """Check in one read that a reservation exists and carries none of the facts."""
