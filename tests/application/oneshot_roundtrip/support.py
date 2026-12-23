@@ -714,6 +714,6 @@ async def interrupt_cap_exemption(
     fault.setattr(workflow, "wallet_command_admission", reservation)
 
 
-def later(minutes: int = 4) -> datetime:
-    """Return a time after the three-minute leg deadline."""
+def later(minutes: int = 11) -> datetime:
+    """Return a time after the deadlines of both legs."""
     return NOW + timedelta(minutes=minutes)

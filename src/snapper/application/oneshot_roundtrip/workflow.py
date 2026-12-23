@@ -16,9 +16,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.oneshot_roundtrip.constants import BAD_COMMAND_STATUSES
+from snapper.application.oneshot_roundtrip.constants import BUY_DEADLINE
 from snapper.application.oneshot_roundtrip.constants import BUY_REASON
+from snapper.application.oneshot_roundtrip.constants import EXIT_DEADLINE
 from snapper.application.oneshot_roundtrip.constants import FLAT_REASON
-from snapper.application.oneshot_roundtrip.constants import LEG_DEADLINE
 from snapper.application.oneshot_roundtrip.constants import OUTCOME_INCIDENT
 from snapper.application.oneshot_roundtrip.constants import OUTCOME_SUCCESS
 from snapper.application.oneshot_roundtrip.constants import PHASE_BUY_FILLED
@@ -49,9 +50,9 @@ from snapper.application.oneshot_roundtrip.evidence import persisted_buy_proof
 from snapper.application.oneshot_roundtrip.evidence import position_decimal
 from snapper.application.oneshot_roundtrip.evidence import positive_cash_proof
 from snapper.application.oneshot_roundtrip.evidence import quote_asset
+from snapper.application.oneshot_roundtrip.evidence import scope_block
 from snapper.application.oneshot_roundtrip.evidence import scope_evidence_current
 from snapper.application.oneshot_roundtrip.evidence import scope_has_foreign_live
-from snapper.application.oneshot_roundtrip.evidence import scope_is_busy
 from snapper.application.oneshot_roundtrip.evidence import signed_execution_total
 from snapper.application.oneshot_roundtrip.evidence import trading_enabled
 from snapper.application.oneshot_roundtrip.records import AdmissionRequest
@@ -455,8 +456,9 @@ async def _buy_terms(
         return "config"
     if not await require_buy_venue_read(session, request, revision, utc_now()):
         return _ACCOUNT_UNREAD
-    if await scope_is_busy(session, request):
-        return "open-order"
+    blocked = await scope_block(session, request)
+    if blocked is not None:
+        return blocked
     if not fresh_venue_time(request.ask_source_at, utc_now()):
         return "price-stale"
     return _BuyTerms(spec.instrument_public_id, revision, limit_price)
@@ -511,7 +513,7 @@ def _new_journal(
         quantity_text=quantity_text,
         max_order_base_qty_text=cap_text,
         buy_signal_public_id=signal_public_id,
-        buy_deadline=request.now + LEG_DEADLINE,
+        buy_deadline=request.now + BUY_DEADLINE,
         buy_limit_price=limit_price,
         buy_price_source_at=request.ask_source_at,
         credential_public_id=revision[0],
@@ -636,7 +638,7 @@ async def _commit_buy_filled(
         return await _commit_incident(session, row, request.now, "partial-fill")
     identity, watermark = proof
     row.phase = PHASE_BUY_FILLED
-    row.exit_deadline = request.now + LEG_DEADLINE
+    row.exit_deadline = request.now + EXIT_DEADLINE
     row.proven_long_text = row.quantity_text
     row.buy_execution_public_id = identity
     row.buy_checkpoint_watermark = watermark
@@ -1371,9 +1373,7 @@ async def _buy_block(
     revision = (row.credential_public_id, row.credential_timestamp)
     if not await positive_cash_proof(session, scope, revision, limit_price=row.buy_limit_price):
         return "cash-proof"
-    if await scope_is_busy(session, scope):
-        return "open-order"
-    return None
+    return await scope_block(session, scope)
 
 
 async def _admit_sell(
