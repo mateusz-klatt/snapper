@@ -578,31 +578,37 @@ async def test_next_order_gets_the_room_of_one_that_was_never_sent(
     assert wallet_case.venue.calls == []
 
 
-@pytest.mark.parametrize("state", ["created", "dispatched", "known to Kraken"])
+@pytest.mark.parametrize("state", ["created", "dispatched", "known to Kraken", "no answer"])
 async def test_order_that_may_still_live_keeps_its_room(
     wallet_case: WalletCase, state: str
 ) -> None:
-    """Only an order that is certainly over gives its room away.
+    """Only an order that was certainly never sent gives its room away.
 
     Given: An order that takes the rest of the wallet's cap. It is still on its way, or its
-        command failed although Kraken lists the order.
+        command failed although Kraken lists the order or never answered the send.
     When: Another order needs the same room.
     Then: It is refused, and the first reservation stays open.
     """
     await wallet_case.observation("0.8")
     first = wallet_case.request(0.2)
     command_id = await wallet_case.command(first)
-    if state == "dispatched":
-        await _change_status(wallet_case, command_id, state)
+    if state == "no answer":
+        wallet_case.venue.create_order.side_effect = TimeoutError
+        with pytest.raises(TimeoutError):
+            await wallet_case.gate().submit(first)
+    if state != "created":
+        now = "dispatched" if state == "dispatched" else "failed"
+        await _change_status(wallet_case, command_id, now)
     if state == "known to Kraken":
-        await _change_status(wallet_case, command_id, "failed")
         wallet_case.venue.accept(first)
         await wallet_case.gate().refresh()
 
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(await wallet_case.other_buy(0.2), wallet_case.rival)
 
-    assert await wallet_case.facts(first.client_order_id) == set()
+    assert await wallet_case.facts(first.client_order_id) == (
+        {"started"} if state == "no answer" else set()
+    )
 
 
 async def test_exit_replaces_a_dead_one_without_another_account_reading(
