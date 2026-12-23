@@ -266,8 +266,8 @@ position leaves nothing to pay the fee with. The trading engine therefore
 requests a quote-currency fee (`fciq`) on unleveraged spot sells. Kraken can
 override this preference. Manual and plan orders keep the venue default.
 
-For ordinary spot orders, including manual and plan orders, Snapper books a
-streamed quote fee in the quote currency. It uses the USD equivalent when
+For every spot order, including manual, plan and one-shot orders, Snapper books
+a streamed quote fee in the quote currency. It uses the USD equivalent when
 Kraken charges the traded coin or splits the fee across assets. After a
 publish failure, restart or adoption, the executor retries recorded fills
 in order before publishing a later stream fill or correcting a gap. Each
@@ -285,9 +285,8 @@ books no fee.
 If every trade was missed and Kraken overrode the preference or split the
 fee, a correction can book the commission in the wrong currency. If earlier
 streamed fills booked a USD equivalent, a correction in a different currency
-can count those fees again. This can happen with `fcib`, with one-shot orders,
-or when the one-shot lookup failed. Check Kraken's trades and ledger entries
-for the amounts charged in each currency.
+can count those fees again. This can happen with `fcib`. Check Kraken's trades
+and ledger entries for the amounts charged in each currency.
 
 ## Durable request consistency
 

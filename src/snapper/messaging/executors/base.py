@@ -11366,11 +11366,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             anchor = pending.last_published_fee.get(asset, 0.0) if pending is not None else 0.0
             return cum_fee - anchor, asset
         quote_asset = None
-        if (
-            exchange_name == ExchangeEnum.KRAKEN
-            and pending is not None
-            and pending.oneshot is False
-        ):
+        if exchange_name == ExchangeEnum.KRAKEN and pending is not None:
             quote_asset = pending.request.instrument.partition("-")[2]
         return self._resolve_fee(execution, quote_asset=quote_asset)
 
