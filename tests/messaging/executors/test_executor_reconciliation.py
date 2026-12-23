@@ -3769,7 +3769,7 @@ class TestCorrectivePrice:
         ("filled", "booked", "order_public_id"),
         [
             (1.0, RuntimeError("database away"), "ord-pub-1"),
-            (1.0, [{"size": 0.1, "price": 97.5}], "ord-pub-1"),
+            (1.0, [{"size": 0.39, "price": 97.5}], "ord-pub-1"),
             (1.0, [{"size": 0.4, "price": 97.5}], None),
             (0.4001, [{"size": 0.4, "price": 98.95}], "ord-pub-1"),
         ],
