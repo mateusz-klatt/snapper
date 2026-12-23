@@ -358,6 +358,17 @@ lost frame cannot hide a stop. Recipients are the owners of every active live
 wallet and every user with `reset:live_halt`. The identity is
 `live_halt.<episode_id>`.
 
+Once a minute the sidecar also reads the live records of the futures target
+keeper from the `futures_keeper_records` table. If a position may still be open
+15 minutes after it had to be closed, the owners of its wallet and every user
+with `reset:live_halt` get a safety-critical `critical_system_error` alert. The
+alert repeats every 15 minutes until the records show that nothing is left. The
+scan needs only the database, so it works when the keeper itself is down.
+Closing the position by hand on Kraken does not end the alert. The keeper has to
+run again and record the end. The identity is
+`live_wallet_keeper.<client_order_id>.<n>`, where the ID is that of the opening
+order and `n` counts the quarters of an hour since the position had to be closed.
+
 Android provider messages are separate data-only hints containing opaque configuration,
 binding, registration and alert IDs plus a fixed expiry. They do not forward the
 private `AlertEventData` payload. The client fetches authorized details in the
