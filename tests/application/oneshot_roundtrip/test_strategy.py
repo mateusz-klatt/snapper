@@ -431,6 +431,41 @@ async def test_poll_refuses_a_non_order_venue(
     assert sent == []
 
 
+async def test_poll_names_the_reason_of_a_waiting_leg_once_a_minute(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A leg that cannot be claimed says why without filling the log.
+
+    Given: A strategy that polls every second while its buy lacks cash proof.
+    When: The reason lasts for a minute, and the exit then waits for the same reason.
+    Then: The log names the buy's reason at once and again after a minute, and
+        the exit's reason separately.
+    """
+    strategy = _strategy(monkeypatch)
+    _bind(monkeypatch, repo)
+    now = NOW
+    strategy._clock = lambda: now
+    result = AdvanceResult(None, None, None, waiting="cash-proof")
+
+    async def waiting(repository: object, request: object) -> AdvanceResult:
+        del repository, request
+        return result
+
+    monkeypatch.setattr("snapper.strategies.oneshot_roundtrip.advance_oneshot", waiting)
+    lines: list[str] = []
+    sink = logger.add(lines.append, level="INFO", format="{message}")
+    try:
+        for seconds in (0, 1, 59, 60, 61):
+            now = NOW + timedelta(seconds=seconds)
+            await strategy._poll_once()
+        result = AdvanceResult(None, "buy_filled", None, waiting="cash-proof")
+        await strategy._poll_once()
+    finally:
+        logger.remove(sink)
+    buy = f"One-shot round trip {NAME} waits to buy: cash-proof\n"
+    assert lines == [buy, buy, f"One-shot round trip {NAME} waits to sell: cash-proof\n"]
+
+
 async def test_poll_publishes_only_the_committed_envelope(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

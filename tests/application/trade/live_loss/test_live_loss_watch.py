@@ -17,6 +17,7 @@ from sqlalchemy import update
 
 from snapper.application.notify import live_halt_paging as halt_paging
 from snapper.application.notify import live_loss_paging as paging
+from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.trade import live_loss_watch as watch
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_halt import LiveHaltRequestError
@@ -42,6 +43,9 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.messaging.infrastructure.publisher import MessagePublisher
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
 from tests.application.trade.live_loss.test_live_loss_sampler import _entry
 from tests.application.trade.live_loss.test_live_loss_sampler import _record
 from tests.application.trade.live_loss.test_live_loss_sampler import _seen
@@ -231,6 +235,44 @@ async def test_paging_survives_restart(
     assert deposit["dedup_key"].endswith(funding.ledger_id)
     assert deposit["is_safety_critical"] and outage["priority"] == "high"
     assert known.await_args_list[-1].kwargs["since"] == funding.detected_at
+
+
+async def test_alerts_pass_the_alert_service(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Publish both alerts with a grouping key that the frame and Apple accept.
+
+    Given an outage and a ledger entry with identities as long as in production,
+    When the alert service stores and publishes both alerts,
+    Then each frame goes out, grouped by its own evidence in at most 64 bytes.
+    """
+    wallet = (await _add_wallet(halt_repo, "watch")).wallet_public_id
+    anchor = await seed_loss_anchor(halt_repo, wallet, age=121)
+    funding = loss_funding(wallet)
+    async with halt_repo.session() as session:
+        session.add(funding)
+        await session.commit()
+    await watch.watch_live_loss(halt_repo)
+    owner = AsyncMock(return_value={str(uuid7()): None})
+    monkeypatch.setattr(paging, "resolve_live_halt_recipients", owner)
+    publisher = MagicMock(spec=MessagePublisher, tracker=SequenceTracker(), send=AsyncMock())
+    sidecar = NotifySidecar(
+        subscriber=MagicMock(spec=ValidatedSubscriber),
+        repo=halt_repo,
+        apns=None,
+        apns_topic="",
+        tracker=SequenceTracker(),
+        publisher=publisher,
+    )
+    await paging.LiveLossPagingScanner(
+        repo=halt_repo, emit_alert_row=sidecar._persist_and_fanout_row
+    ).run_once()
+    keys = [call.args[1].thread_key for call in publisher.send.await_args_list]
+    assert keys == [
+        f"snapper.live_loss.{anchor.sample_id}",
+        f"snapper.live_loss.{funding.ledger_id}",
+    ]
+    assert all(len(key.encode()) <= 64 for key in keys)
 
 
 async def test_scan_loop_recovers(

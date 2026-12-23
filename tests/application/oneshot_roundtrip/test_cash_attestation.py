@@ -141,7 +141,6 @@ async def test_attestation_is_exact_and_idempotent(
     assert (await advance_oneshot(repo, later)).envelope is None
     revision = CredentialVersion(original[0], WALLET, EXCHANGE, "api_key_secret", rotated_at)
     client = MagicMock(spec=OneShotVenue)
-    client.has_oneshot_open_orders = AsyncMock(return_value=False)
     client.read_wallet_open_orders = AsyncMock(return_value=())
     client.read_wallet_margin_sizes = AsyncMock(return_value={})
     await refresh_venue_evidence(repo, client, revision, rotated_at)
@@ -359,26 +358,62 @@ async def test_buy_admission_rechecks_private_balances(repo: SQLAlchemyRepositor
     [
         ('[{"currency":"EUR","free":2.5},{"currency":"BTC","total":0}]', True),
         (
-            '[{"currency":"EUR","free":2.5},{"currency":"BTC","total":0,"total_decimal":"1e-12"}]',
+            '[{"currency":"EUR","free":2.5},{"currency":"BTC","total":1,"total_decimal":"5.9e-5"}]',
+            True,
+        ),
+        (
+            '[{"currency":"EUR","free":2.5},{"currency":"BTC","total":0,"total_decimal":"6e-5"}]',
             False,
         ),
-        ('[{"currency":"EUR","free":0}]', False),
+        ('[{"currency":"EUR","free":2.5},{"currency":"BTC","total":-0.00001}]', False),
+        ('[{"currency":"EUR","free":2.5},{"currency":"BTC","total":NaN}]', False),
+        ('[{"currency":"EUR","free":2.49}]', False),
         ('[{"currency":"EUR","free":NaN}]', False),
-        ('[{"currency":"EUR","free":1},{"currency":"EUR","free":2}]', False),
+        ('[{"currency":"EUR","free":3},{"currency":"EUR","free":4}]', False),
         ('[{"currency":"BTC","total":0}]', False),
         ('[{"currency":"EUR"}]', False),
     ],
 )
-def test_native_balance_requires_flat_base_and_positive_free_quote(
-    payload: str, expected: bool
-) -> None:
+def test_native_balance_requires_flat_base_and_funded_quote(payload: str, expected: bool) -> None:
     """Validate base and free quote using the exact native value when available.
 
-    Given: A private balance payload with a representative base and quote balance.
+    Given: A private balance payload, a buy that costs 2.5 EUR, and a smallest
+        order of 0.00006 BTC.
     When: The cash proof checks those balances.
-    Then: Only an unambiguous flat base and positive free quote balance allow entry.
+    Then: Only an unambiguous base balance below one order and enough free
+        quote allow entry.
     """
-    assert _flat_funded_balances(payload, INSTRUMENT) is expected
+    assert _flat_funded_balances(payload, INSTRUMENT, Decimal("2.5"), QUANTITY) is expected
+
+
+@pytest.mark.parametrize(("held", "bought"), [("0.00005999", True), ("0.00006", False)])
+async def test_remainder_below_one_order_does_not_block_the_buy(
+    repo: SQLAlchemyRepository, held: str, bought: bool
+) -> None:
+    """A base balance that no order could sell is not a position.
+
+    Given: A funded account that still holds a little of the base asset.
+    When: The strategy claims the buy and the trader admits it.
+    Then: A remainder below the smallest order lets it through, and a sellable
+        balance keeps the strategy waiting.
+    """
+    async with repo.session() as session:
+        account = await session.scalar(select(VenueAccountState))
+        assert account is not None
+        account.balances_json = json.dumps(
+            [
+                {"currency": "EUR", "total": 100, "free": 100},
+                {"currency": "BTC", "total": float(held), "total_decimal": held},
+            ]
+        )
+        await session.commit()
+    claimed = await advance_oneshot(repo, request())
+    if not bought:
+        assert claimed.envelope is None and claimed.waiting == "cash-proof"
+        return
+    assert claimed.envelope is not None
+    admitted = await admit_oneshot(repo, admission(claimed.envelope.public_id))
+    assert admitted.command_public_id is not None
 
 
 def test_required_buy_quote_rejects_invalid_inputs_and_includes_limit_fee() -> None:
@@ -483,6 +518,22 @@ async def _seed_tight_eur_balance(repo: SQLAlchemyRepository, free_eur: str = "4
             f'"free_decimal":"{free_eur}","used":0}}]'
         )
         await session.commit()
+
+
+async def test_cash_close_is_proven_for_kraken_only(repo: SQLAlchemyRepository) -> None:
+    """Refuse the cash proof of a round trip on any other venue.
+
+    Given: A claimed buy on Kraken with a valid cash proof.
+    When: The same journal row names another venue.
+    Then: The proof no longer holds.
+    """
+    await advance_oneshot(repo, request())
+    row = await journal(repo)
+    assert row is not None
+    async with repo.session() as session:
+        assert await cash_close_allowed(session, row)
+        row.exchange = "kraken_futures"
+        assert not await cash_close_allowed(session, row)
 
 
 async def test_live_quote_claim_cannot_use_receipt_time_tick_as_fallback(

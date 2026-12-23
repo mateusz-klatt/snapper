@@ -19,6 +19,7 @@ implementation in :mod:`snapper.infrastructure.exchanges.implementations.walutom
 
 import asyncio
 import contextlib
+import math
 from abc import ABC
 from abc import abstractmethod
 from collections import Counter
@@ -227,13 +228,27 @@ _DEFAULT_RETENTION = TradeCandleRetentionPolicy()
 
 @dataclass
 class _SymbolHistory:
-    """The bounded symbol's coverage boundary and refused or emitted minute fences."""
+    """The bounded symbol's event clock, coverage boundary and minute fences."""
 
     start: datetime
+    newest_event: float = -math.inf
+    received_at: float = 0.0
     closed_minutes: set[int] = field(default_factory=set)
     closed_minute: int | None = None
     refused_through: int | None = None
     warned_through: int | None = None
+
+    def observe(self, event_time: datetime) -> None:
+        """Set the clock by a received trade, even if it turns out to be a replay."""
+        self.newest_event = max(self.newest_event, event_time.timestamp())
+        self.received_at = monotonic()
+
+    def has_passed(self, minute_end: int, silence_grace: float) -> bool:
+        """Return whether no further trade can be expected before ``minute_end``."""
+        silence = monotonic() - self.received_at
+        return self.newest_event >= minute_end or (
+            self.newest_event + silence >= minute_end + silence_grace
+        )
 
 
 @dataclass(frozen=True)
@@ -505,7 +520,8 @@ class TradeCandleBuilder:
             self._watermark = trade.timestamp
         minute = trade.timestamp.replace(second=0, microsecond=0)
         key = (trade.symbol, int(minute.timestamp()))
-        self._symbol_history(trade.symbol, minute, self._watermark, observed_at)
+        history = self._symbol_history(trade.symbol, minute, self._watermark, observed_at)
+        history.observe(trade.timestamp)
         if self._already_seen(trade, key):
             return
         bucket = self._bucket_for_trade(trade, minute, key)
@@ -545,35 +561,35 @@ class TradeCandleBuilder:
             Full candle snapshots for dirty minutes strictly before the current minute.
         """
         current_minute = int(now_utc.replace(second=0, microsecond=0).timestamp())
-        return self._emit_dirty(lambda minute: minute < current_minute)
+        return self._emit_dirty(lambda key: key[1] < current_minute)
 
-    def pop_completed_by_event_watermark(self, grace_seconds: float) -> list[CandleUpdate]:
-        """Emit dirty minutes beyond the event watermark's interval-plus-grace boundary.
+    def pop_completed_by_symbol_clock(self, silence_grace_seconds: float) -> list[CandleUpdate]:
+        """Emit dirty minutes that are over on their own symbol's event clock.
+
+        A symbol's trades arrive in order, so its first trade of a later minute
+        closes the earlier ones at once. While the symbol is silent its clock runs
+        on in real time and has to pass the minute's end by the grace. Symbols never
+        close each other's minutes, because one feed can deliver some of them
+        minutes earlier than others.
 
         Args:
-            grace_seconds: Additional event-time delay allowed after a minute ends.
+            silence_grace_seconds: How far a silent symbol's clock runs past a
+                minute's end before the minute counts as complete.
 
         Returns:
-            Full dirty candle snapshots past the boundary, or an empty list before any trade.
+            Full snapshots of the dirty minutes that are over.
         """
-        if self._watermark is None:
-            return []
-        cutoff = self._watermark.timestamp() - self._interval_s - grace_seconds
-        return self._emit_dirty(lambda minute: minute <= cutoff)
+        return self._emit_dirty(
+            lambda key: self._histories[key[0]].has_passed(
+                key[1] + self._interval_s, silence_grace_seconds
+            )
+        )
 
-    def pop_all(self) -> list[CandleUpdate]:
-        """Flush dirty idle/shutdown buckets once while retaining bounded correction history.
-
-        Returns:
-            Full snapshots of all dirty buckets; unchanged retained buckets are omitted.
-        """
-        return self._emit_dirty(lambda _minute: True)
-
-    def _emit_dirty(self, should_emit: Callable[[int], bool]) -> list[CandleUpdate]:
+    def _emit_dirty(self, should_emit: Callable[[_BucketKey], bool]) -> list[CandleUpdate]:
         """Project full dirty accumulators and enforce per-symbol closed-minute retention."""
         result: list[CandleUpdate] = []
         for key in sorted(self._pending, key=lambda item: (item[1], item[0])):
-            if not should_emit(key[1]):
+            if not should_emit(key):
                 continue
             bucket = self._builders[key]
             result.append(

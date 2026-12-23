@@ -15,7 +15,14 @@ PHASE_DONE = "done"
 OUTCOME_SUCCESS = "success"
 OUTCOME_INCIDENT = "incident"
 PRICE_MAX_AGE = timedelta(seconds=15)
-LEG_DEADLINE = timedelta(minutes=3)
+BUY_DEADLINE = timedelta(minutes=3)
+EXIT_DEADLINE = timedelta(minutes=10)
+"""Time from a proven buy to a proven sell.
+
+A sell that is refused before the send costs up to two minutes: its dispatch
+TTL, the next reconciliation cycle and a new account read. The lot stays open
+meanwhile, so the exit gets time for several attempts. A buy gets only one.
+"""
 TERMINAL_COMMAND_STATUSES = frozenset({"filled", "rejected", "cancelled", "expired", "failed"})
 BAD_COMMAND_STATUSES = frozenset({"rejected", "cancelled", "expired", "failed"})
 OPEN_ORDER_STATUSES = frozenset({"pending", "open", "pending_new", "new", "partially_filled"})

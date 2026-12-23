@@ -1,8 +1,11 @@
 """Exercise the journal through the managed signal, outbox, and executor rails."""
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -10,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
@@ -87,7 +91,6 @@ class _Venue:
         self.orders: list[ExchangeOrderSnapshot] = []
         self.balances = {"BTC": Decimal(0)}
         monkeypatch.setattr(self.client, "create_order", self.create)
-        monkeypatch.setattr(self.client, "has_oneshot_open_orders", AsyncMock(return_value=False))
         monkeypatch.setattr(self.client, "verify_oneshot_quote_fees", AsyncMock(return_value=True))
         monkeypatch.setattr(self.client, "read_wallet_open_orders", self.open_orders)
         monkeypatch.setattr(self.client, "read_wallet_spot_totals", self.spot_totals)
@@ -241,8 +244,12 @@ class _RoundTrip:
         await self.trader._handle_signal_message(topic, payload.publish_to(topic))
 
     async def observe_venue(self) -> None:
-        """Run the executor's private evidence collector without starting sockets."""
-        await refresh_venue_evidence(self.repository, self.venue.client, self.revision, NOW)
+        """Run the executor's private evidence collector without starting sockets.
+
+        One pass verifies the fees of a filled leg and the next reads the account.
+        """
+        for at in (NOW - timedelta(seconds=5), NOW):
+            await refresh_venue_evidence(self.repository, self.venue.client, self.revision, at)
         await self.executor._refresh_kraken_wallet_exposure()
 
 
@@ -378,16 +385,21 @@ async def test_recovered_buy_keeps_exact_fills_during_journal_read_failure(
     assert result is not None and result.phase == "buy_filled"
 
 
+async def _shard_checkpoint(session: AsyncSession) -> TradeProjectionCheckpoint | None:
+    """Read the current stored position of the round trip."""
+    return await session.scalar(
+        select(TradeProjectionCheckpoint).where(
+            TradeProjectionCheckpoint.shard_key == shard_key(),
+            TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,
+        )
+    )
+
+
 async def _assert_checkpoints_and_fills(repo: SQLAlchemyRepository) -> None:
     """Verify the exact recorded deltas and consumed final flat checkpoint."""
     async with repo.session() as session:
         rows = list(await session.scalars(select(VenueEvent).order_by(VenueEvent.id)))
-        checkpoint = await session.scalar(
-            select(TradeProjectionCheckpoint).where(
-                TradeProjectionCheckpoint.shard_key == shard_key(),
-                TradeProjectionCheckpoint.known_to == KNOWN_TO_MAX,
-            )
-        )
+        checkpoint = await _shard_checkpoint(session)
     fills = [row for row in rows if row.event_type == "fill_observed"]
     assert [row.fill_size for row in fills] == [0.00002, 0.00004, 0.00004, 0.00002]
     assert rows.index(next(row for row in rows if row.event_type == "order_accepted")) > rows.index(
@@ -417,12 +429,13 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
         client: KrakenExchangeClient,
         revision: CredentialVersion,
         now: datetime,
-    ) -> None:
+    ) -> bool:
         assert repository is repo
         assert client is run.venue.client
         assert revision == run.revision
         assert now.tzinfo is UTC
         run.executor.running = False
+        return True
 
     proof = AsyncMock(side_effect=collect)
     monkeypatch.setattr("snapper.messaging.executors.kraken.refresh_venue_evidence", proof)
@@ -437,17 +450,60 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     assert run.executor._create_supervised_tasks(False) == []
 
 
-async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
+async def test_evidence_worker_counts_the_samples_of_the_loss_worker(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Native quote fees alongside non-zero fee_usd_equiv advance to the closing SELL.
+    """Let the loss guard's own count decide when the evidence is read again.
+
+    Given: A Kraken executor whose loss guard has stored three valid samples.
+    When: The evidence worker starts, the guard stores one more, and the executor stops.
+    Then: The worker sees each of these changes.
+    """
+    run = await _roundtrip(repo, monkeypatch)
+    monkeypatch.setattr(
+        ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=lambda _: [])
+    )
+    sampler = MagicMock(valid_samples=3, run=AsyncMock())
+    monkeypatch.setattr(
+        "snapper.messaging.executors.kraken.LiveLossSampler", MagicMock(return_value=sampler)
+    )
+    seen: list[tuple[int, bool]] = []
+
+    async def keep(
+        _: Callable[[], Awaitable[bool]],
+        valid_samples: Callable[[], int],
+        running: Callable[[], bool],
+    ) -> None:
+        seen.append((valid_samples(), running()))
+        sampler.valid_samples += 1
+        seen.append((valid_samples(), running()))
+        run.executor.running = False
+        seen.append((valid_samples(), running()))
+
+    monkeypatch.setattr("snapper.messaging.executors.kraken.keep_venue_evidence", keep)
+    await asyncio.gather(*run.executor._create_supervised_tasks(False))
+    assert seen == [(3, True), (4, True), (4, False)]
+
+
+@pytest.mark.parametrize(
+    "buy_fills",
+    [(("0.00006", "0.00006"),), (("0.00002", "0.00002"), ("0.00006", "0.00004"))],
+    ids=["whole", "split"],
+)
+async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    buy_fills: tuple[tuple[str, str], ...],
+) -> None:
+    """Every fee of a round trip reaches the realized P&L in EUR.
 
     Given: A BTC-EUR one-shot run where the executor receives Kraken WS v2 fills
         carrying native EUR fees and a non-zero fee_usd_equiv.
-    When: The BUY fills, the executor records USD fee accounting alongside the
-        preserved EUR fee payload, and the closing SELL executes.
+    When: The BUY fills in one or two parts and the closing SELL executes at the
+        same price.
     Then: The BUY does not incident as fee-asset, the closing SELL is sent, and
-        the round trip succeeds with USD execution fee accounting preserved.
+        the round trip succeeds. Each fill is stored with its EUR fee, and the
+        realized P&L is exactly the loss of all fees.
     """
     await _add_catalog_scope(repo)
     run = await _roundtrip(repo, monkeypatch)
@@ -455,7 +511,8 @@ async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
     await strategy._poll_once()
     await run.outbox._dispatch_batch()
     assert len(run.venue.orders) == 1
-    await run.venue.fill(0, "0.00006", "0.00006", fee_usd_equiv=0.011)
+    for cumulative, delta in buy_fills:
+        await run.venue.fill(0, cumulative, delta, fee_usd_equiv=0.011)
     await run.reconciler._reconcile_cycle()
     await strategy._poll_once()
     claimed = await journal(repo)
@@ -472,8 +529,11 @@ async def test_btc_eur_fills_with_fee_usd_equiv_reach_closing_sell(
     assert finished is not None and finished.phase == "done" and finished.outcome == "success"
     async with repo.session() as session:
         executions = list(await session.scalars(select(Execution)))
-    assert len(executions) == 2
-    assert all(row.fee_asset == "USD" for row in executions)
+        checkpoint = await _shard_checkpoint(session)
+    fees = [(row.fee, row.fee_asset) for row in executions]
+    assert fees == [(0.01, "EUR")] * (len(buy_fills) + 1)
+    assert checkpoint is not None and checkpoint.position_qty == 0
+    assert checkpoint.realized_pnl == pytest.approx(-0.01 * len(fees))
 
 
 async def _stop_and_refuse_buy(repo: SQLAlchemyRepository) -> None:

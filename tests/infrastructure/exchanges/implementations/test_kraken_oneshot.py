@@ -101,22 +101,43 @@ async def test_native_quote_flag_preserves_existing_post_flag() -> None:
     assert native_call.args[2]["oflags"] == "post,fciq"
 
 
+def _open_order(pair: str, status: str = "open") -> dict[str, object]:
+    """Return one working cash order as Kraken lists it."""
+    descr = {
+        "pair": pair,
+        "type": "buy",
+        "ordertype": "limit",
+        "price": "1000.0",
+        "leverage": "none",
+    }
+    return {"status": status, "descr": descr, "vol": "1.0", "vol_exec": "0.0", "oflags": "fciq"}
+
+
+async def _listed_pairs(client: KrakenExchangeClient) -> list[str] | None:
+    """Name the pair of every open order, or None when one of them has no known pair."""
+    try:
+        return [order.terms.instrument for order in await client.read_wallet_open_orders()]
+    except ValueError as exc:
+        assert str(exc) == "Invalid live wallet order terms"
+        return None
+
+
 @pytest.mark.parametrize(
     ("orders", "expected"),
     [
-        ({"open": {}}, False),
-        ({"open": {"O1": {"descr": {"pair": "XBTEUR"}, "status": "pending"}}}, True),
-        ({"open": {"O1": {"descr": {"pair": "XBTUSD"}}}}, False),
+        ({"open": {}}, []),
+        ({"open": {"O1": _open_order("XBTEUR", "pending")}}, ["BTC-EUR"]),
+        ({"open": {"O1": _open_order("XBTUSD")}}, ["BTC-USD"]),
     ],
 )
 async def test_scope_read_is_private_and_unfiltered(
-    orders: dict[str, object], expected: bool
+    orders: dict[str, object], expected: list[str]
 ) -> None:
     """Read raw private OpenOrders without omitting pending venue orders.
 
     Given authenticated Kraken orders without local command identities,
     When the executor reads the account's raw open orders,
-    Then any order on the instrument counts and the query uses private routing.
+    Then every order is listed and the query uses private routing.
     """
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
     private = MagicMock()
@@ -129,7 +150,7 @@ async def test_scope_read_is_private_and_unfiltered(
             side_effect={"XBTEUR": "BTC-EUR", "XBTUSD": "BTC-USD"}.__getitem__,
         ),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is expected
+        assert await _listed_pairs(client) == expected
 
     read.assert_awaited_once_with(
         private.privatePostOpenOrders,
@@ -140,25 +161,6 @@ async def test_scope_read_is_private_and_unfiltered(
         egress_operation="privatePostOpenOrders",
         egress_target=ccxt_proxy_target(private),
     )
-
-
-@pytest.mark.parametrize("include_foreign", [False, True])
-async def test_open_orders_excludes_only_the_completed_leg(include_foreign: bool) -> None:
-    """Ignore the completed leg even when Kraken briefly reports it as open.
-
-    Given: The account lists the completed leg and possibly a distinct order in scope.
-    When: The client scans by venue order ID.
-    Then: Only the distinct order can block the leg.
-    """
-    client = KrakenExchangeClient(api_key="key", api_secret="secret")
-    orders = {"O1": {"descr": {"pair": "XBTEUR"}}}
-    if include_foreign:
-        orders["O2"] = orders["O1"]
-    with (
-        patch.object(client, "_read_oneshot_private_result", return_value={"open": orders}),
-        patch.object(kraken_module, "kraken_rest_to_native", return_value="BTC-EUR"),
-    ):
-        assert await client.has_oneshot_open_orders("BTC-EUR", "O1") is include_foreign
 
 
 async def test_oneshot_presend_failure_does_not_fall_back_to_vpn() -> None:
@@ -181,7 +183,7 @@ async def test_oneshot_presend_failure_does_not_fall_back_to_vpn() -> None:
         ) as read,
         pytest.raises(ConnectionRefusedError, match="direct unavailable"),
     ):
-        await client.has_oneshot_open_orders("BTC-EUR")
+        await client.read_wallet_open_orders()
     read.assert_called_once_with({})
     pool.reserve_private_direct.assert_called_once()
     pool.reserve_private_fallback.assert_not_called()
@@ -203,41 +205,47 @@ async def test_malformed_open_orders_cannot_prove_absence(orders: dict[str, obje
         patch.object(client, "_read_oneshot_private_result", return_value=orders),
         pytest.raises(RuntimeError, match="malformed open"),
     ):
-        await client.has_oneshot_open_orders("BTC-EUR")
+        await client.read_wallet_open_orders()
 
 
 @pytest.mark.parametrize(
     "orders",
     [{"open": {1: {}}}, {"open": {None: {}}}, {"open": {"": {}}}, {"open": {"O1": None}}],
 )
-async def test_malformed_open_order_counts_as_unsafe(orders: dict[str, object]) -> None:
-    """Keep positively observed unknown orders in scope.
+async def test_malformed_open_order_rejects_the_whole_read(orders: dict[str, object]) -> None:
+    """Never leave an unclassifiable order out of the list.
 
     Given: The authenticated open-order mapping contains an unclassifiable row.
-    When: The client scans the account's open orders.
-    Then: The row triggers the same incident as an identified open order.
+    When: The client reads the account's open orders.
+    Then: The read fails instead of returning the orders it could parse.
     """
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
-    with patch.object(client, "_read_oneshot_private_result", return_value=orders):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+    with (
+        patch.object(client, "_read_oneshot_private_result", return_value=orders),
+        pytest.raises(ValueError, match="Malformed Kraken wallet order"),
+    ):
+        await client.read_wallet_open_orders()
 
 
 async def test_unmapped_open_order_cannot_prove_absence() -> None:
     """An open order with an unresolvable symbol is unsafe for the exit.
 
     Given a native open order on an unknown pair,
-    When the client scans the account's open orders,
-    Then the undecodable pair counts as an open-order incident.
+    When the client reads the account's open orders,
+    Then the whole read is rejected, so the order cannot be overlooked.
     """
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
-    orders = {"open": {"O1": {"descr": {"pair": "unmapped"}}}}
     with (
-        patch.object(client, "_read_oneshot_private_result", return_value=orders),
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O1": _open_order("unmapped")}},
+        ),
         patch.object(
             kraken_module, "kraken_rest_to_native", side_effect=ValueError("unknown pair")
         ),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+        assert await _listed_pairs(client) is None
 
 
 def _loaded_spot_client() -> KrakenExchangeClient:
@@ -291,34 +299,34 @@ def _loaded_spot_client() -> KrakenExchangeClient:
 
 
 @pytest.mark.parametrize(
-    ("pair", "filled_order_id", "expected"),
+    ("pair", "expected"),
     [
-        ("XBTUSD", None, False),
-        ("XXBTZUSD", None, False),
-        ("ETHEUR", None, False),
-        ("SOLEUR", None, False),
-        ("XBTEUR", None, True),
-        ("XXBTZEUR", None, True),
-        ("XBTEUR", "O1", False),
-        ("UNKNOWNPAIR", None, True),
-        ("", None, True),
+        ("XBTUSD", ["BTC-USD"]),
+        ("XXBTZUSD", ["BTC-USD"]),
+        ("ETHEUR", ["ETH-EUR"]),
+        ("SOLEUR", ["SOL-EUR"]),
+        ("XBTEUR", ["BTC-EUR"]),
+        ("XXBTZEUR", ["BTC-EUR"]),
+        ("UNKNOWNPAIR", None),
+        ("", None),
     ],
 )
 async def test_open_orders_resolves_loaded_spot_catalog_by_altname_and_id(
-    pair: str, filled_order_id: str | None, expected: bool
+    pair: str, expected: list[str] | None
 ) -> None:
     """Resolve OpenOrders pairs through the loaded spot market catalog.
 
     Given: A Kraken client with loaded spot markets and an OpenOrders entry.
-    When: The open order names an unrelated pair by altname or id, the run's
-        own pair by altname or id, or an unknown pair.
-    Then: Unrelated pairs do not block, the run's own pair blocks unless
-        excluded by order id, and unknown pairs fail closed.
+    When: The open order names its pair by altname, by id, or by an unknown name.
+    Then: The loaded catalog names the pair, and an unknown pair rejects the read.
     """
     client = _loaded_spot_client()
-    orders = {"open": {"O1": {"descr": {"pair": pair}}}}
     with (
-        patch.object(client, "_read_oneshot_private_result", return_value=orders),
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            return_value={"open": {"O1": _open_order(pair)}},
+        ),
         patch.object(
             kraken_module,
             "kraken_rest_to_native",
@@ -329,7 +337,7 @@ async def test_open_orders_resolves_loaded_spot_catalog_by_altname_and_id(
             ),
         ),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR", filled_order_id) is expected
+        assert await _listed_pairs(client) == expected
 
 
 @pytest.mark.parametrize(
@@ -381,8 +389,8 @@ async def test_open_orders_fails_closed_for_non_spot_or_malformed_markets(
 
     Given: A loaded catalog containing a non-spot or malformed market entry
         matching an OpenOrders pair.
-    When: Checking open orders on the run's instrument.
-    Then: The order cannot be proven unrelated and blocks fail-closed.
+    When: Reading the account's open orders.
+    Then: The order cannot be proven unrelated, so the read is rejected.
     """
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
     client._ccxt_client.markets = {"BAD": None, "TARGET": market_entry}
@@ -391,12 +399,12 @@ async def test_open_orders_fails_closed_for_non_spot_or_malformed_markets(
         if isinstance(market_entry, dict) and market_entry.get("altname")
         else "NO_MATCH"
     )
-    orders = {"open": {"O1": {"descr": {"pair": pair}}}}
+    orders = {"open": {"O1": _open_order(pair)}}
     with (
         patch.object(client, "_read_oneshot_private_result", return_value=orders),
         patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unmapped")),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+        assert await _listed_pairs(client) is None
 
 
 async def test_ledger_verifier_uses_private_executor_client() -> None:
@@ -602,10 +610,10 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
 
     Given: A warm CCXT market cache that holds only BTC/EUR while an open order
         exists for a pair missing from cache.markets.
-    When: Checking for unsafe open orders with AssetPairs id known to
+    When: Reading open orders with an AssetPairs id known to
         kraken_rest_to_native, via options marketsByAltname, or truly unknown.
-    Then: Foreign mapped or altname-resolved pairs do not block BTC-EUR, own
-        pair resolved via fallback blocks, and unmapped pairs fail closed.
+    Then: Mapped and altname-resolved pairs get their name, and unmapped or
+        non-spot pairs reject the read.
     """
     btc_eur = {
         "id": "XXBTZEUR",
@@ -631,7 +639,7 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
         patch.object(
             client,
             "_read_oneshot_private_result",
-            return_value={"open": {"O-FOR": {"descr": {"pair": "SOLUSD"}}}},
+            return_value={"open": {"O-FOR": _open_order("SOLUSD")}},
         ),
         patch.object(
             kraken_module,
@@ -639,27 +647,27 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
             side_effect=lambda pair: "SOL-USD" if pair == "SOLUSD" else None,
         ),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is False
+        assert await _listed_pairs(client) == ["SOL-USD"]
 
     client._ccxt_client.options = {"marketsByAltname": {"SOLUSD": sol_usd}}
     with (
         patch.object(
             client,
             "_read_oneshot_private_result",
-            return_value={"open": {"O-FOR": {"descr": {"pair": "SOLUSD"}}}},
+            return_value={"open": {"O-FOR": _open_order("SOLUSD")}},
         ),
         patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unmapped")),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is False
+        assert await _listed_pairs(client) == ["SOL-USD"]
 
     client._ccxt_client.markets = {"SOL/USD": sol_usd}
     client._ccxt_client.options = {"marketsByAltname": {"XBTEUR": btc_eur}}
     with patch.object(
         client,
         "_read_oneshot_private_result",
-        return_value={"open": {"O-OWN": {"descr": {"pair": "XBTEUR"}}}},
+        return_value={"open": {"O-OWN": _open_order("XBTEUR")}},
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+        assert await _listed_pairs(client) == ["BTC-EUR"]
 
     client._ccxt_client.markets = {"BTC/EUR": btc_eur}
     client._ccxt_client.options = {}
@@ -667,11 +675,11 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
         patch.object(
             client,
             "_read_oneshot_private_result",
-            return_value={"open": {"O-UNK": {"descr": {"pair": "NOPEUSD"}}}},
+            return_value={"open": {"O-UNK": _open_order("NOPEUSD")}},
         ),
         patch.object(kraken_module, "kraken_rest_to_native", side_effect=ValueError("unknown")),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+        assert await _listed_pairs(client) is None
 
     client._ccxt_client.markets = {
         "BTC/EUR": btc_eur,
@@ -686,8 +694,8 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
         patch.object(
             client,
             "_read_oneshot_private_result",
-            return_value={"open": {"O-NONSPOT": {"descr": {"pair": "DERIVPAIR"}}}},
+            return_value={"open": {"O-NONSPOT": _open_order("DERIVPAIR")}},
         ),
         patch.object(kraken_module, "kraken_rest_to_native", return_value="SOL-USD"),
     ):
-        assert await client.has_oneshot_open_orders("BTC-EUR") is True
+        assert await _listed_pairs(client) is None

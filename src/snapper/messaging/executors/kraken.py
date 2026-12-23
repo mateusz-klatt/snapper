@@ -28,19 +28,35 @@ client is created.
 import asyncio
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 
+from loguru import logger
+
+from snapper.application.oneshot_roundtrip.venue import keep_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
-from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import OrderEventEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
+from snapper.data.repository_types import TradeCommandRow
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.executors.base import _DISPATCHED_VERIFY_MIN_AGE_S
 from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.executors.base import PendingOrderState
+from snapper.messaging.schemas.data import OrderRequestData
+
+_END_UNSENT_TIMEOUT_S = 15.0
+"""Bound on a frame's own closure and on a whole pass of the sweep.
+
+A held wallet fence can use up a pass. The orders behind it wait for the next one.
+"""
+
+_NEVER_SENT_ERROR = "command was never sent to Kraken"
 
 
 @register_process(
@@ -88,14 +104,6 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         repository = self.repository
         if revision is not None and isinstance(repository, SQLAlchemyRepository):
             client = self._require_exchange_client()
-            tasks.append(
-                asyncio.create_task(
-                    self._supervise_loop(
-                        "oneshot_venue",
-                        lambda: self._oneshot_venue_loop(repository, client, revision),
-                    )
-                )
-            )
             sampler = LiveLossSampler(
                 repository,
                 client,
@@ -104,21 +112,201 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             )
             tasks.append(
                 asyncio.create_task(
+                    self._supervise_loop(
+                        "oneshot_venue",
+                        lambda: keep_venue_evidence(
+                            lambda: refresh_venue_evidence(
+                                repository, client, revision, datetime.now(UTC)
+                            ),
+                            lambda: sampler.valid_samples,
+                            lambda: self.running,
+                        ),
+                    )
+                )
+            )
+            tasks.append(
+                asyncio.create_task(
                     self._supervise_loop("live_loss", lambda: sampler.run(lambda: self.running))
                 )
             )
         return tasks
 
-    async def _oneshot_venue_loop(
+    async def _reject_if_stale(
+        self, order: OrderRequestData, *, pending: PendingOrderState | None = None
+    ) -> bool:
+        """Reject a stale frame that was never claimed without asking Kraken.
+
+        The base gate needs Kraken to confirm that the order is absent, and it
+        drops the frame when Kraken doesn't answer. Nobody then learns that the
+        order never left. A missing send claim proves it locally. The base gate
+        still decides about every other frame.
+
+        Args:
+            order: The incoming order request.
+            pending: The original pending state when rechecking a held frame.
+
+        Returns:
+            True when the command was consumed here, False when it may be sent.
+        """
+        ttl = self._resolve_dispatch_ttl()
+        stale = (
+            ttl > 0
+            and order.signaled_at is not None
+            and (datetime.now(UTC) - order.signaled_at).total_seconds() > ttl
+        )
+        if stale and await self._end_unsent_order(order, pending=pending):
+            return True
+        return await super()._reject_if_stale(order, pending=pending)
+
+    async def _reconcile_with_exchange_unlocked(self) -> bool:
+        """End orders that provably never left, then reconcile with Kraken.
+
+        The first step asks Kraken nothing, so an outage there can't keep the
+        capacity of an unsent order reserved or hold back a covered exit.
+
+        Returns:
+            Whether the venue answered, see the base class.
+        """
+        await self._end_unsent_orders()
+        return await super()._reconcile_with_exchange_unlocked()
+
+    async def _end_unsent_orders(self) -> None:
+        """End every aged dispatched order whose send was never claimed.
+
+        This holds at any age, with the dispatch TTL disabled and while Kraken
+        is down, where a lookup that finds nothing proves nothing. The whole
+        pass is bounded, because the live halt and every venue read of this
+        cycle wait for it. Orders it doesn't reach wait for the next cycle.
+        """
+        try:
+            async with asyncio.timeout(_END_UNSENT_TIMEOUT_S):
+                for command in await self._aged_dispatched_commands():
+                    if command["client_order_id"] not in self.pending_orders:
+                        await self._end_abandoned_command(command)
+        except Exception as exc:
+            logger.warning("Unsent Kraken orders wait for the next cycle: {!r}", exc)
+
+    async def _aged_dispatched_commands(self) -> list[TradeCommandRow]:
+        """Read the unresolved orders that left the outbox too long ago to be on their way."""
+        repository = self.repository
+        if not isinstance(repository, SQLAlchemyRepository):
+            return []
+        min_age_s = max(_DISPATCHED_VERIFY_MIN_AGE_S, self._resolve_dispatch_ttl() * 2)
+        cutoff = datetime.now(UTC) - timedelta(seconds=min_age_s)
+        commands = await repository.get_unresolved_dispatched_commands(
+            self._get_exchange_name(), self.wallet_public_id, cutoff
+        )
+        return [
+            command
+            for command in commands
+            if (command["dispatched_at"] or command["created_at"]) < cutoff
+        ]
+
+    async def _end_abandoned_command(self, command: TradeCommandRow) -> None:
+        """End one untracked order, or only free its capacity when its terms are unusable."""
+        client_id = command["client_order_id"]
+        order = self._reconstruct_dispatched_order(command, client_id, self._get_exchange_name())
+        if order is None:
+            await self._close_unsent(client_id)
+        else:
+            await self._end_unsent_order(order, command=command)
+
+    async def _end_unsent_order(
         self,
-        repository: SQLAlchemyRepository,
-        client: KrakenExchangeClient,
-        revision: CredentialVersion,
-    ) -> None:
-        """Refresh evidence while a journaled leg is awaiting exit or completion."""
-        while self.running:
-            await refresh_venue_evidence(repository, client, revision, datetime.now(UTC))
-            await asyncio.sleep(1)
+        order: OrderRequestData,
+        *,
+        pending: PendingOrderState | None = None,
+        command: TradeCommandRow | None = None,
+    ) -> bool:
+        """Close an unsent order's reservation, then give the order its final status.
+
+        The closure comes first. It frees the capacity even when the order's
+        stored terms are unusable, and it stops a late frame. The final status
+        comes last, because it ends the search for this command: an interrupted
+        attempt starts over in the next cycle. A fired protective order gets
+        its own retirement, which lets its plan send a replacement. If the plan
+        can't take it back, the order stays unresolved and every pass says so.
+
+        Args:
+            order: Order that nobody is about to send.
+            pending: The pending state owned by a held frame, if any.
+            command: The durable command when the caller has it.
+
+        Returns:
+            Whether the order provably never left. Otherwise only Kraken can tell.
+        """
+        client_id = order.client_order_id
+        if not await self._close_unsent(client_id):
+            return False
+        if self.pending_orders.get(client_id) is not pending or await self._is_refused(client_id):
+            return True
+        if await self._refuse_inconsistent_command_material(order):
+            return True
+        if not await self._disposition_stale_protective_child(
+            order, pending=pending, command=command
+        ):
+            await self._reject_unsent_order(order)
+        elif not await self._is_refused(client_id):
+            logger.warning(
+                "Protective Kraken order {} never left, but its plan can't take it back", client_id
+            )
+        return True
+
+    async def _is_refused(self, client_id: str) -> bool:
+        """Check whether an unsent order already has a recorded refusal.
+
+        A late frame can get one while the closure waits for the wallet fence.
+        A second refusal of another kind would contradict it and keep the order
+        guard closed until its owner resets it. If the events can't be read, the
+        order counts as refused and the next pass decides.
+        """
+        repository = self._require_sqlalchemy_repository()
+        key = self._delivery_identity(client_id)
+        try:
+            return await repository.has_order_submit_evidence(
+                key
+            ) or await repository.has_venue_event(key, "order_rejected")
+        except Exception as exc:
+            logger.warning("Cannot read the events of Kraken order {}: {!r}", client_id, exc)
+            return True
+
+    async def _close_unsent(self, client_id: str) -> bool:
+        """Close one reservation that was never claimed. A failure is retried later."""
+        admission = self._kraken_wallet_admission(self.exchange_client)
+        if admission is None:
+            return False
+        try:
+            async with asyncio.timeout(_END_UNSENT_TIMEOUT_S):
+                return await admission.close_unsent(client_id)
+        except Exception as exc:
+            logger.warning("Cannot close unsent Kraken order {}: {!r}", client_id, exc)
+            return False
+
+    async def _reject_unsent_order(self, order: OrderRequestData) -> None:
+        """Release the engine's intent, and record the rejection once that is published."""
+        client_id = order.client_order_id
+        if not await self._publish_order_status(order, OrderEventEnum.REJECTED):
+            logger.warning("Rejection of unsent Kraken order {} is not published yet", client_id)
+            return
+        try:
+            await self._record_venue_event(
+                {
+                    "event_type": "order_rejected",
+                    "exchange_name": self._get_exchange_name(),
+                    "instrument": order.instrument,
+                    "client_order_id": client_id,
+                    "side": order.side,
+                    "error": _NEVER_SENT_ERROR,
+                    "strategy_tag": order.strategy_tag,
+                }
+            )
+        except Exception as exc:
+            logger.warning(
+                "Rejection of unsent Kraken order {} is not recorded yet: {}", client_id, exc
+            )
+            return
+        self._dispatched_absence_counts.pop(client_id, None)
+        logger.warning("Rejected Kraken order {}: {}", client_id, _NEVER_SENT_ERROR)
 
     def _create_exchange_client(self) -> KrakenExchangeClient:
         """Create authenticated Kraken client.

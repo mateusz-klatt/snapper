@@ -42,6 +42,7 @@ from tests.application.oneshot_roundtrip.support import fill_command
 from tests.application.oneshot_roundtrip.support import journal
 from tests.application.oneshot_roundtrip.support import later
 from tests.application.oneshot_roundtrip.support import persist
+from tests.application.oneshot_roundtrip.support import record_reservation_fact
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.test_edges import _halt
@@ -73,7 +74,7 @@ async def _prove_buy(repo: SQLAlchemyRepository) -> str:
     assert stored.buy_execution_public_id
     assert stored.buy_checkpoint_watermark == event_id
     assert stored.proven_long_text == "0.00006"
-    assert stored.exit_deadline is not None
+    assert stored.exit_deadline == NOW + timedelta(minutes=10, seconds=5)
     return instrument_id
 
 
@@ -241,11 +242,11 @@ async def test_exit_paths_incident_or_wait(repo: SQLAlchemyRepository) -> None:
     """
     instrument_id = await _prove_buy(repo)
     waiting = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6), price=None)))
-    assert waiting.phase == "buy_filled" and waiting.envelope is None
+    assert waiting.phase == "buy_filled" and waiting.waiting == "price"
     quiet = await advance_oneshot(
         repo, request(Poll(now=NOW + timedelta(seconds=6), allow_publish=False))
     )
-    assert quiet.envelope is None
+    assert quiet.envelope is None and quiet.waiting == "publisher"
     async with repo.session() as session:
         instrument = await session.scalar(
             select(Instrument).where(Instrument.public_id == instrument_id)
@@ -490,21 +491,21 @@ async def test_foreign_order_blocks_the_exit(repo: SQLAlchemyRepository) -> None
     assert blocked.outcome == "incident"
 
 
-async def test_sell_rejection_deadline_and_dust(repo: SQLAlchemyRepository) -> None:
-    """A rejected sell incidents, and dust after a full sell incidents.
+async def test_rejection_of_a_sent_sell_is_an_incident(repo: SQLAlchemyRepository) -> None:
+    """End the round trip when a sell that Snapper claimed for sending is rejected.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: A rejected sell incidents, and dust after a full sell incidents.
+    Given: A sell with a send claim, so the venue may have seen it.
+    When: The command ends as rejected and the strategy polls again.
+    Then: The journal records an incident and no other sell follows.
     """
-    client, instrument_id = await _claim_sell(repo)
+    client_id, _ = await _claim_sell(repo)
+    await record_reservation_fact(repo, client_id, "started")
     command_id = (await _row(repo)).sell_command_public_id
     assert command_id is not None
     await repo.update_trade_command_status(command_id, "rejected", NOW, str(uuid7()), 40)
     rejected = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=8))))
     assert (await _row(repo)).incident_reason == "rejected"
     assert rejected.outcome == "incident"
-    del client, instrument_id
 
 
 async def test_sell_deadline_and_duplicate(
@@ -564,21 +565,19 @@ async def test_busy_scope_blocks_buy_admission(repo: SQLAlchemyRepository) -> No
 
 
 async def test_sell_admission_blocks(repo: SQLAlchemyRepository) -> None:
-    """A sell with the wrong engine position incidents and does not insert.
+    """End the round trip when the engine does not hold the long that the exit sells.
 
-    Given: The one-shot round-trip scope used by this test.
-    When: The scenario described above is exercised.
-    Then: A sell with the wrong engine position incidents and does not insert.
+    Given: A claimed exit for the proven long.
+    When: An engine with a flat position hands the exit over.
+    Then: The journal records an incident and stores no command.
     """
-    instrument_id = await _prove_buy(repo)
+    await _prove_buy(repo)
     sell = await advance_oneshot(repo, request(Poll(now=NOW + timedelta(seconds=6))))
     assert sell.envelope is not None
-    flying = Admit(now=NOW + timedelta(seconds=6), strength=0.0, command_side="sell", position=0.0)
-    flying.in_flight = True
-    blocked = await admit_oneshot(repo, admission(sell.envelope.public_id, flying))
-    assert (await _row(repo)).incident_reason == "engine-pending"
+    flat = Admit(now=NOW + timedelta(seconds=6), strength=0.0, command_side="sell", position=0.0)
+    blocked = await admit_oneshot(repo, admission(sell.envelope.public_id, flat))
+    assert (await _row(repo)).incident_reason == "engine-position"
     assert blocked.client_order_id is None
-    del instrument_id
 
 
 async def test_config_shapes_and_store_failure(

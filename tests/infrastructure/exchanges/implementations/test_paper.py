@@ -37,6 +37,7 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
+from snapper.infrastructure.exchanges.paper_fees import PaperFeeTerms
 from tests.helpers.paper_fees import seed_paper_contract
 
 
@@ -285,17 +286,37 @@ def _fill_candle(close: float, *, age: int = 0) -> ActiveCandlePriceRow:
     }
 
 
+@pytest.mark.parametrize("name", ["PAPER_FEE_BPS", "PAPER_FUTURES_FEE_BPS"])
 @pytest.mark.parametrize("value", ["-1", "nan", "inf"])
-def test_invalid_paper_fee(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_invalid_paper_fee(name: str, value: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Reject negative and non-finite paper fee settings.
 
     Given: An invalid rate in the environment,
     When: Bootstrap settings load,
     Then: Validation fails before any orders are accepted.
     """
-    monkeypatch.setenv("PAPER_FEE_BPS", value)
-    with pytest.raises(ValidationError, match="PAPER_FEE_BPS"):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError, match=name):
         BootstrapSettingsLoader(_env_file=None)
+
+
+@pytest.mark.parametrize(
+    ("venue", "rate"),
+    [("kraken_futures", 0.0005), ("kraken", 0.008), ("walutomat", 0.008), (None, 0.008)],
+)
+def test_default_paper_fee_depends_on_the_venue(
+    venue: str | None, rate: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Futures cost 5 basis points by default and everything else 80.
+
+    Given: No paper fee in the environment,
+    When: A venue's rate is read,
+    Then: Only Kraken Futures gets the lower one, and an unknown venue the higher one.
+    """
+    for name in ("PAPER_FEE_BPS", "PAPER_FUTURES_FEE_BPS"):
+        monkeypatch.delenv(name, raising=False)
+    settings = BootstrapSettingsLoader(_env_file=None)
+    assert settings.paper_fee_rate(venue) == pytest.approx(rate)
 
 
 @pytest.mark.asyncio
@@ -2052,14 +2073,15 @@ async def test_paper_contract_fees(
     monkeypatch: pytest.MonkeyPatch,
     case: tuple[str, str, str, str],
 ) -> None:
-    """Charge paper cash value for both paper mirrors and registered wire names.
+    """Charge the futures rate on paper cash value for mirrors and registered wire names.
 
     Given: A mapped linear or inverse contract with explicit venue terms,
     When: Two contracts fill at 500 through each naming convention,
-    Then: Both pay 80 basis points on the same 1,000 USD as the paper portfolio.
+    Then: Both pay 5 basis points on the same 1,000 USD as the paper portfolio.
     """
     symbol, alias, model, kind = case
     monkeypatch.setattr(get_bootstrap_settings(), "paper_fee_bps", 80.0)
+    monkeypatch.setattr(get_bootstrap_settings(), "paper_futures_fee_bps", 5.0)
     await seed_paper_contract(future_catalog_repo, symbol, alias, model, kind)
     for source in (None, ExchangeEnum.KRAKEN_FUTURES):
         async with PaperExchangeClient(
@@ -2067,8 +2089,8 @@ async def test_paper_contract_fees(
         ) as client:
             for name in (symbol, alias):
                 fill = await _priced_fill(client, name)
-                assert fill.fees == [ExecutionFeeBreakdown(asset="USD", quantity=8.0)]
-                assert fill.fee_usd_equiv == 8.0
+                assert fill.fees == [ExecutionFeeBreakdown(asset="USD", quantity=0.5)]
+                assert fill.fee_usd_equiv == 0.5
 
 
 @pytest.mark.asyncio
@@ -2282,14 +2304,16 @@ async def test_cancel_during_fee_lookup(monkeypatch: pytest.MonkeyPatch, disconn
     started = asyncio.Event()
     resume = asyncio.Event()
 
-    async def delayed_fee(*args: object) -> ExecutionFeeBreakdown:
+    async def delayed_terms(*args: object) -> PaperFeeTerms:
         """Hold the simulator at the fee lookup until cancellation."""
         started.set()
         await resume.wait()
-        return ExecutionFeeBreakdown(asset="USD", quantity=8.0)
+        return PaperFeeTerms(quotes=frozenset({"USD"}))
 
     async with PaperExchangeClient(fill_delay=0) as client:
-        with patch("snapper.infrastructure.exchanges.implementations.paper.paper_fee", delayed_fee):
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.paper.paper_fee_terms", delayed_terms
+        ):
             order = await client.create_order(
                 ExchangeOrderRequest(
                     symbol="BTC-USD",

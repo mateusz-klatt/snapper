@@ -30,10 +30,15 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.config.app import AppSettings
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.partitioning import ShardOwnership
+from snapper.core.types import ExchangeEnum
+from snapper.data.models import Instrument
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
 from snapper.infrastructure.security.encryption import get_encryption_service
+from snapper.infrastructure.symbols.functions import invalidate_available_symbols_cache
+from snapper.infrastructure.symbols.mapper import CapabilityInfo
+from snapper.infrastructure.symbols.mapper import SymbolMapperService
 from snapper.messaging.executors.paper import PaperOrderExecutor
 from snapper.messaging.infrastructure.broker import ZmqBrokerThread
 from snapper.messaging.schemas.data import SignalData
@@ -177,7 +182,7 @@ async def _stop_background_process(
 
 
 async def _seed_paper_scope(repository: SQLAlchemyRepository) -> tuple[str, str]:
-    """Seed a real paper credential and the catalog entries needed to book BTC-USD."""
+    """Seed a paper credential, BTC-USD on paper and a perpetual that only the venue lists."""
     now = datetime.now(UTC)
     session_id = str(uuid7())
     operator = await repository.create_operator("Paper trader", None, session_id, 1, now)
@@ -207,9 +212,45 @@ async def _seed_paper_scope(repository: SQLAlchemyRepository) -> tuple[str, str]
                 sequence_id=4,
             )
         )
+        perpetual_id = str(uuid7())
+        session.add(
+            Symbol(
+                public_id=perpetual_id,
+                native_symbol="BTC-USD-PERP",
+                base="BTC",
+                quote="USD",
+                created_at=now,
+                timestamp=now,
+                session_id=session_id,
+                sequence_id=6,
+            )
+        )
+        session.add(
+            Instrument(
+                symbol_public_id=perpetual_id,
+                exchange="kraken_futures",
+                timestamp=now,
+                session_id=session_id,
+                sequence_id=7,
+            )
+        )
         await session.commit()
     await repository.ensure_instrument(symbol_id, "paper", session_id, 5, now)
     return wallet["public_id"], operator["public_id"]
+
+
+def _list_perpetual() -> None:
+    """Let the symbol mapper know that Kraken Futures lists the perpetual.
+
+    The table of test symbols has none. The coordinator would drop its signals and the bus
+    would refuse its topics. The mapper is thrown away after each test.
+    """
+    mapper = SymbolMapperService.get_instance()
+    venue = ExchangeEnum.KRAKEN_FUTURES
+    mapper.native_to_kraken_futures_ws["BTC-USD-PERP"] = "PF_XBTUSD"
+    mapper.forward[venue, "ws"] = mapper.native_to_kraken_futures_ws
+    mapper.capabilities["BTC-USD-PERP", venue] = CapabilityInfo(True, True, "test", None)
+    invalidate_available_symbols_cache()
 
 
 async def _stop_paper_service(
@@ -242,7 +283,9 @@ async def paper_e2e_stack(
         db_url = f"sqlite+aiosqlite:///{tmp_path}/paper.db"
         monkeypatch.setattr(settings, "db_url", db_url)
         monkeypatch.setenv("MASTER_PASSWORD", str(uuid7()))
-        bootstrap = get_bootstrap_settings().model_copy(update={"paper_fee_bps": 10.0})
+        bootstrap = get_bootstrap_settings().model_copy(
+            update={"paper_fee_bps": 10.0, "paper_futures_fee_bps": 5.0}
+        )
         monkeypatch.setattr(
             "snapper.application.engine.service.get_bootstrap_settings", lambda: bootstrap
         )
@@ -255,6 +298,7 @@ async def paper_e2e_stack(
         cleanup.push_async_callback(repository.engine.dispose)
         await repository.create_all()
         wallet_id, operator_id = await _seed_paper_scope(repository)
+        _list_perpetual()
 
         client_context = zmq.asyncio.Context()
         cleanup.callback(client_context.destroy, linger=0)

@@ -367,7 +367,7 @@ async def test_balance_bracket_retries_and_yields(
     monkeypatch.setattr(client, "read_eur_trade_balance", trade)
     monkeypatch.setattr(client, "read_venue_ledger_page", page)
     worker = LiveLossSampler(halt_repo, client, await _add_wallet(halt_repo, "test"), lambda: False)
-    assert await worker.sample() == "valid"
+    assert await worker.sample() == "valid" and worker.valid_samples == 1
     sample = await _last(halt_repo)
     assert sample.equity_eur == "88" and sample.exposure and trade.await_count == 2
     async with halt_repo.session() as session:
@@ -377,7 +377,7 @@ async def test_balance_bracket_retries_and_yields(
     assert await worker.sample() == "invalid"
     assert (await _last(halt_repo)).invalid_reason == "account_moved"
     monkeypatch.setattr(client, "read_wallet_account_id", AsyncMock(side_effect=TimeoutError))
-    assert await worker.sample() == "invalid"
+    assert await worker.sample() == "invalid" and worker.valid_samples == 1
     assert (await _last(halt_repo)).account_id is None
     with pytest.raises(TimeoutError):
         await PatientReader(lambda: True, 0).read(client.read_wallet_account_id)

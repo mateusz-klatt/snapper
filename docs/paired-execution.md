@@ -180,7 +180,10 @@ re-attestation path accepts a `compensating` group with a manual leg).
     non-authoritative — WARN-only escalation), or when the venue has no
     client-order-id lookup; in those cases the scope stays halted
     (fail-safe) until a durable venue event for the flatten appears or the
-    rows are reconciled by hand.
+    rows are reconciled by hand. A live Kraken flatten whose send was never
+    claimed is the exception: the missing claim proves locally that it never
+    left, so the executor rejects it with the TTL disabled, past one hour and
+    during a Kraken outage.
 - **Dispatch max-age TTL applies to paired commands too**: a paired
     `CREATED` command older than `TRADE_COMMAND_DISPATCH_TTL_S`
     (default 30 s) is CAS-expired by the outbox instead of dispatched —

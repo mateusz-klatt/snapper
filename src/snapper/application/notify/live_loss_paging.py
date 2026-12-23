@@ -38,9 +38,14 @@ type AlertRowEmitter = Callable[[AlertEventInsertRow, datetime], Awaitable[None]
 
 @dataclass(frozen=True, slots=True)
 class _Page:
-    """One thing the admins must know, before it is addressed to anybody."""
+    """One thing the admins must know, before it is addressed to anybody.
+
+    ``evidence_id`` names the stored reading or ledger entry. It alone groups the
+    notifications, because Apple allows 64 bytes for that key.
+    """
 
     key: str
+    evidence_id: str
     since: datetime
     title: str
     body: str
@@ -60,7 +65,7 @@ class _Page:
             body=self.body,
             payload={**self.payload, "body_suppressed": False},
             dedup_key=dedup_key,
-            thread_key=f"snapper.{dedup_key}",
+            thread_key=f"snapper.live_loss.{self.evidence_id}",
             source_topic=None,
         )
 
@@ -69,6 +74,7 @@ def _outage_page(outage: LiveLossOutage) -> _Page:
     """Describe one outage."""
     return _Page(
         f"outage.{outage.budget_id}.{outage.sample_id}",
+        outage.sample_id,
         outage.recorded_at,
         "Live account equity unknown",
         (
@@ -83,6 +89,7 @@ def _funding_page(entry: LiveLossFunding) -> _Page:
     """Describe one ledger entry that waits for an admin."""
     return _Page(
         f"funding.{entry.account_id}.{entry.ledger_id}",
+        entry.ledger_id,
         entry.detected_at,
         "Live account funding needs confirmation",
         (

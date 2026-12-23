@@ -49316,6 +49316,7 @@ async def oneshot_live_venue_count(
         VenueEvent.mode == "live",
         VenueEvent.known_to == KNOWN_TO_MAX,
         ~_oneshot_superseded_acceptance(),
+        ~_oneshot_unsent_refusal(scope.wallet_public_id),
     )
     owned = []
     if exclude_command_id is not None:
@@ -49592,6 +49593,44 @@ def _oneshot_superseded_acceptance() -> ColumnElement[bool]:
     return and_(VenueEvent.event_type == "order_accepted", terminal_fill)
 
 
+_ONESHOT_REFUSAL_EVENT_TYPES: tuple[str, ...] = (
+    "order_rejected",
+    "order_breaker_open",
+    "order_interlock_blocked",
+)
+"""Events that end an order Snapper refused. ``order_rejected`` carries no status."""
+
+
+def _oneshot_unsent_refusal(wallet_public_id: str) -> ColumnElement[bool]:
+    """Recognize the refusal of an order that never left Snapper and never can.
+
+    The wallet reservation is closed and was never claimed for sending. A closed
+    reservation can't be claimed any more, so the refusal leaves nothing to
+    consume or resolve. Any other event of the same order contradicts that and
+    still counts.
+    """
+    fact = LiveWalletReservationFact
+
+    def recorded(name: str) -> ColumnElement[bool]:
+        """Match one step in the life of the reservation behind the event."""
+        return (
+            select(1)
+            .where(
+                fact.wallet_id == canonical_wallet(wallet_public_id),
+                fact.client_id == VenueEvent.client_order_id,
+                fact.fact == name,
+            )
+            .correlate(VenueEvent)
+            .exists()
+        )
+
+    return and_(
+        VenueEvent.event_type.in_(_ONESHOT_REFUSAL_EVENT_TYPES),
+        recorded("closed"),
+        ~recorded("started"),
+    )
+
+
 async def oneshot_scope_venue_max_id(
     session: AsyncSession, wallet_public_id: str, exchange: str, instrument: str
 ) -> int | None:
@@ -49614,6 +49653,7 @@ async def oneshot_scope_venue_max_id(
             VenueEvent.mode == "live",
             VenueEvent.known_to == KNOWN_TO_MAX,
             ~_oneshot_superseded_acceptance(),
+            ~_oneshot_unsent_refusal(wallet_public_id),
         )
     )
     if value is None:
