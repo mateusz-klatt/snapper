@@ -1694,6 +1694,9 @@ async def test_on_signal_validates_topic_and_payload(monkeypatch: pytest.MonkeyP
     )
     await coord_any._on_signal(signal_zero_price)
     assert coord.engines == {}
+    for price in (-1.0, float("nan"), float("inf")):
+        await coord_any._on_signal(signal_zero_price.model_copy(update={"price": price}))
+        assert coord.engines == {}
     signal_valid = SignalData(
         wallet_public_id="01975a8b-3c7d-7000-8000-aaaaaaaaaaaa",
         session_id="",
