@@ -15,7 +15,10 @@ from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
+from snapper.core.degraded_codes import DEGRADED_NO_MARKET_VIEW
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REVIEWER_OFFLINE
+from snapper.core.degraded_codes import DEGRADED_REVIEWS_UNANSWERED
 from snapper.core.degraded_codes import RECOVERED_CODE_META_KEY
 from snapper.core.degraded_codes import RECOVERED_REASON_META_KEY
 from snapper.core.degraded_codes import RECOVERY_REPORTED_CODES
@@ -66,7 +69,13 @@ ENV_VARS: Final[frozenset[str]] = frozenset({_EXIT_UNSETTLED_REMINDER_ENV_VAR})
 
 _DEGRADED_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _CODES_WITH_REASON: Final[frozenset[str]] = frozenset(
-    {DEGRADED_CANDLES_BEHIND, DEGRADED_MISSING_CLOSED_CANDLE}
+    {
+        DEGRADED_CANDLES_BEHIND,
+        DEGRADED_MISSING_CLOSED_CANDLE,
+        DEGRADED_NO_MARKET_VIEW,
+        DEGRADED_REVIEWER_OFFLINE,
+        DEGRADED_REVIEWS_UNANSWERED,
+    }
 )
 """Codes whose alert text also shows the reported reason."""
 

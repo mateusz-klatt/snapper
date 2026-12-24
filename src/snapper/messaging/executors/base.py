@@ -11036,7 +11036,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Reconciliation books a missing quantity under an ID of its own that names
         the order. The venue's own report can still follow, so such an order
         counts as booked. If nobody can look, every fill counts as unbooked: an
-        alert too many is better than a wrong position that nobody knows about.
+        alert too many is better than a wrong position that nobody knows about. A fill
+        without an execution ID can't be looked for, so the notice says that nobody
+        could check.
 
         Args:
             tracker: Source of the message's session and sequence.
@@ -11070,7 +11072,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             instrument=pair,
             side=TradeSideEnum(fills[0].side.value),
             quantity=f"{quantity:f}",
-            is_checked=booked is not None,
+            is_checked=booked is not None and all(fill.exec_id for fill in unbooked.values()),
         )
 
     async def _read_booked_fill_ids(self, exchange_order_id: str, pair: str) -> set[str] | None:

@@ -39,6 +39,9 @@ DEGRADED_MONITOR_LAGGED: Final[str] = "monitor_lagged"
 DEGRADED_NO_FRESH_PRICE: Final[str] = "no_fresh_price"
 """A held position has no price recent enough for its stop."""
 
+DEGRADED_NO_MARKET_VIEW: Final[str] = "no_market_view"
+"""The research agent has let its last market view expire."""
+
 DEGRADED_POSITION_UNGUARDED: Final[str] = "position_unguarded"
 """The wallet cannot be checked while a live position is tracked."""
 
@@ -47,6 +50,12 @@ DEGRADED_UNOWNED_POSITION: Final[str] = "unowned_position"
 
 DEGRADED_MISSING_CLOSED_CANDLE: Final[str] = "missing_closed_candle"
 """An expected closed candle did not reach a subscribed strategy in time."""
+
+DEGRADED_REVIEWER_OFFLINE: Final[str] = "reviewer_offline"
+"""No AI reviewer is connected."""
+
+DEGRADED_REVIEWS_UNANSWERED: Final[str] = "reviews_unanswered"
+"""An AI reviewer is connected, but a review got no answer in time."""
 
 DEGRADED_SIGNAL_WRITE_HUNG: Final[str] = "signal_write_hung"
 """The database didn't answer in time while a strategy stored a signal."""

@@ -269,18 +269,27 @@ async def test_unlisted_order_stays_unknown_while_its_end_is_not_proven(fills: l
         await _end_of(fills)
 
 
-@pytest.mark.parametrize(("age_s", "over"), [(45, False), (75, True)], ids=["new", "old"])
+@pytest.mark.parametrize(
+    ("ages_s", "over"),
+    [((45,), False), ((75,), True), ((600, 45), False), ((600, 75), True)],
+    ids=["new", "old", "last-is-new", "last-is-old"],
+)
 async def test_partly_filled_order_is_over_a_minute_after_its_last_fill(
-    age_s: int, over: bool
+    ages_s: tuple[int, ...], over: bool
 ) -> None:
     """Give Kraken a minute to list an order before a part counts as its end.
 
-    Given: An order that Kraken doesn't list, partly filled less or more than a minute ago.
+    Given: An order that Kraken doesn't list, partly filled less or more than a minute ago,
+        in one fill or with an older one before it.
     When: The order is read by Kraken's own ID.
     Then: It's cancelled with that part only after the minute. Kraken may list a new order a
         moment late, and the rest of it could still be open.
     """
-    fills = [_fill(at=datetime.now(UTC) - timedelta(seconds=age_s))]
+    now = datetime.now(UTC)
+    fills = [
+        _fill(number, at=now - timedelta(seconds=age_s), size=0.25)
+        for number, age_s in enumerate(ages_s)
+    ]
     if over:
         ended, _ = await _end_of(fills)
         assert ended.status == ExchangeOrderStatusEnum.CANCELED

@@ -27,7 +27,9 @@ def _base_now() -> datetime:
     return datetime(2026, 4, 24, 12, 0, 0, tzinfo=UTC)
 
 
-def _heartbeat(status: str = "warning", component: str = "executor") -> bytes:
+def _heartbeat(
+    status: str = "warning", component: str = "executor", meta: JsonObject | None = None
+) -> bytes:
     """Build a HeartbeatData payload matching ``system.heartbeats.*`` frames."""
     hb = HeartbeatData(
         session_id="s1",
@@ -38,7 +40,7 @@ def _heartbeat(status: str = "warning", component: str = "executor") -> bytes:
         sequence=1,
         status=status,
         lag_ms=0,
-        meta={},
+        meta=meta or {},
     )
     return hb.to_json().encode("utf-8")
 
@@ -146,6 +148,41 @@ class TestCriticalSystemErrorRule:
         ]
         assert rows[0]["dedup_key"] is not None
         assert rows[0]["dedup_key"] == "sys_error.ai_delegate.global"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["reviewer_offline", "reviews_unanswered", "no_market_view"])
+    async def test_ai_agent_alert_says_what_is_wrong(self, code: str) -> None:
+        """The alert about an AI agent shows the problem in words.
+
+        Given: Three WARNING frames with one of the codes of the AI-agent watchdog,
+        When: The rule evaluates them,
+        Then: Its localized text contains the code and the reason.
+        """
+        rule = CriticalSystemErrorRule()
+        repo = MagicMock()
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        payload = _heartbeat(
+            component="ai_research.global",
+            meta={"degraded_code": code, "degraded_reason": "in words"},
+        )
+
+        for seconds in (0, 2, 4):
+            rows = await rule.evaluate(
+                "system.heartbeats.ai_research.global",
+                payload,
+                repo,
+                _base_now() + timedelta(seconds=seconds),
+            )
+
+        assert len(rows) == 1
+        assert rows[0]["payload"] is not None
+        assert rows[0]["payload"]["body_loc_args"] == [
+            "ai_research",
+            f"global ({code}: in words)",
+            "warning",
+            3,
+        ]
 
     @pytest.mark.asyncio
     async def test_healthy_heartbeat_resets_window(self) -> None:

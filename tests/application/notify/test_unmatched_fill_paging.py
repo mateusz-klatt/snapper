@@ -283,6 +283,38 @@ async def test_only_the_missing_part_of_an_order_is_reported(desk: _Desk) -> Non
     assert all(body.startswith("Kraken sold 0.00000002 BTC-EUR in order") for body in bodies)
 
 
+@pytest.mark.parametrize(
+    ("reports", "quantity", "is_checked"),
+    [
+        ([("T-2", 0.00002)], "0.00002", True),
+        ([(None, 0.00002)], "0.00002", False),
+        ([("T-2", 0.00002), (None, 0.00001)], "0.00003", False),
+        ([("T-1", 0.00004), ("T-2", 0.00002)], "0.00002", True),
+    ],
+    ids=["with-id", "without-id", "both", "one-is-booked"],
+)
+async def test_fill_without_an_id_does_not_count_as_checked(
+    desk: _Desk,
+    monkeypatch: pytest.MonkeyPatch,
+    reports: list[tuple[str | None, float]],
+    quantity: str,
+    is_checked: bool,
+) -> None:
+    """Don't claim that the position lacks a fill that nobody could look for.
+
+    Given: A booked fill, and reports of an unknown order, some without an execution ID.
+    When: The reports are dropped.
+    Then: The alert says that the position lacks them only if each of them has an ID.
+    """
+    monkeypatch.setattr(desk.repo, "get_fill_exec_ids_for_shard", AsyncMock(return_value={"T-1"}))
+    await desk.drop(*(_report("trade", name, size) for name, size in reports))
+    alerts = await desk.alerts()
+    text = "did not contain the fill" if is_checked else "could not check whether"
+    assert len(alerts) == 2
+    assert all(alert.body.startswith(f"Kraken sold {quantity} BTC-EUR") for alert in alerts)
+    assert all(text in alert.body for alert in alerts)
+
+
 async def test_later_fills_join_the_notice_of_their_order(desk: _Desk) -> None:
     """Send one notice for an order, however many of its fills are dropped.
 
