@@ -1,0 +1,191 @@
+"""Store the orders that an assistant proposes, and what became of them.
+
+Every function works in the transaction of its caller, who commits. Each one first ends the
+proposals whose time is over, so nobody has to run a clean-up and an old one can't be decided.
+A decision changes the row only while it still waits. So of two decisions at once, the
+second one finds nothing to change.
+"""
+
+from collections.abc import Sequence
+from dataclasses import asdict
+from datetime import UTC
+from datetime import datetime
+from typing import Final
+from uuid import uuid7
+
+from sqlalchemy import CursorResult
+from sqlalchemy import func
+from sqlalchemy import select
+from sqlalchemy import text
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
+
+from snapper.core.order_proposal import MAX_REASON_LENGTH
+from snapper.core.order_proposal import MAX_WAITING_PROPOSALS
+from snapper.core.order_proposal import NewProposal
+from snapper.core.order_proposal import ProposalRefusedError
+from snapper.core.order_proposal import ProposalStatus
+from snapper.core.order_proposal import Proposer
+from snapper.data.models import OrderProposal
+
+_LISTED: Final[int] = 50
+"""How many proposals a list shows, the newest first."""
+
+
+async def _begin(session: AsyncSession, proposer: Proposer | None = None) -> datetime:
+    """Read the clock of the database, and end every proposal whose time is over.
+
+    Args:
+        session: Transaction of the caller.
+        proposer: Assistant that is about to propose. On PostgreSQL its proposals are stored
+            one after the other, because otherwise two at once would not count each other.
+            SQLite has only one writer anyway.
+
+    Returns:
+        The current time.
+    """
+    now = datetime.now(UTC)
+    if session.get_bind().dialect.name == "postgresql":
+        if proposer is not None:
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('order_proposals'), hashtext(:who))"),
+                {"who": f"{proposer.user_public_id} {proposer.client_id}"},
+            )
+        now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    await _decide(session, OrderProposal.expires_at <= now, "expired", now)
+    return now
+
+
+async def _decide(
+    session: AsyncSession,
+    which: ColumnElement[bool],
+    status: ProposalStatus,
+    now: datetime,
+    decided_by: str | None = None,
+) -> int:
+    """Give the waiting proposals of a condition their outcome, and count them."""
+    result = await session.execute(
+        update(OrderProposal)
+        .where(OrderProposal.status == "waiting", which)
+        .values(status=status, decided_at=now, decided_by_user_public_id=decided_by)
+        .execution_options(synchronize_session=False)
+    )
+    assert isinstance(result, CursorResult)
+    return result.rowcount
+
+
+def _is_from(proposer: Proposer) -> ColumnElement[bool]:
+    """Match the proposals of one login."""
+    return (OrderProposal.proposed_by_user_public_id == proposer.user_public_id) & (
+        OrderProposal.client_id == proposer.client_id
+    )
+
+
+async def store_proposal(session: AsyncSession, new: NewProposal) -> OrderProposal:
+    """Store a proposal, which then waits for its owner.
+
+    Args:
+        session: Transaction of the caller, who rolls it back after an error.
+        new: The proposal.
+
+    Returns:
+        The stored row.
+
+    Raises:
+        ProposalRefusedError: The reason is empty or too long, the proposal to replace doesn't
+            wait any more, or too many wait already.
+    """
+    reason = new.reason.strip()
+    if not reason or len(reason) > MAX_REASON_LENGTH:
+        raise ProposalRefusedError("proposal_reason_invalid")
+    now = await _begin(session, new.proposer)
+    if new.replaces is not None and not await _withdraw(session, new.replaces, new.proposer, now):
+        raise ProposalRefusedError("proposal_not_waiting")
+    waiting = select(func.count()).where(_is_from(new.proposer), OrderProposal.status == "waiting")
+    if (await session.execute(waiting)).scalar_one() >= MAX_WAITING_PROPOSALS:
+        raise ProposalRefusedError("too_many_waiting_proposals")
+    row = OrderProposal(
+        **asdict(new.order),
+        public_id=str(uuid7()),
+        proposed_by_user_public_id=new.proposer.user_public_id,
+        client_id=new.proposer.client_id,
+        owner_user_public_id=new.owner_user_public_id,
+        reason=reason,
+        reference_price=new.reference_price,
+        reference_price_at=new.reference_price_at,
+        replaces_public_id=new.replaces,
+        status="waiting",
+        created_at=now,
+        expires_at=now + new.valid_for,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def _withdraw(
+    session: AsyncSession, public_id: str, proposer: Proposer, now: datetime
+) -> bool:
+    """Withdraw a waiting proposal of this assistant and report whether there was one."""
+    which = (OrderProposal.public_id == public_id) & _is_from(proposer)
+    return await _decide(session, which, "withdrawn", now, proposer.user_public_id) == 1
+
+
+async def withdraw_proposal(session: AsyncSession, public_id: str, proposer: Proposer) -> bool:
+    """Let an assistant take back its own proposal.
+
+    Args:
+        session: Transaction of the caller.
+        public_id: The proposal.
+        proposer: The assistant. Proposals of others stay as they are.
+
+    Returns:
+        Whether it still waited and is withdrawn now.
+    """
+    return await _withdraw(session, public_id, proposer, await _begin(session))
+
+
+async def reject_proposal(session: AsyncSession, public_id: str, owner_public_id: str) -> bool:
+    """Let the owner say no.
+
+    Args:
+        session: Transaction of the caller.
+        public_id: The proposal.
+        owner_public_id: The user who decides. Only the owner of the proposal can.
+
+    Returns:
+        Whether it still waited and is rejected now.
+    """
+    now = await _begin(session)
+    which = (OrderProposal.public_id == public_id) & (
+        OrderProposal.owner_user_public_id == owner_public_id
+    )
+    return await _decide(session, which, "rejected", now, owner_public_id) == 1
+
+
+async def list_proposals(
+    session: AsyncSession, whose: Proposer | str, *, only_waiting: bool = False
+) -> Sequence[OrderProposal]:
+    """List proposals, the newest first.
+
+    Args:
+        session: Transaction of the caller.
+        whose: An assistant for its own proposals, or the public ID of the owner who decides.
+        only_waiting: Leave out the decided ones.
+
+    Returns:
+        At most 50 proposals.
+    """
+    await _begin(session)
+    is_theirs = (
+        _is_from(whose)
+        if isinstance(whose, Proposer)
+        else OrderProposal.owner_user_public_id == whose
+    )
+    statement = select(OrderProposal).where(is_theirs)
+    if only_waiting:
+        statement = statement.where(OrderProposal.status == "waiting")
+    newest = statement.order_by(OrderProposal.created_at.desc(), OrderProposal.public_id.desc())
+    fresh = newest.limit(_LISTED).execution_options(populate_existing=True)
+    return (await session.scalars(fresh)).all()
