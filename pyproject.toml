@@ -470,7 +470,7 @@ markers = [
     "real_settings: mark test to use real Settings instead of mocked version",
     "integration: real-broker integration test (excluded from default test run; opt in via make test-integration)",
     "capability_guard: opt out of the tests/server bypass_capability_guard fixture so the real require_tradable runs",
-    "halt_read_bound: keep the production halt latch read bound instead of the relaxed test bound",
+    "halt_read_bound: keep the production bounds of the live order checks instead of the relaxed test bound",
 ]
 
 [tool.mypy]

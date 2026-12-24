@@ -81,7 +81,10 @@ from sqlalchemy.engine import make_url
 from snapper.api.auth.services.ws_token_service import WsTokenService
 from snapper.application.process_manager import manager_sessions
 from snapper.application.services.settings import SettingsService
+from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_halt_admission
+from snapper.application.trade import live_notional
+from snapper.application.trade import live_wallet_admission
 from snapper.auth.dependencies import CSRFManager
 from snapper.auth.tokens import TokenManager
 from snapper.auth.tokens import WebSocketTokenRotator
@@ -274,14 +277,19 @@ def block_external_requests(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give every halt latch read a generous bound unless the test checks the bound.
+    """Give the database checks of a live order a generous bound unless the test checks it.
 
-    Production keeps :data:`live_halt_admission._ADMISSION_TIMEOUT_SECONDS`.
+    A slow test machine would otherwise turn a clear answer into a refusal. Production
+    keeps the bounds of the halt latch, the notional cap, its exemption and the wallet.
     """
     if request.node.get_closest_marker("halt_read_bound") is None:
-        monkeypatch.setattr(
-            live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
-        )
+        for module, name in (
+            (live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS"),
+            (live_notional, "_ADMISSION_TIMEOUT_SECONDS"),
+            (live_wallet_admission, "_ADMISSION_TIMEOUT_SECONDS"),
+            (live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS"),
+        ):
+            monkeypatch.setattr(module, name, HALT_READ_TEST_BOUND_SECONDS)
 
 
 @pytest.fixture(autouse=True)
