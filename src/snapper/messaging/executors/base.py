@@ -134,6 +134,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import TERMINAL_REVIEW_SECONDS
 from snapper.core.types import CancelEventType
@@ -5161,8 +5162,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         authoritative not-found answers). Only when verification cannot
         resolve — venue unreachable, lookup unsupported — does the
         entry park: a non-terminal ``order_submit_unknown`` venue event
-        is recorded and a single UNKNOWN order event is published — the
-        engine holds its guard on it and the operator is alerted.
+        is recorded and an UNKNOWN order event is published that alerts
+        the operator.
+
+        The engine hears of it earlier: an UNKNOWN with the reason
+        ``ORDER_STATUS_REASON_VENUE_LOOKUP`` goes out before the first
+        lookup. The lookups can take longer than the engine's in-flight
+        timeout, and without this event it would drop its guard meanwhile.
+        That event alerts nobody and is sent once. If the send fails, the
+        lookups start anyway and the later event is still retried.
 
         The durable venue-event write is best-effort here: if it fails
         (likely the same outage), holding the engine guard via the
@@ -5188,6 +5196,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Order {order.client_order_id} submit AMBIGUOUS "
             f"(order may exist on venue): {error} (cause: {error.__cause__!r})"
         )
+        if not pending.unknown_published:
+            await self._publish_order_status(
+                order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_VENUE_LOOKUP
+            )
         if await self._verify_ambiguous_submit(order, pending, error):
             return
         await self._record_submit_unknown(order, error, exchange_name)
