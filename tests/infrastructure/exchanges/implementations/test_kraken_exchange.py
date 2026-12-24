@@ -11,6 +11,11 @@ from dataclasses import asdict
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import ROUND_HALF_EVEN
+from decimal import Decimal
+from decimal import Underflow
+from decimal import getcontext
+from decimal import localcontext
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
@@ -1754,6 +1759,34 @@ class TestKrakenExchangeClient:
                 ):
                     await kraken_client.create_order(request)
                 send.assert_not_called()
+
+    def test_wallet_quantity_does_not_change_how_the_process_rounds(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """Keep the rounding of the event loop when the wallet check asks for a quantity.
+
+        Given: A caller with the default rounding, and the installed CCXT formatter, which
+            sets another rounding and a trap.
+        When: The wallet check asks what Kraken will receive for an order.
+        Then: It gets the truncated quantity, and the caller still rounds as before.
+        """
+        markets = {"BTC/EUR": {"symbol": "BTC/EUR", "precision": {"amount": 0.00000001}}}
+        request = ExchangeOrderRequest(
+            symbol="BTC-EUR",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=0.249999999,
+            price=100,
+            client_order_id="wallet-quantity",
+        )
+        with (
+            patch.object(kraken_client._ccxt_client, "markets", markets),
+            localcontext(prec=17, rounding=ROUND_HALF_EVEN) as context,
+        ):
+            assert kraken_client.wallet_wire_quantity(request) == Decimal("0.24999999")
+            assert getcontext() is context
+            assert (context.prec, context.rounding) == (17, ROUND_HALF_EVEN)
+            assert not context.traps[Underflow]
 
     async def test_exact_limit_price_refuses_unmapped_symbol_without_native_fallback(
         self, kraken_client: KrakenExchangeClient
