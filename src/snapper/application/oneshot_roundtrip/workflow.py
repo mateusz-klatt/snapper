@@ -479,11 +479,12 @@ async def _wallet_snapshot_usable(session: AsyncSession, wallet_public_id: str) 
         wallet_public_id: Wallet that places the order.
 
     Returns:
-        False while the last attempt to observe the wallet failed or is too old.
+        False while the last attempt to observe the wallet failed, is too old or
+        can't be read.
     """
     try:
         await LiveWalletStore(session, canonical_wallet(wallet_public_id)).fresh_snapshot()
-    except ValueError:
+    except (KeyError, TypeError, ValueError):
         return False
     return True
 
