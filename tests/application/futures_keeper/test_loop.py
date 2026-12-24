@@ -917,8 +917,45 @@ async def test_loop_sleeps_between_two_passes(
     world.tables.instructions = replace(
         world.tables.instructions, switch="on" if switch == "on" else "off"
     )
-    sleep = AsyncMock(side_effect=[None, asyncio.CancelledError])
-    monkeypatch.setattr(asyncio, "sleep", sleep)
+    rest = AsyncMock(side_effect=[None, asyncio.CancelledError])
+    monkeypatch.setattr(world.keeper, "_rest", rest)
     with pytest.raises(asyncio.CancelledError):
         await world.keeper.run()
-    assert [call.args for call in sleep.await_args_list] == [(pause,), (pause,)]
+    assert [call.args for call in rest.await_args_list] == [(pause,), (pause,)]
+
+
+async def test_rest_ends_by_time_or_with_the_loop(world: _World) -> None:
+    """Wait only as long as there is a next pass to wait for.
+
+    Given: A loop that goes on, and later one that was asked to end.
+    When: It rests, for a moment and then for an hour.
+    Then: The first rest ends by its time, the second at once.
+    """
+    async with asyncio.timeout(5):
+        await world.keeper._rest(0.01)
+        world.keeper.stop()
+        await world.keeper._rest(3600)
+
+
+async def test_stopped_loop_ends_and_opens_nothing(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leave the position to the next loop of the wallet.
+
+    Given: A wanted position, and a stop that arrives while the opening order is being stored.
+    When: The loop runs.
+    Then: It ends after this pass. The order stayed here and is written down as expired.
+    """
+    world.clock.move_to("09:03")
+    save = world.tables.save
+
+    async def save_and_stop(records: Sequence[KeeperRecord]) -> int:
+        """Stop the loop between its decision and its order."""
+        world.keeper.stop()
+        return await save(records)
+
+    monkeypatch.setattr(world.tables, "save", save_and_stop)
+    async with asyncio.timeout(5):
+        await world.keeper.run()
+    assert world.kraken.sent == []
+    assert world.events() == [("open", 1, SENT), ("open", 1, EXPIRED)]

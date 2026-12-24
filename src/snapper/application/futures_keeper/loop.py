@@ -14,6 +14,7 @@ rules can't keep themselves:
 """
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
@@ -305,6 +306,7 @@ class FuturesTargetKeeper:
             )
             for mode, venue in venues.items()
         }
+        self._end = asyncio.Event()
         self.statuses: tuple[KeeperStatus, ...] = ()
         """What the last pass did with every contract that it looked at."""
         self.problems: tuple[str, ...] = ()
@@ -334,10 +336,23 @@ class FuturesTargetKeeper:
         )
 
     async def run(self) -> None:
-        """Make one pass after the other until the task is cancelled."""
-        while True:
+        """Make one pass after the other until the task is cancelled or :meth:`stop` is called."""
+        while not self._end.is_set():
             is_busy = await self.make_pass()
-            await asyncio.sleep(BUSY_PAUSE if is_busy else IDLE_PAUSE)
+            await self._rest(BUSY_PAUSE if is_busy else IDLE_PAUSE)
+
+    def stop(self) -> None:
+        """End the loop after the current pass. No opening order leaves from now on.
+
+        A successor for the same wallet may start right away, and it takes over the position.
+        """
+        self._end.set()
+
+    async def _rest(self, seconds: float) -> None:
+        """Wait for the next pass, but not longer than until the loop has to end."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
+                await self._end.wait()
 
     async def make_pass(self) -> bool:
         """Look at every contract once and do what the rules say.
@@ -513,7 +528,8 @@ class FuturesTargetKeeper:
         )
         newest = await _ask("reading the settings again", self._tables.read_instructions())
         now = self._clock()
-        if is_alone and newest == instructions and now - step.happened_at <= SEND_WINDOW:
+        is_wanted = newest == instructions and not self._end.is_set()
+        if is_alone and is_wanted and now - step.happened_at <= SEND_WINDOW:
             return True
         dropped = KeeperRecord(
             step.order, EXPIRED, step.side, _NOTHING, now, reason="the order did not leave"

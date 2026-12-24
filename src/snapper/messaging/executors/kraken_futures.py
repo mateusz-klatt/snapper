@@ -156,6 +156,16 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
         return tasks
 
+    async def stop(self) -> None:
+        """End the futures loop first, then the executor.
+
+        The launcher may stop an executor whose task it can't cancel any more, and start the
+        next one. Two loops must not work on one position.
+        """
+        if self._futures_keeper is not None:
+            self._futures_keeper.stop()
+        await super().stop()
+
     async def _keep_futures(
         self, keeper: FuturesTargetKeeper, venue: KrakenFuturesKeeperVenue
     ) -> None:

@@ -218,6 +218,21 @@ async def test_the_same_loop_goes_on_after_an_error(
     assert len(desk.kraken.made_with) == desk.kraken.closings == 1
 
 
+async def test_stopped_executor_ends_its_loop_without_a_cancelled_task(desk: _Desk) -> None:
+    """End the loop also when the launcher can't cancel the executor's task any more.
+
+    Given: An executor whose loop runs.
+    When: Only ``stop()`` is called.
+    Then: The task of the loop ends by itself, and the connection is closed.
+    """
+    [task] = desk.executor._create_supervised_tasks(True)
+    await asyncio.sleep(0)
+    await desk.executor.stop()
+    async with asyncio.timeout(20):
+        await task
+    assert desk.kraken.closings == 1
+
+
 async def test_heartbeat_shows_what_keeps_the_loop_from_its_work(desk: _Desk) -> None:
     """Warn about every trouble of the last pass, and about a loop that stands still.
 
