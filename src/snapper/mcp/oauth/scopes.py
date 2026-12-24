@@ -36,6 +36,7 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "get_order_status": frozenset({SNAPPER_READ}),
     "list_positions": frozenset({SNAPPER_READ}),
     "list_venue_account_states": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
+    "get_wallet_overview": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
     "get_position_cycle": frozenset({SNAPPER_READ}),
     "list_ai_reviews": frozenset({SNAPPER_READ}),
     "get_ai_review_aftermath": frozenset({SNAPPER_READ}),

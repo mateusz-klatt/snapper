@@ -494,6 +494,17 @@ to `caps_enforcer_getter` at registration.
     current `matched` or `mismatched` verdict; stale evidence and open drift
     episodes remain visible, while corrupt evidence is cleared.
 
+- **`get_wallet_overview(wallet_public_id: str)`** — how one wallet stands, from
+    stored values only: P&L, open positions, balances and margin per exchange,
+    the value a live Kraken wallet holds besides euros, its loss budget, the
+    trading mode, the stop, the limits and the 10 newest refused orders with
+    their reason. A part that is `null` was not recorded, it doesn't mean zero.
+    Requires `READ_ACCOUNT_STATE` and, for OAuth, `snapper.account.read`. The
+    role `ai_delegate` doesn't have that permission, and no OAuth login may ask
+    for that scope yet, so today only a token of an operator or administrator
+    gets this tool. Agents that write reviews or market views never get it. A
+    foreign and an unknown wallet both return `wallet_not_found`.
+
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
     mode (both `since` + `until` ISO 8601 UTC) returns chronological
@@ -1239,9 +1250,10 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 
 Write and decision tools (`submit_manual_order`, `cancel_order`,
 `submit_ai_review_decision`, `submit_market_view`) are not exposed to
-web OAuth connectors. `list_venue_account_states` is also excluded
-because it requires `snapper.account.read` (outside the `snapper.read`
-ceiling) and `read:account_state`. See
+web OAuth connectors. `list_venue_account_states` and
+`get_wallet_overview` are also excluded because they require
+`snapper.account.read` (outside the `snapper.read` ceiling) and
+`read:account_state`. See
 [Available tools](#available-tools) for argument contracts and response
 envelopes.
 
