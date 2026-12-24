@@ -11585,6 +11585,17 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def get_last_market_view_expiry(self) -> datetime | None:
+        """Return until when the research agent has covered the market.
+
+        Returns:
+            The latest ``valid_until`` of all market views. None without a view,
+            and None without an active research agent, because then nobody is
+            expected to write one.
+        """
+        ...
+
+    @abstractmethod
     async def list_ai_research_rounds(self, *, limit: int = 20) -> list[AiResearchRoundRow]:
         """List AI-research rounds across all lifecycle states newest-first.
 
@@ -45534,6 +45545,22 @@ class SQLAlchemyRepository(Repository):
                 self._market_view_row_from_orm(row, sources_by_view.get(row.public_id, []))
                 for row in rows
             ]
+
+    async def get_last_market_view_expiry(self) -> datetime | None:
+        """Return the latest expiry of a market view while a research agent is active."""
+        researcher = exists().where(
+            User.role == UserRole.AI_RESEARCHER.value,
+            User.is_active.is_(True),
+            User.known_to == KNOWN_TO_MAX,
+        )
+        newest = (
+            select(MarketView.valid_until)
+            .where(researcher)
+            .order_by(MarketView.valid_until.desc())
+            .limit(1)
+        )
+        async with self.session() as s:
+            return await s.scalar(newest)
 
     async def list_ai_research_rounds(self, *, limit: int = 20) -> list[AiResearchRoundRow]:
         """List AI-research rounds across all lifecycle states newest-first.

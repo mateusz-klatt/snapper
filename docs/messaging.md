@@ -142,7 +142,8 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`). The API-side market-data watchdog reads the delay of trade-built candles from it |
 | `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate). A feed whose trade-built candles come minutes late gets the same burst with `degraded_code: candles_behind`, and one HEALTHY frame per tick with `recovered_code` while it is on time. An exchange with fresh candles gets one HEALTHY frame per tick, so that a second outage alerts again |
 | `system.heartbeats.trade_integrity.{m1\|m2}` | Incremental trade-integrity monitor status; WARNING bursts report violations or excessive completed-coverage lag |
-| `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline |
+| `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline, with `degraded_code: reviewer_offline` or `reviews_unanswered` |
+| `system.heartbeats.ai_research.global` | Synthetic heartbeat about the research agent, from the same watchdog; WARNING bursts with `degraded_code: no_market_view` report that its last market view has expired |
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
 | `system.egress.snapshot` | Read-only process-local egress pool snapshot for API aggregation |
 | `system.egress.transfer` | Read-only snapper-egress WireGuard transfer samples for API route load |
@@ -152,7 +153,7 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 Heartbeat `component` values use dot notation matching the topic path after
 `system.heartbeats.`: `executor.kraken`, `executor.kraken.019d6ca45f2e`,
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
-`ai_delegate.global`, `host.disk`.
+`ai_delegate.global`, `ai_research.global`, `host.disk`.
 
 A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
 Feed heartbeats count toward this age and sequence tracking only when

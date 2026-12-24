@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.models import AiResearchRound
 from snapper.data.models import MarketView
+from snapper.data.models import User
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AiResearchRoundInsertRow
 from snapper.data.repository_types import MarketViewInsertRow
@@ -554,3 +555,54 @@ async def test_list_ai_research_rounds_returns_all_states_newest_first(
 
     limited = await repository.list_ai_research_rounds(limit=2)
     assert [row["public_id"] for row in limited] == [r4, r3]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "is_active", "expected"),
+    [
+        ("ai_researcher", True, True),
+        ("ai_researcher", False, False),
+        ("ai_reviewer", True, False),
+        (None, True, False),
+    ],
+)
+async def test_last_market_view_expiry_needs_an_active_researcher(
+    repository: SQLAlchemyRepository, role: str | None, is_active: bool, expected: bool
+) -> None:
+    """The latest expiry counts only while somebody should renew it.
+
+    Given: Two views, the older of which is valid for longer, and one user or none,
+    When: The last expiry is read before and after the views are stored,
+    Then: It is the latest one with an active research agent, otherwise ``None``.
+    """
+    if role is not None:
+        async with repository.session() as session:
+            session.add(
+                User(
+                    public_id=str(uuid7()),
+                    username="agent",
+                    email=None,
+                    password_hash="x",
+                    role=role,
+                    is_active=is_active,
+                    created_at=_T0,
+                    timestamp=_T0,
+                    session_id="seed",
+                    sequence_id=1,
+                )
+            )
+            await session.commit()
+    assert await repository.get_last_market_view_expiry() is None
+    for minutes, valid_hours in ((0, 6), (5, 2)):
+        as_of = _T0 + timedelta(minutes=minutes)
+        round_id = await repository.create_ai_research_round(_round_row("periodic", as_of))
+        await repository.insert_market_view(
+            _view_row(round_id, as_of=as_of, valid_until=_T0 + timedelta(hours=valid_hours)),
+            _sources(as_of),
+            submitted_at=as_of + timedelta(minutes=1),
+        )
+
+    covered_until = await repository.get_last_market_view_expiry()
+
+    assert covered_until == (_T0 + timedelta(hours=6) if expected else None)

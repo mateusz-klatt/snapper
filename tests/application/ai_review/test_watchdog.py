@@ -79,6 +79,7 @@ def _make_repo(*, has_live_delegate: bool, timeout_count: int) -> MagicMock:
     repo = MagicMock()
     repo.has_live_ai_delegate = AsyncMock(return_value=has_live_delegate)
     repo.count_ai_review_timeouts_since = AsyncMock(return_value=timeout_count)
+    repo.get_last_market_view_expiry = AsyncMock(return_value=None)
     return repo
 
 
@@ -420,6 +421,8 @@ class TestDetection:
         assert frame.meta["origin"] == "ai_delegate_watchdog"
         assert frame.meta["scope"] == "global"
         assert frame.meta["reason"] == "no_live_delegate"
+        assert frame.meta["degraded_code"] == "reviewer_offline"
+        assert frame.meta["degraded_reason"] == "no AI reviewer is connected"
         assert frame.meta["has_live_delegate"] is False
         assert frame.meta["heartbeat_window_seconds"] == LIVENESS_WINDOW_SECONDS
         assert frame.meta["timeout_count_threshold"] == 1
@@ -447,6 +450,8 @@ class TestDetection:
         assert publisher.send.await_count == 3
         _, frame = publisher.send.await_args.args
         assert frame.meta["reason"] == "timeout_no_response"
+        assert frame.meta["degraded_code"] == "reviews_unanswered"
+        assert frame.meta["degraded_reason"] == "1 without an answer in 60 minutes"
         repo.count_ai_review_timeouts_since.assert_awaited_once_with(
             since=_NOW - timedelta(seconds=DEFAULT_TIMEOUT_WINDOW_SECONDS),
             as_of=_NOW,
@@ -472,6 +477,7 @@ class TestDetection:
         assert publisher.send.await_count == 3
         _, frame = publisher.send.await_args.args
         assert frame.meta["reason"] == "no_live_delegate_and_timeout_no_response"
+        assert frame.meta["degraded_code"] == "reviewer_offline"
 
     @pytest.mark.asyncio
     async def test_timeout_below_custom_threshold_stays_healthy(self) -> None:
@@ -530,3 +536,76 @@ class TestDetection:
 
         assert publisher.send.await_count == 3
         assert watchdog._sequence == 3
+
+
+class TestResearchAgent:
+    """The check whether the research agent keeps a valid market view."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("expired_for", [timedelta(0), timedelta(hours=26)])
+    async def test_expired_market_view_publishes_warning_burst(
+        self, monkeypatch: pytest.MonkeyPatch, expired_for: timedelta
+    ) -> None:
+        """An expired last market view opens the alert gate in one tick.
+
+        Given: A last market view that has expired, just now or long ago,
+        When: The research check runs,
+        Then: Three WARNING frames say since when no view is valid.
+        """
+        repo = _make_repo(has_live_delegate=True, timeout_count=0)
+        covered_until = _NOW - expired_for
+        repo.get_last_market_view_expiry = AsyncMock(return_value=covered_until)
+        publisher = _make_publisher()
+        monkeypatch.setattr(watchdog_module.asyncio, "sleep", _no_sleep)
+
+        await _make_watchdog(repo, publisher)._research_tick(now=_NOW)
+
+        assert publisher.send.await_count == 3
+        topic, frame = publisher.send.await_args.args
+        assert topic == "system.heartbeats.ai_research.global"
+        assert frame.component == "ai_research.global"
+        assert frame.status == HealthStatusEnum.WARNING
+        assert frame.meta["degraded_code"] == "no_market_view"
+        assert frame.meta["degraded_reason"] == (
+            f"none is valid since {covered_until:%Y-%m-%d %H:%M} UTC"
+        )
+        assert frame.meta["covered_until"] == covered_until.isoformat()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("covered_until", [None, _NOW + timedelta(seconds=1)])
+    async def test_valid_or_unexpected_view_is_healthy(
+        self, covered_until: datetime | None
+    ) -> None:
+        """A valid view, or no agent that should write one, raises no alert.
+
+        Given: A view that is still valid, or nothing to expect,
+        When: The research check runs,
+        Then: One HEALTHY frame without a problem code is published.
+        """
+        repo = _make_repo(has_live_delegate=True, timeout_count=0)
+        repo.get_last_market_view_expiry = AsyncMock(return_value=covered_until)
+        publisher = _make_publisher()
+
+        await _make_watchdog(repo, publisher)._research_tick(now=_NOW)
+
+        publisher.send.assert_awaited_once()
+        _, frame = publisher.send.await_args.args
+        assert frame.status == HealthStatusEnum.HEALTHY
+        assert "degraded_code" not in frame.meta
+
+    @pytest.mark.asyncio
+    async def test_failed_reviewer_check_does_not_stop_research_check(self) -> None:
+        """Each agent is checked even when the check of the other one fails.
+
+        Given: A database error in the check of the reviewers,
+        When: The watchdog runs its checks,
+        Then: The heartbeat about the research agent is still published.
+        """
+        repo = _make_repo(has_live_delegate=True, timeout_count=0)
+        repo.has_live_ai_delegate = AsyncMock(side_effect=RuntimeError("database unavailable"))
+        publisher = _make_publisher()
+
+        await _make_watchdog(repo, publisher)._guarded_tick()
+
+        publisher.send.assert_awaited_once()
+        assert publisher.send.await_args.args[0] == "system.heartbeats.ai_research.global"
