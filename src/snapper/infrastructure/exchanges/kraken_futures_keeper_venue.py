@@ -315,6 +315,8 @@ def _signed_size(row: _Part) -> Decimal:
 
 def _read_fill(row: _Part, order: KeeperOrder) -> KeeperRecord:
     """Return the record of one fill. Kraken's list doesn't name the fee."""
+    if not row.is_about(_SYMBOLS[order.scope.instrument]):
+        raise row.error("a fill of our order belongs to another contract")
     event = f"{FILL_PREFIX}{row.text('fill_id')}"
     if len(event) > MAX_EVENT_LENGTH:
         raise row.error("fill_id is too long to be stored")
@@ -386,6 +388,20 @@ def _is_reduce_only(execution: _Part) -> bool:
     return isinstance(order, dict) and order.get("reduceOnly") is True
 
 
+def _is_ours(execution: _Part, record: KeeperRecord) -> bool:
+    """Report whether nothing in an execution speaks against contract and side of our order.
+
+    A missing value proves nothing, because Kraken may leave the details out.
+    """
+    order = execution.fields.get("orderPriorExecution")
+    details = order if isinstance(order, dict) else {}
+    symbol, side = details.get("symbol"), details.get("side")
+    is_same_contract = symbol is None or (
+        isinstance(symbol, str) and symbol.upper() == _SYMBOLS[record.order.scope.instrument]
+    )
+    return is_same_contract and side in (None, str(record.side))
+
+
 def _judge(record: KeeperRecord, reply: _Part, now: datetime) -> KeeperAnswer:
     """Say what Kraken did with an order, or raise if the reply leaves a doubt."""
     status = reply.part("sendStatus")
@@ -411,6 +427,8 @@ def _add_up(record: KeeperRecord, status: _Part, now: datetime) -> KeeperAnswer:
     executions = [event for kind, event in events if kind == _EXECUTION]
     if not executions:
         raise status.error("Kraken took the order, but shows no execution")
+    if not all(_is_ours(execution, record) for execution in executions):
+        raise status.error("an execution has another contract or side than the order")
     if any(kind not in _ENDINGS for kind, _ in events if kind != _EXECUTION):
         raise status.error("a rest of the order may still be executed")
     parts = [(event.amount("amount"), event.amount("price")) for event in executions]
@@ -563,7 +581,8 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
     async def send(self, record: KeeperRecord) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
-        An opening order that couldn't leave within the send window is dropped. A closing order
+        An opening order that couldn't leave within the send window is dropped. If a first try
+        failed before that, the order doesn't count as dropped but as unknown. A closing order
         leaves at any age, as long as its turn comes within the time limit. After that limit or
         a cancellation nobody knows whether the order has left.
 
@@ -580,15 +599,21 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """
         symbol = _check_sendable(record)
         _check_identity()
-        response = await self._call(
-            "sendorder",
-            "private_mutation",
-            lambda client: self._post_order(client, record, symbol),
-        )
+        tries: list[datetime] = []
+
+        def post(client: FuturesClient) -> Response | None:
+            """Count the try and send the order."""
+            tries.append(self._clock())
+            return self._post_order(client, record, symbol)
+
+        response = await self._call("sendorder", "private_mutation", post)
         if isinstance(response, _NoReply):
             logger.warning("sendorder: no reply, {}", response.error)
             return KeeperAnswer(None, NO_REPLY)
         now = self._clock()
+        if response is None and len(tries) > 1:
+            logger.warning("sendorder: the first route failed, and it was too late for another")
+            return KeeperAnswer(None, NO_REPLY)
         if response is None:
             dropped = KeeperRecord(
                 record.order, EXPIRED, record.side, _NOTHING, now, reason=_TOO_LATE
