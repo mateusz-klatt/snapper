@@ -77,8 +77,8 @@ def provision_client(
         typer.Option(
             "--scope",
             help=(
-                "Initial-release scope: snapper.read or offline_access. "
-                "Repeat as needed; defaults to both."
+                "Read-only scope: snapper.read, offline_access or snapper.account.read. "
+                "Repeat as needed; defaults to the first two."
             ),
         ),
     ] = None,

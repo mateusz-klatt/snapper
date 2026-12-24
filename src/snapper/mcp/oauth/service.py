@@ -20,6 +20,7 @@ from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import OAuthDelegateIdentity
 from snapper.application.ai_delegates.service import OAuthDelegateRequest
 from snapper.auth.domain.permissions import get_effective_permissions
+from snapper.auth.domain.permissions import get_oauth_permission_ceiling
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.tokens import PERMISSION_SCOPE_VERSION
 from snapper.auth.tokens import MCPOAuthAccessTokenRequest
@@ -382,7 +383,7 @@ class MCPOAuthService:
         self, identity: OAuthDelegateIdentity, scopes: tuple[str, ...], client_id: str
     ) -> OAuthTokenExchangeResult:
         """Construct a read-only audience-bound JWT privately, before the outer commit."""
-        permissions = permissions_for_oauth_scopes(scopes) & get_effective_permissions(
+        permissions = permissions_for_oauth_scopes(scopes) & get_oauth_permission_ceiling(
             identity.principal.role
         )
         signed = self.token_manager.create_mcp_oauth_access_token(

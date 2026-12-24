@@ -33,6 +33,7 @@ from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
+from snapper.auth.domain.permissions import get_session_permissions
 from snapper.auth.domain.permissions import has_global_read_permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.requests import AdminResetPasswordRequest
@@ -616,7 +617,7 @@ def _refresh_permissions(
     """Resolve refresh-token permissions under the carried scope version."""
     if token_data.permission_scope_version is None and token_data.permissions is None:
         return None
-    return get_effective_permissions(
+    return get_session_permissions(
         principal.role,
         token_data.permissions or [],
         token_data.permission_scope_version,

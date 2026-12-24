@@ -499,12 +499,12 @@ to `caps_enforcer_getter` at registration.
     the value a live Kraken wallet holds besides euros, its loss budget, the
     trading mode, the stop, the limits and the 10 newest refused orders with
     their reason. A part that is `null` was not recorded, it doesn't mean zero.
-    Requires `READ_ACCOUNT_STATE` and, for OAuth, `snapper.account.read`. The
-    role `ai_delegate` doesn't have that permission, and no OAuth login may ask
-    for that scope yet. So today only a token of the roles `admin`, `operator`,
-    `viewer` or `auditor` gets this tool, for the wallets it may see. Agents that
-    write reviews or market views never get it. A foreign and an unknown wallet
-    both return `wallet_not_found`.
+    Requires `READ_ACCOUNT_STATE`. A token of the roles `admin`, `operator`,
+    `viewer` or `auditor` has it, and so has an OAuth login with
+    `snapper.account.read` (see
+    [Account data for a web assistant](#account-data-for-a-web-assistant)). Each
+    sees only its own wallets. Agents that write reviews or market views never
+    get it. A foreign and an unknown wallet both return `wallet_not_found`.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
@@ -1225,7 +1225,8 @@ for the HTTP and consent API details.
 
 Web OAuth connectors are **read-only**. Provisioning and runtime
 authorization accept `snapper.read` (required) and optionally
-`offline_access` (for refresh tokens). Every `/api/mcp` request
+`offline_access` (for refresh tokens) and `snapper.account.read` (see
+[Account data for a web assistant](#account-data-for-a-web-assistant)). Every `/api/mcp` request
 intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES` in
 `src/snapper/mcp/oauth/scopes.py`) with the bound `ai_delegate`'s
 effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
@@ -1252,11 +1253,34 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 Write and decision tools (`submit_manual_order`, `cancel_order`,
 `submit_ai_review_decision`, `submit_market_view`) are not exposed to
 web OAuth connectors. `list_venue_account_states` and
-`get_wallet_overview` are also excluded because they require
-`snapper.account.read` (outside the `snapper.read` ceiling) and
-`read:account_state`. See
+`get_wallet_overview` appear only in a login with `snapper.account.read`. See
 [Available tools](#available-tools) for argument contracts and response
 envelopes.
+
+### Account data for a web assistant
+
+Balances, margin, P&L, limits and refused orders need the scope
+`snapper.account.read` and the permission `read:account_state`. The role
+`ai_delegate` doesn't grant that permission. Only an OAuth login holds it, and
+only after all three of these steps:
+
+1. **Register a client that may ask for it:**
+
+    ```bash
+    snapper mcp-oauth provision-client \
+        --name "ChatGPT" \
+        --redirect-uri "<exact-redirect-uri-from-assistant>" \
+        --scope snapper.read --scope offline_access --scope snapper.account.read
+    ```
+
+2. **Let the assistant ask for it.** Discovery doesn't list this scope, so
+    enter the three scopes in the assistant's OAuth settings.
+3. **Approve it on the consent page.** Your own login needs
+    `read:account_state` too.
+
+Personal access tokens and sessions of `ai_delegate`, and the agents for
+reviews and research, don't get it. The scope gives no right to trade. Revoke
+the grant to take it back.
 
 ### Who sees the history
 
@@ -1334,7 +1358,8 @@ in Claude.ai and ChatGPT, see their notes after the list:
     settings).
 5. Save and connect. Your browser opens Snapper's consent page
     (`/oauth/authorize`). Sign in if prompted, check the client name,
-    requested scopes (`snapper.read` and optionally `offline_access`),
+    requested scopes (`snapper.read` and optionally `offline_access` and
+    `snapper.account.read`),
     and resource URL, choose the operator binding, and approve.
 
 Assistant-specific notes:
@@ -1475,8 +1500,9 @@ token or bridge entry directly.)
     `MCP_OAUTH_ISSUER`, and the assistant URL identical with no trailing
     slash.
 - **`invalid_scope`** — `scope` was omitted, empty, contained only
-    `offline_access` without `snapper.read`, or exceeded
-    `snapper.read` / `offline_access` or the client's `--scope` ceiling.
+    `offline_access` or `snapper.account.read` without `snapper.read`, or
+    named a scope that is not read-only or that the client's `--scope` options
+    don't include.
 - **Connected, but no tools appear or tool calls fail** — Check that
     `ai_integration_enabled` is `true` (when `false`, metadata still
     returns `200`, while `/api/mcp` returns `503 feature_disabled`,

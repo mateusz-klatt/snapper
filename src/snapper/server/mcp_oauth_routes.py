@@ -97,6 +97,12 @@ CONSENT_REQUEST_HEADER = "X-MCP-OAuth-Request"
 _REST_STREAM = "rest.control"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"}
 _SUPPORTED_SCOPES = [SNAPPER_READ, OFFLINE_ACCESS]
+"""Scopes named in the discovery documents.
+
+``snapper.account.read`` is accepted but not named here. Assistants often ask
+for every scope they find, and a client registered without it would then be
+refused with ``invalid_scope``.
+"""
 _AUTH_METHODS = ["client_secret_basic", "client_secret_post"]
 _AUTHORIZE_ERRORS = {
     "invalid_scope": "invalid_scope",

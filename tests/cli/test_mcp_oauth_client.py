@@ -16,7 +16,6 @@ from snapper.cli.app import app
 from snapper.data.models import OAuthClient
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
-from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import SNAPPER_RESEARCH_WRITE
 from snapper.mcp.oauth.scopes import SNAPPER_REVIEW_WRITE
@@ -146,7 +145,6 @@ def test_cli_refuses_duplicate_without_printing_second_secret(
     ("scope", "error_message"),
     [
         ("snapper.admin", "Unknown OAuth scope: snapper.admin"),
-        (SNAPPER_ACCOUNT_READ, "initial read-only connector"),
         (SNAPPER_TRADE, "initial read-only connector"),
         (SNAPPER_REVIEW_WRITE, "initial read-only connector"),
         (SNAPPER_RESEARCH_WRITE, "initial read-only connector"),
