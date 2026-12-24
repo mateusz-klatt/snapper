@@ -1,0 +1,186 @@
+"""Exercise the commands for the futures target keeper against an isolated SQLite file."""
+
+import asyncio
+import json
+from collections.abc import Iterator
+from datetime import UTC
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from typer.testing import CliRunner
+
+from snapper.application.futures_keeper.requests import KeeperDesk
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
+from snapper.application.futures_keeper.settings import KeeperRequest
+from snapper.application.services.settings import SettingsService
+from snapper.cli import futures_keeper
+from snapper.cli.app import app
+from snapper.core.types import TradeSideEnum
+from snapper.data.models import User
+from snapper.data.repository import SQLAlchemyRepository
+
+_FLAT = ["futures-keeper", "flat", "--instrument", "ETH-USD-PERP", "--mode", "dry_run"]
+_TEST = ["futures-keeper", "test-target", "--instrument", "ETH-USD-PERP", "--side", "buy"]
+
+
+async def _prepare(url: str) -> None:
+    """Create an empty database with an administrator and two users that may not steer."""
+    repository = SQLAlchemyRepository(url)
+    try:
+        await repository.create_all()
+        now = datetime.now(UTC)
+        async with repository.session() as session:
+            for role in ("admin", "ai_delegate", "unknown"):
+                session.add(
+                    User(
+                        username=role,
+                        password_hash="unused",
+                        role=role,
+                        created_at=now,
+                        timestamp=now,
+                        session_id=str(uuid7()),
+                        sequence_id=1,
+                    )
+                )
+            await session.commit()
+    finally:
+        await repository.engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """Point the commands at a fresh database."""
+    url = f"sqlite+aiosqlite:///{(tmp_path / 'keeper.db').as_posix()}"
+    asyncio.run(_prepare(url))
+    bootstrap = MagicMock(db_url=url, zmq_broker_xsub="tcp://127.0.0.1:9")
+    monkeypatch.setattr(futures_keeper, "get_bootstrap_settings", lambda: bootstrap)
+    SettingsService.clear_instance()
+    yield url
+    SettingsService.clear_instance()
+
+
+def test_status_prints_json_only_on_stdout() -> None:
+    """Show the state of a platform without any setting.
+
+    Given: A database in which nobody has set up the keeper.
+    When: An operator asks for the status.
+    Then: Stdout is one JSON document with the switch off, and stderr names the database.
+    """
+    result = CliRunner().invoke(app, ["futures-keeper", "status"])
+    assert result.exit_code == 0
+    shown = json.loads(result.stdout)
+    assert shown["switch"] == "off"
+    assert shown["live_obstacle"] == "the switch is off"
+    assert shown["contracts"] == []
+    assert "Target database dialect=sqlite" in result.stderr
+
+
+def test_flat_stores_the_request() -> None:
+    """Pass the request on, also when nothing is open.
+
+    Given: No position.
+    When: An administrator asks for none.
+    Then: The command says so, and the next status shows who asked for what.
+    """
+    result = CliRunner().invoke(app, [*_FLAT, "--operator", "admin"])
+    assert (result.exit_code, result.stdout) == (0, "Nothing was open.\n")
+    stored = json.loads(CliRunner().invoke(app, ["futures-keeper", "status"]).stdout)
+    request = stored["last_request"]
+    assert (request["asked_by"], request["mode"], request["side"]) == ("admin", "dry_run", None)
+
+
+@pytest.mark.parametrize("operator", ["ai_delegate", "unknown", "nobody"])
+def test_only_an_administrator_may_ask(operator: str) -> None:
+    """Refuse everybody who may not reset the live halt.
+
+    Given: A delegate, a user with an unknown role, and a name that doesn't exist.
+    When: One of them asks for no position.
+    Then: The command fails and stores nothing.
+    """
+    result = CliRunner().invoke(app, [*_FLAT, "--operator", operator])
+    assert result.exit_code == 1
+    assert "must be an active administrator" in result.stderr
+    status = json.loads(CliRunner().invoke(app, ["futures-keeper", "status"]).stdout)
+    assert status["last_request"] is None
+
+
+@pytest.mark.parametrize(("flags", "mode"), [([], "dry_run"), (["--confirm-real-money"], "live")])
+def test_test_is_only_played_without_the_confirmation(
+    flags: list[str], mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send real orders only if the operator says so.
+
+    Given: The same test with and without the confirmation.
+    When: An administrator asks for it.
+    Then: Only the confirmed one is live.
+    """
+    asked: list[KeeperRequest] = []
+
+    async def start_test(self: KeeperDesk, request: KeeperRequest) -> str:
+        """Remember the request."""
+        asked.append(request)
+        return "The test holds"
+
+    monkeypatch.setattr(KeeperDesk, "start_test", start_test)
+    result = CliRunner().invoke(app, [*_TEST, "--size", "0.005", "--operator", "admin", *flags])
+    assert (result.exit_code, result.stdout) == (0, "The test holds\n")
+    [request] = asked
+    assert (request.mode, request.side, str(request.size)) == (mode, TradeSideEnum.BUY, "0.005")
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        ([*_TEST, "--size", "much", "--operator", "admin"], "--size must be a number"),
+        ([*_TEST, "--size", "-1", "--operator", "admin"], "greater than 0"),
+        ([*_TEST, "--size", "NaN", "--operator", "admin"], "refused: "),
+        ([*_TEST[:-1], "up", "--size", "1", "--operator", "admin"], "refused: "),
+        ([*_FLAT[:-1], "on", "--operator", "admin"], "refused: "),
+        ([*_FLAT[:3], "DOGE", *_FLAT[4:], "--operator", "admin"], "not a contract"),
+    ],
+)
+def test_request_that_the_loop_cannot_read_is_refused(arguments: list[str], message: str) -> None:
+    """Refuse a request that the loop would only report as a wrong setting.
+
+    Given: A size, a side, a mode or a contract that doesn't exist.
+    When: An operator asks for it.
+    Then: The command fails before it touches the database.
+    """
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 1
+    assert message in result.stderr
+    assert "Target database" not in result.stderr
+
+
+def test_test_that_cannot_begin_fails() -> None:
+    """Return an error status when the loop would not begin the test.
+
+    Given: A platform whose switch is off.
+    When: An administrator asks for a test.
+    Then: The command fails and names what is missing.
+    """
+    result = CliRunner().invoke(app, [*_TEST, "--size", "0.005", "--operator", "admin"])
+    assert result.exit_code == 1
+    assert "Nothing was asked for: the switch is off" in result.stderr
+
+
+def test_unexpected_error_shows_no_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Name only the kind of an error, because its text can hold anything.
+
+    Given: A database that fails.
+    When: An operator asks for the status.
+    Then: The command fails without the text of the error.
+    """
+
+    async def fail(self: SettingsService, key: str) -> None:
+        """Fail with a text that must not be shown."""
+        raise RuntimeError(f"fake-secret {key} {FUTURES_KEEPER_REQUEST}")
+
+    monkeypatch.setattr(SettingsService, "get_setting_fresh", fail)
+    result = CliRunner().invoke(app, ["futures-keeper", "status"])
+    assert result.exit_code == 1
+    assert "Could not complete the futures keeper command: RuntimeError" in result.stderr
+    assert "fake-secret" not in result.output

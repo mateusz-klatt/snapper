@@ -170,6 +170,7 @@ from snapper.cli.caps_set import caps_set
 from snapper.cli.daily_partitions import daily_partitions_app
 from snapper.cli.dev_pat import dev_mint_pat
 from snapper.cli.execution_annulment import annulment_app
+from snapper.cli.futures_keeper import futures_keeper_app
 from snapper.cli.fx_proofs import fx_proofs_app
 from snapper.cli.kraken_spot_trade_import import IMPORT_KRAKEN_SPOT_TRADES_CONTEXT
 from snapper.cli.kraken_spot_trade_import import import_kraken_spot_trades
@@ -3400,6 +3401,7 @@ app.command(name="repair-cancel-targets")(repair_cancel_targets)
 app.command(name="oneshot-attest-cash")(oneshot_attest_cash)
 app.add_typer(annulment_app, name="annulment")
 app.add_typer(daily_partitions_app, name="daily-partitions")
+app.add_typer(futures_keeper_app, name="futures-keeper")
 app.add_typer(fx_proofs_app, name="fx-proofs")
 app.add_typer(live_loss_app, name="live-loss")
 app.add_typer(mcp_oauth_app, name="mcp-oauth")

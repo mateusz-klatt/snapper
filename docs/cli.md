@@ -2240,6 +2240,39 @@ snapper polygon-backfill-grouped [OPTIONS]
 | `--csv` / `--no-csv` | flag | `--csv` | Save data to CSV files |
 | `--adjusted` / `--unadjusted` | flag | `--adjusted` | Use adjusted prices |
 
+## Futures target keeper
+
+These commands steer the [futures target keeper](configuration.md#futures-target-keeper).
+The loop itself runs in the futures executor. A command stores the request that the
+loop reads in its next pass, and then waits until the loop's records show what
+became of it. The operator must be an active administrator.
+
+```shell
+snapper futures-keeper status
+snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator NAME
+snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
+```
+
+- **`status`** prints JSON: the switch, what keeps the loop from opening live,
+    the targets, the last request, and open positions and results per contract.
+    It reads only the database. What troubles the loop stands in the heartbeat of
+    the futures executor.
+- **`flat`** closes what the loop holds in one contract, also while the switch is
+    `off`. With `--mode live` it sends a closing order. It waits up to five and a
+    half minutes and fails if the position is still open by then. The loop goes on
+    trying. When the strategy's position is closed this way, the strategy doesn't
+    open another one in this contract on the same day.
+- **`test-target`** opens one small position that ends by itself after an hour. It
+    is only played, unless you add `--confirm-real-money`. Then the loop sends a
+    real order. The switch has to be `dry_run` for a played test and `on` for a real
+    one. The command refuses at once if the switch, the stop, the target, the loss
+    limit, an open position or another request speaks against the test. Otherwise it
+    says whether the test holds something, or why not, also if the strategy opened a
+    position first.
+
+The loop knows only the last request. So finish one before you ask for the next.
+`flat` says so when it replaces a request that isn't done yet.
+
 ## Live loss
 
 `snapper live-loss status` prints JSON for each live Kraken wallet. Check the

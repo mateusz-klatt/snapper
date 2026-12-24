@@ -1074,6 +1074,8 @@ An example for `futures_keeper_request`:
 With `null` for both `side` and `size` the loop closes what it holds in this
 contract. A test by hand starts within five minutes or not at all, and it ends
 after an hour. It doesn't start either if the strategy opens a position first.
+The commands [`futures-keeper flat` and `futures-keeper test-target`](cli.md#futures-target-keeper)
+write this setting and say what became of the request.
 
 What the loop reports is described in
 [Futures target keeper](operations.md#futures-target-keeper).
