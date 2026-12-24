@@ -3546,7 +3546,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         on no evidence could fabricate a terminal state for a live
         order, while dropping leaves the row DISPATCHED for the
         reconciler's stale WARN and the engine's timeout valve. Only
-        an AUTHORITATIVE absence rejects.
+        an AUTHORITATIVE absence rejects. For an order that has only just
+        become stale it isn't authoritative yet, see :meth:`_find_stale_order`.
 
         REJECTED (not the expired suffix) is deliberate: the trader's
         OrderData handler clears engine intent only on ``rejected``;
@@ -3578,10 +3579,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return True
         try:
-            async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
-                snapshot = await self.exchange_client.find_order_by_client_id(
-                    order.client_order_id, order.instrument
-                )
+            snapshot = await self._find_stale_order(self.exchange_client, order, age_s - ttl)
         except Exception as e:
             logger.warning(
                 f"[{exchange_name}] STALE command {order.client_order_id} dropped "
@@ -3630,6 +3628,43 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             }
         )
         return True
+
+    async def _find_stale_order(
+        self, exchange_client: ExchangeClientBase, order: OrderRequestData, late_s: float
+    ) -> ExchangeOrderSnapshot | None:
+        """Look up a stale order, and trust its absence only when no send can be under way.
+
+        The process before this one may have sent the order and stopped before
+        it could store that the answer got lost. It sent nothing older than the
+        dispatch TTL, so the order's age tells how long the venue may still
+        accept it. One lookup is counted on top, because the TTL is checked
+        shortly before the send. A younger order stays dispatched, and the
+        sweep of the reconciliation decides after two later lookups. An older
+        one is settled here, also after a long outage.
+
+        Args:
+            exchange_client: Venue client to ask.
+            order: The stale order.
+            late_s: Seconds since the order passed the dispatch TTL.
+
+        Returns:
+            The venue's order, or None when the venue proves that it has none.
+
+        Raises:
+            RuntimeError: If the venue doesn't know the order but may still accept it.
+        """
+        async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
+            snapshot = await exchange_client.find_order_by_client_id(
+                order.client_order_id, order.instrument
+            )
+        acceptable_s = self._late_acceptance_s(order)
+        if (
+            snapshot is None
+            and acceptable_s > 0
+            and late_s < (acceptable_s + _AMBIGUOUS_VERIFY_TIMEOUT_S)
+        ):
+            raise RuntimeError("the venue may still accept an order sent before a restart")
+        return snapshot
 
     def _resolve_dispatch_ttl(self) -> float:
         """Return the dispatch TTL from settings, tolerating test doubles.
@@ -4757,8 +4792,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         That cost is only defensible where the delay buys something.
 
         - Response lost (``venue_answered`` False, or no originating
-          error at all — every transport failure, and the recon-cycle
-          re-verification of an already-parked entry):
+          error at all — every transport failure, a success without a
+          usable order id, and the recon-cycle re-verification of an
+          already-parked entry):
           ``_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S``, worst case ~62s
           of blocking. Two rationales carry it, and BOTH are specific to
           a lost response. The venue needs a moment to materialize an
@@ -4768,8 +4804,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           anyway, so resolving the current order's truth first is worth
           more than dispatching the next one into the same outage.
         - Venue answered but unclassifiable (``venue_answered`` True —
-          Kraken Spot or Futures unmapped refusals, plus any successful
-          venue response carrying a falsy order id):
+          Kraken Spot or Futures unmapped refusals):
           ``_AMBIGUOUS_VERIFY_DELAYS_VENUE_ANSWERED_S``, first lookup
           immediate. NEITHER rationale above transfers. The venue is
           healthy and answered synchronously, so the queued cancel
@@ -6551,8 +6586,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ambiguous network failures where the order may have executed —
         into the definitive-reject path. A missing snapshot or falsy
         venue id is equally placement-unproven: a successful venue
-        response without a usable identity cannot prove refusal, so it
-        raises ``AmbiguousOrderSubmitError`` with ``venue_answered=True``.
+        response without a usable identity cannot prove refusal. The order
+        probably exists, so it raises ``AmbiguousOrderSubmitError`` like a
+        lost answer, and the lookups wait until the venue must list it.
 
         Args:
             order: Order request data containing order details.
@@ -6618,7 +6654,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"{exchange_name} answered the submit without a usable exchange order id "
                     f"({None if result is None else result.id!r}; order may exist)"
                 ),
-                venue_answered=True,
             )
         exchange_order_id = result.id
         pending = self.pending_orders.get(order.client_order_id)

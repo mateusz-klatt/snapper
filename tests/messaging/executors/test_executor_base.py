@@ -2337,7 +2337,7 @@ class TestExecuteLiveOrderErrors:
         order = self._create_order(wallet_public_id=_INTENT_WALLET)
         with pytest.raises(AmbiguousOrderSubmitError) as exc_info:
             await service_any._execute_live_order(order)
-        assert exc_info.value.venue_answered is True
+        assert exc_info.value.venue_answered is False
         cast(
             MagicMock, service_any.repository
         ).require_consistent_trade_command_material.assert_awaited()
@@ -8360,7 +8360,7 @@ class TestUnusableVenueOrderId:
             await ex._execute_live_order(
                 make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
             )
-        assert exc_info.value.venue_answered is True
+        assert exc_info.value.venue_answered is False
         assert repr(venue_id) in str(exc_info.value)
 
     @pytest.mark.asyncio
