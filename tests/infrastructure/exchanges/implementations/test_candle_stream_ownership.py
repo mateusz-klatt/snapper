@@ -15,6 +15,7 @@ from functools import partial
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
@@ -262,3 +263,37 @@ async def test_closing_a_replaced_derivatives_stream_keeps_the_aggregator(
 
     assert client._candle_aggregator_task is None
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_minutes_count_as_complete_only_since_the_stream_was_opened() -> None:
+    """A builder that wasn't fed yet, or was replaced, can't vouch for earlier minutes.
+
+    Given: A client whose trade stream has been live for a long time.
+    When: The candle stream is opened, opened again by a second consumer, and reset.
+    Then: Nothing is complete before the first opening, the second consumer changes
+        nothing, and the reset moves the start to its own minute.
+    """
+    client = _spot_client()
+    live = datetime(2026, 12, 23, 21, 0, tzinfo=UTC)
+    client.trade_live_since = MagicMock(return_value=live.timestamp())
+    assert client._trade_minutes_complete_from("BTC/USD") is None
+
+    starts: list[datetime | None] = []
+    with patch("snapper.infrastructure.exchanges.implementations.kraken.time.time") as clock:
+        clock.return_value = live.replace(minute=5, second=7).timestamp()
+        first = _spot_stream(client)
+        client._trade_built_candle_queue.put_nowait(_candle())
+        await anext(first)
+        starts.append(client._trade_minutes_complete_from("BTC/USD"))
+        clock.return_value = live.replace(minute=8).timestamp()
+        second = _spot_stream(client)
+        client._trade_built_candle_queue.put_nowait(_candle())
+        await anext(second)
+        starts.append(client._trade_minutes_complete_from("BTC/USD"))
+        client.reset_trade_candle_epoch()
+        starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    await first.aclose()
+    await second.aclose()
+
+    assert starts == [live.replace(minute=6), live.replace(minute=6), live.replace(minute=9)]

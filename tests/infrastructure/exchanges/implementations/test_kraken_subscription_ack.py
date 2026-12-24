@@ -1,5 +1,6 @@
 """Tests for Kraken Spot subscription ACK health tracking."""
 
+from datetime import datetime
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -896,3 +897,64 @@ def test_fast_trade_dark_recovery_maps_known_symbols_and_skips_unknown() -> None
     ):
         client.set_fast_trade_dark_recovery(frozenset({"BTC-EUR", "NOPE-EUR"}))
     assert client._health_tracker._fast_dark_symbols == {"trade": frozenset({"BTC/EUR"})}
+
+
+def _raw_trade(at: datetime, trade_id: int) -> dict[str, object]:
+    """Build one BTC/EUR trade as Kraken sends it."""
+    return {
+        "symbol": "BTC/EUR",
+        "side": "buy",
+        "price": 90000.0,
+        "qty": 0.01,
+        "ord_type": "market",
+        "trade_id": trade_id,
+        "timestamp": at.isoformat().replace("+00:00", "Z"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("confirmed_at", "folding_since", "expected"),
+    [
+        pytest.param("21:14:52", "21:00:00", [19, 20], id="live-before-the-minute"),
+        pytest.param("21:19:05", "21:00:00", [20], id="live-within-the-minute"),
+        pytest.param(None, "21:00:00", [20], id="first-trade-comes-before-the-answer"),
+        pytest.param("21:14:52", "21:19:05", [20], id="builder-replaced-within-the-minute"),
+    ],
+)
+def test_first_trade_after_a_quiet_stretch_gets_its_candle(
+    confirmed_at: str | None, folding_since: str, expected: list[int]
+) -> None:
+    """A pair that was subscribed again keeps the first minute somebody trades in.
+
+    Given: A quiet stream that was claimed for recovery and confirmed again.
+    When: Old trades are replayed, and new ones arrive at 21:19:18 and 21:20:18.
+    Then: A minute comes out only if the stream and the builder were ready before it began.
+    """
+
+    def at(text: str) -> datetime:
+        """Read a time of the day of the example."""
+        return datetime.fromisoformat(f"2026-12-23T{text}+00:00")
+
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._trade_built_candles_enabled = True
+    client._trade_candle_fold_since = at(folding_since).timestamp()
+    clock = MagicMock()
+
+    def go_to(text: str) -> None:
+        """Set both clocks of the tracker."""
+        clock.time.return_value = clock.monotonic.return_value = at(text).timestamp()
+
+    with patch("snapper.infrastructure.exchanges._subscription_health.time", clock):
+        go_to("18:00:00")
+        client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+        go_to("21:14:50")
+        assert client._health_tracker.mark_dark_recovery("trade", "BTC/EUR")
+        client._on_dark_recovery_claimed("trade", "BTC/EUR")
+        if confirmed_at is not None:
+            go_to(confirmed_at)
+            client._health_tracker.mark_confirmed("trade", "BTC/EUR")
+        go_to("21:19:18")
+        client._handle_trade_data([_raw_trade(at("21:10:00"), 1), _raw_trade(at("21:19:18"), 2)])
+        client._handle_trade_data([_raw_trade(at("21:20:18"), 3)])
+    bars = client._trade_built_candle_builder.pop_completed(at("21:30:00"))
+    assert [bar.interval_begin.minute for bar in bars] == expected

@@ -988,6 +988,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     evidence, while cash-only spot reconciliation remains fail-closed around it.
     """
 
+    _trade_candle_fold_since: float | None = None
+    """Since when the current trade builder has received every trade, or None before the first."""
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -1400,6 +1403,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         brk = self._take_trade_candle_break(TradeCandleBreakReason.RESET, builder_kept=False)
         self._trade_built_candle_builder = TradeCandleBuilder(interval_seconds=60)
+        self._trade_candle_fold_since = time.time()
         return brk
 
     def set_trade_candle_reset_listener(
@@ -1581,13 +1585,39 @@ class KrakenExchangeClient(ExchangeClientBase):
         )
         return True
 
-    def _fold_observed_trade_candle(self, trade: TradeUpdate) -> None:
+    def _fold_observed_trade_candle(self, trade: TradeUpdate, ws_symbol: str | None = None) -> None:
         """Fence a new generation by receipt time before folding any event time.
 
         Args:
             trade: Actually received live trade with independent venue event time.
+            ws_symbol: Wire-format symbol of the stream that delivered it, if known.
         """
-        self._trade_built_candle_builder.update(trade, observed_at=datetime.now(UTC))
+        self._trade_built_candle_builder.update(
+            trade,
+            observed_at=datetime.now(UTC),
+            complete_from=self._trade_minutes_complete_from(ws_symbol),
+        )
+
+    def _trade_minutes_complete_from(self, ws_symbol: str | None) -> datetime | None:
+        """Return the first whole minute of which the builder has received every trade.
+
+        A quiet pair is subscribed again and again, and each time its history is
+        forgotten. Without this boundary the first minute with a trade after that
+        would never get a candle, however long the new subscription had been live.
+
+        Args:
+            ws_symbol: Wire-format symbol of the stream, if known.
+
+        Returns:
+            The minute after both the confirmation of the stream and the start of
+            the current builder, or None while the stream isn't live.
+        """
+        live_since = None if ws_symbol is None else self.trade_live_since(ws_symbol)
+        fold_since = self._trade_candle_fold_since
+        if live_since is None or fold_since is None:
+            return None
+        since = datetime.fromtimestamp(max(live_since, fold_since), UTC)
+        return since.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
     async def get_ohlcv(
         self,
@@ -3697,6 +3727,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._trade_built_candle_builder.update_count > 0
         ):
             self._reset_trade_candle_epoch_for_feed_break()
+        if not self._trade_built_candles_enabled:
+            self._trade_candle_fold_since = time.time()
         self._trade_built_candles_enabled = True
         if (
             self._trade_built_candle_aggregator_task is None
@@ -4694,7 +4726,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
-                    self._fold_observed_trade_candle(trade_data)
+                    self._fold_observed_trade_candle(trade_data, wire_symbol)
         if lost:
             self.await_trade_replay(list(dict.fromkeys(lost)))
 
