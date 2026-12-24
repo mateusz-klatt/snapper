@@ -1026,6 +1026,11 @@ These orders go straight to Kraken. The outbox and the limits of the section
 above don't apply to them. Their limits are the ones below, and the code never
 opens more than 0.0008 BTC or 0.03 ETH.
 
+**One wallet only:** the settings have no wallet in them, and the loop runs once
+for every active Kraken Futures wallet. With two such wallets, also with one of
+them on Kraken's demo, each of them trades the same targets. So have only one
+before you set the switch to `on`.
+
 An example for `futures_keeper_targets`:
 
 ```json
