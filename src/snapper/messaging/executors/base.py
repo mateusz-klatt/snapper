@@ -479,6 +479,14 @@ deferral would hold the terminal projection and the engine's intent
 forever. Past the cap the corrective emits fee-less with a CRITICAL
 manual-reconcile signal."""
 
+_GAP_LATER_FILLS_MAX = 2
+"""Recon cycles a fill-gap corrective may wait for a snapshot as new as its fills.
+
+Normally the next cycle reads both again and they agree. If a venue never lets
+them agree, the position must not stay wrong for the sake of its price. Cycles
+that waited for the fee count as well: the engine gives up on an order after
+``TERMINAL_FILL_TIMEOUT_SECONDS``, whatever the order waits for."""
+
 _GapResult = Literal["emitted", "no_gap", "deferred", "skipped"]
 """Outcome of one fill-gap reconciliation attempt.
 
@@ -10104,6 +10112,58 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             summary,
         )
 
+    def _gap_is_closed(
+        self, exchange_oid: str, pending: PendingOrderState, exchange_order: ExchangeOrderSnapshot
+    ) -> bool:
+        """Tell whether everything is booked, and forget the waiting cycles of the order then."""
+        if not self._corrective_committed(pending, exchange_order):
+            return False
+        self._gap_fee_deferrals.pop(exchange_oid, None)
+        return True
+
+    def _waits_for_newer_snapshot(
+        self,
+        exchange_name: str,
+        exchange_oid: str,
+        exchange_order: ExchangeOrderSnapshot,
+        resolution: _FillSummaryResolution,
+    ) -> bool:
+        """Let the next cycle price an order that filled further while it was read.
+
+        The fills are read after the snapshot. If they cover more, their average
+        belongs to a larger quantity, and the limit is the only other price. The
+        next cycle reads both again. After ``_GAP_LATER_FILLS_MAX`` cycles the
+        quantity is booked at the limit, because a right position matters more
+        than its price. An order without a limit has only that average, so it
+        never waits.
+
+        Args:
+            exchange_name: Venue name for the log.
+            exchange_oid: Exchange-assigned order ID.
+            exchange_order: The venue's snapshot of the order.
+            resolution: Price of the snapshot and the summary of its fills, if read.
+
+        Returns:
+            True while the correction should wait.
+        """
+        summary = resolution.summary
+        if (
+            summary is None
+            or exchange_order.price is None
+            or is_positive_finite(exchange_order.average_price)
+            or summary.covered_qty <= exchange_order.filled * (1.0 + 1e-6)
+        ):
+            return False
+        waited = self._gap_fee_deferrals.get(exchange_oid, 0)
+        if waited >= _GAP_LATER_FILLS_MAX:
+            return False
+        self._gap_fee_deferrals[exchange_oid] = waited + 1
+        logger.warning(
+            f"[{exchange_name}] Recon: the fills of {exchange_oid} cover {summary.covered_qty}, its "
+            f"snapshot only {exchange_order.filled}, pricing the gap in the next cycle"
+        )
+        return True
+
     async def _corrective_price(
         self,
         pending: PendingOrderState,
@@ -10427,9 +10487,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             approximate inside Snapper — the skip is the correct behaviour.
 
         A blocked fill recovery defers until :meth:`_retry_blocked_recovery`
-        proves the published prefix exactly. If the venue reports a fill while
-        the price is looked up, that price belongs to another quantity, so the
-        rest waits for the next cycle.
+        proves the published prefix exactly. If a live fill is booked while the
+        price is looked up, or is being booked right now, that price belongs to
+        another quantity, so the rest waits for the next cycle.
         """
         if pending.recovery_blocked is not None and not await self._retry_blocked_recovery(
             pending, exchange_oid, exchange_order
@@ -10440,8 +10500,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if drained is not None:
             return drained
-        if self._corrective_committed(pending, exchange_order):
-            self._gap_fee_deferrals.pop(exchange_oid, None)
+        if self._gap_is_closed(exchange_oid, pending, exchange_order):
             return "no_gap"
         if not getattr(exchange_order, "filled_reported", True):
             logger.warning(
@@ -10460,9 +10519,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_order.price,
             snapshot_has_fee,
         )
+        if self._waits_for_newer_snapshot(exchange_name, exchange_oid, exchange_order, resolution):
+            return "deferred"
         fill_price = await self._corrective_price(pending, exchange_order, gap, resolution)
-        if pending.last_seen_cum_qty != booked:
-            return "no_gap" if self._corrective_committed(pending, exchange_order) else "deferred"
+        if pending.last_seen_cum_qty != booked or pending.fill_lock.locked():
+            closed = self._gap_is_closed(exchange_oid, pending, exchange_order)
+            return "no_gap" if closed else "deferred"
         if fill_price is None:
             logger.error(
                 f"[{exchange_name}] Recon: fill gap for {exchange_oid} "
@@ -10489,8 +10551,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             resolution.summary,
         )
         await self._process_execution(corrective)
-        self._gap_fee_deferrals.pop(exchange_oid, None)
-        if not self._corrective_committed(pending, exchange_order):
+        if not self._gap_is_closed(exchange_oid, pending, exchange_order):
             logger.warning(
                 f"[{exchange_name}] Recon: corrective for {exchange_oid} did not "
                 f"COMMIT (publish failed or the fill was orphan-buffered) — treating "
