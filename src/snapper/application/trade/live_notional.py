@@ -92,9 +92,10 @@ async def require_live_order_notional(
             notional = await current_live_notional_eur(repository, terms)
     except Exception as exc:
         logger.warning(
-            "Live notional unproven for {} on {}: {}",
+            "Live notional unproven for {} on {}: {} {}",
             terms.instrument_public_id,
             terms.exchange,
+            type(exc).__name__,
             exc,
         )
         raise LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED) from exc

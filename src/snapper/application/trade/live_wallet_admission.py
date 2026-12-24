@@ -10,6 +10,7 @@ from decimal import ROUND_CEILING
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
+from typing import Final
 from uuid import UUID
 
 from loguru import logger
@@ -76,6 +77,9 @@ from snapper.data.repository import where_open_version
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.data.strategy_inventory import load_open_owned_quantity
+
+_ADMISSION_TIMEOUT_SECONDS: Final[float] = 5.0
+"""Bound on one wallet reservation, so a stuck database can't hold the command."""
 
 _VALUATION_CONTEXT = Context(prec=50, rounding=ROUND_CEILING)
 
@@ -180,7 +184,7 @@ def wallet_command_admission(
         """Reserve the exact durable terms under the caller's wallet fence."""
         try:
             terms = command_wallet_terms(row)
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
                 request = WalletSendRequest(row["client_order_id"], terms)
@@ -190,7 +194,7 @@ def wallet_command_admission(
         except LiveSubmitRefusalError:
             raise
         except Exception as exc:
-            logger.warning("Cannot reserve live wallet command: {}", exc)
+            logger.warning("Cannot reserve live wallet command: {} {}", type(exc).__name__, exc)
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
 
     return admit

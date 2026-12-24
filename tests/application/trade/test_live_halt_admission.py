@@ -6,15 +6,20 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 from sqlalchemy import delete
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_halt_admission
+from snapper.application.trade import live_notional
+from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
@@ -22,7 +27,10 @@ from snapper.application.trade.live_halt_admission import proves_reduction
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_halt_admission import require_live_halt_released
+from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
+from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.live_wallet_admission import wallet_command_admission
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
@@ -42,6 +50,7 @@ from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import TradeCommandInsertRow
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
@@ -404,16 +413,73 @@ async def test_hung_latch_read_is_refused_at_the_bound(
     assert len(cancelled) == 2
 
 
-async def test_other_tests_read_the_latch_under_the_relaxed_bound() -> None:
-    """A test that does not check the bound gets the relaxed one.
+@pytest.mark.parametrize("check", ["notional", "wallet"])
+async def test_hung_cap_check_is_refused_at_the_bound_and_named(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, check: str
+) -> None:
+    """Refuse a live order when a cap check never answers, and log that it hung.
 
-    Given: The root conftest's halt read fixture.
-    When: An unmarked test reads the admission bound.
-    Then: It is the relaxed test bound, not the production two seconds.
+    Given: A read of the notional cap or of the wallet that never ends.
+    When: A live order asks for admission.
+    Then: It is refused, and the log says that the time ran out.
     """
-    assert pytest.approx(HALT_READ_TEST_BOUND_SECONDS) == (
-        live_halt_admission._ADMISSION_TIMEOUT_SECONDS
-    )
+    lines: list[str] = []
+    sink = logger.add(lines.append, level="WARNING", format="{message}")
+
+    async def hung_read(*_args: object) -> None:
+        """Wait forever."""
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(live_notional, "_ADMISSION_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(live_wallet_admission, "_ADMISSION_TIMEOUT_SECONDS", 0.01)
+    monkeypatch.setattr(live_notional, "_setting", hung_read)
+    monkeypatch.setattr(live_wallet_admission.LiveWalletStore, "open", hung_read)
+    monkeypatch.setattr(live_wallet_admission, "command_wallet_terms", lambda _row: None)
+    row = cast(TradeCommandInsertRow, {"exchange": "kraken", "wallet_public_id": HALT_WALLET})
+    terms = LiveOrderTerms("kraken", HALT_INSTRUMENT, "limit", 1, 1, "sell")
+    admit = wallet_command_admission(halt_repo, row)
+    assert admit is not None
+    try:
+        async with asyncio.timeout(30), halt_repo.session() as session:
+            with pytest.raises(LiveSubmitRefusalError):
+                if check == "wallet":
+                    await admit(session)
+                else:
+                    await require_live_order_notional(halt_repo, terms)
+    finally:
+        logger.remove(sink)
+    assert "TimeoutError" in "".join(lines)
+
+
+def _live_check_bounds() -> list[float]:
+    """Return the bounds of the latch, the notional cap, its exemption and the wallet."""
+    return [
+        live_halt_admission._ADMISSION_TIMEOUT_SECONDS,
+        live_notional._ADMISSION_TIMEOUT_SECONDS,
+        live_cap_exemption._EXEMPTION_TIMEOUT_SECONDS,
+        live_wallet_admission._ADMISSION_TIMEOUT_SECONDS,
+    ]
+
+
+async def test_other_tests_check_live_orders_under_the_relaxed_bounds() -> None:
+    """A test that does not check a bound gets the relaxed ones.
+
+    Given: The root conftest's fixture for the checks of a live order.
+    When: An unmarked test reads the four bounds.
+    Then: Each is the relaxed test bound, so a slow machine can't change an answer.
+    """
+    assert _live_check_bounds() == [HALT_READ_TEST_BOUND_SECONDS] * 4
+
+
+@pytest.mark.halt_read_bound
+async def test_production_keeps_its_bounds_for_live_orders() -> None:
+    """The relaxed bounds exist in tests only.
+
+    Given: A test that opts out of the relaxed bounds.
+    When: It reads the four bounds.
+    Then: They are the short ones that a live order is checked with.
+    """
+    assert _live_check_bounds() == [2.0, 5.0, 2.0, 5.0]
 
 
 async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyRepository) -> None:

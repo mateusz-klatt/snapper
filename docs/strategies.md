@@ -272,6 +272,7 @@ the poll and waits.
 | `ask-price` | An ask from which a limit price can be built |
 | `credential` | The executor to publish the credential revision that it loaded |
 | `cash-proof` | An attested credential, enough free quote funds, no base position and no margin |
+| `wallet-snapshot` | A wallet snapshot that worked and is at most 90 seconds old. The trader refuses the order without it |
 | `venue-evidence` | A current read of the whole account that finds nothing in the way |
 | `open-order` | Another position, live order or unresolved venue event on the scope to end. An order that Kraken refused or never got counts until its reservation is closed and its guard is released |
 | `position-unproven` | Exactly one position checkpoint. The first run on a pair writes it, if every earlier live order there provably ended without a fill |

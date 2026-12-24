@@ -3823,7 +3823,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except LiveSubmitRefusalError:
             raise
         except Exception as exc:
-            logger.warning("Cannot prove live notional for {}: {}", order.client_order_id, exc)
+            logger.warning(
+                "Cannot prove live notional for {}: {} {}",
+                order.client_order_id,
+                type(exc).__name__,
+                exc,
+            )
             if isinstance(exc, TimeoutError) and may_only_reduce(
                 self._live_halt_order(order, exchange_name)
             ):

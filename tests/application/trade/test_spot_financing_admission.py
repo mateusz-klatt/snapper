@@ -410,6 +410,7 @@ def test_spot_financing_refusal_code_is_registered() -> None:
     assert LIVE_SPOT_FINANCING_CONFLICT in LIVE_SUBMIT_REFUSAL_CODES
 
 
+@pytest.mark.halt_read_bound
 async def test_wallet_admission_deadline_refuses_without_persisting(
     harness: _Harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
