@@ -413,6 +413,15 @@ def _subscription_ack_confirms(success: bool, error: str | None) -> bool:
     return success or error == _ALREADY_SUBSCRIBED_ERROR
 
 
+def _read_venue_time(text: str | None) -> datetime | None:
+    """Return a time that Kraken named, in UTC, or None if it is missing or unreadable."""
+    try:
+        moment = datetime.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return None if moment.tzinfo is None else moment.astimezone(UTC)
+
+
 def _enqueue_or_drop_oldest(queue: asyncio.Queue[Any], item: Any, label: str) -> None:
     """Put item on queue, dropping the oldest if full.
 
@@ -1015,6 +1024,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     evidence, while cash-only spot reconciliation remains fail-closed around it.
     """
 
+    _trade_candle_fold_since: float | None = None
+    """Monotonic start of the current trade builder, or None before the first."""
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -1427,6 +1439,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         brk = self._take_trade_candle_break(TradeCandleBreakReason.RESET, builder_kept=False)
         self._trade_built_candle_builder = TradeCandleBuilder(interval_seconds=60)
+        self._trade_candle_fold_since = time.monotonic()
         return brk
 
     def set_trade_candle_reset_listener(
@@ -1608,13 +1621,42 @@ class KrakenExchangeClient(ExchangeClientBase):
         )
         return True
 
-    def _fold_observed_trade_candle(self, trade: TradeUpdate) -> None:
+    def _fold_observed_trade_candle(self, trade: TradeUpdate, ws_symbol: str | None = None) -> None:
         """Fence a new generation by receipt time before folding any event time.
 
         Args:
             trade: Actually received live trade with independent venue event time.
+            ws_symbol: Wire-format symbol of the stream that delivered it, if known.
         """
-        self._trade_built_candle_builder.update(trade, observed_at=datetime.now(UTC))
+        self._trade_built_candle_builder.update(
+            trade,
+            observed_at=datetime.now(UTC),
+            complete_from=self._trade_minutes_complete_from(ws_symbol),
+        )
+
+    def _trade_minutes_complete_from(self, ws_symbol: str | None) -> datetime | None:
+        """Return the first whole minute of which the builder has received every trade.
+
+        A quiet pair is subscribed again and again, and each time its history is
+        forgotten. Without this boundary the first minute with a trade after that
+        would never get a candle, however long the new subscription had been live.
+
+        The boundary is in Kraken's time, like the trades, so an error of the local
+        clock can't move it. An answer from before the current builder proves nothing,
+        because the builder is replaced when a connection breaks.
+
+        Args:
+            ws_symbol: Wire-format symbol of the stream, if known.
+
+        Returns:
+            The minute after Kraken's answer to the subscription, or None if the stream
+            isn't live, the answer names no time, or the builder is newer than the answer.
+        """
+        answer = None if ws_symbol is None else self._health_tracker.live_answer("trade", ws_symbol)
+        fold_since = self._trade_candle_fold_since
+        if answer is None or fold_since is None or answer.received_at < fold_since:
+            return None
+        return answer.sent_at.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
     async def get_ohlcv(
         self,
@@ -3727,6 +3769,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._trade_built_candle_builder.update_count > 0
         ):
             self._reset_trade_candle_epoch_for_feed_break()
+        if not self._trade_built_candles_enabled:
+            self._trade_candle_fold_since = time.monotonic()
         self._trade_built_candles_enabled = True
         if (
             self._trade_built_candle_aggregator_task is None
@@ -4416,7 +4460,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 logger.debug("Received trade control message without symbol: {}", message)
                 return
             if _subscription_ack_confirms(trade_ack.success, trade_ack.error):
-                self._health_tracker.mark_confirmed("trade", symbol)
+                self._health_tracker.mark_confirmed(
+                    "trade", symbol, venue_time=_read_venue_time(trade_ack.time_out)
+                )
                 return
             error = trade_ack.error or _UNKNOWN_SUBSCRIPTION_ERROR
             self._health_tracker.mark_failed("trade", symbol, error)
@@ -4724,7 +4770,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
-                    self._fold_observed_trade_candle(trade_data)
+                    self._fold_observed_trade_candle(trade_data, wire_symbol)
         if lost:
             self.await_trade_replay(list(dict.fromkeys(lost)))
 

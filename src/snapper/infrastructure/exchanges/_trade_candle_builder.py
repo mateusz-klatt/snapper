@@ -252,6 +252,14 @@ class _SymbolHistory:
 
 
 @dataclass(frozen=True)
+class _Receipt:
+    """What the caller knows about the stream that delivered a trade."""
+
+    observed_at: datetime | None
+    complete_from: datetime | None
+
+
+@dataclass(frozen=True)
 class _RetainedTrade:
     """An identified trade's exact immutable payload, owning retained bucket and receipt time.
 
@@ -273,7 +281,8 @@ class TradeCandleBuilder:
     otherwise unproven minute is withheld instead of emitting a late fragment.
 
     A fresh live builder cannot know the first observed minute's earlier trades,
-    so that minute and older minutes are withheld. A historical reader may supply
+    so that minute and older minutes are withheld, unless the caller proves since when the
+    symbol's stream has been live. A historical reader may supply
     its actual inclusive history start; only whole minutes beginning at or after
     that boundary can then be published. Symbol-history eviction reinstates the
     live cold-start guard. All methods are synchronous and single-threaded.
@@ -309,13 +318,15 @@ class TradeCandleBuilder:
         symbol: str,
         minute: datetime,
         watermark: datetime,
-        observed_at: datetime | None,
+        receipt: _Receipt,
     ) -> _SymbolHistory:
         """Restore cold-start protection without forgetting a lost minute's fence.
 
         One monotonic watermark boundary survives symbol-history eviction. New
         histories cannot publish at or before it, even if an old replay arrives
-        before a fragment from the newer evicted active minute.
+        before a fragment from the newer evicted active minute. The start of a
+        live stretch doesn't lift that boundary, because this builder itself
+        dropped trades that arrived later.
         """
         history = self._histories.get(symbol)
         if history is not None:
@@ -331,8 +342,10 @@ class TradeCandleBuilder:
         start = self._history_start
         if start is None:
             start = minute + timedelta(minutes=1)
-        if observed_at is not None:
-            start = max(start, minute + timedelta(minutes=1), observed_at)
+        if receipt.complete_from is not None:
+            start = receipt.complete_from
+        elif receipt.observed_at is not None:
+            start = max(start, minute + timedelta(minutes=1), receipt.observed_at)
         if self._forgotten_start is not None:
             start = max(start, minute + timedelta(minutes=1), self._forgotten_start)
         history = _SymbolHistory(start=start)
@@ -501,26 +514,37 @@ class TradeCandleBuilder:
         return True
 
     @staticmethod
-    def _validate_observed_at(observed_at: datetime | None) -> None:
+    def _validate_receipt(receipt: _Receipt) -> None:
         """Require any live receipt boundary to be an aware UTC instant."""
-        if observed_at is not None and observed_at.utcoffset() != timedelta(0):
-            raise ValueError("trade candle observation time must be UTC")
+        for boundary in (receipt.observed_at, receipt.complete_from):
+            if boundary is not None and boundary.utcoffset() != timedelta(0):
+                raise ValueError("trade candle observation time must be UTC")
 
-    def update(self, trade: TradeUpdate, *, observed_at: datetime | None = None) -> None:
+    def update(
+        self,
+        trade: TradeUpdate,
+        *,
+        observed_at: datetime | None = None,
+        complete_from: datetime | None = None,
+    ) -> None:
         """Fold one proven unique trade, preserving arrival activity even on refusal or replay.
 
         Args:
             trade: Received trade whose event minute and stable identity are checked before folding.
             observed_at: Actual UTC receipt time for a live observation. A new symbol cannot
                 certify its first event minute or a minute preceding this boundary.
+            complete_from: First whole minute of the stream's live stretch, if the stream is
+                live. Every trade since then has reached this builder, so a new symbol's first
+                trade completes its minute when that minute begins here or later.
         """
-        self._validate_observed_at(observed_at)
+        receipt = _Receipt(observed_at, complete_from)
+        self._validate_receipt(receipt)
         self._update_count += 1
         if self._watermark is None or trade.timestamp > self._watermark:
             self._watermark = trade.timestamp
         minute = trade.timestamp.replace(second=0, microsecond=0)
         key = (trade.symbol, int(minute.timestamp()))
-        history = self._symbol_history(trade.symbol, minute, self._watermark, observed_at)
+        history = self._symbol_history(trade.symbol, minute, self._watermark, receipt)
         history.observe(trade.timestamp)
         if self._already_seen(trade, key):
             return
