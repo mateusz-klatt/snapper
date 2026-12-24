@@ -327,14 +327,17 @@ async def test_new_fill_starts_the_minute_again() -> None:
     assert (ended.status, ended.filled) == (ExchangeOrderStatusEnum.CANCELED, 0.5)
 
 
-async def test_order_that_is_listed_again_starts_the_minute_again() -> None:
+@pytest.mark.parametrize("read_in", ["status", "open-orders"])
+async def test_order_that_is_listed_again_starts_the_minute_again(read_in: str) -> None:
     """Forget that an order was missing once Kraken lists it.
 
     Given: A partly filled order that Kraken listed late, after one read without it.
-    When: It disappears from the list later.
+    When: It's seen by its own ID or, as in reconciliation, only among the open orders of
+        another contract than the one asked for, and disappears ten minutes later.
     Then: The minute counts from then, not from the first read.
     """
     client, library = _client(listed=[_NOT_FOUND], fills=[_fill()])
+    client._user_client = library
     assert await _read_at(client, 0) is None
     order: _Row = {
         "orderId": "venue-1",
@@ -347,14 +350,20 @@ async def test_order_that_is_listed_again_starts_the_minute_again() -> None:
         "limitPrice": 65000.0,
         "timestamp": _MADE_AT.isoformat(),
     }
-    library.get_orders_status.return_value = {
-        "orders": [{"status": "ENTERED_BOOK", "order": order}]
-    }
-    listed = await _read_at(client, 100)
-    assert listed is not None
-    assert listed.status == ExchangeOrderStatusEnum.OPEN
-    library.get_orders_status.return_value = {"orders": [_NOT_FOUND]}
-    assert await _read_at(client, 200) is None
+    if read_in == "status":
+        entry: _Row = {"status": "ENTERED_BOOK", "order": order}
+        library.get_orders_status.return_value = {"orders": [entry]}
+        listed = await _read_at(client, 100)
+        assert listed is not None
+        assert listed.status == ExchangeOrderStatusEnum.OPEN
+        library.get_orders_status.return_value = {"orders": [_NOT_FOUND]}
+    else:
+        library.get_open_orders.return_value = {"openOrders": [order | {"order_id": "venue-1"}]}
+        assert await client.get_orders(symbol="ETH-USD-PERP") == []
+    assert [await _read_at(client, seconds) for seconds in (600, 659)] == [None, None]
+    ended = await _read_at(client, 660)
+    assert ended is not None
+    assert ended.status == ExchangeOrderStatusEnum.CANCELED
 
 
 async def test_fills_are_not_asked_when_the_size_of_the_order_is_unknown() -> None:

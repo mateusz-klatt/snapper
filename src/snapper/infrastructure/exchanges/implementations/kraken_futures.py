@@ -2666,6 +2666,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         )
         raw_orders: list[dict[str, Any]] = result.get("openOrders", [])
         snapshots = [self._convert_sdk_order(o, quantity_role="status") for o in raw_orders]
+        for listed in snapshots:
+            self._unlisted_parts.pop(listed.id, None)
         if symbol:
             snapshots = [s for s in snapshots if s.symbol == symbol]
         if status:
