@@ -502,9 +502,10 @@ to `caps_enforcer_getter` at registration.
     Requires `READ_ACCOUNT_STATE`. A token of the roles `admin`, `operator`,
     `viewer` or `auditor` has it, and so has an OAuth login with
     `snapper.account.read` (see
-    [Account data for a web assistant](#account-data-for-a-web-assistant)). Each
-    sees only its own wallets. Agents that write reviews or market views never
-    get it. A foreign and an unknown wallet both return `wallet_not_found`.
+    [Account data for a web assistant](#account-data-for-a-web-assistant)). An
+    OAuth login sees the wallets of the operator that was chosen on the consent
+    page. Agents that write reviews or market views never get it. A foreign and
+    an unknown wallet both return `wallet_not_found`.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
