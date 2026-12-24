@@ -9,8 +9,10 @@ from decimal import Decimal
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,9 +26,11 @@ from snapper.application.trade.live_wallet_admission import reserve_wallet_order
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
+from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import Instrument
+from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Setting
@@ -54,6 +58,7 @@ from tests.application.oneshot_roundtrip.support import persist
 from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.support import signal_ids
+from tests.helpers.kraken_account import ACCOUNT_A
 
 
 async def _signals(repository: SQLAlchemyRepository) -> int:
@@ -490,6 +495,37 @@ async def test_sell_needs_wallet_inventory_while_buy_is_unresolved(
         assert [guard.key.client_order_id for guard in await list_open_guards(session)] == [client]
         assert list(await session.scalars(select(LiveWalletReservation.client_id))) == [client]
         assert await session.scalar(select(TradeCommand).where(TradeCommand.side == "sell")) is None
+
+
+@pytest.mark.parametrize("fault", ["missing", "failed", "old", "malformed"])
+async def test_buy_waits_for_a_usable_wallet_snapshot(
+    repo: SQLAlchemyRepository, fault: str
+) -> None:
+    """Keep the run while the trader would refuse its purchase.
+
+    Given: A clear scope without a snapshot, or whose newest one failed, is too
+        old or can't be read.
+    When: The strategy polls before and after the next good snapshot.
+    Then: It waits without a journal first, and claims the buy afterwards.
+    """
+    taken = datetime.now(UTC) - timedelta(seconds=100 if fault == "old" else 0)
+    good = WalletSnapshot(taken, ACCOUNT_A, WalletEvidence({"BTC": Decimal(0)}, {}))
+    async with repo.live_wallet_writer(WALLET) as session:
+        store = await LiveWalletStore.open(session, WALLET)
+        if fault == "missing":
+            await session.execute(delete(LiveWalletObservation))
+        else:
+            store.record_snapshot(taken, None if fault == "failed" else good)
+        if fault == "malformed":
+            await session.flush()
+            await session.execute(update(LiveWalletObservation).values(evidence={}))
+        await session.commit()
+    waiting = await advance_oneshot(repo, request())
+    assert waiting.envelope is None and waiting.waiting == "wallet-snapshot"
+    assert await journal(repo) is None
+    await observe_wallet_inventory(repo, Decimal(0))
+    claimed = await advance_oneshot(repo, request())
+    assert claimed.envelope is not None and claimed.waiting is None
 
 
 async def test_round_trip_succeeds_when_the_sell_goes_flat(repo: SQLAlchemyRepository) -> None:

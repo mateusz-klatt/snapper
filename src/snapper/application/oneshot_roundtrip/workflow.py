@@ -115,6 +115,8 @@ _INCIDENT_REPORT_WINDOW = timedelta(hours=1)
 _ENGINE_BUSY = "engine-pending"
 _ACCOUNT_UNREAD = "venue-evidence"
 """The executor has no current private read of the account."""
+_WALLET_UNREAD = "wallet-snapshot"
+"""The newest wallet snapshot failed or is too old, so the trader would refuse the order."""
 _CHECKPOINT_BEHIND = "checkpoint-behind"
 """The position checkpoint has not consumed the newest venue event of the scope."""
 _EXIT_WAIT_REASONS = EXIT_RETRYABLE_CODES | {
@@ -454,6 +456,8 @@ async def _buy_terms(
         return "cash-proof"
     if not await _config_matches_request(repository, session, request):
         return "config"
+    if not await _wallet_snapshot_usable(session, request.wallet_public_id):
+        return _WALLET_UNREAD
     if not await require_buy_venue_read(session, request, revision, utc_now()):
         return _ACCOUNT_UNREAD
     blocked = await scope_block(session, request)
@@ -462,6 +466,27 @@ async def _buy_terms(
     if not fresh_venue_time(request.ask_source_at, utc_now()):
         return "price-stale"
     return _BuyTerms(spec.instrument_public_id, revision, limit_price)
+
+
+async def _wallet_snapshot_usable(session: AsyncSession, wallet_public_id: str) -> bool:
+    """Return whether the trader could reserve an order on the newest wallet snapshot.
+
+    The admission of the buy checks this again, and its refusal is final. A failed
+    or old snapshot is replaced within minutes, so the buy is not claimed before.
+
+    Args:
+        session: Reserved write transaction.
+        wallet_public_id: Wallet that places the order.
+
+    Returns:
+        False while the last attempt to observe the wallet failed, is too old or
+        can't be read.
+    """
+    try:
+        await LiveWalletStore(session, canonical_wallet(wallet_public_id)).fresh_snapshot()
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def _buy_preconditions(request: RoundtripRequest) -> bool:
