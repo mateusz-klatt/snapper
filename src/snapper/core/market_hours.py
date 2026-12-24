@@ -44,6 +44,12 @@ CME_DAILY_BREAK_START_CT: Final = datetime_time(hour=16)
 CME_DAILY_BREAK_END_CT: Final = datetime_time(hour=17)
 """End of the daily CME maintenance break and the reopen wall time."""
 
+CME_GROUP_VENUES: Final[frozenset[str]] = frozenset({"CME", "CBOT", "NYMEX", "COMEX"})
+"""Venue suffixes of CME-group contracts in native symbols."""
+
+_CLOSURE_START_STEP: Final = timedelta(minutes=15)
+"""Grid that holds every closure start: each weekly and holiday halt is on a quarter hour."""
+
 _FRIDAY: Final = 4
 _SATURDAY: Final = 5
 _SUNDAY: Final = 6
@@ -137,15 +143,21 @@ and none of them straddles a US DST transition.
 SCOPE — this table models the KRAKEN FCM FEED, not raw CME product
 groups. The feed mixes equity-index with NYMEX/COMEX contracts whose
 official half-day halts differ by group (metals/energy publish later
-closes than the 12:00 CT equity halt), but the venue EMPIRICALLY
-halts as a whole on the equity schedule: on 2026-07-03 every carried
-instrument went silent at 12:00 CT sharp (the incident this table
-exists to suppress). Accepted residual: a real outage inside a
+closes than the 12:00 CT equity halt). The table encodes the equity
+halt for all of them: on 2026-07-03 every carried instrument went
+silent at 12:00 CT sharp (the incident this table exists to
+suppress). Accepted residual: a real outage inside a
 later-group window on a half-day (~6 days/year, a few hours, ends at
 the next reopen check) would be suppressed — traded off against
 GUARANTEED false pages every holiday without the table. If the feed
 is ever observed ticking past an encoded halt, tighten that entry
 instead of widening the alert window.
+
+A listed halt is no proof that one contract stopped. On later half-days
+gold and crude oil traded until 13:30 CT (2026-11-26) and gold until
+13:45 CT (2026-11-27), 90 minutes past the encoded halts, and CME's
+crypto futures trade through weekends. A caller that acts on single
+contracts has to check them.
 """
 
 
@@ -202,6 +214,46 @@ def is_cme_closed(now_utc: datetime) -> bool:
         the venue is open.
     """
     return _is_closed_ct(_as_ct(now_utc))
+
+
+def cme_closed_since(now_utc: datetime) -> datetime | None:
+    """Return when the scheduled closure containing ``now_utc`` started.
+
+    Closures that touch or overlap count as one: a Friday early close runs
+    into the weekend, so any instant of that weekend resolves to the early
+    halt. The minute before the returned instant is the last one of the
+    session, which lets a caller check that it heard the whole session.
+
+    Args:
+        now_utc: Reference instant; a naive value is assumed UTC.
+
+    Returns:
+        Aware UTC start of the closure, or ``None`` when the venue is open.
+    """
+    ct = _as_ct(now_utc)
+    if not _is_closed_ct(ct):
+        return None
+    start = ct.replace(minute=ct.minute - ct.minute % 15, second=0, microsecond=0)
+    while _is_closed_ct(start - _CLOSURE_START_STEP):
+        start -= _CLOSURE_START_STEP
+    return start.astimezone(UTC)
+
+
+def is_cme_group_contract(native_symbol: str) -> bool:
+    """Return whether a contract is listed on a venue of the CME group.
+
+    The Kraken Equities feed also relays Bitnomial contracts (``-BTNL``),
+    which trade through CME closures and arrive with another delay. The
+    venue does not say that a contract stops at a closure: CME's own crypto
+    futures trade through weekends.
+
+    Args:
+        native_symbol: Native contract symbol such as ``ESH7-CME``.
+
+    Returns:
+        ``True`` for a CME-group venue suffix, ``False`` for any other name.
+    """
+    return native_symbol.rpartition("-")[2] in CME_GROUP_VENUES
 
 
 def is_us_equity_market_closed(day: date) -> bool:

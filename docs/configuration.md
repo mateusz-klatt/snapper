@@ -829,7 +829,9 @@ Then the log says `Kraken ID of order ... is not stored yet`, and the next
 account reading stores the ID first. It waits up to 60 seconds for the lock.
 Only if that fails too, the alert `Kraken order ID could not be stored` goes
 out. There is no alert when the account reading itself has stored the ID in the
-meantime.
+meantime. Until then only the executor's memory holds the ID. If the executor
+restarts first, the next account reading asks Kraken for the order by its client
+ID.
 
 An order whose send was never claimed closes without Kraken. The claim commits
 under the wallet fence before anything is sent, so while Snapper holds that

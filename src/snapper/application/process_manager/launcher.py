@@ -116,6 +116,12 @@ _PROCESSES_RUNS_STREAM = "processes.events.runs"
 _STRATEGIES_LIST_STREAM = "strategies.events.list"
 _BROADCAST_FAILURE_TEMPLATE = "Failed to broadcast {}: {}"
 _CORE_HEALTH_CACHE_TTL_S: Final[float] = 5.0
+_HEALTH_FROM_BEST_TO_WORST: Final = (
+    HealthStatusEnum.HEALTHY,
+    HealthStatusEnum.WARNING,
+    HealthStatusEnum.ERROR,
+)
+TRADER_COORDINATOR_PROCESS: Final[str] = "trader_coordinator"
 _MARKET_DATA_PUBLISHER_TAGS: Final[frozenset[str]] = frozenset({"market-data", "publisher"})
 _DELEGATE_PROCESS_TAGS: Final[frozenset[str]] = frozenset({"delegate", "runner"})
 _ZMQ_BROKER_TAGS: Final[frozenset[str]] = frozenset({"zmq", "broker"})
@@ -5238,6 +5244,34 @@ class ProcessLauncherService:
         return await self._run_recorder.get_recent_runs(limit=limit, name=name)
 
     async def get_core_health(self) -> HealthStatus:
+        """Report the worse of the CORE process state and the trader's own state.
+
+        Returns:
+            HealthStatus string. "error" also means that a running trader refuses
+            every order until a restart, and "warning" that it refuses single markets.
+        """
+        processes = await self._get_core_process_health()
+        return max(processes, self._get_trader_health(), key=_HEALTH_FROM_BEST_TO_WORST.index)
+
+    def _get_trader_health(self) -> HealthStatus:
+        """Ask the trader for its own state if it runs in this process.
+
+        This only looks at memory, so it isn't cached. Without a trader here, or
+        when the look fails, the state of the processes decides alone.
+
+        Returns:
+            The trader's HealthStatus, or "healthy" when there is nothing to add.
+        """
+        trader = self.started_processes.get(TRADER_COORDINATOR_PROCESS)
+        if trader is None:
+            return HealthStatusEnum.HEALTHY
+        try:
+            return trader.get_health()
+        except Exception as exc:
+            logger.warning("Could not read the trader's health: {}", type(exc).__name__)
+            return HealthStatusEnum.HEALTHY
+
+    async def _get_core_process_health(self) -> HealthStatus:
         """Check health of enabled long-running CORE processes.
 
         Returns "healthy" when all enabled long-running CORE processes are

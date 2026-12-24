@@ -242,6 +242,11 @@ ownership still fails global certification; cancels remain available for repair.
 Shards with a recorded startup recovery failure also refuse new execution;
 creating a manual owner cannot replace their uncertified position with flat state.
 
+If the trader runs in the API's process, the `status` of `GET /api/health` shows
+such a refusal of live orders: `error` when it refuses every order, `warning`
+when it refuses single markets. The HTTP code stays 200, so Docker keeps the
+container healthy.
+
 The trader sends one alert per start and cause while it refuses live orders this
 way. If it refuses every order, or a fill had no owner, the alert goes to the
 owners of all live wallets and to everyone who may reset a live halt. If the
@@ -1052,7 +1057,11 @@ has since expired. Elapsed time alone never releases a guard. A dispatched
 Kraken order without that marker never left. The executor closes its
 reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
-was never sent to Kraken`.
+was never sent to Kraken`. If the executor held a closing order before, the line
+also says what held it last, for example `an earlier order for this quantity is
+not settled yet. Check whether it was filled before you try again`. The alert
+carries the same text. A restart forgets the cause, and then only the first
+sentence is left.
 
 The share of the wallet that such an order had reserved is free before that. As soon
 as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the
@@ -1457,9 +1466,10 @@ pages again every `EXIT_UNSETTLED_REMINDER_SECONDS` (15 minutes by default)
 until it clears. Every other code follows the normal limit.
 
 `signal_write_hung` means that the database didn't answer within 10 seconds while
-a strategy stored a signal. The strategy goes on, and the code clears when a later
-signal is stored. If the strategy reports a problem of its own at the same time,
-that problem keeps its code and the reason names both.
+a strategy stored a signal. The strategy goes on. The code clears when a later
+signal is stored, or two hours after the last write that took too long. If the
+strategy reports a problem of its own or a missing candle at the same time, the
+heartbeat has the code of that one and the reason names both.
 
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
@@ -1497,8 +1507,9 @@ overdue 20 minutes after close, five minutes beyond the publisher's
 overdue close with `missing_closed_candle`. The `critical_system_error`
 notification shows that topic, its UTC close, and how many other topics
 are affected. The alert follows the normal three-heartbeat gate, episode
-deduplication, and quiet hours. Data lag and existing strategy degradation
-metadata take precedence over the missing-candle code.
+deduplication, and quiet hours. Data lag and a problem that the strategy
+reports itself take precedence over the missing-candle code. A slow signal
+write (`signal_write_hung`) doesn't.
 
 Each topic retains receipts for its 64 most recent windows. An active gap
 keeps its first missed close until delivery reaches at least the latest due

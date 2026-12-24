@@ -23,6 +23,8 @@ from typing import Any
 
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.types import HealthStatus
+from snapper.core.types import HealthStatusEnum
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessLifecycleType
 from snapper.core.types import ProcessMode
@@ -70,6 +72,17 @@ class RegisterableProcess(ABC):
             Dict with status information.
         """
         return {}
+
+    def get_health(self) -> HealthStatus:
+        """Get the health that the running process reports about itself.
+
+        Health probes ask every few seconds, so an override only looks at
+        memory. It never waits, locks or reads the database.
+
+        Returns:
+            HealthStatus string, "healthy" unless a subclass knows better.
+        """
+        return HealthStatusEnum.HEALTHY
 
     @abstractmethod
     async def start(self) -> None:

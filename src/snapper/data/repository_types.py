@@ -281,6 +281,9 @@ type CandleArchiveRow = tuple[
     float,
     float | None,
     int | None,
+    str,
+    bool,
+    str | None,
 ]
 """Physical id followed by the columns in candle audit CSV order."""
 
@@ -4570,6 +4573,53 @@ class AiReviewRow(TypedDict):
     updated_at: datetime
     resolved_at: datetime | None
     instrument: NotRequired[str | None]
+
+
+class AiReviewHistoryQuery(TypedDict):
+    """Filters and page for the finished AI reviews that one delegate may open.
+
+    ``None`` means no filter. A review created exactly at ``since`` is in the
+    range, one created exactly at ``until`` isn't.
+    """
+
+    delegate_public_id: str
+    since: datetime | None
+    until: datetime
+    wallet_public_id: str | None
+    exchange: str | None
+    instrument: str | None
+    strategy_public_id: str | None
+    status: str | None
+    decision: str | None
+    limit: int
+    offset: int
+
+
+class AiReviewHistoryRow(TypedDict):
+    """One finished AI review without its prompt, its signal and the rationale.
+
+    ``exchange`` and ``instrument`` are ``None`` when the instrument has no
+    active version in the catalog.
+    """
+
+    public_id: str
+    status: str
+    decision: str | None
+    created_at: datetime
+    deadline: datetime
+    resolved_at: datetime | None
+    wallet_public_id: str
+    exchange: str | None
+    instrument: str | None
+    instrument_public_id: str
+    strategy_public_id: str
+
+
+class AiReviewHistoryPage(TypedDict):
+    """One page of finished AI reviews and the number of all that match."""
+
+    reviews: list[AiReviewHistoryRow]
+    total_count: int
 
 
 class AiResearchRoundInsertRow(TypedDict):

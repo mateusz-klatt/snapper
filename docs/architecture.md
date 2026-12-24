@@ -219,7 +219,9 @@ Components:
   contiguous at the timeframe (24/7 crypto), never for session-based equities.
   The flag is gated per venue by the publisher's `_supports_forward_fill()` (only
   kraken spot), so it is forced off (with a warning) elsewhere and in paper
-  replay. The paper publisher synthesizes from replayed 1m too, anchoring the
+  replay. The Kraken Equities publisher runs the same flush loop only to emit, for
+  contracts that stopped trading, the windows that end while CME is closed. It
+  fills none. The paper publisher synthesizes from replayed 1m too, anchoring the
   aggregator's live epoch at the replay start so historical higher-TF windows are
   emitted rather than suppressed.
 
@@ -486,7 +488,10 @@ delta, stamping the synthetic execution with the deterministic
 `exec_id=recon-<exchange_oid>-c<venue_cum>` — re-emitting the same
 gap (after a failed publish, or again at the next startup recovery)
 dedupes at every consumer instead of double-applying, while a gap
-whose venue cumulative advanced gets a fresh id. Correctives carry
+whose venue cumulative advanced gets a fresh id. The missing part is
+booked at the price that was paid for it: the venue's average over the
+whole order, less what the booked fills already cost. The limit counts
+only on venues that report no average. Correctives carry
 venue-true fees instead of fabricating fee=0: the snapshot's
 order-level running commission, or the venue fills-summary total,
 rides the frame's cumulative `cum_fee`. When a venue-implemented fee

@@ -430,6 +430,10 @@ class ExchangeOrderSnapshot:
     was explicitly reported as a finite non-negative number by the venue from
     snapshots where a converter substituted ``0.0`` for an absent, blank, or
     invalid venue quantity field.
+
+    ``average_price`` is the average over everything the venue has filled of the
+    order so far. ``price`` is the limit if the order has one, and a limit order
+    often fills at a better price. ``None`` on venues that do not report it.
     """
 
     id: str
@@ -456,6 +460,7 @@ class ExchangeOrderSnapshot:
     amount_is_order_size: bool = True
     filled_reported: bool = True
     reduce_only: bool = False
+    average_price: float | None = None
 
 
 @dataclass
