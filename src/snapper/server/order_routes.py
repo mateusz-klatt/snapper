@@ -87,6 +87,7 @@ from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
 from snapper.server.json_body import openapi_schema
 from snapper.server.scoping import resolve_tradable_wallets
+from snapper.server.unplaced_order_routes import router as unplaced_order_router
 
 _REST_STREAM = "rest.orders"
 _EVALUATOR = ManualOnceEvaluator()
@@ -95,6 +96,7 @@ _ORDER_VALIDATION_RESPONSE: dict[int | str, dict[str, Any]] = {
 }
 
 router = APIRouter(prefix="/orders", tags=["orders"])
+router.include_router(unplaced_order_router)
 
 
 @dataclass(frozen=True)
