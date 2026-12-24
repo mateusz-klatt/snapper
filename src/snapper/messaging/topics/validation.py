@@ -665,26 +665,21 @@ def _validate_marketdata_heartbeat(segments: list[str]) -> tuple[bool, str]:
     return _validate_market_source(segments[3])
 
 
-def _validate_ai_delegate_heartbeat(segments: list[str]) -> tuple[bool, str]:
-    """Validate the global AI-delegate watchdog heartbeat topic.
+def _validate_ai_agent_heartbeat(segments: list[str]) -> tuple[bool, str]:
+    """Validate a heartbeat of the watchdog that looks after the AI agents.
 
     Args:
         segments: Split topic segments starting with
-            ``system.heartbeats.ai_delegate``.
+            ``system.heartbeats.ai_delegate`` or ``system.heartbeats.ai_research``.
 
     Returns:
         Tuple of validation success and an explanatory error string.
     """
+    topic = ".".join(segments[:3])
     if len(segments) != 4:
-        return (
-            False,
-            (
-                "system.heartbeats.ai_delegate requires exactly 4 segments: "
-                "system.heartbeats.ai_delegate.global"
-            ),
-        )
+        return False, f"{topic} requires exactly 4 segments: {topic}.global"
     if segments[3] != "global":
-        return False, "system.heartbeats.ai_delegate supports only the global scope"
+        return False, f"{topic} supports only the global scope"
     return True, ""
 
 
@@ -742,7 +737,8 @@ _HEARTBEAT_COMPONENT_VALIDATORS: dict[str, Callable[[list[str]], tuple[bool, str
     "host": _validate_host_heartbeat,
     "feed": _validate_feed_heartbeat,
     "marketdata": _validate_marketdata_heartbeat,
-    "ai_delegate": _validate_ai_delegate_heartbeat,
+    "ai_delegate": _validate_ai_agent_heartbeat,
+    "ai_research": _validate_ai_agent_heartbeat,
     "trade_integrity": _validate_trade_integrity_heartbeat,
     "reconciler": _validate_reconciler_heartbeat,
 }
@@ -769,6 +765,8 @@ def _validate_heartbeat_topic(segments: list[str]) -> tuple[bool, str]:
       exchange-silence heartbeats from the API market-data watchdog.
     - ``system.heartbeats.ai_delegate.global`` (4 seg) — synthetic
       liveness and response heartbeats from the API AI-delegate watchdog.
+    - ``system.heartbeats.ai_research.global`` (4 seg) — whether the
+      research agent keeps a valid market view, from the same watchdog.
     - ``system.heartbeats.trade_integrity.{m1|m2}`` (4 seg) — bounded
       database-integrity monitor status.
     - ``system.heartbeats.reconciler.{exchange}`` (4 seg) — periodic

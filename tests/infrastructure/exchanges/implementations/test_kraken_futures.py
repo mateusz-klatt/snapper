@@ -11,6 +11,7 @@ from datetime import timedelta
 from datetime import timedelta as _td
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -2199,6 +2200,7 @@ class TestOrderMethods:
             side="buy",
             limitPrice=66000.0,
             cliOrdId="my-order-1",
+            processBefore=ANY,
         )
         mock_log.assert_awaited_once()
 
@@ -6527,9 +6529,10 @@ class TestFindOrderByClientIdFutures:
     async def test_empty_orders_list_is_authoritative_absence(
         self, auth_client: KrakenFuturesExchangeClient
     ) -> None:
-        """An empty orders list answers authoritative absence."""
+        """An empty orders list answers authoritative absence when there is no fill either."""
         assert auth_client._trade_client is not None
         auth_client._trade_client.get_orders_status = MagicMock(return_value={"orders": []})
+        auth_client._trade_client.get_fills = MagicMock(return_value={"fills": []})
         snapshot = await auth_client.find_order_by_client_id("cid-fut-2")
         assert snapshot is None
 
@@ -6537,11 +6540,12 @@ class TestFindOrderByClientIdFutures:
     async def test_not_found_entry_shape_is_absence(
         self, auth_client: KrakenFuturesExchangeClient
     ) -> None:
-        """A payload-less notFound entry answers authoritative absence."""
+        """A payload-less notFound entry answers absence when there is no fill either."""
         assert auth_client._trade_client is not None
         auth_client._trade_client.get_orders_status = MagicMock(
             return_value={"orders": [{"status": "notFound", "order": {}}]}
         )
+        auth_client._trade_client.get_fills = MagicMock(return_value={"fills": []})
         snapshot = await auth_client.find_order_by_client_id("cid-fut-3")
         assert snapshot is None
 

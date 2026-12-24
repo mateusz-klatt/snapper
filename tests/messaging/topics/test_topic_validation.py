@@ -1304,14 +1304,15 @@ class TestSystemTopicValidation:
         assert not valid
         assert "Unknown market feed exchange" in _err
 
-    def test_hierarchical_heartbeat_ai_delegate_global_is_valid(self) -> None:
-        """The AI-delegate watchdog's global heartbeat is accepted.
+    @pytest.mark.parametrize("agent", ["ai_delegate", "ai_research"])
+    def test_hierarchical_heartbeat_ai_agent_global_is_valid(self, agent: str) -> None:
+        """The global heartbeats of the AI-agent watchdog are accepted.
 
-        Given: The fixed global AI-delegate watchdog topic,
+        Given: One of its two fixed global topics,
         When: The publisher topic contract validates it,
         Then: Validation succeeds without an error string.
         """
-        valid, error = validate_topic("system.heartbeats.ai_delegate.global")
+        valid, error = validate_topic(f"system.heartbeats.{agent}.global")
         assert valid
         assert error == ""
 

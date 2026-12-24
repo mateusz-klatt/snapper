@@ -142,7 +142,8 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 | `system.heartbeats.feed.{exchange}` | Feed heartbeat (e.g. `feed.kraken`, `feed.paper.kraken`). The API-side market-data watchdog reads the delay of trade-built candles from it |
 | `system.heartbeats.marketdata.{exchange}` | Synthetic exchange-silence heartbeat from the API-side market-data watchdog; WARNING bursts on whole-exchange candle silence drive the `critical_system_error` alert pipeline (distinct from `feed` on purpose so its WARNING frames satisfy the 3-consecutive gate). A feed whose trade-built candles come minutes late gets the same burst with `degraded_code: candles_behind`, and one HEALTHY frame per tick with `recovered_code` while it is on time. An exchange with fresh candles gets one HEALTHY frame per tick, so that a second outage alerts again |
 | `system.heartbeats.trade_integrity.{m1\|m2}` | Incremental trade-integrity monitor status; WARNING bursts report violations or excessive completed-coverage lag |
-| `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline |
+| `system.heartbeats.ai_delegate.global` | Synthetic AI-delegate liveness and response heartbeat; WARNING bursts report no live delegate or a recent unanswered review through the existing `critical_system_error` pipeline, with `degraded_code: reviewer_offline` or `reviews_unanswered` |
+| `system.heartbeats.ai_research.global` | Synthetic heartbeat about the research agent, from the same watchdog; WARNING bursts with `degraded_code: no_market_view` report that its last market view has expired |
 | `system.heartbeats.host.disk` | API host disk-pressure heartbeat from `SystemMetricsSnapshotter` |
 | `system.egress.snapshot` | Read-only process-local egress pool snapshot for API aggregation |
 | `system.egress.transfer` | Read-only snapper-egress WireGuard transfer samples for API route load |
@@ -152,7 +153,7 @@ Malformed frames and topic/payload wallet mismatches fail closed.
 Heartbeat `component` values use dot notation matching the topic path after
 `system.heartbeats.`: `executor.kraken`, `executor.kraken.019d6ca45f2e`,
 `strategy.rsi_btc_1h`, `feed.kraken`, `feed.paper.kraken`, `marketdata.kraken`,
-`ai_delegate.global`, `host.disk`.
+`ai_delegate.global`, `ai_research.global`, `host.disk`.
 
 A strategy heartbeat's `lag_ms` measures time since its last subscriber activity.
 Feed heartbeats count toward this age and sequence tracking only when
@@ -493,7 +494,7 @@ Internal cross-service event bus over the shared broker.
 | `bus.portfolio_drift_episode` | Notify-only committed drift episode `opened` / `resolved` transition; emitted after reconciliation commit and never used to trade, rebase, or mutate portfolio truth |
 | `bus.recovery_refusal` | Notify-only notice that the trader refuses every order, or the orders of one live market, until a restart: recovery could not verify the recorded positions, or a fill had no owner. The trader repeats it every minute, so a lost frame only delays the alert; the notifier stores one alert per user, start and cause |
 | `bus.strategy_close_refused` | Notify-only notice that the coordinator refused a live strategy close before an order existed; a lost frame means no alert. While recovery is uncertified and no engine exists, a repeated flat target is reported even if nothing is open. A one-shot round trip sends it too, once, when it ends as an incident after its buy was admitted, for example at the exit deadline. For one leg of a broken pair the guard scanner sends it with `paired_leg` set: `waiting` when the leg is still open after 60 seconds, `manual` once only an operator can close the leg. The plan service sends it with `stop` set for a live bracket or trailing-stop plan: `waiting` when a limit starts to refuse its close, and again every 16 minutes while that goes on, `ended` when the plan ends as `failed` before its close was stored. `plan_public_id` then names the plan |
-| `bus.unmatched_fill` | Notify-only notice that a live executor dropped a fill that matches no order and is not booked yet, or could not be checked (`is_checked: false`). The executor sends one notice per venue order, three times within six minutes in case a frame is lost, and stops when the fill is booked; the notifier stores one alert per user and venue order |
+| `bus.unmatched_fill` | Notify-only notice that a live executor dropped a fill that matches no order and is not booked yet, or could not be checked (`is_checked: false`, also for a fill without an execution ID). The executor sends one notice per venue order, three times within six minutes in case a frame is lost, and stops when the fill is booked; the notifier stores one alert per user and venue order |
 
 Shape: `bus.{name}` (2 segments) where `name` matches
 `[a-z][a-z0-9_]*` (snake_case). The payload's

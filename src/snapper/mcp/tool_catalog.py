@@ -61,6 +61,7 @@ MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "get_order_status": Permission.READ_ORDERS,
     "list_positions": Permission.READ_POSITIONS,
     "list_venue_account_states": Permission.READ_ACCOUNT_STATE,
+    "get_wallet_overview": partial(_is_history_visible, permission=Permission.READ_ACCOUNT_STATE),
     "get_position_cycle": Permission.READ_POSITIONS,
     "list_ai_reviews": partial(_is_history_visible, permission=Permission.READ_SIGNALS),
     "get_ai_review_aftermath": Permission.READ_SIGNALS,

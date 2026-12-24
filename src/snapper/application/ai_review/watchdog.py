@@ -3,10 +3,10 @@
 The API lifespan polls durable delegate and review state, then publishes
 synthetic heartbeats on ``system.heartbeats.ai_delegate.global``. A
 WARNING burst reuses the existing ``CriticalSystemErrorRule`` gate,
-hourly deduplication, permission-based fan-out, localization, and APNs
+deduplication, permission-based fan-out, localization, and APNs
 delivery path. No alert type or wire-payload variant is needed.
 
-Two independent signals close the incident blind spots:
+Two independent signals about the reviewers close the incident blind spots:
 
 * no active AI-delegate user with an active operator membership and
   scope grant has a heartbeat inside the same strict liveness window
@@ -14,6 +14,14 @@ Two independent signals close the incident blind spots:
 * at least one review reached ``timeout_no_response`` inside the recent
   timeout window, which catches a connected transport whose delegate is
   occupied or otherwise fails to answer.
+
+Each of the two has a ``degraded_code`` of its own. A reviewer that has no
+quota left and later dies is therefore paged twice, not once.
+
+A third signal looks after the research agent, on
+``system.heartbeats.ai_research.global``. That agent skips requests on purpose,
+so an open research round says nothing. But it renews its market view long
+before the old one expires, so an expired one means that it stands still.
 
 The scope is deliberately ``global`` because Snapper is a
 single-operator self-hosted system and there is no durable registry of
@@ -27,6 +35,9 @@ ticks publish one frame that clears its rolling warning state.
 import asyncio
 import contextlib
 import logging
+from collections.abc import Awaitable
+from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -35,6 +46,11 @@ from typing import Protocol
 from uuid import uuid7
 
 from snapper.application.ai_review.service import DEFAULT_HEARTBEAT_WINDOW_SECONDS
+from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
+from snapper.core.degraded_codes import DEGRADED_NO_MARKET_VIEW
+from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
+from snapper.core.degraded_codes import DEGRADED_REVIEWER_OFFLINE
+from snapper.core.degraded_codes import DEGRADED_REVIEWS_UNANSWERED
 from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
 from snapper.data.repository import Repository
@@ -64,6 +80,7 @@ DEFAULT_TIMEOUT_COUNT_THRESHOLD: Final = 1
 an entire trading window; the existing hourly cooldown controls noise."""
 
 WATCHDOG_HEARTBEAT_COMPONENT: Final = "ai_delegate"
+RESEARCH_HEARTBEAT_COMPONENT: Final = "ai_research"
 WATCHDOG_SCOPE: Final = "global"
 
 _BURST_FRAME_COUNT: Final = 3
@@ -72,6 +89,23 @@ _BURST_FRAME_COUNT: Final = 3
 _BURST_FRAME_SPACING_SECONDS: Final = 2.0
 """Spacing preserves each warning frame for WebSocket observers while
 the notify sidecar receives all three directly from ZMQ."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Verdict:
+    """What one check found out about an agent.
+
+    Attributes:
+        component: Heartbeat component of the agent.
+        code: Stable code of the problem, or None when all is well.
+        reason: The problem in words, for the alert.
+        meta: Everything else that the heartbeat should carry.
+    """
+
+    component: str
+    code: str | None
+    reason: str | None
+    meta: JsonObject
 
 
 class _HeartbeatSequenceTracker(Protocol):
@@ -109,7 +143,7 @@ class _HeartbeatPublisher(Protocol):
 
 
 class AiDelegateWatchdog:
-    """Publish AI-delegate health from liveness and timeout DB reads.
+    """Publish the health of the AI reviewers and of the research agent.
 
     ``start`` spawns one owned task that waits through a reconnect grace,
     performs a guarded initial tick, and enters the periodic loop. API
@@ -188,14 +222,19 @@ class AiDelegateWatchdog:
             await self._guarded_tick()
 
     async def _guarded_tick(self) -> None:
-        """Run one tick and keep the watchdog alive after failures."""
-        try:
-            await self._tick()
-        except Exception:
-            logger.exception("AiDelegateWatchdog tick failed; continuing on next tick")
+        """Run both checks and keep the watchdog alive after failures.
+
+        A check that fails doesn't keep the other one from running.
+        """
+        checks: tuple[Callable[[], Awaitable[None]], ...] = (self._tick, self._research_tick)
+        for check in checks:
+            try:
+                await check()
+            except Exception:
+                logger.exception("AiDelegateWatchdog tick failed; continuing on next tick")
 
     async def _tick(self, now: datetime | None = None) -> None:
-        """Evaluate both failure signals and publish one scope status.
+        """Evaluate both signals about the reviewers and publish one scope status.
 
         Args:
             now: Reference instant override for deterministic tests;
@@ -221,76 +260,89 @@ class AiDelegateWatchdog:
             reason = "timeout_no_response"
         else:
             reason = "healthy"
-        status = (
-            HealthStatusEnum.WARNING
-            if no_live_delegate or timeout_threshold_reached
-            else HealthStatusEnum.HEALTHY
-        )
-        if status == HealthStatusEnum.WARNING:
+        code, words = None, None
+        if no_live_delegate:
+            code, words = DEGRADED_REVIEWER_OFFLINE, "no AI reviewer is connected"
+        elif timeout_threshold_reached:
+            code = DEGRADED_REVIEWS_UNANSWERED
+            minutes = self._timeout_window_seconds // 60
+            words = f"{timeout_count} without an answer in {minutes} minutes"
+        if code is not None:
             logger.warning(
                 "AiDelegateWatchdog: %s (recent timeouts %d, threshold %d)",
                 reason,
                 timeout_count,
                 self._timeout_count_threshold,
             )
-        await self._publish_status(
-            status=status,
-            reason=reason,
-            has_live_delegate=has_live_delegate,
-            timeout_count=timeout_count,
-            evaluated_at=reference_now,
-        )
+        meta: JsonObject = {
+            "reason": reason,
+            "has_live_delegate": has_live_delegate,
+            "heartbeat_window_seconds": LIVENESS_WINDOW_SECONDS,
+            "timeout_count": timeout_count,
+            "timeout_count_threshold": self._timeout_count_threshold,
+            "timeout_window_seconds": self._timeout_window_seconds,
+        }
+        verdict = _Verdict(WATCHDOG_HEARTBEAT_COMPONENT, code, words, meta)
+        await self._publish_status(verdict, reference_now)
 
-    async def _publish_status(
-        self,
-        *,
-        status: HealthStatusEnum,
-        reason: str,
-        has_live_delegate: bool,
-        timeout_count: int,
-        evaluated_at: datetime,
-    ) -> None:
+    async def _research_tick(self, now: datetime | None = None) -> None:
+        """Report a problem while the last market view has expired without a new one.
+
+        Args:
+            now: Reference instant override for deterministic tests;
+                ``None`` uses ``datetime.now(UTC)``.
+        """
+        reference_now = now if now is not None else datetime.now(UTC)
+        covered_until = await self._repo.get_last_market_view_expiry()
+        code, words = None, None
+        if covered_until is not None and covered_until <= reference_now:
+            code = DEGRADED_NO_MARKET_VIEW
+            words = f"none is valid since {covered_until.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+            logger.warning("AiDelegateWatchdog: no market view, %s", words)
+        meta: JsonObject = {
+            "covered_until": None if covered_until is None else covered_until.isoformat()
+        }
+        verdict = _Verdict(RESEARCH_HEARTBEAT_COMPONENT, code, words, meta)
+        await self._publish_status(verdict, reference_now)
+
+    async def _publish_status(self, verdict: _Verdict, evaluated_at: datetime) -> None:
         """Publish one HEALTHY frame or a three-frame WARNING burst.
 
         Per-frame failures are logged and swallowed. A later frame or
         tick can therefore still reach the existing critical alert rule.
 
         Args:
-            status: Synthetic health status selected by the DB checks.
-            reason: Stable reason identifier stored in heartbeat metadata.
-            has_live_delegate: Result of the strict liveness query.
-            timeout_count: Matching timeout rows in the lookback window.
-            evaluated_at: Reference instant used for both DB reads.
+            verdict: What the check found out.
+            evaluated_at: Reference instant used for the DB reads.
         """
         publisher = self._msg_publisher
         if publisher is None:
             return
-        topic = heartbeat_topic(WATCHDOG_HEARTBEAT_COMPONENT, WATCHDOG_SCOPE)
-        frame_count = _BURST_FRAME_COUNT if status == HealthStatusEnum.WARNING else 1
+        topic = heartbeat_topic(verdict.component, WATCHDOG_SCOPE)
+        status, frame_count = HealthStatusEnum.HEALTHY, 1
+        meta: JsonObject = {
+            "synthetic": True,
+            "origin": "ai_delegate_watchdog",
+            "scope": WATCHDOG_SCOPE,
+            "evaluated_at": evaluated_at.isoformat(),
+            **verdict.meta,
+        }
+        if verdict.code is not None:
+            status, frame_count = HealthStatusEnum.WARNING, _BURST_FRAME_COUNT
+            meta[DEGRADED_CODE_META_KEY] = verdict.code
+            meta[DEGRADED_REASON_META_KEY] = verdict.reason
         for frame_index in range(frame_count):
             if frame_index:
                 await asyncio.sleep(_BURST_FRAME_SPACING_SECONDS)
             try:
                 tracker = publisher.tracker
                 self._sequence += 1
-                meta: JsonObject = {
-                    "synthetic": True,
-                    "origin": "ai_delegate_watchdog",
-                    "scope": WATCHDOG_SCOPE,
-                    "reason": reason,
-                    "has_live_delegate": has_live_delegate,
-                    "heartbeat_window_seconds": LIVENESS_WINDOW_SECONDS,
-                    "timeout_count": timeout_count,
-                    "timeout_count_threshold": self._timeout_count_threshold,
-                    "timeout_window_seconds": self._timeout_window_seconds,
-                    "evaluated_at": evaluated_at.isoformat(),
-                }
                 frame = HeartbeatData(
                     public_id=str(uuid7()),
                     timestamp=datetime.now(UTC),
                     session_id=tracker.session_id,
                     sequence_id=tracker.next_sequence(topic),
-                    component=f"{WATCHDOG_HEARTBEAT_COMPONENT}.{WATCHDOG_SCOPE}",
+                    component=f"{verdict.component}.{WATCHDOG_SCOPE}",
                     sequence=self._sequence,
                     status=status,
                     lag_ms=0,

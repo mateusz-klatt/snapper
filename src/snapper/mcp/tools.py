@@ -134,6 +134,7 @@ from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
 from snapper.mcp.pending_work import serialize_pending_research_round
+from snapper.mcp.wallet_overview import register_wallet_overview_tool
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _MCP_SOURCE_SURFACE = "mcp"
@@ -2279,6 +2280,11 @@ def register_mcp_tools(
         claims_getter=claims_getter,
     )
     register_history_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
+    register_wallet_overview_tool(
         mcp_server,
         repository_getter=repository_getter,
         claims_getter=claims_getter,

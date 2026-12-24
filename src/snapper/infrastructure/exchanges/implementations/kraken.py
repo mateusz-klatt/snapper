@@ -44,6 +44,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from decimal import InvalidOperation
+from decimal import localcontext
 from functools import partial
 from time import monotonic
 from typing import Any
@@ -1955,9 +1956,15 @@ class KrakenExchangeClient(ExchangeClientBase):
         return submit()
 
     def _wire_volume(self, ccxt_symbol: str, amount: float) -> Decimal:
-        """Return the volume CCXT puts in AddOrder, and refuse one above the request."""
+        """Return the volume CCXT puts in AddOrder, and refuse one above the request.
+
+        The wallet check calls this in the event loop. CCXT changes the ``Decimal``
+        context that it runs in, so it gets one of its own.
+        """
         try:
-            wire = Decimal(str(self._ccxt_client.amount_to_precision(ccxt_symbol, amount)))
+            with localcontext():
+                formatted = self._ccxt_client.amount_to_precision(ccxt_symbol, amount)
+            wire = Decimal(str(formatted))
             bounded = wire.is_finite() and 0 < wire <= Decimal(str(amount))
         except Exception as exc:
             raise OrderNotionalWireBoundError(

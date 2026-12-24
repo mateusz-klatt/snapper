@@ -27,6 +27,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from decimal import getcontext
+from decimal import setcontext
 from types import TracebackType
 from typing import Any
 from typing import Self
@@ -440,6 +442,12 @@ class ExchangeClientBase(ABC):
         the thread keeps running — same semantics the default-executor
         dispatch had.
 
+        The callable gets its own copy of the caller's ``Decimal`` context.
+        ``copy_context`` alone hands over the caller's own object, and ccxt
+        sets another rounding and a trap on it whenever it formats an amount
+        or a price. Without the copy the first order would change how the
+        whole process rounds.
+
         Args:
             func: Synchronous callable to execute (never a coroutine
                 function — async callables are awaited by callers directly).
@@ -464,6 +472,7 @@ class ExchangeClientBase(ABC):
         loop = asyncio.get_running_loop()
         pool = self._ensure_rest_pool()
         ctx = contextvars.copy_context()
+        ctx.run(setcontext, getcontext().copy())
         call = functools.partial(ctx.run, functools.partial(func, *args, **kwargs))
         try:
             future = loop.run_in_executor(pool, call)

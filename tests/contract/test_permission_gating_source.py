@@ -245,6 +245,15 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
     ),
     AllowedFinding(
         FindingSignature(
+            "backend",
+            "src/snapper/data/repository.py",
+            "role-comparison",
+            "User.role == UserRole.AI_RESEARCHER.value",
+        ),
+        "existence check of a research agent for its watchdog alert, not a capability grant",
+    ),
+    AllowedFinding(
+        FindingSignature(
             "frontend",
             "src/components/auth/UserProfile.tsx",
             "role-switch",

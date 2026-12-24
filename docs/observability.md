@@ -303,7 +303,7 @@ The API lifespan also runs `AiDelegateWatchdog`
 (`application/ai_review/watchdog.py`) for the single-operator AI review
 plane. It waits one 60-second poll interval at startup so a healthy
 delegate can reconnect before strict liveness is evaluated. Every 60
-seconds thereafter it performs two database reads: delegate
+seconds thereafter it performs two database reads about the reviewers: delegate
 liveness across active AI-delegate users whose operator membership has
 an active scope grant, using the same strict 15-second heartbeat boundary
 as `AiReviewService.create_review`, and the count of reviews resolved as
@@ -312,9 +312,25 @@ or more recent unanswered reviews, publishes a synthetic three-frame
 WARNING burst on `system.heartbeats.ai_delegate.global`. A healthy tick
 publishes one HEALTHY frame to reset the alert rule's rolling state.
 
+A WARNING frame carries `meta.degraded_code`, and each code is alerted as a
+problem of its own:
+
+- `reviewer_offline`: no AI reviewer is connected.
+- `reviews_unanswered`: one is connected, but reviews get no answer, for
+    example because its quota is used up.
+
+The watchdog also looks after the research agent, on
+`system.heartbeats.ai_research.global`. While there is an active research agent
+and its last market view has expired, it reports `no_market_view`. An open
+research round is no sign of a problem, because the agent skips requests on
+purpose. An installation without a research agent, or without any market view
+so far, gets no alert.
+
 The existing `critical_system_error` rule owns the three-frame gate,
-rolling one-hour cooldown, hour-bucket deduplication, permission-based
-fan-out and configured provider delivery (including APNs localization). The one-timeout threshold is
+deduplication, permission-based fan-out and configured provider delivery
+(including APNs localization). It alerts once per problem and then at most every
+24 hours while the problem lasts. After three healthy frames a new problem can
+alert again, but at the earliest one hour after the last alert. The one-timeout threshold is
 intentional: a single unanswered LIVE consult already vetoes a trading
 window, while the existing cooldown prevents repeated pages. The
 one-hour lookback keeps that failure visible across a notify-sidecar or

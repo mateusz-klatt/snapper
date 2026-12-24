@@ -734,6 +734,23 @@ History absence, an incomplete leg pair, multiple matching order ids,
 or a zero-fill cancellation does not prove refusal and therefore
 continues to park UNKNOWN.
 
+Kraken Futures lists an order while it is open and until five seconds after
+its end. If it doesn't list the order, the adapter also looks for the client
+order ID in the newest 100 fills of the account:
+
+- A fill proves that the order exists. The executor adopts it as open, and the
+  disappeared-order reconciler then determines its end.
+- No fill proves absence only if the list has fewer than 100 entries, or
+  starts at least 30 seconds before the order was made. Otherwise the lookup
+  fails, and the order stays UNKNOWN.
+
+A futures order that isn't reduce-only carries `processBefore`, 30 seconds
+after it was sent. Kraken refuses it after that time with
+`wouldProcessAfterSpecifiedTime`. Like on spot, absences count only from
+60 seconds after a lost answer. A reduce-only order has neither a time limit
+nor that wait: a wrong clock must not keep a position open, and repeating the
+order can't open one.
+
 Kraken Futures uses `python-kraken-sdk` for the private send-order call.
 The SDK's `check_send_status` raises only for status strings present in
 its exception assignment and otherwise returns the payload unchanged;
@@ -1670,6 +1687,41 @@ wallet instances, not the bare templates.
 
 When provisioning or rotating a live Kraken Spot wallet key, use the
 [Kraken Spot API key permissions](configuration.md#kraken-spot-api-key-permissions).
+
+### Futures target keeper
+
+The executor of a Kraken Futures wallet also runs the loop that holds what a
+paper strategy decided, see its
+[settings](configuration.md#futures-target-keeper). Every order and every answer
+is a row in `futures_keeper_records`. While the switch is `off` and nothing is
+open, the loop reads the database once a minute and asks Kraken nothing.
+
+The heartbeat of the executor turns to `WARNING` when the loop needs somebody.
+Each reason begins with `futures keeper`. `last pass … ago` means that the loop
+has stood still for five minutes or more. `the database doesn't answer` means
+that it can't read its settings or records. It then opens nothing, and it closes
+from memory. All other reasons name the contract, the mode and one of these codes:
+
+| Code | Meaning |
+| ---- | ------- |
+| `still_open` | The position should have been closed by now. The owners also get an alert every 15 minutes. |
+| `closing_fails` | At least three closing orders haven't closed the position. |
+| `reduce_only_ignored` | Kraken executed a closing order and didn't confirm that it could only reduce. The loop has turned its switch off and sends no order until the executor restarts. Look at the account first. |
+| `foreign_position` | Kraken shows a position that the loop's records don't explain. |
+| `position_missing` | Kraken shows no position although the loop holds one. |
+| `opening_unanswered` | Nobody knows whether the opening order was executed. The loop looks for its fills. |
+| `opening_failed` | No opening order of this round was executed. |
+| `result_unknown` | The round is over, but the records don't say what it traded. |
+| `loss_limit_reached` | The loop has lost `loss_limit_usd`, so it opens nothing any more. |
+| `clocks_differ` | Our clock and Kraken's clock are too far apart. |
+| `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
+| `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
+| `records_unsaved` | The database doesn't have all records yet. The loop tries again in every pass. |
+| `records_unread` | The newest records couldn't be read. The loop goes on with those that it remembers. |
+| `step_failed` | The loop met an unknown error. The log has the details. |
+
+The reasons name no amount, because a heartbeat isn't private. The fills of the
+loop's own orders send no "filled an unknown order" alert.
 
 ## Persistent process control across containers
 

@@ -17,7 +17,8 @@ names, because they hold the signed request with the API key.
 
 The requests have a client, a lock and a thread of their own, so the keeper never waits behind
 other requests of the executor. They take the same route as all others, inside the egress
-identity of the caller. Nobody waits for one of them without a limit.
+identity of the caller. Nobody waits for one of them without a limit, and one that hangs
+doesn't hold up the next one.
 """
 
 import asyncio
@@ -69,6 +70,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import futures_sdk_proxy_target
 from snapper.infrastructure.exchanges.kraken_rest_egress import route_kraken_rest_sync_call
+from snapper.infrastructure.network.egress_context import current_egress_identity
 
 type _Json = dict[str, _Json] | list[_Json] | str | Decimal | bool | None
 
@@ -339,6 +341,17 @@ def _check_sendable(record: KeeperRecord) -> str:
     return _SYMBOLS[instrument]
 
 
+def _check_identity() -> None:
+    """Refuse an order whose route nobody has chosen.
+
+    The executor's private identity says which way an order takes to Kraken. Without it the
+    order could leave from an address that the API key doesn't allow.
+    """
+    identity = current_egress_identity()
+    if identity is None or identity.traffic_class != "private":
+        raise ValueError("an order may only leave inside a private egress identity")
+
+
 def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, str]:
     """Return the texts that Kraken gets with an order.
 
@@ -412,6 +425,19 @@ def _add_up(record: KeeperRecord, status: _Part, now: datetime) -> KeeperAnswer:
     return KeeperAnswer(accepted)
 
 
+def _request(
+    client: FuturesClient,
+    method: str,
+    path: str,
+    form: dict[str, str] | None = None,
+    *,
+    is_private: bool = True,
+) -> Response:
+    """Make one request with the library, which returns every reply as it is."""
+    reply = client.request(method, f"{_API}{path}", post_params=form, auth=is_private)
+    return cast(Response, reply)
+
+
 class KrakenFuturesKeeperVenue(KeeperVenue):
     """Kraken Futures, as far as the target keeper needs it.
 
@@ -419,9 +445,9 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
     share one thread and leave in the order in which they were asked for.
 
     Nobody waits longer than the time limit for a request. If it still waits for its turn then,
-    it never leaves. If it is running, it can't be stopped and keeps the thread until it ends, so
-    the requests behind it may run out of time as well. A closing order that failed on its first
-    route before anything was sent may then still leave on the second one.
+    it never leaves. If it is running, it can't be stopped and keeps its thread until it ends.
+    The next request then gets a new client and a new thread. A closing order that failed on its
+    first route before anything was sent may still leave on the second one.
     """
 
     def __init__(
@@ -440,10 +466,18 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             sandbox: Whether to use Kraken's demo system.
             clock: Returns the current time with a zone.
         """
-        self._client = FuturesClient(
-            api_key, api_secret, sandbox=sandbox, use_custom_exceptions=False
-        )
+
+        def make_client() -> FuturesClient:
+            """Make a client. Unlike a partial, this function doesn't show the key in a log."""
+            return FuturesClient(api_key, api_secret, sandbox=sandbox, use_custom_exceptions=False)
+
         self._clock = clock
+        self._make_client = make_client
+        self._connect()
+
+    def _connect(self) -> None:
+        """Take a new client, lock and thread. Whatever still runs keeps the old ones."""
+        self._client = self._make_client()
         self._lock = Lock()
         self._thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="futures-keeper")
 
@@ -541,11 +575,15 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
 
         Raises:
             ValueError: The record must not be sent. It isn't ``sent`` or not ``live``, its
-                contract is unknown, or it opens more than the contract allows.
+                contract is unknown, or it opens more than the contract allows. Or there is
+                no private egress identity.
         """
         symbol = _check_sendable(record)
+        _check_identity()
         response = await self._call(
-            "sendorder", "private_mutation", lambda: self._post_order(record, symbol)
+            "sendorder",
+            "private_mutation",
+            lambda client: self._post_order(client, record, symbol),
         )
         if isinstance(response, _NoReply):
             logger.warning("sendorder: no reply, {}", response.error)
@@ -563,7 +601,9 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             logger.warning("{} (HTTP status {})", problem, response.status_code)
             return KeeperAnswer(None, UNCLEAR_REPLY)
 
-    def _post_order(self, record: KeeperRecord, symbol: str) -> Response | None:
+    def _post_order(
+        self, client: FuturesClient, record: KeeperRecord, symbol: str
+    ) -> Response | None:
         """Send an order now, or return None if its turn came too late.
 
         This runs once more when the first route failed before anything was sent, so the time
@@ -572,7 +612,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         now = self._clock()
         if record.order.purpose == "open" and now - record.happened_at > SEND_WINDOW:
             return None
-        return self._request("POST", "sendorder", _order_form(record, symbol, now))
+        return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
 
     async def _read(self, request: str, symbol: str | None = None) -> tuple[datetime, _Part]:
         """Return a complete reply, and our clock right before its request left.
@@ -580,10 +620,10 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         Only the price of a contract is public. Everything else is signed.
         """
 
-        def ask() -> tuple[datetime, Response]:
+        def ask(client: FuturesClient) -> tuple[datetime, Response]:
             """Note the time and send the request."""
             path = request if symbol is None else f"{request}/{symbol}"
-            return self._clock(), self._request("GET", path, is_private=symbol is None)
+            return self._clock(), _request(client, "GET", path, is_private=symbol is None)
 
         kind: KrakenRestOperationKind = (
             "private_idempotent_read" if symbol is None else "public_read"
@@ -594,20 +634,20 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         read_at, response = answer
         return read_at, _open_reply(request, response)
 
-    def _request(
-        self, method: str, path: str, form: dict[str, str] | None = None, *, is_private: bool = True
-    ) -> Response:
-        """Make one request with the library, which returns every reply as it is."""
-        reply = self._client.request(method, f"{_API}{path}", post_params=form, auth=is_private)
-        return cast(Response, reply)
-
     async def _call[ResultT](
-        self, request: str, kind: KrakenRestOperationKind, call: Callable[[], ResultT]
+        self,
+        request: str,
+        kind: KrakenRestOperationKind,
+        call: Callable[[FuturesClient], ResultT],
     ) -> ResultT | _NoReply:
         """Run one request in the thread, on the route that the caller's identity asks for.
 
-        When the time is over, a request that still waits for its turn is taken back.
+        When the time is over, a request that still waits for its turn is taken back. One
+        that is running gets left alone with its client, whose route it may still change,
+        and the next request takes a new connection. The same happens when the caller stops
+        waiting.
         """
+        client, lock, thread = self._client, self._lock, self._thread
 
         def route() -> ResultT:
             """Choose the route, and take another one if nothing could be sent on the first."""
@@ -615,15 +655,21 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
                 exchange=ExchangeEnum.KRAKEN_FUTURES,
                 operation=request,
                 kind=kind,
-                target=futures_sdk_proxy_target(self._client),
-                proxy_lock=self._lock,
-                sync_call=call,
+                target=futures_sdk_proxy_target(client),
+                proxy_lock=lock,
+                sync_call=lambda: call(client),
             )
 
         try:
+            running = thread.submit(copy_context().run, route)
+        except RuntimeError as error:
+            return _NoReply(type(error).__name__)
+        try:
             async with asyncio.timeout(_TIME_LIMIT.total_seconds()):
-                return await asyncio.get_running_loop().run_in_executor(
-                    self._thread, copy_context().run, route
-                )
+                return await asyncio.wrap_future(running)
         except Exception as error:
             return _NoReply(type(error).__name__)
+        finally:
+            if running.running() and thread is self._thread:
+                thread.shutdown(wait=False)
+                self._connect()

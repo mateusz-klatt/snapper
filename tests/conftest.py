@@ -25,6 +25,8 @@ Fixtures:
         of the SQLite database for the test run.
     cleanup_all: Auto-use fixture that cleans up singletons and repositories
         after each test.
+    restore_process_settings: Auto-use fixture that puts the root log level, its
+        handlers and the ``Decimal`` context back after each test.
     cleanup_zmq_sockets: Auto-use fixture that closes all ZMQ sockets after
         each test function.
 
@@ -37,6 +39,7 @@ import asyncio
 import contextlib
 import gc
 import json
+import logging
 import os
 import shutil
 import socket
@@ -50,6 +53,7 @@ from collections.abc import Callable
 from collections.abc import Generator
 from datetime import UTC
 from datetime import datetime
+from decimal import getcontext
 from functools import wraps
 from inspect import signature
 from pathlib import Path
@@ -278,6 +282,24 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         monkeypatch.setattr(
             live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
         )
+
+
+@pytest.fixture(autouse=True)
+def restore_process_settings() -> Generator[None]:
+    """Put the root log level, its handlers and the ``Decimal`` context back.
+
+    The real logging setup and ccxt change them for the whole process. Without this
+    a later test passes or fails depending on what ran before it.
+    """
+    root = logging.getLogger()
+    level, handlers = root.level, root.handlers[:]
+    context = getcontext()
+    saved = context.copy()
+    yield
+    root.setLevel(level)
+    root.handlers[:] = handlers
+    context.prec, context.rounding = saved.prec, saved.rounding
+    context.traps.update(saved.traps)
 
 
 @pytest.fixture(autouse=True)

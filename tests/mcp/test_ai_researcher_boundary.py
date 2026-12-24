@@ -47,6 +47,7 @@ _ENVELOPE_DENIED_CALLS: tuple[tuple[str, dict[str, object]], ...] = (
     ("get_order_status", {"command_public_id": "command-1"}),
     ("list_positions", {}),
     ("list_venue_account_states", {}),
+    ("get_wallet_overview", {"wallet_public_id": "wallet-1"}),
     ("get_position_cycle", {"cycle_public_id": "cycle-1"}),
     ("list_ai_reviews", {}),
     ("get_ai_review_aftermath", {"review_public_id": "review-1"}),

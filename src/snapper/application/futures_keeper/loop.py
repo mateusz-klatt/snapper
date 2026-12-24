@@ -14,6 +14,7 @@ rules can't keep themselves:
 """
 
 import asyncio
+import contextlib
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
@@ -81,6 +82,9 @@ That is also true for the last request. Whoever wrote it may have wanted to clos
 
 RECORDS_UNSAVED: Final[str] = "records_unsaved"
 """The database doesn't have all records yet. Another process may see an old state."""
+
+RECORDS_UNREAD: Final[str] = "records_unread"
+"""The records can't be read. The loop goes on with those that it remembers."""
 
 LOSS_LIMIT_REACHED: Final[str] = "loss_limit_reached"
 """The keeper has lost as much as it may, so nothing is opened any more."""
@@ -191,13 +195,18 @@ class _Desk:
         venue: Where the orders of this mode go.
         books: One book per contract.
         is_known: Whether the records have been read since the start.
+        is_current: Whether the last try to read them worked.
         is_stopped: Whether no order may leave any more until somebody restarts the loop.
+            The switch is turned off as well, and that is all a restart remembers. If the
+            database never took it, a restarted loop goes on with the old switch. It can't
+            open anything without that database either.
     """
 
     mode: KeeperMode
     venue: KeeperVenue
     books: dict[str, _Book]
     is_known: bool = False
+    is_current: bool = False
     is_stopped: bool = False
 
     @property
@@ -239,6 +248,16 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
     return _Brief(target, request, is_wrong)
+
+
+def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tuple[str, ...]:
+    """Say what went wrong in a pass, without any amount."""
+    found = [
+        f"{status.scope.instrument} ({status.scope.mode}): {', '.join(status.troubles)}"
+        for status in statuses
+        if status.troubles
+    ]
+    return tuple(found if has_database else ["the database doesn't answer", *found])
 
 
 def _unanswered(rounds: Sequence[KeeperRound], now: datetime) -> list[KeeperOrder]:
@@ -287,18 +306,53 @@ class FuturesTargetKeeper:
             )
             for mode, venue in venues.items()
         }
+        self._end = asyncio.Event()
         self.statuses: tuple[KeeperStatus, ...] = ()
         """What the last pass did with every contract that it looked at."""
+        self.problems: tuple[str, ...] = ()
+        """What a person has to know about the last pass. It never names an amount."""
+        self.passed_at = clock()
+        """When the last pass ended, or when the loop was made if there was none."""
 
     def _played_position(self, instrument: str) -> Decimal:
         """Return the position that the rehearsal holds in a contract."""
         return self._desks["dry_run"].books[instrument].held
 
+    def knows(self, client_order_id: str | None) -> bool:
+        """Report whether an order at Kraken belongs to the keeper.
+
+        The loop remembers every order before it sends it, also without the database.
+
+        Args:
+            client_order_id: The ID that Kraken got with the order, or None without one.
+
+        Returns:
+            True if the keeper has a record of this live order.
+        """
+        return any(
+            record.order.client_order_id == client_order_id
+            for book in self._desks["live"].books.values()
+            for record in (*book.stored, *book.unsaved)
+        )
+
     async def run(self) -> None:
-        """Make one pass after the other until the task is cancelled."""
-        while True:
+        """Make one pass after the other until the task is cancelled or :meth:`stop` is called."""
+        while not self._end.is_set():
             is_busy = await self.make_pass()
-            await asyncio.sleep(BUSY_PAUSE if is_busy else IDLE_PAUSE)
+            await self._rest(BUSY_PAUSE if is_busy else IDLE_PAUSE)
+
+    def stop(self) -> None:
+        """End the loop after the current pass. No opening order leaves from now on.
+
+        A successor for the same wallet may start right away, and it takes over the position.
+        """
+        self._end.set()
+
+    async def _rest(self, seconds: float) -> None:
+        """Wait for the next pass, but not longer than until the loop has to end."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
+                await self._end.wait()
 
     async def make_pass(self) -> bool:
         """Look at every contract once and do what the rules say.
@@ -316,6 +370,8 @@ class FuturesTargetKeeper:
             statuses.extend(await self._visit(desk, instructions))
         self.statuses = tuple(statuses)
         has_database = answer is not None and all(desk.is_known for desk in self._desks.values())
+        self.problems = _name_problems(statuses, has_database)
+        self.passed_at = self._clock()
         return bool(statuses) or not has_database
 
     async def _visit(self, desk: _Desk, instructions: KeeperInstructions) -> list[KeeperStatus]:
@@ -332,6 +388,7 @@ class FuturesTargetKeeper:
         Without an answer the loop goes on with what it remembers.
         """
         found = await _ask("reading the records", self._tables.load(desk.mode))
+        desk.is_current = found is not None
         if found is None:
             return False
         for book in desk.books.values():
@@ -377,6 +434,7 @@ class FuturesTargetKeeper:
             (brief.is_wrong, BAD_SETTINGS),
             (desk.is_stopped, REDUCE_ONLY_IGNORED),
             (bool(book.unsaved), RECORDS_UNSAVED),
+            (not desk.is_current, RECORDS_UNREAD),
             (limit is not None and look.result_usd <= limit, LOSS_LIMIT_REACHED),
             (book.blind_looks >= BLIND_LOOKS, KRAKEN_UNREADABLE),
         )
@@ -470,7 +528,8 @@ class FuturesTargetKeeper:
         )
         newest = await _ask("reading the settings again", self._tables.read_instructions())
         now = self._clock()
-        if is_alone and newest == instructions and now - step.happened_at <= SEND_WINDOW:
+        is_wanted = newest == instructions and not self._end.is_set()
+        if is_alone and is_wanted and now - step.happened_at <= SEND_WINDOW:
             return True
         dropped = KeeperRecord(
             step.order, EXPIRED, step.side, _NOTHING, now, reason="the order did not leave"

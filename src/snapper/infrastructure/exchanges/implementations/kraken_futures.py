@@ -30,13 +30,16 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from time import monotonic
 from typing import Any
+from typing import Final
 from typing import Literal
 from typing import cast
+from uuid import UUID
 
 import ccxt
 import requests
@@ -46,6 +49,9 @@ from kraken.futures import Trade
 from kraken.futures import User
 from loguru import logger
 
+from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
+from snapper.core.live_wallet_risk import ORDER_DEADLINE
+from snapper.core.numeric import covers_fill_quantity
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
@@ -207,6 +213,7 @@ _FUTURES_REFUSED_STATUSES = frozenset(
         "invalidAccount",
         "notFound",
         "orderForEditNotFound",
+        "wouldProcessAfterSpecifiedTime",
     }
 )
 """Boot-time absorption budget for ticker and candle producer queues.
@@ -222,6 +229,14 @@ tick queue stops being one; the Futures candle queue follows the
 same producer/consumer ratio, so we pre-emptively widen both here
 to match. ``trade``/``execution`` queues stay at ``_QUEUE_MAX_SIZE``
 (10 k) — no drops observed."""
+_FILLS_PAGE_SIZE: Final[int] = 100
+"""How many fills Kraken Futures returns at most. They are the newest of the account."""
+
+_PARTIAL_END_AFTER_S: Final[float] = 60.0
+"""How old the last fill of an unlisted, partly filled order must be before it counts as over.
+
+Kraken can list a new order a moment late, and its clock may differ from ours."""
+
 _PUBLIC_SUBSCRIBE_MIN_INTERVAL_S = 0.075
 _RATE_LIMITED_COOLDOWN_S = 5.0
 _ALREADY_SUBSCRIBED_FUTURES_ALERT = "Already subscribed to feed, re-requesting"
@@ -388,6 +403,30 @@ def _require_futures_submit_identity(
         ),
         venue_answered=True,
     )
+
+
+def _is_not_listed(entry: dict[str, Any]) -> bool:
+    """Report whether an order-status entry only says that Kraken doesn't list the order."""
+    label = str(entry.get("status", "")).lower()
+    return not entry.get("order") and label in ("notfound", "invalidorderid")
+
+
+def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
+    """Report whether a list of fills starts before an order was made.
+
+    Kraken returns the last 100 fills only. A shorter list has all of them. In a full one,
+    the oldest fill has to be older than the order. The client ID says when that was, because
+    Snapper uses UUIDs of version 7. Kraken's clock may differ from the one that made the ID.
+    """
+    if len(fills) < _FILLS_PAGE_SIZE:
+        return True
+    times = [_parse_futures_fill_time(fill.get("fillTime")) for fill in fills]
+    oldest = min((at.timestamp() for at in times if at is not None), default=math.inf)
+    try:
+        made = UUID(client_order_id)
+    except TypeError, ValueError:
+        return False
+    return made.version == 7 and oldest + MIN_SETTLEMENT_DELAY_SECONDS <= made.time / 1000
 
 
 def _map_kraken_side(raw: str) -> OrderSideEnum:
@@ -1823,6 +1862,12 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         therefore a fabricated REJECTED for an order that may be live
         and filling.
 
+        An order that isn't reduce-only also carries ``processBefore``.
+        Kraken refuses it after that time, so an answer that got lost
+        can't turn into a position minutes later. A reduce-only order has
+        no such limit: a wrong clock must never keep a position open, and
+        a late one can only make the position smaller.
+
         Args:
             request: Order parameters.
 
@@ -1885,6 +1930,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             kwargs["stopPrice"] = request.stop_price
         if request.reduce_only:
             kwargs["reduceOnly"] = True
+        else:
+            deadline = datetime.now(UTC) + ORDER_DEADLINE
+            kwargs["processBefore"] = f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"
         self._record_rest_call()
         result = await self._dispatch_futures_create(request, kwargs)
         order_id, status_str = _require_futures_submit_identity(result, request)
@@ -2043,6 +2091,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
     ) -> ExchangeOrderSnapshot:
         """Fetch order details from Kraken Futures.
 
+        Kraken lists an order only until five seconds after its end. Later its
+        fills say how it ended, if the caller knows the size of the order.
+
         Args:
             order_id: Exchange order ID.
             symbol: Native symbol (unused, kept for interface compatibility).
@@ -2066,9 +2117,102 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             sync_call=lambda: trade_client.get_orders_status(orderIds=[order_id]),
         )
         orders = result.get("orders", [])
-        if not orders:
+        if orders and not _is_not_listed(orders[0]):
+            return self._convert_status_entry(orders[0], expected_amount=expected_amount)
+        ended = (
+            None
+            if expected_amount is None
+            else self._ended_order(await self._read_recent_fills(), order_id, expected_amount)
+        )
+        if ended is None:
             raise ValueError(f"Order {order_id} not found")
-        return self._convert_status_entry(orders[0], expected_amount=expected_amount)
+        return ended
+
+    async def _read_recent_fills(self) -> list[dict[str, Any]]:
+        """Return the newest fills of the account, or raise if the reply has no such list."""
+        fills = await self._request_fills()
+        if not isinstance(fills, list) or not all(isinstance(fill, dict) for fill in fills):
+            raise RuntimeError("Kraken Futures answered without a usable list of fills")
+        return fills
+
+    async def _request_fills(self) -> object:
+        """Ask Kraken for the newest fills of the account, as they come."""
+        self._require_authenticated()
+        self._record_rest_call()
+        trade_client = cast(Trade, self._trade_client)
+        result = await self._dispatch_routed_rest(
+            operation="get_fills",
+            kind="private_idempotent_read",
+            target=futures_sdk_proxy_target(trade_client),
+            sync_call=trade_client.get_fills,
+        )
+        return result.get("fills")
+
+    def _order_from_fills(
+        self, fills: list[dict[str, Any]], order_id: str
+    ) -> ExchangeOrderSnapshot | None:
+        """Describe an order that Kraken doesn't list by its fills.
+
+        The fills say neither how large the order was nor that it is over. The
+        snapshot is therefore open, and its amount is only what was filled.
+
+        Args:
+            fills: Newest fills of the account.
+            order_id: Exchange order ID.
+
+        Returns:
+            The order, or None if it has no fills or an unusable one.
+        """
+        records = self._collect_order_fills(list(fills), order_id)
+        if records is None:
+            return None
+        filled = math.fsum(record.size for record in records)
+        first = next(fill for fill in fills if fill.get("order_id") == order_id)
+        return replace(
+            self._convert_sdk_order({**first, "status": "placed", "type": "mkt"}),
+            amount=filled,
+            price=None,
+            filled=filled,
+            remaining=0.0,
+            timestamp=records[-1].timestamp.timestamp(),
+            amount_is_order_size=False,
+            filled_reported=True,
+        )
+
+    def _ended_order(
+        self, fills: list[dict[str, Any]], order_id: str, amount: float
+    ) -> ExchangeOrderSnapshot | None:
+        """Say how an order ended that Kraken no longer lists.
+
+        Fills for the whole amount end every order. An order can also end with a
+        part, because Kraken cancels the rest of a market order when the price has
+        moved too far. That part counts only if the list has all fills of the order
+        and the last one isn't new.
+
+        Args:
+            fills: Newest fills of the account.
+            order_id: ID of an order that Kraken had before it was asked for its status.
+            amount: Size of the order.
+
+        Returns:
+            The filled or cancelled order, or None if the fills don't show its end.
+        """
+        order = self._order_from_fills(fills, order_id)
+        if order is None:
+            return None
+        ended = replace(order, amount=amount, amount_is_order_size=True)
+        if covers_fill_quantity(order.filled, amount):
+            return replace(ended, status=ExchangeOrderStatusEnum.CLOSED)
+        if (
+            _reaches_back_to_order(fills, order.client_order_id)
+            and time.time() - order.timestamp >= _PARTIAL_END_AFTER_S
+        ):
+            return replace(
+                ended,
+                status=ExchangeOrderStatusEnum.CANCELED,
+                remaining=amount - order.filled,
+            )
+        return None
 
     supports_fill_summary: bool = True
 
@@ -2095,16 +2239,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             Chronologically ordered list of :class:`KrakenFuturesOrderFill`, or
             ``None`` when unusable or absent.
         """
-        self._require_authenticated()
-        self._record_rest_call()
-        trade_client = cast(Trade, self._trade_client)
-        result = await self._dispatch_routed_rest(
-            operation="get_fills",
-            kind="private_idempotent_read",
-            target=futures_sdk_proxy_target(trade_client),
-            sync_call=trade_client.get_fills,
-        )
-        raw_fills = result.get("fills")
+        raw_fills = await self._request_fills()
         if not isinstance(raw_fills, list):
             return None
         return self._collect_order_fills(raw_fills, order_id)
@@ -2208,16 +2343,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             Exception: If the venue query fails — the reconciliation caller
                 treats this as could-not-resolve and skips.
         """
-        self._require_authenticated()
-        self._record_rest_call()
-        trade_client = cast(Trade, self._trade_client)
-        result = await self._dispatch_routed_rest(
-            operation="get_fills",
-            kind="private_idempotent_read",
-            target=futures_sdk_proxy_target(trade_client),
-            sync_call=trade_client.get_fills,
-        )
-        fills = result.get("fills")
+        fills = await self._request_fills()
         if not isinstance(fills, list):
             return None
         return self._summarize_order_fills(fills, order_id)
@@ -2382,7 +2508,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         with ``orderIds`` (the SDK's if/elif silently drops the second
         filter). Absence is claimed ONLY for the venue's explicit
         shapes: an ``orders`` list that exists and is empty, or a
-        payload-less entry whose status spells not-found. A response
+        payload-less entry whose status spells not-found. Kraken gives
+        the same answer five seconds after the end of an order, so its
+        newest fills have to be without the order as well. A response
         without the ``orders`` key, a payload-less entry with any other
         status, a snapshot without an order id, or an echoed cliOrdId
         differing from the query are all treated as could-not-verify
@@ -2421,17 +2549,14 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 f"Kraken Futures order-status response lacks an 'orders' list for "
                 f"{client_order_id}: cannot answer authoritatively ({result})"
             )
-        if not orders:
-            return None
+        if not orders or _is_not_listed(orders[0]):
+            return await self._find_order_in_fills(client_order_id, symbol)
         entry = orders[0]
-        status_label = str(entry.get("status", "")).lower()
         if not entry.get("order"):
-            if status_label in ("notfound", "invalidorderid"):
-                return None
             raise RuntimeError(
                 f"Kraken Futures order-status entry for {client_order_id} has no order "
-                f"payload and unrecognized status {status_label!r}: cannot answer "
-                f"authoritatively"
+                f"payload and unrecognized status {str(entry.get('status', '')).lower()!r}: "
+                f"cannot answer authoritatively"
             )
         snapshot = self._convert_status_entry(entry)
         echoed = entry.get("order", {}).get("cliOrdId")
@@ -2446,6 +2571,46 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 f"echoed cliOrdId={echoed!r}): refusing a false match"
             )
         return snapshot
+
+    async def _find_order_in_fills(
+        self, client_order_id: str, symbol: str | None
+    ) -> ExchangeOrderSnapshot | None:
+        """Look for an order that Kraken doesn't list among the newest fills.
+
+        Args:
+            client_order_id: Client order id the submit was sent with.
+            symbol: Native symbol expected for the order, if known.
+
+        Returns:
+            The order as far as its fills describe it, or None when nothing of it
+            was executed.
+
+        Raises:
+            RuntimeError: The fills can't answer. The reply is unusable, the list
+                doesn't reach back to the order, or the fills with this client id
+                don't belong to one order for ``symbol``.
+        """
+        fills = await self._read_recent_fills()
+        own = [fill for fill in fills if fill.get("cliOrdId") == client_order_id]
+        if not own:
+            if _reaches_back_to_order(fills, client_order_id):
+                return None
+            raise RuntimeError(
+                f"Kraken Futures doesn't list {client_order_id}, and its newest fills don't "
+                f"reach back to that order: cannot answer authoritatively"
+            )
+        order_id = own[0].get("order_id")
+        order = self._order_from_fills(own, order_id) if isinstance(order_id, str) else None
+        if (
+            order is None
+            or not is_usable_venue_order_id(order.id)
+            or any(fill.get("order_id") != order_id for fill in own)
+            or (symbol is not None and order.symbol != symbol)
+        ):
+            raise RuntimeError(
+                f"Kraken Futures fills for {client_order_id} are unusable: refusing a false match"
+            )
+        return order
 
     async def get_orders(
         self,

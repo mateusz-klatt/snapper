@@ -14,6 +14,7 @@ from collections.abc import Callable
 from collections.abc import Coroutine
 from collections.abc import Iterator
 from contextlib import AbstractContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
@@ -25,8 +26,10 @@ from decimal import Decimal
 from io import BytesIO
 from threading import Event
 from threading import Thread
+from typing import Literal
 
 import pytest
+from kraken.base_api import FuturesClient
 from loguru import logger
 from requests import PreparedRequest
 from requests import Response
@@ -277,11 +280,18 @@ def scene(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Scene]:
     monkeypatch.setattr(HTTPAdapter, "send", _refuse_network)
     monkeypatch.setattr(routing, "get_egress_pool", lambda: None)
     clock, kraken = _Clock(), _LocalKraken()
+
+    def connect(key: str, secret: str, **options: bool) -> FuturesClient:
+        """Make a client as the venue wants it, and lead it to the local Kraken."""
+        client = FuturesClient(key, secret, **options)
+        session = getattr(client, "_FuturesClient__session")
+        assert isinstance(session, Session)
+        session.mount("https://", kraken)
+        client.MAX_SESSION_AGE = 10**9
+        return client
+
+    monkeypatch.setattr(module, "FuturesClient", connect)
     venue = KrakenFuturesKeeperVenue(_KEY, _SECRET, sandbox=True, clock=clock)
-    session = getattr(venue._client, "_FuturesClient__session")
-    assert isinstance(session, Session)
-    session.mount("https://", kraken)
-    venue._client.MAX_SESSION_AGE = 10**9
     yield _Scene(venue, kraken, clock)
     kraken.release.set()
     venue.close()
@@ -301,6 +311,12 @@ def _as_executor() -> AbstractContextManager[None]:
     return egress_identity(
         exchange="kraken_futures", traffic_class="private", owner="executor", operation="keeper"
     )
+
+
+async def _send(scene: _Scene, record: KeeperRecord) -> KeeperAnswer:
+    """Send an order as the executor does it."""
+    with _as_executor():
+        return await scene.venue.send(record)
 
 
 _READERS: dict[str, Callable[[KeeperVenue], Awaitable[object]]] = {
@@ -730,7 +746,7 @@ async def test_an_opening_order_has_a_deadline(scene: _Scene) -> None:
     """
     scene.clock.now = datetime(2026, 1, 5, 9, 30, 20, tzinfo=timezone(timedelta(hours=1)))
 
-    await scene.venue.send(_sent())
+    await _send(scene, _sent())
 
     [request] = scene.kraken.requests
     assert request.method == "POST"
@@ -754,8 +770,8 @@ async def test_a_closing_order_can_only_reduce(scene: _Scene) -> None:
     order = replace(_CLOSE, scope=replace(_SCOPE, instrument=_BTC))
     scene.reply("sendorder", _status("filled", _execution(0.001, 60000.5, reduce_only=True)))
 
-    await scene.venue.send(_sent(order, "1E+1"))
-    await scene.venue.send(_sent(order, "1E-7"))
+    await _send(scene, _sent(order, "1E+1"))
+    await _send(scene, _sent(order, "1E-7"))
 
     assert [request.body for request in scene.kraken.requests] == [
         f"orderType=mkt&symbol=PF_XBTUSD&side=sell&size={size}"
@@ -789,7 +805,30 @@ async def test_a_record_that_must_not_be_sent_is_a_mistake(
     Then: That raises, and Kraken gets nothing.
     """
     with pytest.raises(ValueError, match=problem):
-        await scene.venue.send(record)
+        await _send(scene, record)
+    assert scene.kraken.requests == []
+
+
+@pytest.mark.parametrize("order", [_OPEN, _CLOSE])
+@pytest.mark.parametrize("identity", [None, "public"])
+async def test_an_order_without_a_private_identity_never_leaves(
+    scene: _Scene, order: KeeperOrder, identity: Literal["public"] | None
+) -> None:
+    """Nobody has chosen a route for such an order, so it stays here.
+
+    Given: A caller outside of every egress identity, or inside a public one.
+    When: The caller wants to send an order.
+    Then: That raises, and Kraken gets nothing.
+    """
+    scope = (
+        nullcontext()
+        if identity is None
+        else egress_identity(
+            exchange="kraken_futures", traffic_class=identity, owner="other", operation="keeper"
+        )
+    )
+    with scope, pytest.raises(ValueError, match="inside a private egress identity"):
+        await scene.venue.send(_sent(order))
     assert scene.kraken.requests == []
 
 
@@ -803,9 +842,7 @@ async def test_the_largest_opening_order_may_leave(
     When: It is sent.
     Then: It leaves.
     """
-    await scene.venue.send(
-        _sent(replace(_OPEN, scope=replace(_SCOPE, instrument=instrument)), size)
-    )
+    await _send(scene, _sent(replace(_OPEN, scope=replace(_SCOPE, instrument=instrument)), size))
 
     assert scene.kraken.paths == ["sendorder"]
 
@@ -824,7 +861,7 @@ async def test_executions_are_added_up(scene: _Scene, word: str, order: KeeperOr
     scene.reply("sendorder", _status(word, *parts, rest))
     scene.kraken.on_request = lambda: scene.clock.advance(2)
 
-    answer = await scene.venue.send(_sent(order))
+    answer = await _send(scene, _sent(order))
 
     assert answer == KeeperAnswer(
         KeeperRecord(
@@ -852,7 +889,7 @@ async def test_a_closing_order_that_was_not_reduce_only_is_a_problem(
     parts = [_execution(0.009, 3000.5, reduce_only=True), _execution(0.009, 3000.5, confirmation)]
     scene.reply("sendorder", _status("placed", *parts))
 
-    answer = await scene.venue.send(_sent(_CLOSE))
+    answer = await _send(scene, _sent(_CLOSE))
 
     assert answer.problem == REDUCE_ONLY_IGNORED
     assert answer.record is not None
@@ -869,7 +906,7 @@ async def test_a_closing_order_without_its_details_is_a_problem(scene: _Scene) -
     part = _execution(0.018, 3000.5, reduce_only=True) | {"orderPriorExecution": None}
     scene.reply("sendorder", _status("placed", part))
 
-    answer = await scene.venue.send(_sent(_CLOSE))
+    answer = await _send(scene, _sent(_CLOSE))
 
     assert answer.problem == REDUCE_ONLY_IGNORED
     assert answer.record is not None
@@ -910,7 +947,7 @@ async def test_the_replies_in_the_documentation_are_understood(scene: _Scene) ->
         _status("placed", placed),
     )
 
-    answers = [await scene.venue.send(_sent()) for _ in range(3)]
+    answers = [await _send(scene, _sent()) for _ in range(3)]
 
     events = [None if item.record is None else item.record.event for item in answers]
     assert events == [ACCEPTED, REFUSED, None]
@@ -938,7 +975,7 @@ async def test_the_reply_to_another_order_is_no_answer(scene: _Scene, reply: Jso
     names = (_OPEN.client_order_id, _CLOSE.client_order_id, 7)
     scene.reply("sendorder", *(_ok(sendStatus=status | {"cliOrdId": name}) for name in names))
 
-    ours, others, strange = [await scene.venue.send(_sent()) for _ in names]
+    ours, others, strange = [await _send(scene, _sent()) for _ in names]
 
     assert ours.problem != UNCLEAR_REPLY
     assert others == strange == KeeperAnswer(None, UNCLEAR_REPLY)
@@ -951,7 +988,7 @@ async def test_an_opening_order_needs_no_confirmation(scene: _Scene) -> None:
     When: The answer is read.
     Then: There is no problem.
     """
-    answer = await scene.venue.send(_sent())
+    answer = await _send(scene, _sent())
 
     assert answer.problem is None
     assert answer.record is not None
@@ -1026,7 +1063,7 @@ async def test_a_clear_refusal_is_an_answer(scene: _Scene, word: str, order: Kee
         _ok(sendStatus={"status": word, "orderEvents": []}),
     )
 
-    answers = [await scene.venue.send(_sent(order)) for _ in range(5)]
+    answers = [await _send(scene, _sent(order)) for _ in range(5)]
 
     assert answers == [KeeperAnswer(_nothing(_CERTAIN[word], word, order))] * 5
 
@@ -1041,7 +1078,7 @@ async def test_any_other_word_leaves_a_doubt(scene: _Scene, word: str, log: list
     """
     scene.reply("sendorder", _status(word))
 
-    assert await scene.venue.send(_sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+    assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
     assert f"'{word}'" in "".join(log) or not word
 
 
@@ -1055,7 +1092,7 @@ async def test_a_known_order_id_is_no_answer(scene: _Scene, events: tuple[JsonOb
     """
     scene.reply("sendorder", _status("clientOrderIdAlreadyExist", *events))
 
-    assert await scene.venue.send(_sent()) == KeeperAnswer(None, ID_IN_USE)
+    assert await _send(scene, _sent()) == KeeperAnswer(None, ID_IN_USE)
 
 
 @pytest.mark.parametrize(
@@ -1087,7 +1124,7 @@ async def test_a_refusal_with_a_sign_of_an_execution_is_no_answer(
     for word in _CERTAIN:
         scene.reply("sendorder", _status(word, refusal, event))
 
-        assert await scene.venue.send(_sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+        assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
 
 
 @pytest.mark.parametrize(
@@ -1130,8 +1167,8 @@ async def test_an_unclear_reply_is_no_answer(scene: _Scene, reply: _Answer, log:
     """
     scene.reply("sendorder", reply)
 
-    assert await scene.venue.send(_sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
-    assert await scene.venue.send(_sent(_CLOSE)) == KeeperAnswer(None, UNCLEAR_REPLY)
+    assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+    assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, UNCLEAR_REPLY)
     text = log[-1].partition(" - ")[2]
     status = reply[0] if isinstance(reply, tuple) else 200
     assert text.endswith(f"(HTTP status {status})\n")
@@ -1154,7 +1191,7 @@ async def test_a_lost_reply_is_no_answer(
     """
     scene.reply("sendorder", error)
 
-    assert await scene.venue.send(_sent(order)) == KeeperAnswer(None, NO_REPLY)
+    assert await _send(scene, _sent(order)) == KeeperAnswer(None, NO_REPLY)
     assert log[-1].endswith(f"sendorder: no reply, {type(error).__name__}\n")
 
 
@@ -1173,7 +1210,7 @@ async def _queue[ResultT](
 
 async def _send_after_waiting(scene: _Scene, record: KeeperRecord, seconds: float) -> KeeperAnswer:
     """Send an order while another request runs for so many seconds."""
-    reading, sending = await _queue(scene, scene.venue.send(record))
+    reading, sending = await _queue(scene, _send(scene, record))
     scene.clock.advance(seconds)
     scene.kraken.release.set()
     assert (await reading).read_at == _NOW
@@ -1225,7 +1262,7 @@ async def test_a_closing_order_leaves_at_any_age(scene: _Scene) -> None:
 
     answer = await _send_after_waiting(scene, _sent(_CLOSE), 21)
     scene.clock.advance(3600)
-    late = await scene.venue.send(_sent(_CLOSE))
+    late = await _send(scene, _sent(_CLOSE))
 
     assert scene.kraken.paths == ["openpositions", "sendorder", "sendorder"]
     assert all("processBefore" not in str(item.body) for item in scene.kraken.requests[1:])
@@ -1328,12 +1365,50 @@ async def test_a_running_closing_order_may_leave_after_the_limit(
         answer = await scene.venue.send(_sent(_CLOSE))
     assert scene.kraken.paths == ["sendorder"]
     scene.kraken.release.set()
-    monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(seconds=40))
-    await scene.venue.read_fills([_CLOSE])
+    old = scene.kraken.threads[0]
+    await asyncio.to_thread(old.join, 10)
 
+    assert not old.is_alive()
     assert answer == KeeperAnswer(None, NO_REPLY)
-    assert scene.kraken.paths == ["sendorder", "sendorder", "fills"]
+    assert scene.kraken.paths == ["sendorder", "sendorder"]
     assert vpn.events[-1] == "released"
+
+
+async def test_an_old_order_and_the_next_request_keep_their_own_routes(
+    scene: _Scene, vpn: _VpnRoute, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A request that still runs can change only the route of its own client.
+
+    Given: A closing order that hangs on a VPN route until its time is over.
+    When: The next request leaves on the VPN, and the old order fails there while Kraken
+        still has the new request.
+    Then: The old order goes on without a proxy. The new request keeps the one it left with.
+    """
+    scene.reply("sendorder", ConnectTimeout(), _status("filled", _execution(0.018, 3000.5)))
+    seen: list[object] = []
+
+    def let_the_old_order_go() -> None:
+        """Wait inside the new request until the old order has left."""
+        old = scene.kraken.threads[0]
+        if threading.current_thread() is not old:
+            scene.kraken.release.set()
+            old.join(10)
+            session = getattr(scene.venue._client, "_FuturesClient__session")
+            seen.append(dict(session.proxies))
+
+    scene.kraken.on_request = let_the_old_order_go
+    scene.kraken.held = "sendorder"
+    with _as_vpn_executor():
+        with monkeypatch.context() as patch:
+            patch.setattr(module, "_TIME_LIMIT", timedelta(seconds=0.2))
+            answer = await scene.venue.send(_sent(_CLOSE))
+        await scene.venue.read_fills([_CLOSE])
+
+    on_vpn = {"http": vpn.proxy_url, "https": vpn.proxy_url}
+    assert answer == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["sendorder", "fills", "sendorder"]
+    assert scene.kraken.proxies == [on_vpn, on_vpn, {}]
+    assert seen == [on_vpn]
 
 
 async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> None:
@@ -1448,7 +1523,7 @@ async def test_a_cancelled_order_does_not_leave_later(scene: _Scene) -> None:
     When: The caller is cancelled before the turn comes.
     Then: The cancellation passes through, and Kraken never sees the order.
     """
-    reading, sending = await _queue(scene, scene.venue.send(_sent(_CLOSE)))
+    reading, sending = await _queue(scene, _send(scene, _sent(_CLOSE)))
 
     sending.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -1495,6 +1570,40 @@ async def test_a_reading_that_never_comes_back_is_an_error(
     assert caught.value.__context__ is None
 
 
+@pytest.mark.parametrize("is_cancelled", [False, True], ids=["late", "cancelled"])
+async def test_a_hanging_request_does_not_hold_up_the_next_one(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch, is_cancelled: bool
+) -> None:
+    """Close the other positions although one request never ends.
+
+    Given: Kraken has a request and never replies.
+    When: Its time is over or its caller stops waiting, and a closing order comes next.
+    Then: The order leaves at once, with a client and a thread of its own. The third request
+        uses these again.
+    """
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            module, "_TIME_LIMIT", timedelta(seconds=40) if is_cancelled else timedelta(0)
+        )
+        reading = await _reach_kraken(scene, "openpositions", scene.venue.read_position(_ETH))
+        first = scene.venue._client
+        if is_cancelled:
+            reading.cancel()
+        async with asyncio.timeout(5):
+            with pytest.raises(asyncio.CancelledError if is_cancelled else KeeperVenueError):
+                await reading
+    async with asyncio.timeout(5):
+        answer = await _send(scene, _sent(_CLOSE))
+        await scene.venue.read_fills([_CLOSE])
+
+    assert answer.record is not None
+    assert scene.kraken.paths == ["openpositions", "sendorder", "fills"]
+    old, new, last = scene.kraken.threads
+    assert old is not new
+    assert new is last
+    assert scene.venue._client is not first
+
+
 @pytest.mark.parametrize("order", [_OPEN, _CLOSE])
 async def test_an_order_that_never_comes_back_is_no_answer(
     scene: _Scene, monkeypatch: pytest.MonkeyPatch, order: KeeperOrder
@@ -1506,7 +1615,7 @@ async def test_an_order_that_never_comes_back_is_no_answer(
     Then: Nothing raises, and there is no record.
     """
     monkeypatch.setattr(module, "_TIME_LIMIT", timedelta(0))
-    sending = await _reach_kraken(scene, "sendorder", scene.venue.send(_sent(order)))
+    sending = await _reach_kraken(scene, "sendorder", _send(scene, _sent(order)))
 
     async with asyncio.timeout(5):
         assert await sending == KeeperAnswer(None, NO_REPLY)
@@ -1527,7 +1636,7 @@ async def test_an_order_whose_time_is_over_never_leaves(
     with monkeypatch.context() as patch:
         patch.setattr(module, "_TIME_LIMIT", timedelta(0))
         async with asyncio.timeout(5):
-            assert await scene.venue.send(_sent(order)) == KeeperAnswer(None, NO_REPLY)
+            assert await _send(scene, _sent(order)) == KeeperAnswer(None, NO_REPLY)
 
     scene.kraken.release.set()
     assert (await reading).size == 0
@@ -1547,7 +1656,7 @@ async def test_the_time_limit_does_not_swallow_a_cancellation(
     Then: The cancellation passes through and doesn't become an answer.
     """
     monkeypatch.setattr(module, "_TIME_LIMIT", limit)
-    sending = await _reach_kraken(scene, "sendorder", scene.venue.send(_sent(_CLOSE)))
+    sending = await _reach_kraken(scene, "sendorder", _send(scene, _sent(_CLOSE)))
 
     sending.cancel()
 
@@ -1577,7 +1686,7 @@ async def test_closing_gives_the_thread_back(scene: _Scene) -> None:
     Then: The order still leaves, the thread ends, and later calls get no reply.
     """
     scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5, reduce_only=True)))
-    reading, sending = await _queue(scene, scene.venue.send(_sent(_CLOSE)))
+    reading, sending = await _queue(scene, _send(scene, _sent(_CLOSE)))
 
     scene.venue.close()
     scene.venue.close()
@@ -1590,7 +1699,7 @@ async def test_closing_gives_the_thread_back(scene: _Scene) -> None:
     thread = scene.kraken.threads[0]
     await asyncio.to_thread(thread.join, 10)
     assert not thread.is_alive()
-    assert await scene.venue.send(_sent(_CLOSE)) == KeeperAnswer(None, NO_REPLY)
+    assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, NO_REPLY)
     assert await _read_error(scene, "openpositions") == "openpositions: no reply, RuntimeError"
     assert scene.kraken.paths == ["openpositions", "sendorder"]
 
@@ -1608,8 +1717,8 @@ async def test_nothing_private_is_logged(
     scene.reply("accounts", _ok(accounts={"flex": {"portfolioValue": _BALANCE}}))
     with _as_executor():
         account = await scene.venue.read_account(_ETH)
-    await scene.venue.send(_sent())
-    await scene.venue.send(_sent())
+    await _send(scene, _sent())
+    await _send(scene, _sent())
 
     printed = capsys.readouterr()
     text = "".join([*log, printed.out, printed.err, repr(scene.venue)])
