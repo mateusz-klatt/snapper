@@ -239,6 +239,10 @@ def _kraken_native_txid(payload: dict[str, Any]) -> str:
     return txid if is_usable_venue_order_id(txid) else ""
 
 
+_KRAKEN_ERROR: Final = re.compile(r"[EW][A-Z][A-Za-z]*:")
+"""Start of every error that Kraken writes, for example ``EOrder:``."""
+
+
 def _kraken_wrote_error(error: ccxt.ExchangeError) -> bool:
     """Report whether an unclassified ccxt error carries an error that Kraken itself wrote.
 
@@ -250,13 +254,16 @@ def _kraken_wrote_error(error: ccxt.ExchangeError) -> bool:
         error: Error of the bare type, which ccxt could not classify.
 
     Returns:
-        True when Kraken's own error list is in the message and isn't empty.
+        True when the message holds a list with an error in Kraken's own form.
     """
     try:
         answer = json.loads(str(error).partition(" ")[2])
     except ValueError:
         return False
-    return isinstance(answer, dict) and bool(answer.get("error"))
+    errors = answer.get("error") if isinstance(answer, dict) else None
+    return isinstance(errors, list) and any(
+        isinstance(item, str) and _KRAKEN_ERROR.match(item) for item in errors
+    )
 
 
 _STOP_ORDER_TYPES = frozenset(

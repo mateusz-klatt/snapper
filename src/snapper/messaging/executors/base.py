@@ -1375,7 +1375,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._ambiguous_rotation_offset: int = 0
         self._dispatched_rotation_offset: int = 0
         self._dispatched_absence_counts: dict[str, int] = {}
-        self._created_at = time.monotonic()
         self._ghost_foreign_warned: OrderedDict[str, None] = OrderedDict()
         self._pending_rejected_restores: dict[str, TradeCommandRow] = {}
         self._gap_fee_deferrals: dict[str, int] = {}
@@ -3547,8 +3546,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         on no evidence could fabricate a terminal state for a live
         order, while dropping leaves the row DISPATCHED for the
         reconciler's stale WARN and the engine's timeout valve. Only
-        an AUTHORITATIVE absence rejects. Right after a start an absence
-        isn't authoritative yet, see :meth:`_find_stale_order`.
+        an AUTHORITATIVE absence rejects. For an order that has only just
+        become stale it isn't authoritative yet, see :meth:`_find_stale_order`.
 
         REJECTED (not the expired suffix) is deliberate: the trader's
         OrderData handler clears engine intent only on ``rejected``;
@@ -3580,7 +3579,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return True
         try:
-            snapshot = await self._find_stale_order(self.exchange_client, order)
+            snapshot = await self._find_stale_order(self.exchange_client, order, age_s - ttl)
         except Exception as e:
             logger.warning(
                 f"[{exchange_name}] STALE command {order.client_order_id} dropped "
@@ -3631,19 +3630,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return True
 
     async def _find_stale_order(
-        self, exchange_client: ExchangeClientBase, order: OrderRequestData
+        self, exchange_client: ExchangeClientBase, order: OrderRequestData, late_s: float
     ) -> ExchangeOrderSnapshot | None:
         """Look up a stale order, and trust its absence only when no send can be under way.
 
         The process before this one may have sent the order and stopped before
-        it could store that the answer got lost. The venue may accept such an
-        order until the time for a late acceptance has passed since this
-        executor was created. Until then the command stays dispatched, and the
-        sweep of the reconciliation decides after two later lookups.
+        it could store that the answer got lost. It sent nothing older than the
+        dispatch TTL, so the order's age tells how long the venue may still
+        accept it. One lookup is counted on top, because the TTL is checked
+        shortly before the send. A younger order stays dispatched, and the
+        sweep of the reconciliation decides after two later lookups. An older
+        one is settled here, also after a long outage.
 
         Args:
             exchange_client: Venue client to ask.
             order: The stale order.
+            late_s: Seconds since the order passed the dispatch TTL.
 
         Returns:
             The venue's order, or None when the venue proves that it has none.
@@ -3651,13 +3653,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Raises:
             RuntimeError: If the venue doesn't know the order but may still accept it.
         """
-        asked_at = time.monotonic()
         async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
             snapshot = await exchange_client.find_order_by_client_id(
                 order.client_order_id, order.instrument
             )
-        if snapshot is None and asked_at < self._created_at + self._late_acceptance_s(order):
-            raise RuntimeError("the venue may still accept an order sent before the restart")
+        acceptable_s = self._late_acceptance_s(order)
+        if (
+            snapshot is None
+            and acceptable_s > 0
+            and late_s < (acceptable_s + _AMBIGUOUS_VERIFY_TIMEOUT_S)
+        ):
+            raise RuntimeError("the venue may still accept an order sent before a restart")
         return snapshot
 
     def _resolve_dispatch_ttl(self) -> float:

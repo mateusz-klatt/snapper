@@ -4911,6 +4911,9 @@ class TestAmbiguousSubmitClassification:
         [
             ('kraken {"error":["EOrder:Order already exists"]}', True),
             ('kraken {"error":[]}', False),
+            ('kraken {"error":["bad gateway"]}', False),
+            ('kraken {"error":[1]}', False),
+            ('kraken {"error":"EOrder:x"}', False),
             ('kraken ["EOrder:Order already exists"]', False),
             ("kraken POST https://api.kraken.com/0/private/AddOrder", False),
             ("kraken", False),

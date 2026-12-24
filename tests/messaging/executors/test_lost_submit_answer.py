@@ -18,9 +18,11 @@ from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from tests.messaging.executors.test_executor_base import MergedDummyExecutor
 from tests.messaging.executors.test_executor_base import _orphan_trade
 from tests.messaging.executors.test_executor_base import make_order
+from tests.messaging.executors.test_executor_reconciliation import _given_command_material
 from tests.messaging.executors.test_executor_reconciliation import _make_cmd_row
 from tests.messaging.executors.test_executor_reconciliation import _make_order_snapshot
 from tests.messaging.executors.test_executor_reconciliation import _make_sweep_executor
+from tests.messaging.executors.test_executor_reconciliation import _submit_command
 
 
 @pytest.mark.parametrize(
@@ -115,39 +117,65 @@ async def test_unknown_order_is_not_rejected_while_the_venue_may_still_accept_it
 
 
 @pytest.mark.parametrize(
-    ("since_start_s", "found", "outcome"),
+    ("age_s", "wait_s", "found", "outcome"),
     [
-        (0.0, False, "stays-dispatched"),
-        (59.0, False, "stays-dispatched"),
-        (60.0, False, "rejected"),
-        (0.0, True, "adopted"),
+        (31.0, 60.0, False, "stays-dispatched"),
+        (100.0, 60.0, False, "stays-dispatched"),
+        (106.0, 60.0, False, "rejected"),
+        (7200.0, 60.0, False, "rejected"),
+        (31.0, 0.0, False, "rejected"),
+        (31.0, 60.0, True, "adopted"),
     ],
 )
-async def test_one_absence_right_after_a_restart_does_not_reject_an_old_order(
-    monkeypatch: pytest.MonkeyPatch, since_start_s: float, found: bool, outcome: str
+async def test_one_absence_rejects_an_old_order_only_if_it_cannot_be_on_its_way(
+    monkeypatch: pytest.MonkeyPatch, age_s: float, wait_s: float, found: bool, outcome: str
 ) -> None:
-    """Leave an old order to the reconciliation while an earlier process may have sent it.
+    """Leave a stale order to the reconciliation while an earlier process may have sent it.
 
-    Given: An order older than the dispatch TTL that comes again after a restart, and a
-        venue that may accept a request for 60 seconds.
+    Given: An order older than the dispatch TTL of 30 seconds that comes again after a
+        restart, and a venue that may accept a request for some time.
     When: The executor asks the venue once.
-    Then: "Not there" rejects the order only after those 60 seconds. Until then it stays
-        dispatched, and an order that the venue knows is adopted at any time.
+    Then: "Not there" rejects the order only after that time and one lookup, also after an
+        outage of hours. Before, it stays dispatched. A found order is always adopted.
     """
     executor = _make_sweep_executor()
-    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", 60.0)
-    clock = MagicMock(monotonic=MagicMock(return_value=100.0 + since_start_s))
-    monkeypatch.setattr(executor_base, "time", clock)
-    executor._created_at = 100.0
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", wait_s)
     executor.exchange_client.find_order_by_client_id = AsyncMock(
         return_value=_make_order_snapshot() if found else None
     )
-    order = make_order(signaled_at=datetime.now(UTC) - timedelta(seconds=300))
+    order = make_order(signaled_at=datetime.now(UTC) - timedelta(seconds=age_s))
     assert await executor._reject_if_stale(order)
     executor.exchange_client.find_order_by_client_id.assert_awaited_once()
     assert executor._publish_order_status.await_count == int(outcome == "rejected")
     assert executor._record_venue_event.await_count == int(outcome == "rejected")
     assert executor._adopt_found_order.await_count == int(outcome == "adopted")
+
+
+async def test_reconciliation_ends_a_stale_order_that_the_gate_left_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hand a stale order from the gate over to the reconciliation without losing it.
+
+    Given: A stale order that the venue doesn't know but may still accept.
+    When: The gate leaves it, and the reconciliation then asks twice.
+    Then: Nothing tracks the order in between, and the second later absence rejects it.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", 60.0)
+    executor.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+    command = _submit_command()
+    _given_command_material(executor.repository, command)
+    order = make_order(
+        client_order_id=command["client_order_id"],
+        signaled_at=datetime.now(UTC) - timedelta(seconds=31),
+    )
+    assert await executor._reject_if_stale(order)
+    assert order.client_order_id not in executor.pending_orders
+    executor.repository.get_unresolved_dispatched_commands.return_value = [command]
+    await executor._verify_unresolved_dispatched(set())
+    executor._publish_order_status.assert_not_awaited()
+    await executor._verify_unresolved_dispatched(set())
+    executor._publish_order_status.assert_awaited_once()
 
 
 def test_kraken_spot_waits_for_its_deadline_and_a_wrong_clock() -> None:
