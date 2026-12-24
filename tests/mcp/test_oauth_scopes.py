@@ -103,7 +103,8 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
 
     Given the global OAuth scope catalog and the first-release ceiling exports,
     When both sets are inspected,
-    Then global scopes remain intact while first release allows only read + offline_access.
+    Then global scopes remain intact while the first release allows only reading,
+        and the account scope alone is no resource scope.
     """
     assert (
         frozenset(
@@ -120,7 +121,7 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
     )
     ceiling = getattr(oauth_scopes, "INITIAL_OAUTH_SCOPE_CEILING", None)
     resource_scopes = getattr(oauth_scopes, "INITIAL_OAUTH_RESOURCE_SCOPES", None)
-    assert ceiling == frozenset({SNAPPER_READ, OFFLINE_ACCESS})
+    assert ceiling == frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ, OFFLINE_ACCESS})
     assert resource_scopes == frozenset({SNAPPER_READ})
 
 
@@ -132,7 +133,8 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
         (" snapper.read ",),
         ("snapper.unknown",),
         (OFFLINE_ACCESS,),
-        (SNAPPER_READ, SNAPPER_ACCOUNT_READ),
+        (SNAPPER_ACCOUNT_READ,),
+        (SNAPPER_ACCOUNT_READ, OFFLINE_ACCESS),
         (SNAPPER_READ, SNAPPER_TRADE),
         (SNAPPER_READ, SNAPPER_REVIEW_WRITE),
         (SNAPPER_READ, SNAPPER_RESEARCH_WRITE),

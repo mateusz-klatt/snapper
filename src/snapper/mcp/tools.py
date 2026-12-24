@@ -2714,9 +2714,9 @@ def register_mcp_tools(
         whole account presentation, clear its account payloads, and also
         corrupt its nested ``reconciliation`` object. Otherwise the nested
         object is independently revalidated from its durable lineage.
-        Requires ``READ_ACCOUNT_STATE``; AI delegates do NOT hold it by
-        default, so a delegate call returns
-        ``error_code="permission_denied"``.
+        Requires ``READ_ACCOUNT_STATE``. An AI delegate holds it only in an
+        OAuth login that was approved with ``snapper.account.read``. Every
+        other delegate call returns ``error_code="permission_denied"``.
 
         Args:
             wallet_public_id: Filter to one wallet. Caller must have

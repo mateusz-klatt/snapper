@@ -36,6 +36,7 @@ from snapper.auth.deactivation_fallback import stop_deactivation_fallback_task
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
+from snapper.auth.domain.permissions import get_oauth_permission_ceiling
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
@@ -578,6 +579,8 @@ class PermissionScopeError(ValueError):
 def _resolve_permission_scope(
     role: UserRole,
     requested_permissions: Iterable[Permission | str] | None,
+    *,
+    is_oauth: bool = False,
 ) -> list[Permission]:
     """Validate and resolve the permission grant for a newly minted token.
 
@@ -585,6 +588,8 @@ def _resolve_permission_scope(
         role: Role whose permissions form the immutable grant ceiling.
         requested_permissions: Optional narrower permission selection. An
             omitted selection resolves to the role's complete grant.
+        is_oauth: Whether the token belongs to an MCP OAuth login, which may
+            also name the permissions that its role holds only there.
 
     Returns:
         Deduplicated requested permissions, or the full role grant when the
@@ -599,7 +604,8 @@ def _resolve_permission_scope(
     if requested_permissions is None:
         return list(role_permissions)
     requested = list(dict.fromkeys(Permission(value) for value in requested_permissions))
-    invalid = set(requested) - role_permissions
+    ceiling = get_oauth_permission_ceiling(role) if is_oauth else role_permissions
+    invalid = set(requested) - ceiling
     if invalid:
         values = ", ".join(sorted(permission.value for permission in invalid))
         raise PermissionScopeError(
@@ -981,7 +987,9 @@ class TokenManager:
             raise ValueError("MCP OAuth token identity and URLs must be non-empty")
         if not scope_values or any(not scope.strip() for scope in scope_values):
             raise ValueError("MCP OAuth access token requires non-empty scopes")
-        permission_scope = _resolve_permission_scope(request.user.role, request.permissions)
+        permission_scope = _resolve_permission_scope(
+            request.user.role, request.permissions, is_oauth=True
+        )
         expires_at = request.issued_at + timedelta(seconds=request.ttl_seconds)
         issued_at_epoch = int(request.issued_at.timestamp())
         claims = MCPOAuthAccessTokenClaims(
