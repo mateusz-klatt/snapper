@@ -468,6 +468,8 @@ to `caps_enforcer_getter` at registration.
     `submit_manual_order`. Requires `READ_ORDERS`; unknown or
     out-of-scope command ids return `order_not_found`
     (anti-enumeration).
+    Before the exchange has the order, `command_status` and `last_error`
+    say whether it still waits, has expired or is refused, and why.
 
 - **`list_positions(wallet_public_id?, exchange?, instrument?)`** —
     active positions across the caller's accessible wallets. Requires
@@ -506,6 +508,19 @@ to `caps_enforcer_getter` at registration.
     OAuth login sees the wallets of the operator that was chosen on the consent
     page. Agents that write reviews or market views never get it. A foreign and
     an unknown wallet both return `wallet_not_found`.
+
+- **`preview_order(order: PaperOrderPreview)`** — whether a paper order would be
+    accepted now. It runs the checks of `submit_manual_order` and the limits of
+    the login that asks, and stores, reserves and sends nothing. `order` has the
+    fields of `submit_manual_order` without `idempotency_key`,
+    `operator_public_id` and `ai_review_public_id`, and needs
+    `wallet_public_id`. The answer has `would_be_accepted`, `refusal` with the
+    limit, `value_usd`, `ignored_flags` and `checked_at`, but no fee. It doesn't
+    say whether this login may send orders. Terms that don't fit together return
+    `invalid_argument`. An order that fails later, but before the limits, returns
+    the error code of a real order. Any
+    exchange other than `paper` returns `live_preview_unavailable`. Access is the
+    same as for `get_wallet_overview`.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
@@ -1253,8 +1268,8 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 
 Write and decision tools (`submit_manual_order`, `cancel_order`,
 `submit_ai_review_decision`, `submit_market_view`) are not exposed to
-web OAuth connectors. `list_venue_account_states` and
-`get_wallet_overview` appear only in a login with `snapper.account.read`. See
+web OAuth connectors. `list_venue_account_states`, `get_wallet_overview` and
+`preview_order` appear only in a login with `snapper.account.read`. See
 [Available tools](#available-tools) for argument contracts and response
 envelopes.
 

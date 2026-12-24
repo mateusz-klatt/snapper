@@ -3816,6 +3816,7 @@ def test_setup_trade_services_wires_dispatch_ttl_and_expiry() -> None:
     assert coord.outbox is not None
     assert coord.outbox._dispatch_ttl_s == pytest.approx(30.0)
     assert coord.outbox._expire_fn == coord._on_command_expired
+    assert coord.outbox._refusal_fn == coord._command_refusal
 
     coord.outbox = None
     coord.settings.trade_command_dispatch_ttl_s = 0.0

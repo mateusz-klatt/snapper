@@ -3,6 +3,7 @@
 from collections.abc import Collection
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -13,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.services.settings import SettingsService
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -160,6 +162,12 @@ class FakeTables(KeeperTables):
         news = [record for record in records if (record.order, record.event) not in known]
         self.records.extend(news)
         return len(news)
+
+    async def save_request(self, request: KeeperRequest) -> None:
+        """Store the request of an operator in the instructions."""
+        self.answer("save_request")
+        document = request.model_dump(mode="json")
+        self.instructions = replace(self.instructions, request=document)
 
     async def turn_off(self) -> None:
         """Remember that the switch was turned off."""

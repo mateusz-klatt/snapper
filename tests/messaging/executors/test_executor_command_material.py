@@ -848,7 +848,8 @@ async def test_material_conflict_keeps_venue_absence_from_becoming_a_false_rejec
 
     Given: A historically mutated durable command and a venue lookup returning no snapshot,
     When: The actual dispatched-command verification runs twice,
-    Then: It records the local barrier and never calls the absence terminalization handler.
+    Then: It records the local barrier, alerts once with ``unknown`` and never calls the
+        absence terminalization handler.
     """
     command_id = await seed_command_history(
         executor_material_repository, "held-absence", (True, False)
@@ -859,11 +860,14 @@ async def test_material_conflict_keeps_venue_absence_from_becoming_a_false_rejec
     executor = MaterialExecutor(executor_material_repository, client)
     reject_absence = AsyncMock(side_effect=AssertionError("Conflict cannot infer venue rejection"))
     monkeypatch.setattr(executor, "_handle_absent_dispatched_command", reject_absence)
+    publish = AsyncMock(return_value=True)
+    monkeypatch.setattr(executor, "_publish_order_status", publish)
     await executor._verify_one_dispatched_command(command)
     await executor._verify_one_dispatched_command(command)
     assert cast(AsyncMock, client.find_order_by_client_id).await_count == 2
     cast(AsyncMock, client.create_order).assert_not_awaited()
     reject_absence.assert_not_awaited()
+    assert [call.args[1] for call in publish.await_args_list] == ["unknown"]
     async with executor_material_repository.session() as session:
         assert (
             await session.scalar(

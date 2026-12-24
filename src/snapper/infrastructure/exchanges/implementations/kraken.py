@@ -239,6 +239,33 @@ def _kraken_native_txid(payload: dict[str, Any]) -> str:
     return txid if is_usable_venue_order_id(txid) else ""
 
 
+_KRAKEN_ERROR: Final = re.compile(r"[EW][A-Z][A-Za-z]*:")
+"""Start of every error that Kraken writes, for example ``EOrder:``."""
+
+
+def _kraken_wrote_error(error: ccxt.ExchangeError) -> bool:
+    """Report whether an unclassified ccxt error carries an error that Kraken itself wrote.
+
+    ccxt puts Kraken's JSON answer behind the name of the exchange. For an
+    unknown HTTP status, too many redirects or a broken TLS connection it
+    names only the method and the URL.
+
+    Args:
+        error: Error of the bare type, which ccxt could not classify.
+
+    Returns:
+        True when the message holds a list with an error in Kraken's own form.
+    """
+    try:
+        answer = json.loads(str(error).partition(" ")[2])
+    except ValueError:
+        return False
+    errors = answer.get("error") if isinstance(answer, dict) else None
+    return isinstance(errors, list) and any(
+        isinstance(item, str) and _KRAKEN_ERROR.match(item) for item in errors
+    )
+
+
 _STOP_ORDER_TYPES = frozenset(
     {ExchangeOrderTypeEnum.STOP_LOSS, ExchangeOrderTypeEnum.STOP_LOSS_LIMIT}
 )
@@ -384,6 +411,15 @@ def _subscription_ack_confirms(success: bool, error: str | None) -> bool:
         already-subscribed condition.
     """
     return success or error == _ALREADY_SUBSCRIBED_ERROR
+
+
+def _read_venue_time(text: str | None) -> datetime | None:
+    """Return a time that Kraken named, in UTC, or None if it is missing or unreadable."""
+    try:
+        moment = datetime.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return None if moment.tzinfo is None else moment.astimezone(UTC)
 
 
 def _enqueue_or_drop_oldest(queue: asyncio.Queue[Any], item: Any, label: str) -> None:
@@ -988,6 +1024,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     evidence, while cash-only spot reconciliation remains fail-closed around it.
     """
 
+    _trade_candle_fold_since: float | None = None
+    """Monotonic start of the current trade builder, or None before the first."""
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -1400,6 +1439,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         brk = self._take_trade_candle_break(TradeCandleBreakReason.RESET, builder_kept=False)
         self._trade_built_candle_builder = TradeCandleBuilder(interval_seconds=60)
+        self._trade_candle_fold_since = time.monotonic()
         return brk
 
     def set_trade_candle_reset_listener(
@@ -1581,13 +1621,42 @@ class KrakenExchangeClient(ExchangeClientBase):
         )
         return True
 
-    def _fold_observed_trade_candle(self, trade: TradeUpdate) -> None:
+    def _fold_observed_trade_candle(self, trade: TradeUpdate, ws_symbol: str | None = None) -> None:
         """Fence a new generation by receipt time before folding any event time.
 
         Args:
             trade: Actually received live trade with independent venue event time.
+            ws_symbol: Wire-format symbol of the stream that delivered it, if known.
         """
-        self._trade_built_candle_builder.update(trade, observed_at=datetime.now(UTC))
+        self._trade_built_candle_builder.update(
+            trade,
+            observed_at=datetime.now(UTC),
+            complete_from=self._trade_minutes_complete_from(ws_symbol),
+        )
+
+    def _trade_minutes_complete_from(self, ws_symbol: str | None) -> datetime | None:
+        """Return the first whole minute of which the builder has received every trade.
+
+        A quiet pair is subscribed again and again, and each time its history is
+        forgotten. Without this boundary the first minute with a trade after that
+        would never get a candle, however long the new subscription had been live.
+
+        The boundary is in Kraken's time, like the trades, so an error of the local
+        clock can't move it. An answer from before the current builder proves nothing,
+        because the builder is replaced when a connection breaks.
+
+        Args:
+            ws_symbol: Wire-format symbol of the stream, if known.
+
+        Returns:
+            The minute after Kraken's answer to the subscription, or None if the stream
+            isn't live, the answer names no time, or the builder is newer than the answer.
+        """
+        answer = None if ws_symbol is None else self._health_tracker.live_answer("trade", ws_symbol)
+        fold_since = self._trade_candle_fold_since
+        if answer is None or fold_since is None or answer.received_at < fold_since:
+            return None
+        return answer.sent_at.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
     async def get_ohlcv(
         self,
@@ -1835,9 +1904,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         method to fabricate a create-order response for an order it
         discovered independently.
 
-        The unclassified raise carries ``venue_answered=True`` while the
-        two transport raises above do not, and that is a statement of
-        venue fact rather than a timing preference. A transport failure
+        The unclassified raise carries ``venue_answered=True`` if Kraken
+        wrote the error, while the two transport raises above do not, and
+        that is a statement of venue fact rather than a timing preference.
+        ccxt raises the same bare type for an HTTP status it doesn't know
+        and for a broken TLS connection. Those say nothing about the order,
+        so they count as a lost answer, see :func:`_kraken_wrote_error`. A transport failure
         means the response was LOST, so the venue may still be
         materializing an order this very request created and its
         listings need a moment. An unclassified error is a synchronous
@@ -1912,7 +1984,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 instrument=request.symbol,
                 message=f"Kraken Spot create_order unclassified venue error "
                 f"(placement unproven, order may exist): {e}",
-                venue_answered=True,
+                venue_answered=_kraken_wrote_error(e),
             ) from e
         return cast(dict[str, Any], order_data)
 
@@ -2231,7 +2303,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 instrument=request.symbol,
                 message=f"Kraken native create_order unclassified venue error "
                 f"(placement unproven, order may exist): {result}",
-                venue_answered=True,
+                venue_answered=bool(result["error"]),
             )
         return cast(dict[str, Any], result)
 
@@ -3697,6 +3769,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._trade_built_candle_builder.update_count > 0
         ):
             self._reset_trade_candle_epoch_for_feed_break()
+        if not self._trade_built_candles_enabled:
+            self._trade_candle_fold_since = time.monotonic()
         self._trade_built_candles_enabled = True
         if (
             self._trade_built_candle_aggregator_task is None
@@ -4386,7 +4460,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 logger.debug("Received trade control message without symbol: {}", message)
                 return
             if _subscription_ack_confirms(trade_ack.success, trade_ack.error):
-                self._health_tracker.mark_confirmed("trade", symbol)
+                self._health_tracker.mark_confirmed(
+                    "trade", symbol, venue_time=_read_venue_time(trade_ack.time_out)
+                )
                 return
             error = trade_ack.error or _UNKNOWN_SUBSCRIPTION_ERROR
             self._health_tracker.mark_failed("trade", symbol, error)
@@ -4694,7 +4770,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
                 if self._trade_built_candles_enabled:
-                    self._fold_observed_trade_candle(trade_data)
+                    self._fold_observed_trade_candle(trade_data, wire_symbol)
         if lost:
             self.await_trade_replay(list(dict.fromkeys(lost)))
 

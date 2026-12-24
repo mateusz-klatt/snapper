@@ -1,11 +1,16 @@
 """Keep an order whose submit was answered late or never (snapper#927, #961)."""
 
+import asyncio
 import time
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
@@ -15,9 +20,12 @@ from snapper.messaging.executors.kraken import KrakenOrderExecutor
 from tests.messaging.executors.test_executor_base import MergedDummyExecutor
 from tests.messaging.executors.test_executor_base import _orphan_trade
 from tests.messaging.executors.test_executor_base import make_order
+from tests.messaging.executors.test_executor_base import settled_statuses
+from tests.messaging.executors.test_executor_reconciliation import _given_command_material
 from tests.messaging.executors.test_executor_reconciliation import _make_cmd_row
 from tests.messaging.executors.test_executor_reconciliation import _make_order_snapshot
 from tests.messaging.executors.test_executor_reconciliation import _make_sweep_executor
+from tests.messaging.executors.test_executor_reconciliation import _submit_command
 
 
 @pytest.mark.parametrize(
@@ -109,6 +117,135 @@ async def test_unknown_order_is_not_rejected_while_the_venue_may_still_accept_it
     assert executor._reject_verified_absent_order.await_count == int(rejected)
     assert executor._publish_unknown_until_confirmed.await_count == int(not rejected)
     assert executor.pending_orders["cid-1"].submit_ambiguous
+
+
+@pytest.mark.parametrize(
+    ("age_s", "wait_s", "found", "outcome"),
+    [
+        (31.0, 60.0, False, "stays-dispatched"),
+        (100.0, 60.0, False, "stays-dispatched"),
+        (106.0, 60.0, False, "rejected"),
+        (7200.0, 60.0, False, "rejected"),
+        (31.0, 0.0, False, "rejected"),
+        (31.0, 60.0, True, "adopted"),
+    ],
+)
+async def test_one_absence_rejects_an_old_order_only_if_it_cannot_be_on_its_way(
+    monkeypatch: pytest.MonkeyPatch, age_s: float, wait_s: float, found: bool, outcome: str
+) -> None:
+    """Leave a stale order to the reconciliation while an earlier process may have sent it.
+
+    Given: An order older than the dispatch TTL of 30 seconds that comes again after a
+        restart, and a venue that may accept a request for some time.
+    When: The executor asks the venue once.
+    Then: "Not there" rejects the order only after that time and one lookup, also after an
+        outage of hours. Before, it stays dispatched. A found order is always adopted.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", wait_s)
+    executor.exchange_client.find_order_by_client_id = AsyncMock(
+        return_value=_make_order_snapshot() if found else None
+    )
+    order = make_order(signaled_at=datetime.now(UTC) - timedelta(seconds=age_s))
+    assert await executor._reject_if_stale(order)
+    executor.exchange_client.find_order_by_client_id.assert_awaited_once()
+    assert executor._publish_order_status.await_count == int(outcome == "rejected")
+    assert executor._record_venue_event.await_count == int(outcome == "rejected")
+    assert executor._adopt_found_order.await_count == int(outcome == "adopted")
+
+
+async def test_reconciliation_ends_a_stale_order_that_the_gate_left_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Hand a stale order from the gate over to the reconciliation without losing it.
+
+    Given: A stale order that the venue doesn't know but may still accept.
+    When: The gate leaves it, and the reconciliation then asks twice.
+    Then: Nothing tracks the order in between, and the second later absence rejects it.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", 60.0)
+    executor.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+    command = _submit_command()
+    _given_command_material(executor.repository, command)
+    order = make_order(
+        client_order_id=command["client_order_id"],
+        signaled_at=datetime.now(UTC) - timedelta(seconds=31),
+    )
+    assert await executor._reject_if_stale(order)
+    assert order.client_order_id not in executor.pending_orders
+    executor.repository.get_unresolved_dispatched_commands.return_value = [command]
+    await executor._verify_unresolved_dispatched(set())
+    executor._publish_order_status.assert_not_awaited()
+    await executor._verify_unresolved_dispatched(set())
+    executor._publish_order_status.assert_awaited_once()
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["sent", "not-sent"])
+@pytest.mark.parametrize("settled", [True, False], ids=["settled", "unsettled"])
+async def test_engine_hears_of_a_lost_answer_before_the_first_lookup(
+    monkeypatch: pytest.MonkeyPatch, sent: bool, settled: bool
+) -> None:
+    """Tell the engine at once, and alert the owner only if the lookups fail.
+
+    Given: A lost answer, and lookups that settle the order or don't.
+    When: The executor handles the lost answer.
+    Then: A marked ``unknown`` goes out before the first lookup, and lookups run even if it
+        can't be sent. The unmarked one, which alerts, follows only for an unsettled order.
+    """
+    executor = _make_sweep_executor()
+    executor._publish_order_status = AsyncMock(side_effect=[sent, True])
+
+    async def look(*_args: object) -> bool:
+        """Settle the order or not, after the early event."""
+        executor._publish_order_status.assert_awaited_once()
+        return settled
+
+    executor._verify_ambiguous_submit = AsyncMock(side_effect=look)
+    order = make_order()
+    await executor._handle_ambiguous_submit(
+        order, AmbiguousOrderSubmitError(order.client_order_id, "BTC-USD", "no answer")
+    )
+    executor._verify_ambiguous_submit.assert_awaited_once()
+    reasons = [call.kwargs.get("reason") for call in executor._publish_order_status.await_args_list]
+    assert reasons == [ORDER_STATUS_REASON_VENUE_LOOKUP] + [None] * int(not settled)
+    assert settled_statuses(executor) == ["unknown"] * int(not settled)
+
+
+@pytest.mark.parametrize("found", [True, False, None], ids=["found", "absent", "unreachable"])
+async def test_order_is_settled_after_a_crash_between_the_early_event_and_the_lookup(
+    found: bool | None,
+) -> None:
+    """Settle an order whose executor died right after the early event.
+
+    Given: An early ``unknown`` and a process that ends during the first lookup.
+    When: A new executor reconciles twice.
+    Then: The order is adopted or rejected. If the venue can't be reached, an unmarked
+        ``unknown`` alerts the owner, so the engine's guard is not held in silence.
+    """
+    command = _submit_command()
+    dying = _make_sweep_executor()
+    dying._verify_ambiguous_submit = AsyncMock(side_effect=asyncio.CancelledError)
+    order = make_order(client_order_id=command["client_order_id"])
+    with pytest.raises(asyncio.CancelledError):
+        await dying._handle_ambiguous_submit(
+            order, AmbiguousOrderSubmitError(order.client_order_id, "BTC-USD", "no answer")
+        )
+    dying._record_venue_event.assert_not_awaited()
+
+    executor = _make_sweep_executor()
+    _given_command_material(executor.repository, command)
+    executor.repository.get_unresolved_dispatched_commands.return_value = [command]
+    executor.exchange_client.find_order_by_client_id = AsyncMock(
+        return_value=_make_order_snapshot() if found else None,
+        side_effect=RuntimeError("unreachable") if found is None else None,
+    )
+    await executor._verify_unresolved_dispatched(set())
+    if not found:
+        await executor._verify_unresolved_dispatched(set())
+    assert executor._adopt_found_order.await_count == int(found is True)
+    statuses = {True: [], False: ["rejected"], None: ["unknown"]}
+    assert settled_statuses(executor) == statuses[found]
 
 
 def test_kraken_spot_waits_for_its_deadline_and_a_wrong_clock() -> None:

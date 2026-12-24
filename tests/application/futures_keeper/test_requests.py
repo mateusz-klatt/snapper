@@ -1,0 +1,441 @@
+"""Verify that an operator learns what the futures target keeper makes of a request.
+
+The real loop answers here. It makes one pass whenever the operator waits.
+"""
+
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+
+from snapper.application.futures_keeper.loop import FuturesTargetKeeper
+from snapper.application.futures_keeper.requests import KeeperDesk
+from snapper.application.futures_keeper.requests import KeeperRequestError
+from snapper.application.futures_keeper.requests import describe
+from snapper.application.futures_keeper.settings import KeeperRequest
+from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.futures_target_keeper import KeeperOrder
+from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.types import TradeSideEnum
+from tests.application.futures_keeper.fakes import BTC
+from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOT
+from tests.application.futures_keeper.fakes import PRICE
+from tests.application.futures_keeper.fakes import TARGET
+from tests.application.futures_keeper.fakes import WALLET
+from tests.application.futures_keeper.fakes import FakeClock
+from tests.application.futures_keeper.fakes import FakeKraken
+from tests.application.futures_keeper.fakes import FakeTables
+from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import scope_of
+
+BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
+SIZE = Decimal("0.005")
+
+
+class Office:
+    """An operator, the loop and everything between them."""
+
+    def __init__(self) -> None:
+        """Start at half past nine with the switch on and a running loop."""
+        self.clock = FakeClock(at("09:30"))
+        self.tables = FakeTables()
+        self.kraken = FakeKraken(self.tables, self.clock)
+        self.loop = FuturesTargetKeeper(self.tables, self.kraken, WALLET, self.clock)
+        self.is_alive = True
+        self.lines: list[str] = []
+        self.desk = KeeperDesk(self.tables, self.clock, self.wait, self.lines.append)
+
+    async def wait(self, seconds: float) -> None:
+        """Let some time pass, with one pass of the loop in it."""
+        assert seconds == 5
+        self.clock.now += timedelta(seconds=16)
+        if self.is_alive:
+            await self.loop.make_pass()
+
+    def request(
+        self,
+        side: TradeSideEnum | None = BUY,
+        *,
+        mode: KeeperMode = "live",
+        instrument: str = ETH,
+    ) -> KeeperRequest:
+        """Return a request of this moment."""
+        return KeeperRequest(
+            instrument=instrument,
+            mode=mode,
+            side=side,
+            size=None if side is None else SIZE,
+            asked_at=self.clock(),
+            asked_by="desk",
+        )
+
+    def book(self, clock: str, *, result: Decimal | None = None, instrument: str = ETH) -> None:
+        """Store a strategy's round that is open, or that is over with a result per unit."""
+        scope, day, moment = scope_of(instrument), at(clock).date(), at(clock)
+        opening = KeeperOrder(scope, day, 0, "open", 1)
+        self.tables.records += [
+            KeeperRecord(opening, SENT, BUY, LOT, moment, PRICE, ends_at=at("15:00")),
+            KeeperRecord(opening, ACCEPTED, BUY, LOT, moment, PRICE),
+        ]
+        self.kraken.sizes[instrument] = LOT
+        if result is not None:
+            closing = KeeperOrder(scope, day, 0, "close", 1)
+            self.tables.records += [
+                KeeperRecord(closing, SENT, SELL, LOT, moment, PRICE),
+                KeeperRecord(closing, ACCEPTED, SELL, LOT, moment, PRICE + result),
+                KeeperRecord(opening, FINISHED, BUY, Decimal(0), moment),
+            ]
+            self.kraken.sizes[instrument] = Decimal(0)
+
+
+@pytest.fixture
+def office() -> Office:
+    """Provide an operator with a running loop."""
+    return Office()
+
+
+@pytest.mark.parametrize("mode", ["live", "dry_run"])
+async def test_test_begins_and_closes_on_request(office: Office, mode: KeeperMode) -> None:
+    """Follow a test by hand from the request to its early end.
+
+    Given: A switch for the mode of the test, and nothing open.
+    When: An operator asks for the test and later for no position.
+    Then: Both answers come after the loop has done it, and a played test sends nothing.
+    """
+    switch = "on" if mode == "live" else "dry_run"
+    office.tables.instructions = replace(office.tables.instructions, switch=switch)
+    answer = await office.desk.start_test(office.request(mode=mode))
+    assert answer.startswith("The test holds 0.005 ETH-USD-PERP (buy). It ends by itself at ")
+    assert len(office.kraken.sent) == (1 if mode == "live" else 0)
+    office.clock.now += timedelta(minutes=2)
+    assert await office.desk.close(office.request(None, mode=mode)) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0
+    assert not office.kraken.forbidden
+    assert len([line for line in office.lines if line.startswith("Waiting until")]) == 1
+
+
+async def test_closing_works_while_the_switch_is_off(office: Office) -> None:
+    """Close the strategy's position although nothing may be opened.
+
+    Given: An open round of the strategy, and the switch off.
+    When: An operator asks for no position.
+    Then: The loop closes it. Asked again, it says that nothing is open.
+    """
+    office.book("09:10")
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    assert await office.desk.close(office.request(None)) == "The position is closed."
+    assert await office.desk.close(office.request(None)) == "Nothing was open."
+
+
+async def test_closing_reports_a_position_that_stays_open(office: Office) -> None:
+    """Don't claim success while the loop stands still.
+
+    Given: An open round and a loop that doesn't run.
+    When: An operator asks for no position.
+    Then: The command fails after five and a half minutes, and the request stays.
+    """
+    office.book("09:10")
+    office.is_alive = False
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether the position is closed"):
+        await office.desk.close(office.request(None))
+    assert office.tables.instructions.request is not None
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_closing_during_an_opening_order_is_final(office: Office, late: bool) -> None:
+    """Don't let a second opening order follow a request to close.
+
+    Given: A strategy whose opening order is stored but may not have left yet.
+    When: An operator asks for no position in just that moment.
+    Then: Nothing is open at the end, and the strategy's old signal opens nothing more.
+    """
+    office.tables.signal = KeeperWish(BUY, at("09:20"), "strategy")
+    save = office.tables.save
+    answers: list[str] = []
+
+    async def ask_meanwhile(records: Sequence[KeeperRecord]) -> int:
+        """Store the opening order, and let the operator ask before or after it leaves."""
+        new = await save(records)
+        if records[0].event == (ACCEPTED if late else SENT) and not answers:
+            answers.append("asked")
+            await office.tables.save_request(office.request(None))
+        return new
+
+    office.tables.save = ask_meanwhile
+    await office.loop.make_pass()
+    assert answers and len(office.kraken.sent) == late
+    answer = await office.desk.close(office.request(None))
+    assert answer == ("The position is closed." if late else "Nothing was open.")
+    for _ in range(10):
+        await office.wait(5)
+    assert office.kraken.sizes[ETH] == 0
+    assert len(office.kraken.sent) == 2 * late
+    office.tables.signal = KeeperWish(BUY, office.clock(), "strategy")
+    await office.wait(5)
+    assert len(office.kraken.sent) == (2 if late else 1)
+
+
+async def test_closing_asks_again_for_a_newer_round(office: Office) -> None:
+    """Close a round that was opened just after the request, too.
+
+    Given: A loop that opens the strategy's round after the time of the request.
+    When: The operator waits for the end of the position.
+    Then: The command asks again with a newer time, and the position is closed.
+    """
+    look = office.tables.load
+
+    async def open_once(mode: KeeperMode) -> dict[KeeperScope, list[KeeperRecord]]:
+        """Open the round between the request and the first look at the records."""
+        if office.tables.instructions.request is not None and not office.tables.records:
+            office.clock.now += timedelta(seconds=30)
+            office.book("09:30:10")
+        return await look(mode)
+
+    office.tables.load = open_once
+    assert await office.desk.close(office.request(None)) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0
+
+
+async def test_database_that_stumbles_does_not_end_the_wait(office: Office) -> None:
+    """Go on after a failed look, because the loop has the request already.
+
+    Given: A database that fails once while the operator waits, for a test and for its end.
+    When: The operator asks for both.
+    Then: Both commands say so and end with the right answer.
+    """
+    look, wait = office.tables.load, office.wait
+    fail_next: list[str] = []
+
+    async def stumble(mode: KeeperMode) -> dict[KeeperScope, list[KeeperRecord]]:
+        """Fail once whenever the test wants it."""
+        if fail_next:
+            raise TimeoutError(fail_next.pop())
+        return await look(mode)
+
+    async def wait_and_stumble(seconds: float) -> None:
+        """Let the loop work, and make the next look fail the first time."""
+        await wait(seconds)
+        if len(office.lines) < 2:
+            fail_next.append("look")
+
+    office.tables.load = stumble
+    desk = replace(office.desk, sleep=wait_and_stumble)
+    assert (await desk.start_test(office.request())).startswith("The test holds")
+    assert "The records can't be read (TimeoutError). Trying again." in office.lines
+    office.clock.now += timedelta(minutes=2)
+    office.lines.clear()
+    assert await desk.close(office.request(None)) == "The position is closed."
+    assert "The records can't be read (TimeoutError). Trying again." in office.lines
+
+
+async def test_failed_write_leaves_the_request_unknown(office: Office) -> None:
+    """Don't claim that nothing was asked for when the write has no answer.
+
+    Given: A database that doesn't confirm the request.
+    When: An operator asks for a test.
+    Then: The command says that nobody knows, and doesn't show the text of the error.
+    """
+    office.tables.failures.add("save_request")
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether the request is stored"):
+        await office.desk.start_test(office.request())
+
+
+async def test_strategy_that_opens_first_drops_the_test(office: Office) -> None:
+    """Tell the operator that the strategy was faster.
+
+    Given: A test that the loop hasn't seen yet.
+    When: The strategy's round is opened before it.
+    Then: The command says that the test is dropped.
+    """
+    office.is_alive = False
+    request = office.request()
+
+    async def strategy_opens(seconds: float) -> None:
+        """Open the strategy's round while the operator waits."""
+        office.clock.now += timedelta(seconds=seconds)
+        office.book("09:31")
+
+    desk = replace(office.desk, sleep=strategy_opens)
+    with pytest.raises(KeeperRequestError, match="the strategy opened a position first"):
+        await desk.start_test(request)
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [("dead loop", "the loop has not begun it"), ("no fill", "got the answer empty")],
+)
+async def test_test_without_a_position_is_no_success(
+    office: Office, problem: str, message: str
+) -> None:
+    """Say why a test holds nothing.
+
+    Given: A loop that stands still, or a Kraken that executes nothing.
+    When: An operator asks for a test.
+    Then: The command fails at the end of its patience and names the reason.
+    """
+    office.is_alive = problem != "dead loop"
+    if problem == "no fill":
+        office.kraken._execute = lambda record: Decimal(0)
+    with pytest.raises(KeeperRequestError, match=message):
+        await office.desk.start_test(office.request())
+
+
+async def test_unanswered_opening_order_is_named(office: Office) -> None:
+    """Don't call an order without an answer a success or a failure of Kraken.
+
+    Given: An opening order whose answer and fills are missing.
+    When: The operator waits for the test.
+    Then: The command says that there is no answer so far.
+    """
+    office.kraken.failures |= {"send", "read_fills"}
+    with pytest.raises(KeeperRequestError, match="got the answer none so far"):
+        await office.desk.start_test(office.request())
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("off", "the switch is off"),
+        ("halted", "the stop is set"),
+        ("no target", "the contract has no target"),
+        ("wrong target", "the target is wrong"),
+        ("open", "already has a position"),
+        ("loss", "the loss limit is reached"),
+        ("waiting test", "the loop still has the test of BTC-USD-PERP"),
+        ("waiting close", "the loop still has the request to close BTC-USD-PERP"),
+    ],
+)
+async def test_test_that_cannot_begin_is_refused_at_once(
+    office: Office, case: str, message: str
+) -> None:
+    """Refuse a test before anything is stored if the database already speaks against it.
+
+    Given: Settings, records or another request that forbid the test.
+    When: An operator asks for it.
+    Then: The command names the obstacle, and the stored request doesn't change.
+    """
+    before = office.tables.instructions
+    changed = {
+        "off": replace(before, switch="off"),
+        "halted": replace(before, obstacle="the stop is set"),
+        "no target": replace(before, targets=None),
+        "wrong target": replace(before, targets={ETH: {**TARGET, "value_usd": "nothing"}}),
+    }
+    office.tables.instructions = changed.get(case, before)
+    if case == "open":
+        office.book("09:10")
+    if case == "loss":
+        office.book("09:10", result=Decimal(-1400), instrument=BTC)
+    if case == "waiting test":
+        await office.tables.save_request(office.request(instrument=BTC))
+    if case == "waiting close":
+        office.book("09:10", instrument=BTC)
+        await office.tables.save_request(office.request(None, instrument=BTC))
+    stored = office.tables.instructions.request
+    with pytest.raises(KeeperRequestError, match=f"Nothing was asked for: .*{message}"):
+        await office.desk.start_test(office.request())
+    assert office.tables.instructions.request == stored
+
+
+@pytest.mark.parametrize("past", ["late", "begun", "closed", "wrong"])
+async def test_finished_or_unreadable_request_does_not_block(office: Office, past: str) -> None:
+    """Take a new test when nothing is left of the last request.
+
+    Given: A request that is too old, done, or not valid.
+    When: An operator asks for a test.
+    Then: The test begins.
+    """
+    if past == "wrong":
+        office.tables.instructions = replace(office.tables.instructions, request={"mode": "x"})
+    else:
+        side = None if past == "closed" else BUY
+        await office.tables.save_request(office.request(side, instrument=BTC))
+    if past == "late":
+        office.clock.now += timedelta(minutes=5)
+    if past == "begun":
+        office.book("09:31", result=Decimal(0), instrument=BTC)
+    answer = await office.desk.start_test(office.request())
+    assert answer.startswith("The test holds")
+
+
+async def test_closing_names_the_request_that_it_replaces(office: Office) -> None:
+    """Warn the operator, because the loop knows only the last request.
+
+    Given: A request to close BTC that the loop hasn't finished.
+    When: An operator asks for no position in ETH.
+    Then: The command says which request it replaces.
+    """
+    office.book("09:10", instrument=BTC)
+    await office.tables.save_request(office.request(None, instrument=BTC))
+    assert await office.desk.close(office.request(None)) == "Nothing was open."
+    assert office.lines == [
+        "This replaces the request to close BTC-USD-PERP (live), which the loop has not finished."
+    ]
+
+
+async def test_status_describes_settings_and_records(office: Office) -> None:
+    """Show everything that the database knows.
+
+    Given: A round that is over in one contract, an open one in the other, and a wrong target.
+    When: The status is read.
+    Then: It has the switch, both targets, the request, the open round and the result.
+    """
+    office.book("09:10")
+    office.book("09:12", result=Decimal(100), instrument=BTC)
+    targets = {ETH: TARGET, BTC: {"strategy_name": "example"}}
+    office.tables.instructions = replace(
+        office.tables.instructions, targets=targets, obstacle="the stop is set"
+    )
+    shown = describe(await office.desk.read(), office.clock())
+    assert (shown["switch"], shown["live_obstacle"]) == ("on", "the stop is set")
+    assert shown["last_request"] is None
+    described = shown["targets"]
+    assert isinstance(described, dict)
+    eth, btc = described[ETH], described[BTC]
+    assert isinstance(eth, dict) and isinstance(btc, dict)
+    assert (eth["strategy_name"], eth["value_usd"], eth["close_at"]) == (
+        "example",
+        "25",
+        "15:00:00",
+    )
+    assert "Field required" in str(btc["error"])
+    assert shown["contracts"] == [
+        {
+            "wallet_public_id": WALLET,
+            "mode": "live",
+            "instrument": ETH,
+            "open": [
+                {
+                    "round_number": 0,
+                    "is_test": False,
+                    "side": "buy",
+                    "held": "0.015",
+                    "possible": "0.015",
+                    "sent_at": at("09:10").isoformat(),
+                    "ends_at": at("15:00").isoformat(),
+                    "is_overdue": False,
+                    "closing_orders": 0,
+                }
+            ],
+            "rounds": 1,
+            "result_usd": "0",
+        },
+        {
+            "wallet_public_id": WALLET,
+            "mode": "live",
+            "instrument": BTC,
+            "open": [],
+            "rounds": 1,
+            "result_usd": str((Decimal(3200) + 100) * LOT * Decimal("-0.0005") + 100 * LOT),
+        },
+    ]
+    office.tables.instructions = replace(office.tables.instructions, targets=None)
+    assert describe(await office.desk.read(), office.clock())["targets"] == {BTC: None, ETH: None}

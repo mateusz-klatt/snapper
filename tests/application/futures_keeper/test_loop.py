@@ -900,7 +900,10 @@ async def test_request_to_close_ends_the_round(world: _World) -> None:
     )
     notes = await world.passes("09:31", "09:32", "09:32:15", "09:33")
     assert notes[0] == "operator asked for no position"
-    assert notes[-1] == "the opening order of this round has already been sent"
+    assert notes[-1] == "no position is wanted"
+    world.tables.signal = KeeperWish(BUY, at("09:33"), "a newer signal")
+    notes = await world.passes("09:34")
+    assert notes == ["the opening order of this round has already been sent"]
     assert world.kraken.sizes[ETH] == 0
 
 

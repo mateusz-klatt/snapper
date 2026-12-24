@@ -38,6 +38,8 @@ from snapper.data.repository_types import TradeCommandRow
 
 PublishFn = Callable[[TradeCommandRow], Awaitable[None]]
 ExpireFn = Callable[[TradeCommandRow], Awaitable[None]]
+RefusalFn = Callable[[TradeCommandRow], str | None]
+"""Says in plain words why commands of this scope are refused now, or None."""
 _OrderKey = tuple[datetime, str]
 _ShardOrders = dict[str, frozenset[_OrderKey]]
 
@@ -354,6 +356,24 @@ class OutboxDispatcher:
         self._retry: dict[str, _CommandRetryState] = {}
         self._tick_blocked_shards: _ShardOrders = {}
         self._scan_sweep: _ScanSweep | None = None
+        self._refusal_fn: RefusalFn | None = None
+
+    def explain_refusals_with(self, refusal_fn: RefusalFn) -> None:
+        """Name the cause of a refusal in the stored error of a command.
+
+        The cause is read at the moment of the failure or expiry. A command that
+        waited behind a refused one expires without a publish of its own, so its
+        cause can't come from an exception.
+
+        Args:
+            refusal_fn: Returns the current cause for a command, or None.
+        """
+        self._refusal_fn = refusal_fn
+
+    def _with_cause(self, error: str, cmd: TradeCommandRow) -> str:
+        """Append why the command is refused, and keep the start that readers match."""
+        cause = None if self._refusal_fn is None else self._refusal_fn(cmd)
+        return error if cause is None else f"{error}: {cause}"
 
     def notify(self) -> None:
         """Signal the dispatcher that a new command was written.
@@ -964,7 +984,9 @@ class OutboxDispatcher:
                 session_id=cmd["session_id"],
                 sequence_id=cmd["sequence_id"],
                 terminal_at=now,
-                last_error=f"expired by outbox dispatch TTL (age {age_s:.1f}s > {ttl:.1f}s)",
+                last_error=self._with_cause(
+                    f"expired by outbox dispatch TTL (age {age_s:.1f}s > {ttl:.1f}s)", cmd
+                ),
             )
         except Exception:
             self._record_retry_failure(
@@ -1136,7 +1158,7 @@ class OutboxDispatcher:
                     session_id=cmd["session_id"],
                     sequence_id=cmd["sequence_id"],
                     attempt_count=cmd["attempt_count"] + 1,
-                    last_error="dispatch failed",
+                    last_error=self._with_cause("dispatch failed", cmd),
                 )
             except Exception:
                 logger.exception(

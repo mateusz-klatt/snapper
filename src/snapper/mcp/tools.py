@@ -42,6 +42,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 from typing import Any
+from typing import Literal
 from typing import cast
 from uuid import uuid7
 
@@ -52,6 +53,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
 from mcp.types import ToolAnnotations
+from pydantic import BaseModel
+from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -76,6 +79,7 @@ from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.execution_modifiers import ModifierRefusal
 from snapper.application.trade.execution_modifiers import inert_flags
@@ -102,6 +106,7 @@ from snapper.core.order_numbers import OrderLeverage
 from snapper.core.order_numbers import PositiveOrderNumber
 from snapper.core.types import TERMINAL_AI_REVIEW_STATUSES
 from snapper.core.types import AiReviewDecisionEnum
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import OrderStatusEnum
@@ -134,6 +139,7 @@ from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
 from snapper.mcp.pending_work import serialize_pending_research_round
+from snapper.mcp.tool_catalog import is_mcp_tool_visible
 from snapper.mcp.wallet_overview import register_wallet_overview_tool
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -152,6 +158,8 @@ advance ``tracker.next_sequence(_MCP_TOOL_STREAM)``.
 _PLAN_INSERT_FAILED_DETAIL = "Failed to create order"
 _ORDER_STATUS_VALUES: frozenset[str] = frozenset(member.value for member in OrderStatusEnum)
 _MANUAL_ORDER_EVALUATOR = ManualOnceEvaluator()
+
+_PREVIEW_TOOL = "preview_order"
 _REVIEW_AFTERMATH_NOT_FOUND_MESSAGE = (
     "No terminal review with that id was found in the caller's scope."
 )
@@ -182,6 +190,29 @@ class _ManualOrderInput:
     leverage: int | None
     post_only: bool
     reduce_only: bool
+
+
+class PaperOrderPreview(BaseModel):
+    """Order that ``preview_order`` checks, with the fields of ``submit_manual_order``."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    exchange: str = Field(description="Only 'paper'. Live orders can't be previewed yet.")
+    instrument: str = Field(description="Native symbol of the instrument.")
+    instrument_public_id: str = Field(description="Its ID, from get_order_instrument.")
+    side: Literal["buy", "sell"]
+    order_type: str = Field(description="market, limit, stop or stop_limit.")
+    quantity: PositiveOrderNumber = Field(description="Size in units of the instrument.")
+    wallet_public_id: str = Field(description="Paper wallet the order would use.")
+    price: PositiveOrderNumber | None = Field(
+        None, description="Limit price, for limit and stop_limit only."
+    )
+    stop_price: PositiveOrderNumber | None = Field(
+        None, description="Trigger price, for stop and stop_limit only."
+    )
+    leverage: OrderLeverage | None = Field(None, description="Leverage, if any.")
+    post_only: bool = Field(False, description="Ask for a maker order. Paper ignores it.")
+    reduce_only: bool = Field(False, description="Ask for a closing order. Paper ignores it.")
 
 
 @dataclass(frozen=True)
@@ -813,42 +844,22 @@ async def _resolve_manual_order_route(
     return wallet_public_id, execution_exchange
 
 
-async def _prepare_manual_order(
-    *,
-    repository_getter: Callable[[], Repository | None],
-    caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
-    claims_getter: Callable[[], TokenClaims],
-    order: _ManualOrderInput,
-    tracker: SequenceTracker,
-) -> _PreparedManualOrder | CallToolResult:
-    """Validate access and precompute immutable rows for manual-order dispatch.
+@dataclass(frozen=True)
+class _CheckedManualOrder:
+    """Route and identity of a manual order that passed every check before the caps."""
 
-    MCP manual orders derive mode from the requested venue because the
-    public tool intentionally exposes no mode parameter.
+    mode: ExecutionModeEnum
+    wallet_public_id: str
+    execution_exchange: str
+    instrument_public_id: str
 
-    Optional execution modifiers land exactly where the REST
-    create-order route puts them, so neither surface invents a
-    persistence shape the other cannot read:
 
-        - ``leverage`` is written into the plan params only when
-          supplied (REST does the same) and onto the command row
-          unconditionally, because ``trade_commands.leverage`` is a
-          real nullable column.
-        - ``post_only`` is written onto the command row as well, and
-          the executor forwards it to the venue: Kraken spot sends
-          ``postOnly`` over ccxt and ``oflags=post`` natively, Kraken
-          futures converts the order type ``lmt`` to ``post``.
-        - ``reduce_only`` is a command column only; REST never writes
-          it into plan params despite the ``manual_once`` docstring
-          listing it, and mirroring REST beats mirroring that
-          docstring.
+def _validate_manual_order_terms(order: _ManualOrderInput) -> None:
+    """Check type, side, size and prices with the rule of the plan evaluator.
 
-    Both optional plan-params keys are omitted when the caller leaves
-    the parameter at its default, so a call that passes none of the
-    three produces byte-identical plan params to the pre-parity tool.
+    Raises:
+        ValueError: When the terms do not make up a valid manual order.
     """
-    claims = claims_getter()
-    _require_permission(claims, Permission.CREATE_ORDERS)
     _MANUAL_ORDER_EVALUATOR.validate_params(
         {
             "order_type": order.order_type,
@@ -859,12 +870,28 @@ async def _prepare_manual_order(
             "stop_price": order.stop_price,
         }
     )
-    validate_idempotency_key(order.idempotency_key)
-    repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
-    created_at = datetime.now(UTC)
-    manual_order_mode = derive_manual_execution_mode(order.exchange)
+
+
+async def _check_manual_order(
+    repo: Repository, claims: TokenClaims, order: _ManualOrderInput, created_at: datetime
+) -> _CheckedManualOrder | CallToolResult:
+    """Run every check of a manual order between its terms and the caps, without a write.
+
+    ``submit_manual_order`` and ``preview_order`` share it, so that a preview
+    can't accept what a real order would refuse here.
+
+    Args:
+        repo: Repository of the call.
+        claims: Claims of the authenticated caller.
+        order: Order with valid terms.
+        created_at: Time at which wallet, venue and instrument are resolved.
+
+    Returns:
+        The resolved order, or the envelope of the first refusal.
+    """
+    mode = derive_manual_execution_mode(order.exchange)
     ensure_operator_in_claims(claims, order.operator_public_id)
-    route = await _resolve_manual_order_route(repo, claims, order, manual_order_mode, created_at)
+    route = await _resolve_manual_order_route(repo, claims, order, mode, created_at)
     if isinstance(route, CallToolResult):
         return route
     wallet_public_id, execution_exchange = route
@@ -905,13 +932,91 @@ async def _prepare_manual_order(
     )
     if refusal is not None:
         return _manual_order_modifier_refusal_result(refusal)
+    return _CheckedManualOrder(
+        mode=mode,
+        wallet_public_id=wallet_public_id,
+        execution_exchange=execution_exchange,
+        instrument_public_id=resolved_instrument_public_id,
+    )
+
+
+def _manual_order_submission(
+    claims: TokenClaims, order: _ManualOrderInput, checked: _CheckedManualOrder
+) -> TradeCommandSubmission:
+    """Describe a checked manual order the way the caps enforcer needs it."""
+    return TradeCommandSubmission(
+        user_public_id=claims.user_public_id,
+        operator_public_id=order.operator_public_id or claims.primary_operator_public_id,
+        wallet_public_id=checked.wallet_public_id,
+        instrument_public_id=order.instrument_public_id,
+        command_type="create",
+        side=order.side,
+        order_type=order.order_type,
+        quantity=Decimal(str(order.quantity)),
+        price=Decimal(str(order.price)) if order.price is not None else None,
+        source_surface=_MCP_SOURCE_SURFACE,
+        idempotency_key=order.idempotency_key,
+        execution_exchange=checked.execution_exchange,
+        round_to_lot=True,
+        leverage=order.leverage,
+        reduce_only=order.reduce_only,
+        ai_review_public_id=order.ai_review_public_id,
+    )
+
+
+async def _prepare_manual_order(
+    *,
+    repository_getter: Callable[[], Repository | None],
+    caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
+    claims_getter: Callable[[], TokenClaims],
+    order: _ManualOrderInput,
+    tracker: SequenceTracker,
+) -> _PreparedManualOrder | CallToolResult:
+    """Validate access and precompute immutable rows for manual-order dispatch.
+
+    MCP manual orders derive mode from the requested venue because the
+    public tool intentionally exposes no mode parameter.
+
+    Optional execution modifiers land exactly where the REST
+    create-order route puts them, so neither surface invents a
+    persistence shape the other cannot read:
+
+        - ``leverage`` is written into the plan params only when
+          supplied (REST does the same) and onto the command row
+          unconditionally, because ``trade_commands.leverage`` is a
+          real nullable column.
+        - ``post_only`` is written onto the command row as well, and
+          the executor forwards it to the venue: Kraken spot sends
+          ``postOnly`` over ccxt and ``oflags=post`` natively, Kraken
+          futures converts the order type ``lmt`` to ``post``.
+        - ``reduce_only`` is a command column only; REST never writes
+          it into plan params despite the ``manual_once`` docstring
+          listing it, and mirroring REST beats mirroring that
+          docstring.
+
+    Both optional plan-params keys are omitted when the caller leaves
+    the parameter at its default, so a call that passes none of the
+    three produces byte-identical plan params to the pre-parity tool.
+    """
+    claims = claims_getter()
+    _require_permission(claims, Permission.CREATE_ORDERS)
+    _validate_manual_order_terms(order)
+    validate_idempotency_key(order.idempotency_key)
+    repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
+    created_at = datetime.now(UTC)
+    checked = await _check_manual_order(repo, claims, order, created_at)
+    if isinstance(checked, CallToolResult):
+        return checked
+    manual_order_mode = checked.mode
+    wallet_public_id = checked.wallet_public_id
+    execution_exchange = checked.execution_exchange
     if order.ai_review_public_id is not None:
         await validate_ai_review_citation(
             repo,
             ai_review_public_id=order.ai_review_public_id,
             expected_user_public_id=claims.user_public_id or claims.username,
             expected_wallet_public_id=wallet_public_id,
-            expected_instrument_public_id=resolved_instrument_public_id,
+            expected_instrument_public_id=checked.instrument_public_id,
         )
     bus_time = dt.datetime.now(dt.UTC)
     shard_key = compute_shard_key(
@@ -924,24 +1029,7 @@ async def _prepare_manual_order(
     client_order_id = str(uuid7())
     resolved_operator_public_id = order.operator_public_id or claims.primary_operator_public_id
     user_public_id = claims.user_public_id or claims.username
-    submission = TradeCommandSubmission(
-        user_public_id=claims.user_public_id,
-        operator_public_id=resolved_operator_public_id,
-        wallet_public_id=wallet_public_id,
-        instrument_public_id=order.instrument_public_id,
-        command_type="create",
-        side=order.side,
-        order_type=order.order_type,
-        quantity=Decimal(str(order.quantity)),
-        price=Decimal(str(order.price)) if order.price is not None else None,
-        source_surface=_MCP_SOURCE_SURFACE,
-        idempotency_key=order.idempotency_key,
-        execution_exchange=execution_exchange,
-        round_to_lot=True,
-        leverage=order.leverage,
-        reduce_only=order.reduce_only,
-        ai_review_public_id=order.ai_review_public_id,
-    )
+    submission = _manual_order_submission(claims, order, checked)
     plan_row: ExecutionPlanInsertRow = {
         "plan_type": "manual_once",
         "created_by_user_id": user_public_id,
@@ -1645,6 +1733,8 @@ async def _get_order_status_tool(
                     "plan_public_id": command_row["plan_public_id"],
                     "wallet_public_id": command_row["wallet_public_id"],
                     "status": "pending_dispatch",
+                    "command_status": command_row["status"],
+                    "last_error": command_row["last_error"],
                     "execution_history": [],
                 }
             ),
@@ -2149,7 +2239,7 @@ def _anticipated[**ParamsT, ResultT](
         """
         try:
             return await fn(*args, **kwargs)
-        except (ToolError, MCPError):
+        except ToolError, MCPError:
             raise
         except _ANTICIPATED_REJECTIONS as exc:
             raise ToolError(str(exc)) from exc
@@ -2238,6 +2328,193 @@ def _register_pending_work_tools(
         )
 
 
+def _preview_result(
+    order: _ManualOrderInput, checked: _CheckedManualOrder, outcome: Guard | CapsViolationError
+) -> CallToolResult:
+    """Describe what the caps said about a checked paper order."""
+    refused = isinstance(outcome, CapsViolationError)
+    refusal: JsonObject | None = None
+    if isinstance(outcome, CapsViolationError):
+        refusal = {
+            "code": outcome.cap_type,
+            "attempted": outcome.attempted,
+            "limit": outcome.limit,
+            "detail": outcome.detail,
+        }
+    return to_call_tool_result(
+        success=True,
+        error_code=None,
+        message=(
+            "A limit would refuse this order. Nothing was sent or stored."
+            if refused
+            else "This order would be accepted now. Nothing was sent, stored or reserved."
+        ),
+        details=sanitize_output(
+            {
+                "would_be_accepted": not refused,
+                "refusal": refusal,
+                "checked_at": datetime.now(UTC).isoformat(),
+                "wallet_public_id": checked.wallet_public_id,
+                "exchange": checked.execution_exchange,
+                "instrument": order.instrument,
+                "instrument_public_id": checked.instrument_public_id,
+                "side": order.side,
+                "order_type": order.order_type,
+                "quantity": order.quantity,
+                "price": order.price,
+                "stop_price": order.stop_price,
+                "leverage": order.leverage,
+                "value_usd": (
+                    None
+                    if isinstance(outcome, CapsViolationError)
+                    else outcome.submitted_notional_usd
+                ),
+                "ignored_flags": list(_inert_manual_order_flags(order, checked.execution_exchange)),
+            }
+        ),
+    )
+
+
+async def _preview_paper_order(
+    repo: Repository, enforcer: TradingCapsEnforcer, claims: TokenClaims, order: _ManualOrderInput
+) -> CallToolResult:
+    """Check a paper order like a real one, up to the point where it would be stored.
+
+    The guard of the caps only reads for a paper order without an AI review. It
+    is entered and left again, and no plan or command is written in between.
+
+    Args:
+        repo: Repository of the call.
+        enforcer: Enforcer that also guards real orders.
+        claims: Claims of the authenticated caller, whose limits apply.
+        order: Order to check.
+
+    Returns:
+        The verdict, or the envelope of the first refusal before the caps.
+    """
+    _, scope_refusal = await _resolve_wallet_ids_or_envelope(
+        claims=claims,
+        repo=repo,
+        wallet_public_id=order.wallet_public_id,
+        error_code="wallet_not_found",
+        message="No wallet found for this ID.",
+    )
+    if scope_refusal is not None:
+        return scope_refusal
+    if order.exchange != ExchangeEnum.PAPER:
+        return to_call_tool_result(
+            success=False,
+            error_code="live_preview_unavailable",
+            message="The preview works for the exchange 'paper' only.",
+            details=sanitize_output({"exchange": order.exchange}),
+        )
+    try:
+        _validate_manual_order_terms(order)
+    except ValueError as exc:
+        return _invalid_argument_result(str(exc), {})
+    checked = await _check_manual_order(repo, claims, order, datetime.now(UTC))
+    if isinstance(checked, CallToolResult):
+        return checked
+    try:
+        async with enforcer.guard(_manual_order_submission(claims, order, checked)) as guard:
+            return _preview_result(order, checked, guard)
+    except CapsViolationError as exc:
+        return _preview_result(order, checked, exc)
+
+
+def _register_order_preview_tool(
+    mcp_server: MCPServer,
+    *,
+    repository_getter: Callable[[], Repository | None],
+    caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
+    claims_getter: Callable[[], TokenClaims],
+) -> None:
+    """Register the read-only preview of an order.
+
+    Args:
+        mcp_server: Server that gets the tool.
+        repository_getter: Returns the repository, or ``None`` before startup.
+        caps_enforcer_getter: Returns the enforcer, or ``None`` before startup.
+        claims_getter: Returns the claims of the authenticated caller.
+    """
+
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+        )
+    )
+    @_anticipated
+    async def preview_order(order: PaperOrderPreview) -> CallToolResult:
+        """Check whether a paper order would be accepted now. It sends and stores nothing.
+
+        The order goes through the same checks as a real one: instrument, wallet,
+        size, price and the limits of this login. The answer counts for this moment
+        only. Nothing is reserved, and the same order can be refused later.
+
+        Args:
+            order: The order to check.
+
+        Returns:
+            Envelope with these ``details``: ``would_be_accepted``, ``refusal``
+            with the limit that refuses the order, the order as it was checked,
+            ``value_usd`` (``null`` when there is no price), ``ignored_flags`` and
+            ``checked_at``. An order that fails before the limits, for example
+            for an unknown instrument, returns an error with the code of a real
+            order. An unknown wallet and one that this login may not see both
+            return ``wallet_not_found``.
+        """
+        claims = claims_getter()
+        if not is_mcp_tool_visible(_PREVIEW_TOOL, claims):
+            raise PermissionError(f"This login may not use {_PREVIEW_TOOL}.")
+        repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
+        checked_input = _ManualOrderInput(
+            **order.model_dump(),
+            idempotency_key="",
+            operator_public_id=None,
+            ai_review_public_id=None,
+        )
+        return await _preview_paper_order(repo, enforcer, claims, checked_input)
+
+
+def _register_read_only_tools(
+    mcp_server: MCPServer,
+    *,
+    repository_getter: Callable[[], Repository | None],
+    caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
+    claims_getter: Callable[[], TokenClaims],
+) -> None:
+    """Register the tools of other modules that only read, and the order preview.
+
+    Args:
+        mcp_server: Server that gets the tools.
+        repository_getter: Returns the repository, or ``None`` before startup.
+        caps_enforcer_getter: Returns the enforcer, or ``None`` before startup.
+        claims_getter: Returns the claims of the authenticated caller.
+    """
+    register_order_instrument_tools(mcp_server, repository_getter, claims_getter)
+    register_market_data_health_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
+    register_history_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
+    register_wallet_overview_tool(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+    )
+    _register_order_preview_tool(
+        mcp_server,
+        repository_getter=repository_getter,
+        caps_enforcer_getter=caps_enforcer_getter,
+        claims_getter=claims_getter,
+    )
+
+
 def register_mcp_tools(
     mcp_server: MCPServer,
     *,
@@ -2273,20 +2550,10 @@ def register_mcp_tools(
             prevent cross-call collisions.
     """
     _tracker_getter: Callable[[], SequenceTracker | None] = tracker_getter or (lambda: None)
-    register_order_instrument_tools(mcp_server, repository_getter, claims_getter)
-    register_market_data_health_tools(
+    _register_read_only_tools(
         mcp_server,
         repository_getter=repository_getter,
-        claims_getter=claims_getter,
-    )
-    register_history_tools(
-        mcp_server,
-        repository_getter=repository_getter,
-        claims_getter=claims_getter,
-    )
-    register_wallet_overview_tool(
-        mcp_server,
-        repository_getter=repository_getter,
+        caps_enforcer_getter=caps_enforcer_getter,
         claims_getter=claims_getter,
     )
 
@@ -2647,7 +2914,9 @@ def register_mcp_tools(
             command exists but the exchange has not ACK'd a row yet,
             the envelope returns ``status="pending_dispatch"`` with
             ``plan_public_id`` populated from the trade-command row
-            (synthetic placeholder). When the command itself is
+            (synthetic placeholder). ``command_status`` and
+            ``last_error`` then say whether the command still waits,
+            has expired or is refused, and why. When the command itself is
             unknown OR not in the caller's wallet scope, returns
             ``error_code="order_not_found"`` (anti-enumeration).
         """

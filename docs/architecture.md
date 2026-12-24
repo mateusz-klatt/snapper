@@ -1100,7 +1100,9 @@ Five order-safety layers sit on the dispatch path:
   command to terminal `EXPIRED` instead of publishing it (cancels and
   replaces are exempt), and the engine releases its in-flight intent
   via a synthetic expired event — an outage backlog cannot fire MARKET
-  orders priced off old signals. The executor-side stale check is
+  orders priced off old signals. While the trader refuses orders until a
+  restart, `last_error` of the command names that cause after
+  `dispatch failed` or the expiry text. The executor-side stale check is
   venue-truth-backed: a found order is adopted, an unverifiable venue
   drops the frame silently (recon resolves it), and only venue-verified
   absence rejects. For a live Kraken order the wallet's send claim answers
@@ -1128,6 +1130,14 @@ Five order-safety layers sit on the dispatch path:
   A reduce-only futures order has no deadline, because a wrong clock must not
   keep a position open. It doesn't wait either, because a second one can't open
   a position.
+  Only an error that Kraken itself wrote counts as an answer. An unknown HTTP
+  status, a broken connection and a success without an order ID count as a lost
+  answer. The engine hears `unknown` with the reason `venue_lookup_running`
+  before the first lookup, so its guard can't time out meanwhile. That event
+  alerts nobody. If the executor dies during the lookups, the reconciliation of
+  the next one settles the order or alerts. An old command that comes again after a restart may have been sent
+  until the dispatch TTL ended. For 75 seconds from then on one absence doesn't
+  reject it. It stays dispatched, and the reconciliation decides.
   Kraken Futures lists an order only until five seconds after its end, so the
   lookup reads the newest 100 fills of the account as well. It fails when that
   list is full and doesn't reach back to the order.

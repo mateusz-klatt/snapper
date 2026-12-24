@@ -22,6 +22,7 @@ from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.live_order_risk import LIVE_TRADING_MODES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
+from snapper.core.types import OrderEventType
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import SQLAlchemyRepository
@@ -1058,6 +1059,11 @@ _LATER_FILLS = OrderFillSummary(vwap=97.0, covered_qty=0.8, fee_total=0.6, fee_c
 """Fills that cover more than a snapshot of 0.5, as if the order had filled further meanwhile."""
 
 
+def published_statuses(executor: Any) -> list[OrderEventType]:
+    """Return the order statuses that the executor published."""
+    return [call.args[1] for call in executor._publish_order_status.await_args_list]
+
+
 def _make_sweep_executor() -> Any:
     """Build an executor wired for Phase E sweep tests."""
     ex = _make_executor()
@@ -1360,7 +1366,7 @@ class TestDispatchedVerification:
 
         Given: a command older than an hour verified absent twice,
         When: the verification sweep runs,
-        Then: no publish and no terminal event — operator escalation only.
+        Then: no terminal event, only an ``unknown`` that alerts the operator.
         """
         ex = _make_sweep_executor()
         old_cmd = _submit_command()
@@ -1370,7 +1376,7 @@ class TestDispatchedVerification:
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
         ex._dispatched_absence_counts["cid-1"] = 1
         await ex._verify_unresolved_dispatched(set())
-        ex._publish_order_status.assert_not_awaited()
+        assert published_statuses(ex) == ["unknown"]
         ex._record_venue_event.assert_not_awaited()
 
         ex.repository.require_consistent_trade_command_material.assert_awaited_once_with(
@@ -1403,11 +1409,11 @@ class TestDispatchedVerification:
 
     @pytest.mark.asyncio
     async def test_unsupported_venue_logs_once_and_skips(self) -> None:
-        """A venue without client-id lookup disables the sweep quietly.
+        """A venue without client-id lookup can't settle the order.
 
         Given: find_order_by_client_id raising NotImplementedError,
         When: the verification sweep runs twice,
-        Then: nothing publishes and the one-time flag is set.
+        Then: one ``unknown`` alerts the operator and the one-time flag is set.
         """
         ex = _make_sweep_executor()
         ex.repository.get_unresolved_dispatched_commands = AsyncMock(return_value=[_make_cmd_row()])
@@ -1415,7 +1421,38 @@ class TestDispatchedVerification:
         await ex._verify_unresolved_dispatched(set())
         await ex._verify_unresolved_dispatched(set())
         assert ex._verify_unsupported_logged is True
-        ex._publish_order_status.assert_not_awaited()
+        assert published_statuses(ex) == ["unknown"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("sent", "age_s", "alerts"),
+        [([True], 200.0, 1), ([False, True], 200.0, 2), ([], 90000.0, 0)],
+        ids=["once", "repeated-until-sent", "too-old"],
+    )
+    async def test_unsettled_order_alerts_once(
+        self, sent: list[bool], age_s: float, alerts: int
+    ) -> None:
+        """An order whose lookups fail alerts once, unless it is older than a day.
+
+        Given: An unresolved command and a venue that can't be reached.
+        When: Three sweeps run, and the command then leaves the work queue.
+        Then: One ``unknown`` is sent, repeated only if the send failed, and none for an
+            old command. Nothing is remembered for a command that is settled.
+        """
+        ex = _make_sweep_executor()
+        command = _make_cmd_row()
+        command["created_at"] = datetime.now(UTC) - timedelta(seconds=age_s)
+        ex.repository.get_unresolved_dispatched_commands = AsyncMock(
+            side_effect=[[command], [command], [command], []]
+        )
+        ex.exchange_client.find_order_by_client_id = AsyncMock(side_effect=RuntimeError("down"))
+        ex._publish_order_status = AsyncMock(side_effect=sent)
+        for _ in range(3):
+            await ex._verify_unresolved_dispatched(set())
+        assert published_statuses(ex) == ["unknown"] * alerts
+        assert all(not call.kwargs for call in ex._publish_order_status.await_args_list)
+        await ex._verify_unresolved_dispatched(set())
+        assert ex._dispatched_unknown_published == set()
 
     @pytest.mark.asyncio
     async def test_lookup_error_leaves_counter_untouched(self) -> None:
@@ -1844,7 +1881,7 @@ class TestUnaddressableSnapshotRefusal:
         When: the per-command verification runs,
         Then: nothing adopts and no durable orders row is written, but
             the absence counter still CLEARS — the venue answered, so
-            the command is not absent — and nothing publishes, because
+            the command is not absent — and only ``unknown`` publishes, because
             an unreadable answer is not grounds to reject a live order.
             The command keeps no resolving venue event, so the next
             sweep asks again.
@@ -1859,7 +1896,7 @@ class TestUnaddressableSnapshotRefusal:
         assert "cid-1" not in ex.pending_orders
         assert "cid-1" not in ex._dispatched_absence_counts
         ex.exchange_client._log_order_to_db.assert_not_awaited()
-        ex._publish_order_status.assert_not_awaited()
+        assert published_statuses(ex) == ["unknown"]
         ex._record_venue_event.assert_not_awaited()
 
 
@@ -1873,8 +1910,8 @@ class TestSweepTtlGating:
         Given: trade_command_dispatch_ttl_s = 0 (frames never expire) and
             a command verified absent for the second time,
         When: the verification sweep runs,
-        Then: WARN-only — no publish, no terminal event (a late frame
-            could still legally arrive and submit).
+        Then: an ``unknown`` alerts the operator, no terminal event (a late
+            frame could still legally arrive and submit).
         """
         ex = _make_sweep_executor()
         ex.settings.trade_command_dispatch_ttl_s = 0.0
@@ -1884,7 +1921,7 @@ class TestSweepTtlGating:
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
         ex._dispatched_absence_counts["cid-1"] = 1
         await ex._verify_unresolved_dispatched(set())
-        ex._publish_order_status.assert_not_awaited()
+        assert published_statuses(ex) == ["unknown"]
         ex._record_venue_event.assert_not_awaited()
 
         ex.repository.require_consistent_trade_command_material.assert_awaited_once_with(

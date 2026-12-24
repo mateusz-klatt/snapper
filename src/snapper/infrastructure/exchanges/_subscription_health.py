@@ -12,6 +12,7 @@ import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import datetime
 from math import ceil
 from math import log
 from typing import Final
@@ -40,6 +41,19 @@ _CADENCE_WINDOW_MASK: Final = (1 << _CADENCE_WINDOW_MINUTES) - 1
 
 _FAST_DARK_MIN_ACTIVE_MINUTES: Final = 48
 """Minutes of the window a stream must have delivered in to be recovered early."""
+
+
+@dataclass(frozen=True, slots=True)
+class VenueAnswer:
+    """The venue's ACK of a subscription.
+
+    Attributes:
+        sent_at: When the venue sent it, by the venue's clock.
+        received_at: Monotonic time at which it arrived here.
+    """
+
+    sent_at: datetime
+    received_at: float
 
 
 @dataclass(slots=True)
@@ -139,6 +153,9 @@ class _SymbolEntry:
             ``confirmed_at`` it is not moved by a repeated ACK of a stream that
             is already live, so it marks where the current unbroken stretch of
             evidence begins.
+        answer: The newest ACK of the current live stretch, or ``None`` if the
+            stretch began with a data frame or the venue named no time. It means
+            nothing while the stream is not live.
         active_minute_mask: Bit ``k`` is set when data arrived in the
             minute ``k`` minutes before ``active_minute``, over the last
             :data:`_CADENCE_WINDOW_MINUTES` minutes. It shows how many recent
@@ -166,6 +183,7 @@ class _SymbolEntry:
     ever_confirmed: bool = False
     awaiting_replay: bool = False
     live_since: float | None = None
+    answer: VenueAnswer | None = None
     active_minute_mask: int = 0
     active_minute: int | None = None
 
@@ -449,6 +467,19 @@ class SubscriptionHealthTracker:
             return None
         return entry.live_since
 
+    def live_answer(self, channel: str, symbol: str) -> VenueAnswer | None:
+        """Return the venue's own word on since when a live stream has been live.
+
+        Args:
+            channel: Tracker channel key.
+            symbol: Wire-format symbol.
+
+        Returns:
+            The newest ACK of the live stretch, or None without a live stream or a timed ACK.
+        """
+        entry = self._entries.get((channel, symbol))
+        return entry.answer if entry is not None and entry.is_live() else None
+
     def await_replay(self, channel: str, symbols: Iterable[str]) -> int:
         """Stop treating a channel's confirmed subscriptions as live after a connection loss.
 
@@ -487,6 +518,7 @@ class SubscriptionHealthTracker:
         symbol: str,
         *,
         dark_recovery_enabled: bool = True,
+        venue_time: datetime | None = None,
     ) -> None:
         """Mark a subscription as confirmed by ACK.
 
@@ -510,6 +542,7 @@ class SubscriptionHealthTracker:
             dark_recovery_enabled: False for wildcard-seeded entries (the
                 Spot wildcard ticker universe) that have no per-symbol
                 subscription to re-issue, so dark auto-recovery skips them.
+            venue_time: When the venue sent the ACK, by its own clock, if it said so.
 
         Returns:
             None.
@@ -519,6 +552,7 @@ class SubscriptionHealthTracker:
         """
         key = self._validate_key(channel, symbol)
         now = time.monotonic()
+        answer = None if venue_time is None else VenueAnswer(venue_time, now)
         entry = self._entries.get(key)
         if entry is None:
             self._entries[key] = _SymbolEntry(
@@ -530,6 +564,7 @@ class SubscriptionHealthTracker:
                 dark_recovery_enabled=dark_recovery_enabled,
                 ever_confirmed=True,
                 live_since=time.time(),
+                answer=answer,
             )
             return
         if entry.quarantined:
@@ -537,6 +572,8 @@ class SubscriptionHealthTracker:
             return
         if not entry.is_live():
             entry.live_since = time.time()
+            entry.answer = None
+        entry.answer = answer or entry.answer
         entry.status = "confirmed"
         entry.confirmed_at = now
         entry.awaiting_replay = False
@@ -641,6 +678,7 @@ class SubscriptionHealthTracker:
             return
         if not entry.is_live():
             entry.live_since = time.time()
+            entry.answer = None
         minute = int(now // 60)
         latest = entry.active_minute
         if latest is None:

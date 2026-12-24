@@ -9,6 +9,7 @@ import pytest
 
 from snapper.application.notify.rules.order_rejected import OrderRejectedRule
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import OrderEventType
 from snapper.i18n.catalog import resolve_alert_strings
 from snapper.messaging.schemas.data import ExecutionData
@@ -25,6 +26,7 @@ def _order(
     error: str | None = "timeout after send",
     user: str | None = "user-1",
     status: OrderEventType = "unknown",
+    reason: str | None = None,
 ) -> bytes:
     """Build an OrderData JSON payload for the unknown.* topic family."""
     data = OrderData(
@@ -40,7 +42,7 @@ def _order(
         order_type="market",
         size=0.2,
         filled_size=0.0,
-        reason=None,
+        reason=reason,
         error=error,
         created_at=_now(),
         wallet_public_id="wallet-1",
@@ -79,6 +81,24 @@ def _cancel_event(
 
 class TestOrderUnknownRule:
     """Fires on every unknown event; safety-critical; warns against assuming flat."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reason", "alerts"), [(ORDER_STATUS_REASON_VENUE_LOOKUP, 0), ("something-new", 1)]
+    )
+    async def test_stays_quiet_only_while_the_lookup_runs(self, reason: str, alerts: int) -> None:
+        """The early event of a running lookup alerts nobody, any other reason does.
+
+        Given: An unknown order with the marker of a running lookup or another reason.
+        When: The rule evaluates the event.
+        Then: Only the marker keeps it quiet.
+        """
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        rows = await OrderUnknownRule().evaluate(
+            "orders.events.kraken.BTC-USD.unknown", _order(reason=reason), repo, _now()
+        )
+        assert len(rows) == alerts
 
     @pytest.mark.asyncio
     async def test_fires_on_unknown(self) -> None:

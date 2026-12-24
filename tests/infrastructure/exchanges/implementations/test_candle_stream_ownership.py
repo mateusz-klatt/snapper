@@ -262,3 +262,43 @@ async def test_closing_a_replaced_derivatives_stream_keeps_the_aggregator(
 
     assert client._candle_aggregator_task is None
     assert task.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_minutes_count_as_complete_only_with_an_answer_newer_than_the_builder() -> None:
+    """A builder that wasn't fed yet, or was replaced, can't vouch for an older answer.
+
+    Given: A client whose trade stream Kraken confirmed at 21:00:30.
+    When: The candle stream is opened before the answer, opened again by a second
+        consumer, and the builder is replaced.
+    Then: Nothing is complete before the first opening, the second consumer changes
+        nothing, and after the replacement only a new answer proves a minute.
+    """
+    client = _spot_client()
+    answered_at = datetime(2026, 12, 23, 21, 0, 30, tzinfo=UTC)
+
+    def answer(sent_at: datetime) -> None:
+        """Let Kraken confirm the trade stream."""
+        client._health_tracker.mark_confirmed("trade", "BTC/USD", venue_time=sent_at)
+
+    answer(answered_at)
+    starts = [client._trade_minutes_complete_from("BTC/USD")]
+    first = _spot_stream(client)
+    client._trade_built_candle_queue.put_nowait(_candle())
+    await anext(first)
+    starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    answer(answered_at)
+    starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    second = _spot_stream(client)
+    client._trade_built_candle_queue.put_nowait(_candle())
+    await anext(second)
+    starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    client.reset_trade_candle_epoch()
+    starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    answer(answered_at.replace(minute=8))
+    starts.append(client._trade_minutes_complete_from("BTC/USD"))
+    await first.aclose()
+    await second.aclose()
+
+    one = datetime(2026, 12, 23, 21, 1, tzinfo=UTC)
+    assert starts == [None, None, one, one, None, one.replace(minute=9)]

@@ -261,9 +261,10 @@ def choose_wish(
 ) -> KeeperWish | None:
     """Decide whether the operator or the strategy is heard.
 
-    A request to close ends every round that was opened before it. A test by hand starts
-    when nothing is open, and then the strategy isn't heard until it is over. In all other
-    cases the strategy decides.
+    A request to close ends every round that was opened before it. It also replaces what the
+    strategy wanted until then, so that a second opening order can't follow. The strategy is
+    heard again once it decides anew. A test by hand starts when nothing is open, and then
+    the strategy isn't heard until it is over. In all other cases the strategy decides.
 
     Args:
         rounds: Everything the keeper has done with the contract.
@@ -274,6 +275,9 @@ def choose_wish(
     Returns:
         The wish that counts, or None if nobody wants to change anything.
     """
+    if request is not None and request.side is None:
+        is_older = strategy is not None and strategy.decided_at <= request.asked_at
+        strategy = KeeperWish(None, request.asked_at, request.reason) if is_older else strategy
     current = next((item for item in rounds if not item.is_over), None)
     if current is not None:
         opened_at, number = current.openings[0].sent_at, current.first.round_number
