@@ -14,6 +14,7 @@ import pytest
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.implementations import kraken_futures
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
 from tests.messaging.executors.test_executor_base import make_order
@@ -59,14 +60,15 @@ def _fills(*sizes: float) -> dict[str, list[dict[str, object]]]:
 @pytest.mark.parametrize("sizes", [(1.5, 0.5), (1.5,)], ids=["filled", "part"])
 @pytest.mark.parametrize("answered", [True, False], ids=["answered", "answer-lost"])
 async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
-    sizes: tuple[float, ...], answered: bool
+    sizes: tuple[float, ...], answered: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Book what was executed, and never call such an order rejected.
 
     Given: An order for 2.0 that ended two minutes ago, with all or a part of it filled. No
         report of it arrived, and maybe the answer to the order got lost as well.
     When: The executor looks for the order and then for its end.
-    Then: The filled quantity is booked at the price that was paid, and the order is over.
+    Then: The filled quantity is booked at the price that was paid, and the order is over. If
+        only a part was filled, the order waits until a second read finds the same part.
     """
     executor, client, order, pending, ledger = _setup_native_futures_reconcile_executor()
     library = MagicMock()
@@ -80,7 +82,12 @@ async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
         await executor._handle_ambiguous_submit(order, _LOST)
     assert pending.exchange_order_id == "ex-1"
     assert executor.pending_orders == {"c1": pending}
-    assert await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
+    reconcile = executor._reconcile_disappeared_order
+    if len(sizes) == 1:
+        await reconcile(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
+        assert (ledger, executor.pending_orders) == ([], {"c1": pending})
+        monkeypatch.setattr(kraken_futures, "_PARTIAL_END_AFTER_S", 0.0)
+    assert await reconcile(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
     assert sum(fill.last_size for fill in ledger) == pytest.approx(sum(sizes))
     paid = sum(size * (99.0 + number) for number, size in enumerate(sizes))
     assert sum(fill.last_size * fill.last_price for fill in ledger) == pytest.approx(paid)
