@@ -7,6 +7,7 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock
+from uuid import UUID
 from uuid import uuid7
 
 import pytest
@@ -85,11 +86,12 @@ def test_flat_stores_the_request() -> None:
     When: An administrator asks for none.
     Then: The command says so, and the next status shows who asked for what.
     """
-    result = CliRunner().invoke(app, [*_FLAT, "--operator", "admin"])
+    result = CliRunner().invoke(app, [*_FLAT, "--operator", " admin "])
     assert (result.exit_code, result.stdout) == (0, "Nothing was open.\n")
     stored = json.loads(CliRunner().invoke(app, ["futures-keeper", "status"]).stdout)
     request = stored["last_request"]
-    assert (request["asked_by"], request["mode"], request["side"]) == ("admin", "dry_run", None)
+    assert (request["mode"], request["side"], request["size"]) == ("dry_run", None, None)
+    assert str(UUID(request["asked_by"])) == request["asked_by"]
 
 
 @pytest.mark.parametrize("operator", ["ai_delegate", "unknown", "nobody"])
@@ -134,7 +136,7 @@ def test_test_is_only_played_without_the_confirmation(
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
-        ([*_TEST, "--size", "much", "--operator", "admin"], "--size must be a number"),
+        ([*_TEST, "--size", "much", "--operator", "admin"], "valid decimal"),
         ([*_TEST, "--size", "-1", "--operator", "admin"], "greater than 0"),
         ([*_TEST, "--size", "NaN", "--operator", "admin"], "refused: "),
         ([*_TEST[:-1], "up", "--size", "1", "--operator", "admin"], "refused: "),

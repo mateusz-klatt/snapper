@@ -3,6 +3,7 @@
 The real loop answers here. It makes one pass whenever the operator waits.
 """
 
+from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -20,6 +21,8 @@ from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
@@ -141,9 +144,108 @@ async def test_closing_reports_a_position_that_stays_open(office: Office) -> Non
     """
     office.book("09:10")
     office.is_alive = False
-    with pytest.raises(KeeperRequestError, match="still open"):
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether the position is closed"):
         await office.desk.close(office.request(None))
     assert office.tables.instructions.request is not None
+
+
+@pytest.mark.parametrize("late", [False, True])
+async def test_closing_during_an_opening_order_is_final(office: Office, late: bool) -> None:
+    """Don't let a second opening order follow a request to close.
+
+    Given: A strategy whose opening order is stored but may not have left yet.
+    When: An operator asks for no position in just that moment.
+    Then: Nothing is open at the end, and the strategy's old signal opens nothing more.
+    """
+    office.tables.signal = KeeperWish(BUY, at("09:20"), "strategy")
+    save = office.tables.save
+    answers: list[str] = []
+
+    async def ask_meanwhile(records: Sequence[KeeperRecord]) -> int:
+        """Store the opening order, and let the operator ask before or after it leaves."""
+        new = await save(records)
+        if records[0].event == (ACCEPTED if late else SENT) and not answers:
+            answers.append("asked")
+            await office.tables.save_request(office.request(None))
+        return new
+
+    office.tables.save = ask_meanwhile
+    await office.loop.make_pass()
+    assert answers and len(office.kraken.sent) == late
+    answer = await office.desk.close(office.request(None))
+    assert answer == ("The position is closed." if late else "Nothing was open.")
+    for _ in range(10):
+        await office.wait(5)
+    assert office.kraken.sizes[ETH] == 0
+    assert len(office.kraken.sent) == 2 * late
+    office.tables.signal = KeeperWish(BUY, office.clock(), "strategy")
+    await office.wait(5)
+    assert len(office.kraken.sent) == (2 if late else 1)
+
+
+async def test_closing_asks_again_for_a_newer_round(office: Office) -> None:
+    """Close a round that was opened just after the request, too.
+
+    Given: A loop that opens the strategy's round after the time of the request.
+    When: The operator waits for the end of the position.
+    Then: The command asks again with a newer time, and the position is closed.
+    """
+    look = office.tables.load
+
+    async def open_once(mode: KeeperMode) -> dict[KeeperScope, list[KeeperRecord]]:
+        """Open the round between the request and the first look at the records."""
+        if office.tables.instructions.request is not None and not office.tables.records:
+            office.clock.now += timedelta(seconds=30)
+            office.book("09:30:10")
+        return await look(mode)
+
+    office.tables.load = open_once
+    assert await office.desk.close(office.request(None)) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0
+
+
+async def test_database_that_stumbles_does_not_end_the_wait(office: Office) -> None:
+    """Go on after a failed look, because the loop has the request already.
+
+    Given: A database that fails once while the operator waits, for a test and for its end.
+    When: The operator asks for both.
+    Then: Both commands say so and end with the right answer.
+    """
+    look, wait = office.tables.load, office.wait
+    fail_next: list[str] = []
+
+    async def stumble(mode: KeeperMode) -> dict[KeeperScope, list[KeeperRecord]]:
+        """Fail once whenever the test wants it."""
+        if fail_next:
+            raise TimeoutError(fail_next.pop())
+        return await look(mode)
+
+    async def wait_and_stumble(seconds: float) -> None:
+        """Let the loop work, and make the next look fail the first time."""
+        await wait(seconds)
+        if len(office.lines) < 2:
+            fail_next.append("look")
+
+    office.tables.load = stumble
+    desk = replace(office.desk, sleep=wait_and_stumble)
+    assert (await desk.start_test(office.request())).startswith("The test holds")
+    assert "The records can't be read (TimeoutError). Trying again." in office.lines
+    office.clock.now += timedelta(minutes=2)
+    office.lines.clear()
+    assert await desk.close(office.request(None)) == "The position is closed."
+    assert "The records can't be read (TimeoutError). Trying again." in office.lines
+
+
+async def test_failed_write_leaves_the_request_unknown(office: Office) -> None:
+    """Don't claim that nothing was asked for when the write has no answer.
+
+    Given: A database that doesn't confirm the request.
+    When: An operator asks for a test.
+    Then: The command says that nobody knows, and doesn't show the text of the error.
+    """
+    office.tables.failures.add("save_request")
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether the request is stored"):
+        await office.desk.start_test(office.request())
 
 
 async def test_strategy_that_opens_first_drops_the_test(office: Office) -> None:

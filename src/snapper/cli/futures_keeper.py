@@ -12,8 +12,6 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
-from decimal import Decimal
-from decimal import InvalidOperation
 from typing import Annotated
 
 import typer
@@ -33,6 +31,8 @@ from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
 from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.json_types import JsonObject
+from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
 
@@ -59,8 +59,13 @@ def _say(line: str) -> None:
     typer.echo(line, err=True)
 
 
-def _run(work: Callable[[KeeperDesk], Awaitable[str]], operator: str | None = None) -> None:
+def _run(work: Callable[[KeeperDesk], Awaitable[str]]) -> None:
     """Run one command against the configured database and print its result."""
+    _run_as(None, lambda desk, _: work(desk))
+
+
+def _run_as(operator: str | None, work: Callable[[KeeperDesk, str], Awaitable[str]]) -> None:
+    """Run one command in the name of an administrator, who is not needed for reading."""
 
     async def execute() -> str:
         """Check the operator, do the work and close the pool afterwards."""
@@ -68,14 +73,10 @@ def _run(work: Callable[[KeeperDesk], Awaitable[str]], operator: str | None = No
         _say(f"Target database {database_identity(bootstrap.db_url)}")
         repository = get_repository(bootstrap.db_url)
         try:
-            if operator is not None:
-                async with repository.session() as session:
-                    user = await resolve_active_user(session, operator, lock=False)
-                if user is None or not _may_steer(user.role):
-                    raise KeeperRequestError("The operator must be an active administrator")
+            asked_by = "" if operator is None else await _authorize(repository, operator)
             settings = SettingsService(bootstrap.db_url, bootstrap.zmq_broker_xsub)
             tables = KeeperTables(repository, settings)
-            return await work(KeeperDesk(tables, _clock, asyncio.sleep, _say))
+            return await work(KeeperDesk(tables, _clock, asyncio.sleep, _say), asked_by)
         finally:
             await dispose_repositories()
 
@@ -88,6 +89,15 @@ def _run(work: Callable[[KeeperDesk], Awaitable[str]], operator: str | None = No
     typer.echo(result)
 
 
+async def _authorize(repository: Repository, operator: str) -> str:
+    """Return the public ID of an administrator, for the records."""
+    async with repository.session() as session:
+        user = await resolve_active_user(session, operator, lock=False)
+    if user is None or not _may_steer(user.role):
+        raise KeeperRequestError("The operator must be an active administrator")
+    return user.public_id
+
+
 def _may_steer(role: str) -> bool:
     """Ask for the owner-only permission of the stored role."""
     try:
@@ -97,23 +107,26 @@ def _may_steer(role: str) -> bool:
     return has_effective_permission(named, None, None, Permission.RESET_LIVE_HALT)
 
 
-def _request(
-    instrument: str, mode: str, operator: str, side: str | None = None, size: str | None = None
-) -> KeeperRequest:
+def _ask(
+    operator: str,
+    document: JsonObject,
+    pass_on: Callable[[KeeperDesk, KeeperRequest], Awaitable[str]],
+) -> None:
+    """Check a request before anything is read, then pass it on in the operator's name."""
+    request = _parse(document)
+
+    async def work(desk: KeeperDesk, asked_by: str) -> str:
+        """Put the resolved operator into the request."""
+        return await pass_on(desk, request.model_copy(update={"asked_by": asked_by}))
+
+    _run_as(operator.strip(), work)
+
+
+def _parse(document: JsonObject) -> KeeperRequest:
     """Build a request, or refuse what the loop would not understand."""
     try:
-        amount = None if size is None else str(Decimal(size))
-        document = {
-            "instrument": instrument,
-            "mode": mode,
-            "side": side,
-            "size": amount,
-            "asked_at": _clock().isoformat(),
-            "asked_by": operator,
-        }
-        return KeeperRequest.model_validate_json(json.dumps(document))
-    except InvalidOperation:
-        refuse("refused: --size must be a number")
+        stamped = {**document, "asked_at": _clock().isoformat(), "asked_by": "operator"}
+        return KeeperRequest.model_validate_json(json.dumps(stamped))
     except ValidationError as error:
         refuse(f"refused: {'; '.join(item['msg'] for item in error.errors())}")
 
@@ -144,8 +157,8 @@ def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
         mode: The mode whose position ends.
         operator: Public id or username of an admin.
     """
-    request = _request(instrument, mode, operator)
-    _run(lambda desk: desk.close(request), operator)
+    document: JsonObject = {"instrument": instrument, "mode": mode, "side": None, "size": None}
+    _ask(operator, document, KeeperDesk.close)
 
 
 @futures_keeper_app.command("test-target")
@@ -169,5 +182,5 @@ def test_target(
         real_money: Send real orders. Otherwise the loop plays the test in ``dry_run``.
     """
     mode = "live" if real_money else "dry_run"
-    request = _request(instrument, mode, operator, side, size)
-    _run(lambda desk: desk.start_test(request), operator)
+    document: JsonObject = {"instrument": instrument, "mode": mode, "side": side, "size": size}
+    _ask(operator, document, KeeperDesk.start_test)

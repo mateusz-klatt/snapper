@@ -167,6 +167,11 @@ def _opened_before(rounds: Iterable[KeeperRound], moment: datetime) -> list[Keep
     return [item for item in rounds if not item.is_over and item.openings[0].sent_at <= moment]
 
 
+def _count_open(rounds: Iterable[KeeperRound]) -> int:
+    """Count the rounds that aren't over."""
+    return sum(not item.is_over for item in rounds)
+
+
 def _waiting_request(state: KeeperState, now: datetime) -> KeeperRequest | None:
     """Return the stored request if the loop hasn't done it yet, or None."""
     for mode in KEEPER_MODES:
@@ -224,6 +229,33 @@ class KeeperDesk:
         }
         return KeeperState(instructions, rounds)
 
+    async def _ask(self, request: KeeperRequest) -> KeeperRequest:
+        """Store a request with the time of this moment, and return it.
+
+        The loop closes what was opened before that time, so the time must not be older than
+        the last look at the records.
+        """
+        stamped = request.model_copy(update={"asked_at": self.clock()})
+        try:
+            await self.tables.save_request(stamped)
+        except Exception as error:
+            raise KeeperRequestError(
+                f"Nobody knows whether the request is stored ({type(error).__name__}). "
+                "Look at status before you ask again"
+            ) from error
+        return stamped
+
+    async def _look(self, request: KeeperRequest) -> tuple[KeeperRound, ...] | None:
+        """Read the rounds of a contract, or return None if the database doesn't answer.
+
+        The request is stored already, so one failed look must not end the command.
+        """
+        try:
+            return (await self.read()).of(request.mode, request.instrument)
+        except Exception as error:
+            self.say(f"The records can't be read ({type(error).__name__}). Trying again.")
+            return None
+
     async def start_test(self, request: KeeperRequest) -> str:
         """Ask for a test by hand and wait until it has begun or can't begin any more.
 
@@ -240,12 +272,12 @@ class KeeperDesk:
         obstacle = self._find_obstacle(state, request)
         if obstacle is not None:
             raise KeeperRequestError(f"Nothing was asked for: {obstacle}")
-        await self.tables.save_request(request)
+        request = await self._ask(request)
         self.say("The test is asked for. It begins within five minutes or not at all.")
         news = "the loop has not begun it. See status and the health of the futures executor"
         while self.clock() - request.asked_at < ANSWER_PATIENCE:
             await self.sleep(POLL_SECONDS)
-            rounds = (await self.read()).of(request.mode, request.instrument)
+            rounds = await self._look(request) or ()
             begun = [item for item in rounds if item.openings[0].sent_at >= request.asked_at]
             for item in begun:
                 if item.first.round_number != request.round_number:
@@ -276,18 +308,22 @@ class KeeperDesk:
         waiting = _waiting_request(await self.read(), self.clock())
         if waiting is not None:
             self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
-        await self.tables.save_request(request)
-        had_position = False
-        while self.clock() - request.asked_at < ANSWER_PATIENCE:
-            rounds = (await self.read()).of(request.mode, request.instrument)
-            if not _opened_before(rounds, request.asked_at):
+        request = await self._ask(request)
+        started_at, had_position = request.asked_at, False
+        while self.clock() - started_at < ANSWER_PATIENCE:
+            rounds = await self._look(request)
+            is_open = rounds is not None and any(not item.is_over for item in rounds)
+            if rounds is not None and not is_open:
                 return "The position is closed." if had_position else "Nothing was open."
-            if not had_position:
+            if is_open and not had_position:
                 self.say("Waiting until the loop has closed the position, about two minutes.")
-            had_position = True
+                had_position = True
+            if rounds and len(_opened_before(rounds, request.asked_at)) < _count_open(rounds):
+                request = await self._ask(request)
             await self.sleep(POLL_SECONDS)
         raise KeeperRequestError(
-            "The position is still open. The loop goes on trying. Look at Kraken and at status"
+            "Nobody knows whether the position is closed. Look at Kraken, at status and at the "
+            "health of the futures executor"
         )
 
     def _find_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
