@@ -513,6 +513,12 @@ fails: the order stays tracked and the query retries every poll
 cycle, escalating to a single CRITICAL log after ten consecutive
 failures while still retrying — no terminal state is ever fabricated.
 
+Kraken Futures no longer lists an order five seconds after its end. Its
+`get_order()` then reads the end from the newest 100 fills of the account. An
+order whose fills cover its size is CLOSED. A partly filled one is CANCELED
+once its last fill is a minute old, if the list reaches back to the order. An
+order without fills isn't found, so it stays tracked.
+
 #### Ghost-order adoption and dispatched-command verification
 
 A `DISPATCHED` trade-command row is durable pre-send intent, so the
@@ -1116,9 +1122,15 @@ Five order-safety layers sit on the dispatch path:
   (`find_order_by_client_id`: could-not-check never counts as
   venue-says-no); a found order is adopted, two consecutive
   authoritative absences reject safely, anything else stays parked.
-  On Kraken spot an absence after a lost answer counts only from 60 seconds
+  On Kraken an absence after a lost answer counts only from 60 seconds
   after the failure: Kraken may accept the request until the 30-second deadline
   sent with it, and its clock may differ from ours by up to 30 seconds.
+  A reduce-only futures order has no deadline, because a wrong clock must not
+  keep a position open. It doesn't wait either, because a second one can't open
+  a position.
+  Kraken Futures lists an order only until five seconds after its end, so the
+  lookup reads the newest 100 fills of the account as well. It fails when that
+  list is full and doesn't reach back to the order.
   The recon loop verifies parked entries each cycle under a per-cycle
   fairness cap with index-based rotation (a large parked set rotates
   through verification rounds instead of starving its tail or blowing

@@ -5148,7 +5148,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = self._ensure_pending_order(order)
         pending.submit_ambiguous = True
         if not error.venue_answered:
-            pending.acceptable_until = time.monotonic() + self.LATE_ACCEPTANCE_S
+            pending.acceptable_until = time.monotonic() + self._late_acceptance_s(order)
         logger.error(
             f"[{exchange_name}] Order {order.client_order_id} submit AMBIGUOUS "
             f"(order may exist on venue): {error} (cause: {error.__cause__!r})"
@@ -5158,6 +5158,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._record_submit_unknown(order, error, exchange_name)
         if not pending.exchange_order_id:
             await self._publish_unknown_until_confirmed(order, pending, exchange_name)
+
+    def _late_acceptance_s(self, order: OrderRequestData) -> float:
+        """Return how long the venue may still accept an order whose answer got lost.
+
+        Args:
+            order: The order that was sent.
+
+        Returns:
+            Seconds from now, in which the venue's not knowing the order proves nothing.
+        """
+        return self.LATE_ACCEPTANCE_S
 
     def _ensure_pending_order(self, order: OrderRequestData) -> PendingOrderState:
         """Return the existing pending state for an order or create it."""

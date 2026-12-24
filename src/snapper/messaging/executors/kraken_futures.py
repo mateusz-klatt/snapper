@@ -37,6 +37,7 @@ from collections.abc import Mapping
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import ClassVar
 from typing import Final
 from typing import Literal
 from typing import cast
@@ -44,6 +45,8 @@ from typing import cast
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
+from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
+from snapper.core.live_wallet_risk import ORDER_DEADLINE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessModeEnum
@@ -55,6 +58,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
 )
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
 from snapper.messaging.executors.base import ExchangeExecutorService
+from snapper.messaging.schemas.data import OrderRequestData
 
 _KEEPER_PASS_LIMIT: Final[timedelta] = timedelta(minutes=5)
 """Age of the futures loop's last pass from which the heartbeat warns.
@@ -109,7 +113,26 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
 
     Attributes:
         Inherits all attributes from ExchangeExecutorService.
+        LATE_ACCEPTANCE_S: Kraken accepts an order until the deadline sent with it.
+            The rest covers a difference between Kraken's clock and ours, as on spot.
     """
+
+    LATE_ACCEPTANCE_S: ClassVar[float] = (
+        ORDER_DEADLINE + timedelta(seconds=MIN_SETTLEMENT_DELAY_SECONDS)
+    ).total_seconds()
+
+    def _late_acceptance_s(self, order: OrderRequestData) -> float:
+        """Return how long Kraken may still accept an order whose answer got lost.
+
+        Args:
+            order: The order that was sent.
+
+        Returns:
+            One minute, or zero for a reduce-only order. That one is sent without a
+            deadline, so waiting proves nothing, and a second one can't open a position.
+            A lost close is therefore repeated without delay.
+        """
+        return 0.0 if order.reduce_only else self.LATE_ACCEPTANCE_S
 
     _futures_keeper: FuturesTargetKeeper | None = None
 
