@@ -55,8 +55,10 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import OrderEventEnum
+from snapper.core.types import OrderEventType
 from snapper.core.types import OrderExchange
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
@@ -516,6 +518,15 @@ def _given_durable_intent[ClientT: ExchangeClientBase](
     if not check_notional:
         executor._require_final_live_notional = AsyncMock()
         executor._place_wallet_checked_order = AsyncMock(side_effect=_place_with_test_client)
+
+
+def settled_statuses(executor: Any) -> list[OrderEventType]:
+    """Return the published statuses without the early ``unknown`` of a running lookup."""
+    return [
+        call.args[1]
+        for call in executor._publish_order_status.await_args_list
+        if call.kwargs.get("reason") != ORDER_STATUS_REASON_VENUE_LOOKUP
+    ]
 
 
 def make_order(**overrides: Any) -> OrderRequestData:
@@ -8085,7 +8096,7 @@ class TestAmbiguousSubmitHandling:
         _given_durable_intent(ex, _durable_command("c1"))
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "unknown"]
         event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
         assert event_types == ["order_submit_unknown"]
@@ -8109,10 +8120,8 @@ class TestAmbiguousSubmitHandling:
         )
         await ex._handle_ambiguous_submit(order, error)
         await ex._handle_ambiguous_submit(order, error)
-        unknown_publishes = [
-            c for c in ex._publish_order_status.await_args_list if c.args[1] == "unknown"
-        ]
-        assert len(unknown_publishes) == 1
+        assert settled_statuses(ex) == ["unknown"]
+        assert ex._publish_order_status.await_count == 2
 
     @pytest.mark.asyncio
     async def test_unknown_published_even_when_venue_event_write_fails(
@@ -8133,7 +8142,7 @@ class TestAmbiguousSubmitHandling:
                 client_order_id=order.client_order_id, instrument="BTC-USD", message="boom"
             ),
         )
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["unknown"]
 
     @pytest.mark.asyncio
@@ -8155,7 +8164,7 @@ class TestAmbiguousSubmitHandling:
         _given_durable_intent(ex, _durable_command("c1"))
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "accepted"]
         pending = ex.pending_orders[order.client_order_id]
         assert pending.accept_event_pending is True
@@ -8185,7 +8194,7 @@ class TestAmbiguousSubmitHandling:
         _given_durable_intent(ex, _durable_command("c1"))
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "unknown"]
         assert order.client_order_id in ex.pending_orders
         event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
@@ -8208,7 +8217,7 @@ class TestAmbiguousSubmitHandling:
         ex._record_venue_event = AsyncMock(side_effect=RuntimeError("db down"))
         order = make_order()
         await ex._finalize_accepted_submit(order, "ex-live-10")
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["accepted"]
         assert ex.client_by_exchange["ex-live-10"] == order.client_order_id
         assert order.client_order_id not in ex.pending_orders
@@ -8236,7 +8245,7 @@ class TestAmbiguousSubmitHandling:
         )
         pending = ex.pending_orders[order.client_order_id]
         assert pending.unknown_published is False
-        assert ex._publish_order_status.await_count == 3
+        assert settled_statuses(ex) == ["unknown"] * 3
 
     @pytest.mark.asyncio
     async def test_unknown_publish_retries_until_confirmed(
@@ -8249,7 +8258,7 @@ class TestAmbiguousSubmitHandling:
         Then: unknown_published is True after the second attempt.
         """
         ex = self._executor(monkeypatch)
-        ex._publish_order_status = AsyncMock(side_effect=[False, True])
+        ex._publish_order_status = AsyncMock(side_effect=[False, False, True])
         monkeypatch.setattr(base_module.asyncio, "sleep", AsyncMock())
         order = make_order()
         await ex._handle_ambiguous_submit(
@@ -8260,7 +8269,7 @@ class TestAmbiguousSubmitHandling:
         )
         pending = ex.pending_orders[order.client_order_id]
         assert pending.unknown_published is True
-        assert ex._publish_order_status.await_count == 2
+        assert settled_statuses(ex) == ["unknown"] * 2
 
     @pytest.mark.asyncio
     async def test_accept_publish_failure_never_rejects(
@@ -8279,7 +8288,7 @@ class TestAmbiguousSubmitHandling:
         _given_durable_intent(ex, _durable_command("c1"))
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "accepted"]
         assert ex.client_by_exchange["ex-live-11"] == order.client_order_id
         assert order.client_order_id in ex.pending_orders
@@ -8404,7 +8413,7 @@ class TestUnusableVenueOrderId:
         ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "rejected"]
         event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
         assert event_types == ["order_rejected"]
@@ -8437,7 +8446,7 @@ class TestUnusableVenueOrderId:
         )
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert "rejected" not in statuses
         assert statuses == ["submitted", "accepted"]
         assert ex.client_by_exchange == {"OREAL-1": order.client_order_id}
@@ -8494,7 +8503,7 @@ class TestUnaddressableAdoptionRefusal:
         )
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "unknown"]
         event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
         assert event_types == ["order_submit_unknown"]
@@ -8531,7 +8540,7 @@ class TestUnaddressableAdoptionRefusal:
         )
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "unknown"]
         assert ex.exchange_client.find_order_by_client_id.await_count == 3
         event_types = [c.args[0]["event_type"] for c in ex._record_venue_event.await_args_list]
@@ -8618,7 +8627,7 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["accepted"]
         assert ex.client_by_exchange["ex-ver-1"] == order.client_order_id
         pending = ex.pending_orders[order.client_order_id]
@@ -8645,7 +8654,7 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["accepted"]
         ex._reconcile_disappeared_order.assert_awaited_once()
         assert ex._reconcile_disappeared_order.await_args.args[1] == "ex-ver-2"
@@ -8667,7 +8676,7 @@ class TestAmbiguousVerification:
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         ex._unrecorded_order_terminal_dropped_cids.add(order.client_order_id)
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["rejected"]
         assert order.client_order_id not in ex.pending_orders
         assert order.client_order_id not in ex._unrecorded_order_terminal_dropped_cids
@@ -8694,7 +8703,7 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["unknown"]
         assert ex.pending_orders[order.client_order_id].submit_ambiguous is True
 
@@ -8714,7 +8723,7 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["unknown"]
         assert ex.exchange_client.find_order_by_client_id.await_count == 1
 
@@ -8732,7 +8741,7 @@ class TestAmbiguousVerification:
         ex.exchange_client.find_order_by_client_id = AsyncMock(side_effect=TimeoutError())
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["unknown"]
         assert ex.exchange_client.find_order_by_client_id.await_count == 3
 
@@ -8834,7 +8843,7 @@ class TestAmbiguousVerification:
         )
         await ex._handle_ambiguous_submit(order, divergent)
         ex.exchange_client.find_order_by_client_id.assert_awaited_once_with("core-id-1", "BTC-USD")
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["accepted"]
 
     @pytest.mark.asyncio
@@ -8868,7 +8877,7 @@ class TestAmbiguousVerification:
         )
         order = make_order(client_order_id="core-id-2")
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert "rejected" not in statuses
         assert statuses == ["accepted"]
         assert ex.client_by_exchange["ex-kraken-live"] == "core-id-2"
@@ -9094,7 +9103,7 @@ class TestDuplicateSubmitGuard:
         order = make_order(wallet_public_id=_INTENT_WALLET, exchange="kraken", mode="live")
         await ex._process_order(order)
         ex._record_venue_event.assert_not_awaited()
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["rejected"]
         ex._execute_live_order.assert_not_awaited()
 
@@ -16739,7 +16748,7 @@ class TestVenueDuplicateIdRejectionDisposition:
             mode="live",
         )
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "accepted"]
         assert ex._publish_order_status.await_args.kwargs.get("reason") == "adopted"
         assert self._recorded_event_types(ex) == ["order_accepted"]
@@ -16831,7 +16840,7 @@ class TestVenueDuplicateIdRejectionDisposition:
             mode="live",
         )
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "rejected"]
         assert ex.exchange_client.find_order_by_client_id.await_count == 2
         assert self._slept_delays(ex) == [0.0, 2.0]
@@ -16873,7 +16882,7 @@ class TestVenueDuplicateIdRejectionDisposition:
             mode="live",
         )
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "unknown"]
         assert self._recorded_event_types(ex) == ["order_submit_unknown"]
         assert ex.pending_orders["dup-cl-ord-id"].submit_ambiguous is True
@@ -16913,7 +16922,7 @@ class TestVenueDuplicateIdRejectionDisposition:
             mode="live",
         )
         await ex._process_order(order)
-        statuses = [c.args[1] for c in ex._publish_order_status.await_args_list]
+        statuses = settled_statuses(ex)
         assert statuses == ["submitted", "rejected"]
         event = ex._record_venue_event.await_args_list[-1].args[0]
         assert event["event_type"] == "order_rejected"

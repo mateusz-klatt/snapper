@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
 from tests.messaging.executors.test_executor_base import make_order
+from tests.messaging.executors.test_executor_base import settled_statuses
 from tests.messaging.executors.test_executor_fill_recovery_witnesses import (
     _setup_native_futures_reconcile_executor,
 )
@@ -85,7 +86,7 @@ async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
     paid = sum(size * (99.0 + number) for number, size in enumerate(sizes))
     assert sum(fill.last_size * fill.last_price for fill in ledger) == pytest.approx(paid)
     assert executor.pending_orders == {}
-    events = [call.args[1] for call in executor._publish_order_status.await_args_list]
+    events = settled_statuses(executor)
     assert OrderEventEnum.REJECTED not in events and OrderEventEnum.UNKNOWN not in events
 
 

@@ -1130,7 +1130,10 @@ Five order-safety layers sit on the dispatch path:
   a position.
   Only an error that Kraken itself wrote counts as an answer. An unknown HTTP
   status, a broken connection and a success without an order ID count as a lost
-  answer. An old command that comes again after a restart may have been sent
+  answer. The engine hears `unknown` with the reason `venue_lookup_running`
+  before the first lookup, so its guard can't time out meanwhile. That event
+  alerts nobody. If the executor dies during the lookups, the reconciliation of
+  the next one settles the order or alerts. An old command that comes again after a restart may have been sent
   until the dispatch TTL ended. For 75 seconds from then on one absence doesn't
   reject it. It stays dispatched, and the reconciliation decides.
   Kraken Futures lists an order only until five seconds after its end, so the

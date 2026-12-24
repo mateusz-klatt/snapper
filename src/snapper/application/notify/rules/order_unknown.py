@@ -9,6 +9,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import OrderEventEnum
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -83,13 +84,17 @@ class OrderUnknownRule(AlertRule):
         """Build alert text, payload, and keys for a submit or cancel unknown event.
 
         Returns ``None`` if the payload status/event contradicts the
-        ``.unknown`` topic suffix. Cancel unknowns use a dedicated
+        ``.unknown`` topic suffix, and while the executor still looks for
+        the order at the venue. If it doesn't find out, a second event follows. Cancel unknowns use a dedicated
         ``order_unknown.cancel.<order_ref>`` dedup key so an earlier
         ambiguous-submit page within the 300s window cannot suppress a
         later ambiguous cancel on the same order.
         """
         if isinstance(data, OrderData):
-            if data.status != OrderEventEnum.UNKNOWN:
+            if (
+                data.status != OrderEventEnum.UNKNOWN
+                or data.reason == ORDER_STATUS_REASON_VENUE_LOOKUP
+            ):
                 return None
             reason_text = data.reason or data.error or "ambiguous venue response"
             body_args: list[JsonValue] = [
