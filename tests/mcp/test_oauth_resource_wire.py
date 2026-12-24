@@ -246,7 +246,7 @@ async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
 
     Given: A client that is registered with the account scope, and an owner's approval.
     When: The assistant lists its tools and refreshes its token.
-    Then: Both account tools are added to the reading tools, still after the refresh,
+    Then: The account tools are added to the reading tools, still after the refresh,
         they answer, and an order is refused.
     """
     async with wire_case.harness.repository.session() as session:
@@ -267,7 +267,11 @@ async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
 
     for token in (granted["access_token"], refreshed.json()["access_token"]):
         catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=str(token)))
-        assert catalog.keys() - plain.keys() == {"list_venue_account_states", "get_wallet_overview"}
+        assert catalog.keys() - plain.keys() == {
+            "list_venue_account_states",
+            "get_wallet_overview",
+            "preview_order",
+        }
         assert plain.keys() <= catalog.keys()
         account = _call_tool(wire_case, "list_venue_account_states", {}, str(token))
         assert account.get("isError") is not True
