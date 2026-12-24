@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from snapper.data.models import OAuthClient
+from snapper.mcp.oauth.scopes import INITIAL_OAUTH_SCOPE_CEILING
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import VALID_OAUTH_SCOPES
@@ -34,7 +35,6 @@ _LOOPBACK_REDIRECT_HOSTS: Final[frozenset[str]] = frozenset(
 )
 
 DEFAULT_OAUTH_CLIENT_SCOPES: Final[tuple[str, ...]] = (SNAPPER_READ, OFFLINE_ACCESS)
-_INITIAL_OAUTH_CLIENT_SCOPE_CEILING: Final[frozenset[str]] = frozenset(DEFAULT_OAUTH_CLIENT_SCOPES)
 _CLIENT_ID_UNIQUE_CONSTRAINT: Final[str] = "uq_oauth_clients_client_id"
 _SQLITE_CLIENT_ID_UNIQUE_MESSAGE: Final[str] = "UNIQUE constraint failed: oauth_clients.client_id"
 _SQLITE_CONSTRAINT_UNIQUE_EXTCODE: Final[int] = 2067
@@ -168,7 +168,7 @@ def _validate_scopes(allowed_scopes: Sequence[str] | None) -> tuple[str, ...]:
     for scope in scopes:
         if scope not in VALID_OAUTH_SCOPES:
             raise OAuthClientProvisioningError(f"Unknown OAuth scope: {scope}")
-        if scope not in _INITIAL_OAUTH_CLIENT_SCOPE_CEILING:
+        if scope not in INITIAL_OAUTH_SCOPE_CEILING:
             raise OAuthClientProvisioningError(
                 f"OAuth scope is deferred from the initial read-only connector: {scope}"
             )

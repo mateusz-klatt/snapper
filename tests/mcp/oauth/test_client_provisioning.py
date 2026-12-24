@@ -388,7 +388,6 @@ async def test_unknown_scope_and_auth_method_are_refused_before_persistence() ->
 @pytest.mark.parametrize(
     "scope",
     (
-        SNAPPER_ACCOUNT_READ,
         SNAPPER_TRADE,
         SNAPPER_REVIEW_WRITE,
         SNAPPER_RESEARCH_WRITE,
@@ -412,6 +411,27 @@ async def test_deferred_catalog_scopes_are_refused_before_persistence(scope: str
         )
 
     assert store.clients == []
+
+
+async def test_account_scope_is_registered_only_when_it_is_named() -> None:
+    """A client gets the account scope from its operator and never by default.
+
+    Given: One client with the account scope and one without a scope option.
+    When: Both are provisioned.
+    Then: Only the first one may ask for account data.
+    """
+    named = await provision_oauth_client(
+        _RecordingStore(),
+        client_name="Private ChatGPT",
+        redirect_uris=[_REDIRECT_URI],
+        allowed_scopes=[SNAPPER_READ, SNAPPER_ACCOUNT_READ],
+    )
+    default = await provision_oauth_client(
+        _RecordingStore(), client_name="Private Claude", redirect_uris=[_REDIRECT_URI]
+    )
+
+    assert named.allowed_scopes == (SNAPPER_READ, SNAPPER_ACCOUNT_READ)
+    assert SNAPPER_ACCOUNT_READ not in default.allowed_scopes
 
 
 @pytest.mark.asyncio

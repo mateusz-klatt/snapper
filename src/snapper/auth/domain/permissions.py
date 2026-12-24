@@ -238,6 +238,17 @@ ROLE_PERMISSIONS: dict[UserRole, set[Permission]] = {
 }
 
 
+OAUTH_ONLY_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {
+    UserRole.AI_DELEGATE: frozenset({Permission.READ_ACCOUNT_STATE}),
+}
+"""Capabilities that a role holds only in a login over MCP OAuth.
+
+The role alone doesn't grant them, so sessions and long-lived tokens of the
+same role never carry them. A token has to name them, and only the minting of
+an OAuth token accepts them, after the owner approved the matching scope.
+"""
+
+
 CATEGORY_PERMISSIONS: dict[str, frozenset[Permission]] = {
     "market": frozenset({Permission.READ_MARKET_DATA}),
     "trade": frozenset({Permission.CREATE_ORDERS}),
@@ -373,6 +384,18 @@ def role_grants_permission(role: UserRole, permission: Permission) -> bool:
     return permission in ROLE_PERMISSIONS.get(role, set())
 
 
+def get_oauth_permission_ceiling(role: UserRole) -> set[Permission]:
+    """Return everything that an MCP OAuth token of one role may carry.
+
+    Args:
+        role: Role of the principal that the OAuth grant is bound to.
+
+    Returns:
+        The role's own permissions and those it holds only over OAuth.
+    """
+    return ROLE_PERMISSIONS.get(role, set()) | OAUTH_ONLY_PERMISSIONS.get(role, frozenset())
+
+
 def get_effective_permissions(
     role: UserRole,
     token_permissions: list[str] | None = None,
@@ -391,6 +414,8 @@ def get_effective_permissions(
     and anchor initialization previously implied by position reads. Roles
     that existed before version four also retain their authenticated-only
     scope-grant read access; this does not apply to auditor tokens.
+    A permission from ``OAUTH_ONLY_PERMISSIONS`` counts only when the token
+    names it. A full-role grant never contains one.
 
     Args:
         role: Authenticated principal's role.
@@ -408,7 +433,9 @@ def get_effective_permissions(
         return set(role_permissions)
     token_permission_values = set(token_permissions)
     effective_permissions = {
-        permission for permission in role_permissions if permission.value in token_permission_values
+        permission
+        for permission in get_oauth_permission_ceiling(role)
+        if permission.value in token_permission_values
     }
     effective_permissions.update(role_permissions & _NON_DOWNSCOPABLE_PERMISSIONS)
     if permission_scope_version == 2:
@@ -423,6 +450,29 @@ def get_effective_permissions(
         if Permission.READ_POSITIONS in effective_permissions:
             effective_permissions.update(role_permissions & {Permission.INITIALIZE_PNL_ANCHORS})
     return effective_permissions
+
+
+def get_session_permissions(
+    role: UserRole,
+    token_permissions: list[str] | None,
+    permission_scope_version: int | None,
+) -> set[Permission]:
+    """Return the grant that a refreshed session of this role may carry.
+
+    A session never holds a permission from ``OAUTH_ONLY_PERMISSIONS``. That
+    matters when the user had another role at the last refresh, one that
+    grants the permission itself.
+
+    Args:
+        role: Current role of the session's user.
+        token_permissions: Permission strings of the token that is refreshed.
+        permission_scope_version: Permission-scope version of that token.
+
+    Returns:
+        The effective grant within the role's own permissions.
+    """
+    effective = get_effective_permissions(role, token_permissions, permission_scope_version)
+    return effective & ROLE_PERMISSIONS.get(role, set())
 
 
 def _migrate_v2_permissions(

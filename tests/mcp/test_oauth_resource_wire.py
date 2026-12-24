@@ -14,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
 from mcp.server.auth.provider import AccessToken
+from sqlalchemy import update
 
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
@@ -21,8 +22,11 @@ from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import MCPOAuthAccessTokenRequest
 from snapper.auth.tokens import hash_token
 from snapper.core.json_types import JsonObject
+from snapper.data.models import OAuthClient
 from snapper.data.repository_types import UserActiveTokenInsertRow
 from snapper.mcp import tools
+from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
+from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import TOOL_OAUTH_SCOPES
 from snapper.mcp.oauth.transport import oauth_tool_refusal
@@ -31,10 +35,17 @@ from snapper.mcp.tool_catalog import is_mcp_tool_visible
 from snapper.server import app as server_app
 from snapper.server import provenance_middleware
 from tests.mcp.test_oauth_http import HttpCase
+from tests.mcp.test_oauth_http import _approve
+from tests.mcp.test_oauth_http import _authorize_params
 from tests.mcp.test_oauth_http import _basic
 from tests.mcp.test_oauth_http import _build_case
+from tests.mcp.test_oauth_http import _describe
+from tests.mcp.test_oauth_http import _exchange
+from tests.mcp.test_oauth_http import _pending
+from tests.mcp.test_oauth_http import _refresh_form
 from tests.mcp.test_oauth_http import _settings
 from tests.mcp.test_oauth_http import _tokens
+from tests.mcp.test_oauth_service import _CLIENT_ID
 from tests.mcp.test_oauth_service import _ISSUER
 from tests.mcp.test_oauth_service import _RESOURCE
 from tests.mcp.test_oauth_service import _build_harness
@@ -47,6 +58,7 @@ from tests.mcp.test_security_schemes import _request_params
 _METADATA_URL = "https://snapper.ch/.well-known/oauth-protected-resource/api/mcp"
 _ACCEPT = "application/json, text/event-stream"
 _PROTOCOL = "2025-11-25"
+_ACCOUNT_SCOPES = [SNAPPER_READ, SNAPPER_ACCOUNT_READ, OFFLINE_ACCESS]
 
 
 @asynccontextmanager
@@ -140,6 +152,12 @@ def _access_token(case: HttpCase) -> str:
     return token
 
 
+def _call_tool(case: HttpCase, name: str, arguments: JsonObject, token: str) -> JsonObject:
+    """Call one tool over the wire and return its result."""
+    params: JsonObject = {"name": name, "arguments": arguments}
+    return _result(_rpc(case.client, "tools/call", params, token=token))
+
+
 def _challenge(result: JsonObject) -> str:
     """Return the single reauthorization challenge of an MCP tool refusal."""
     meta = result["_meta"]
@@ -219,6 +237,60 @@ def test_oauth_catalog_projects_read_scope_over_the_wire(wire_case: HttpCase, ve
         assert annotations["destructiveHint"] is False
         assert annotations["idempotentHint"] is True
         assert annotations["openWorldHint"] is False
+
+
+async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
+    wire_case: HttpCase,
+) -> None:
+    """The owner's approval of the account scope reaches the catalog.
+
+    Given: A client that is registered with the account scope, and an owner's approval.
+    When: The assistant lists its tools and refreshes its token.
+    Then: Both account tools are added to the reading tools, still after the refresh,
+        they answer, and an order is refused.
+    """
+    async with wire_case.harness.repository.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=_ACCOUNT_SCOPES)
+        )
+        await session.commit()
+    plain = _catalog(_rpc(wire_case.client, "tools/list", {}, token=_access_token(wire_case)))
+    request = _pending(wire_case, scope=" ".join(_ACCOUNT_SCOPES))
+    assert _describe(wire_case, request).json()["payload"]["scopes"] == _ACCOUNT_SCOPES
+    granted = _exchange(wire_case, _approve(wire_case, request, replace=True)["code"][0])
+    refreshed = wire_case.client.post(
+        "/api/mcp/token", headers=_basic(), data=_refresh_form(str(granted["refresh_token"]))
+    )
+    assert refreshed.status_code == 200, refreshed.text
+
+    for token in (granted["access_token"], refreshed.json()["access_token"]):
+        catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=str(token)))
+        assert catalog.keys() - plain.keys() == {"list_venue_account_states", "get_wallet_overview"}
+        assert plain.keys() <= catalog.keys()
+        account = _call_tool(wire_case, "list_venue_account_states", {}, str(token))
+        assert account.get("isError") is not True
+        order = _call_tool(wire_case, "cancel_order", {"command_id": "none"}, str(token))
+        assert order["isError"] is True
+        assert "insufficient_scope" in _challenge(order)
+
+
+def test_client_without_the_account_scope_cannot_ask_for_it(wire_case: HttpCase) -> None:
+    """The existing connectors stay without account data.
+
+    Given: A client that was registered with the default scopes.
+    When: It asks for the account scope, and calls an account tool with its normal token.
+    Then: The first ends as ``invalid_scope``, and the second is refused.
+    """
+    response = wire_case.client.get(
+        "/api/mcp/authorize", params=_authorize_params(scope=" ".join(_ACCOUNT_SCOPES))
+    )
+    refused = _call_tool(wire_case, "list_venue_account_states", {}, _access_token(wire_case))
+
+    assert "error=invalid_scope" in response.headers["location"]
+    assert refused["isError"] is True
+    assert "insufficient_scope" in _challenge(refused)
 
 
 async def test_oauth_never_widens_narrow_signed_permissions(

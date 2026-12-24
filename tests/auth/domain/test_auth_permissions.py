@@ -27,13 +27,17 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
+from snapper.auth.domain.permissions import OAUTH_ONLY_PERMISSIONS
 from snapper.auth.domain.permissions import RESOURCE_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
+from snapper.auth.domain.permissions import get_oauth_permission_ceiling
+from snapper.auth.domain.permissions import get_session_permissions
 from snapper.auth.domain.permissions import is_ai_review_decision_capable
 from snapper.auth.domain.permissions import role_grants_permission
 from snapper.auth.domain.roles import UserRole
+from snapper.auth.routes import _refresh_permissions
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.auth.schemas.tokens import TokenPair
@@ -2233,7 +2237,64 @@ class TestCapabilityPermissionSets:
             for version in (None, 1, 2, 3, 4):
                 forged = get_effective_permissions(role, [p.value for p in Permission], version)
                 assert bool(HUMAN_OWNER_PERMISSIONS & forged) is holds
+            assert bool(HUMAN_OWNER_PERMISSIONS & get_oauth_permission_ceiling(role)) is holds
         assert not HUMAN_OWNER_PERMISSIONS & permissions_for_oauth_scopes(VALID_OAUTH_SCOPES)
+
+    def test_account_data_of_a_delegate_needs_an_oauth_login(self) -> None:
+        """A web login may read account data, and the role alone never can.
+
+        Given: The role of AI delegates, which other agents hold as well.
+        When: Its grants are looked up with and without the permission in the token.
+        Then: Only a token that names it has it, no other AI role can name it,
+            and a refreshed session drops it.
+        """
+        account = Permission.READ_ACCOUNT_STATE
+        named = [Permission.READ_POSITIONS.value, account.value]
+        version_two = [p.value for p in self._v2_role_permissions(UserRole.AI_DELEGATE)]
+
+        assert {UserRole.AI_DELEGATE: frozenset({account})} == OAUTH_ONLY_PERMISSIONS
+        assert account not in get_effective_permissions(UserRole.AI_DELEGATE)
+        assert account not in get_effective_permissions(UserRole.AI_DELEGATE, version_two, 2)
+        assert account in get_effective_permissions(UserRole.AI_DELEGATE, named, 4)
+        for role in (UserRole.AI_REVIEWER, UserRole.AI_RESEARCHER):
+            assert account not in get_effective_permissions(role, named, 4)
+        assert get_session_permissions(UserRole.AI_DELEGATE, named, 4) == {
+            Permission.READ_POSITIONS
+        }
+
+    def test_refresh_after_a_change_of_role_drops_account_access(self) -> None:
+        """A user who becomes a delegate keeps no account access from before.
+
+        Given: A refresh token of a viewer, whose user is a delegate now.
+        When: The refresh route looks up what the new session may carry.
+        Then: Reading positions stays, reading the account goes, and the
+            session can be minted.
+        """
+        manager = TokenManager()
+        viewer = AuthPrincipal(username="user", role=UserRole.VIEWER, user_public_id="user-1")
+        claims = manager.verify_token(manager.create_tokens(viewer).refresh_token)
+        assert claims is not None
+        delegate = viewer.model_copy(update={"role": UserRole.AI_DELEGATE})
+
+        permissions = _refresh_permissions(delegate, claims)
+
+        assert permissions is not None
+        assert Permission.READ_POSITIONS in permissions
+        assert Permission.READ_ACCOUNT_STATE not in permissions
+        assert manager.create_tokens(delegate, permissions=permissions).access_token
+
+    def test_only_an_oauth_token_may_name_an_oauth_only_permission(self) -> None:
+        """A session of a delegate can't be minted with account access.
+
+        Given: A principal of the delegate role.
+        When: Session tokens are requested with the account permission.
+        Then: The request is refused.
+        """
+        principal = AuthPrincipal(
+            username="delegate", role=UserRole.AI_DELEGATE, user_public_id="user-1"
+        )
+        with pytest.raises(PermissionScopeError, match="read:account_state"):
+            TokenManager().create_tokens(principal, permissions=[Permission.READ_ACCOUNT_STATE])
 
     def test_permission_values_are_dedicated_to_their_capabilities(self) -> None:
         """The new read and management permissions have stable wire values."""

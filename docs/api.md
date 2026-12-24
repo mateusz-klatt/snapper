@@ -3213,7 +3213,9 @@ and `/api/mcp/.well-known/openid-configuration`. Setting
 - `GET /.well-known/oauth-protected-resource/api/mcp` and
   `GET /api/mcp/.well-known/oauth-protected-resource` return the same RFC 9728
   document: the exact resource, its authorization server, and the scopes
-  `snapper.read` and `offline_access`.
+  `snapper.read` and `offline_access`. The optional scope
+  `snapper.account.read` is accepted but not listed, because assistants often
+  ask for every listed scope, and a client without it would be refused.
 - `GET /.well-known/oauth-authorization-server/api/mcp` and
   `GET /api/mcp/.well-known/oauth-authorization-server` return the same RFC 8414
   document: authorize, token and revocation endpoints, `S256` only,

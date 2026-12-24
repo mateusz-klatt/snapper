@@ -644,15 +644,18 @@ async def test_login_without_account_scope_and_writing_agents_are_refused(
     assert envelope["details"] == {}
 
 
-def test_web_logins_cannot_ask_for_the_account_scope_yet() -> None:
-    """The tool exists, but no OAuth login can reach it before the owner agrees.
+async def test_assistant_of_the_owner_gets_the_overview(world: _World) -> None:
+    """A web login with the account scope can ask, although its role can't.
 
-    Given: The scopes that an OAuth login may ask for.
-    When: They are compared with the scopes that the tool needs.
-    Then: The account scope is needed and can't be asked for.
+    Given: A login of the role that web assistants have, with the account scope.
+    When: It asks for the live wallet and for a wallet of somebody else.
+    Then: It gets the first, and the second is not found.
     """
-    assert TOOL_OAUTH_SCOPES[_TOOL] == frozenset(_READ_ACCOUNT)
-    assert SNAPPER_ACCOUNT_READ not in INITIAL_OAUTH_SCOPE_CEILING
+    claims = _claims(world, _READ_ACCOUNT, UserRole.AI_DELEGATE)
+
+    assert TOOL_OAUTH_SCOPES[_TOOL] == frozenset(_READ_ACCOUNT) <= INITIAL_OAUTH_SCOPE_CEILING
+    assert (await _call(world.repo, claims, world.live))["success"] is True
+    assert (await _call(world.repo, claims, world.foreign))["error_code"] == "wallet_not_found"
 
 
 async def test_overview_is_unavailable_before_startup(world: _World) -> None:

@@ -2622,7 +2622,7 @@ Copy the exact redirect URI shown in the ChatGPT connector's OAuth settings.
 | `--name NAME` | string | required | Exact client name for the future consent screen |
 | `--redirect-uri URI` | string, repeatable | required | Exact registered callback URI |
 | `--auth-method METHOD` | string | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
-| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Initial-release ceiling: only `snapper.read` or `offline_access` |
+| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Only `snapper.read`, `offline_access` or `snapper.account.read` |
 
 Redirect URIs are stored without normalization because the authorization flow
 must compare them exactly. The command accepts HTTPS URIs and HTTP only for the
@@ -2630,7 +2630,10 @@ exact loopback hosts `localhost`, `127.0.0.1`, and `[::1]`; it rejects fragments
 userinfo, whitespace, noncanonical spellings, and duplicates. Scope and redirect
 URI duplicates are refusals rather than silent deduplication.
 The private connector is read-only. Provisioning accepts `snapper.read`
-with optional `offline_access` for refresh tokens.
+with optional `offline_access` for refresh tokens and optional
+`snapper.account.read` for balances, P&L and limits. The last one is never a
+default: name all three scopes to get it. The scopes of a registered client
+can't be changed, so an assistant that should get it later needs a new client.
 
 Successful stdout is a one-line JSON object containing `client_id`,
 `client_secret`, and the registered public metadata. Save it immediately in the
