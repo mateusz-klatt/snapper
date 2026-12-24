@@ -386,6 +386,15 @@ def _subscription_ack_confirms(success: bool, error: str | None) -> bool:
     return success or error == _ALREADY_SUBSCRIBED_ERROR
 
 
+def _read_venue_time(text: str | None) -> datetime | None:
+    """Return a time that Kraken named, in UTC, or None if it is missing or unreadable."""
+    try:
+        moment = datetime.fromisoformat(text or "")
+    except ValueError:
+        return None
+    return None if moment.tzinfo is None else moment.astimezone(UTC)
+
+
 def _enqueue_or_drop_oldest(queue: asyncio.Queue[Any], item: Any, label: str) -> None:
     """Put item on queue, dropping the oldest if full.
 
@@ -989,7 +998,7 @@ class KrakenExchangeClient(ExchangeClientBase):
     """
 
     _trade_candle_fold_since: float | None = None
-    """Since when the current trade builder has received every trade, or None before the first."""
+    """Monotonic start of the current trade builder, or None before the first."""
 
     def __init__(
         self,
@@ -1403,7 +1412,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         brk = self._take_trade_candle_break(TradeCandleBreakReason.RESET, builder_kept=False)
         self._trade_built_candle_builder = TradeCandleBuilder(interval_seconds=60)
-        self._trade_candle_fold_since = time.time()
+        self._trade_candle_fold_since = time.monotonic()
         return brk
 
     def set_trade_candle_reset_listener(
@@ -1605,19 +1614,22 @@ class KrakenExchangeClient(ExchangeClientBase):
         forgotten. Without this boundary the first minute with a trade after that
         would never get a candle, however long the new subscription had been live.
 
+        The boundary is in Kraken's time, like the trades, so an error of the local
+        clock can't move it. An answer from before the current builder proves nothing,
+        because the builder is replaced when a connection breaks.
+
         Args:
             ws_symbol: Wire-format symbol of the stream, if known.
 
         Returns:
-            The minute after both the confirmation of the stream and the start of
-            the current builder, or None while the stream isn't live.
+            The minute after Kraken's answer to the subscription, or None if the stream
+            isn't live, the answer names no time, or the builder is newer than the answer.
         """
-        live_since = None if ws_symbol is None else self.trade_live_since(ws_symbol)
+        answer = None if ws_symbol is None else self._health_tracker.live_answer("trade", ws_symbol)
         fold_since = self._trade_candle_fold_since
-        if live_since is None or fold_since is None:
+        if answer is None or fold_since is None or answer.received_at < fold_since:
             return None
-        since = datetime.fromtimestamp(max(live_since, fold_since), UTC)
-        return since.replace(second=0, microsecond=0) + timedelta(minutes=1)
+        return answer.sent_at.replace(second=0, microsecond=0) + timedelta(minutes=1)
 
     async def get_ohlcv(
         self,
@@ -3728,7 +3740,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         ):
             self._reset_trade_candle_epoch_for_feed_break()
         if not self._trade_built_candles_enabled:
-            self._trade_candle_fold_since = time.time()
+            self._trade_candle_fold_since = time.monotonic()
         self._trade_built_candles_enabled = True
         if (
             self._trade_built_candle_aggregator_task is None
@@ -4418,7 +4430,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                 logger.debug("Received trade control message without symbol: {}", message)
                 return
             if _subscription_ack_confirms(trade_ack.success, trade_ack.error):
-                self._health_tracker.mark_confirmed("trade", symbol)
+                self._health_tracker.mark_confirmed(
+                    "trade", symbol, venue_time=_read_venue_time(trade_ack.time_out)
+                )
                 return
             error = trade_ack.error or _UNKNOWN_SUBSCRIPTION_ERROR
             self._health_tracker.mark_failed("trade", symbol, error)

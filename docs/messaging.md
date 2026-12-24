@@ -1393,9 +1393,10 @@ Key properties:
     awaits its replay or is claimed for dark recovery, the trade builder forgets
     the symbol's history, so the first minute that streams again, which may lack
     earlier trades, is withheld exactly as after a cold start and left for the
-    native catchup to insert. A minute that begins after the stream was confirmed,
-    and after the builder itself started, lacks nothing, so the first trade of a
-    pair that was quiet until then gets its candle. The minute that was open when
+    native catchup to insert. A minute that begins after Kraken's answer to the
+    subscription lacks nothing, so the first trade of a pair that was quiet until
+    then gets its candle. Kraken's own time in the answer counts, not the local
+    clock, and only if the builder is older than the answer. The minute that was open when
     the stream broke is dropped, because it lacks the trades that followed. A trade row
     that fails to parse is handled the same way: its stream stops counting as
     live until their next frame and their open minutes are dropped, so no flat
