@@ -9,6 +9,7 @@ from uuid import uuid7
 
 import httpx
 import pytest
+from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.auth.dependencies import require_authentication
@@ -174,13 +175,18 @@ async def test_restored_order_leaves_the_list(repository: SQLAlchemyRepository) 
     """Read the state of the moment.
 
     Given: A rejected order that the reconciliation finds at the venue later.
-    When: The list is read before and after its command is accepted again.
+    When: The list is read before and after a newer version of its command is accepted.
     Then: It is only in the first answer.
     """
     await _save(repository, _command("late", "rejected"))
     assert _ids(await _get(repository)) == ["late"]
+    now = datetime.now(UTC)
+    accepted = _command("late", "accepted")
     async with repository.session() as session:
-        await session.execute(update(TradeCommand).values(status="accepted"))
+        accepted.public_id = await session.scalar(select(TradeCommand.public_id)) or ""
+        await session.execute(update(TradeCommand).values(known_to=now))
+        accepted.timestamp = now
+        session.add(accepted)
         await session.commit()
     assert _ids(await _get(repository)) == []
 
