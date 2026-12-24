@@ -1259,11 +1259,11 @@ def test_first_traded_minute_of_a_live_stream_is_complete(
 
 
 def test_live_stretch_proves_nothing_after_an_eviction() -> None:
-    """A builder that dropped a symbol for space can't trust the stream's start.
+    """A builder that dropped a symbol for space can't trust the stream's start alone.
 
     Given: Room for one symbol, and BTC-USD dropped for ETH-USD within 11:00.
     When: BTC-USD trades again at 11:00 and 11:01, on a stream live since 10:00.
-    Then: Its 11:00 and 11:01 are withheld and 11:02 is emitted.
+    Then: Its 11:00 lacks the first trade and is withheld, 11:01 and 11:02 are emitted.
     """
     builder = TradeCandleBuilder(retention=TradeCandleRetentionPolicy(max_symbols=1))
     base = datetime(2026, 12, 16, 11, 0, 5, tzinfo=UTC)

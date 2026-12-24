@@ -324,9 +324,9 @@ class TradeCandleBuilder:
 
         One monotonic watermark boundary survives symbol-history eviction. New
         histories cannot publish at or before it, even if an old replay arrives
-        before a fragment from the newer evicted active minute. After an eviction
-        the start of the live stretch proves nothing either, because this builder
-        itself dropped trades that arrived later.
+        before a fragment from the newer evicted active minute. The start of a
+        live stretch doesn't lift that boundary, because this builder itself
+        dropped trades that arrived later.
         """
         history = self._histories.get(symbol)
         if history is not None:
@@ -342,7 +342,7 @@ class TradeCandleBuilder:
         start = self._history_start
         if start is None:
             start = minute + timedelta(minutes=1)
-        if receipt.complete_from is not None and self._forgotten_start is None:
+        if receipt.complete_from is not None:
             start = receipt.complete_from
         elif receipt.observed_at is not None:
             start = max(start, minute + timedelta(minutes=1), receipt.observed_at)
