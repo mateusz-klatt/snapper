@@ -1054,6 +1054,10 @@ def _given_command_materials(repository: MagicMock, commands: tuple[TradeCommand
     repository.require_consistent_trade_command_material = AsyncMock(side_effect=_proof)
 
 
+_LATER_FILLS = OrderFillSummary(vwap=97.0, covered_qty=0.8, fee_total=0.6, fee_currency="USD")
+"""Fills that cover more than a snapshot of 0.5, as if the order had filled further meanwhile."""
+
+
 def _make_sweep_executor() -> Any:
     """Build an executor wired for Phase E sweep tests."""
     ex = _make_executor()
@@ -3688,13 +3692,13 @@ class TestDeferredGapHoldsTerminal:
 
     @pytest.mark.asyncio
     async def test_priced_snapshot_still_gets_summary_fees(self) -> None:
-        """A usable snapshot price no longer skips the fee summary.
+        """A usable snapshot price no longer skips the fills summary.
 
-        Given: a priced snapshot without commission data and a
+        Given: a limit order's snapshot without commission data and a
             coverage-complete fills summary carrying fees,
         When: the fill-gap pass runs,
-        Then: the corrective keeps the snapshot price AND carries the
-            summary's cumulative fee.
+        Then: the corrective carries the price that was paid, not the limit,
+            AND the summary's cumulative fee.
         """
         ex = _make_sweep_executor()
         ex._process_execution = AsyncMock()
@@ -3707,6 +3711,245 @@ class TestDeferredGapHoldsTerminal:
         snapshot = _make_order_snapshot(filled=0.5, price=100.0)
         await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
         corrective = ex._process_execution.await_args.args[0]
-        assert corrective.last_price == 100.0
+        assert corrective.last_price == 99.0
         assert corrective.cum_fee == pytest.approx(0.6)
         assert corrective.cum_fee_currency == "USD"
+
+
+class TestCorrectivePrice:
+    """The reconciliation books a missing fill at the price that was paid (#985)."""
+
+    async def _corrective_price(
+        self,
+        pending: PendingOrderState,
+        filled: float,
+        booked: list[dict[str, float]] | Exception,
+        average_price: float = 99.0,
+    ) -> float:
+        """Book the missing part of an order with a limit of 100 and an average of 99."""
+        ex = _make_sweep_executor()
+        ex._process_execution = AsyncMock()
+        ex.repository.get_executions_for_order = AsyncMock(
+            side_effect=booked if isinstance(booked, Exception) else None,
+            return_value=booked,
+        )
+        pending.order_public_id = "ord-pub-1"
+        missing, side = filled - pending.last_seen_cum_qty, OrderSideEnum(pending.request.side)
+        snapshot = replace(
+            _make_order_snapshot(filled=filled, price=100.0),
+            side=side,
+            average_price=average_price,
+            fee=0.2,
+            fee_currency="EUR",
+        )
+        await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
+        corrective = ex._process_execution.await_args.args[0]
+        assert corrective.side == side
+        assert corrective.last_qty == pytest.approx(missing)
+        price = corrective.last_price
+        assert isinstance(price, float)
+        return price
+
+    async def test_limit_order_is_booked_at_the_price_that_was_paid(self) -> None:
+        """Book a fill at the venue's average, not at the limit.
+
+        Given: A purchase with a limit of 100 that the venue filled at 99, and no fill of
+            it is booked.
+        When: The reconciliation books it.
+        Then: It costs exactly 99 each.
+        """
+        assert await self._corrective_price(_make_pending(), 1.0, []) == 99.0
+
+    async def test_rest_of_a_partly_booked_order_gets_its_own_price(self) -> None:
+        """Take what is booked out of the average before pricing the rest.
+
+        Given: 0.4 of the order are booked at 97.5, and the venue filled 1.0 at 99 on average.
+        When: The reconciliation books the missing 0.6.
+        Then: They cost 100 each, so both parts together cost what the venue took.
+        """
+        price = await self._corrective_price(
+            _make_pending(cum_qty=0.4), 1.0, [{"size": 0.4, "price": 97.5}]
+        )
+        assert price == pytest.approx(100.0)
+        assert price * 0.6 + 97.5 * 0.4 == pytest.approx(99.0)
+
+    @pytest.mark.parametrize(
+        ("filled", "booked"),
+        [
+            (1.0, RuntimeError("database away")),
+            (1.0, [{"size": 0.39, "price": 97.5}]),
+            (0.4001, [{"size": 0.4, "price": 98.95}]),
+            (0.4001, [{"size": 0.4, "price": 99.05}]),
+        ],
+        ids=["unreadable", "not-the-whole-quantity", "too-high", "too-low"],
+    )
+    async def test_average_is_used_when_the_rest_has_no_provable_price(
+        self, filled: float, booked: list[dict[str, float]] | Exception
+    ) -> None:
+        """Fall back to the average of the whole order, never to its limit.
+
+        Given: 0.4 of the order are booked, but their amount is unreadable or incomplete,
+            or it leaves an impossible price for a tiny rest.
+        When: The reconciliation books the rest.
+        Then: It costs 99 each, the average of the order.
+        """
+        assert await self._corrective_price(_make_pending(cum_qty=0.4), filled, booked) == 99.0
+
+    async def test_average_is_used_for_an_order_without_a_row(self) -> None:
+        """Don't look for booked fills of an order whose row isn't known yet.
+
+        Given: 0.4 of an order are booked, and its row in the database isn't known.
+        When: The price of the rest is looked up.
+        Then: It is the average of the order, and nothing is read.
+        """
+        ex = _make_sweep_executor()
+        ex.repository.get_executions_for_order = AsyncMock()
+        snapshot = replace(_make_order_snapshot(filled=1.0), average_price=99.0)
+        resolution = base_module._FillSummaryResolution(100.0, None, False)
+        price = await ex._corrective_price(_make_pending(cum_qty=0.4), snapshot, 0.6, resolution)
+        assert price == 99.0
+        ex.repository.get_executions_for_order.assert_not_awaited()
+
+    async def test_rest_of_a_sale_after_two_booked_fills_gets_its_own_price(self) -> None:
+        """Price the rest of a sale the same way, with every booked fill.
+
+        Given: A sale with a limit of 100 that the venue filled at 101 on average, of which
+            0.2 are booked at 101.5 and 0.2 at 102.
+        When: The reconciliation books the missing 0.6.
+        Then: All parts together bring what the venue paid.
+        """
+        price = await self._corrective_price(
+            _make_pending(cum_qty=0.4, side="sell"),
+            1.0,
+            [{"size": 0.2, "price": 101.5}, {"size": 0.2, "price": 102.0}],
+            average_price=101.0,
+        )
+        assert price * 0.6 + 101.5 * 0.2 + 102.0 * 0.2 == pytest.approx(101.0)
+
+    @pytest.mark.parametrize("average_price", [0.0, float("nan")], ids=["zero", "nan"])
+    async def test_average_that_is_no_price_is_ignored(self, average_price: float) -> None:
+        """Keep the limit when the venue reports an average that can't be a price.
+
+        Given: A filled order whose average is zero or not a number.
+        When: The reconciliation books it.
+        Then: It costs the limit, as for an order without an average.
+        """
+        price = await self._corrective_price(_make_pending(), 1.0, [], average_price=average_price)
+        assert price == 100.0
+
+    @pytest.mark.parametrize(
+        ("filled", "known", "price", "waited"),
+        [
+            (0.8, {"price": 100.0}, 97.0, 1),
+            (0.5, {"price": 100.0}, 100.0, 2),
+            (0.5, {"price": None}, 97.0, 0),
+            (0.5, {"price": 100.0, "average_price": 99.0}, 99.0, 0),
+        ],
+        ids=["next-snapshot-agrees", "never-agrees", "no-limit", "average-in-the-snapshot"],
+    )
+    async def test_order_that_fills_further_while_it_is_read_waits_for_its_price(
+        self, filled: float, known: dict[str, float | None], price: float, waited: int
+    ) -> None:
+        """Wait for a snapshot that is as new as the fills, but not for ever.
+
+        Given: A Futures order whose first snapshot shows 0.5, and a summary of its fills that
+            already covers 0.8 at 97.
+        When: The reconciliation runs until it books, with later snapshots that agree or not.
+        Then: An order with a limit waits for the agreement, at most two cycles, and gets the
+            limit only after that. An order without one, or with an average of its own, is
+            booked at once.
+        """
+        pending = _make_pending()
+        ex = _make_sweep_executor()
+        ex.exchange_client.get_order_fill_summary = AsyncMock(return_value=_LATER_FILLS)
+
+        async def book(report: ExecutionUpdate) -> None:
+            """Take the correction into the books."""
+            pending.last_seen_cum_qty = report.cum_qty
+
+        ex._process_execution = AsyncMock(side_effect=book)
+        snapshot = replace(_make_order_snapshot(filled=0.5), **known)
+        outcomes: list[str] = []
+        for _ in range(4):
+            outcomes.append(await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot))
+            snapshot = replace(snapshot, filled=filled)
+        assert outcomes == ["deferred"] * waited + ["emitted"] + ["no_gap"] * (3 - waited)
+        corrective = ex._process_execution.await_args.args[0]
+        assert (corrective.last_price, corrective.last_qty) == (price, filled)
+        assert ex._gap_fee_deferrals == {}
+
+    async def test_order_that_waited_long_enough_is_not_held_again(self) -> None:
+        """Keep the whole wait of an order below the time that the engine gives it.
+
+        Given: An order that has already waited two cycles, for example for its fee, and
+            whose fills cover more than its snapshot.
+        When: Two cycles find the gap, and the first can't publish the correction.
+        Then: Both try to book it at the limit. Neither waits for a better price.
+        """
+        ex = _make_sweep_executor()
+        ex.exchange_client.get_order_fill_summary = AsyncMock(return_value=_LATER_FILLS)
+        ex._process_execution = AsyncMock()
+        ex._gap_fee_deferrals["ex-1"] = 2
+        snapshot = _make_order_snapshot(filled=0.5, price=100.0)
+        for _ in range(2):
+            await ex._reconcile_fill_gap("kraken", "ex-1", _make_pending(), snapshot)
+        prices = [call.args[0].last_price for call in ex._process_execution.await_args_list]
+        assert prices == [100.0, 100.0]
+
+    async def test_fill_that_is_being_booked_right_now_is_not_priced_twice(self) -> None:
+        """Leave the rest alone while a live fill of the order is on its way into the books.
+
+        Given: An order that the venue filled, and a live fill that holds the order's lock
+            until it is published.
+        When: The reconciliation finds the gap, and again after the lock is free.
+        Then: It books nothing in the first cycle, because the live fill makes the gap
+            smaller. The next cycle books what is still missing.
+        """
+        ex = _make_sweep_executor()
+        ex._process_execution = AsyncMock()
+        pending = _make_pending()
+        snapshot = replace(
+            _make_order_snapshot(filled=1.0), average_price=99.0, fee=0.2, fee_currency="EUR"
+        )
+        async with pending.fill_lock:
+            outcome = await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
+        assert outcome == "deferred"
+        ex._process_execution.assert_not_awaited()
+        await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot)
+        ex._process_execution.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        ("live_qty", "outcome"),
+        [(0.7, "deferred"), (1.0, "no_gap")],
+        ids=["part-of-the-rest", "whole-rest"],
+    )
+    async def test_fill_that_arrives_during_the_look_up_is_not_priced_twice(
+        self, live_qty: float, outcome: str
+    ) -> None:
+        """Drop a price that belongs to another quantity than the one still missing.
+
+        Given: 0.4 of an order are booked, and the venue filled 1.0.
+        When: The venue's own report of the next fill is booked while the booked fills are read.
+        Then: The reconciliation books nothing in this cycle. If something is still missing,
+            the next cycle prices only that. Otherwise the order leaves no waiting count.
+        """
+        ex = _make_sweep_executor()
+        ex._process_execution = AsyncMock()
+        ex._gap_fee_deferrals["ex-1"] = 1
+        pending = _make_pending(cum_qty=0.4)
+        pending.order_public_id = "ord-pub-1"
+
+        async def read_while_a_fill_arrives(*_args: object, **_kwargs: object) -> list[object]:
+            """Book the venue's report before the stored fills are returned."""
+            pending.last_seen_cum_qty = live_qty
+            return [{"size": 0.4, "price": 97.5}]
+
+        ex.repository.get_executions_for_order = read_while_a_fill_arrives
+        snapshot = replace(
+            _make_order_snapshot(filled=1.0), average_price=99.0, fee=0.2, fee_currency="EUR"
+        )
+
+        assert await ex._reconcile_fill_gap("kraken", "ex-1", pending, snapshot) == outcome
+
+        ex._process_execution.assert_not_awaited()
+        assert ex._gap_fee_deferrals == ({"ex-1": 1} if outcome == "deferred" else {})

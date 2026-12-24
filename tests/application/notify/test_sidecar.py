@@ -55,6 +55,7 @@ from snapper.application.notify.sidecar import _OutageDelay
 from snapper.application.notify.sidecar import _PrefetchedBatchCaches
 from snapper.application.notify.sidecar import _priority_to_apns
 from snapper.application.notify.sidecar import describe_sidecar_task
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.core.json_types import JsonObject
@@ -1800,6 +1801,7 @@ class TestSidecarStart:
             "admin.membership_revoked",
             LIVE_WALLET_SAFETY_TOPIC,
             RECOVERY_REFUSAL_TOPIC,
+            UNMATCHED_FILL_TOPIC,
         }
 
     @pytest.mark.asyncio

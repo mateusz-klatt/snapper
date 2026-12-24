@@ -35,19 +35,6 @@ from snapper.strategies.missing_candles import MissingCandleTracker
 logger = logging.getLogger(__name__)
 
 
-def _apply_missing_candle(
-    status: HealthStatus, meta: JsonObject, missing: MissingCandle | None
-) -> HealthStatus:
-    """Flag overdue candles on a healthy heartbeat with no degradation metadata."""
-    if missing is None or status != HealthStatusEnum.HEALTHY:
-        return status
-    if DEGRADED_CODE_META_KEY in meta or DEGRADED_REASON_META_KEY in meta:
-        return status
-    meta[DEGRADED_CODE_META_KEY] = DEGRADED_MISSING_CLOSED_CANDLE
-    meta[DEGRADED_REASON_META_KEY] = missing.reason
-    return HealthStatusEnum.WARNING
-
-
 class StrategyHealthMonitor:
     """Monitors strategy health and emits periodic heartbeats.
 
@@ -165,23 +152,37 @@ class StrategyHealthMonitor:
             feed_health[feed_key] = entry
         return feed_health
 
-    def _degradation(self) -> tuple[str, str | None] | None:
-        """Combine the strategy's own problem with a signal write that has hung.
+    def _degradation(self, missing: MissingCandle | None) -> tuple[str, str | None] | None:
+        """Combine all problems of the strategy under the code of the worst one.
 
-        The own problem can concern an open position, so it keeps its code and
-        the hung write is only added to its reason.
+        A problem that the strategy reports itself can concern an open position, so
+        it comes first. A missing candle comes before a signal write that has hung,
+        because that write is over and stays reported for a while.
+
+        Args:
+            missing: Overdue candle that this heartbeat may report.
 
         Returns:
-            The reason and its code, or ``None`` when there is no problem.
+            Every reason and the code of the first, or ``None`` without a problem.
         """
+        problems: list[tuple[str, str | None]] = []
+        own = self.strategy.degraded_reason
+        if isinstance(own, str):
+            problems.append((own, self.strategy.degraded_code))
+        if missing is not None:
+            problems.append((missing.reason, DEGRADED_MISSING_CLOSED_CANDLE))
         hung: str | None = self.strategy._signal_writes.hung_reason
-        reason = self.strategy.degraded_reason
-        if isinstance(reason, str):
-            return (f"{reason}; {hung}" if hung else reason), self.strategy.degraded_code
-        return (hung, DEGRADED_SIGNAL_WRITE_HUNG) if hung else None
+        if hung is not None:
+            problems.append((hung, DEGRADED_SIGNAL_WRITE_HUNG))
+        if not problems:
+            return None
+        return "; ".join(reason for reason, _ in problems), problems[0][1]
 
     def build_heartbeat_envelope(self, lag_ms: int, topic: str) -> HeartbeatData:
         """Build a heartbeat envelope with current strategy state.
+
+        A strategy that receives no data at all doesn't also report a missing
+        candle, because the lag explains it.
 
         Args:
             lag_ms: Milliseconds since the last subscriber frame.
@@ -202,14 +203,13 @@ class StrategyHealthMonitor:
             "expected_feeds": [*self.feed_heartbeat_topics.values()],
             "closed_candle_age_ms": self._closed_candle_ages(now),
         }
-        degradation = self._degradation()
+        candles: MissingCandleTracker | None = self.strategy._missing_candles
+        missing = candles.overdue(now) if candles is not None and self.strategy._running else None
+        degradation = self._degradation(missing if status == HealthStatusEnum.HEALTHY else None)
         if degradation is not None:
             meta[DEGRADED_REASON_META_KEY], meta[DEGRADED_CODE_META_KEY] = degradation
             if status == HealthStatusEnum.HEALTHY:
                 status = HealthStatusEnum.WARNING
-        candles: MissingCandleTracker | None = self.strategy._missing_candles
-        missing = candles.overdue(now) if candles is not None and self.strategy._running else None
-        status = _apply_missing_candle(status, meta, missing)
         return HeartbeatData(
             public_id=str(uuid7()),
             timestamp=now,

@@ -606,8 +606,9 @@ failed or hung write never blocks an exit. Paper always publishes first.
 
 A write gets 10 seconds. After that it counts as failed, so the strategy goes on
 with the next bar. Its heartbeat reports `signal_write_hung` until a later signal
-is stored. The row can still reach the database afterwards. Its public ID is
-unique, so it can't appear twice.
+is stored, but not longer than two hours after the last such write. The row can
+still reach the database afterwards. Its public ID is unique, so it can't appear
+twice.
 
 ## Built-in Strategies
 

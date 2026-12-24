@@ -625,8 +625,7 @@ def test_cli_final_stop_preserves_retry_failure(monkeypatch: pytest.MonkeyPatch)
     assert result.exception is primary
     harness.scanner.stop.assert_awaited_once()
     assert harness.retry.finalized.is_set()
-    context.term.assert_called_once()
-    assert context.socket.return_value.close.call_count == 2
+    context.destroy.assert_called_once_with(linger=cli_app._NOTIFY_LINGER_MS)
 
 
 @pytest.mark.asyncio

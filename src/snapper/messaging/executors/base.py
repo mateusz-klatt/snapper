@@ -38,6 +38,8 @@ from loguru import logger
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
+from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
@@ -477,6 +479,14 @@ deferral would hold the terminal projection and the engine's intent
 forever. Past the cap the corrective emits fee-less with a CRITICAL
 manual-reconcile signal."""
 
+_GAP_LATER_FILLS_MAX = 2
+"""Recon cycles a fill-gap corrective may wait for a snapshot as new as its fills.
+
+Normally the next cycle reads both again and they agree. If a venue never lets
+them agree, the position must not stay wrong for the sake of its price. Cycles
+that waited for the fee count as well: the engine gives up on an order after
+``TERMINAL_FILL_TIMEOUT_SECONDS``, whatever the order waits for."""
+
 _GapResult = Literal["emitted", "no_gap", "deferred", "skipped"]
 """Outcome of one fill-gap reconciliation attempt.
 
@@ -774,6 +784,13 @@ correlated again. Repeated changes are not expected; after this many the
 frame is kept as an unresolved fill with a critical alert, never dropped.
 """
 
+_CORRECTIVE_PRICE_TOLERANCE = 0.1
+"""How far the price of a missing fill may be from the order's average, as a share of it.
+
+The venue rounds its average. That error grows when the missing part is tiny, so a
+price beyond this is noise and not a fill.
+"""
+
 _RECOVERY_PROOF_READ_TIMEOUT_S = 10.0
 """Bound on one read of both durable planes when a blocked recovery retries its proof.
 
@@ -800,6 +817,16 @@ which order such a frame belongs to. A submit can take 30 s to fail and its
 lookups another 62 s. A fill dropped before that is booked from the order
 snapshot later, without its own exec id and without the venue's list of fees.
 """
+
+_UNMATCHED_FILL_NOTICE_PAUSES_S = (0.0, 60.0, 300.0)
+"""Pause before each copy of the notice about one dropped fill.
+
+The notifier may start later than the executor, and a bus frame can be lost.
+The notifier stores one alert per order, so further copies change nothing.
+"""
+
+_UNMATCHED_FILL_READ_TIMEOUT_S = 10.0
+"""Longest read of the booked fills before a dropped fill is reported unchecked."""
 
 
 _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
@@ -1018,6 +1045,7 @@ class PendingOrderState:
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
+        held_because: Code of the refusal that last held a possible reduction back.
         cancel_reported_filled: Active cancel-fill floor holding a confirmed
             cancel until local bookings catch up (set to
             ``cancel_proven_filled`` once a venue-proven final total exists, or
@@ -1091,6 +1119,7 @@ class PendingOrderState:
     interlock_blocked_pending: bool = field(default=False)
     interlock_blocked_reason: str = field(default=_INTERLOCK_REASON_MODE_UNAVAILABLE)
     live_halt_deferrals: int = field(default=0)
+    held_because: str | None = field(default=None)
     adopted_accept_publish_pending: bool = field(default=False)
     open_row_projected: bool = field(default=False)
     fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1382,6 +1411,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
+        self._unmatched_fills: dict[str, list[ExecutionUpdate]] = {}
+        self._unmatched_fill_read_lock = asyncio.Lock()
         self._pending_kraken_order_ids: dict[str, str] = {}
         self._unsent_closure_failing_since: dict[str, float] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
@@ -3022,7 +3053,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         closed, so a socket that escaped the explicit closes above would
         hang this release path forever, while ``destroy`` closes any
         straggler first.
+
+        A notice that was queued after the drain in ``stop()`` can't be sent any
+        more, so it is cancelled. A notice that never began can't forget its
+        order itself, and a restarted service must report that order again.
         """
+        for notice in self._portfolio_drift_notification_tasks:
+            notice.cancel()
+        self._unmatched_fills.clear()
         if self.subscriber is not None:
             self.subscriber.setsockopt(zmq.LINGER, 0)
             self.subscriber.close()
@@ -3851,6 +3889,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return False
         pending.live_halt_deferrals += 1
+        pending.held_because = reason
         task = asyncio.create_task(self._retry_deferred_reduction(order, pending))
         self._live_halt_retry_tasks.add(task)
         task.add_done_callback(self._live_halt_retry_tasks.discard)
@@ -10084,6 +10123,138 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             summary,
         )
 
+    def _gap_is_closed(
+        self, exchange_oid: str, pending: PendingOrderState, exchange_order: ExchangeOrderSnapshot
+    ) -> bool:
+        """Tell whether everything is booked, and forget the waiting cycles of the order then."""
+        if not self._corrective_committed(pending, exchange_order):
+            return False
+        self._gap_fee_deferrals.pop(exchange_oid, None)
+        return True
+
+    def _waits_for_newer_snapshot(
+        self,
+        exchange_name: str,
+        exchange_oid: str,
+        exchange_order: ExchangeOrderSnapshot,
+        resolution: _FillSummaryResolution,
+    ) -> bool:
+        """Let the next cycle price an order that filled further while it was read.
+
+        The fills are read after the snapshot. If they cover more, their average
+        belongs to a larger quantity, and the limit is the only other price. The
+        next cycle reads both again. After ``_GAP_LATER_FILLS_MAX`` cycles the
+        quantity is booked at the limit, because a right position matters more
+        than its price. An order without a limit has only that average, so it
+        never waits.
+
+        Args:
+            exchange_name: Venue name for the log.
+            exchange_oid: Exchange-assigned order ID.
+            exchange_order: The venue's snapshot of the order.
+            resolution: Price of the snapshot and the summary of its fills, if read.
+
+        Returns:
+            True while the correction should wait.
+        """
+        summary = resolution.summary
+        if (
+            summary is None
+            or exchange_order.price is None
+            or is_positive_finite(exchange_order.average_price)
+            or summary.covered_qty <= exchange_order.filled * (1.0 + 1e-6)
+        ):
+            return False
+        waited = self._gap_fee_deferrals.get(exchange_oid, 0)
+        if waited >= _GAP_LATER_FILLS_MAX:
+            return False
+        self._gap_fee_deferrals[exchange_oid] = waited + 1
+        logger.warning(
+            f"[{exchange_name}] Recon: the fills of {exchange_oid} cover {summary.covered_qty}, its "
+            f"snapshot only {exchange_order.filled}, pricing the gap in the next cycle"
+        )
+        return True
+
+    async def _corrective_price(
+        self,
+        pending: PendingOrderState,
+        exchange_order: ExchangeOrderSnapshot,
+        gap: float,
+        resolution: _FillSummaryResolution,
+    ) -> float | None:
+        """Price exactly the part of an order that a corrective still has to book.
+
+        The venue's average over the whole order counts, not its limit, because a
+        limit order often fills at a better price. The summary of the fills can
+        stand in for the average. It is read later than the snapshot, so it only
+        counts while it covers the same quantity. Fills that are booked already
+        take their own amount out of that average, so the rest gets what was paid
+        for it. If the booked amount can't be proven, or leaves a price far from
+        the average, the average itself is the closest honest price.
+
+        Args:
+            pending: Local state of the order.
+            exchange_order: The venue's snapshot of the order.
+            gap: Quantity that the venue filled and that isn't booked.
+            resolution: Price of the snapshot and the summary of its fills, if read.
+
+        Returns:
+            The price of the missing part. The snapshot's own price when the venue
+            reports no usable average, and None when it has none either.
+        """
+        average, summary = exchange_order.average_price, resolution.summary
+        if (
+            not is_positive_finite(average)
+            and summary is not None
+            and math.isclose(summary.covered_qty, exchange_order.filled, rel_tol=1e-6)
+        ):
+            average = summary.vwap
+        if not is_positive_finite(average):
+            return resolution.fill_price
+        booked = await self._booked_amount(pending, exchange_order.filled - gap)
+        if booked is None:
+            return average
+        price = (average * exchange_order.filled - booked) / gap
+        if abs(price - average) <= average * _CORRECTIVE_PRICE_TOLERANCE:
+            return price
+        return average
+
+    async def _booked_amount(self, pending: PendingOrderState, quantity: float) -> float | None:
+        """Sum what the stored fills of an order cost, in its quote currency.
+
+        Args:
+            pending: Local state of the order.
+            quantity: Quantity that counts as booked.
+
+        Returns:
+            The amount, or None when nothing is booked, the read fails, or the
+            stored fills don't add up to ``quantity``.
+        """
+        if quantity <= 0 or pending.order_public_id is None:
+            return None
+        try:
+            async with asyncio.timeout(_RECOVERY_PROOF_READ_TIMEOUT_S):
+                fills = await self._require_repository().get_executions_for_order(
+                    pending.order_public_id, datetime.now(UTC), clock_free=True
+                )
+            stored = sum(fill["size"] for fill in fills)
+            amount = sum(fill["size"] * fill["price"] for fill in fills)
+        except Exception as exc:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Recon: the booked fills of "
+                f"{pending.request.client_order_id} are unreadable, using the average price of "
+                f"the whole order: {exc!r}"
+            )
+            return None
+        if math.isclose(stored, quantity, rel_tol=1e-6):
+            return amount
+        logger.warning(
+            f"[{self._get_exchange_name()}] Recon: the booked fills of "
+            f"{pending.request.client_order_id} add up to {stored}, not to {quantity}, using the "
+            f"average price of the whole order"
+        )
+        return None
+
     def _maybe_defer_fee_source(
         self,
         exchange_name: str,
@@ -10276,8 +10447,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> _GapResult:
         """Emit a corrective fill if exchange shows more fills than local.
 
-        Uses the exchange order's reported price as the approximate fill
-        price for the corrective ExecutionUpdate.
+        :meth:`_corrective_price` finds out what the missing part cost.
 
         Known limitation — market orders without price:
             If the exchange reports a market order whose snapshot has
@@ -10328,7 +10498,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             approximate inside Snapper — the skip is the correct behaviour.
 
         A blocked fill recovery defers until :meth:`_retry_blocked_recovery`
-        proves the published prefix exactly.
+        proves the published prefix exactly. If a live fill is booked while the
+        price is looked up, or is being booked right now, that price belongs to
+        another quantity, so the rest waits for the next cycle.
         """
         if pending.recovery_blocked is not None and not await self._retry_blocked_recovery(
             pending, exchange_oid, exchange_order
@@ -10339,8 +10511,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if drained is not None:
             return drained
-        if self._corrective_committed(pending, exchange_order):
-            self._gap_fee_deferrals.pop(exchange_oid, None)
+        if self._gap_is_closed(exchange_oid, pending, exchange_order):
             return "no_gap"
         if not getattr(exchange_order, "filled_reported", True):
             logger.warning(
@@ -10349,7 +10520,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"(local={pending.last_seen_cum_qty}); keeping tracking for clean read-back"
             )
             return "deferred"
-        gap = exchange_order.filled - pending.last_seen_cum_qty
+        booked = pending.last_seen_cum_qty
+        gap = exchange_order.filled - booked
         snapshot_has_fee = self._snapshot_has_fee(exchange_order)
         resolution = await self._resolve_fill_summary(
             exchange_name,
@@ -10358,7 +10530,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_order.price,
             snapshot_has_fee,
         )
-        fill_price = resolution.fill_price
+        if self._waits_for_newer_snapshot(exchange_name, exchange_oid, exchange_order, resolution):
+            return "deferred"
+        fill_price = await self._corrective_price(pending, exchange_order, gap, resolution)
+        if pending.last_seen_cum_qty != booked or pending.fill_lock.locked():
+            closed = self._gap_is_closed(exchange_oid, pending, exchange_order)
+            return "no_gap" if closed else "deferred"
         if fill_price is None:
             logger.error(
                 f"[{exchange_name}] Recon: fill gap for {exchange_oid} "
@@ -10385,8 +10562,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             resolution.summary,
         )
         await self._process_execution(corrective)
-        self._gap_fee_deferrals.pop(exchange_oid, None)
-        if not self._corrective_committed(pending, exchange_order):
+        if not self._gap_is_closed(exchange_oid, pending, exchange_order):
             logger.warning(
                 f"[{exchange_name}] Recon: corrective for {exchange_oid} did not "
                 f"COMMIT (publish failed or the fill was orphan-buffered) — treating "
@@ -10752,7 +10928,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         applies, because the frames may belong to that order. Once a
         tracked order has the id, its frames don't expire: they are booked
         as soon as its row and its acceptance are written, and the
-        heartbeat must not drop them in between.
+        heartbeat must not drop them in between. The owners of a live
+        wallet are told about a dropped fill that is not booked.
 
         Called from two sites:
 
@@ -10773,6 +10950,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             frames = self.orphaned_executions[key]
             fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)
+            self._schedule_unmatched_fill_page(
+                key, [frame for frame, arrived in frames if now - arrived > ttl_s]
+            )
             if fresh:
                 self.orphaned_executions[key] = fresh
             else:
@@ -10784,6 +10964,148 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Dropped {dropped} orphaned executions after TTL "
                 f"(total drops: {self.orphan_drop_count})"
             )
+
+    def _schedule_unmatched_fill_page(
+        self, exchange_order_id: str, expired: list[ExecutionUpdate]
+    ) -> None:
+        """Queue a page when a live wallet drops a fill, without waiting for it.
+
+        Only a trade frame with a quantity is a fill. A status frame, or a
+        trade frame that only ends an order, reports nothing new. A later
+        fill joins the notice of its order while that one is still repeated.
+
+        Args:
+            exchange_order_id: Exchange-assigned order ID of the frames.
+            expired: Frames that found no order in time.
+        """
+        if self.msg_publisher is None or self._account_mode() == "paper":
+            return
+        fills = [
+            frame
+            for frame in expired
+            if frame.exec_type == "trade" and is_positive_finite(frame.last_qty)
+        ]
+        if not fills:
+            return
+        if exchange_order_id in self._unmatched_fills:
+            self._unmatched_fills[exchange_order_id].extend(fills)
+            return
+        self._unmatched_fills[exchange_order_id] = fills
+        task = asyncio.create_task(
+            self._publish_unmatched_fill_page(self.msg_publisher, exchange_order_id, fills)
+        )
+        self._portfolio_drift_notification_tasks.add(task)
+        task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
+
+    async def _publish_unmatched_fill_page(
+        self,
+        publisher: MessagePublisher,
+        exchange_order_id: str,
+        fills: list[ExecutionUpdate],
+    ) -> None:
+        """Repeat the notice until the fills are booked, keeping every error out of execution.
+
+        Args:
+            publisher: Sender of this run of the executor.
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order. Later ones join this list.
+        """
+        try:
+            for pause_s in _UNMATCHED_FILL_NOTICE_PAUSES_S:
+                await asyncio.sleep(pause_s)
+                try:
+                    page = await self._build_unmatched_fill_page(
+                        publisher.tracker, exchange_order_id, fills
+                    )
+                    if page is None:
+                        return
+                    await publisher.send(UNMATCHED_FILL_TOPIC, page, flags=zmq.NOBLOCK)
+                except Exception as exc:
+                    logger.warning(
+                        f"[{self._get_exchange_name()}] Could not publish the alert about the "
+                        f"dropped fill of {exchange_order_id}: {exc!r}"
+                    )
+        finally:
+            self._unmatched_fills.pop(exchange_order_id, None)
+
+    async def _build_unmatched_fill_page(
+        self, tracker: SequenceTracker, exchange_order_id: str, fills: list[ExecutionUpdate]
+    ) -> UnmatchedFillPage | None:
+        """Describe the dropped fills of one order that are not booked.
+
+        Reconciliation books a missing quantity under an ID of its own that names
+        the order. The venue's own report can still follow, so such an order
+        counts as booked. If nobody can look, every fill counts as unbooked: an
+        alert too many is better than a wrong position that nobody knows about.
+
+        Args:
+            tracker: Source of the message's session and sequence.
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order.
+
+        Returns:
+            The notice, or None if every fill is booked by now.
+        """
+        pair = next((fill.symbol for fill in fills if fill.symbol), None)
+        booked = None if pair is None else await self._read_booked_fill_ids(exchange_order_id, pair)
+        ids = booked or set()
+        if any(exec_id.startswith(f"recon-{exchange_order_id}-") for exec_id in ids):
+            return None
+        unbooked = {
+            fill.exec_id or position: fill
+            for position, fill in enumerate(fills)
+            if fill.exec_id not in ids
+        }
+        if not unbooked:
+            return None
+        quantity = sum((Decimal(str(fill.last_qty)) for fill in unbooked.values()), Decimal())
+        return UnmatchedFillPage(
+            sequence_id=tracker.next_sequence(UNMATCHED_FILL_TOPIC),
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+            session_id=tracker.session_id,
+            wallet_public_id=self.wallet_public_id,
+            exchange=self._get_exchange_name(),
+            exchange_order_id=exchange_order_id,
+            instrument=pair,
+            side=TradeSideEnum(fills[0].side.value),
+            quantity=f"{quantity:f}",
+            is_checked=booked is not None,
+        )
+
+    async def _read_booked_fill_ids(self, exchange_order_id: str, pair: str) -> set[str] | None:
+        """Read the IDs of the booked fills of a market, for one dropped order at a time.
+
+        Many unknown orders at once must not take the connections that the
+        booking of other fills needs.
+
+        Args:
+            exchange_order_id: Order to name in the log.
+            pair: Market of its fills.
+
+        Returns:
+            The IDs, or None if the read failed.
+        """
+        shard_key = compute_shard_key(
+            instrument=pair,
+            exchange=self._get_exchange_name(),
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=self.wallet_public_id,
+            strategy_tag=None,
+        )
+        try:
+            repository = self._require_sqlalchemy_repository()
+            async with (
+                self._unmatched_fill_read_lock,
+                asyncio.timeout(_UNMATCHED_FILL_READ_TIMEOUT_S),
+            ):
+                return await repository.get_fill_exec_ids_for_shard(shard_key)
+        except Exception as exc:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Could not check whether the dropped fill of "
+                f"{exchange_order_id} is booked, alerting anyway: {exc!r}"
+            )
+            return None
 
     async def _flush_orphaned_inline(self, exchange_order_id: str) -> None:
         """Process a buffered orphan execution synchronously, in caller order.

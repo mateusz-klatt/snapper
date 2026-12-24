@@ -270,8 +270,9 @@ heartbeats, so counting the first one would page on any brief database blip."""
 _CANDLE_FLUSH_INTERVAL_S = 30.0
 """Cadence for the time-driven higher-TF candle flush (Phase 1b forward-fill).
 
-Only started when ``candle_forward_fill`` is enabled. Well under the 300s
-smallest synthesizable timeframe, so a wall-clock-sealed or forward-filled
+Only started when ``candle_forward_fill`` is enabled, the full minute grid is
+active, or the venue's scheduled closures end its open windows. Well under the
+300s smallest synthesizable timeframe, so a wall-clock-sealed or forward-filled
 higher-TF bar is at most ~one interval late.
 
 Applies to the higher-TF flush ALONE. The native-1m finalizer used to share it
@@ -1458,7 +1459,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             self._candle_repair_loop(self._get_data_exchange())
         )
         tasks.append(self._candle_repair_loop_task)
-        if self._candle_aggregator.forward_fill or self._candle_aggregator.requires_full_grid():
+        if (
+            self._candle_aggregator.forward_fill
+            or self._candle_aggregator.requires_full_grid()
+            or self._seals_closed_sessions()
+        ):
             self._candle_flush_loop_task = asyncio.create_task(
                 self._candle_flush_loop(self._get_data_exchange())
             )
@@ -2684,6 +2689,37 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         return False
 
+    def _seals_closed_sessions(self) -> bool:
+        """Whether a scheduled closure ends this venue's open higher-TF windows.
+
+        A window closes when a later 1m arrives. On a venue with sessions the next
+        one comes only after the closure, so such a venue overrides this together
+        with :meth:`_flush_ended_windows` to emit its last windows during the
+        closure. A venue that never closes has no use for it.
+
+        Returns:
+            ``True`` if the flush loop must run for this publisher's closures.
+        """
+        return False
+
+    def _flush_ended_windows(
+        self, aggregator: CandleAggregator, now: datetime
+    ) -> list[tuple[str, CandleUpdate]]:
+        """Collect the higher-TF bars that one flush tick may emit.
+
+        An override has to leave a window open for at least a minute after its
+        end. A restart in that minute rebuilds the window that just ended, see
+        :meth:`_seed_aggregator_from_db`, and would publish it a second time.
+
+        Args:
+            aggregator: The aggregator whose windows are evaluated.
+            now: Wall-clock time of the tick (UTC).
+
+        Returns:
+            Bars to publish as ``(timeframe_label, candle)`` pairs.
+        """
+        return aggregator.flush(now)
+
     def _supports_minute_completion(self) -> bool:
         """Whether a flat bar for a tradeless minute is TRUE on this venue.
 
@@ -3908,11 +3944,13 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     async def _candle_flush_loop(self, exchange: MarketDataExchange) -> None:
         """Drive the time-driven higher-TF candle flush (Phase 1b forward-fill).
 
-        Started only when ``candle_forward_fill`` is enabled and higher
-        timeframes are synthesized. Every :data:`_CANDLE_FLUSH_INTERVAL_S` it asks
-        the aggregator to seal any wall-clock-ended higher-TF window and
-        forward-fill empty windows, then publishes each resulting bar exactly like
-        the live fold path — which means published AND persisted:
+        Started only when higher timeframes are synthesized and
+        ``candle_forward_fill`` is enabled, the full minute grid is active or the
+        venue seals its closed sessions. Every :data:`_CANDLE_FLUSH_INTERVAL_S` it
+        collects the bars of :meth:`_flush_ended_windows`, which by default seals
+        any wall-clock-ended higher-TF window and forward-fills empty windows, then
+        publishes each resulting bar exactly like the live fold path — which means
+        published AND persisted:
         :meth:`_publish_synthesized_candle` enqueues a ``source='synthesized'``
         row under the same persist gate as the native path. One bad tick is
         logged and never kills the loop, mirroring :meth:`_heartbeat_loop`.
@@ -3936,7 +3974,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                     break
                 if self._candle_aggregator is None or not self._wall_clock_flush_due():
                     continue
-                flushed = self._candle_aggregator.flush(datetime.now(UTC))
+                flushed = self._flush_ended_windows(self._candle_aggregator, datetime.now(UTC))
                 self._drain_aggregator_repair_signals()
                 for tf_label, synth in flushed:
                     await self._publish_synthesized_candle(synth, exchange, tf_label)
