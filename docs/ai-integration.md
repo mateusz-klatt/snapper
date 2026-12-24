@@ -513,8 +513,10 @@ to `caps_enforcer_getter` at registration.
     fields of `submit_manual_order` without `idempotency_key`,
     `operator_public_id` and `ai_review_public_id`, and needs
     `wallet_public_id`. The answer has `would_be_accepted`, `refusal` with the
-    limit, `value_usd`, `ignored_flags` and `checked_at`, but no fee. An order
-    that fails before the limits returns the error code of a real order. Any
+    limit, `value_usd`, `ignored_flags` and `checked_at`, but no fee. It doesn't
+    say whether this login may send orders. Terms that don't fit together return
+    `invalid_argument`. An order that fails later, but before the limits, returns
+    the error code of a real order. Any
     exchange other than `paper` returns `live_preview_unavailable`. Access is the
     same as for `get_wallet_overview`.
 

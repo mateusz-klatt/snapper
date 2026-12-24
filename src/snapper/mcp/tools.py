@@ -42,6 +42,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 from typing import Any
+from typing import Literal
 from typing import cast
 from uuid import uuid7
 
@@ -199,15 +200,17 @@ class PaperOrderPreview(BaseModel):
     exchange: str = Field(description="Only 'paper'. Live orders can't be previewed yet.")
     instrument: str = Field(description="Native symbol of the instrument.")
     instrument_public_id: str = Field(description="Its ID, from get_order_instrument.")
-    side: str = Field(description="buy or sell.")
+    side: Literal["buy", "sell"]
     order_type: str = Field(description="market, limit, stop or stop_limit.")
-    quantity: float = Field(description="Size in units of the instrument.")
+    quantity: PositiveOrderNumber = Field(description="Size in units of the instrument.")
     wallet_public_id: str = Field(description="Paper wallet the order would use.")
-    price: float | None = Field(None, description="Limit price, for limit and stop_limit only.")
-    stop_price: float | None = Field(
+    price: PositiveOrderNumber | None = Field(
+        None, description="Limit price, for limit and stop_limit only."
+    )
+    stop_price: PositiveOrderNumber | None = Field(
         None, description="Trigger price, for stop and stop_limit only."
     )
-    leverage: int | None = Field(None, description="Leverage, if any.")
+    leverage: OrderLeverage | None = Field(None, description="Leverage, if any.")
     post_only: bool = Field(False, description="Ask for a maker order. Paper ignores it.")
     reduce_only: bool = Field(False, description="Ask for a closing order. Paper ignores it.")
 
@@ -2401,7 +2404,7 @@ async def _preview_paper_order(
             success=False,
             error_code="live_preview_unavailable",
             message="The preview works for the exchange 'paper' only.",
-            details={"exchange": order.exchange},
+            details=sanitize_output({"exchange": order.exchange}),
         )
     try:
         _validate_manual_order_terms(order)

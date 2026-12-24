@@ -14,9 +14,13 @@ import snapper.mcp.tools as mcp_tools
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.auth.domain.permissions import Permission
+from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.roles import UserRole
+from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
+from snapper.mcp import tool_catalog
 from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_manual_order_capability import _accounting_repository
 from tests.mcp.test_tools import _build_server
@@ -39,7 +43,19 @@ _NO_LIMITS: JsonObject = {
     "max_daily_notional_usd": None,
     "max_cancels_per_minute": None,
 }
-_WRITES = ("insert", "update", "upsert", "delete", "create", "append", "supersede")
+_READS = frozenset(
+    {
+        "list_accessible_wallets_for_operators",
+        "list_active_wallets",
+        "list_active_wallet_credentials",
+        "get_instrument_public_id_by_symbol",
+        "resolve_source_instrument_public_id",
+        "get_active_instrument_valuation_metadata",
+        "get_user_trading_caps",
+        "count_user_open_commands",
+        "get_user_recent_submits",
+    }
+)
 
 
 @pytest.fixture
@@ -52,6 +68,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     repository.count_user_open_commands.return_value = 3
     repository.get_user_recent_submits.return_value = []
     repository.insert_execution_plan.return_value = (1, "plan-1")
+    repository.insert_trade_command.return_value = (1, "command-1")
     return repository
 
 
@@ -68,18 +85,17 @@ async def _call(
     arguments: JsonObject,
     *,
     price: Exception | None = None,
-    role: UserRole = UserRole.OPERATOR,
+    claims: TokenClaims | None = None,
 ) -> JsonObject:
     """Call a tool of a server that has the real enforcer."""
     enforcer = TradingCapsEnforcer(cast(Repository, repo), _pricing(price))
-    server = _build_server(repo, enforcer, _make_claims(role=role))
+    server = _build_server(repo, enforcer, claims or _make_claims(role=UserRole.OPERATOR))
     return _decode_envelope(await call_raw_tool(server, tool, arguments))
 
 
 def _written(repo: AsyncMock) -> list[str]:
-    """Name every call of the repository that could have stored something."""
-    names = [str(call[0]) for call in repo.mock_calls]
-    return [name for name in names if name.startswith(_WRITES) or name == "session"]
+    """Name every call of the repository that isn't known to only read."""
+    return [name for call in repo.mock_calls if (name := str(call[0])) not in _READS]
 
 
 async def test_accepted_order_is_described_and_not_stored(repo: AsyncMock) -> None:
@@ -220,14 +236,94 @@ async def test_preview_refuses_what_it_does_not_answer(
     assert _written(repo) == []
 
 
-async def test_agents_without_account_data_get_no_preview(repo: AsyncMock) -> None:
-    """Keep the limits of an account away from agents.
+async def test_accepted_preview_means_an_accepted_order(repo: AsyncMock) -> None:
+    """Keep the promise of the preview.
 
-    Given: The token of an agent that writes reviews.
+    Given: An order that uses up its limits exactly.
+    When: It is previewed and then sent through the same enforcer.
+    Then: Both accept it with the same value, and only the real one is stored.
+    """
+    repo.get_user_trading_caps.return_value = {
+        "max_order_quantity_per_instrument": {"source-inst-1": 2},
+        "max_open_orders": 4,
+        "max_daily_notional_usd": 300.0,
+        "max_cancels_per_minute": None,
+    }
+    enforcer = TradingCapsEnforcer(cast(Repository, repo), _pricing())
+    server = _build_server(repo, enforcer, _make_claims(role=UserRole.OPERATOR))
+
+    preview = _decode_envelope(await call_raw_tool(server, "preview_order", {"order": _ORDER}))
+    assert _written(repo) == []
+    await call_raw_tool(
+        server, "submit_manual_order", {**_ORDER, "idempotency_key": "real-order-1"}
+    )
+
+    command = repo.insert_trade_command.await_args.args[0]
+    assert preview["details"]["would_be_accepted"] is True
+    assert preview["details"]["value_usd"] == command["submitted_notional_usd"]
+    assert _written(repo) == ["insert_execution_plan", "insert_trade_command"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"side": "BUY"},
+        {"quantity": "2"},
+        {"quantity": True},
+        {"quantity": 0},
+        {"price": "150"},
+        {"leverage": 3.0},
+        {"mode": "live"},
+    ],
+)
+async def test_preview_takes_only_what_a_real_order_takes(
+    repo: AsyncMock, change: JsonObject
+) -> None:
+    """Refuse input that a real order would refuse or that means nothing.
+
+    Given: An unknown side, a number of the wrong type, a size of zero or an unknown field.
+    When: The order is previewed.
+    Then: The call is refused before anything is read.
+    """
+    with pytest.raises(ToolError, match="validation error"):
+        await _call(repo, "preview_order", {"order": {**_ORDER, **change}})
+
+    assert repo.mock_calls == []
+
+
+async def test_login_that_only_reads_may_preview(repo: AsyncMock) -> None:
+    """Don't ask for the right to trade, because the assistant doesn't have it.
+
+    Given: A login that reads account data and can't create orders.
+    When: It previews an order and then tries to send it.
+    Then: The preview answers, and the real order is refused.
+    """
+    viewer = _make_claims(role=UserRole.VIEWER)
+
+    answer = await _call(repo, "preview_order", {"order": _ORDER}, claims=viewer)
+    with pytest.raises(ToolError, match=Permission.CREATE_ORDERS.value):
+        await _call(
+            repo, "submit_manual_order", {**_ORDER, "idempotency_key": "real-1"}, claims=viewer
+        )
+
+    assert cast(JsonObject, answer["details"])["would_be_accepted"] is True
+    assert _written(repo) == []
+
+
+@pytest.mark.parametrize("role", [UserRole.AI_DELEGATE, UserRole.AI_RESEARCHER])
+async def test_agents_get_no_preview(
+    repo: AsyncMock, monkeypatch: pytest.MonkeyPatch, role: UserRole
+) -> None:
+    """Keep the limits of an account away from agents that write.
+
+    Given: An agent that writes reviews or market views and may even read account data.
     When: It asks for a preview.
     Then: The call is refused before anything is read.
     """
+    held = get_effective_permissions(role, None, None) | {Permission.READ_ACCOUNT_STATE}
+    monkeypatch.setattr(tool_catalog, "get_effective_permissions", lambda *_args: held)
+
     with pytest.raises(ToolError, match="may not use preview_order"):
-        await _call(repo, "preview_order", {"order": _ORDER}, role=UserRole.AI_DELEGATE)
+        await _call(repo, "preview_order", {"order": _ORDER}, claims=_make_claims(role=role))
 
     assert repo.mock_calls == []
