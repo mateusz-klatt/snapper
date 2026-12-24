@@ -233,9 +233,9 @@ _FILLS_PAGE_SIZE: Final[int] = 100
 """How many fills Kraken Futures returns at most. They are the newest of the account."""
 
 _PARTIAL_END_AFTER_S: Final[float] = 60.0
-"""How old the last fill of an unlisted, partly filled order must be before it counts as over.
+"""How long an unlisted, partly filled order must show the same fills before it counts as over.
 
-Kraken can list a new order a moment late, and its clock may differ from ours."""
+Kraken can list a new order a moment late, and it can show the last fill late."""
 
 _PUBLIC_SUBSCRIBE_MIN_INTERVAL_S = 0.075
 _RATE_LIMITED_COOLDOWN_S = 5.0
@@ -902,6 +902,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         self._suppressed_public_subscriptions: set[tuple[str, str]] = set()
         self._pending_public_reprobes: set[tuple[Literal["ticker", "trade"], str]] = set()
         self._next_public_subscribe_at: float = 0.0
+        self._unlisted_parts: dict[str, tuple[float, float]] = {}
         self._last_rate_limited_log_at: float = -math.inf
         self._public_subscribe_lock: asyncio.Lock = asyncio.Lock()
         self._ws_connect_lock: asyncio.Lock = asyncio.Lock()
@@ -2118,6 +2119,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         )
         orders = result.get("orders", [])
         if orders and not _is_not_listed(orders[0]):
+            self._unlisted_parts.pop(order_id, None)
             return self._convert_status_entry(orders[0], expected_amount=expected_amount)
         ended = (
             None
@@ -2186,8 +2188,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Fills for the whole amount end every order. An order can also end with a
         part, because Kraken cancels the rest of a market order when the price has
-        moved too far. That part counts only if the list has all fills of the order
-        and the last one isn't new.
+        moved too far. That part counts only if the list has all fills of the order,
+        and if an earlier read, at least a minute ago, found the same part.
 
         Args:
             fills: Newest fills of the account.
@@ -2203,9 +2205,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         ended = replace(order, amount=amount, amount_is_order_size=True)
         if covers_fill_quantity(order.filled, amount):
             return replace(ended, status=ExchangeOrderStatusEnum.CLOSED)
-        if (
-            _reaches_back_to_order(fills, order.client_order_id)
-            and time.time() - order.timestamp >= _PARTIAL_END_AFTER_S
+        if _reaches_back_to_order(fills, order.client_order_id) and self._part_is_final(
+            order_id, order.filled
         ):
             return replace(
                 ended,
@@ -2213,6 +2214,28 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 remaining=amount - order.filled,
             )
         return None
+
+    def _part_is_final(self, order_id: str, filled: float) -> bool:
+        """Remember the filled part of an unlisted order, and say if it has stayed the same.
+
+        The age of the last visible fill proves nothing, because a later fill can
+        still be missing from the list. So the time counts from the first read that
+        found this part, and starts again when the part grows or Kraken lists the
+        order. A restart loses it and costs one more minute.
+
+        Args:
+            order_id: ID of an order that Kraken doesn't list.
+            filled: What its visible fills add up to.
+
+        Returns:
+            True once the part has been the same for a minute.
+        """
+        now = time.monotonic()
+        part, since = self._unlisted_parts.get(order_id, (None, now))
+        if part != filled:
+            self._unlisted_parts[order_id] = (filled, now)
+            return False
+        return now - since >= _PARTIAL_END_AFTER_S
 
     supports_fill_summary: bool = True
 

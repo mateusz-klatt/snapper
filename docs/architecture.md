@@ -516,8 +516,8 @@ failures while still retrying — no terminal state is ever fabricated.
 Kraken Futures no longer lists an order five seconds after its end. Its
 `get_order()` then reads the end from the newest 100 fills of the account. An
 order whose fills cover its size is CLOSED. A partly filled one is CANCELED
-once its last fill is a minute old, if the list reaches back to the order. An
-order without fills isn't found, so it stays tracked.
+once two reads at least a minute apart found the same fills, if the list reaches
+back to the order. An order without fills isn't found, so it stays tracked.
 
 #### Ghost-order adoption and dispatched-command verification
 

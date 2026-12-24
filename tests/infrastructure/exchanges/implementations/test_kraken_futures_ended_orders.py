@@ -219,12 +219,23 @@ async def test_unusable_fills_are_no_answer(fills: object, message: str) -> None
         await client.find_order_by_client_id(_CLIENT_ID, "BTC-USD-PERP")
 
 
-async def _end_of(
-    fills: list[_Row], amount: float | None = 1.0
-) -> tuple[ExchangeOrderSnapshot, MagicMock]:
-    """Read an order that Kraken doesn't list by the ID that Kraken gave it."""
-    client, library = _client(listed=[_NOT_FOUND], fills=fills)
-    return await client.get_order("venue-1", expected_amount=amount), library
+async def _read_at(
+    client: KrakenFuturesExchangeClient, seconds: float
+) -> ExchangeOrderSnapshot | None:
+    """Read the order for 1.0 at a time of our own clock, or return None if it isn't found."""
+    with patch(f"{_MODULE}.time.monotonic", return_value=1000.0 + seconds):
+        try:
+            return await client.get_order("venue-1", expected_amount=1.0)
+        except ValueError as error:
+            assert "not found" in str(error)
+            return None
+
+
+async def _end_of(fills: list[_Row]) -> ExchangeOrderSnapshot | None:
+    """Read an order that Kraken doesn't list, twice within a minute, and return the last answer."""
+    client, _ = _client(listed=[_NOT_FOUND], fills=fills)
+    await _read_at(client, 0)
+    return await _read_at(client, 60)
 
 
 @pytest.mark.parametrize(
@@ -244,7 +255,8 @@ async def test_unlisted_order_ends_with_its_fills(
     When: The order is read by Kraken's own ID.
     Then: It's filled if the fills cover it. Otherwise it was cancelled with that part.
     """
-    ended, _ = await _end_of([_fill(number, size=size) for number, size in enumerate(sizes)])
+    ended = await _end_of([_fill(number, size=size) for number, size in enumerate(sizes)])
+    assert ended is not None
     assert (ended.status, ended.filled, ended.remaining) == (status, sum(sizes), remaining)
     assert (ended.amount, ended.amount_is_order_size, ended.filled_reported) == (1.0, True, True)
 
@@ -262,40 +274,87 @@ async def test_unlisted_order_stays_unknown_while_its_end_is_not_proven(fills: l
 
     Given: An order that Kraken doesn't list. It has no fill, or only a part was filled and
         the list doesn't reach back to the order.
-    When: The order is read by Kraken's own ID.
+    When: The order is read by Kraken's own ID, and again a minute later.
     Then: It isn't found, as before.
     """
-    with pytest.raises(ValueError, match="not found"):
-        await _end_of(fills)
+    assert await _end_of(fills) is None
 
 
-@pytest.mark.parametrize(
-    ("ages_s", "over"),
-    [((45,), False), ((75,), True), ((600, 45), False), ((600, 75), True)],
-    ids=["new", "old", "last-is-new", "last-is-old"],
-)
-async def test_partly_filled_order_is_over_a_minute_after_its_last_fill(
-    ages_s: tuple[int, ...], over: bool
-) -> None:
-    """Give Kraken a minute to list an order before a part counts as its end.
+async def test_part_is_the_end_only_after_a_minute_without_a_new_fill() -> None:
+    """Give Kraken a minute to show the last fill before a part counts as the end.
 
-    Given: An order that Kraken doesn't list, partly filled less or more than a minute ago,
-        in one fill or with an older one before it.
-    When: The order is read by Kraken's own ID.
-    Then: It's cancelled with that part only after the minute. Kraken may list a new order a
-        moment late, and the rest of it could still be open.
+    Given: An order that Kraken doesn't list, with one old fill for half of its size.
+    When: It's read several times.
+    Then: It's cancelled with that half once a read a minute ago found the same, and stays so.
     """
-    now = datetime.now(UTC)
-    fills = [
-        _fill(number, at=now - timedelta(seconds=age_s), size=0.25)
-        for number, age_s in enumerate(ages_s)
-    ]
-    if over:
-        ended, _ = await _end_of(fills)
-        assert ended.status == ExchangeOrderStatusEnum.CANCELED
-        return
-    with pytest.raises(ValueError, match="not found"):
-        await _end_of(fills)
+    client, _ = _client(listed=[_NOT_FOUND], fills=[_fill()])
+    assert [await _read_at(client, seconds) for seconds in (0, 59.9)] == [None, None]
+    for seconds in (60, 61):
+        ended = await _read_at(client, seconds)
+        assert ended is not None
+        assert (ended.status, ended.filled) == (ExchangeOrderStatusEnum.CANCELED, 0.5)
+
+
+async def test_fill_that_shows_up_late_completes_the_order() -> None:
+    """Don't call an order cancelled while its last fill is on its way (#1008).
+
+    Given: An order that Kraken no longer lists, whose first half was filled long ago. Kraken's
+        list of fills doesn't have the second half yet.
+    When: It's read before and after the second half shows up.
+    Then: It's never cancelled, and it ends as filled.
+    """
+    client, library = _client(listed=[_NOT_FOUND], fills=[_fill(1)])
+    assert await _read_at(client, 0) is None
+    library.get_fills.return_value = {"fills": [_fill(2), _fill(1)]}
+    ended = await _read_at(client, 30)
+    assert ended is not None
+    assert (ended.status, ended.filled) == (ExchangeOrderStatusEnum.CLOSED, 1.0)
+
+
+async def test_new_fill_starts_the_minute_again() -> None:
+    """Count the minute from the read that first found the newest fill.
+
+    Given: An order that Kraken doesn't list, and a fill that shows up after 50 seconds.
+    When: It's read until a minute after that fill.
+    Then: It's cancelled with both fills, and not before.
+    """
+    client, library = _client(listed=[_NOT_FOUND], fills=[_fill(1, size=0.25)])
+    assert await _read_at(client, 0) is None
+    library.get_fills.return_value = {"fills": [_fill(2, size=0.25), _fill(1, size=0.25)]}
+    assert [await _read_at(client, seconds) for seconds in (50, 109)] == [None, None]
+    ended = await _read_at(client, 110)
+    assert ended is not None
+    assert (ended.status, ended.filled) == (ExchangeOrderStatusEnum.CANCELED, 0.5)
+
+
+async def test_order_that_is_listed_again_starts_the_minute_again() -> None:
+    """Forget that an order was missing once Kraken lists it.
+
+    Given: A partly filled order that Kraken listed late, after one read without it.
+    When: It disappears from the list later.
+    Then: The minute counts from then, not from the first read.
+    """
+    client, library = _client(listed=[_NOT_FOUND], fills=[_fill()])
+    assert await _read_at(client, 0) is None
+    order: _Row = {
+        "orderId": "venue-1",
+        "cliOrdId": _CLIENT_ID,
+        "symbol": "PF_XBTUSD",
+        "side": "sell",
+        "type": "lmt",
+        "quantity": 1.0,
+        "filled": 0.5,
+        "limitPrice": 65000.0,
+        "timestamp": _MADE_AT.isoformat(),
+    }
+    library.get_orders_status.return_value = {
+        "orders": [{"status": "ENTERED_BOOK", "order": order}]
+    }
+    listed = await _read_at(client, 100)
+    assert listed is not None
+    assert listed.status == ExchangeOrderStatusEnum.OPEN
+    library.get_orders_status.return_value = {"orders": [_NOT_FOUND]}
+    assert await _read_at(client, 200) is None
 
 
 async def test_fills_are_not_asked_when_the_size_of_the_order_is_unknown() -> None:
