@@ -9797,7 +9797,7 @@ class TraderCoordinator(RegisterableProcess):
                 f"ZMQTrader: instrument {instrument} not tradeable on {exchange}, dropping signal"
             )
             return False
-        if not signal.price or signal.price <= 0:
+        if not is_positive_finite(signal.price):
             logger.warning(f"ZMQTrader: Invalid signal (missing or invalid price): {signal}")
             return False
         return True
