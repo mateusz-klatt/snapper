@@ -8424,6 +8424,7 @@ class TraderCoordinator(RegisterableProcess):
                 dispatch_ttl_s=configured_ttl if configured_ttl > 0 else None,
                 expire_fn=self._on_command_expired,
             )
+            self.outbox.explain_refusals_with(self._command_refusal)
             logger.info("TraderCoordinator: durable command mode (outbox active)")
         else:
             logger.info("TraderCoordinator: no SQL repo, outbox disabled for tests only")
@@ -8523,6 +8524,7 @@ class TraderCoordinator(RegisterableProcess):
             cmd["client_order_id"], cmd["shard_key"], cmd.get("wallet_public_id") or ""
         )
         exchange = cast(OrderExchange, cmd["exchange"])
+        cause = self._command_refusal(cmd)
         topic = order_event_topic(exchange, cmd["instrument"], OrderEventEnum.EXPIRED)
         event = OrderEventData(
             public_id=cmd["client_order_id"],
@@ -8534,7 +8536,7 @@ class TraderCoordinator(RegisterableProcess):
             exchange=exchange,
             instrument=cmd["instrument"],
             event=OrderEventEnum.EXPIRED,
-            reason="expired by outbox dispatch TTL",
+            reason=f"expired by outbox dispatch TTL{f': {cause}' if cause else ''}",
             wallet_public_id=cmd.get("wallet_public_id") or "",
             operator_public_id=cmd.get("operator_public_id"),
             user_public_id=cmd.get("user_public_id"),
@@ -8611,6 +8613,41 @@ class TraderCoordinator(RegisterableProcess):
             raise RuntimeError("command owner conflicts with the registered engine")
         self.engines[engine_key] = engine
         self.last_signal_time.setdefault(engine_key, 0.0)
+
+    def _command_refusal(self, cmd: TradeCommandRow) -> str | None:
+        """Say why the trader refuses this command until a restart, for the person who reads it.
+
+        The checks are those of :meth:`_assert_command_scope_certified`. A cancel is
+        never refused for these reasons.
+
+        Args:
+            cmd: Command that failed or expired.
+
+        Returns:
+            The cause, or None when none of these refusals applies.
+        """
+        if cmd["command_type"] == OrderCommandEnum.CANCEL.value:
+            return None
+        if getattr(self, "_recovery_certification_failed", False):
+            return (
+                "the trader could not verify its recorded positions "
+                "and refuses all orders until a restart"
+            )
+        if (cmd["exchange"], cmd["instrument"]) in getattr(self, "_unowned_fill_scopes", set()):
+            return (
+                "a fill on this market could not be assigned, "
+                "so the trader refuses its orders until a restart"
+            )
+        parsed = parse_shard_key(cmd["shard_key"])
+        failed: set[tuple[str, str, str, str]] = getattr(
+            self, "_failed_recovery_shard_prefixes", set()
+        )
+        if parsed is not None and parsed[:4] in failed:
+            return (
+                "the trader could not verify its recorded position on this market "
+                "and refuses its orders until a restart"
+            )
+        return None
 
     def _assert_command_scope_certified(self, cmd: TradeCommandRow) -> None:
         """Refuse dispatch against global contradictions or instrument uncertainty."""
