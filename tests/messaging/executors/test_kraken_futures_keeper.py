@@ -233,6 +233,18 @@ async def test_stopped_executor_ends_its_loop_without_a_cancelled_task(desk: _De
     assert desk.kraken.closings == 1
 
 
+async def test_executor_without_a_loop_stops_as_well(desk: _Desk) -> None:
+    """Stop an executor that never made a futures loop.
+
+    Given: An executor that hasn't created its loops.
+    When: ``stop()`` is called.
+    Then: It's no longer running, and nobody made a connection for a loop.
+    """
+    await desk.executor.stop()
+    assert desk.executor.running is False
+    assert desk.kraken.made_with == []
+
+
 async def test_heartbeat_shows_what_keeps_the_loop_from_its_work(desk: _Desk) -> None:
     """Warn about every trouble of the last pass, and about a loop that stands still.
 
