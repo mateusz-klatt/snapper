@@ -227,6 +227,20 @@ async def _require_owned_close(
         raise LiveSubmitRefusalError(LIVE_WALLET_EXIT_NOT_COVERED)
 
 
+async def _counted_reservations(store: LiveWalletStore) -> dict[str, WalletReservation]:
+    """Read the orders that claim a share, and close those that ended before they were sent.
+
+    An order can expire on its way to the executor. The next account reading closes
+    its reservation too, but it comes only once a minute. Until then the dead order
+    would keep its room, and it would hold back the exit that replaces it.
+    """
+    return {
+        client_id: item
+        for client_id, item in (await store.reservations()).items()
+        if not await store.retire_failed_command(item)
+    }
+
+
 async def reserve_wallet_order(
     repository: Repository,
     store: LiveWalletStore,
@@ -254,7 +268,7 @@ async def reserve_wallet_order(
         snapshot: Account quantities to check against, with their account.
         close_inventory_owner: Inventory owner resolved from the enabled strategy policy.
     """
-    reservations = await store.reservations()
+    reservations = await _counted_reservations(store)
     client_id, terms = request.client_id, request.terms
     halt_order = _halt_order(store, request)
     episode = await require_fenced_live_halt_admission(store.session, halt_order)

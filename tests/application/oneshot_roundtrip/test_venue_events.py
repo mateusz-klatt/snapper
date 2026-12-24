@@ -309,6 +309,88 @@ async def test_refusal_stays_unresolved_while_something_is_kept_for_the_order(
         assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
 
 
+async def lost_answer(repo: SQLAlchemyRepository, *facts: str) -> VenueEvent:
+    """Store a reserved order whose submit ended without an answer from the venue."""
+    return await refused(repo, "order_submit_unknown", ("started", *facts))
+
+
+@pytest.mark.parametrize(
+    ("rejected", "kind"),
+    [(True, "proof"), (False, "owner_reset")],
+    ids=["proven-absent", "reset-by-the-owner"],
+)
+async def test_lost_answer_is_resolved_once_nothing_is_kept_for_the_order(
+    repo: SQLAlchemyRepository, rejected: bool, kind: str
+) -> None:
+    """Ignore an order that the venue never got and never answered, once that is settled.
+
+    Given: An order without an answer from the venue. Either the venue was asked, didn't
+        know it and the order was rejected, or its owner reset it. Its reservation is
+        closed and its guard released.
+    When: The scope is read for open orders and for its watermark.
+    Then: Neither the lost answer nor the rejection asks for anything, so the next
+        round trip can buy.
+    """
+    await lost_answer(repo, "closed")
+    if rejected:
+        await persist(repo, venue_event("order_rejected", None, "client-order"))
+    await guard(repo, ("released", kind))
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) is None
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 0
+
+
+@pytest.mark.parametrize(
+    ("closed", "facts"),
+    [((), [("released", "proof")]), (("closed",), [])],
+    ids=["still-reserved", "guard-open"],
+)
+async def test_lost_answer_stays_unresolved_while_something_is_kept_for_the_order(
+    repo: SQLAlchemyRepository, closed: tuple[str, ...], facts: list[tuple[str, str]]
+) -> None:
+    """Count an order without an answer until both its reservation and its guard are settled.
+
+    Given: An order without an answer from the venue, and either its reservation or its
+        guard is still open.
+    When: The scope is read for open orders and for its watermark.
+    Then: The order counts as open and its event has to be covered.
+    """
+    event = await lost_answer(repo, *closed)
+    await guard(repo, *facts)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        assert await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",)) == 1
+
+
+@pytest.mark.parametrize(
+    ("event_type", "status", "still_open"),
+    [
+        ("order_accepted", None, 1),
+        ("fill_observed", "partial", 1),
+        ("fill_observed", "filled", 0),
+    ],
+    ids=["accepted", "partly-filled", "filled"],
+)
+async def test_order_that_the_venue_took_after_all_counts_by_its_own_events(
+    repo: SQLAlchemyRepository, event_type: str, status: str | None, still_open: int
+) -> None:
+    """Leave out only the lost answer, never what the venue reports about the order later.
+
+    Given: A settled order without an answer, and a later event which proves that the
+        venue took it.
+    When: The scope is read for open orders and for its watermark.
+    Then: That event has to be covered, and the order counts as open until it is filled.
+    """
+    await lost_answer(repo, "closed")
+    await guard(repo, ("released", "proof"))
+    event = venue_event(event_type, "venue-order", "client-order", status)
+    await persist(repo, event)
+    async with repo.session() as session:
+        assert await oneshot_scope_venue_max_id(session, WALLET, EXCHANGE, INSTRUMENT) == event.id
+        open_orders = await oneshot_live_venue_count(session, SCOPE, None, None, ("filled",))
+    assert open_orders == still_open
+
+
 async def test_refusal_counts_again_when_its_guard_opens_again(repo: SQLAlchemyRepository) -> None:
     """Judge a refusal by every generation of its guard.
 

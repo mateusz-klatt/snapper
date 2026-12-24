@@ -38,6 +38,8 @@ from loguru import logger
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
+from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.oneshot_roundtrip.evidence import refuse_unconfirmed_buy_price
 from snapper.application.oneshot_roundtrip.evidence import require_unrotated_submit
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
@@ -816,6 +818,16 @@ lookups another 62 s. A fill dropped before that is booked from the order
 snapshot later, without its own exec id and without the venue's list of fees.
 """
 
+_UNMATCHED_FILL_NOTICE_PAUSES_S = (0.0, 60.0, 300.0)
+"""Pause before each copy of the notice about one dropped fill.
+
+The notifier may start later than the executor, and a bus frame can be lost.
+The notifier stores one alert per order, so further copies change nothing.
+"""
+
+_UNMATCHED_FILL_READ_TIMEOUT_S = 10.0
+"""Longest read of the booked fills before a dropped fill is reported unchecked."""
+
 
 _STOP_TYPED_EXCHANGE_ORDER_TYPES = frozenset(
     {ExchangeOrderTypeEnum.STOP_LOSS, ExchangeOrderTypeEnum.STOP_LOSS_LIMIT}
@@ -973,6 +985,8 @@ class PendingOrderState:
         submit_ambiguous: True when the submit failed ambiguously (the
             venue MAY have the order); the entry is parked pending
             venue verification instead of being rejected.
+        acceptable_until: Monotonic time until which the venue may still
+            accept a submit that got no answer. Zero when nothing is waiting.
         unknown_published: True once the single UNKNOWN order event has
             been published for this entry (guards duplicate publishes
             across recon touches).
@@ -1031,6 +1045,7 @@ class PendingOrderState:
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
+        held_because: Code of the refusal that last held a possible reduction back.
         cancel_reported_filled: Active cancel-fill floor holding a confirmed
             cancel until local bookings catch up (set to
             ``cancel_proven_filled`` once a venue-proven final total exists, or
@@ -1097,12 +1112,14 @@ class PendingOrderState:
     last_recorded_fee: dict[str, float] = field(default_factory=dict)
     last_published_fee: dict[str, float] = field(default_factory=dict)
     submit_ambiguous: bool = field(default=False)
+    acceptable_until: float = field(default=0.0)
     unknown_published: bool = field(default=False)
     accept_event_pending: bool = field(default=False)
     breaker_open_pending: bool = field(default=False)
     interlock_blocked_pending: bool = field(default=False)
     interlock_blocked_reason: str = field(default=_INTERLOCK_REASON_MODE_UNAVAILABLE)
     live_halt_deferrals: int = field(default=0)
+    held_because: str | None = field(default=None)
     adopted_accept_publish_pending: bool = field(default=False)
     open_row_projected: bool = field(default=False)
     fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1281,9 +1298,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             come from a private venue stream. A polling venue derives them
             from the same REST reads that confirm a cancel, so they cannot
             replace the review interval.
+        LATE_ACCEPTANCE_S: How long after a submit without an answer the venue
+            may still accept the order. Its not knowing the order proves
+            nothing before that. Zero means that it proves it at once.
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = True
+    LATE_ACCEPTANCE_S: ClassVar[float] = 0.0
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -1390,6 +1411,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._account_observer_tasks: set[asyncio.Task[None]] = set()
         self._live_halt_retry_tasks: set[asyncio.Task[None]] = set()
         self._portfolio_drift_notification_tasks: set[asyncio.Task[None]] = set()
+        self._unmatched_fills: dict[str, list[ExecutionUpdate]] = {}
+        self._unmatched_fill_read_lock = asyncio.Lock()
         self._pending_kraken_order_ids: dict[str, str] = {}
         self._unsent_closure_failing_since: dict[str, float] = {}
         self._account_state_invalidation_tasks: set[asyncio.Task[None]] = set()
@@ -3030,7 +3053,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         closed, so a socket that escaped the explicit closes above would
         hang this release path forever, while ``destroy`` closes any
         straggler first.
+
+        A notice that was queued after the drain in ``stop()`` can't be sent any
+        more, so it is cancelled. A notice that never began can't forget its
+        order itself, and a restarted service must report that order again.
         """
+        for notice in self._portfolio_drift_notification_tasks:
+            notice.cancel()
+        self._unmatched_fills.clear()
         if self.subscriber is not None:
             self.subscriber.setsockopt(zmq.LINGER, 0)
             self.subscriber.close()
@@ -3859,6 +3889,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return False
         pending.live_halt_deferrals += 1
+        pending.held_because = reason
         task = asyncio.create_task(self._retry_deferred_reduction(order, pending))
         self._live_halt_retry_tasks.add(task)
         task.add_done_callback(self._live_halt_retry_tasks.discard)
@@ -4708,6 +4739,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           definitive rejection. One answer is not enough: closed-order
           listings can lag the submit by seconds. Missing material proof
           leaves the entry parked without declaring a venue rejection.
+          Both lookups must start after ``acceptable_until``. Until then the
+          venue may still accept a request that it kept waiting, so the entry
+          parks and the recon loop asks again.
         - Anything else (lookup unsupported, venue unreachable, mixed
           answers): unresolved — the caller parks the order UNKNOWN.
 
@@ -4768,6 +4802,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         not_found_streak = 0
         for delay_s in self._ambiguous_verify_delays(error):
             await asyncio.sleep(delay_s)
+            asked_at = time.monotonic()
             try:
                 async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
                     snapshot = await self.exchange_client.find_order_by_client_id(
@@ -4797,7 +4832,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     return True
                 not_found_streak = 0
                 continue
-            not_found_streak += 1
+            if asked_at >= pending.acceptable_until:
+                not_found_streak += 1
             if not_found_streak >= 2:
                 return await self._reject_verified_absent_order(order, error)
         return bool(pending.exchange_order_id)
@@ -5111,6 +5147,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         pending = self._ensure_pending_order(order)
         pending.submit_ambiguous = True
+        if not error.venue_answered:
+            pending.acceptable_until = time.monotonic() + self.LATE_ACCEPTANCE_S
         logger.error(
             f"[{exchange_name}] Order {order.client_order_id} submit AMBIGUOUS "
             f"(order may exist on venue): {error} (cause: {error.__cause__!r})"
@@ -10879,7 +10917,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         applies, because the frames may belong to that order. Once a
         tracked order has the id, its frames don't expire: they are booked
         as soon as its row and its acceptance are written, and the
-        heartbeat must not drop them in between.
+        heartbeat must not drop them in between. The owners of a live
+        wallet are told about a dropped fill that is not booked.
 
         Called from two sites:
 
@@ -10900,6 +10939,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             frames = self.orphaned_executions[key]
             fresh = [entry for entry in frames if now - entry[1] <= ttl_s]
             dropped += len(frames) - len(fresh)
+            self._schedule_unmatched_fill_page(
+                key, [frame for frame, arrived in frames if now - arrived > ttl_s]
+            )
             if fresh:
                 self.orphaned_executions[key] = fresh
             else:
@@ -10911,6 +10953,148 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Dropped {dropped} orphaned executions after TTL "
                 f"(total drops: {self.orphan_drop_count})"
             )
+
+    def _schedule_unmatched_fill_page(
+        self, exchange_order_id: str, expired: list[ExecutionUpdate]
+    ) -> None:
+        """Queue a page when a live wallet drops a fill, without waiting for it.
+
+        Only a trade frame with a quantity is a fill. A status frame, or a
+        trade frame that only ends an order, reports nothing new. A later
+        fill joins the notice of its order while that one is still repeated.
+
+        Args:
+            exchange_order_id: Exchange-assigned order ID of the frames.
+            expired: Frames that found no order in time.
+        """
+        if self.msg_publisher is None or self._account_mode() == "paper":
+            return
+        fills = [
+            frame
+            for frame in expired
+            if frame.exec_type == "trade" and is_positive_finite(frame.last_qty)
+        ]
+        if not fills:
+            return
+        if exchange_order_id in self._unmatched_fills:
+            self._unmatched_fills[exchange_order_id].extend(fills)
+            return
+        self._unmatched_fills[exchange_order_id] = fills
+        task = asyncio.create_task(
+            self._publish_unmatched_fill_page(self.msg_publisher, exchange_order_id, fills)
+        )
+        self._portfolio_drift_notification_tasks.add(task)
+        task.add_done_callback(self._portfolio_drift_notification_tasks.discard)
+
+    async def _publish_unmatched_fill_page(
+        self,
+        publisher: MessagePublisher,
+        exchange_order_id: str,
+        fills: list[ExecutionUpdate],
+    ) -> None:
+        """Repeat the notice until the fills are booked, keeping every error out of execution.
+
+        Args:
+            publisher: Sender of this run of the executor.
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order. Later ones join this list.
+        """
+        try:
+            for pause_s in _UNMATCHED_FILL_NOTICE_PAUSES_S:
+                await asyncio.sleep(pause_s)
+                try:
+                    page = await self._build_unmatched_fill_page(
+                        publisher.tracker, exchange_order_id, fills
+                    )
+                    if page is None:
+                        return
+                    await publisher.send(UNMATCHED_FILL_TOPIC, page, flags=zmq.NOBLOCK)
+                except Exception as exc:
+                    logger.warning(
+                        f"[{self._get_exchange_name()}] Could not publish the alert about the "
+                        f"dropped fill of {exchange_order_id}: {exc!r}"
+                    )
+        finally:
+            self._unmatched_fills.pop(exchange_order_id, None)
+
+    async def _build_unmatched_fill_page(
+        self, tracker: SequenceTracker, exchange_order_id: str, fills: list[ExecutionUpdate]
+    ) -> UnmatchedFillPage | None:
+        """Describe the dropped fills of one order that are not booked.
+
+        Reconciliation books a missing quantity under an ID of its own that names
+        the order. The venue's own report can still follow, so such an order
+        counts as booked. If nobody can look, every fill counts as unbooked: an
+        alert too many is better than a wrong position that nobody knows about.
+
+        Args:
+            tracker: Source of the message's session and sequence.
+            exchange_order_id: Exchange-assigned order ID of the fills.
+            fills: Dropped fills of this order.
+
+        Returns:
+            The notice, or None if every fill is booked by now.
+        """
+        pair = next((fill.symbol for fill in fills if fill.symbol), None)
+        booked = None if pair is None else await self._read_booked_fill_ids(exchange_order_id, pair)
+        ids = booked or set()
+        if any(exec_id.startswith(f"recon-{exchange_order_id}-") for exec_id in ids):
+            return None
+        unbooked = {
+            fill.exec_id or position: fill
+            for position, fill in enumerate(fills)
+            if fill.exec_id not in ids
+        }
+        if not unbooked:
+            return None
+        quantity = sum((Decimal(str(fill.last_qty)) for fill in unbooked.values()), Decimal())
+        return UnmatchedFillPage(
+            sequence_id=tracker.next_sequence(UNMATCHED_FILL_TOPIC),
+            public_id=str(uuid7()),
+            timestamp=datetime.now(UTC),
+            session_id=tracker.session_id,
+            wallet_public_id=self.wallet_public_id,
+            exchange=self._get_exchange_name(),
+            exchange_order_id=exchange_order_id,
+            instrument=pair,
+            side=TradeSideEnum(fills[0].side.value),
+            quantity=f"{quantity:f}",
+            is_checked=booked is not None,
+        )
+
+    async def _read_booked_fill_ids(self, exchange_order_id: str, pair: str) -> set[str] | None:
+        """Read the IDs of the booked fills of a market, for one dropped order at a time.
+
+        Many unknown orders at once must not take the connections that the
+        booking of other fills needs.
+
+        Args:
+            exchange_order_id: Order to name in the log.
+            pair: Market of its fills.
+
+        Returns:
+            The IDs, or None if the read failed.
+        """
+        shard_key = compute_shard_key(
+            instrument=pair,
+            exchange=self._get_exchange_name(),
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=self.wallet_public_id,
+            strategy_tag=None,
+        )
+        try:
+            repository = self._require_sqlalchemy_repository()
+            async with (
+                self._unmatched_fill_read_lock,
+                asyncio.timeout(_UNMATCHED_FILL_READ_TIMEOUT_S),
+            ):
+                return await repository.get_fill_exec_ids_for_shard(shard_key)
+        except Exception as exc:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Could not check whether the dropped fill of "
+                f"{exchange_order_id} is booked, alerting anyway: {exc!r}"
+            )
+            return None
 
     async def _flush_orphaned_inline(self, exchange_order_id: str) -> None:
         """Process a buffered orphan execution synchronously, in caller order.

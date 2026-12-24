@@ -10025,6 +10025,30 @@ async def test_full_grid_starts_the_flush_loop_without_forward_fill(
 
 
 @pytest.mark.asyncio
+async def test_session_venue_starts_the_flush_loop_without_forward_fill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush loop also runs when a venue's closures end its open windows.
+
+    Given: higher timeframes, candle_forward_fill=False and a venue that seals its
+        closed sessions,
+    When: the publisher starts and stops,
+    Then: a flush loop task is created on start and cleared on stop.
+    """
+    pub: Any = DummyPublisher(symbols=["BTC-USD"])
+    _mock_start_runtime(pub, monkeypatch)
+    pub.settings.timeframes = ["1m", "1h"]
+    pub.settings.candle_forward_fill = False
+    pub._seed_aggregator_from_db = AsyncMock()
+    pub._seals_closed_sessions = lambda: True
+    await pub.start()
+    assert pub._candle_flush_loop_task is not None
+    assert pub._candle_aggregator.forward_fill is False
+    await pub.stop()
+    assert pub._candle_flush_loop_task is None
+
+
+@pytest.mark.asyncio
 async def test_candle_flush_loop_publishes_filled_bars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

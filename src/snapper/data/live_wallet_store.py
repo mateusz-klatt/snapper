@@ -23,6 +23,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
+from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.data.live_wallet_inventory import WalletInventory
@@ -436,6 +437,26 @@ class LiveWalletStore(WalletInventory):
             and not command.exchange_order_id
             and not await self._has_venue_evidence(client_id)
         )
+
+    async def retire_failed_command(self, reservation: WalletReservation) -> bool:
+        """Close a reservation whose order command ended before anything was sent.
+
+        Only a caller that holds the wallet fence may do this, because no send
+        claim can appear while it does. A frame that comes later finds no open
+        reservation and sends nothing.
+
+        Args:
+            reservation: Open reservation of this wallet.
+
+        Returns:
+            Whether the reservation is closed now and claims nothing any more.
+        """
+        if reservation.send is not None or reservation.accepted or reservation.settled:
+            return False
+        if not await self.command_failed_before_send(reservation.client_id):
+            return False
+        self.record_fact(reservation.client_id, "closed", {"basis": "never_sent"})
+        return True
 
     async def _has_venue_evidence(self, client_id: str) -> bool:
         """Look for any stored sign that Kraken received this order or may have."""

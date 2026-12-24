@@ -219,7 +219,9 @@ Components:
   contiguous at the timeframe (24/7 crypto), never for session-based equities.
   The flag is gated per venue by the publisher's `_supports_forward_fill()` (only
   kraken spot), so it is forced off (with a warning) elsewhere and in paper
-  replay. The paper publisher synthesizes from replayed 1m too, anchoring the
+  replay. The Kraken Equities publisher runs the same flush loop only to emit, for
+  contracts that stopped trading, the windows that end while CME is closed. It
+  fills none. The paper publisher synthesizes from replayed 1m too, anchoring the
   aggregator's live epoch at the replay start so historical higher-TF windows are
   emitted rather than suppressed.
 
@@ -1114,6 +1116,9 @@ Five order-safety layers sit on the dispatch path:
   (`find_order_by_client_id`: could-not-check never counts as
   venue-says-no); a found order is adopted, two consecutive
   authoritative absences reject safely, anything else stays parked.
+  On Kraken spot an absence after a lost answer counts only from 60 seconds
+  after the failure: Kraken may accept the request until the 30-second deadline
+  sent with it, and its clock may differ from ours by up to 30 seconds.
   The recon loop verifies parked entries each cycle under a per-cycle
   fairness cap with index-based rotation (a large parked set rotates
   through verification rounds instead of starving its tail or blowing

@@ -287,9 +287,43 @@ def test_close_window_purge_survives_a_reused_sqlite_row_id(
     assert _stored_versions(candle_repo) == {2: _SINCE + _TICK}
 
 
+def _forget_sources(output_dir: Path) -> None:
+    """Turn the written archive into one from before the source of a candle was kept."""
+    [path] = output_dir.rglob("*.csv")
+    with path.open(encoding="utf-8", newline="") as handle:
+        rows = [row[:15] for row in csv.reader(handle)]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        csv.writer(handle, lineterminator="\n").writerows(rows)
+
+
+def test_close_window_gives_an_archived_version_its_source(
+    candle_repo: DatabaseRepository, tmp_path: Path
+) -> None:
+    """Finish a purge that stopped before the archive kept the source of a candle.
+
+    Given: A version in an older file, which is still in the DB as well.
+    When: The same window is exported and purged again.
+    Then: It isn't a conflict. The file has the version once, now with its source.
+    """
+    _add_version(candle_repo, 1, _OPEN_AT, _SINCE)
+    assert _archive_window(tmp_path).exit_code == 0
+    _forget_sources(tmp_path)
+    _add_version(candle_repo, 1, _OPEN_AT, _SINCE)
+
+    result = _archive_window(tmp_path)
+
+    assert result.exit_code == 0, result.output
+    assert _stored_versions(candle_repo) == {}
+    [path] = tmp_path.rglob("*.csv")
+    with path.open(encoding="utf-8", newline="") as handle:
+        [row] = csv.DictReader(handle)
+    assert (row["source"], row["complete"], row["price_basis"]) == ("native", "True", "")
+
+
+@pytest.mark.parametrize("has_sources", [True, False])
 @pytest.mark.parametrize("existing_archive", [False, True])
 def test_close_window_refuses_conflicting_archive_versions(
-    candle_repo: DatabaseRepository, tmp_path: Path, existing_archive: bool
+    candle_repo: DatabaseRepository, tmp_path: Path, existing_archive: bool, has_sources: bool
 ) -> None:
     """Keep DB and CSV data intact when two rows with the same temporal key differ."""
     _add_version(candle_repo, 1, _OPEN_AT, _SINCE)
@@ -297,6 +331,8 @@ def test_close_window_refuses_conflicting_archive_versions(
         initial = _archive_window(tmp_path)
         assert initial.exit_code == 0, initial.output
         assert _archived_sequences(tmp_path) == [1]
+        if not has_sources:
+            _forget_sources(tmp_path)
     _add_version(candle_repo, 2, _OPEN_AT, _SINCE)
     before = _stored_versions(candle_repo)
     archive_before = {path: path.read_bytes() for path in tmp_path.rglob("*.csv")}

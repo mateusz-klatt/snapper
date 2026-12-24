@@ -137,6 +137,7 @@ from snapper.application.portfolio.pnl_snapshotter_config import (
     resolve_enabled as _resolve_pnl_snapshotter_enabled,
 )
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.application.process_manager.launcher import TRADER_COORDINATOR_PROCESS
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.registry import discover_processes
 from snapper.application.retention.scheduler import RetentionScheduler
@@ -1797,7 +1798,6 @@ def _build_strategy_payload(
     )
 
 
-TRADER_COORDINATOR_PROCESS = "trader_coordinator"
 _REST_HEALTH_STREAM = "rest.health"
 _REST_DATA_STREAM = "rest.data"
 _CACHE_CANDLE_NAMESPACE = uuid.UUID("4d4f1f7e-aa6a-4a32-9f3c-3c1b5e9a4b00")

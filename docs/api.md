@@ -773,6 +773,10 @@ Public health check endpoint. No authentication required.
 started by design) unless a manually started process has parked after
 exhausting its restart budget, in which case `"error"` is reported.
 
+A trader that runs in the API's own process can make the status worse. After
+its recovery it adds `"error"` while it refuses every order until a restart, and
+`"warning"` while it refuses single live markets. The HTTP code stays 200.
+
 **Response (200):**
 
 ```json
