@@ -468,6 +468,8 @@ to `caps_enforcer_getter` at registration.
     `submit_manual_order`. Requires `READ_ORDERS`; unknown or
     out-of-scope command ids return `order_not_found`
     (anti-enumeration).
+    Before the exchange has the order, `command_status` and `last_error`
+    say whether it still waits, has expired or is refused, and why.
 
 - **`list_positions(wallet_public_id?, exchange?, instrument?)`** —
     active positions across the caller's accessible wallets. Requires

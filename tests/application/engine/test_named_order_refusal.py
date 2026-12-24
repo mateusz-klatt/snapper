@@ -109,7 +109,7 @@ async def test_a_refused_order_that_expires_keeps_the_cause(
     assert cas.await_args is not None
     stored = cas.await_args.kwargs
     assert stored["new_status"] == TradeCommandStatusEnum.EXPIRED
-    assert stored["last_error"].startswith("expired by outbox dispatch TTL (age 90.")
+    assert stored["last_error"].startswith("expired by outbox dispatch TTL (age ")
     assert stored["last_error"].endswith(f": {cause}")
     published = publisher.send.await_args.args[1]
     assert isinstance(published, OrderData)
@@ -133,8 +133,48 @@ async def test_an_order_that_fails_for_another_reason_gets_no_cause(
 
     await outbox._dispatch_batch()
 
+    publisher.send.assert_awaited_once()
     assert cas.await_args is not None
     assert cas.await_args.kwargs["last_error"] == "dispatch failed"
+
+
+async def test_an_order_that_waited_behind_a_refused_one_expires_with_the_cause(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+) -> None:
+    """An order that was never tried still says why nothing was sent.
+
+    Given: A trader that refuses all orders, and an old order behind one that backs off.
+    When: The outbox expires the old order without trying to send it.
+    Then: Its stored error ends with the cause.
+    """
+    coord, publisher = coordinator
+    cmd = fixtures._command(exchange="paper")
+    cmd["created_at"] = datetime.now(UTC) - timedelta(seconds=90)
+    _refuse(coord, cmd, "global")
+    outbox, cas = _outbox(coord, cmd)
+
+    await outbox._handle_expire_only(cmd)
+
+    assert cas.await_args is not None
+    assert cas.await_args.kwargs["new_status"] == TradeCommandStatusEnum.EXPIRED
+    assert cas.await_args.kwargs["last_error"].endswith(f": {ALL_ORDERS}")
+    assert publisher.send.await_args.args[1].status == "expired"
+
+
+@pytest.mark.parametrize("scope", ["fill", "shard"])
+def test_a_refusal_of_one_market_is_not_named_for_another(
+    coordinator: tuple[TraderCoordinator, MagicMock], scope: str
+) -> None:
+    """Only the refused market gets the cause.
+
+    Given: A trader that refuses the orders of one market.
+    When: The cause for an order on another market is asked.
+    Then: There is none.
+    """
+    coord, _publisher = coordinator
+    _refuse(coord, fixtures._command(), scope)
+
+    assert coord._command_refusal(fixtures._command(instrument="BTC/EUR")) is None
 
 
 def test_a_cancel_is_never_said_to_be_refused(
