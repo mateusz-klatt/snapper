@@ -26,7 +26,6 @@ from tests.helpers.live_halt import HALT_WALLET
 
 fired_exit = plan_tests.fired_exit
 plan_halt_repo = plan_tests.plan_halt_repo
-relax_halt_read_bound = plan_tests.relax_halt_read_bound
 
 
 @pytest.fixture

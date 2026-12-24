@@ -22,7 +22,6 @@ from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_cap_exemption
-from snapper.application.trade import live_halt_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_cap_exemption import LIVE_CAP_EXEMPT_REDUCTION
@@ -61,13 +60,6 @@ from tests.strategies.test_heartbeat_consult_live import _Harness
 
 _SELL = LiveHaltOrder("kraken", HALT_WALLET, "sell", 1, instrument_public_id=HALT_INSTRUMENT)
 _REFUSAL = LiveSubmitRefusalError(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED)
-
-
-@pytest.fixture(autouse=True)
-def _patient_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a slow test machine from running into the production time limits."""
-    monkeypatch.setattr(live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS", 60.0)
-    monkeypatch.setattr(live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", 60.0)
 
 
 @pytest.fixture
