@@ -239,6 +239,26 @@ def _kraken_native_txid(payload: dict[str, Any]) -> str:
     return txid if is_usable_venue_order_id(txid) else ""
 
 
+def _kraken_wrote_error(error: ccxt.ExchangeError) -> bool:
+    """Report whether an unclassified ccxt error carries an error that Kraken itself wrote.
+
+    ccxt puts Kraken's JSON answer behind the name of the exchange. For an
+    unknown HTTP status, too many redirects or a broken TLS connection it
+    names only the method and the URL.
+
+    Args:
+        error: Error of the bare type, which ccxt could not classify.
+
+    Returns:
+        True when Kraken's own error list is in the message and isn't empty.
+    """
+    try:
+        answer = json.loads(str(error).partition(" ")[2])
+    except ValueError:
+        return False
+    return isinstance(answer, dict) and bool(answer.get("error"))
+
+
 _STOP_ORDER_TYPES = frozenset(
     {ExchangeOrderTypeEnum.STOP_LOSS, ExchangeOrderTypeEnum.STOP_LOSS_LIMIT}
 )
@@ -1835,9 +1855,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         method to fabricate a create-order response for an order it
         discovered independently.
 
-        The unclassified raise carries ``venue_answered=True`` while the
-        two transport raises above do not, and that is a statement of
-        venue fact rather than a timing preference. A transport failure
+        The unclassified raise carries ``venue_answered=True`` if Kraken
+        wrote the error, while the two transport raises above do not, and
+        that is a statement of venue fact rather than a timing preference.
+        ccxt raises the same bare type for an HTTP status it doesn't know
+        and for a broken TLS connection. Those say nothing about the order,
+        so they count as a lost answer, see :func:`_kraken_wrote_error`. A transport failure
         means the response was LOST, so the venue may still be
         materializing an order this very request created and its
         listings need a moment. An unclassified error is a synchronous
@@ -1912,7 +1935,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 instrument=request.symbol,
                 message=f"Kraken Spot create_order unclassified venue error "
                 f"(placement unproven, order may exist): {e}",
-                venue_answered=True,
+                venue_answered=_kraken_wrote_error(e),
             ) from e
         return cast(dict[str, Any], order_data)
 
@@ -2231,7 +2254,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 instrument=request.symbol,
                 message=f"Kraken native create_order unclassified venue error "
                 f"(placement unproven, order may exist): {result}",
-                venue_answered=True,
+                venue_answered=bool(result["error"]),
             )
         return cast(dict[str, Any], result)
 

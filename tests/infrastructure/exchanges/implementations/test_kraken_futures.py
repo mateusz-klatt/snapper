@@ -2249,12 +2249,18 @@ class TestOrderMethods:
             {"order_id": "", "status": "placed"},
             {"order_id": "ord-missing-status"},
             {"order_id": "ord-empty-status", "status": ""},
+            {"status": ["placed"]},
+            {"status": "insufficientAvailableFunds"},
         ],
     )
     async def test_create_order_malformed_send_status_is_ambiguous(
         self, auth_client: KrakenFuturesExchangeClient, send_status: object
     ) -> None:
-        """Malformed placement evidence parks instead of reaching rejection."""
+        """Malformed placement evidence parks instead of reaching rejection.
+
+        Only a refusal that Kraken wrote counts as an answer. In every other
+        case the order may exist, and the lookups have to wait.
+        """
         assert auth_client._trade_client is not None
         auth_client._trade_client.create_order = MagicMock(
             return_value={"result": "success", "sendStatus": send_status}
@@ -2274,7 +2280,8 @@ class TestOrderMethods:
             pytest.raises(AmbiguousOrderSubmitError) as exc_info,
         ):
             await auth_client.create_order(request)
-        assert exc_info.value.venue_answered is True
+        refused = send_status == {"status": "insufficientAvailableFunds"}
+        assert exc_info.value.venue_answered is refused
 
     @pytest.mark.asyncio
     async def test_create_order_known_refusal_remains_definitive(

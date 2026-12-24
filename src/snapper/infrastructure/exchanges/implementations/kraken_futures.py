@@ -356,7 +356,11 @@ def _map_kraken_status(raw: str) -> ExchangeOrderStatusEnum:
 def _require_futures_submit_identity(
     result: object, request: ExchangeOrderRequest
 ) -> tuple[str, str]:
-    """Require explicit placement evidence without copying unclassified provider fields to errors."""
+    """Require explicit placement evidence without copying unclassified provider fields to errors.
+
+    Only a status that Kraken wrote and that doesn't mean "placed" counts as an answer.
+    Without one the order may exist, so the error is treated like a lost answer.
+    """
     send_status = result.get("sendStatus") if isinstance(result, dict) else None
     if not isinstance(send_status, dict):
         raise AmbiguousOrderSubmitError(
@@ -366,7 +370,6 @@ def _require_futures_submit_identity(
                 "Kraken Futures answered create_order without a usable sendStatus "
                 "(order may exist)"
             ),
-            venue_answered=True,
         )
     order_id = send_status.get("order_id")
     status = send_status.get("status")
@@ -378,7 +381,7 @@ def _require_futures_submit_identity(
                 "Kraken Futures answered create_order without a usable order id "
                 "(order may exist)"
             ),
-            venue_answered=True,
+            venue_answered=isinstance(status, str) and status in _FUTURES_REFUSED_STATUSES,
         )
     if not isinstance(status, str) or not status:
         raise AmbiguousOrderSubmitError(
@@ -388,7 +391,6 @@ def _require_futures_submit_identity(
                 "Kraken Futures answered create_order without a usable placement status "
                 "(order may exist)"
             ),
-            venue_answered=True,
         )
     if status in _FUTURES_PLACED_STATUSES:
         return order_id, status

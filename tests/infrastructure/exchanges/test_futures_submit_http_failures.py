@@ -149,17 +149,20 @@ async def test_actual_sdk_post_send_decoder_failures_remain_ambiguous(
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "answered"),
     [
-        b'{"extra":"synthetic-provider-private-marker"}',
+        (b'{"extra":"synthetic-provider-private-marker"}', False),
         (
-            b'{"sendStatus":{"order_id":"actual-local-order","status":"unknown"},'
-            b'"extra":"synthetic-provider-private-marker"}'
+            (
+                b'{"sendStatus":{"order_id":"actual-local-order","status":"unknown"},'
+                b'"extra":"synthetic-provider-private-marker"}'
+            ),
+            True,
         ),
     ],
 )
 async def test_actual_unclassified_response_does_not_copy_provider_body_into_durable_error(
-    monkeypatch: pytest.MonkeyPatch, body: bytes
+    monkeypatch: pytest.MonkeyPatch, body: bytes, answered: bool
 ) -> None:
     """Retain honest placement uncertainty without serializing unclassified provider fields in errors.
 
@@ -171,7 +174,7 @@ async def test_actual_unclassified_response_does_not_copy_provider_body_into_dur
         with pytest.raises(AmbiguousOrderSubmitError) as caught:
             await scenario.client.create_order(_request())
         assert len(scenario.adapter.calls) == 1
-        assert caught.value.venue_answered is True
+        assert caught.value.venue_answered is answered
         assert "synthetic-provider-private-marker" not in str(caught.value)
 
 

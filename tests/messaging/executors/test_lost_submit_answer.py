@@ -1,6 +1,9 @@
 """Keep an order whose submit was answered late or never (snapper#927, #961)."""
 
 import time
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -109,6 +112,42 @@ async def test_unknown_order_is_not_rejected_while_the_venue_may_still_accept_it
     assert executor._reject_verified_absent_order.await_count == int(rejected)
     assert executor._publish_unknown_until_confirmed.await_count == int(not rejected)
     assert executor.pending_orders["cid-1"].submit_ambiguous
+
+
+@pytest.mark.parametrize(
+    ("since_start_s", "found", "outcome"),
+    [
+        (0.0, False, "stays-dispatched"),
+        (59.0, False, "stays-dispatched"),
+        (60.0, False, "rejected"),
+        (0.0, True, "adopted"),
+    ],
+)
+async def test_one_absence_right_after_a_restart_does_not_reject_an_old_order(
+    monkeypatch: pytest.MonkeyPatch, since_start_s: float, found: bool, outcome: str
+) -> None:
+    """Leave an old order to the reconciliation while an earlier process may have sent it.
+
+    Given: An order older than the dispatch TTL that comes again after a restart, and a
+        venue that may accept a request for 60 seconds.
+    When: The executor asks the venue once.
+    Then: "Not there" rejects the order only after those 60 seconds. Until then it stays
+        dispatched, and an order that the venue knows is adopted at any time.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(type(executor), "LATE_ACCEPTANCE_S", 60.0)
+    clock = MagicMock(monotonic=MagicMock(return_value=100.0 + since_start_s))
+    monkeypatch.setattr(executor_base, "time", clock)
+    executor._created_at = 100.0
+    executor.exchange_client.find_order_by_client_id = AsyncMock(
+        return_value=_make_order_snapshot() if found else None
+    )
+    order = make_order(signaled_at=datetime.now(UTC) - timedelta(seconds=300))
+    assert await executor._reject_if_stale(order)
+    executor.exchange_client.find_order_by_client_id.assert_awaited_once()
+    assert executor._publish_order_status.await_count == int(outcome == "rejected")
+    assert executor._record_venue_event.await_count == int(outcome == "rejected")
+    assert executor._adopt_found_order.await_count == int(outcome == "adopted")
 
 
 def test_kraken_spot_waits_for_its_deadline_and_a_wrong_clock() -> None:

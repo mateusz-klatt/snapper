@@ -4906,6 +4906,58 @@ class TestAmbiguousSubmitClassification:
         lookup.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("message", "answered"),
+        [
+            ('kraken {"error":["EOrder:Order already exists"]}', True),
+            ('kraken {"error":[]}', False),
+            ('kraken ["EOrder:Order already exists"]', False),
+            ("kraken POST https://api.kraken.com/0/private/AddOrder", False),
+            ("kraken", False),
+        ],
+    )
+    async def test_only_an_error_that_kraken_wrote_counts_as_an_answer(
+        self, kraken_client: KrakenExchangeClient, message: str, answered: bool
+    ) -> None:
+        """An unknown HTTP status or a broken connection is a lost answer.
+
+        Given: ccxt raising its bare ``ExchangeError`` with Kraken's error list, or
+            with only the method and URL as for an unknown HTTP status.
+        When: create_order is called.
+        Then: The order may exist in both cases, but only Kraken's own words count
+            as an answer.
+        """
+        mock_client = AsyncMock()
+        mock_client.create_order.side_effect = ccxt.ExchangeError(message)
+        request = self._request()
+        with (
+            patch.object(kraken_client, "_ccxt_client", mock_client),
+            pytest.raises(AmbiguousOrderSubmitError) as exc_info,
+        ):
+            await kraken_client.create_order(request)
+        assert exc_info.value.venue_answered is answered
+
+    @pytest.mark.asyncio
+    async def test_native_success_without_an_order_id_is_a_lost_answer(
+        self, kraken_client: KrakenExchangeClient
+    ) -> None:
+        """A success without an order id proves nothing about the order.
+
+        Given: The SDK returning an empty error list and no transaction id.
+        When: _create_order_via_native is called.
+        Then: The order may exist, and Kraken counts as not having answered.
+        """
+        trade_client = MagicMock()
+        trade_client.create_order.return_value = {"error": []}
+        request = self._request()
+        with (
+            patch.object(kraken_client, "_get_trade_client", return_value=trade_client),
+            pytest.raises(AmbiguousOrderSubmitError) as exc_info,
+        ):
+            await kraken_client._create_order_via_native(request)
+        assert exc_info.value.venue_answered is False
+
+    @pytest.mark.asyncio
     async def test_bare_exchange_error_classification_ignores_venue_text(
         self, kraken_client: KrakenExchangeClient
     ) -> None:

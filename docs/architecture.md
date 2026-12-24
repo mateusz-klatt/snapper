@@ -1128,6 +1128,10 @@ Five order-safety layers sit on the dispatch path:
   A reduce-only futures order has no deadline, because a wrong clock must not
   keep a position open. It doesn't wait either, because a second one can't open
   a position.
+  Only an error that Kraken itself wrote counts as an answer. An unknown HTTP
+  status, a broken connection and a success without an order ID count as a lost
+  answer. After a restart the same 60 seconds apply to an old command that comes
+  again: until then it stays dispatched, and the reconciliation decides.
   Kraken Futures lists an order only until five seconds after its end, so the
   lookup reads the newest 100 fills of the account as well. It fails when that
   list is full and doesn't reach back to the order.
