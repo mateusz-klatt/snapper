@@ -501,9 +501,10 @@ to `caps_enforcer_getter` at registration.
     their reason. A part that is `null` was not recorded, it doesn't mean zero.
     Requires `READ_ACCOUNT_STATE` and, for OAuth, `snapper.account.read`. The
     role `ai_delegate` doesn't have that permission, and no OAuth login may ask
-    for that scope yet, so today only a token of an operator or administrator
-    gets this tool. Agents that write reviews or market views never get it. A
-    foreign and an unknown wallet both return `wallet_not_found`.
+    for that scope yet. So today only a token of the roles `admin`, `operator`,
+    `viewer` or `auditor` gets this tool, for the wallets it may see. Agents that
+    write reviews or market views never get it. A foreign and an unknown wallet
+    both return `wallet_not_found`.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
