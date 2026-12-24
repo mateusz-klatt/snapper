@@ -9735,6 +9735,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
             return
         if await self._refuse_inconsistent_command_material(order):
+            await self._report_dispatched_unknown(cmd, order)
             return
         await self._handle_absent_dispatched_command(
             cmd, order, cid, allow_reject=allow_reject, exchange_name=exchange_name
