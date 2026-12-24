@@ -2529,6 +2529,8 @@ class TestGetOrderStatusTool:
                 "public_id": "cmd-pending",
                 "plan_public_id": "plan-pending",
                 "wallet_public_id": "wallet-1",
+                "status": "expired",
+                "last_error": "expired by outbox dispatch TTL: the trader refuses all orders",
             }
         )
         repo.get_order_by_command_public_id = AsyncMock(return_value=None)
@@ -2539,6 +2541,10 @@ class TestGetOrderStatusTool:
         envelope = _decode_envelope(result)
         assert envelope["success"] is True
         assert envelope["details"]["status"] == "pending_dispatch"
+        assert envelope["details"]["command_status"] == "expired"
+        assert envelope["details"]["last_error"] == (
+            "expired by outbox dispatch TTL: the trader refuses all orders"
+        )
         assert envelope["details"]["plan_public_id"] == "plan-pending"
         assert envelope["details"]["execution_history"] == []
         repo.get_executions_for_order.assert_not_called()

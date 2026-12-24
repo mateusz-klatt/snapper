@@ -1100,7 +1100,9 @@ Five order-safety layers sit on the dispatch path:
   command to terminal `EXPIRED` instead of publishing it (cancels and
   replaces are exempt), and the engine releases its in-flight intent
   via a synthetic expired event — an outage backlog cannot fire MARKET
-  orders priced off old signals. The executor-side stale check is
+  orders priced off old signals. While the trader refuses orders until a
+  restart, `last_error` of the command names that cause after
+  `dispatch failed` or the expiry text. The executor-side stale check is
   venue-truth-backed: a found order is adopted, an unverifiable venue
   drops the frame silently (recon resolves it), and only venue-verified
   absence rejects. For a live Kraken order the wallet's send claim answers
