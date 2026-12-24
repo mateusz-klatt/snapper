@@ -1706,7 +1706,7 @@ from memory. All other reasons name the contract, the mode and one of these code
 | ---- | ------- |
 | `still_open` | The position should have been closed by now. The owners also get an alert every 15 minutes. |
 | `closing_fails` | At least three closing orders haven't closed the position. |
-| `reduce_only_ignored` | Kraken executed a closing order and didn't confirm that it could only reduce. The loop has turned its switch off and sends no order until the executor restarts. Look at the account first. |
+| `reduce_only_ignored` | Kraken executed a closing order and didn't confirm that it could only reduce. The loop has turned its switch off and sends no order until the executor restarts. Look at the account first. A restart remembers only the switch, if the database could store it: the loop opens nothing, but it goes on closing what it holds, never more than Kraken shows or its records allow. |
 | `foreign_position` | Kraken shows a position that the loop's records don't explain. |
 | `position_missing` | Kraken shows no position although the loop holds one. |
 | `opening_unanswered` | Nobody knows whether the opening order was executed. The loop looks for its fills. |
@@ -1719,6 +1719,9 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `records_unsaved` | The database doesn't have all records yet. The loop tries again in every pass. |
 | `records_unread` | The newest records couldn't be read. The loop goes on with those that it remembers. |
 | `step_failed` | The loop met an unknown error. The log has the details. |
+
+`snapper futures-keeper status` shows the settings, open positions and results, see
+[the commands](cli.md#futures-target-keeper).
 
 The reasons name no amount, because a heartbeat isn't private. The fills of the
 loop's own orders send no "filled an unknown order" alert.

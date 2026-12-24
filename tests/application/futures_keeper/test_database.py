@@ -14,7 +14,9 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
@@ -275,6 +277,26 @@ async def test_keeper_can_only_turn_itself_off(
     assert settings.writers == {FUTURES_KEEPER_SWITCH: "futures_keeper"}
 
 
+def _request() -> KeeperRequest:
+    """Return a test by hand."""
+    return KeeperRequest(
+        instrument=ETH, mode="dry_run", side=BUY, size=LOT, asked_at=at("9:20"), asked_by="desk"
+    )
+
+
+async def test_request_can_be_read_again(tables: KeeperTables, settings: FakeSettings) -> None:
+    """Store a request in the form that the loop reads.
+
+    Given: No request.
+    When: An operator's test is stored.
+    Then: The instructions have the same request, and the setting names the operator.
+    """
+    await tables.save_request(_request())
+    stored = (await tables.read_instructions()).request
+    assert read_request(stored, scope_of(mode="dry_run")) == _request()
+    assert settings.writers == {FUTURES_KEEPER_REQUEST: "desk"}
+
+
 @pytest.mark.parametrize(
     "call",
     [
@@ -282,9 +304,10 @@ async def test_keeper_can_only_turn_itself_off(
         lambda tables: tables.read_wish(_target(), at("9:20")),
         lambda tables: tables.load("live"),
         lambda tables: tables.save([]),
+        lambda tables: tables.save_request(_request()),
         lambda tables: tables.turn_off(),
     ],
-    ids=["read_instructions", "read_wish", "load", "save", "turn_off"],
+    ids=["read_instructions", "read_wish", "load", "save", "save_request", "turn_off"],
 )
 async def test_hanging_database_costs_little_time(
     tables: KeeperTables,

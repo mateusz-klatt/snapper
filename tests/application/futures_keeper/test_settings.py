@@ -348,15 +348,18 @@ def test_request_to_close_ends_the_open_round(number: int, asked_at: datetime) -
 
 
 def test_request_to_close_spares_a_later_round() -> None:
-    """Don't close a round that was opened after the request.
+    """Don't close a round that was wanted after the request.
 
     Given: A request to close from the time before the round.
     When: A pass looks.
-    Then: The strategy decides about its own round, and nobody about the round of a test.
+    Then: The strategy keeps its own round if it decided after the request, and nobody
+        decides about the round of a test. A round on an older decision ends.
     """
-    request = _asked(at("9:29:59"))
-    assert choose_wish((_round(at("9:30")),), request, STRATEGY, at("9:31")) is STRATEGY
+    request, newer = _asked(at("9:29:59")), replace(STRATEGY, decided_at=at("9:30"))
+    assert choose_wish((_round(at("9:30")),), request, newer, at("9:31")) is newer
     assert choose_wish((_round(at("9:30"), 5),), request, STRATEGY, at("9:31")) is None
+    closing = KeeperWish(None, at("9:29:59"), "somebody asked for no position")
+    assert choose_wish((_round(at("9:30")),), request, STRATEGY, at("9:31")) == closing
 
 
 def test_open_round_is_not_disturbed() -> None:
@@ -388,15 +391,19 @@ def test_open_round_counts_also_behind_a_finished_one() -> None:
 
 
 def test_nothing_open_and_nothing_asked() -> None:
-    """Listen to the strategy alone when no operator has asked for a test.
+    """Listen to the strategy when no operator has asked for a test.
 
-    Given: Nothing open, and no request or one to close.
+    Given: Nothing open, and no request, or one to close from before or after the signal.
     When: A pass looks.
-    Then: The strategy decides, also when it wants nothing.
+    Then: The strategy decides, also when it wants nothing. Only a request to close that is
+        as new as the signal keeps it from opening.
     """
-    for request in (None, _asked(at("9:30"))):
+    for request in (None, _asked(at("9:01"))):
         assert choose_wish((), request, STRATEGY, at("9:31")) is STRATEGY
         assert choose_wish((), request, None, at("9:31")) is None
+    for clock in ("9:02", "9:30"):
+        wish = choose_wish((), _asked(at(clock)), STRATEGY, at("9:31"))
+        assert wish == KeeperWish(None, at(clock), "somebody asked for no position")
 
 
 def test_settings_survive_the_database() -> None:

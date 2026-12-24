@@ -14,6 +14,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
+from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
@@ -122,6 +123,19 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             return await store_records(self._repository, records)
+
+    async def save_request(self, request: KeeperRequest) -> None:
+        """Store what an operator asks for. It replaces the request before it.
+
+        Args:
+            request: The new request.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            await self._settings.update_setting(
+                FUTURES_KEEPER_REQUEST,
+                request.model_dump(mode="json"),
+                updated_by=request.asked_by,
+            )
 
     async def turn_off(self) -> None:
         """Set the switch to off, so that nothing is opened any more, also after a restart."""
