@@ -13,11 +13,11 @@ from sqlalchemy import and_
 from sqlalchemy import select
 
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Order
 from snapper.data.models import TradeCommand
 from snapper.data.repository import Repository
 from snapper.data.repository import where_active_now
+from snapper.data.repository import where_open_version
 
 _UNPLACED_STATUSES = (
     TradeCommandStatusEnum.REJECTED,
@@ -86,7 +86,7 @@ async def list_unplaced_orders(
             TradeCommand.command_type.in_(_ORDER_COMMAND_TYPES),
             TradeCommand.origin == "live",
             TradeCommand.created_at >= since,
-            TradeCommand.known_to == KNOWN_TO_MAX,
+            where_open_version(TradeCommand),
             ~placed,
         )
         .order_by(TradeCommand.created_at.desc(), TradeCommand.id.desc())
