@@ -212,15 +212,16 @@ async def test_engine_hears_of_a_lost_answer_before_the_first_lookup(
     assert settled_statuses(executor) == ["unknown"] * int(not settled)
 
 
-@pytest.mark.parametrize("found", [True, False], ids=["found", "absent"])
+@pytest.mark.parametrize("found", [True, False, None], ids=["found", "absent", "unreachable"])
 async def test_order_is_settled_after_a_crash_between_the_early_event_and_the_lookup(
-    found: bool,
+    found: bool | None,
 ) -> None:
     """Settle an order whose executor died right after the early event.
 
     Given: An early ``unknown`` and a process that ends during the first lookup.
     When: A new executor reconciles twice.
-    Then: The order is adopted or rejected, so the engine's guard is not held in silence.
+    Then: The order is adopted or rejected. If the venue can't be reached, an unmarked
+        ``unknown`` alerts the owner, so the engine's guard is not held in silence.
     """
     command = _submit_command()
     dying = _make_sweep_executor()
@@ -236,13 +237,15 @@ async def test_order_is_settled_after_a_crash_between_the_early_event_and_the_lo
     _given_command_material(executor.repository, command)
     executor.repository.get_unresolved_dispatched_commands.return_value = [command]
     executor.exchange_client.find_order_by_client_id = AsyncMock(
-        return_value=_make_order_snapshot() if found else None
+        return_value=_make_order_snapshot() if found else None,
+        side_effect=RuntimeError("unreachable") if found is None else None,
     )
     await executor._verify_unresolved_dispatched(set())
     if not found:
         await executor._verify_unresolved_dispatched(set())
-    assert executor._adopt_found_order.await_count == int(found)
-    assert settled_statuses(executor) == ["rejected"] * int(not found)
+    assert executor._adopt_found_order.await_count == int(found is True)
+    statuses = {True: [], False: ["rejected"], None: ["unknown"]}
+    assert settled_statuses(executor) == statuses[found]
 
 
 def test_kraken_spot_waits_for_its_deadline_and_a_wrong_clock() -> None:

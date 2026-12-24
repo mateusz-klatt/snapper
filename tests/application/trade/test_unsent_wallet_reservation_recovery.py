@@ -119,7 +119,8 @@ async def test_aged_dispatched_order_stays_reserved_without_proof(
 
     Given: An unclaimed dispatched reservation with disabled TTL or age over one hour.
     When: Two real sweeps receive no venue match or time out, followed by a wallet refresh.
-    Then: Neither path emits a rejection or retires the reservation from age alone.
+    Then: Neither path emits a rejection or retires the reservation from age alone. One
+        ``unknown`` alerts the operator.
     """
     await wallet_case.observation("0")
     request = wallet_case.request(0.2)
@@ -149,7 +150,7 @@ async def test_aged_dispatched_order_stays_reserved_without_proof(
     assert executor._dispatched_absence_counts.get(request.client_order_id, 0) == (
         0 if lookup_fails else 2
     )
-    publish.assert_not_awaited()
+    assert [call.args[1] for call in publish.await_args_list] == ["unknown"]
     record.assert_not_awaited()
     assert await wallet_case.primary.get_current_trade_command_status(command_id) == "dispatched"
     assert await wallet_case.facts(request.client_order_id) == set()

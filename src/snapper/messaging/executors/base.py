@@ -461,6 +461,9 @@ sweep a chance to resolve the command from durable evidence or the
 open-orders snapshot first, and comfortably exceeds the dispatch TTL
 so no in-flight frame is still legitimately pending."""
 
+_DISPATCHED_ALERT_MAX_AGE_S = 86400.0
+"""Older unresolved commands are only logged, so a restart can't alert for each of them."""
+
 _ABSENCE_REJECT_MAX_AGE_S = 3600.0
 """Command age beyond which venue absence stops being authoritative.
 
@@ -1376,6 +1379,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._ambiguous_rotation_offset: int = 0
         self._dispatched_rotation_offset: int = 0
         self._dispatched_absence_counts: dict[str, int] = {}
+        self._dispatched_unknown_published: set[str] = set()
         self._ghost_foreign_warned: OrderedDict[str, None] = OrderedDict()
         self._pending_rejected_restores: dict[str, TradeCommandRow] = {}
         self._gap_fee_deferrals: dict[str, int] = {}
@@ -9671,6 +9675,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for stale_cid in tuple(self._dispatched_absence_counts):
             if stale_cid not in candidate_cids:
                 self._dispatched_absence_counts.pop(stale_cid, None)
+        self._dispatched_unknown_published &= candidate_cids
         if not candidates:
             return
         budget = _DISPATCHED_VERIFY_PER_CYCLE_MAX
@@ -9720,10 +9725,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         cid = cmd["client_order_id"]
         snapshot, lookup_finished = await self._lookup_dispatched_snapshot(cmd, cid, exchange_name)
-        if lookup_finished:
-            return
         order = self._reconstruct_dispatched_order(cmd, cid, exchange_name)
         if order is None:
+            return
+        if lookup_finished:
+            await self._report_dispatched_unknown(cmd, order)
             return
         if snapshot is not None:
             await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
@@ -9789,9 +9795,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Adopt an unresolved dispatched command that venue lookup found."""
         self._dispatched_absence_counts.pop(cid, None)
-        if cid in self.pending_orders or not self._can_address_snapshot(
-            snapshot, cid, instrument=order.instrument
-        ):
+        if cid in self.pending_orders:
+            return
+        if not self._can_address_snapshot(snapshot, cid, instrument=order.instrument):
+            await self._report_dispatched_unknown(cmd, order)
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
@@ -9825,6 +9832,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"x{count} but the dispatch TTL is disabled — a frame may still be in "
                 f"flight at any age, NOT auto-rejecting; operator attention required"
             )
+            await self._report_dispatched_unknown(cmd, order)
             return
         age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
         if age_s >= _ABSENCE_REJECT_MAX_AGE_S:
@@ -9834,8 +9842,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"absence non-authoritative; NOT auto-rejecting, operator attention "
                 f"required"
             )
+            await self._report_dispatched_unknown(cmd, order)
             return
         await self._reject_absent_dispatched_command(cmd, order, cid, exchange_name, count)
+
+    async def _report_dispatched_unknown(
+        self, cmd: TradeCommandRow, order: OrderRequestData
+    ) -> None:
+        """Alert once that a dispatched command could not be settled.
+
+        The process that sent the order may have died after its early
+        ``unknown``, which holds the engine's guard and alerts nobody. Without
+        this event the engine would wait in silence. A failed send is repeated
+        in the next cycle.
+
+        Args:
+            cmd: The unresolved command.
+            order: The order request rebuilt from it.
+        """
+        cid = order.client_order_id
+        age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
+        if cid in self._dispatched_unknown_published or age_s >= _DISPATCHED_ALERT_MAX_AGE_S:
+            return
+        if await self._publish_order_status(order, OrderEventEnum.UNKNOWN):
+            self._dispatched_unknown_published.add(cid)
 
     async def _reject_absent_dispatched_command(
         self,
