@@ -42,7 +42,6 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Annotated
 from typing import Any
-from typing import Literal
 from typing import cast
 from uuid import uuid7
 
@@ -53,8 +52,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
 from mcp.types import ToolAnnotations
-from pydantic import BaseModel
-from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
@@ -136,6 +133,8 @@ from snapper.mcp.history_tools import register_history_tools
 from snapper.mcp.history_tools import serialize_market_view
 from snapper.mcp.market_data_health import register_market_data_health_tools
 from snapper.mcp.order_instruments import register_order_instrument_tools
+from snapper.mcp.order_proposals import PaperOrderPreview
+from snapper.mcp.order_proposals import register_order_proposal_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
 from snapper.mcp.pending_work import serialize_pending_research_round
@@ -190,29 +189,6 @@ class _ManualOrderInput:
     leverage: int | None
     post_only: bool
     reduce_only: bool
-
-
-class PaperOrderPreview(BaseModel):
-    """Order that ``preview_order`` checks, with the fields of ``submit_manual_order``."""
-
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-
-    exchange: str = Field(description="Only 'paper'. Live orders can't be previewed yet.")
-    instrument: str = Field(description="Native symbol of the instrument.")
-    instrument_public_id: str = Field(description="Its ID, from get_order_instrument.")
-    side: Literal["buy", "sell"]
-    order_type: str = Field(description="market, limit, stop or stop_limit.")
-    quantity: PositiveOrderNumber = Field(description="Size in units of the instrument.")
-    wallet_public_id: str = Field(description="Paper wallet the order would use.")
-    price: PositiveOrderNumber | None = Field(
-        None, description="Limit price, for limit and stop_limit only."
-    )
-    stop_price: PositiveOrderNumber | None = Field(
-        None, description="Trigger price, for stop and stop_limit only."
-    )
-    leverage: OrderLeverage | None = Field(None, description="Leverage, if any.")
-    post_only: bool = Field(False, description="Ask for a maker order. Paper ignores it.")
-    reduce_only: bool = Field(False, description="Ask for a closing order. Paper ignores it.")
 
 
 @dataclass(frozen=True)
@@ -2427,7 +2403,7 @@ def _register_order_preview_tool(
     caps_enforcer_getter: Callable[[], TradingCapsEnforcer | None],
     claims_getter: Callable[[], TokenClaims],
 ) -> None:
-    """Register the read-only preview of an order.
+    """Register the read-only preview of an order, and the proposals that rely on it.
 
     Args:
         mcp_server: Server that gets the tool.
@@ -2435,6 +2411,18 @@ def _register_order_preview_tool(
         caps_enforcer_getter: Returns the enforcer, or ``None`` before startup.
         claims_getter: Returns the claims of the authenticated caller.
     """
+
+    @_anticipated
+    async def preview(claims: TokenClaims, order: PaperOrderPreview) -> CallToolResult:
+        """Check an order for this login with the dependencies of the server."""
+        repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
+        checked_input = _ManualOrderInput(
+            **order.model_dump(),
+            idempotency_key="",
+            operator_public_id=None,
+            ai_review_public_id=None,
+        )
+        return await _preview_paper_order(repo, enforcer, claims, checked_input)
 
     @mcp_server.tool(
         annotations=ToolAnnotations(
@@ -2464,14 +2452,14 @@ def _register_order_preview_tool(
         claims = claims_getter()
         if not is_mcp_tool_visible(_PREVIEW_TOOL, claims):
             raise PermissionError(f"This login may not use {_PREVIEW_TOOL}.")
-        repo, enforcer = _get_write_dependencies(repository_getter, caps_enforcer_getter)
-        checked_input = _ManualOrderInput(
-            **order.model_dump(),
-            idempotency_key="",
-            operator_public_id=None,
-            ai_review_public_id=None,
-        )
-        return await _preview_paper_order(repo, enforcer, claims, checked_input)
+        return await preview(claims, order)
+
+    register_order_proposal_tools(
+        mcp_server,
+        repository_getter=repository_getter,
+        claims_getter=claims_getter,
+        preview=preview,
+    )
 
 
 def _register_read_only_tools(

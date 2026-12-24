@@ -31,6 +31,7 @@ class Permission(StrEnum):
     READ_ORDERS = "read:orders"
     CREATE_ORDERS = "create:orders"
     CANCEL_ORDERS = "cancel:orders"
+    PROPOSE_ORDERS = "propose:orders"
     READ_POSITIONS = "read:positions"
     MANAGE_POSITIONS = "manage:positions"
     READ_ACCOUNT_STATE = "read:account_state"
@@ -239,7 +240,7 @@ ROLE_PERMISSIONS: dict[UserRole, set[Permission]] = {
 
 
 OAUTH_ONLY_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {
-    UserRole.AI_DELEGATE: frozenset({Permission.READ_ACCOUNT_STATE}),
+    UserRole.AI_DELEGATE: frozenset({Permission.READ_ACCOUNT_STATE, Permission.PROPOSE_ORDERS}),
 }
 """Capabilities that a role holds only in a login over MCP OAuth.
 
