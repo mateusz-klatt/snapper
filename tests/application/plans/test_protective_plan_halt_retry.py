@@ -39,7 +39,6 @@ from snapper.application.plans.service import PlanExecutorService
 from snapper.application.plans.trailing_stop import TrailingStopEvaluator
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
-from snapper.application.trade import live_halt_admission
 from snapper.application.trade import live_wallet_admission
 from snapper.application.trade import live_wallet_reconciliation
 from snapper.application.trade import outbox as outbox_module
@@ -133,17 +132,6 @@ from tests.messaging.executors.test_executor_live_halt import _HaltExecutor
 from tests.messaging.executors.test_executor_live_halt import _snapshot
 
 _OWNER_USER_ID = "00000000-0000-7000-8000-000000000250"
-
-
-@pytest.fixture(autouse=True)
-def relax_halt_read_bound(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep a slow test host from turning a halt latch read into a refusal.
-
-    These tests drive real plan restarts on a SQLite file, not the two second
-    production bound. ``test_hung_latch_read_is_refused_at_the_bound`` in the
-    halt admission tests covers that bound.
-    """
-    monkeypatch.setattr(live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS", 60.0)
 
 
 @pytest.fixture
