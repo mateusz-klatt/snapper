@@ -554,9 +554,11 @@ async def collect_ledger_window(
 ) -> LedgerWindowOutcome:
     """Page Ledgers under a fixed end until a short or empty page or budget stop.
 
-    Matches the Spot ``LedgerWalker`` contract: Kraken documents ``count`` as
-    unreliable, so paging never stops early on a full page and count changes
-    update ``state.reported`` to the latest page's value instead of aborting.
+    Matches the Spot ``LedgerWalker`` contract for full pages: paging never stops
+    early when a full page merely meets ``count``, so an undercounted full page
+    still reads to the short or empty page. If ``count`` changes between pages
+    or resumed passes, the walk returns ``ledger_cursor_gap`` so the caller
+    restarts at offset zero instead of skipping a shifted entry.
 
     Args:
         request: Frozen window and remaining API-counter points.
@@ -578,6 +580,8 @@ async def collect_ledger_window(
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
             return _outcome(state, request)
+        if state.reported is not None and page.count != state.reported:
+            return _outcome(state, request, forced="ledger_cursor_gap")
         state.reported = page.count
         _absorb_page(state.absorb, page, request)
         if len(page.entries) < request.page_size:
@@ -772,10 +776,12 @@ def _window_cursor(
 def _outcome(
     state: _Collect,
     request: LedgerCollectRequest,
+    *,
+    forced: LedgerPassStatus | None = None,
 ) -> LedgerWindowOutcome:
     """Project walk state into paging progress and a possible success cursor."""
     received = _received_count(state, request)
-    status = _status(state, received)
+    status = _status(state, received, forced)
     entries = tuple(sorted(state.absorb.entries.values(), key=_entry_sort_key))
     window_second, window_ids = _window_cursor(state, request)
     next_ofs = state.offset
@@ -810,12 +816,15 @@ def _outcome(
 def _status(
     state: _Collect,
     received: int,
+    forced: LedgerPassStatus | None,
 ) -> LedgerPassStatus:
-    """Resolve permission, interruption, or count classification."""
+    """Resolve permission, interruption, a forced gap, or count classification."""
     if state.permission:
         return "ledger_permission_missing"
     if state.paused or state.timed_out:
         return "ledger_backlog"
+    if forced is not None:
+        return forced
     return classify_ledger_window(
         received,
         state.reported,

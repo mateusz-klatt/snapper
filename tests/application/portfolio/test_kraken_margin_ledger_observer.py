@@ -696,12 +696,12 @@ async def test_new_postings_do_not_move_a_frozen_window_between_passes() -> None
 
 
 @pytest.mark.asyncio
-async def test_frozen_window_count_change_keeps_paging_and_flags_short_total() -> None:
-    """A changed count keeps paging to a short page and fails closed if short of latest count.
+async def test_frozen_window_count_change_records_gap_and_restarts_at_zero() -> None:
+    """A changed count invalidates progress, not the last reconciled cursor.
 
-    Given a persisted window at offset 50 and Kraken increasing its count on the next full page,
-    When the resume pass reads until the empty page and sees fewer rows than the latest count,
-    Then the pass keeps the committed cursor, records ledger_cursor_gap, and restarts at zero.
+    Given a persisted window at offset 50 and Kraken changing its count,
+    When the resume pass runs and the following pass restarts,
+    Then the gap pass keeps the committed cursor, resets offset zero, and rereads it.
     """
     repo = _Repo("margin_ledger_replay")
     repo.cursor = replace(
@@ -714,13 +714,9 @@ async def test_frozen_window_count_change_keeps_paging_and_flags_short_total() -
         window_cursor_second=_END,
         window_cursor_ids=("A",),
     )
-    bumped = KRAKEN_LEDGER_PAGE_SIZE * 2 + 1
-    changed = _Reader([_full("B", bumped), KrakenLedgerPage(entries=(), count=bumped)])
+    changed = _Reader([_full("B", KRAKEN_LEDGER_PAGE_SIZE * 2 + 1)])
     gap = await _observe(repo, changed)
-    assert changed.calls == [
-        (_START, _END, KRAKEN_LEDGER_PAGE_SIZE),
-        (_START, _END, KRAKEN_LEDGER_PAGE_SIZE * 2),
-    ]
+    assert changed.calls == [(_START, _END, KRAKEN_LEDGER_PAGE_SIZE)]
     assert gap is not None
     assert gap.evidence_status == "ledger_cursor_gap"
     assert gap.cursor_second == _START
