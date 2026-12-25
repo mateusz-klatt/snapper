@@ -24,6 +24,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from functools import cached_property
 from typing import Any
 from typing import ClassVar
 from typing import Literal
@@ -134,6 +135,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
+from snapper.core.types import ORDER_STATUS_REASON_ROW_CONFLICT
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import TERMINAL_REVIEW_SECONDS
@@ -996,6 +998,8 @@ class PendingOrderState:
         unknown_published: True once the single UNKNOWN order event has
             been published for this entry (guards duplicate publishes
             across recon touches).
+        adoption_refused: True when the last adoption was refused because our
+            own ``orders`` row contradicts the venue.
         accept_event_pending: True when the order was accepted by the
             venue but the durable order_accepted venue event failed to
             persist; the recon loop retries the write until it sticks.
@@ -1120,6 +1124,7 @@ class PendingOrderState:
     submit_ambiguous: bool = field(default=False)
     acceptable_until: float = field(default=0.0)
     unknown_published: bool = field(default=False)
+    adoption_refused: bool = field(default=False)
     accept_event_pending: bool = field(default=False)
     breaker_open_pending: bool = field(default=False)
     interlock_blocked_pending: bool = field(default=False)
@@ -1152,6 +1157,15 @@ class PendingOrderState:
     cancel_unproven_filled: float = 0.0
     cancel_event_held: bool = False
     cancel_fill_escalated: bool = False
+
+    @property
+    def unknown_reason(self) -> str | None:
+        """Why the order is still unknown, when more is known than silence.
+
+        Returns:
+            ``ORDER_STATUS_REASON_ROW_CONFLICT`` when adoption was refused, else ``None``.
+        """
+        return ORDER_STATUS_REASON_ROW_CONFLICT if self.adoption_refused else None
 
     def remember_terminal(
         self, execution: ExecutionUpdate, *, private_stream: bool = True
@@ -5138,6 +5152,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         A new row starts without fills. A row that existed before can have some,
         and with watermarks at zero the reconciler would book them a second time.
+        Only a failed write of a first row lets the adoption go on, see
+        :meth:`_repair_adopted_order_row`.
 
         Args:
             order: The original order request.
@@ -5145,15 +5161,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending: The pending entry being adopted.
 
         Returns:
-            False when the fills of an existing row can't be read. The adoption
-            then has to wait for the next lookup.
+            False when the row contradicts the venue, or when the row or its
+            fills can't be read. The adoption then waits for the next lookup.
         """
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            return False
         if pending.published_total_record is None or await self._seed_adoption_watermarks(
             pending, order.client_order_id, exchange_order_id=snapshot.id
         ):
             return True
         pending.db_order_id = None
+        pending.order_public_id = None
+        pending.published_total_record = None
         return False
 
     async def _handle_ambiguous_submit(
@@ -5274,7 +5293,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for delay_s in (0.0, 0.5, 2.0):
             if delay_s:
                 await asyncio.sleep(delay_s)
-            if await self._publish_order_status(order, OrderEventEnum.UNKNOWN):
+            published = (
+                await self._publish_order_status(order, OrderEventEnum.UNKNOWN)
+                if pending.unknown_reason is None
+                else await self._publish_order_status(
+                    order, OrderEventEnum.UNKNOWN, reason=pending.unknown_reason
+                )
+            )
+            if published:
                 pending.unknown_published = True
                 return
         logger.critical(
@@ -9199,7 +9225,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
         if not pending.unknown_published:
-            if await self._publish_order_status(order, OrderEventEnum.UNKNOWN):
+            published = (
+                await self._publish_order_status(order, OrderEventEnum.UNKNOWN)
+                if pending.unknown_reason is None
+                else await self._publish_order_status(
+                    order, OrderEventEnum.UNKNOWN, reason=pending.unknown_reason
+                )
+            )
+            if published:
                 pending.unknown_published = True
         logger.warning(
             f"[{exchange_name}] Recon: order {order.client_order_id} still UNKNOWN "
@@ -9370,7 +9403,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if order is None:
             return
         pending = PendingOrderState(request=order)
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            if pending.adoption_refused:
+                await self._report_refused_ghost(order)
+            return
         if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
@@ -9414,7 +9450,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         order: OrderRequestData,
         snapshot: ExchangeOrderSnapshot,
         pending: PendingOrderState,
-    ) -> None:
+    ) -> bool:
         """Ensure an adopted order has an active durable ``orders`` row.
 
         Coordinator restart recovery re-arms engine in-flight intent
@@ -9427,80 +9463,149 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         seeding (which needs the logical order identity for the
         executions read) can run. An existing row also supplies its filled
         quantity as the published total that seeding must explain.
-        Best-effort like the original write: never raises, a miss is
-        logged — the seeding step then defers the adoption rather than
-        guessing watermarks.
+
+        It never raises. What happens in each case:
+
+        - No row exists: a new one is written, and adoption goes on even if
+          that write fails. An order without a row has no booked fills.
+        - The row can't be read, or its missing venue ID can't be stored:
+          adoption waits for the next lookup. The row can have fills, and
+          without them they would be booked a second time.
+        - The row contradicts the venue: adoption is refused, and
+          ``pending.adoption_refused`` tells the callers to alert the owner.
 
         Args:
             order: The reconstructed original request.
             snapshot: The venue snapshot for the adopted order.
             pending: The pending entry being adopted.
+
+        Returns:
+            True when adoption may go on, False when it has to wait or is refused.
         """
+        pending.adoption_refused = False
         if self.exchange_client is None or not isinstance(self.repository, SQLAlchemyRepository):
-            return
+            return True
         try:
-            scope = OrderIdentityScope(
-                exchange=self._get_exchange_name(),
-                instrument=order.instrument,
-                mode=order.mode,
-                wallet_public_id=order.wallet_public_id or self.wallet_public_id,
-            )
             existing = await self.repository.get_order_identity_for_client_order_id(
                 order.client_order_id,
                 as_of=datetime.now(UTC),
-                scope=scope,
+                scope=OrderIdentityScope(
+                    exchange=self._get_exchange_name(),
+                    instrument=order.instrument,
+                    mode=order.mode,
+                    wallet_public_id=order.wallet_public_id or self.wallet_public_id,
+                ),
             )
             if existing is not None:
-                (
-                    db_order_id,
-                    order_public_id,
-                    venue_id,
-                    filled,
-                    existing_status,
-                    existing_error,
-                ) = existing
-                if _is_usable_venue_order_id(venue_id) and venue_id != snapshot.id:
-                    logger.critical(
-                        f"[{self._get_exchange_name()}] Recon: refusing adoption of "
-                        f"{order.client_order_id} — existing orders row {db_order_id} "
-                        f"already carries usable exchange_order_id {venue_id!r} != "
-                        f"venue snapshot {snapshot.id!r}"
-                    )
-                    return
-                if (
-                    existing_status.strip().lower() in _ORDER_TERMINAL_STATUSES
-                    and _classify_recovery_snapshot(snapshot) == "open"
-                ):
-                    logger.critical(
-                        f"[{self._get_exchange_name()}] Recon: refusing to re-arm "
-                        f"{order.client_order_id} — existing orders row {db_order_id} "
-                        f"is terminal ({existing_status!r}) while venue snapshot "
-                        f"{snapshot.id} is open ({snapshot.status})"
-                    )
-                    return
-                if not _is_usable_venue_order_id(venue_id):
-                    repaired = await self._repair_order_row_venue_id(
-                        db_order_id, existing_status, snapshot.id, existing_error
-                    )
-                    if repaired is None:
-                        return
-                    db_order_id = repaired
-                pending.db_order_id = db_order_id
-                pending.order_public_id = order_public_id
-                pending.published_total_record = filled
-                return
-            request = _exchange_order_request_from_core(order, self.wallet_public_id)
-            logged = await self.exchange_client._log_order_to_db(
-                request, _first_order_row_snapshot(order, snapshot)
+                return await self._take_over_order_row(order, snapshot, pending, existing)
+        except Exception as e:
+            logger.warning(
+                f"[{self._get_exchange_name()}] Recon: the orders row of "
+                f"{order.client_order_id} could not be read or repaired: {e} — adoption "
+                f"waits for the next lookup, because the row can have booked fills"
+            )
+            return False
+        await self._write_adopted_order_row(order, snapshot, pending)
+        return True
+
+    async def _take_over_order_row(
+        self,
+        order: OrderRequestData,
+        snapshot: ExchangeOrderSnapshot,
+        pending: PendingOrderState,
+        existing: tuple[int, str, str | None, float, str, str | None],
+    ) -> bool:
+        """Bind an adopted order to its existing row, unless the row contradicts the venue.
+
+        Args:
+            order: The reconstructed original request.
+            snapshot: The venue snapshot for the adopted order.
+            pending: The pending entry being adopted.
+            existing: Row ID, public ID, venue ID, filled quantity, status and
+                error of the row.
+
+        Returns:
+            True when the row is bound. False when it contradicts the venue, or
+            when its venue ID couldn't be stored.
+        """
+        db_order_id, order_public_id, venue_id, filled, existing_status, existing_error = existing
+        if _is_usable_venue_order_id(venue_id) and venue_id != snapshot.id:
+            logger.critical(
+                f"[{self._get_exchange_name()}] Recon: refusing adoption of "
+                f"{order.client_order_id} — existing orders row {db_order_id} "
+                f"already carries usable exchange_order_id {venue_id!r} != "
+                f"venue snapshot {snapshot.id!r}"
+            )
+            pending.adoption_refused = True
+            return False
+        if (
+            existing_status.strip().lower() in _ORDER_TERMINAL_STATUSES
+            and _classify_recovery_snapshot(snapshot) == "open"
+        ):
+            logger.critical(
+                f"[{self._get_exchange_name()}] Recon: refusing to re-arm "
+                f"{order.client_order_id} — existing orders row {db_order_id} "
+                f"is terminal ({existing_status!r}) while venue snapshot "
+                f"{snapshot.id} is open ({snapshot.status})"
+            )
+            pending.adoption_refused = True
+            return False
+        if not _is_usable_venue_order_id(venue_id):
+            repaired = await self._repair_order_row_venue_id(
+                db_order_id, existing_status, snapshot.id, existing_error
+            )
+            if repaired is None:
+                return False
+            db_order_id = repaired
+        pending.db_order_id = db_order_id
+        pending.order_public_id = order_public_id
+        pending.published_total_record = filled
+        return True
+
+    async def _write_adopted_order_row(
+        self,
+        order: OrderRequestData,
+        snapshot: ExchangeOrderSnapshot,
+        pending: PendingOrderState,
+    ) -> None:
+        """Write the first row of an adopted order. A failure is only logged."""
+        try:
+            logged = await self._require_exchange_client()._log_order_to_db(
+                _exchange_order_request_from_core(order, self.wallet_public_id),
+                _first_order_row_snapshot(order, snapshot),
             )
             if logged is not None:
                 pending.db_order_id, pending.order_public_id = logged
         except Exception as e:
             logger.warning(
-                f"[{self._get_exchange_name()}] Recon: adopted-order row repair failed "
+                f"[{self._get_exchange_name()}] Recon: adopted-order row write failed "
                 f"for {order.client_order_id}: {e} — adoption proceeds; the durable "
                 f"row stays missing until the next adoption-path retry"
             )
+
+    @cached_property
+    def _refused_ghosts(self) -> OrderedDict[str, bool]:
+        """Refused open orders, and whether the owner was alerted about each."""
+        return OrderedDict()
+
+    async def _report_refused_ghost(self, order: OrderRequestData) -> None:
+        """Alert once that an open venue order contradicts our own row.
+
+        The first refusal only counts, because a venue can list an order for a
+        moment after its end. The next cycle alerts, and repeats a failed send.
+
+        Args:
+            order: The order request rebuilt from its command.
+        """
+        cid = order.client_order_id
+        seen = cid in self._refused_ghosts
+        if self._refused_ghosts.get(cid) or cid in self._dispatched_unknown_published:
+            return
+        self._refused_ghosts[cid] = seen and await self._publish_order_status(
+            order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
+        )
+        while len(self._refused_ghosts) > _GHOST_FOREIGN_WARNED_MAX:
+            self._refused_ghosts.popitem(last=False)
 
     def _mark_foreign_order_warned(self, cid: str) -> None:
         """Record a warned foreign cid with an LRU bound on the set."""
@@ -9809,7 +9914,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._report_dispatched_unknown(cmd, order)
             return
         pending = PendingOrderState(request=order)
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            if pending.adoption_refused:
+                await self._report_dispatched_unknown(
+                    cmd, order, reason=ORDER_STATUS_REASON_ROW_CONFLICT
+                )
+            return
         if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
@@ -9855,7 +9965,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._reject_absent_dispatched_command(cmd, order, cid, exchange_name, count)
 
     async def _report_dispatched_unknown(
-        self, cmd: TradeCommandRow, order: OrderRequestData
+        self, cmd: TradeCommandRow, order: OrderRequestData, *, reason: str | None = None
     ) -> None:
         """Alert once that a dispatched command could not be settled.
 
@@ -9867,12 +9977,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             cmd: The unresolved command.
             order: The order request rebuilt from it.
+            reason: Why it could not be settled, when more is known than silence.
         """
         cid = order.client_order_id
         age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
         if cid in self._dispatched_unknown_published or age_s >= _DISPATCHED_ALERT_MAX_AGE_S:
             return
-        if await self._publish_order_status(order, OrderEventEnum.UNKNOWN):
+        published = (
+            await self._publish_order_status(order, OrderEventEnum.UNKNOWN)
+            if reason is None
+            else await self._publish_order_status(order, OrderEventEnum.UNKNOWN, reason=reason)
+        )
+        if published:
             self._dispatched_unknown_published.add(cid)
 
     async def _reject_absent_dispatched_command(
