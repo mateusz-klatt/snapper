@@ -3848,7 +3848,7 @@ async def _store_booked_short(case: WalletCase) -> None:
 
 
 async def _buy_exemptions(case: WalletCase) -> list[str]:
-    """Read the cap audited for each successful buy exemption in commit order."""
+    """Read every cap audited for each successful buy exemption in commit order."""
     async with case.primary.session() as session:
         rows = await session.scalars(
             select(Control.payload)
@@ -3857,7 +3857,7 @@ async def _buy_exemptions(case: WalletCase) -> list[str]:
         )
         audits = [json.loads(payload or "{}") for payload in rows]
     assert all(audit["side"] == "buy" for audit in audits)
-    return [audit["cap"] for audit in audits]
+    return [cap for audit in audits for cap in audit["caps"]]
 
 
 @pytest.mark.parametrize("at_claim", [False, True], ids=["insert", "claim"])

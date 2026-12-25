@@ -40,6 +40,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -56,7 +57,9 @@ from snapper.application.ai_review.citation import validate_ai_review_citation_f
 from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import ReferencePrice
 from snapper.application.pricing.usd_converter import USDConverter
-from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
+from snapper.application.trade.live_cap_exemption import commit_pending_exemption
+from snapper.application.trade.live_cap_exemption import prove_reduction_exemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
@@ -222,6 +225,46 @@ class Guard:
     submitted_notional_usd: float | None = None
     executable_quantity: float | None = None
     """Lot-sized live quantity to persist when admission owns rounding."""
+    cap_exemption: PendingCapExemption | None = None
+    """Proven cap exemption deferred until the order's own write transaction commits."""
+    _exemption_audited: list[bool] = field(default_factory=list, repr=False, compare=False)
+
+    @property
+    def exemption_audited(self) -> bool:
+        """Return whether the caller already committed ``cap_exemption`` with the order.
+
+        Returns:
+            True once the order transaction has written or suppressed the audit row.
+        """
+        return bool(self._exemption_audited)
+
+    def mark_exemption_audited(self) -> None:
+        """Record that the order's commit transaction already wrote ``cap_exemption``."""
+        self._exemption_audited[:] = [True]
+
+
+def pending_cap_exemption(guard: object) -> PendingCapExemption | None:
+    """Extract a real :class:`PendingCapExemption` from a guard object, ignoring mocks.
+
+    Args:
+        guard: Guard yielded by :meth:`TradingCapsEnforcer.guard`.
+
+    Returns:
+        The pending exemption, or None when absent.
+    """
+    value = getattr(guard, "cap_exemption", None)
+    return value if isinstance(value, PendingCapExemption) else None
+
+
+def mark_cap_exemption_audited(guard: object) -> None:
+    """Record exemption handling on a real :class:`Guard`, ignoring mocks.
+
+    Args:
+        guard: Guard yielded by :meth:`TradingCapsEnforcer.guard` or
+            :meth:`TradingCapsEnforcer.guard_service_principal`.
+    """
+    if isinstance(guard, Guard):
+        guard.mark_exemption_audited()
 
 
 _CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS: Final[float] = 2.0
@@ -252,6 +295,7 @@ def _reduction_order(submission: TradeCommandSubmission, exchange: str) -> LiveH
         side=submission.side,
         quantity=submission.quantity,
         instrument_public_id=submission.instrument_public_id,
+        client_order_id=submission.client_order_id,
         leverage=submission.leverage,
         reduce_only=submission.reduce_only,
     )
@@ -362,8 +406,11 @@ class TradingCapsEnforcer:
         lock = await self._get_user_lock(submission.user_public_id)
         async with lock:
             try:
-                admitted, quoted_notional = await self._evaluate_caps(submission)
-                yield self._admitted_guard(admitted, quoted_notional)
+                admitted, quoted_notional, pending = await self._evaluate_caps(submission)
+                guard_obj = self._admitted_guard(admitted, quoted_notional, pending)
+                yield guard_obj
+                if guard_obj.cap_exemption is not None and not guard_obj.exemption_audited:
+                    await commit_pending_exemption(self._repository, guard_obj.cap_exemption)
             except CapsViolationError as exc:
                 await self._publish_caps_violation_after_ai_approve(submission, exc)
                 raise
@@ -399,7 +446,7 @@ class TradingCapsEnforcer:
             snapshot ``submitted_notional_usd`` when the oracle
             resolves.
         """
-        submission = await self._require_live_notional(submission)
+        submission, notional_exempt = await self._require_live_notional(submission)
         if submission.command_type != "cancel":
             valuation = await self._resolve_valuation(submission)
         else:
@@ -407,10 +454,17 @@ class TradingCapsEnforcer:
                 valuation_public_id=None, is_paper=False, mapped=False, failed=False
             )
         quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
-        yield self._admitted_guard(submission, quote.storage)
+        pending = self._build_pending_exemption(submission, (notional_exempt,))
+        guard_obj = self._admitted_guard(submission, quote.storage, pending)
+        yield guard_obj
+        if guard_obj.cap_exemption is not None and not guard_obj.exemption_audited:
+            await commit_pending_exemption(self._repository, guard_obj.cap_exemption)
 
     def _admitted_guard(
-        self, submission: TradeCommandSubmission, quoted_notional: float | None
+        self,
+        submission: TradeCommandSubmission,
+        quoted_notional: float | None,
+        cap_exemption: PendingCapExemption | None = None,
     ) -> Guard:
         """Return the identity, normalized live quantity, and USD snapshot for persistence."""
         quantity = submission.quantity
@@ -419,7 +473,22 @@ class TradingCapsEnforcer:
             if submission.round_to_lot and self._is_live_submit(submission) and quantity is not None
             else None
         )
-        return Guard(submission, str(uuid7()), quoted_notional, executable)
+        return Guard(submission, str(uuid7()), quoted_notional, executable, cap_exemption)
+
+    @staticmethod
+    def _build_pending_exemption(
+        submission: TradeCommandSubmission, raw_caps: tuple[str | None, ...]
+    ) -> PendingCapExemption | None:
+        """Build one deduplicated deferred audit record when any cap was exempted."""
+        caps = tuple(dict.fromkeys(code for code in raw_caps if isinstance(code, str)))
+        if not caps or submission.execution_exchange is None:
+            return None
+        return PendingCapExemption(
+            order=_reduction_order(submission, submission.execution_exchange),
+            caps=caps,
+            user_public_id=submission.user_public_id,
+            plan_public_id=submission.plan_public_id,
+        )
 
     @asynccontextmanager
     async def guard_with_ai_review_attribution(
@@ -501,7 +570,7 @@ class TradingCapsEnforcer:
 
     async def _evaluate_caps(
         self, submission: TradeCommandSubmission
-    ) -> tuple[TradeCommandSubmission, float | None]:
+    ) -> tuple[TradeCommandSubmission, float | None, PendingCapExemption | None]:
         """Dispatch cap evaluation on ``submission.command_type``.
 
         Submit / replace branches exercise quantity + open-orders
@@ -511,13 +580,10 @@ class TradingCapsEnforcer:
         violation is reported even when the oracle is down.
 
         Returns:
-            The admitted submission and admission-time USD notional quote for submit-type
-            commands (persisted as
-            ``trade_commands.submitted_notional_usd``), or ``None``
-            for cancels and unpriceable submissions. The quote is
-            computed exactly once regardless of whether a
-            daily-notional cap is configured; only a configured cap
-            makes an oracle failure fail-closed.
+            The admitted submission, admission-time USD notional quote for submit-type
+            commands (persisted as ``trade_commands.submitted_notional_usd``), and
+            any deferred :class:`PendingCapExemption` to audit inside the order's
+            write transaction.
         """
         assert (
             submission.user_public_id is not None
@@ -527,20 +593,66 @@ class TradingCapsEnforcer:
         if submission.command_type == "cancel":
             if caps is not None:
                 await self._check_cancels_cap(user_public_id, caps)
-            return submission, None
+            return submission, None, None
         if self._is_live_submit(submission):
             try:
                 require_live_submit_caps(caps)
             except LiveSubmitRefusalError as exc:
                 raise CapsViolationError(exc.refusal_reason) from exc
-        submission = await self._require_live_notional(submission)
+        submission, notional_exempt = await self._require_live_notional(submission)
         valuation = await self._resolve_valuation(submission)
-        try:
+        exempted_caps: list[str | None] = [notional_exempt]
+        if submission.is_protective_close and self._is_live_submit(submission):
+            quote, user_exempted = await self._check_protective_user_limits(
+                user_public_id, submission, caps, valuation
+            )
+            exempted_caps.extend(user_exempted)
+        else:
             quote = await self._check_user_limits(user_public_id, submission, caps, valuation)
-        except CapsViolationError as refusal:
-            await self._exempt_protective_close(user_public_id, submission, refusal)
-            quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
-        return submission, quote.storage
+        pending = self._build_pending_exemption(submission, tuple(exempted_caps))
+        return submission, quote.storage, pending
+
+    async def _check_protective_user_limits(
+        self,
+        user_public_id: str,
+        submission: TradeCommandSubmission,
+        caps: UserTradingCapsRow | None,
+        valuation: _Valuation,
+    ) -> tuple[_NotionalQuote, list[str]]:
+        """Evaluate every user limit on a live protective close so the audit names them all."""
+        exempted: list[str] = []
+        if caps is not None:
+            try:
+                self._check_quantity_cap(submission, caps, valuation)
+            except CapsViolationError as exc:
+                await self._exempt_protective_close(user_public_id, submission, exc)
+                exempted.append(exc.cap_type)
+            try:
+                await self._check_open_orders_cap(user_public_id, caps)
+            except CapsViolationError as exc:
+                if not exempted:
+                    await self._exempt_protective_close(user_public_id, submission, exc)
+                exempted.append(exc.cap_type)
+        notional_limit = caps.get("max_daily_notional_usd") if caps is not None else None
+        quote: _NotionalQuote | None = None
+        try:
+            quote = await self._quote_submitted_notional(
+                submission, valuation, fail_closed=notional_limit is not None
+            )
+            if notional_limit is not None and quote.comparison is not None:
+                await self._check_notional_cap(
+                    user_public_id, quote.comparison, float(notional_limit)
+                )
+        except CapsViolationError as exc:
+            if not exempted:
+                await self._exempt_protective_close(user_public_id, submission, exc)
+            exempted.append(exc.cap_type)
+            if quote is None:
+                quote = await self._quote_submitted_notional(
+                    submission, valuation, fail_closed=False
+                )
+        assert quote is not None
+        return quote, exempted
 
     async def _check_user_limits(
         self,
@@ -597,12 +709,7 @@ class TradingCapsEnforcer:
                 when the delegate check or reduction proof cannot be read yet.
         """
         exchange = submission.execution_exchange
-        if (
-            exchange is None
-            or not submission.is_protective_close
-            or not self._is_live_submit(submission)
-        ):
-            raise refusal
+        assert exchange is not None
         try:
             exempt_creator = await _creator_has_protective_close_exemption(
                 self._repository, user_public_id
@@ -617,7 +724,9 @@ class TradingCapsEnforcer:
             raise refusal
         cap = LiveSubmitRefusalError(refusal.cap_type)
         try:
-            await commit_exemption(self._repository, _reduction_order(submission, exchange), cap)
+            await prove_reduction_exemption(
+                self._repository, _reduction_order(submission, exchange), cap
+            )
         except LiveSubmitRefusalError as exc:
             if exc is cap:
                 raise refusal from None
@@ -633,10 +742,10 @@ class TradingCapsEnforcer:
 
     async def _require_live_notional(
         self, submission: TradeCommandSubmission
-    ) -> TradeCommandSubmission:
+    ) -> tuple[TradeCommandSubmission, str | None]:
         """Apply the live order cap and the halt latch with the existing guard error reporting."""
         if not self._is_live_submit(submission):
-            return submission
+            return submission, None
         if submission.execution_exchange is None:
             raise CapsViolationError(
                 LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Missing execution venue"
@@ -656,10 +765,12 @@ class TradingCapsEnforcer:
                 terms = replace(terms, quantity=quantity)
             order = _reduction_order(submission, terms.exchange)
             await require_live_halt_admission(self._repository, order)
-            await require_live_notional_or_reduction(self._repository, terms, order)
+            exempted = await require_live_notional_or_reduction(
+                self._repository, terms, order, defer_audit=True
+            )
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
-        return submission
+        return submission, exempted
 
     async def reference_price(self, submission: TradeCommandSubmission) -> ReferencePrice | None:
         """Show the market price that values a submission. It decides nothing.

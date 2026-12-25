@@ -62,7 +62,9 @@ from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.caps_enforcer import USER_LIMIT_REFUSAL_CODES
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
@@ -1109,6 +1111,8 @@ class PlanExecutorService(RegisterableProcess):
             leverage=row.get("leverage"),
             reduce_only=row.get("reduce_only", False),
             is_protective_close=command_type != "cancel" and self._is_protective_plan(plan),
+            plan_public_id=plan.get("public_id"),
+            client_order_id=row.get("client_order_id"),
         )
         guard = (
             self._caps_enforcer.guard
@@ -1118,20 +1122,40 @@ class PlanExecutorService(RegisterableProcess):
         async with guard(submission) as caps_guard:
             row["submitted_notional_usd"] = caps_guard.submitted_notional_usd
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
+            exemption = pending_cap_exemption(caps_guard)
             if previous is not None:
-                return await self._replace_protective_child(previous, row)
+                replaced = await self._replace_protective_child(
+                    previous, row, cap_exemption=exemption
+                )
+                if exemption is not None:
+                    caps_guard.mark_exemption_audited()
+                return replaced
             if not (
                 dedup_under_plan_lock and await self._insert_stranded_cancel_if_supported(row, plan)
             ):
-                await insert_wallet_admitted_command(self.repository, row)
+                if exemption is None:
+                    await insert_wallet_admitted_command(self.repository, row)
+                else:
+                    await insert_wallet_admitted_command(
+                        self.repository, row, cap_exemption=exemption
+                    )
+                    caps_guard.mark_exemption_audited()
         return None
 
     async def _replace_protective_child(
-        self, previous: TradeCommandRow, row: TradeCommandInsertRow
+        self,
+        previous: TradeCommandRow,
+        row: TradeCommandInsertRow,
+        *,
+        cap_exemption: PendingCapExemption | None = None,
     ) -> ExecutionPlanRow | None:
         """Use the same wallet admission inside the atomic plan replacement."""
         repository = self.repository
-        admission = wallet_command_admission(repository, row)
+        admission = (
+            wallet_command_admission(repository, row)
+            if cap_exemption is None
+            else wallet_command_admission(repository, row, cap_exemption=cap_exemption)
+        )
         if not isinstance(repository, SQLAlchemyRepository) or admission is None:
             return None
         try:
