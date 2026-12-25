@@ -5271,6 +5271,34 @@ class ProcessLauncherService:
             logger.warning("Could not read the trader's health: {}", type(exc).__name__)
             return HealthStatusEnum.HEALTHY
 
+    def get_trader_order_refusal(
+        self, *, exchange: str, instrument: str, shard_key: str
+    ) -> str | None:
+        """Ask an in-process trader whether it refuses new orders on this shard.
+
+        This only reads in-memory state when the trader runs in this process.
+        Without a local trader, or when reading its state fails, returns None
+        so the durable outbox path decides instead.
+
+        Args:
+            exchange: Effective execution exchange of the order.
+            instrument: Native instrument symbol of the order.
+            shard_key: Computed shard key of the order.
+
+        Returns:
+            Plain-language refusal cause, or None when no refusal applies.
+        """
+        trader = self.started_processes.get(TRADER_COORDINATOR_PROCESS)
+        if trader is None:
+            return None
+        try:
+            return trader.order_refusal_reason(
+                exchange=exchange, instrument=instrument, shard_key=shard_key
+            )
+        except Exception as exc:
+            logger.warning("Could not read trader order refusal: {}", type(exc).__name__)
+            return None
+
     async def _get_core_process_health(self) -> HealthStatus:
         """Check health of enabled long-running CORE processes.
 
