@@ -208,15 +208,6 @@ def _decision_outbox_backoff_seconds(attempt_number: int) -> float:
     return min(scaled, _DECISION_OUTBOX_BACKOFF_CAP_S)
 
 
-@register_process(
-    "plan_executor",
-    description="ExecutionPlan evaluator runtime",
-    priority=45,
-    role=ProcessRoleEnum.CORE,
-    tags=("execution", "plans", "orders"),
-    enabled=True,
-    mode=ProcessModeEnum.THREAD,
-)
 def _is_transient_dispatch_error(exc: BaseException) -> bool:
     """Return whether exc represents a database outage rather than a bare OSError."""
     for cause in cause_chain(exc):
@@ -229,6 +220,15 @@ def _is_transient_dispatch_error(exc: BaseException) -> bool:
     return False
 
 
+@register_process(
+    "plan_executor",
+    description="ExecutionPlan evaluator runtime",
+    priority=45,
+    role=ProcessRoleEnum.CORE,
+    tags=("execution", "plans", "orders"),
+    enabled=True,
+    mode=ProcessModeEnum.THREAD,
+)
 class PlanExecutorService(RegisterableProcess):
     """Evaluates active execution plans and emits TradeCommands.
 
