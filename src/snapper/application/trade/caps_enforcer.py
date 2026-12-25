@@ -66,6 +66,7 @@ from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExchangeEnum
@@ -221,6 +222,26 @@ class Guard:
     submitted_notional_usd: float | None = None
     executable_quantity: float | None = None
     """Lot-sized live quantity to persist when admission owns rounding."""
+
+
+_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS: Final[float] = 2.0
+
+
+async def _creator_has_protective_close_exemption(
+    repository: Repository, user_public_id: str
+) -> bool:
+    """Return whether ``user_public_id`` currently holds owner-only cap-exemption authority.
+
+    Args:
+        repository: Repository providing the permission-derived role lookup.
+        user_public_id: Creator UUID or legacy username recorded on the plan.
+
+    Returns:
+        True only when the creator's active role grants ``HUMAN_OWNER_PERMISSIONS``
+        and has no ``ai_delegates`` registration.
+    """
+    async with asyncio.timeout(_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS):
+        return await repository.user_has_protective_close_cap_exemption(user_public_id)
 
 
 def _reduction_order(submission: TradeCommandSubmission, exchange: str) -> LiveHaltOrder:
@@ -517,7 +538,7 @@ class TradingCapsEnforcer:
         try:
             quote = await self._check_user_limits(user_public_id, submission, caps, valuation)
         except CapsViolationError as refusal:
-            await self._exempt_protective_close(submission, refusal)
+            await self._exempt_protective_close(user_public_id, submission, refusal)
             quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
         return submission, quote.storage
 
@@ -554,21 +575,26 @@ class TradingCapsEnforcer:
         return quote
 
     async def _exempt_protective_close(
-        self, submission: TradeCommandSubmission, refusal: CapsViolationError
+        self,
+        user_public_id: str,
+        submission: TradeCommandSubmission,
+        refusal: CapsViolationError,
     ) -> None:
-        """Let a proven protective close exceed the limits of the plan's creator.
+        """Let a proven protective close exceed the limits of a non-delegate creator.
 
         The opt-in, the proof and the audit row are the ones of the EUR cap, see
         :mod:`snapper.application.trade.live_cap_exemption`. Being the close of a
-        stop is not enough: without the proof it is refused like every other order.
+        stop is not enough: without the proof it is refused like every other order,
+        and AI/delegate creators are never exempted from their own limits.
 
         Args:
+            user_public_id: Plan creator whose limits refused the close.
             submission: Sized submission that a user limit refused.
             refusal: Refusal of that limit.
 
         Raises:
             CapsViolationError: The given refusal, or ``live_cap_reduction_unproven``
-                when the proof is missing for now.
+                when the delegate check or reduction proof cannot be read yet.
         """
         exchange = submission.execution_exchange
         if (
@@ -576,6 +602,18 @@ class TradingCapsEnforcer:
             or not submission.is_protective_close
             or not self._is_live_submit(submission)
         ):
+            raise refusal
+        try:
+            exempt_creator = await _creator_has_protective_close_exemption(
+                self._repository, user_public_id
+            )
+        except Exception as exc:
+            logger.error(
+                "Creator cap-exemption check failed for protective close: {}",
+                type(exc).__name__,
+            )
+            raise CapsViolationError(LIVE_CAP_REDUCTION_UNPROVEN) from exc
+        if not exempt_creator:
             raise refusal
         cap = LiveSubmitRefusalError(refusal.cap_type)
         try:

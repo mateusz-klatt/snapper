@@ -56,6 +56,7 @@ from snapper.server._plan_route_helpers import load_tradable_execution_plan
 from snapper.server._plan_route_helpers import prepare_cancel_trade_commands
 from snapper.server._plan_route_helpers import request_plan_status_transition
 from snapper.server._plan_route_helpers import resolve_average_price
+from snapper.server._plan_route_helpers import resolve_current_price
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
@@ -110,12 +111,65 @@ def _resolve_average_price(
     return resolve_average_price(positions, cycle)
 
 
+def _validate_bracket_not_triggered(
+    command: BracketCreateCommand,
+    side: str,
+    current_price: float,
+) -> None:
+    """Reject SL/TP thresholds that would fire immediately at ``current_price``.
+
+    Args:
+        command: Bracket create command carrying ``sl_price`` / ``tp_price``.
+        side: Position entry side (``"buy"`` for long, ``"sell"`` for short).
+        current_price: Fresh current market price.
+
+    Raises:
+        HTTPException: 422 when either leg is already breached at ``current_price``.
+    """
+    body = command.payload
+    if side == "buy":
+        if body.sl_price is not None and body.sl_price >= current_price:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"SL price {body.sl_price} must be below current market price "
+                    f"{current_price} for long position"
+                ),
+            )
+        if body.tp_price is not None and body.tp_price <= current_price:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"TP price {body.tp_price} must be above current market price "
+                    f"{current_price} for long position"
+                ),
+            )
+        return
+    if body.sl_price is not None and body.sl_price <= current_price:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"SL price {body.sl_price} must be above current market price "
+                f"{current_price} for short position"
+            ),
+        )
+    if body.tp_price is not None and body.tp_price >= current_price:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"TP price {body.tp_price} must be below current market price "
+                f"{current_price} for short position"
+            ),
+        )
+
+
 def _validate_bracket_prices(
     command: BracketCreateCommand,
     side: str,
     average_price: float | None,
+    current_price: float | None = None,
 ) -> None:
-    """Validate SL/TP thresholds against the inferred entry price.
+    """Validate SL/TP thresholds against entry price and current market price.
 
     PnL Phase 2: an aggregate of opposing paper strategy shards has NO
     truthful single entry price — arming a bracket whose SL/TP sanity
@@ -123,8 +177,9 @@ def _validate_bracket_prices(
     missing entry rejects instead (mirrors the trailing-stop route).
 
     Raises:
-        HTTPException: 422 when the entry price is unavailable or a
-            threshold sits on the wrong side of it.
+        HTTPException: 422 when the entry price is unavailable, a threshold
+            sits on the wrong side of entry, or a leg is already triggered at
+            ``current_price``.
     """
     if average_price is None:
         raise HTTPException(
@@ -152,23 +207,25 @@ def _validate_bracket_prices(
                     f"{average_price} for long position"
                 ),
             )
-        return
-    if body.sl_price is not None and body.sl_price <= average_price:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"SL price {body.sl_price} must be above entry price "
-                f"{average_price} for short position"
-            ),
-        )
-    if body.tp_price is not None and body.tp_price >= average_price:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"TP price {body.tp_price} must be below entry price "
-                f"{average_price} for short position"
-            ),
-        )
+    else:
+        if body.sl_price is not None and body.sl_price <= average_price:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"SL price {body.sl_price} must be above entry price "
+                    f"{average_price} for short position"
+                ),
+            )
+        if body.tp_price is not None and body.tp_price >= average_price:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"TP price {body.tp_price} must be below entry price "
+                    f"{average_price} for short position"
+                ),
+            )
+    if current_price is not None:
+        _validate_bracket_not_triggered(command, side, current_price)
 
 
 def _build_bracket_plan_params(
@@ -333,10 +390,17 @@ async def create_bracket(
         cycle_context.positions,
         cycle_context.cycle,
     )
+    current_price = await resolve_current_price(
+        positions=cycle_context.positions,
+        cycle=cycle_context.cycle,
+        repo=repo,
+        now=route_context.now,
+    )
     _validate_bracket_prices(
         command,
         cycle_context.side,
         average_price,
+        current_price=current_price,
     )
 
     plan_public_id = await insert_execution_plan_or_raise(

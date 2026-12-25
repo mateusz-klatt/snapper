@@ -3,11 +3,14 @@
 from collections.abc import AsyncGenerator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -19,6 +22,9 @@ from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server._plan_route_helpers import _fresh_candle_close
+from snapper.server._plan_route_helpers import _fresh_position_mark
+from snapper.server._plan_route_helpers import _is_recent_evidence
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.dependencies import get_caps_enforcer_dependency
@@ -1371,3 +1377,275 @@ class TestReadGrantPlaneSeparation:
         repo.list_readable_wallets_for_user.assert_not_awaited()
         repo.update_execution_plan_status.assert_not_awaited()
         client.close()
+
+
+class TestCreateBracketCurrentPriceValidation:
+    """Reject already-triggered bracket thresholds against current market price."""
+
+    @staticmethod
+    def _setup_repo(
+        *,
+        direction: str = "long",
+        quantity: float = 1.0,
+        mark_price: float | None = None,
+        candle: dict[str, object] | None = None,
+    ) -> AsyncMock:
+        """Build a repo stub with configurable mark or latest candle price."""
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(
+            return_value=_make_cycle_row(direction=direction)
+        )
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
+        repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "paper",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "paper",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": quantity,
+                    "average_price": 50000.0,
+                    "mark_price": mark_price,
+                    "marked_at": (
+                        datetime.now(UTC) - timedelta(seconds=10)
+                        if mark_price is not None
+                        else None
+                    ),
+                    "mark_stale": False,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.get_active_latest_1m_candle_price = AsyncMock(return_value=candle)
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "bracket-1"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        repo.get_execution_plan = AsyncMock(return_value=_make_plan_row())
+        return repo
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ("long", 1.0, 48000.0, 49000.0, None, 422),
+            ("long", 1.0, 48000.0, 48000.0, None, 422),
+            ("long", 1.0, 48000.0, 47000.0, None, 200),
+            ("long", 1.0, 55000.0, None, 53000.0, 422),
+            ("long", 1.0, 55000.0, None, 56000.0, 200),
+            ("short", -1.0, 52000.0, 51000.0, None, 422),
+            ("short", -1.0, 52000.0, 53000.0, None, 200),
+            ("short", -1.0, 46000.0, None, 48000.0, 422),
+            ("short", -1.0, 46000.0, None, 45000.0, 200),
+        ],
+    )
+    def test_create_bracket_validates_thresholds_against_current_mark(
+        self,
+        case: tuple[str, float, float, float | None, float | None, int],
+    ) -> None:
+        """Refuse SL/TP levels that would fire immediately at current market price.
+
+        Given: An open position with average entry 50000 and a fresh current mark.
+        When: Creating a bracket whose SL/TP is valid against entry price but
+            already breached (or safe) against the current mark.
+        Then: Already-triggered brackets return 422; un-triggered ones return 200.
+        """
+        direction, quantity, mark_price, sl_price, tp_price, expected_status = case
+        repo = self._setup_repo(direction=direction, quantity=quantity, mark_price=mark_price)
+        client = _create_client(repo)
+        response = client.post(
+            "/api/execution-plans",
+            json=_create_bracket_body(sl_price=sl_price, tp_price=tp_price),
+        )
+        assert response.status_code == expected_status
+        client.close()
+
+    def test_create_bracket_uses_fresh_candle_fallback_and_ignores_stale_candle(self) -> None:
+        """Fall back to a fresh 1m candle when mark_price is absent/stale, ignoring stale candles.
+
+        Given: A long position with stale ``mark_price`` and either a fresh 48000
+            1m candle or a 10-minute-old stale candle.
+        When: Creating a bracket with ``sl_price=49000``.
+        Then: The fresh candle rejects the already-triggered SL with 422, while
+            the stale candle is ignored and creation returns 200.
+        """
+        now = datetime.now(UTC)
+        fresh_repo = self._setup_repo(
+            mark_price=50000.0,
+            candle={"close": 48000.0, "open_at": now - timedelta(seconds=30)},
+        )
+        fresh_repo.get_positions.return_value[0]["mark_stale"] = True
+        client = _create_client(fresh_repo)
+        assert (
+            client.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 422
+        )
+        client.close()
+
+        stale_repo = self._setup_repo(
+            mark_price=None,
+            candle={"close": 48000.0, "open_at": now - timedelta(minutes=10)},
+        )
+        client_stale = _create_client(stale_repo)
+        assert (
+            client_stale.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_stale.close()
+
+    def test_create_bracket_requires_recent_marked_at_and_prefers_newer_evidence(self) -> None:
+        """Ignore unknown-age or stale marks and prefer the newer of mark and candle.
+
+        Given: A long position with entry 50000 and combinations of unknown-age
+            marks (``marked_at=None``), stale marks (>60s), and fresh marks paired
+            with newer or older 1m candles.
+        When: Creating a bracket with ``sl_price=49000``.
+        Then: Unknown-age or >60s marks never refuse the stop; when both mark and
+            candle are within 60s, the newer timestamp governs.
+        """
+        now = datetime.now(UTC)
+
+        unknown_age_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        unknown_age_repo.get_positions.return_value[0]["marked_at"] = None
+        client_unknown = _create_client(unknown_age_repo)
+        assert (
+            client_unknown.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_unknown.close()
+
+        aged_mark_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        aged_mark_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=90)
+        client_aged = _create_client(aged_mark_repo)
+        assert (
+            client_aged.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_aged.close()
+
+        newer_candle_repo = self._setup_repo(
+            mark_price=48000.0,
+            candle={"close": 50000.0, "open_at": now - timedelta(seconds=20)},
+        )
+        newer_candle_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=45)
+        client_newer_candle = _create_client(newer_candle_repo)
+        assert (
+            client_newer_candle.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_newer_candle.close()
+
+        newer_mark_repo = self._setup_repo(
+            mark_price=48000.0,
+            candle={"close": 50000.0, "open_at": now - timedelta(seconds=100)},
+        )
+        newer_mark_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=5)
+        client_newer_mark = _create_client(newer_mark_repo)
+        assert (
+            client_newer_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 422
+        )
+        client_newer_mark.close()
+
+    def test_create_bracket_ignores_candle_lookup_db_error(self) -> None:
+        """Database errors in the 1m candle lookup never break stop creation.
+
+        Given: A repo whose ``get_active_latest_1m_candle_price`` raises
+            ``RuntimeError``.
+        When: Creating a bracket with no fresh mark (and separately with a fresh
+            breached mark).
+        Then: With no fresh mark the stop is armed (200); with a fresh breached
+            mark the mark still refuses the already-triggered stop (422).
+        """
+        no_mark_repo = self._setup_repo(mark_price=None, candle=None)
+        no_mark_repo.get_active_latest_1m_candle_price = AsyncMock(
+            side_effect=RuntimeError("db down")
+        )
+        client_no_mark = _create_client(no_mark_repo)
+        assert (
+            client_no_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_no_mark.close()
+
+        mark_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        mark_repo.get_active_latest_1m_candle_price = AsyncMock(side_effect=RuntimeError("db down"))
+        client_mark = _create_client(mark_repo)
+        assert (
+            client_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 422
+        )
+        client_mark.close()
+
+    def test_current_price_helpers_reject_missing_invalid_and_non_mapping_values(self) -> None:
+        """Current-price helpers reject missing, unknown-age, naive, stale, and invalid inputs.
+
+        Given: Missing/stale/boolean/non-positive/unknown-age position marks and
+            malformed or stale 1m candle projections.
+        When: ``_is_recent_evidence``, ``_fresh_position_mark``, and
+            ``_fresh_candle_close`` parse them.
+        Then: Each invalid or stale input yields ``False`` or ``None``.
+        """
+        now = datetime.now(UTC)
+        assert not _is_recent_evidence(None, now)
+        assert not _is_recent_evidence(datetime(2026, 12, 25, 0, 0, 0), now)
+        assert not _is_recent_evidence(now + timedelta(seconds=5), now)
+        assert not _is_recent_evidence(now - timedelta(seconds=61), now)
+        assert _is_recent_evidence(now - timedelta(seconds=30), now)
+        assert _fresh_position_mark(None, now) is None
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": True, "marked_at": now, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": 0.0, "marked_at": now, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": 100.0, "marked_at": None, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
+        assert _fresh_candle_close(None, now) is None
+        assert _fresh_candle_close({"close": True, "open_at": now}, now) is None
+        assert _fresh_candle_close({"close": 100.0, "open_at": "bad"}, now) is None
+        assert _fresh_candle_close({"close": -1.0, "open_at": now}, now) is None
+        assert (
+            _fresh_candle_close(
+                {"close": 100.0, "open_at": now - timedelta(seconds=150)},
+                now,
+            )
+            is None
+        )
