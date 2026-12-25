@@ -111,6 +111,27 @@ class WalletInventory:
         )
         return await self._decode_reservations(rows.all())
 
+    async def nth_last_reading_at(self, count: int) -> datetime | None:
+        """Tell when the account was read successfully, a number of good readings ago.
+
+        Args:
+            count: Number of good readings to go back, with 1 for the newest.
+
+        Returns:
+            Start of that reading, or None when there are fewer good ones.
+        """
+        observed_at: datetime | None = await self.session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .where(
+                LiveWalletObservation.wallet_id == self.wallet_id,
+                LiveWalletObservation.account_id.is_not(None),
+            )
+            .order_by(LiveWalletObservation.id.desc())
+            .offset(count - 1)
+            .limit(1)
+        )
+        return observed_at
+
     async def never_accepted_since(self, since: datetime) -> dict[str, WalletReservation]:
         """Load reservations that closed because Kraken had no such order, and still has no report.
 

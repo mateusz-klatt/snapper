@@ -231,25 +231,68 @@ async def test_guard_after_a_lost_answer_follows_kraken(
     await _assert_guard_follows_kraken(wallet_case, monkeypatch, outcome)
 
 
+async def _assert_lookups_end(case: WalletCase, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read the account until nobody asks for an order that Kraken never had."""
+    _, request = await _lose_the_answer(case, monkeypatch)
+    await case.refresh_after(100)
+    lookups = []
+    for _ in range(12):
+        case.venue.calls.clear()
+        await case.refresh_after(66)
+        lookups.append(case.venue.calls.count("ClosedOrders"))
+    assert lookups == [1] * 9 + [0] * 3
+    assert await case.facts(request.client_order_id) == {"started", "closed"}
+
+
 async def test_absent_order_is_looked_up_for_ten_minutes_only(
     wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An order that Kraken never had costs a few extra reads, and then none.
 
     Given: A lost answer whose order Kraken lists nowhere, so its reservation closed.
-    When: The wallet reads the account nine minutes later, and again after the window.
-    Then: Only the first of the two readings asks for the order.
+    When: The wallet reads the account every 66 seconds.
+    Then: The readings ask for the order for ten minutes and then stop.
+    """
+    await _assert_lookups_end(wallet_case, monkeypatch)
+
+
+@pytest.mark.parametrize(("away_s", "found"), [(3600, True), (90000, False)])
+async def test_late_order_is_found_after_kraken_was_away(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, away_s: int, found: bool
+) -> None:
+    """Time in which nobody could ask doesn't count, up to a day.
+
+    Given: A reservation that closed as never accepted, after which Kraken stops answering.
+    When: The order fills meanwhile, and Kraken answers again after an hour or after 25 hours.
+    Then: The next good reading finds the order after an hour, and not after more than a day.
     """
     _, request = await _lose_the_answer(wallet_case, monkeypatch)
     await wallet_case.refresh_after(100)
-    wallet_case.venue.calls.clear()
+    wallet_case.venue.failing.add("OpenOrders")
+    for _ in range(10):
+        await wallet_case.refresh_after(away_s // 10)
+    wallet_case.venue.finish(
+        wallet_case.venue.accept(wallet_case.venue.sent()), "0.2", record=False
+    )
+    wallet_case.venue.failing.clear()
 
-    await wallet_case.refresh_after(540)
-    assert wallet_case.venue.calls.count("ClosedOrders") == 1
+    await wallet_case.refresh_after(60)
 
-    await wallet_case.refresh_after(120)
-    assert wallet_case.venue.calls.count("ClosedOrders") == 1
-    assert await wallet_case.facts(request.client_order_id) == {"started", "closed"}
+    assert ("terminal" in await wallet_case.facts(request.client_order_id)) is found
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_absent_order_is_looked_up_for_ten_minutes_only_on_postgresql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The lookups end in the same way on the production database.
+
+    Given: A lost answer whose order Kraken lists nowhere, so its reservation closed.
+    When: The wallet reads the account every 66 seconds.
+    Then: The readings ask for the order for ten minutes and then stop.
+    """
+    async with wallet_admission_tests._postgresql_case(monkeypatch) as case:
+        await _assert_lookups_end(case, monkeypatch)
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)

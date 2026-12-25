@@ -75,11 +75,21 @@ seconds, and the refresh waits for the same fence right afterwards anyway.
 _PROBE_SETTLEMENT_WAIT_S = 90
 
 _LATE_ORDER_WINDOW = timedelta(minutes=10)
-"""How long an order that Kraken didn't have is looked up again after its close.
+"""How long an order that Kraken didn't have is looked up again after its close, at least.
 
 Every account reading in this time asks once more. A lost answer is rare, so the
 extra reads don't matter for Kraken's limits.
 """
+
+_LATE_ORDER_READINGS = 10
+"""How many good account readings have to follow the close before the lookups end.
+
+An answer often gets lost because Kraken is away. Time alone would then run out
+before anybody could ask.
+"""
+
+_LATE_ORDER_LIMIT = timedelta(hours=24)
+"""When the lookups of such an order end in any case."""
 
 
 class WalletReleaseRefusedError(Exception):
@@ -188,7 +198,7 @@ class KrakenWalletAdmission:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
                 snapshot = await self._observe(store)
-                late = await store.never_accepted_since(datetime.now(UTC) - _LATE_ORDER_WINDOW)
+                late = await store.never_accepted_since(await self._late_orders_since(store))
                 doubtful = _doubtful_sends(late | await store.reservations(), snapshot)
                 await session.commit()
         except Exception as exc:
@@ -199,6 +209,15 @@ class KrakenWalletAdmission:
                 await self._resolve_send(client_id, send)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+
+    @staticmethod
+    async def _late_orders_since(store: LiveWalletStore) -> datetime:
+        """Return since when an order must have closed to be looked up again."""
+        now = datetime.now(UTC)
+        reading = await store.nth_last_reading_at(_LATE_ORDER_READINGS)
+        if reading is None:
+            return now - _LATE_ORDER_LIMIT
+        return max(min(reading, now - _LATE_ORDER_WINDOW), now - _LATE_ORDER_LIMIT)
 
     async def close_unsent(self, client_id: str) -> bool:
         """Release an order that was never claimed for sending, without asking Kraken.
@@ -530,7 +549,7 @@ class KrakenWalletAdmission:
         received_at = datetime.now(UTC)
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
             store = await self._open_current(session)
-            late = await store.never_accepted_since(requested_at - _LATE_ORDER_WINDOW)
+            late = await store.never_accepted_since(requested_at - _LATE_ORDER_LIMIT)
             reservation = (late | await store.reservations()).get(client_id)
             if reservation is None or reservation.terminal is not None:
                 return
