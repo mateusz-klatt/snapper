@@ -213,3 +213,32 @@ async def test_kept_id_is_stored_after_a_credential_change(placements: _Placemen
     assert await placements.case.venue_id(request.client_order_id) == exchange_id
     assert placements.gate.pending_order_ids == {}
     assert placements.alerts.call_args_list == [((WalletSafetyIssue(),),)]
+
+
+async def test_store_order_ids_acquires_orders_in_sorted_client_id_order(
+    placements: _Placements, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep lock acquisition deterministic regardless of dict insertion order.
+
+    Given: Two pending Kraken order IDs inserted in descending client_order_id order.
+    When: _store_order_ids persists both IDs in one fenced transaction.
+    Then: store.record_venue_order is called in ascending client_order_id order.
+    """
+    recorded: list[str] = []
+    original = LiveWalletStore.record_venue_order
+
+    async def spy(
+        store: LiveWalletStore,
+        client_id: str,
+        exchange_id: str,
+    ) -> None:
+        """Record the client_order_id order seen by record_venue_order."""
+        recorded.append(client_id)
+        await original(store, client_id, exchange_id)
+
+    monkeypatch.setattr(LiveWalletStore, "record_venue_order", spy)
+    await placements.gate._store_order_ids(
+        {"cid-z": "ex-z", "cid-a": "ex-a"},
+        live_wallet_reconciliation._REMEMBER_RETRY_TIMEOUT_S,
+    )
+    assert recorded == ["cid-a", "cid-z"]

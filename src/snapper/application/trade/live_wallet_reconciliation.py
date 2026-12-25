@@ -588,7 +588,7 @@ class KrakenWalletAdmission:
             self.repository.live_wallet_writer(self._wallet_id) as session,
         ):
             store = await LiveWalletStore.open(session, self._wallet_id)
-            for client_id, exchange_id in order_ids.items():
+            for client_id, exchange_id in sorted(order_ids.items()):
                 await store.record_venue_order(client_id, exchange_id)
             await session.commit()
 
