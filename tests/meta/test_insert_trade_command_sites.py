@@ -39,6 +39,7 @@ CANONICAL_SITES: set[tuple[str, str]] = {
     ("src/snapper/application/engine/service.py", "_insert_strategy_trade_command"),
     ("src/snapper/application/plans/service.py", "_emit_trade_command"),
     ("src/snapper/application/plans/cancel_service.py", "_execute_cancel"),
+    ("src/snapper/application/plans/cancel_service.py", "_emit_standard_cancel"),
     ("src/snapper/application/plans/cancel_service.py", "_emit_protective_cancel"),
     ("src/snapper/application/trade/live_wallet_admission.py", "insert_wallet_admitted_command"),
     ("src/snapper/server/trailing_stop_routes.py", "cancel_trailing_stop"),
@@ -60,6 +61,7 @@ SITE_POLICY: dict[tuple[str, str], str] = {
     ("src/snapper/application/engine/service.py", "_insert_strategy_trade_command"): "ownership",
     ("src/snapper/application/plans/service.py", "_emit_trade_command"): "none",
     ("src/snapper/application/plans/cancel_service.py", "_execute_cancel"): "none",
+    ("src/snapper/application/plans/cancel_service.py", "_emit_standard_cancel"): "none",
     ("src/snapper/application/plans/cancel_service.py", "_emit_protective_cancel"): "none",
     (
         "src/snapper/application/trade/live_wallet_admission.py",
