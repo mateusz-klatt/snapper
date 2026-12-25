@@ -1149,9 +1149,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         """
         try:
             product_id = self._product_id_from_message(message)
+            tick = parse_kraken_futures_ticker(self._ticker_parse_payload(message, product_id))
             if product_id:
                 self._health_tracker.mark_data_seen("ticker", product_id)
-            tick = parse_kraken_futures_ticker(self._ticker_parse_payload(message, product_id))
             _enqueue_or_drop_oldest(self._tick_queue, tick, "Tick")
         except (ValueError, KeyError) as exc:
             logger.debug(f"Skipping unparseable ticker WS message: {exc}")
@@ -1201,8 +1201,6 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             logger.debug("Skipping Futures trade_snapshot batch because it is a replay artifact")
             return
         product_id = message.get("product_id", "")
-        if isinstance(product_id, str) and product_id:
-            self._health_tracker.mark_data_seen("trade", product_id)
         self._enqueue_trade_message(message, product_id)
 
     def _enqueue_trade_message(self, message: dict[str, Any], product_id: object) -> None:
@@ -1220,6 +1218,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         except (ValueError, KeyError) as exc:
             logger.debug(f"Skipping unparseable trade WS message: {exc}")
             return
+        if isinstance(product_id, str) and product_id:
+            self._health_tracker.mark_data_seen("trade", product_id)
         _enqueue_or_drop_oldest(self._trade_queue, trade, "Trade")
         self._candle_builder.update(trade)
 

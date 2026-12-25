@@ -98,8 +98,12 @@ from uuid import uuid7
 
 from snapper.application.market_data_watchdog.feed_lag import ENV_VARS as FEED_LAG_ENV_VARS
 from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshot
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshotSource
 from snapper.application.market_data_watchdog.feed_lag import FeedLagSource
 from snapper.application.market_data_watchdog.feed_lag import FeedLagStatus
+from snapper.application.market_data_watchdog.feed_lag import clear_active_feed_lag_snapshots
+from snapper.application.market_data_watchdog.feed_lag import set_active_feed_lag_snapshots
 from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
@@ -429,6 +433,17 @@ class MarketDataWatchdog:
         """
         self._feed_lag = source
 
+    def feed_lag_snapshots(self) -> list[FeedLagSnapshot]:
+        """Return current candle-build delay readings when supported by the source.
+
+        Returns:
+            Snapshots sorted by exchange, or an empty list when no snapshot
+            source is attached.
+        """
+        if isinstance(self._feed_lag, FeedLagSnapshotSource):
+            return self._feed_lag.snapshots()
+        return []
+
     async def start(self) -> None:
         """Take one eager (defensive) tick then spawn the poll loop.
 
@@ -440,6 +455,8 @@ class MarketDataWatchdog:
         if self._disabled:
             logger.info("MarketDataWatchdog: disabled (%s=true); skipping start", _DISABLED_ENV_VAR)
             return
+        if isinstance(self._feed_lag, FeedLagSnapshotSource):
+            set_active_feed_lag_snapshots(self._feed_lag)
         await self._guarded_tick()
         self._stopping.clear()
         self._loop_task = asyncio.create_task(self._loop())
@@ -458,6 +475,7 @@ class MarketDataWatchdog:
                 await task
         self._loop_task = None
         if self._feed_lag is not None:
+            clear_active_feed_lag_snapshots(self._feed_lag)
             await self._feed_lag.stop()
 
     async def _loop(self) -> None:
