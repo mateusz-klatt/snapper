@@ -83,6 +83,7 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import ModifierRefusal
 from snapper.application.trade.execution_modifiers import inert_flags
 from snapper.application.trade.execution_modifiers import modifier_refusal
@@ -2545,6 +2546,7 @@ async def _preview_paper_order(
     outcome: Guard | CapsViolationError
     try:
         async with enforcer.guard(submission) as guard:
+            guard.mark_exemption_audited()
             outcome = guard
     except CapsViolationError as exc:
         outcome = exc
@@ -2649,6 +2651,20 @@ def _register_read_only_tools(
         caps_enforcer_getter=caps_enforcer_getter,
         claims_getter=claims_getter,
     )
+
+
+async def _insert_manual_order_command(
+    prepared: _PreparedManualOrder,
+    cmd_row: TradeCommandInsertRow,
+    caps_guard: Guard,
+) -> tuple[int, str]:
+    """Insert a manual order command and atomically audit any pending cap exemption."""
+    exemption = pending_cap_exemption(caps_guard)
+    if exemption is None:
+        return await insert_wallet_admitted_command(prepared.repo, cmd_row)
+    result = await insert_wallet_admitted_command(prepared.repo, cmd_row, cap_exemption=exemption)
+    caps_guard.mark_exemption_audited()
+    return result
 
 
 def register_mcp_tools(
@@ -2864,8 +2880,8 @@ def register_mcp_tools(
                 submitted_notional_usd=caps_guard.submitted_notional_usd,
             )
             try:
-                _cmd_id, command_public_id = await insert_wallet_admitted_command(
-                    prepared.repo, cmd_row
+                _cmd_id, command_public_id = await _insert_manual_order_command(
+                    prepared, cmd_row, caps_guard
                 )
             except Exception as exc:
                 await _compensate_failed_plan_insert(

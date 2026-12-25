@@ -47,7 +47,9 @@ from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import inert_flags
 from snapper.application.trade.execution_modifiers import modifier_refusal
 from snapper.application.trade.execution_venue import ExecutionVenueError
@@ -803,6 +805,7 @@ async def create_order(
         leverage=body.leverage,
         reduce_only=body.reduce_only,
         ai_review_public_id=body.ai_review_public_id,
+        client_order_id=client_order_id,
     )
     plan_public_id: str | None = None
     try:
@@ -881,7 +884,7 @@ async def create_order(
                     "ai_review_public_id": body.ai_review_public_id,
                     "submitted_notional_usd": caps_guard.submitted_notional_usd,
                 }
-                await insert_wallet_admitted_command(repo, cmd_row)
+                await _insert_rest_order_command(repo, cmd_row, caps_guard)
             except Exception as exc:
                 await _fail_manual_order_plan(repo, tracker, plan_public_id, ts, exc)
     except CapsViolationError as exc:
@@ -911,6 +914,20 @@ async def create_order(
         timestamp=ts,
         payload=plan_data,
     )
+
+
+async def _insert_rest_order_command(
+    repo: Repository,
+    cmd_row: TradeCommandInsertRow,
+    caps_guard: Guard,
+) -> tuple[int, str]:
+    """Insert one manual REST command and atomically audit any pending cap exemption."""
+    exemption = pending_cap_exemption(caps_guard)
+    if exemption is None:
+        return await insert_wallet_admitted_command(repo, cmd_row)
+    result = await insert_wallet_admitted_command(repo, cmd_row, cap_exemption=exemption)
+    caps_guard.mark_exemption_audited()
+    return result
 
 
 async def _fail_manual_order_plan(

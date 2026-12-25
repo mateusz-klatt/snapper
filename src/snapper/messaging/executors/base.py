@@ -92,6 +92,8 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_inventory_read import refresh_current_futures_inventory
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.application.trade.futures_open_inventory import FuturesOpenPositionsSnapshot
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
+from snapper.application.trade.live_cap_exemption import commit_pending_exemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
@@ -3955,7 +3957,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     async def _require_final_live_notional(
         self, order: OrderRequestData, exchange_name: str
-    ) -> None:
+    ) -> PendingCapExemption | None:
         """Reprice the executable terms and recheck attribution before live placement.
 
         A check that runs out of time is no final answer for an order that can
@@ -3963,7 +3965,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         whole check repeats. Every other failure keeps the cap's refusal.
         """
         if exchange_name == ExchangeEnum.PAPER:
-            return
+            return None
         try:
             async with asyncio.timeout(_LIVE_TRADING_MODE_READ_TIMEOUT_S):
                 repository = self._require_repository()
@@ -3972,7 +3974,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 instrument_id = await repository.get_instrument_public_id_by_symbol(
                     order.instrument, exchange_name, now
                 )
-                await require_live_notional_or_reduction(
+                halt_order = self._live_halt_order(order, exchange_name)
+                exempted = await require_live_notional_or_reduction(
                     repository,
                     LiveOrderTerms(
                         exchange_name,
@@ -3982,8 +3985,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         order.price,
                         order.side,
                     ),
-                    self._live_halt_order(order, exchange_name),
+                    halt_order,
+                    defer_audit=True,
                 )
+                if isinstance(exempted, str):
+                    return PendingCapExemption(
+                        order=halt_order,
+                        caps=(exempted,),
+                        user_public_id=order.user_public_id,
+                    )
+                return None
         except LiveSubmitRefusalError:
             raise
         except Exception as exc:
@@ -6833,8 +6844,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if pending is not None:
             pending.oneshot = is_oneshot
         exchange_client = self._require_exchange_client()
-        await self._require_final_live_notional(order, exchange_name)
+        final_exemption = await self._require_final_live_notional(order, exchange_name)
         await self._require_live_halt_clear(order, exchange_name)
+        if exchange_name != ExchangeEnum.KRAKEN and isinstance(
+            final_exemption, PendingCapExemption
+        ):
+            await commit_pending_exemption(self._require_repository(), final_exemption)
         try:
             result = await self._place_wallet_checked_order(exchange_client, order_request)
         except OrderLimitPriceUnconfirmedError as price_error:

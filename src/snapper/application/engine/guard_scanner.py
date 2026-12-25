@@ -50,6 +50,7 @@ from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLO
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
+from snapper.application.trade.live_cap_exemption import pending_exemption_for
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
@@ -750,10 +751,11 @@ class PairedExecutionGuardScanner:
         )
         try:
             await require_live_halt_admission(self._repo, order)
-            await require_live_notional_or_reduction(
+            notional_exempt = await require_live_notional_or_reduction(
                 self._repo,
                 LiveOrderTerms(leg["exchange"], instrument_public_id, "market", flatten_qty, None),
                 order,
+                defer_audit=True,
             )
         except LiveSubmitRefusalError as exc:
             await self._refuse_flatten(group, leg, now, exc.refusal_reason)
@@ -761,6 +763,12 @@ class PairedExecutionGuardScanner:
         await self._ensure_group_compensating(group, now)
         new_seq = leg["compensation_seq"] + 1
         command = self._flatten_command_row(group, leg, side, flatten_qty, new_seq, now)
+        exemption = pending_exemption_for(order, notional_exempt)
+        admission = (
+            wallet_command_admission(self._repo, command)
+            if exemption is None
+            else wallet_command_admission(self._repo, command, cap_exemption=exemption)
+        )
         try:
             inserted = await self._repo.claim_leg_and_insert_flatten_command(
                 leg_public_id=leg["public_id"],
@@ -769,7 +777,7 @@ class PairedExecutionGuardScanner:
                 command_row=command,
                 bus_time=now,
                 leg_event=(self._tracker.session_id, self._tracker.next_sequence("guard.flatten")),
-                wallet_admission=wallet_command_admission(self._repo, command),
+                wallet_admission=admission,
             )
         except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
             await self._refuse_flatten(group, leg, now, exc.refusal_reason)
