@@ -23,6 +23,8 @@ from mcp.server import MCPServer
 from mcp.types import CallToolResult
 from mcp.types import ToolAnnotations
 
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshot
+from snapper.application.market_data_watchdog.feed_lag import get_active_feed_lag_snapshots
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.tokens import TokenClaims
@@ -417,10 +419,43 @@ def _build_unmatched_feed(filters: _QueryFilters, checked_at: datetime) -> JsonO
     }
 
 
+def _serialize_candle_build_lag(
+    snapshots: list[FeedLagSnapshot],
+    exchange_filter: str | None,
+) -> list[JsonValue]:
+    """Project live trade-candle build lag snapshots matching ``exchange_filter``.
+
+    Args:
+        snapshots: Current per-exchange feed-lag snapshots from heartbeats.
+        exchange_filter: Optional normalized exchange filter.
+
+    Returns:
+        Deterministically ordered list of serialized candle-build lag entries.
+    """
+    matched = [
+        item
+        for item in sorted(snapshots, key=lambda snap: snap.exchange)
+        if exchange_filter is None or item.exchange == exchange_filter
+    ]
+    return [
+        {
+            "exchange": item.exchange,
+            "status": item.status.value,
+            "lag_seconds": item.lag_seconds,
+            "completed_through": item.completed_through.isoformat(),
+            "heartbeat_at": item.heartbeat_at.isoformat(),
+            "threshold_seconds": item.threshold_seconds,
+            "duration_seconds": item.duration_seconds,
+        }
+        for item in matched
+    ]
+
+
 def _build_health_envelope(
     rows: list[InstrumentFeedHealthRow],
     filters: _QueryFilters,
     checked_at: datetime,
+    candle_build_lag: list[JsonValue],
 ) -> CallToolResult:
     """Filter, order, classify, bound, and wrap feed-health rows into an envelope.
 
@@ -428,6 +463,7 @@ def _build_health_envelope(
         rows: All feed-health rows returned for ``filters.exchange``.
         filters: Validated query filters and limit.
         checked_at: Server UTC instant captured after the repository read.
+        candle_build_lag: Serialized per-exchange trade-candle build lag items.
 
     Returns:
         Canonical success :class:`CallToolResult` envelope.
@@ -462,6 +498,7 @@ def _build_health_envelope(
             "returned_count": 1,
             "limit": filters.limit,
             "truncated": False,
+            "candle_build_lag": candle_build_lag,
             "feeds": unmatched_feeds,
         }
         return to_call_tool_result(
@@ -504,6 +541,7 @@ def _build_health_envelope(
         "returned_count": len(returned),
         "limit": filters.limit,
         "truncated": truncated,
+        "candle_build_lag": candle_build_lag,
         "feeds": returned,
     }
     return to_call_tool_result(
@@ -517,12 +555,14 @@ def _build_health_envelope(
 async def _describe_market_data_health(
     repo: Repository,
     filters: _QueryFilters,
+    feed_lag_getter: Callable[[], list[FeedLagSnapshot]],
 ) -> CallToolResult:
     """Query persisted feed-health rows without dropping stale snapshots.
 
     Args:
         repo: Active repository providing ``list_instrument_feed_health``.
         filters: Validated query filters and output bound.
+        feed_lag_getter: Zero-arg callable returning live feed-lag snapshots.
 
     Returns:
         Canonical MCP tool result envelope.
@@ -532,7 +572,8 @@ async def _describe_market_data_health(
         fresh_within_seconds=None,
     )
     checked_at = datetime.now(UTC)
-    return _build_health_envelope(rows, filters, checked_at)
+    candle_build_lag = _serialize_candle_build_lag(feed_lag_getter(), filters.exchange)
+    return _build_health_envelope(rows, filters, checked_at, candle_build_lag)
 
 
 def register_market_data_health_tools(
@@ -540,6 +581,7 @@ def register_market_data_health_tools(
     *,
     repository_getter: Callable[[], Repository | None],
     claims_getter: Callable[[], TokenClaims],
+    feed_lag_getter: Callable[[], list[FeedLagSnapshot]] = get_active_feed_lag_snapshots,
 ) -> None:
     """Register the read-only ``market_data_health`` MCP tool.
 
@@ -549,6 +591,8 @@ def register_market_data_health_tools(
             :class:`Repository` singleton, or ``None`` before lifespan startup.
         claims_getter: Zero-arg callable returning authenticated
             :class:`TokenClaims` for the current call.
+        feed_lag_getter: Zero-arg callable returning live trade-candle build lag
+            snapshots from recent feed heartbeats.
     """
     read_only = ToolAnnotations(
         read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
@@ -601,7 +645,8 @@ def register_market_data_health_tools(
             Canonical MCP envelope containing ``checked_at``, applied
             ``filters``, ``thresholds``, full-match ``counts``,
             ``total_count``, ``returned_count``, ``limit``, ``truncated``,
-            and deterministically ordered ``feeds``.
+            per-exchange ``candle_build_lag`` snapshots, and deterministically
+            ordered ``feeds``.
         """
         claims = claims_getter()
         if not has_effective_permission(
@@ -637,4 +682,4 @@ def register_market_data_health_tools(
         )
         if isinstance(filters, CallToolResult):
             return filters
-        return await _describe_market_data_health(repo, filters)
+        return await _describe_market_data_health(repo, filters, feed_lag_getter)
