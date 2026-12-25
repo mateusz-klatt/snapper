@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
@@ -293,6 +294,58 @@ class TestKrakenFuturesDataMarks:
             {"feed": "trade_snapshot", "product_id": "PF_XBTUSD", "trades": []}
         )
         client._health_tracker.mark_data_seen.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unreadable_futures_ticker_leaves_product_stale(
+        self,
+        client: KrakenFuturesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unreadable Futures ticker frame does not refresh subscription freshness.
+
+        Given: A confirmed Futures ticker subscription at t=100,
+        When: An unparseable ticker frame arrives at t=250 and staleness is checked at t=401,
+        Then: The product goes stale instead of counting as fresh data.
+        """
+        clock = 100.0
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+            lambda: clock,
+        )
+        client._health_tracker = SubscriptionHealthTracker(data_stale_threshold_s=300.0)
+        client._health_tracker.mark_confirmed("ticker", "PF_XBTUSD")
+        clock = 250.0
+        await client._on_ws_message(
+            {"feed": "ticker_lite", "product_id": "PF_XBTUSD", "bid": "not-a-number"}
+        )
+        stale = client._health_tracker.list_stale_data(now=401.0)
+        assert [entry.symbol for entry in stale] == ["PF_XBTUSD"]
+
+    @pytest.mark.asyncio
+    async def test_unreadable_futures_trade_leaves_product_stale(
+        self,
+        client: KrakenFuturesExchangeClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Unreadable Futures trade frame does not refresh subscription freshness.
+
+        Given: A confirmed Futures trade subscription at t=100,
+        When: An unparseable trade frame arrives at t=250 and staleness is checked at t=401,
+        Then: The product goes stale instead of counting as fresh data.
+        """
+        clock = 100.0
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+            lambda: clock,
+        )
+        client._health_tracker = SubscriptionHealthTracker(data_stale_threshold_s=300.0)
+        client._health_tracker.mark_confirmed("trade", "PF_XBTUSD")
+        clock = 250.0
+        await client._on_ws_message(
+            {"feed": "trade", "product_id": "PF_XBTUSD", "price": "not-a-number"}
+        )
+        stale = client._health_tracker.list_stale_data(now=401.0)
+        assert [entry.symbol for entry in stale] == ["PF_XBTUSD"]
 
 
 class TestKrakenFuturesSubscriptionRetry:

@@ -12,6 +12,7 @@ from kraken.spot import SpotWSClient
 
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
+from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
@@ -530,19 +531,19 @@ class TestKrakenSpotSubscribeHealthMarks:
         stale = client._health_tracker.list_stale_data(now=future)
         assert [e.symbol for e in stale] == ["BTC/USD"]
 
-    def test_data_seen_uses_wire_symbols_before_parse(self) -> None:
-        """Data observer uses raw wire symbols.
+    def test_data_seen_uses_wire_symbols_after_parse(self) -> None:
+        """Data observer marks raw wire symbols only after each frame parses.
 
-        Given: Raw ticker, trade, and OHLC frames, the trade row decoding,
+        Given: Raw ticker, trade, and OHLC frames that decode cleanly,
         When: Handlers process them,
-        Then: mark_data_seen receives WS-format symbols.
+        Then: mark_data_seen receives WS-format symbols for decoded rows.
         """
         client = KrakenExchangeClient(api_key="k", api_secret="s")
         client._health_tracker = MagicMock()
         with (
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_ticker_list",
-                return_value=[],
+                return_value=[MagicMock(spec=TickerUpdate, venue_timestamp=None)],
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_trade_list",
@@ -550,33 +551,84 @@ class TestKrakenSpotSubscribeHealthMarks:
             ),
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_candle_list",
-                return_value=[],
+                return_value=[MagicMock(spec=CandleUpdate, interval=1)],
             ),
         ):
-            client._handle_ticker_data([{"symbol": "BTC/USD"}])
+            client._handle_ticker_data(["malformed", {"symbol": ""}, {"symbol": "BTC/USD"}])
             client._handle_trade_data([{"symbol": "ETH/USD"}])
-            client._handle_ohlc_data([{"symbol": "SOL/USD", "interval": 1}])
+            client._handle_ohlc_data(
+                [
+                    "malformed",
+                    {"symbol": "", "interval": 1},
+                    {"symbol": "BTC/USD", "interval": "1"},
+                    {"symbol": "SOL/USD", "interval": 1},
+                ]
+            )
         assert client._health_tracker.mark_data_seen.call_args_list == [
             call("ticker", "BTC/USD"),
             call("trade", "ETH/USD"),
             call("ohlc:1m", "SOL/USD"),
         ]
 
+    def test_unreadable_spot_ticker_leaves_symbol_stale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable Spot ticker frame does not refresh subscription freshness.
+
+        Given: A confirmed Spot ticker subscription at t=100,
+        When: An unparseable ticker frame arrives at t=250 and staleness is checked at t=401,
+        Then: The symbol goes stale instead of counting as fresh data.
+        """
+        clock = 100.0
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+            lambda: clock,
+        )
+        client = KrakenExchangeClient(api_key="k", api_secret="s")
+        client._health_tracker = SubscriptionHealthTracker(data_stale_threshold_s=300.0)
+        client._health_tracker.mark_confirmed("ticker", "BTC/USD")
+        clock = 250.0
+        client._handle_ticker_data([{"symbol": "BTC/USD", "last": "not-a-number"}])
+        stale = client._health_tracker.list_stale_data(now=401.0)
+        assert [entry.symbol for entry in stale] == ["BTC/USD"]
+
+    def test_unreadable_spot_candle_leaves_symbol_stale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable Spot OHLC frame does not refresh subscription freshness.
+
+        Given: A confirmed Spot 1m OHLC subscription at t=100,
+        When: An unparseable OHLC frame arrives at t=250 and staleness is checked at t=401,
+        Then: The symbol goes stale instead of counting as fresh data.
+        """
+        clock = 100.0
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+            lambda: clock,
+        )
+        client = KrakenExchangeClient(api_key="k", api_secret="s")
+        client._health_tracker = SubscriptionHealthTracker(data_stale_threshold_s=300.0)
+        client._health_tracker.mark_confirmed("ohlc:1m", "SOL/USD")
+        clock = 250.0
+        client._handle_ohlc_data([{"symbol": "SOL/USD", "interval": 1, "open": "bad"}])
+        stale = client._health_tracker.list_stale_data(now=401.0)
+        assert [entry.symbol for entry in stale] == ["SOL/USD"]
+
     def test_ohlc_data_health_mark_is_non_fatal_for_unknown_interval(self) -> None:
         """Unsupported OHLC health interval does not block parsing.
 
         Given: OHLC data with a non-tracker interval and a malformed item,
         When: _handle_ohlc_data processes it,
-        Then: Parsing still runs and no data-seen mark is recorded.
+        Then: Parsing runs for the dict frame and no data-seen mark is recorded.
         """
         client = KrakenExchangeClient(api_key="k", api_secret="s")
         client._health_tracker = MagicMock()
         with patch(
             "snapper.infrastructure.exchanges.implementations.kraken.parse_kraken_candle_list",
-            return_value=[],
+            return_value=[MagicMock(spec=CandleUpdate, interval=99)],
         ) as parse_candles:
             client._handle_ohlc_data(["malformed", {"symbol": "BTC/USD", "interval": 99}])
-        parse_candles.assert_called_once()
+        parse_candles.assert_called_once_with([{"symbol": "BTC/USD", "interval": 99}])
         client._health_tracker.mark_data_seen.assert_not_called()
 
     def test_trade_data_with_non_list_and_malformed_items_still_parses(self) -> None:
