@@ -78,6 +78,8 @@ from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import READING_OAUTH_SCOPES
 from snapper.mcp.oauth.scopes import SNAPPER_READ
+from snapper.mcp.oauth.scopes import SUPPORTED_SCOPE_ORDER
+from snapper.mcp.oauth.scopes import oauth_scope_ceiling
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.ai_delegate_routes import require_ai_integration_enabled
@@ -97,13 +99,31 @@ CONSENT_REQUEST_HEADER = "X-MCP-OAuth-Request"
 
 _REST_STREAM = "rest.control"
 _NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache", "Referrer-Policy": "no-referrer"}
-_SUPPORTED_SCOPES = [SNAPPER_READ, OFFLINE_ACCESS]
-"""Scopes named in the discovery documents.
+_READ_ONLY_SUPPORTED_SCOPES = (SNAPPER_READ, OFFLINE_ACCESS)
+"""Scopes named in discovery documents while ``MCP_CHATGPT_READ_ONLY`` is true.
 
-``snapper.account.read`` is accepted but not named here. Assistants often ask
-for every scope they find, and a client registered without it would then be
-refused with ``invalid_scope``.
+``snapper.account.read`` is omitted while read-only; when
+``MCP_CHATGPT_READ_ONLY`` is false, all seven catalog scopes are advertised and
+``/authorize`` narrows valid requests to each client's registered
+``allowed_scopes`` (RFC 6749 §3.3), so existing read-only clients keep their
+exact read-only grant.
 """
+
+
+def supported_scopes(settings: AppSettings) -> list[str]:
+    """Return the scopes advertised in OAuth discovery documents.
+
+    Args:
+        settings: Bootstrap settings.
+
+    Returns:
+        Ordered scope names matching the active ceiling.
+    """
+    if settings.mcp_chatgpt_read_only:
+        return list(_READ_ONLY_SUPPORTED_SCOPES)
+    return list(SUPPORTED_SCOPE_ORDER)
+
+
 _AUTH_METHODS = ["client_secret_basic", "client_secret_post"]
 _AUTHORIZE_ERRORS = {
     "invalid_scope": "invalid_scope",
@@ -221,6 +241,7 @@ def build_oauth_service(repository: Repository, settings: AppSettings) -> MCPOAu
             code_ttl_seconds=settings.mcp_oauth_code_ttl_seconds,
             request_ttl_seconds=settings.mcp_oauth_request_ttl_seconds,
             refresh_token_ttl_days=settings.mcp_oauth_refresh_token_ttl_days,
+            scope_ceiling=oauth_scope_ceiling(read_only=settings.mcp_chatgpt_read_only),
         ),
         delegate_service=DelegateService(repository=repository, token_manager=manager),
     )
@@ -267,7 +288,7 @@ async def protected_resource_metadata(
     return ProtectedResourceMetadata(
         resource=settings.mcp_public_resource_url,
         authorization_servers=[settings.mcp_oauth_issuer],
-        scopes_supported=list(_SUPPORTED_SCOPES),
+        scopes_supported=supported_scopes(settings),
         bearer_methods_supported=["header"],
     )
 
@@ -291,7 +312,7 @@ async def authorization_server_metadata(
         authorization_endpoint=f"{issuer}/authorize",
         token_endpoint=f"{issuer}/token",
         revocation_endpoint=f"{issuer}/revoke",
-        scopes_supported=list(_SUPPORTED_SCOPES),
+        scopes_supported=supported_scopes(settings),
         response_types_supported=["code"],
         grant_types_supported=["authorization_code", "refresh_token"],
         code_challenge_methods_supported=["S256"],

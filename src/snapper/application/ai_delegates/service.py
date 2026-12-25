@@ -58,8 +58,9 @@ from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import where_active
 from snapper.data.repository import where_active_now
+from snapper.mcp.oauth.scopes import INITIAL_OAUTH_SCOPE_CEILING
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
-from snapper.mcp.oauth.scopes import validate_initial_oauth_scopes
+from snapper.mcp.oauth.scopes import validate_oauth_scopes
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -127,6 +128,8 @@ class OAuthDelegateRequest:
         scopes: Requested OAuth scope grant.
         operator_public_id: Optional explicit operator binding.
         label: Human-readable delegate label used only on first creation.
+        replace_existing_grant: Whether consent may replace a different binding.
+        scope_ceiling: Ceiling from ``oauth_scope_ceiling``; read-only by default.
     """
 
     client_id: str
@@ -135,6 +138,7 @@ class OAuthDelegateRequest:
     operator_public_id: str | None = None
     label: str = "chatgpt"
     replace_existing_grant: bool = False
+    scope_ceiling: frozenset[str] = INITIAL_OAUTH_SCOPE_CEILING
 
 
 @dataclass(slots=True, frozen=True)
@@ -1231,10 +1235,10 @@ class DelegateService:
 
     @staticmethod
     def _validate_oauth_request(request: OAuthDelegateRequest) -> None:
-        """Validate identity and the initial read-only ceiling before inserting rows."""
+        """Validate identity and the request's scope ceiling before inserting rows."""
         if not request.client_id.strip() or not request.resource.strip():
             raise ValueError("OAuth delegate client and resource must be non-empty")
-        validate_initial_oauth_scopes(request.scopes)
+        validate_oauth_scopes(request.scopes, scope_ceiling=request.scope_ceiling)
 
     async def resolve_oauth_delegate_in_tx(
         self, session: AsyncSession, owner: AuthPrincipal, request: OAuthDelegateRequest

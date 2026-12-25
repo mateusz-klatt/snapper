@@ -174,3 +174,16 @@ def test_validate_initial_oauth_scopes_deduplicates_and_enforces_client_ceiling(
             [SNAPPER_READ, OFFLINE_ACCESS],
             allowed_client_scopes=[SNAPPER_READ],
         )
+
+
+def test_oauth_scope_ceiling_switches_between_read_only_and_full_catalog() -> None:
+    """Verify ``oauth_scope_ceiling`` maps ``MCP_CHATGPT_READ_ONLY`` accurately.
+
+    Given: Both values of ``read_only``.
+    When: ``oauth_scope_ceiling`` runs.
+    Then: True yields the read-only ceiling and False yields the full 7-scope catalog.
+    """
+    assert oauth_scopes.oauth_scope_ceiling(read_only=True) == (
+        oauth_scopes.INITIAL_OAUTH_SCOPE_CEILING
+    )
+    assert oauth_scopes.oauth_scope_ceiling(read_only=False) == VALID_OAUTH_SCOPES

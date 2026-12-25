@@ -49,7 +49,7 @@ from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.contracts import OAuthVerifiedAccess
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
-from snapper.mcp.oauth.scopes import validate_initial_oauth_scopes
+from snapper.mcp.oauth.scopes import validate_oauth_scopes
 from snapper.mcp.oauth.store import MCPOAuthStore
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
@@ -100,12 +100,16 @@ class MCPOAuthService:
         if resource != self.config.resource or (grant is not None and grant.resource != resource):
             raise MCPOAuthError("invalid_resource")
 
-    @staticmethod
-    def _scopes(scopes: tuple[str, ...], client: OAuthClient) -> tuple[str, ...]:
-        """Apply the closed first-release and currently registered client ceilings."""
+    def _scopes(
+        self, scopes: tuple[str, ...], client: OAuthClient, *, narrow_to_client: bool = False
+    ) -> tuple[str, ...]:
+        """Apply the configured scope ceiling and the registered client ceiling."""
         try:
-            return validate_initial_oauth_scopes(
-                scopes, allowed_client_scopes=client.allowed_scopes
+            return validate_oauth_scopes(
+                scopes,
+                scope_ceiling=self.config.scope_ceiling,
+                allowed_client_scopes=client.allowed_scopes,
+                narrow_to_client=narrow_to_client,
             )
         except ValueError as error:
             raise MCPOAuthError("invalid_scope") from error
@@ -165,7 +169,7 @@ class MCPOAuthService:
             client = await OAuthTransaction(session).client(command.client_id)
             if client is None:
                 raise MCPOAuthError("invalid_client")
-            scopes = self._scopes(command.scopes, client)
+            scopes = self._scopes(command.scopes, client, narrow_to_client=True)
             redirect = self._redirect(client, command)
             credential = self.token_manager.mint_oauth_refresh_token()
             now = datetime.now(UTC)
@@ -282,6 +286,7 @@ class MCPOAuthService:
                     operator_public_id=command.operator_public_id,
                     label=command.label,
                     replace_existing_grant=command.replace_existing_grant,
+                    scope_ceiling=self.config.scope_ceiling,
                 ),
             )
             now = datetime.now(UTC)
@@ -382,7 +387,7 @@ class MCPOAuthService:
     def _mint_tokens(
         self, identity: OAuthDelegateIdentity, scopes: tuple[str, ...], client_id: str
     ) -> OAuthTokenExchangeResult:
-        """Construct a read-only audience-bound JWT privately, before the outer commit."""
+        """Construct a scope-bound, audience-bound JWT privately, before the outer commit."""
         permissions = permissions_for_oauth_scopes(scopes) & get_oauth_permission_ceiling(
             identity.principal.role
         )
@@ -724,7 +729,9 @@ class MCPOAuthService:
                 return MCPOAuthError("invalid_token")
             self._claims_identity(claims, grant, identity)
             try:
-                signed_scopes = validate_initial_oauth_scopes(claims.scope.split())
+                signed_scopes = validate_oauth_scopes(
+                    claims.scope.split(), scope_ceiling=self.config.scope_ceiling
+                )
             except ValueError as error:
                 raise MCPOAuthError("invalid_token") from error
             scopes = tuple(

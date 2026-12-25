@@ -2725,7 +2725,14 @@ def register_mcp_tools(
             exchange=exchange,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     @_anticipated
     async def submit_manual_order(
         exchange: str,
@@ -2891,7 +2898,14 @@ def register_mcp_tools(
         )
         return sanitized
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     @_anticipated
     async def submit_ai_review_decision(
         review_id: str,
@@ -2943,7 +2957,14 @@ def register_mcp_tools(
             rationale=rationale,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     @_anticipated
     async def submit_market_view(
         research_round_public_id: str,
@@ -3215,7 +3236,14 @@ def register_mcp_tools(
             review_public_id=review_public_id,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     @_anticipated
     async def cancel_order(
         plan_public_id: str,

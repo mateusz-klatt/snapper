@@ -65,6 +65,27 @@ class OAuthClientAlreadyExistsError(OAuthClientProvisioningError):
     """Raised when a generated client identifier collides durably."""
 
 
+class OAuthClientNotFoundError(OAuthClientProvisioningError):
+    """Raised when no active client matches the given identifier."""
+
+
+@dataclass(frozen=True, slots=True)
+class OAuthClientScopeChange:
+    """Old and new allowed scope sets of one registered OAuth client.
+
+    Attributes:
+        client_id: Exact registered client identifier.
+        client_name: Display name shown on the consent page.
+        old_scopes: Scopes allowed before the change.
+        new_scopes: Scopes allowed after the change.
+    """
+
+    client_id: str
+    client_name: str
+    old_scopes: tuple[str, ...]
+    new_scopes: tuple[str, ...]
+
+
 class OAuthClientStore(Protocol):
     """Minimal persistence boundary required by client provisioning."""
 
@@ -156,10 +177,22 @@ def _validate_auth_method(value: str) -> OAuthTokenEndpointAuthMethod:
         ) from error
 
 
-def _validate_scopes(allowed_scopes: Sequence[str] | None) -> tuple[str, ...]:
-    """Validate an ordered scope set within the initial read-only ceiling."""
-    if allowed_scopes is None:
-        return DEFAULT_OAUTH_CLIENT_SCOPES
+def validate_client_scopes(
+    allowed_scopes: Sequence[str], *, scope_ceiling: frozenset[str]
+) -> tuple[str, ...]:
+    """Validate an explicit, ordered client scope set within the configured ceiling.
+
+    Args:
+        allowed_scopes: Ordered scope names the client may request.
+        scope_ceiling: Ceiling from :func:`snapper.mcp.oauth.scopes.oauth_scope_ceiling`.
+
+    Returns:
+        The validated scope tuple preserving caller order.
+
+    Raises:
+        OAuthClientProvisioningError: If empty, duplicated, unknown, missing
+            ``snapper.read``, or outside ``scope_ceiling``.
+    """
     scopes = tuple(allowed_scopes)
     if not scopes:
         raise OAuthClientProvisioningError("at least one OAuth scope is required")
@@ -168,11 +201,22 @@ def _validate_scopes(allowed_scopes: Sequence[str] | None) -> tuple[str, ...]:
     for scope in scopes:
         if scope not in VALID_OAUTH_SCOPES:
             raise OAuthClientProvisioningError(f"Unknown OAuth scope: {scope}")
-        if scope not in INITIAL_OAUTH_SCOPE_CEILING:
+        if scope not in scope_ceiling:
             raise OAuthClientProvisioningError(
-                f"OAuth scope is deferred from the initial read-only connector: {scope}"
+                f"OAuth scope needs MCP_CHATGPT_READ_ONLY=false: {scope}"
             )
+    if SNAPPER_READ not in scopes:
+        raise OAuthClientProvisioningError("snapper.read is required for OAuth clients")
     return scopes
+
+
+def _validate_scopes(
+    allowed_scopes: Sequence[str] | None, scope_ceiling: frozenset[str]
+) -> tuple[str, ...]:
+    """Validate an ordered scope set within the configured OAuth scope ceiling."""
+    if allowed_scopes is None:
+        return DEFAULT_OAUTH_CLIENT_SCOPES
+    return validate_client_scopes(allowed_scopes, scope_ceiling=scope_ceiling)
 
 
 def build_oauth_client_provisioning_request(
@@ -181,6 +225,7 @@ def build_oauth_client_provisioning_request(
     redirect_uris: Sequence[str],
     token_endpoint_auth_method: str = OAuthTokenEndpointAuthMethod.CLIENT_SECRET_BASIC,
     allowed_scopes: Sequence[str] | None = None,
+    scope_ceiling: frozenset[str] = INITIAL_OAUTH_SCOPE_CEILING,
 ) -> OAuthClientProvisioningRequest:
     """Validate operator input before opening a database connection.
 
@@ -189,6 +234,7 @@ def build_oauth_client_provisioning_request(
         redirect_uris: Exact callback URI values accepted for this client.
         token_endpoint_auth_method: Confidential client authentication method.
         allowed_scopes: Ordered scope ceiling, or the safe read-only default.
+        scope_ceiling: Ceiling from ``oauth_scope_ceiling``; read-only by default.
 
     Returns:
         Immutable validated provisioning request.
@@ -200,7 +246,7 @@ def build_oauth_client_provisioning_request(
         client_name=_validate_client_name(client_name),
         redirect_uris=_validate_redirect_uris(redirect_uris),
         token_endpoint_auth_method=_validate_auth_method(token_endpoint_auth_method),
-        allowed_scopes=_validate_scopes(allowed_scopes),
+        allowed_scopes=_validate_scopes(allowed_scopes, scope_ceiling),
     )
 
 
@@ -295,7 +341,10 @@ async def provision_oauth_client(
     token_endpoint_auth_method: str = OAuthTokenEndpointAuthMethod.CLIENT_SECRET_BASIC,
     allowed_scopes: Sequence[str] | None = None,
 ) -> ProvisionedOAuthClient:
-    """Validate metadata and provision one confidential OAuth client.
+    """Validate metadata and provision one confidential OAuth client within the read-only ceiling.
+
+    Use :func:`build_oauth_client_provisioning_request` with ``scope_ceiling`` and
+    :func:`provision_oauth_client_request` to provision opt-in write scopes.
 
     Args:
         store: OAuth client persistence boundary.

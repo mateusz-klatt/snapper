@@ -107,26 +107,31 @@ async def _noop_lifespan(_app: FastAPI) -> AsyncGenerator[None]:
     yield
 
 
-def _settings(*, enabled: bool) -> AppSettings:
+def _settings(*, enabled: bool, read_only: bool = True) -> AppSettings:
     """Exact canonical bootstrap identities, as production will configure them."""
     return AppSettings(
         BootstrapSettingsLoader(
             _env_file=None,
             MCP_OAUTH_ENABLED=enabled,
+            MCP_CHATGPT_READ_ONLY=read_only,
             MCP_PUBLIC_RESOURCE_URL=_RESOURCE,
             MCP_OAUTH_ISSUER=_ISSUER,
         )
     )
 
 
-def _build_case(harness: _OAuthHarness, owner: AuthPrincipal, *, enabled: bool) -> HttpCase:
+def _build_case(
+    harness: _OAuthHarness, owner: AuthPrincipal, *, enabled: bool, read_only: bool = True
+) -> HttpCase:
     """Assemble the real app around the harness repository."""
     app = create_app()
     app.router.lifespan_context = _noop_lifespan
     app.state.rest_tracker = SequenceTracker()
     flags = _Flags()
     app.state.settings_service = flags
-    app.dependency_overrides[oauth_settings] = lambda: _settings(enabled=enabled)
+    app.dependency_overrides[oauth_settings] = lambda: _settings(
+        enabled=enabled, read_only=read_only
+    )
     app.dependency_overrides[get_repository_dependency] = lambda: harness.repository
     app.dependency_overrides[require_authentication] = lambda: owner
     app.dependency_overrides[validate_csrf_token] = lambda: None

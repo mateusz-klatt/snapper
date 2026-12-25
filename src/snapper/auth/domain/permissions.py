@@ -240,13 +240,21 @@ ROLE_PERMISSIONS: dict[UserRole, set[Permission]] = {
 
 
 OAUTH_ONLY_PERMISSIONS: dict[UserRole, frozenset[Permission]] = {
-    UserRole.AI_DELEGATE: frozenset({Permission.READ_ACCOUNT_STATE, Permission.PROPOSE_ORDERS}),
+    UserRole.AI_DELEGATE: frozenset(
+        {
+            Permission.READ_ACCOUNT_STATE,
+            Permission.PROPOSE_ORDERS,
+            Permission.SUBMIT_MARKET_VIEW,
+        }
+    ),
 }
 """Capabilities that a role holds only in a login over MCP OAuth.
 
 The role alone doesn't grant them, so sessions and long-lived tokens of the
 same role never carry them. A token has to name them, and only the minting of
 an OAuth token accepts them, after the owner approved the matching scope.
+``SUBMIT_MARKET_VIEW`` backs ``snapper.research.write``, which an OAuth login
+can only receive when ``MCP_CHATGPT_READ_ONLY`` is false.
 """
 
 

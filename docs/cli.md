@@ -2659,18 +2659,42 @@ Copy the exact redirect URI shown in the ChatGPT connector's OAuth settings.
 | `--name NAME` | string | required | Exact client name for the future consent screen |
 | `--redirect-uri URI` | string, repeatable | required | Exact registered callback URI |
 | `--auth-method METHOD` | string | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
-| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Only `snapper.read`, `offline_access` or `snapper.account.read` |
+| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.review.write`, `snapper.research.write` |
 
 Redirect URIs are stored without normalization because the authorization flow
 must compare them exactly. The command accepts HTTPS URIs and HTTP only for the
 exact loopback hosts `localhost`, `127.0.0.1`, and `[::1]`; it rejects fragments,
 userinfo, whitespace, noncanonical spellings, and duplicates. Scope and redirect
 URI duplicates are refusals rather than silent deduplication.
-The private connector is read-only. Provisioning accepts `snapper.read`
-with optional `offline_access` for refresh tokens and optional
-`snapper.account.read` for balances, P&L and limits. The last one is never a
-default: name all three scopes to get it. The scopes of a registered client
-can't be changed, so an assistant that should get it later needs a new client.
+The default connector stays read-only (`snapper.read` and `offline_access`).
+While `MCP_CHATGPT_READ_ONLY=true` (the default), both `provision-client` and
+`set-client-scopes` accept only read-only scopes (`snapper.read`,
+`offline_access`, `snapper.account.read`). With `MCP_CHATGPT_READ_ONLY=false`,
+operators may opt a specific client in to `snapper.propose` (paper order
+proposals confirmed in the web app), `snapper.trade` (direct
+`submit_manual_order` and `cancel_order` without web confirmation — live
+wallets remain gated by `halted` and `live_caps_row_required`),
+`snapper.review.write`, and `snapper.research.write`. `snapper.read` is always
+required.
+
+To replace the allowed scopes of an existing active client without rotating its
+`client_id` or `client_secret`, use:
+
+```bash
+snapper mcp-oauth set-client-scopes \
+  --client-id <client-id> \
+  --operator <name> \
+  --scope snapper.read --scope offline_access --scope snapper.account.read \
+  --scope snapper.propose --scope snapper.trade \
+  --scope snapper.review.write --scope snapper.research.write \
+  --dry-run
+```
+
+Omit `--dry-run` to commit the change and record one `control` audit row
+(`transport=cli`, `message_type=mcp-oauth-set-client-scopes`). Narrowing takes
+effect immediately on token verification; widening takes effect only after the
+owner reconnects the assistant and approves the new scopes on the consent page
+(in ChatGPT, click "Odśwież narzędzia" afterwards).
 
 Successful stdout is a one-line JSON object containing `client_id`,
 `client_secret`, and the registered public metadata. Save it immediately in the

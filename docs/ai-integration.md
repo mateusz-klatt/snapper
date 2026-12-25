@@ -540,9 +540,8 @@ to `caps_enforcer_getter` at registration.
     minutes, at most 5 wait at once, and it can't be changed, only replaced.
     After a lost answer, repeat the call with the same `idempotency_key` and
     the same arguments. You get the stored proposal, not a second one.
-    They need an OAuth login with the scope `snapper.propose`. **No client can
-    get this scope yet.** The owner confirms or rejects each proposal in the
-    web app, on the page of the orders.
+    They need an OAuth login with the opt-in scope `snapper.propose`. The owner
+    confirms or rejects each proposal in the web app, on the page of the orders.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
@@ -1264,16 +1263,25 @@ web assistant with `snapper mcp-oauth provision-client`. See
 [MCP OAuth Authorization Server](api.md#mcp-oauth-authorization-server)
 for the HTTP and consent API details.
 
-### Read-only scope and exposed tools
+### Scopes and exposed tools
 
-Web OAuth connectors are **read-only**. Provisioning and runtime
-authorization accept `snapper.read` (required) and optionally
-`offline_access` (for refresh tokens) and `snapper.account.read` (see
-[Account data for a web assistant](#account-data-for-a-web-assistant)). Every `/api/mcp` request
-intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES` in
-`src/snapper/mcp/oauth/scopes.py`) with the bound `ai_delegate`'s
-effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
-`src/snapper/mcp/tool_catalog.py`):
+Default web OAuth connectors remain **read-only** (`snapper.read` and
+`offline_access`). The global kill-switch `MCP_CHATGPT_READ_ONLY` defaults to
+`true`: while `true`, discovery advertises only `snapper.read` and
+`offline_access`, and provisioning, consent, token issuance, and token
+verification refuse every write scope. With `MCP_CHATGPT_READ_ONLY=false`,
+operators can opt a specific client (for example the owner's ChatGPT connector)
+in to any combination of the closed 7-scope catalog: `snapper.read` (required),
+`offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`,
+`snapper.review.write`, and `snapper.research.write`. Discovery then advertises
+all 7 scopes, while `/authorize` applies RFC 6749 §3.3 narrowing against each
+client's registered `allowed_scopes` so existing read-only clients keep their
+exact read-only grant. Flipping `MCP_CHATGPT_READ_ONLY` back to `true`
+immediately rejects write-scoped requests, grants, and already-minted tokens.
+Every `/api/mcp` request intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES`
+in `src/snapper/mcp/oauth/scopes.py`) with the bound `ai_delegate`'s effective
+Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
+`src/snapper/mcp/tool_catalog.py`).
 
 | Tool | Permission | Read-only data returned |
 | ---- | ---------- | ----------------------- |
@@ -1293,12 +1301,18 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_research_rounds` | `read:market_views` | Newest research rounds and what became of them |
 | `market_data_health` | `read:system_status` | Persisted per-feed health (`healthy`, `stale`, `unknown`) plus live trade-candle build delay (`candle_build_lag`) |
 
-Write and decision tools (`submit_manual_order`, `cancel_order`,
-`submit_ai_review_decision`, `submit_market_view`) are not exposed to
-web OAuth connectors. `list_venue_account_states`, `get_wallet_overview` and
-`preview_order` appear only in a login with `snapper.account.read`. See
-[Available tools](#available-tools) for argument contracts and response
-envelopes.
+State-changing and decision tools appear only when the client is registered
+with the matching scope and the owner explicitly approves it on the consent
+page: `snapper.propose` (`propose_order`, `list_order_proposals`,
+`withdraw_order_proposal`), `snapper.trade` (`submit_manual_order`,
+`cancel_order` — places and cancels orders directly without web confirmation;
+live wallets stay blocked while `halted` or without a `user_trading_caps` row),
+`snapper.review.write` (`submit_ai_review_decision`, `list_pending_ai_reviews`),
+and `snapper.research.write` (`submit_market_view`,
+`list_pending_research_rounds`). `list_venue_account_states`,
+`get_wallet_overview` and `preview_order` appear only in a login with
+`snapper.account.read`. See [Available tools](#available-tools) for argument
+contracts and response envelopes.
 
 ### Account data for a web assistant
 
@@ -1316,10 +1330,18 @@ only after all three of these steps:
         --scope snapper.read --scope offline_access --scope snapper.account.read
     ```
 
-2. **Let the assistant ask for it.** Discovery doesn't list this scope, so
-    enter the three scopes in the assistant's OAuth settings.
+2. **Let the assistant ask for it.** With `MCP_CHATGPT_READ_ONLY=false`,
+    discovery lists all 7 valid scopes, and `/authorize` narrows requested
+    valid scopes down to the client's registered `allowed_scopes`
+    (RFC 6749 §3.3). With `MCP_CHATGPT_READ_ONLY=true` (default), enter the
+    three read scopes in the assistant's OAuth settings.
 3. **Approve it on the consent page.** Your own login needs
     `read:account_state` too.
+
+To widen an existing client such as ChatGPT without changing its identifier or
+secret, set `MCP_CHATGPT_READ_ONLY=false`, run
+`snapper mcp-oauth set-client-scopes` (see [CLI reference](cli.md)), reconnect
+the account in ChatGPT, and click "Odśwież narzędzia".
 
 Personal access tokens and sessions of `ai_delegate`, and the agents for
 reviews and research, don't get it. The scope gives no right to trade. Revoke
@@ -1327,13 +1349,13 @@ the grant to take it back.
 
 ### Who sees the history
 
-`list_ai_reviews`, `list_market_views`, `get_market_view` and
-`list_research_rounds` are for an assistant that only reads. A login that may
-decide on AI reviews (`submit:ai_review_decision`) or submit market views
-(`submit:market_view`) doesn't see them, and a direct call returns
-`permission_denied`. So the agents for reviews and research keep the tools of
-their own job. The rule uses effective permissions and not roles, so it also
-applies to an `admin` token and to an `ai_delegate` token with all permissions.
+`list_ai_reviews`, `list_market_views`, `get_market_view`,
+`list_research_rounds`, `get_wallet_overview` and `preview_order` remain hidden
+from standalone review and research PAT agents (`submit:ai_review_decision` or
+`submit:market_view`), so those agents keep the tools of their own job. An
+owner-consented MCP OAuth login (`MCPOAuthAccessTokenClaims`) is exempt from
+that agent restriction, so a full-scope ChatGPT OAuth grant sees all 27 catalog
+tools while still requiring each tool's underlying permission and OAuth scope.
 
 ### Operator prerequisites
 
