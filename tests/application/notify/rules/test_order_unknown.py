@@ -120,6 +120,7 @@ class TestOrderUnknownRule:
         assert row["title"] == "Order needs a manual check"
         assert "Check the order at the exchange" in row["body"]
         assert "verification pending" not in row["body"]
+        assert row["payload"] is not None
         assert "body_loc_key" not in row["payload"]
         assert row["is_safety_critical"] is True
         assert row["dedup_key"] == "order_unknown.coid-unk"
