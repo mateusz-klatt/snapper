@@ -39,7 +39,7 @@ LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
-"""Age after which a released episode is history and no longer worth a page."""
+"""Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 """Use the order's lifetime for evidence that can reappear after any latch."""
 
@@ -334,7 +334,7 @@ class LiveHaltPagingScanner:
     async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
         async with self._repo.session() as session:
-            contradicted = await contradicted_orders(session)
+            contradicted = await contradicted_orders(session, since=now - _PAGING_HORIZON)
         if not contradicted:
             return
         wallets = sorted({order.wallet_public_id for order in contradicted})

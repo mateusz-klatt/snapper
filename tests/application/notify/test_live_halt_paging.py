@@ -497,3 +497,82 @@ async def test_contradiction_pages_only_wallet_owners_and_resetters(
         assert payload["severity"] == "ERROR"
         assert row["is_safety_critical"] is True
         assert row["priority"] == "high"
+
+
+async def test_contradiction_pager_skips_aged_closed_history_and_pages_late_fill(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound the 5 s contradiction pager to the paging horizon while paging late fills.
+
+    Given: An aged closed order (30 days old) with an old contradiction, an aged
+        unclosed contradiction, and an aged closed order that later receives a
+        contradicting fill inside the paging horizon.
+    When: The scanner runs before and after the late fill arrives.
+    Then: The aged closed history is ignored, the unclosed order is paged, and
+        the late fill causes the aged closed order to be paged once it arrives.
+    """
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
+
+    now = datetime.now(UTC)
+    old_at = now - timedelta(days=30)
+    async with halt_repo.session() as session:
+        for client_id, is_closed in (
+            ("old-closed", True),
+            ("old-unclosed", False),
+            ("old-closed-later-fill", True),
+        ):
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=HALT_WALLET, client_id=client_id, intent={}, upper_eur="60"
+                )
+            )
+            await session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=client_id,
+                    fact="terminal",
+                    recorded_at=old_at,
+                    detail={"filled": "0"},
+                )
+            )
+            if is_closed:
+                session.add(
+                    LiveWalletReservationFact(
+                        wallet_id=HALT_WALLET,
+                        client_id=client_id,
+                        fact="closed",
+                        recorded_at=old_at,
+                        detail={"basis": "snapshot"},
+                    )
+                )
+        for client_id in ("old-closed", "old-unclosed"):
+            event = halt_event(client_id, side="sell", size=0.4)
+            event.received_at = old_at
+            event.timestamp = old_at
+            session.add(event)
+        await session.commit()
+
+    await scanner.run_once(now)
+    first_clients = {
+        str((call.args[0]["payload"] or {})["client_order_id"]) for call in emit.await_args_list
+    }
+    assert first_clients == {"old-unclosed"}
+
+    late = halt_event("old-closed-later-fill", side="sell", size=0.4)
+    late.received_at = now - timedelta(minutes=1)
+    late.timestamp = late.received_at
+    await add_rows(halt_repo, late)
+
+    await scanner.run_once(now)
+    all_clients = {
+        str((call.args[0]["payload"] or {})["client_order_id"]) for call in emit.await_args_list
+    }
+    assert all_clients == {"old-unclosed", "old-closed-later-fill"}
