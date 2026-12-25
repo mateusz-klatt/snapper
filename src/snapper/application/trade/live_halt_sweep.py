@@ -37,6 +37,10 @@ from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.application.trade.live_halt_keep import HaltOrderDecision
+from snapper.application.trade.live_halt_keep import KeepEpisodeContext
+from snapper.application.trade.live_halt_keep import decide_working_orders
+from snapper.application.trade.live_halt_keep import record_order_decisions
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_loss_watch import watch_live_loss
@@ -46,7 +50,9 @@ from snapper.core.live_halt_risk import live_halt_cancel_attempt
 from snapper.core.live_halt_risk import live_halt_cancel_key
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.live_halt_store import working_live_orders
 from snapper.data.models import TradeCommand
 from snapper.data.repository import Repository
@@ -169,10 +175,12 @@ async def stop_live_trading(
 async def sweep_live_halt(
     repository: Repository, actor: LiveHaltActor, *, retry_after: timedelta = timedelta(0)
 ) -> LiveHaltSweepReport:
-    """Insert the missing cancels of the current latch episode and commit them.
+    """Decide keep/wait/cancel before locking, then insert missing cancels and commit.
 
-    Safe to repeat and to run from several processes: the writer lock
-    serializes sweeps, and an order with a cancel in flight is left alone.
+    Safe to repeat and to run from several processes: keep/wait/cancel reads
+    run in an isolated bounded session before the writer lock is taken,
+    changed decisions and cancels commit under the writer lock, and an order
+    with a cancel in flight is never kept again.
 
     Args:
         repository: Repository for the configured database.
@@ -180,9 +188,13 @@ async def sweep_live_halt(
         retry_after: Minimum age of a refused cancel before it is retried.
 
     Returns:
-        The latch state and one result per working order. Results are empty
-        when the latch is not set.
+        The latch state and one result per working order slated for cancel.
+        Results are empty when the latch is not set.
     """
+    pre_state, decisions = await _decide_before_lock(repository)
+    if not pre_state.latched:
+        return LiveHaltSweepReport(state=pre_state, already_latched=False, results=())
+    pre_episode_id, _ = _episode(pre_state)
     async with repository.session() as session:
         await reserve_live_halt_write(session)
         state = await read_live_halt(session)
@@ -190,19 +202,112 @@ async def sweep_live_halt(
             return LiveHaltSweepReport(state=state, already_latched=False, results=())
         write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
         episode_id, latched_at = _episode(state)
+        orders = await _episode_orders(session, state)
+        locked_previous = await latest_order_decisions(session, episode_id)
+        if episode_id != pre_episode_id:
+            decisions = {}
+        effective = _reconcile_decisions_under_lock(orders, decisions, locked_previous, write.now)
+        changed = record_order_decisions(session, episode_id, effective, locked_previous, write)
         sweep = _Sweep(session, episode_id, write, retry_after)
-        results = [await sweep.cancel(order) for order in await _episode_orders(session, state)]
+        results = [
+            await sweep.cancel(order)
+            for order in orders
+            if effective[order.target.public_id].decision == "cancel"
+        ]
         if any(r.outcome in ("requested", "unrequested") for r in results):
             audit_live_halt(session, "live-halt-sweep", _sweep_document(state, results), write)
-        await session.commit()
+        if changed or any(r.outcome in ("requested", "unrequested") for r in results):
+            await session.commit()
         protection = await read_halt_protection(session, episode_id, latched_at)
         return LiveHaltSweepReport(
             state=state, already_latched=True, results=tuple(results), protection=protection
         )
 
 
+async def _decide_before_lock(
+    repository: Repository,
+) -> tuple[LiveHaltState, dict[str, HaltOrderDecision]]:
+    """Read the latch and evaluate working orders before acquiring the writer lock."""
+    async with repository.session() as session:
+        state = await read_live_halt(session)
+        if not state.latched:
+            return state, {}
+        episode_id, _ = _episode(state)
+        targets = tuple(await working_live_orders(session, episode_id))
+        cancelled_ids = frozenset(
+            cancel.supersedes_command_id
+            for cancel in await latch_cancel_commands(session, episode_id)
+            if cancel.supersedes_command_id
+        )
+        previous = await latest_order_decisions(session, episode_id)
+    decisions = await decide_working_orders(
+        repository,
+        targets,
+        KeepEpisodeContext(
+            episode_id=episode_id,
+            cancelled_target_ids=cancelled_ids,
+            previous_decisions=previous,
+            now=datetime.now(UTC),
+        ),
+    )
+    return state, decisions
+
+
+def _reconcile_decisions_under_lock(
+    orders: Sequence[_EpisodeOrder],
+    pre_decisions: dict[str, HaltOrderDecision],
+    locked_previous: dict[str, StoredOrderDecision],
+    now: datetime,
+) -> dict[str, HaltOrderDecision]:
+    """Bind pre-lock decisions to locked orders without ever re-keeping a cancelled order."""
+    effective: dict[str, HaltOrderDecision] = {}
+    for order in orders:
+        target = order.target
+        prior = locked_previous.get(target.public_id)
+        if order.cancel is not None:
+            effective[target.public_id] = HaltOrderDecision(
+                target_command_public_id=target.public_id,
+                client_order_id=target.client_order_id,
+                exchange=target.exchange,
+                instrument=target.instrument,
+                wallet_public_id=target.wallet_public_id,
+                decision="cancel",
+                reason="already_cancelled",
+            )
+            continue
+        if prior is not None and prior.decision == "cancel":
+            effective[target.public_id] = HaltOrderDecision(
+                target_command_public_id=target.public_id,
+                client_order_id=target.client_order_id,
+                exchange=target.exchange,
+                instrument=target.instrument,
+                wallet_public_id=target.wallet_public_id,
+                decision="cancel",
+                reason=prior.reason,
+            )
+            continue
+        chosen = pre_decisions.get(target.public_id)
+        if chosen is not None:
+            effective[target.public_id] = chosen
+        else:
+            effective[target.public_id] = HaltOrderDecision(
+                target_command_public_id=target.public_id,
+                client_order_id=target.client_order_id,
+                exchange=target.exchange,
+                instrument=target.instrument,
+                wallet_public_id=target.wallet_public_id,
+                decision="wait",
+                reason="pending_evaluation",
+                wait_since=now,
+            )
+    return effective
+
+
 async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     """Read the latch and the sweep state of every order the stop must cancel.
+
+    Orders with a persisted ``keep`` or ``wait`` decision and no requested
+    cancel are excluded from cancel results.
 
     Args:
         session: Caller-owned session.
@@ -213,8 +318,16 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     state = await read_live_halt(session)
     if not state.latched:
         return LiveHaltSweepReport(state=state, already_latched=False, results=())
-    results = tuple(order.result() for order in await _episode_orders(session, state))
-    protection = await read_halt_protection(session, *_episode(state))
+    episode_id, latched_at = _episode(state)
+    decisions = await latest_order_decisions(session, episode_id)
+    results = tuple(
+        order.result()
+        for order in await _episode_orders(session, state)
+        if order.cancel is not None
+        or decisions.get(order.target.public_id) is None
+        or decisions[order.target.public_id].decision == "cancel"
+    )
+    protection = await read_halt_protection(session, episode_id, latched_at)
     return LiveHaltSweepReport(
         state=state, already_latched=True, results=results, protection=protection
     )
@@ -419,14 +532,19 @@ class LiveHaltSweeper:
             await asyncio.sleep(self._interval)
 
     async def run_once(self) -> None:
-        """Request missing cancels, then advance the episode's held ones.
+        """Recheck kept/waiting orders and request missing cancels, then advance held ones.
 
         Held cancels are advanced after a reset too, so a cancel that still
         waited for its venue id is not stranded.
         """
         async with self._repository.session() as session:
             report = await live_halt_status(session)
-        if report.failed:
+            has_working = (
+                bool(await working_live_orders(session, report.state.episode_id))
+                if report.state.latched and report.state.episode_id is not None
+                else False
+            )
+        if report.failed or has_working:
             await sweep_live_halt(self._repository, _SWEEPER, retry_after=BACKGROUND_RETRY_DELAY)
         if report.state.episode_id is not None:
             await self._advance_held_cancels(report.state.episode_id)
