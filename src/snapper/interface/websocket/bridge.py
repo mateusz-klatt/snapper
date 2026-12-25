@@ -669,7 +669,7 @@ class ZmqWebSocketBridgeService:
                 received_topic,
                 envelope.session_id,
                 envelope.sequence_id,
-                wallet_public_id=envelope.wallet_public_id,
+                wallet_public_id=envelope.wallet_public_id or "",
             ):
                 if topic in self.topic_metrics:
                     self.topic_metrics[topic].invalid_messages += 1

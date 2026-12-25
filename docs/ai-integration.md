@@ -515,12 +515,34 @@ to `caps_enforcer_getter` at registration.
     fields of `submit_manual_order` without `idempotency_key`,
     `operator_public_id` and `ai_review_public_id`, and needs
     `wallet_public_id`. The answer has `would_be_accepted`, `refusal` with the
-    limit, `value_usd`, `ignored_flags` and `checked_at`, but no fee. It doesn't
-    say whether this login may send orders. Terms that don't fit together return
+    limit, `value_usd`, `reference_price`, `estimated_fee`,
+    `market_price_missing`, `ignored_flags` and `checked_at`. `reference_price` is the market price that values the order,
+    with its currency, venue and time. `estimated_fee` has the amount, the
+    currency, the rate (`PAPER_FEE_BPS`, or the one for futures) and the price
+    it is based on: the price of the order, or the market price for an order
+    without one. Both are `null` when they are unknown. A rate of zero gives a
+    fee of zero without a currency. Paper charges this rate for every fill, so a
+    maker order on Kraken can cost less. `market_price_missing` is true for an
+    order without a price when the market has no current one: paper would accept
+    the order and then cancel it without a fill. The answer doesn't say whether this login may
+    send orders. Terms that don't fit together return
     `invalid_argument`. An order that fails later, but before the limits, returns
     the error code of a real order. Any
     exchange other than `paper` returns `live_preview_unavailable`. Access is the
     same as for `get_wallet_overview`.
+
+- **`propose_order(order: PaperOrderPreview, reason, idempotency_key, replaces?)`**,
+    **`list_order_proposals()`** and
+    **`withdraw_order_proposal(proposal_public_id)`** — proposals for the owner
+    of the login. They create no order. `propose_order` runs `preview_order`
+    first and stores only an order that would be accepted now, else it returns
+    `order_would_be_refused` or the code of the preview. A proposal waits 60
+    minutes, at most 5 wait at once, and it can't be changed, only replaced.
+    After a lost answer, repeat the call with the same `idempotency_key` and
+    the same arguments. You get the stored proposal, not a second one.
+    They need an OAuth login with the scope `snapper.propose`. **No client can
+    get this scope yet.** The owner confirms or rejects each proposal in the
+    web app, on the page of the orders.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range

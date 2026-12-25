@@ -14,6 +14,7 @@ from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import TradeCommand
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
@@ -159,3 +160,100 @@ async def test_unsent_stop_that_its_plan_disowns_is_reported(
         GuardKey(HALT_WALLET, "kraken", client_id)
     )
     fired_exit.venue.create_order.assert_not_awaited()
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize(
+    "cancelled_status",
+    [ExecutionPlanStatusEnum.CANCELLED, ExecutionPlanStatusEnum.CANCEL_REQUESTED],
+)
+async def test_unlinked_unsent_stop_of_a_cancelled_plan_retires_and_releases_guard(
+    fired_exit: _FiredExit,
+    kraken: KrakenOrderExecutor,
+    cancelled_status: ExecutionPlanStatusEnum,
+) -> None:
+    """An unlinked initial stop whose plan was cancelled retires and frees its guard.
+
+    Given: A fired initial stop whose parent plan was cancelled before linking
+        ``child_client_order_ids`` into ``params``.
+    When: The executor ends unsent orders after the dispatch window expires.
+    Then: The reservation closes as ``never_sent``, the command transitions to
+        ``FAILED`` with ``protective_dispatch_expired``, and ``OrderResolutionGuard``
+        releases.
+    """
+    async with fired_exit.repo.session() as session:
+        plan_row = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+        assert plan_row is not None
+        unlinked_params = {
+            key: value
+            for key, value in plan_row["params"].items()
+            if key not in ("child_client_order_ids", "child_client_order_id")
+        }
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == fired_exit.plan_id)
+            .values(status=cancelled_status.value, params=unlinked_params)
+        )
+        await session.commit()
+    _ExitClock.elapsed = timedelta(seconds=200)
+
+    await kraken._end_unsent_orders()
+
+    await _assert_first_child_retired(fired_exit)
+
+
+@pytest.mark.parametrize("plan_halt_repo", ["short"], indirect=True)
+@pytest.mark.parametrize("mismatch", ["supersedes", "wrong_key", "legacy_other"])
+async def test_unlinked_non_initial_stop_is_not_retired(
+    fired_exit: _FiredExit,
+    kraken: KrakenOrderExecutor,
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    """Only the unique initial child (index 0, non-superseding) retires when unlinked.
+
+    Given: A cancelled plan whose unsent command is a replacement, carries a
+        non-initial idempotency key, or conflicts with a legacy child link.
+    When: The executor ends unsent orders.
+    Then: The wallet reservation closes, the command stays ``DISPATCHED`` for
+        operator inspection, and a warning is logged.
+    """
+    client_id = fired_exit.frame.client_order_id
+    async with fired_exit.repo.session() as session:
+        plan_row = await fired_exit.repo.get_execution_plan(fired_exit.plan_id, as_of=None)
+        assert plan_row is not None
+        unlinked_params = {
+            key: value
+            for key, value in plan_row["params"].items()
+            if key not in ("child_client_order_ids", "child_client_order_id")
+        }
+        if mismatch == "legacy_other":
+            unlinked_params["child_client_order_id"] = "other-legacy-child"
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == fired_exit.plan_id)
+            .values(status=ExecutionPlanStatusEnum.CANCELLED.value, params=unlinked_params)
+        )
+        if mismatch != "legacy_other":
+            command_updates: dict[str, object] = (
+                {"supersedes_command_id": str(uuid7())}
+                if mismatch == "supersedes"
+                else {"idempotency_key": f"{fired_exit.plan_id}:1"}
+            )
+            await session.execute(
+                update(TradeCommand)
+                .where(TradeCommand.client_order_id == client_id)
+                .values(**command_updates)
+            )
+        await session.commit()
+    _ExitClock.elapsed = timedelta(seconds=200)
+    log = MagicMock()
+    monkeypatch.setattr(kraken_executor, "logger", log)
+
+    await kraken._end_unsent_orders()
+
+    assert [call.args for call in log.warning.call_args_list] == [
+        ("Protective Kraken order {} never left, but its plan can't take it back", client_id)
+    ]
+    child = await fired_exit.repo.get_active_create_command_by_client_order_id(client_id, "kraken")
+    assert child is not None and child["status"] == TradeCommandStatusEnum.DISPATCHED

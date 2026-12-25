@@ -18,7 +18,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.caps_enforcer import CapsViolationError
-from snapper.application.trade.live_cap_exemption import exempt_reduction
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
+from snapper.application.trade.live_cap_exemption import audit_cap_exemption
+from snapper.application.trade.live_cap_exemption import verify_reduction_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_fenced_live_halt_admission
 from snapper.application.trade.live_loss_gate import live_loss_refusal
@@ -99,6 +101,9 @@ class WalletSendRequest:
 
     client_id: str
     terms: WalletOrderTerms
+    user_public_id: str | None = None
+    plan_public_id: str | None = None
+    cap_exemption: PendingCapExemption | None = None
 
 
 @dataclass(frozen=True)
@@ -137,18 +142,22 @@ async def _reservation_claims(
 
 
 async def insert_wallet_admitted_command(
-    repository: Repository, row: TradeCommandInsertRow
+    repository: Repository,
+    row: TradeCommandInsertRow,
+    *,
+    cap_exemption: PendingCapExemption | None = None,
 ) -> tuple[int, str]:
     """Use the common command writer and report wallet failures through the caps contract.
 
     Args:
         repository: Durable trade command writer.
         row: Executable and attributed order command.
+        cap_exemption: Proven cap exemption to audit atomically in the command's transaction.
 
     Returns:
         Physical and public command identities for the committed order.
     """
-    admission = wallet_command_admission(repository, row)
+    admission = wallet_command_admission(repository, row, cap_exemption=cap_exemption)
     try:
         if admission is None:
             return await repository.insert_trade_command(row, ownership=None)
@@ -166,6 +175,7 @@ def wallet_command_admission(
     row: TradeCommandInsertRow,
     *,
     close_inventory_owner: CloseInventoryOwner | None = None,
+    cap_exemption: PendingCapExemption | None = None,
 ) -> Callable[[AsyncSession], Awaitable[None]] | None:
     """Create the reservation write for a live Kraken command's own transaction.
 
@@ -173,12 +183,27 @@ def wallet_command_admission(
         repository: Current settings, instrument catalog and market evidence.
         row: Executable command that will commit in the same transaction.
         close_inventory_owner: Verified inventory owner for a capped strategy sale.
+        cap_exemption: Proven cap exemption to audit inside the command's transaction.
 
     Returns:
-        A staged admission write for Kraken submits, otherwise None.
+        A staged admission write for Kraken submits or exempted live submits, otherwise None.
     """
-    if row.get("exchange") != ExchangeEnum.KRAKEN or row.get("command_type") == "cancel":
+    if row.get("command_type") == "cancel":
         return None
+    if row.get("exchange") != ExchangeEnum.KRAKEN:
+        if cap_exemption is None:
+            return None
+        enriched = cap_exemption.merged(
+            client_order_id=row["client_order_id"],
+            user_public_id=row.get("user_public_id"),
+            plan_public_id=row.get("plan_public_id"),
+        )
+
+        async def audit_only(session: AsyncSession) -> None:
+            """Stage the enriched cap-exemption audit row in the command's transaction."""
+            audit_cap_exemption(session, enriched)
+
+        return audit_only
 
     async def admit(session: AsyncSession) -> None:
         """Reserve the exact durable terms under the caller's wallet fence."""
@@ -187,7 +212,13 @@ def wallet_command_admission(
             async with asyncio.timeout(_ADMISSION_TIMEOUT_SECONDS):
                 store = await LiveWalletStore.open(session, str(UUID(row["wallet_public_id"])))
                 snapshot = await store.fresh_snapshot()
-                request = WalletSendRequest(row["client_order_id"], terms)
+                request = WalletSendRequest(
+                    row["client_order_id"],
+                    terms,
+                    user_public_id=row.get("user_public_id"),
+                    plan_public_id=row.get("plan_public_id"),
+                    cap_exemption=cap_exemption,
+                )
                 await reserve_wallet_order(
                     repository, store, request, snapshot, close_inventory_owner
                 )
@@ -522,8 +553,10 @@ async def _require_exposure(
     }
     counted = pending_quantities(evidence, claims.counted)
     covered = not uncovered_quantity(evidence, terms, claims.exits(evidence))
-    upper_eur = await _order_bound(reads, store, request, catalog, covered=covered)
+    upper_eur, bound_exempt = await _order_bound(reads, store, request, catalog, covered=covered)
+    exempted_caps = [bound_exempt] if bound_exempt is not None else []
     if covered:
+        await _stage_request_exemption_audit(store, request, exempted_caps)
         return upper_eur
     upper_eur = max(upper_eur, await _position_mark(reads, terms, catalog))
     pending = [WalletPendingOrder(terms, upper_eur)]
@@ -540,12 +573,69 @@ async def _require_exposure(
         LIVE_WALLET_MAX_EXPOSURE_EUR, await store.setting(LIVE_WALLET_MAX_EXPOSURE_EUR)
     )
     if wallet_exposure_eur(gross, evidence, pending) > cap:
-        await exempt_reduction(
+        await verify_reduction_exemption(
             store.session,
             _halt_order(store, request),
             LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED),
         )
+        exempted_caps.append(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
+    await _stage_request_exemption_audit(store, request, exempted_caps)
     return upper_eur
+
+
+async def _lookup_command_attribution(
+    session: AsyncSession, client_order_id: str
+) -> tuple[str | None, str | None]:
+    """Read user and plan ids from the open command row when send-claim lacks them."""
+    row = (
+        await session.execute(
+            select(TradeCommand.user_public_id, TradeCommand.plan_public_id).where(
+                where_open_version(TradeCommand),
+                TradeCommand.client_order_id == client_order_id,
+            )
+        )
+    ).first()
+    if row is None:
+        return None, None
+    return row[0], row[1]
+
+
+async def _stage_request_exemption_audit(
+    store: LiveWalletStore, request: WalletSendRequest, exempted_caps: list[str]
+) -> None:
+    """Write one combined exemption audit row in ``store.session`` when any cap was exempted."""
+    if request.cap_exemption is None and not exempted_caps:
+        return
+    user_id = request.user_public_id or (
+        request.cap_exemption.user_public_id if request.cap_exemption is not None else None
+    )
+    plan_id = request.plan_public_id or (
+        request.cap_exemption.plan_public_id if request.cap_exemption is not None else None
+    )
+    if user_id is None or plan_id is None:
+        stored_user, stored_plan = await _lookup_command_attribution(
+            store.session, request.client_id
+        )
+        user_id = user_id or stored_user
+        plan_id = plan_id or stored_plan
+    if request.cap_exemption is not None:
+        combined = request.cap_exemption.merged(
+            exempted_caps,
+            client_order_id=request.client_id,
+            user_public_id=user_id,
+            plan_public_id=plan_id,
+        )
+        audit_cap_exemption(store.session, combined)
+        return
+    audit_cap_exemption(
+        store.session,
+        PendingCapExemption(
+            order=_halt_order(store, request),
+            caps=tuple(dict.fromkeys(exempted_caps)),
+            user_public_id=user_id,
+            plan_public_id=plan_id,
+        ),
+    )
 
 
 async def _order_bound(
@@ -555,7 +645,7 @@ async def _order_bound(
     catalog: _Catalog,
     *,
     covered: bool,
-) -> Decimal:
+) -> tuple[Decimal, str | None]:
     """Keep a reservation value even for an exempt, fully covered limit sale.
 
     Only that sale may retain an aged mark. Any later order that could add
@@ -565,11 +655,12 @@ async def _order_bound(
     try:
         upper = await require_live_order_notional(reads, terms)
     except LiveSubmitRefusalError as refusal:
-        await exempt_reduction(store.session, _halt_order(store, request), refusal)
-        return await current_live_notional_eur(reads, terms, covered_limit_exit=covered)
+        await verify_reduction_exemption(store.session, _halt_order(store, request), refusal)
+        bound = await current_live_notional_eur(reads, terms, covered_limit_exit=covered)
+        return bound, refusal.refusal_reason
     if upper is None:
         raise ValueError("Missing live order notional")
-    return upper
+    return upper, None
 
 
 def _halt_order(store: LiveWalletStore, request: WalletSendRequest) -> LiveHaltOrder:

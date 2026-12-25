@@ -2,17 +2,22 @@
 
 import asyncio
 import time
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 
 import pytest
 
+from snapper.core.types import ORDER_STATUS_REASON_ROW_CONFLICT
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
+from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import PendingOrderState
@@ -31,8 +36,8 @@ from tests.messaging.executors.test_executor_reconciliation import _submit_comma
 @pytest.mark.parametrize(
     ("venue_id", "age_s", "kept"),
     [
-        (None, 100.0, True),
-        (None, 121.0, False),
+        (None, 121.0, True),
+        (None, 301.0, False),
         ("ex-2", 100.0, False),
         ("ex-1", 1000.0, True),
     ],
@@ -45,7 +50,7 @@ def test_early_fill_is_kept_while_a_submit_waits_for_its_answer(
 
     Given: A fill for an unknown order and one submit, with or without a venue order id.
     When: Expired reports are cleaned up.
-    Then: The fill outlives the usual five seconds only while the submit waits, up to two
+    Then: The fill outlives the usual five seconds only while the submit waits, up to five
         minutes, or once the submit turns out to be its order.
     """
     executor = MergedDummyExecutor()
@@ -71,6 +76,7 @@ async def test_lookup_stops_once_another_one_has_adopted_the_order(
     executor._reject_verified_absent_order = AsyncMock()
     monkeypatch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0, 0.0))
     pending = PendingOrderState(request=make_order(), submit_ambiguous=True)
+    executor.pending_orders[pending.request.client_order_id] = pending
 
     async def look(client_order_id: str, symbol: str) -> ExchangeOrderSnapshot | None:
         """Answer after the other lookup has adopted the order."""
@@ -275,6 +281,7 @@ async def test_lookup_counts_only_if_it_starts_after_the_last_possible_acceptanc
     clock = MagicMock(monotonic=MagicMock(return_value=100.0))
     monkeypatch.setattr(executor_base, "time", clock)
     pending = PendingOrderState(request=make_order(), submit_ambiguous=True, acceptable_until=101.0)
+    executor.pending_orders[pending.request.client_order_id] = pending
 
     async def look(client_order_id: str, symbol: str) -> None:
         """Find nothing, and answer after the time is over."""
@@ -313,7 +320,13 @@ async def test_adoption_writes_only_a_missing_order_row(known_row: int | None) -
     """
     executor = MergedDummyExecutor()
     steps: list[str] = []
-    executor._repair_adopted_order_row = AsyncMock(side_effect=lambda *_: steps.append("row"))
+
+    async def record_row(*_: object) -> bool:
+        """Record row repair and allow adoption to proceed."""
+        steps.append("row")
+        return True
+
+    executor._repair_adopted_order_row = AsyncMock(side_effect=record_row)
     executor._finalize_accepted_submit = AsyncMock(
         side_effect=lambda *_, **__: steps.append("accepted")
     )
@@ -362,13 +375,312 @@ async def test_adoption_waits_while_the_booked_fills_cannot_be_read() -> None:
     order = make_order(client_order_id="cid-1", instrument="BTC-USD")
     pending = PendingOrderState(request=order, submit_ambiguous=True)
 
-    async def bind(*_: object) -> None:
-        """Bind the row that exists already."""
+    async def bind(*_: object) -> bool:
+        """Bind the row that exists already, while the order isn't open to reconciliation."""
+        assert pending.exchange_order_id is None
         pending.db_order_id = 5
+        pending.order_public_id = "ord-pub-1"
         pending.published_total_record = 1.0
+        return True
 
     executor._repair_adopted_order_row = AsyncMock(side_effect=bind)
     assert await executor._adopt_found_order(order, pending, _make_order_snapshot()) is False
     executor._finalize_accepted_submit.assert_not_awaited()
     assert pending.submit_ambiguous is True
-    assert (pending.exchange_order_id, pending.db_order_id) == (None, None)
+    assert (
+        pending.exchange_order_id,
+        pending.db_order_id,
+        pending.order_public_id,
+        pending.published_total_record,
+    ) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("existing_venue_id", "existing_status", "repaired_id"),
+    [
+        ("ex-other", "open", 7),
+        ("ex-1", "filled", 7),
+        ("", "open", None),
+    ],
+    ids=["mismatched-venue-id", "terminal-row-vs-open-venue", "venue-id-repair-failed"],
+)
+async def test_adoption_stops_when_row_repair_refuses_contradicting_row(
+    existing_venue_id: str, existing_status: str, repaired_id: int | None
+) -> None:
+    """Refuse adoption when an existing orders row contradicts the venue snapshot.
+
+    Given: An active SQLAlchemy-backed executor whose existing orders row has a
+        different usable venue ID, is terminal while the venue reports open, or
+        cannot repair a missing venue ID.
+    When: _adopt_found_order runs for that order.
+    Then: Adoption returns False, resets pending state, and never publishes ACCEPTED.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", existing_venue_id, 0.0, existing_status, None)
+    )
+    executor._repair_order_row_venue_id = AsyncMock(return_value=repaired_id)
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    assert await executor._adopt_found_order(order, pending, snapshot) is False
+    executor._finalize_accepted_submit.assert_not_awaited()
+    assert pending.submit_ambiguous is True
+    assert (
+        pending.exchange_order_id,
+        pending.db_order_id,
+        pending.order_public_id,
+        pending.published_total_record,
+    ) == (None, None, None, None)
+
+
+@pytest.mark.parametrize("earlier_round", [False, True], ids=["first-round", "second-round"])
+async def test_adoption_waits_while_the_row_cannot_be_read(earlier_round: bool) -> None:
+    """Never adopt at zero fills when the row and its fills are unreadable.
+
+    Given: An order whose row has 0.5 booked, in a database outage that either
+        starts before the first round or while that round reads the fills.
+    When: _adopt_found_order runs.
+    Then: Every round waits, and nothing is bound or accepted.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    outage = RuntimeError("db down")
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        side_effect=(
+            [(5, "ord-pub-1", "ex-1", 0.5, "open", None), outage] if earlier_round else outage
+        )
+    )
+    executor.repository.get_executions_for_order = AsyncMock(side_effect=outage)
+    if earlier_round:
+        executor._seed_adoption_watermarks = AsyncMock(return_value=False)
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    for _ in range(1 + earlier_round):
+        assert await executor._adopt_found_order(order, pending, snapshot) is False
+
+    executor._finalize_accepted_submit.assert_not_awaited()
+    executor.exchange_client._log_order_to_db.assert_not_awaited()
+    assert pending.submit_ambiguous is True
+    assert pending.adoption_refused is False
+    assert (pending.db_order_id, pending.published_total_record) == (None, None)
+
+
+async def test_adoption_proceeds_when_the_first_row_cannot_be_written() -> None:
+    """An order that has no row has no booked fills either.
+
+    Given: A lookup that finds no row, and a failing write of the first one.
+    When: _adopt_found_order runs.
+    Then: The order is adopted without a row.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    executor.exchange_client._log_order_to_db = AsyncMock(side_effect=RuntimeError("db down"))
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+
+    assert (
+        await executor._adopt_found_order(
+            order, pending, _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+        )
+        is True
+    )
+    executor._finalize_accepted_submit.assert_awaited_once()
+    assert pending.db_order_id is None
+
+
+async def test_refused_ghost_alerts_once_from_the_second_cycle() -> None:
+    """Report an open order that contradicts our row, but not a listing that lags.
+
+    Given: An open venue order whose row names another venue order, and a first
+        send of the alert that fails.
+    When: The ghost sweep runs four times.
+    Then: The first cycle is silent, the second and third send, the fourth is silent.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_active_create_command_by_client_order_id = AsyncMock(
+        return_value=_make_cmd_row()
+    )
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", "ex-other", 0.0, "open", None)
+    )
+    executor._publish_order_status = AsyncMock(side_effect=[False, True])
+    sent = []
+
+    for _ in range(4):
+        await executor._adopt_ghost_orders([_make_order_snapshot()], set(), set())
+        sent.append(executor._publish_order_status.await_count)
+
+    assert sent == [0, 1, 2, 2]
+    assert executor._publish_order_status.await_args.kwargs == {
+        "reason": ORDER_STATUS_REASON_ROW_CONFLICT
+    }
+    assert executor.pending_orders == {}
+
+
+async def test_refused_ghosts_are_forgotten_beyond_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The memory of refused orders stays small.
+
+    Given: Room for one refused order.
+    When: Two orders are refused.
+    Then: Only the newer one is remembered.
+    """
+    monkeypatch.setattr(executor_base, "_GHOST_FOREIGN_WARNED_MAX", 1)
+    executor = _make_sweep_executor()
+    for cid in ("cid-1", "cid-2"):
+        await executor._report_refused_ghost(make_order(client_order_id=cid))
+    assert list(executor._refused_ghosts) == ["cid-2"]
+
+
+async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> None:
+    """Alert the owner once when a dispatched snapshot's DB row contradicts Kraken.
+
+    Given: An unresolved dispatched command whose existing orders row holds a different
+        usable venue order ID than Kraken's open snapshot.
+    When: _adopt_dispatched_snapshot runs twice on consecutive reconciliation cycles.
+    Then: The order is never added to pending_orders or adopted, and UNKNOWN is
+        published once and not repeated on the second round.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", "ex-other", 0.0, "open", None)
+    )
+    executor._adopt_found_order = AsyncMock()
+    executor._publish_order_status = AsyncMock(return_value=True)
+    cmd = _make_cmd_row(created_at=datetime.now(UTC))
+    order = make_order(client_order_id=cmd["client_order_id"], instrument=cmd["instrument"])
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+
+    assert order.client_order_id not in executor.pending_orders
+    executor._adopt_found_order.assert_not_awaited()
+    executor._publish_order_status.assert_awaited_once_with(
+        order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
+    )
+
+
+async def test_second_lookup_leaves_an_order_alone_that_the_first_one_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Never accept an order after another lookup has rejected and forgotten it.
+
+    Given: The lookup after a lost answer is running, and the venue doesn't list the order yet.
+    When: The reconciliation starts its own lookup, and the first one rejects the order.
+    Then: The reconciliation passes over the order while it is looked up, and a second
+        lookup that waited asks nothing and accepts nothing.
+    """
+    executor = _make_sweep_executor()
+    monkeypatch.setattr(executor_base, "_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S", (0.0, 0.0))
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    async def look(client_order_id: str, symbol: str) -> None:
+        """Hold the first answer back until the second lookup has started."""
+        asked.set()
+        await answer.wait()
+
+    lookup = AsyncMock(side_effect=look)
+    executor.exchange_client.find_order_by_client_id = lookup
+    pending = PendingOrderState(request=make_order(), submit_ambiguous=True)
+    executor.pending_orders[pending.request.client_order_id] = pending
+    executor._refuse_inconsistent_command_material = AsyncMock(return_value=False)
+    executor._publish_order_status = AsyncMock(return_value=True)
+    async with asyncio.TaskGroup() as tasks:
+        first = tasks.create_task(executor._verify_ambiguous_submit(pending.request, pending, None))
+        await asked.wait()
+        await executor._resolve_ambiguous_reconciliation_batch("kraken")
+        second = tasks.create_task(
+            executor._verify_ambiguous_submit(pending.request, pending, None)
+        )
+        await asyncio.sleep(0)
+        answer.set()
+    assert first.result() is True and second.result() is True
+    assert lookup.await_count == 2
+    assert settled_statuses(executor) == [OrderEventEnum.REJECTED]
+    executor._adopt_found_order.assert_not_awaited()
+    assert not executor.pending_orders
+
+
+async def test_early_fill_is_booked_before_a_cancel_that_arrives_during_the_acceptance() -> None:
+    """Keep the trade ID and the fee of a fill that came before the submit was answered.
+
+    Given: A buffered early fill, and a cancel report that arrives while the acceptance
+        of the order is being stored.
+    When: The order is accepted.
+    Then: The fill is booked first, with its own trade ID, and the cancel comes after it.
+    """
+    executor = MergedDummyExecutor()
+    order = make_order(client_order_id="cid-1")
+    executor.pending_orders["cid-1"] = PendingOrderState(request=order, exchange_order_id="ex-1")
+    fill = _orphan_trade("ex-1", "t-1", cum_qty=0.4, last_qty=0.4, price=1.0)
+    cancel = replace(
+        fill,
+        exec_type="canceled",
+        exec_id=None,
+        last_qty=None,
+        order_status=ExchangeOrderStatusEnum.CANCELED,
+    )
+    executor.orphaned_executions["ex-1"] = [(fill, time.monotonic())]
+    booked: list[ExecutionUpdate] = []
+    reports: list[asyncio.Task[None]] = []
+
+    async def book(execution: ExecutionUpdate, *_: object) -> None:
+        """Remember the order in which the reports are applied."""
+        booked.append(execution)
+
+    async def store(_: object) -> None:
+        """Let the cancel report arrive before the acceptance is stored."""
+        if not reports:
+            reports.append(asyncio.create_task(executor._process_execution(cancel)))
+            await asyncio.sleep(0.01)
+
+    with (
+        patch.object(executor, "_record_venue_event", store),
+        patch.object(executor, "_publish_order_status", AsyncMock(return_value=True)),
+        patch.object(executor, "_apply_correlated_execution", book),
+    ):
+        await executor._finalize_accepted_submit(order, "ex-1")
+        await asyncio.gather(*reports)
+    assert booked == [fill, cancel]
+    assert not executor.orphaned_executions
+
+
+async def test_dispatched_unreadable_row_defers_without_alert() -> None:
+    """Defer a dispatched snapshot silently when its orders row cannot be read.
+
+    Given: An unresolved dispatched command whose orders-row lookup fails transiently.
+    When: _adopt_dispatched_snapshot runs for the open venue snapshot.
+    Then: The order is not added to pending_orders, _adopt_found_order is skipped, and
+        no UNKNOWN row-conflict alert is published.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        side_effect=RuntimeError("db read failed")
+    )
+    executor._adopt_found_order = AsyncMock()
+    executor._publish_order_status = AsyncMock(return_value=True)
+    cmd = _make_cmd_row(created_at=datetime.now(UTC))
+    order = make_order(client_order_id=cmd["client_order_id"], instrument=cmd["instrument"])
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+
+    assert order.client_order_id not in executor.pending_orders
+    executor._adopt_found_order.assert_not_awaited()
+    executor._publish_order_status.assert_not_awaited()

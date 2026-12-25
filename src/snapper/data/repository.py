@@ -225,6 +225,7 @@ from snapper.application.portfolio.reconciliation_invariants import (
 from snapper.application.portfolio.spot_anchor_ownership import build_owned_order_population
 from snapper.application.portfolio.spot_anchor_ownership import is_venue_order_id
 from snapper.application.trade.command_request import parse_shard_key
+from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
@@ -712,6 +713,13 @@ _AI_REVIEW_DECISION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
         role.value
         for role, permissions in ROLE_PERMISSIONS.items()
         if Permission.SUBMIT_AI_REVIEW_DECISION in permissions
+    )
+)
+_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
+    sorted(
+        role.value
+        for role, permissions in ROLE_PERMISSIONS.items()
+        if permissions >= HUMAN_OWNER_PERMISSIONS
     )
 )
 _HUMAN_DESK_MEMBER_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
@@ -9806,6 +9814,33 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def insert_plan_cancel_command_if_absent(
+        self,
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        """Atomically insert a cancel command under the active plan row lock.
+
+        Locks the current active ``execution_plans`` row for ``plan_public_id``
+        (plus the wallet execution fence for live Kraken protective plans),
+        verifies the plan is still ``cancel_requested`` and that no current
+        non-terminal cancel ``TradeCommand`` exists for
+        ``row["client_order_id"]``, and inserts ``row`` in the same
+        transaction.
+
+        Args:
+            plan_public_id: Plan whose active row serializes cancel emission.
+            row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+
+        Returns:
+            ``(inserted, plan_row)`` where ``inserted`` is True only when this
+            call persisted ``row`` and ``plan_row`` is the locked current
+            plan row (or ``None`` if the plan no longer exists).
+        """
+        ...
+
+    @abstractmethod
     async def insert_position_cycle(
         self,
         row: PositionCycleInsertRow,
@@ -11125,6 +11160,23 @@ class Repository(ABC):
             with ``is_active`` TRUE only, so deactivated users never
             receive fan-out alert rows. Empty list when no active user
             holds a role granting the permission.
+        """
+        ...
+
+    @abstractmethod
+    async def user_has_protective_close_cap_exemption(self, user_public_id: str) -> bool:
+        """Return whether ``user_public_id`` holds owner-only cap-exemption authority.
+
+        Derives eligible roles from ``ROLE_PERMISSIONS`` and
+        ``HUMAN_OWNER_PERMISSIONS`` so no AI, delegate, service, or unknown
+        creator can bypass user limits via a protective close.
+
+        Args:
+            user_public_id: Creator public id or legacy username recorded on the plan.
+
+        Returns:
+            True only when the creator's current active user revision holds
+            ``HUMAN_OWNER_PERMISSIONS`` and has no ``ai_delegates`` row.
         """
         ...
 
@@ -29413,7 +29465,10 @@ class SQLAlchemyRepository(Repository):
         ``price`` column is NULL still count against the rolling sum;
         the enforcer falls back to ``quantity × price`` only when catalog
         versions at command creation prove a USD quote. Missing or conflicting
-        quote evidence never borrows today's interpretation.
+        quote evidence never borrows today's interpretation. Also projects
+        ``is_protective_close`` for closing children of ``bracket`` and
+        ``trailing_stop`` plans so an unpriced exempted stop does not block
+        subsequent user orders for 24 hours.
         """
         unsafe_spec = (
             select(InstrumentSpec.id)
@@ -29456,6 +29511,17 @@ class SQLAlchemyRepository(Repository):
                 or_(Symbol.quote.is_(None), Symbol.quote != "USD", ~spot_venue, unsafe_spec)
             ).exists()
         )
+        is_protective_close = (
+            select(ExecutionPlan.id)
+            .where(
+                ExecutionPlan.public_id == TradeCommand.plan_public_id,
+                ExecutionPlan.plan_type.in_(("bracket", "trailing_stop")),
+                ExecutionPlan.side != TradeCommand.side,
+                ExecutionPlan.known_to == KNOWN_TO_MAX,
+            )
+            .correlate(TradeCommand)
+            .exists()
+        )
         async with self.session() as s:
             result = await s.execute(
                 select(
@@ -29465,6 +29531,7 @@ class SQLAlchemyRepository(Repository):
                     TradeCommand.price,
                     TradeCommand.submitted_notional_usd,
                     legacy_usd_base_notional_is_proven.label("legacy_usd_base_notional_is_proven"),
+                    is_protective_close.label("is_protective_close"),
                 ).where(
                     TradeCommand.user_public_id == user_public_id,
                     TradeCommand.command_type.in_(("create", "submit", "replace")),
@@ -29486,6 +29553,7 @@ class SQLAlchemyRepository(Repository):
                         else None
                     ),
                     "legacy_usd_base_notional_is_proven": r.legacy_usd_base_notional_is_proven,
+                    "is_protective_close": r.is_protective_close,
                 }
                 for r in result.all()
             ]
@@ -29834,6 +29902,75 @@ class SQLAlchemyRepository(Repository):
         """
         pending = await self.get_pending_cancel_command_for_client_order_id(client_order_id, as_of)
         return pending is not None
+
+    async def insert_plan_cancel_command_if_absent(
+        self,
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        """Atomically check and insert a cancel command under the plan row lock.
+
+        Takes the wallet execution fence for live Kraken protective plans or
+        opens a serialized ``READ COMMITTED`` / ``BEGIN IMMEDIATE`` transaction
+        for other plans, locks the current active ``execution_plans`` row
+        ``FOR UPDATE``, checks that the plan is still ``cancel_requested`` and
+        that no current non-terminal cancel ``TradeCommand`` exists for
+        ``row["client_order_id"]``, and inserts ``row`` in the same
+        transaction.
+
+        Args:
+            plan_public_id: Plan whose active row serializes cancel emission.
+            row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+
+        Returns:
+            ``(inserted, plan_row)`` where ``inserted`` is True only when this
+            call inserted ``row``, and ``plan_row`` is the locked current plan
+            revision (or ``None`` if absent).
+        """
+        _require_command_wallet(row)
+        wallet_id = await self._live_protective_cancel_wallet(plan_public_id)
+        writer = self.live_wallet_writer(wallet_id) if wallet_id is not None else self.session()
+        async with writer as s:
+            if wallet_id is None:
+                await self._begin_execution_insert_transaction(s)
+            plan = (
+                (
+                    await s.execute(
+                        select(ExecutionPlan)
+                        .where(
+                            ExecutionPlan.public_id == plan_public_id,
+                            where_current_revision(ExecutionPlan.known_to),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if plan is None:
+                return (False, None)
+            plan_row = self._plan_row_to_dict(plan)
+            if plan.status != "cancel_requested":
+                return (False, plan_row)
+            pending = await s.scalar(
+                select(TradeCommand.id)
+                .where(
+                    TradeCommand.client_order_id == row["client_order_id"],
+                    TradeCommand.command_type == "cancel",
+                    TradeCommand.status.notin_(_TRADE_COMMAND_TERMINAL_STATUSES),
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+                .limit(1)
+            )
+            if pending is not None:
+                return (False, plan_row)
+            await admit_live_create(s, row)
+            cmd = TradeCommand(**row)
+            s.add(cmd)
+            await s.commit()
+            return (True, plan_row)
 
     async def update_trade_command_status(
         self,
@@ -43922,6 +44059,42 @@ class SQLAlchemyRepository(Repository):
                 .order_by(User.timestamp.desc())
             )
             return list(result.scalars().all())
+
+    async def user_has_protective_close_cap_exemption(self, user_public_id: str) -> bool:
+        """Return whether ``user_public_id`` holds owner-only cap-exemption authority.
+
+        Matches the current active user revision by ``public_id`` or legacy
+        ``username``, requires every permission in ``HUMAN_OWNER_PERMISSIONS``
+        via ``_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES``, and excludes any
+        principal registered in ``ai_delegates``. Unknown creators return False.
+
+        Args:
+            user_public_id: Creator public id or legacy username recorded on the plan.
+
+        Returns:
+            True only when the creator holds owner-only cap-exemption authority.
+        """
+        async with self.session() as s:
+            delegate_exists = exists(
+                select(AiDelegate.id).where(
+                    or_(
+                        AiDelegate.user_public_id == User.public_id,
+                        AiDelegate.user_public_id == user_public_id,
+                    )
+                )
+            )
+            eligible = await s.scalar(
+                select(User.id)
+                .where(
+                    or_(User.public_id == user_public_id, User.username == user_public_id),
+                    User.role.in_(_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES),
+                    User.known_to == KNOWN_TO_MAX,
+                    User.is_active.is_(True),
+                    ~delegate_exists,
+                )
+                .limit(1)
+            )
+            return eligible is not None
 
     async def insert_alert_delivery(self, row: AlertDeliveryInsertRow) -> str:
         """Insert a new SCD2 active version of an alert_delivery row.

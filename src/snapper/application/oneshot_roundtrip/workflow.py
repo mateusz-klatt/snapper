@@ -73,6 +73,7 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
+from snapper.application.trade.live_cap_exemption import pending_exemption_for
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
@@ -1534,11 +1535,12 @@ async def _insert_admitted_command(
     reads = repository.within(session)
     try:
         await require_live_halt_admission(reads, order)
-        await require_live_notional_or_reduction(
+        notional_exempt = await require_live_notional_or_reduction(
             reads,
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
             order,
             session,
+            defer_audit=True,
         )
     except LiveSubmitRefusalError as exc:
         if _interrupted_the_transaction(exc):
@@ -1579,7 +1581,12 @@ async def _insert_admitted_command(
         "origin": "live",
         "submitted_notional_usd": request.submitted_notional_usd,
     }
-    admission = wallet_command_admission(repository, command)
+    exemption = pending_exemption_for(order, notional_exempt)
+    admission = (
+        wallet_command_admission(repository, command)
+        if exemption is None
+        else wallet_command_admission(repository, command, cap_exemption=exemption)
+    )
     try:
         if admission is None:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)

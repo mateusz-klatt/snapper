@@ -19,6 +19,7 @@ from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import SiblingScope
+from snapper.data.live_halt_store import _terminal_reports
 from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.live_halt_store import ended_executions
@@ -766,8 +767,6 @@ async def test_bounded_contradiction_scan_skips_aged_closed_history_but_keeps_ac
     Then: The bounded scan excludes the aged settled orders (1) and (2) from SQL results,
         keeps (3), (4), (5), and (6), and admission claims without ``since`` still retain (2).
     """
-    from snapper.data.live_halt_store import _terminal_reports
-
     now = datetime.now(UTC)
     cutoff = now - timedelta(days=7)
     old_at = now - timedelta(days=30)

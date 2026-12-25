@@ -20,6 +20,7 @@ import pytest
 
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import Symbol
@@ -653,3 +654,121 @@ async def test_explicit_spot_base_units_without_contract_evidence_remain_support
     await _insert_trade_command(repo, user_public_id="user", instrument="OPAQUE-MARKET")
     rows = await repo.get_user_recent_submits("user", _NOW - timedelta(hours=24))
     assert rows[0]["legacy_usd_base_notional_is_proven"] is True
+
+
+async def _insert_plan(
+    repo: SQLAlchemyRepository,
+    *,
+    public_id: str,
+    plan_type: str,
+    side: str,
+) -> None:
+    """Seed one active :class:`ExecutionPlan` row for protective-close projection tests."""
+    async with repo.session() as session:
+        session.add(
+            ExecutionPlan(
+                public_id=public_id,
+                timestamp=_NOW - timedelta(minutes=5),
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                plan_type=plan_type,
+                created_by_user_id="user-protective",
+                created_via="api",
+                instrument_public_id="inst-btc",
+                exchange="kraken",
+                mode="live",
+                shard_key="kraken.BTC-USD.live",
+                wallet_public_id="wallet-1",
+                total_quantity=1.0,
+                filled_quantity=0.0,
+                side=side,
+                params={"native_instrument": "BTC-USD"},
+                status="active",
+                created_at=_NOW - timedelta(minutes=5),
+            )
+        )
+        await session.commit()
+
+
+async def _insert_plan_command(
+    repo: SQLAlchemyRepository,
+    *,
+    instrument: str,
+    side: str,
+    plan_public_id: str | None,
+) -> None:
+    """Seed one unpriced live plan-linked :class:`TradeCommand` for protective-close tests."""
+    async with repo.session() as session:
+        session.add(
+            TradeCommand(
+                timestamp=_NOW,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                command_type="create",
+                shard_key=f"kraken.{instrument}.live",
+                wallet_public_id="",
+                operator_public_id=None,
+                user_public_id="user-protective",
+                exchange="kraken",
+                instrument=instrument,
+                mode="live",
+                strategy_id="manual",
+                client_order_id=f"cid-{instrument}-{side}",
+                venue_client_id=f"vcid-{instrument}-{side}",
+                side=side,
+                order_type="market",
+                quantity=1.0,
+                price=None,
+                status=TradeCommandStatusEnum.DISPATCHED,
+                created_at=_NOW,
+                correlation_id=f"corr-{instrument}",
+                plan_public_id=plan_public_id,
+            )
+        )
+        await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_get_user_recent_submits_marks_only_protective_plan_closes(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Only closing submits of bracket and trailing-stop plans set ``is_protective_close``.
+
+    Given: Five live unpriced submits for one user:
+        - bracket long plan closing sell (protective close),
+        - trailing_stop short plan closing buy (protective close),
+        - bracket long plan same-side buy (not a close),
+        - manual_once plan opposite-side sell (not a protective plan),
+        - standalone manual submit without a plan (not a protective close).
+    When: ``get_user_recent_submits`` projects the window.
+    Then: Exactly the two closing children of ``bracket`` and ``trailing_stop``
+        plans carry ``is_protective_close=True``.
+    """
+    await _insert_plan(repo, public_id="plan-bracket", plan_type="bracket", side="buy")
+    await _insert_plan(repo, public_id="plan-trail", plan_type="trailing_stop", side="sell")
+    await _insert_plan(repo, public_id="plan-manual", plan_type="manual_once", side="buy")
+    cases = [
+        ("BRACKET-CLOSE", "sell", "plan-bracket"),
+        ("TRAIL-CLOSE", "buy", "plan-trail"),
+        ("BRACKET-SAME", "buy", "plan-bracket"),
+        ("MANUAL-PLAN", "sell", "plan-manual"),
+        ("MANUAL-NONE", "sell", None),
+    ]
+    for instrument, side, plan_public_id in cases:
+        await _insert_plan_command(
+            repo,
+            instrument=instrument,
+            side=side,
+            plan_public_id=plan_public_id,
+        )
+    rows = await repo.get_user_recent_submits("user-protective", _NOW - timedelta(hours=1))
+    by_instrument = {row["instrument"]: row.get("is_protective_close") for row in rows}
+    assert by_instrument == {
+        "BRACKET-CLOSE": True,
+        "TRAIL-CLOSE": True,
+        "BRACKET-SAME": False,
+        "MANUAL-PLAN": False,
+        "MANUAL-NONE": False,
+    }

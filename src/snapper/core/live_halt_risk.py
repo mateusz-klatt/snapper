@@ -86,6 +86,12 @@ CK_LIVE_HALT_EPISODE: Final[str] = (
 LIVE_HALT_CANCEL_KEY_PREFIX: Final[str] = "live-halt"
 """Leading segment of the idempotency key on every sweep cancel command."""
 
+LIVE_HALT_ORDER_DECISION_TYPE: Final[str] = "live-halt-order-decision"
+"""Control audit message type recording per-order keep, wait or cancel transitions."""
+
+OrderKeepDecision = Literal["keep", "cancel", "wait"]
+"""Per-order sweep decision for a working pre-stop order under a live halt."""
+
 
 def live_halt_cancel_key(episode_id: str, target_command_public_id: str, attempt: int) -> str:
     """Build the idempotency key of one sweep cancel attempt.

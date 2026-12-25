@@ -17,6 +17,7 @@ from sqlalchemy import CheckConstraint
 from sqlalchemy import ColumnElement
 from sqlalchemy import Date
 from sqlalchemy import DateTime
+from sqlalchemy import Double
 from sqlalchemy import Float
 from sqlalchemy import ForeignKeyConstraint
 from sqlalchemy import Index
@@ -53,6 +54,19 @@ from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_ANCHOR_KIND
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_FUNDING_STATE
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_OUTAGE_STEP
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_AMOUNTS
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_CLAIMED
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_DECIDED
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_EXPIRY
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_MODE
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_PLAN
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_QUANTITY
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_REFUSAL
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_SIDE
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_STATUS
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_TYPE
+from snapper.core.order_proposal import MAX_KEY_LENGTH
+from snapper.core.order_proposal import MAX_REASON_LENGTH
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import RelationshipTypeEnum
@@ -4492,6 +4506,69 @@ class FuturesKeeperRecord(Base):
     ends_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     happened_at: Mapped[datetime] = mapped_column(TZDateTime())
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class OrderProposal(Base):
+    """An order that an assistant proposes. Only its owner can turn it into a real one.
+
+    The order never changes after the insert, only the outcome does. ``public_id`` becomes the
+    idempotency key of the plan, so one proposal can't lead to two orders.
+    """
+
+    __tablename__ = "order_proposals"
+    __table_args__ = (
+        CheckConstraint(CK_ORDER_PROPOSAL_AMOUNTS, name="ck_order_proposals_amounts"),
+        CheckConstraint(CK_ORDER_PROPOSAL_TYPE, name="ck_order_proposals_type"),
+        CheckConstraint(CK_ORDER_PROPOSAL_CLAIMED, name="ck_order_proposals_claimed"),
+        CheckConstraint(CK_ORDER_PROPOSAL_DECIDED, name="ck_order_proposals_decided"),
+        CheckConstraint(CK_ORDER_PROPOSAL_EXPIRY, name="ck_order_proposals_expiry"),
+        CheckConstraint(CK_ORDER_PROPOSAL_MODE, name="ck_order_proposals_mode"),
+        CheckConstraint(CK_ORDER_PROPOSAL_PLAN, name="ck_order_proposals_plan"),
+        CheckConstraint(CK_ORDER_PROPOSAL_QUANTITY, name="ck_order_proposals_quantity"),
+        CheckConstraint(CK_ORDER_PROPOSAL_REFUSAL, name="ck_order_proposals_refusal"),
+        CheckConstraint(CK_ORDER_PROPOSAL_SIDE, name="ck_order_proposals_side"),
+        CheckConstraint(CK_ORDER_PROPOSAL_STATUS, name="ck_order_proposals_status"),
+        Index("ix_order_proposals_proposer", "proposed_by_user_public_id", "client_id", "status"),
+        Index("ix_order_proposals_owner", "owner_user_public_id", "status"),
+        Index(
+            "ix_order_proposals_key",
+            "proposed_by_user_public_id",
+            "client_id",
+            "idempotency_key",
+            unique=True,
+        ),
+    )
+
+    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    proposed_by_user_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    client_id: Mapped[str] = mapped_column(String(255))
+    idempotency_key: Mapped[str] = mapped_column(String(MAX_KEY_LENGTH))
+    owner_user_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    exchange: Mapped[str] = mapped_column(String(32))
+    instrument: Mapped[str] = mapped_column(String(64))
+    instrument_public_id: Mapped[str] = mapped_column(UUIDColumn())
+    mode: Mapped[str] = mapped_column(String(8))
+    side: Mapped[str] = mapped_column(String(4))
+    order_type: Mapped[str] = mapped_column(String(16))
+    quantity: Mapped[float] = mapped_column(Double)
+    price: Mapped[float | None] = mapped_column(Double)
+    stop_price: Mapped[float | None] = mapped_column(Double)
+    leverage: Mapped[int | None] = mapped_column(Integer)
+    reduce_only: Mapped[bool] = mapped_column(Boolean)
+    post_only: Mapped[bool] = mapped_column(Boolean)
+    reason: Mapped[str] = mapped_column(String(MAX_REASON_LENGTH))
+    reference_price: Mapped[float] = mapped_column(Double)
+    reference_price_at: Mapped[datetime] = mapped_column(TZDateTime())
+    replaces_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    status: Mapped[str] = mapped_column(String(16))
+    created_at: Mapped[datetime] = mapped_column(TZDateTime())
+    expires_at: Mapped[datetime] = mapped_column(TZDateTime())
+    claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    decided_at: Mapped[datetime | None] = mapped_column(TZDateTime())
+    decided_by_user_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
+    refusal_code: Mapped[str | None] = mapped_column(String(64))
+    plan_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
 
 
 class WalletCredential(TemporalMixin, Base):

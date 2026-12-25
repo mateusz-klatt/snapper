@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
+from math import isfinite
 from typing import Final
 
 from loguru import logger
@@ -22,18 +24,23 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.cancel_target import CancelHydrationStamp
 from snapper.application.trade.cancel_target import hydrate_awaiting_target_cancel
+from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import audit_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.application.trade.live_halt_keep import HaltOrderDecision
+from snapper.application.trade.live_halt_keep import record_order_decisions
 from snapper.core.json_types import JsonObject
+from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import inventory_command
 from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.models import Control
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
@@ -154,9 +161,48 @@ class LiveHaltVenueGuard:
             return
         async with self.repository.session() as session:
             cancels = await latch_cancel_commands(session, episode_id)
+            decisions = await latest_order_decisions(session, episode_id)
+        has_cancel = False
         for cancel in cancels:
             if cancel.supersedes_command_id == command.public_id:
+                has_cancel = True
                 await self._reconcile_cancel(cancel, order.id)
+        if has_cancel:
+            return
+        decision = decisions.get(command.public_id)
+        if decision is not None and decision.decision == "keep":
+            if not _venue_order_matches_kept(order, command, self.exchange):
+                await self._cancel_modified_kept(order, state, command)
+
+    async def _cancel_modified_kept(
+        self, order: ExchangeOrderSnapshot, state: LiveHaltState, command: TradeCommand
+    ) -> None:
+        """Record a permanent cancel decision and cancel a kept order that changed on the venue."""
+        assert state.episode_id is not None
+        cancel_decision = HaltOrderDecision(
+            target_command_public_id=command.public_id,
+            client_order_id=command.client_order_id,
+            exchange=command.exchange,
+            instrument=command.instrument,
+            wallet_public_id=command.wallet_public_id,
+            decision="cancel",
+            reason="venue_attribute_mismatch",
+        )
+        async with self.repository.session() as session:
+            await reserve_live_halt_write(session)
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != state.episode_id:
+                return
+            previous = await latest_order_decisions(session, state.episode_id)
+            record_order_decisions(
+                session,
+                state.episode_id,
+                {command.public_id: cancel_decision},
+                previous,
+                HaltWrite(_GUARD, datetime.now(UTC), self.tracker),
+            )
+            await session.commit()
+        await self._cancel_unclaimed(order, state, command)
 
     async def _reconcile_cancel(self, cancel: TradeCommand, venue_id: str) -> None:
         """Recover missing acknowledgements and retry stale sends for a still-open order."""
@@ -229,3 +275,33 @@ class LiveHaltVenueGuard:
         write = HaltWrite(_GUARD, datetime.now(UTC), self.tracker)
         audit_live_halt(session, message_type, document, write)
         await session.commit()
+
+
+def _venue_order_matches_kept(
+    order: ExchangeOrderSnapshot, command: TradeCommand, exchange: OrderExchange
+) -> bool:
+    """Verify a kept order's venue attributes match the local command safely.
+
+    The side must match, the venue order size must be positive, finite and no
+    larger than the local command's quantity, and any margin or futures order
+    must still carry the venue's ``reduce_only`` flag.
+
+    Args:
+        order: Open order snapshot reported by the venue.
+        command: Local working order command marked ``keep``.
+        exchange: Execution venue of the guard.
+
+    Returns:
+        True when the venue order matches every safety attribute.
+    """
+    if order.side.value != command.side:
+        return False
+    if not isfinite(order.amount) or order.amount <= 0:
+        return False
+    command_qty = Decimal(str(command.quantity))
+    venue_qty = Decimal(str(order.amount))
+    if venue_qty > command_qty and not within_close_noise(command_qty, venue_qty):
+        return False
+    return not (
+        venue_supports_reduce_only(exchange, leverage=command.leverage) and not order.reduce_only
+    )

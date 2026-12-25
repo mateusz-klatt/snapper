@@ -126,8 +126,11 @@ def _setup_durable_futures_witness_executor() -> tuple[
     repo.insert_execution = AsyncMock(return_value=1)
     repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
+    repo.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenFuturesExchangeClient)
+    executor.exchange_client.repository = repo
+    executor.exchange_client._tracker = MagicMock()
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
     executor.exchange_client._log_execution_to_db = AsyncMock(return_value=1)
     executor.exchange_client.get_order_fill_summary = AsyncMock(return_value=None)
@@ -141,7 +144,11 @@ def _setup_durable_futures_witness_executor() -> tuple[
 
     executor._publish_execution = AsyncMock(side_effect=publish)
     pending = PendingOrderState(
-        request=order, exchange_order_id="ex-1", order_public_id="pub-c1", oneshot=False
+        request=order,
+        db_order_id=1,
+        exchange_order_id="ex-1",
+        order_public_id="pub-c1",
+        oneshot=False,
     )
     executor.pending_orders[order.client_order_id] = pending
     executor.client_by_exchange["ex-1"] = order.client_order_id
@@ -190,6 +197,9 @@ async def test_fill_waiting_on_replaced_holder_recorrelates_to_new_holder() -> N
     repo.insert_execution = AsyncMock(return_value=1)
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
+    executor.exchange_client.repository = repo
+    executor.exchange_client._tracker = MagicMock()
+    executor.exchange_client._log_order_to_db = AsyncMock(return_value=(1, "pub-c1"))
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
     executor.exchange_client._log_execution_to_db = AsyncMock(return_value=1)
     executor.exchange_client.get_order_fill_summary = AsyncMock(return_value=None)
@@ -285,8 +295,12 @@ def _setup_durable_witness_executor(
     repo.insert_execution = AsyncMock(return_value=1)
     repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
+    repo.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
+    executor.exchange_client.repository = repo
+    executor.exchange_client._tracker = MagicMock()
+    executor.exchange_client._log_order_to_db = AsyncMock(return_value=(1, "pub-c1"))
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
     executor.exchange_client._log_execution_to_db = AsyncMock(return_value=1)
     executor.exchange_client.get_order_fill_summary = AsyncMock(return_value=None)
@@ -303,7 +317,11 @@ def _setup_durable_witness_executor(
 
     executor._publish_execution = AsyncMock(side_effect=publish)
     pending = PendingOrderState(
-        request=order, exchange_order_id="ex-1", order_public_id="pub-c1", oneshot=False
+        request=order,
+        db_order_id=1,
+        exchange_order_id="ex-1",
+        order_public_id="pub-c1",
+        oneshot=False,
     )
     executor.pending_orders[order.client_order_id] = pending
     executor.client_by_exchange["ex-1"] = order.client_order_id
@@ -2499,6 +2517,8 @@ def _setup_native_futures_reconcile_executor(
     pending.request = order
     futures_client = KrakenFuturesExchangeClient(api_key="k", api_secret="s")
     futures_client._trade_client = MagicMock()
+    futures_client.repository = executor.repository
+    futures_client._tracker = MagicMock()
     futures_client._log_order_update_to_db = AsyncMock(return_value=1)
     futures_client._log_execution_to_db = AsyncMock(return_value=1)
     executor.exchange_client = futures_client

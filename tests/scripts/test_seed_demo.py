@@ -646,6 +646,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "oneshot_roundtrip_journal",
         "order_booked_fills",
         "order_resolution_facts",
+        "order_proposals",
         "order_resolution_guards",
         "orders",
         "paired_execution_groups",
@@ -701,6 +702,9 @@ must not invent a buy or an exit.
 
 ``futures_keeper_records`` (migration 0088) stays out for the same reason. Only the
 futures target keeper writes it, and a seeded order would look like an open position.
+
+``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to
+decide about an order that no assistant has proposed.
 """
 
 WALLET_SCOPED_SEED_TABLES = frozenset(

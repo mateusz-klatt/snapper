@@ -45,8 +45,11 @@ from snapper.application.plans.cancel_service import PlanPostCancelReloadError
 from snapper.application.plans.cancel_service import PlansCancelService
 from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.plans.manual_once import ManualOnceEvaluator
+from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import inert_flags
 from snapper.application.trade.execution_modifiers import modifier_refusal
 from snapper.application.trade.execution_venue import ExecutionVenueError
@@ -589,6 +592,63 @@ def _build_create_order_plan_params(
     return plan_params
 
 
+def _resolve_admitted_order_shard_key(
+    *,
+    request: Request,
+    instrument: str,
+    execution_exchange: str,
+    mode: str,
+    wallet_public_id: str,
+) -> str:
+    """Compute the order shard key and reject immediately if the local trader refuses it.
+
+    When the in-process :class:`ProcessLauncherService` hosts a running
+    ``TraderCoordinator`` that owns this shard and refuses new orders until a
+    restart, raise HTTP 422 before creating any execution plan or trade command
+    so the caller receives the exact cause immediately instead of waiting for
+    outbox expiry.
+
+    Args:
+        request: FastAPI request whose ``app.state`` may hold ``process_factory``.
+        instrument: Native instrument symbol of the order.
+        execution_exchange: Resolved execution venue of the order.
+        mode: Execution mode of the order.
+        wallet_public_id: Resolved wallet public ID.
+
+    Returns:
+        The computed shard key when no local refusal applies.
+
+    Raises:
+        HTTPException: 422 with ``error_code="trader_refusing_orders"`` when
+            the local trader refuses new orders on this shard.
+    """
+    shard_key = compute_shard_key(
+        instrument=instrument,
+        exchange=cast(OrderExchange, execution_exchange),
+        mode=cast(ExecutionMode, mode),
+        wallet_public_id=wallet_public_id,
+        strategy_tag=None,
+    )
+    process_factory = getattr(request.app.state, "process_factory", None)
+    if isinstance(process_factory, ProcessLauncherService):
+        reason = process_factory.get_trader_order_refusal(
+            exchange=execution_exchange,
+            instrument=instrument,
+            shard_key=shard_key,
+        )
+        if reason is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail={
+                    "error_code": "trader_refusing_orders",
+                    "exchange": execution_exchange,
+                    "instrument": instrument,
+                    "reason": reason,
+                },
+            )
+    return shard_key
+
+
 @router.post(
     "",
     openapi_extra=openapi_schema(CreateOrderCommand),
@@ -707,12 +767,12 @@ async def create_order(
         resolved_instrument_public_id=resolved_instrument_public_id,
     )
 
-    shard_key = compute_shard_key(
+    shard_key = _resolve_admitted_order_shard_key(
+        request=request,
         instrument=body.instrument,
-        exchange=cast(OrderExchange, execution_exchange),
-        mode=cast(ExecutionMode, body.mode),
+        execution_exchange=execution_exchange,
+        mode=body.mode,
         wallet_public_id=wallet_public_id,
-        strategy_tag=None,
     )
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)
@@ -745,6 +805,7 @@ async def create_order(
         leverage=body.leverage,
         reduce_only=body.reduce_only,
         ai_review_public_id=body.ai_review_public_id,
+        client_order_id=client_order_id,
     )
     plan_public_id: str | None = None
     try:
@@ -823,7 +884,7 @@ async def create_order(
                     "ai_review_public_id": body.ai_review_public_id,
                     "submitted_notional_usd": caps_guard.submitted_notional_usd,
                 }
-                await insert_wallet_admitted_command(repo, cmd_row)
+                await _insert_rest_order_command(repo, cmd_row, caps_guard)
             except Exception as exc:
                 await _fail_manual_order_plan(repo, tracker, plan_public_id, ts, exc)
     except CapsViolationError as exc:
@@ -853,6 +914,20 @@ async def create_order(
         timestamp=ts,
         payload=plan_data,
     )
+
+
+async def _insert_rest_order_command(
+    repo: Repository,
+    cmd_row: TradeCommandInsertRow,
+    caps_guard: Guard,
+) -> tuple[int, str]:
+    """Insert one manual REST command and atomically audit any pending cap exemption."""
+    exemption = pending_cap_exemption(caps_guard)
+    if exemption is None:
+        return await insert_wallet_admitted_command(repo, cmd_row)
+    result = await insert_wallet_admitted_command(repo, cmd_row, cap_exemption=exemption)
+    caps_guard.mark_exemption_audited()
+    return result
 
 
 async def _fail_manual_order_plan(

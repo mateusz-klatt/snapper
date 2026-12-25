@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
@@ -36,7 +37,10 @@ from snapper.data.repository_types import VenueEventRow
 
 PROTECTIVE_PLAN_TYPES = frozenset({"bracket", "trailing_stop"})
 PROTECTIVE_DISPATCH_EXPIRED = "protective_dispatch_expired"
-_PROTECTIVE_RETRY_CODES = LIVE_HALT_RETRYABLE_CODES | {PROTECTIVE_DISPATCH_EXPIRED}
+_PROTECTIVE_RETRY_CODES = LIVE_HALT_RETRYABLE_CODES | {
+    PROTECTIVE_DISPATCH_EXPIRED,
+    LIVE_CAPS_ROW_REQUIRED,
+}
 _OUTBOX_EXPIRY_PREFIX = "expired by outbox dispatch TTL"
 _AWAITING_FIRST_SEND = frozenset(
     {
@@ -202,6 +206,18 @@ def _is_current_child(plan: ExecutionPlanRow, client_id: str) -> bool:
     )
 
 
+def _is_unlinked_initial_child(plan: ExecutionPlanRow, command: TradeCommand) -> bool:
+    """Match the initial protective child when the parent revision never recorded a link."""
+    children = plan["params"].get("child_client_order_ids")
+    legacy = plan["params"].get("child_client_order_id")
+    return (
+        not children
+        and not legacy
+        and command.supersedes_command_id is None
+        and command.idempotency_key == plan_command_key(plan["public_id"], 0)
+    )
+
+
 def _matches_refused_child(plan: ExecutionPlanRow, command: TradeCommandRow) -> bool:
     """Recognize a durable terminal that can be reconsidered as a fired exit."""
     failure = (
@@ -309,7 +325,7 @@ async def _can_retire_expired_child(
     client_id = command.client_order_id
     if not (
         _is_unfilled_protection(plan)
-        and _is_current_child(plan, client_id)
+        and (_is_current_child(plan, client_id) or _is_unlinked_initial_child(plan, command))
         and _matches_unacknowledged_child(plan, repository._trade_command_to_row(command))
     ):
         return False

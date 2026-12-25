@@ -286,7 +286,8 @@ def test_entry_window_is_inclusive_of_the_boundary_second() -> None:
         (2, 2, False, True, "ledger_cursor_gap"),
         (1, 2, False, False, "ledger_cursor_gap"),
         (2, 2, False, False, "ok"),
-        (3, 2, True, False, "ledger_cursor_gap"),
+        (3, 2, False, False, "ok"),
+        (3, 2, True, False, "ledger_backlog"),
         (1, 2, False, True, "ledger_cursor_gap"),
     ],
 )
@@ -297,11 +298,12 @@ def test_classify_ledger_window_distinguishes_gap_and_backlog(
     unfaithful: bool,
     expected: str,
 ) -> None:
-    """Separate a finished count mismatch from a budget stop.
+    """Separate a short finished walk from a budget stop.
 
-    Given unique ids, Kraken's count, and whether the walk stopped early,
+    Given unique ids, Kraken's latest count, and whether the walk stopped early,
     When the window is classified,
-    Then a short budget is backlog and every unfaithful or unequal count is a gap.
+    Then a budget stop without unfaithful rows is backlog, seeing at least count on a
+        finished walk is ok, and fewer rows than count or unfaithful rows are a gap.
     """
     assert classify_ledger_window(seen, reported, exhausted, unfaithful) == expected
 
@@ -347,6 +349,7 @@ async def test_collect_same_second_pages_advance_by_offset_and_keep_all_cursor_i
     pages = [
         KrakenLedgerPage(entries=(_entry("A", _END),), count=2),
         KrakenLedgerPage(entries=(_entry("B", _END),), count=2),
+        KrakenLedgerPage(entries=(), count=2),
     ]
     calls: list[int] = []
 
@@ -354,8 +357,8 @@ async def test_collect_same_second_pages_advance_by_offset_and_keep_all_cursor_i
         calls.append(query.offset)
         return pages.pop(0)
 
-    outcome = await collect_ledger_window(_request(budget=4, page_size=1), fetch)
-    assert calls == [0, 1]
+    outcome = await collect_ledger_window(_request(budget=6, page_size=1), fetch)
+    assert calls == [0, 1, 2]
     assert outcome.status == "ok"
     assert outcome.cursor_second == _END
     assert outcome.cursor_ids == ("A", "B")
@@ -376,7 +379,7 @@ async def test_collect_resume_reconciles_prior_and_current_pages() -> None:
     resumed = LedgerCollectRequest(
         start=_START,
         end=_END,
-        budget_points=2,
+        budget_points=4,
         call_cost=2,
         page_size=2,
         offset=first.next_ofs,
@@ -385,15 +388,19 @@ async def test_collect_resume_reconciles_prior_and_current_pages() -> None:
         window_cursor_second=first.window_cursor_second,
         window_cursor_ids=first.window_cursor_ids,
     )
+    pages = [
+        KrakenLedgerPage(entries=(_entry("C", _START), _entry("D", _START)), count=4),
+        KrakenLedgerPage(entries=(), count=4),
+    ]
     calls: list[int] = []
 
     async def fetch(query: LedgerPageQuery) -> KrakenLedgerPage:
         calls.append(query.offset)
-        return KrakenLedgerPage(entries=(_entry("C", _START), _entry("D", _START)), count=4)
+        return pages.pop(0)
 
     second = await collect_ledger_window(resumed, fetch)
     assert first.status == "ledger_backlog"
-    assert calls == [2]
+    assert calls == [2, 4]
     assert second.status == "ok"
     assert second.received_count == 4
     assert second.cursor_second == _END
@@ -453,11 +460,11 @@ async def test_collect_count_mismatch_after_a_finished_walk_is_a_gap() -> None:
 
 @pytest.mark.asyncio
 async def test_collect_count_change_does_not_absorb_the_disagreeing_page() -> None:
-    """A count that moves mid-walk is a gap.
+    """A count that moves mid-walk restarts the window as a gap.
 
     Given a second page whose count differs from the first page,
     When the collector sees that page,
-    Then the new ids are ignored and the status is ledger_cursor_gap.
+    Then the new ids are ignored, status is ledger_cursor_gap, and next_ofs resets to zero.
     """
     pages = [
         KrakenLedgerPage(entries=(_entry("A", _START), _entry("B", _END)), count=4),
@@ -467,6 +474,39 @@ async def test_collect_count_change_does_not_absorb_the_disagreeing_page() -> No
     assert outcome.status == "ledger_cursor_gap"
     assert [entry.venue_ledger_id for entry in outcome.entries] == ["A", "B"]
     assert outcome.reported_count == 4
+    assert outcome.next_ofs == 0
+    assert outcome.received_count == 0
+    assert outcome.expected_count is None
+
+
+@pytest.mark.asyncio
+async def test_collect_resume_with_count_change_restarts_instead_of_ok() -> None:
+    """A count that moves between two passes must restart from offset zero.
+
+    Given a resumed pass starting at offset two with expected_count four, and a
+        short page reporting count five because a new row shifted earlier offsets,
+    When the collector reads the resumed page,
+    Then it returns ledger_cursor_gap and resets offset, count, and received_count.
+    """
+    resumed = LedgerCollectRequest(
+        start=_START,
+        end=_END,
+        budget_points=4,
+        call_cost=2,
+        page_size=2,
+        offset=2,
+        expected_count=4,
+        received_count=2,
+        window_cursor_second=_END,
+        window_cursor_ids=("A",),
+    )
+    page = KrakenLedgerPage(entries=(_entry("B", _START),), count=5)
+    outcome = await collect_ledger_window(resumed, _pages(page))
+    assert outcome.status == "ledger_cursor_gap"
+    assert outcome.next_ofs == 0
+    assert outcome.received_count == 0
+    assert outcome.expected_count is None
+    assert outcome.entries == ()
 
 
 @pytest.mark.asyncio
@@ -627,22 +667,27 @@ async def test_collect_empty_reconciled_window_advances_to_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_collect_full_page_that_meets_count_stops() -> None:
-    """A full page stops once the unique ids reach count.
+async def test_collect_full_page_that_meets_stale_count_keeps_paging() -> None:
+    """A full page keeps paging even when unique ids already meet a stale count.
 
-    Given one full page whose ids equal the reported count,
-    When the collector absorbs it,
-    Then it does not request the next offset.
+    Given a full first page reporting count two while a third row lives on the next page,
+    When the collector walks the window,
+    Then it requests offset two, absorbs the extra row, and finishes ok on the short page.
     """
     calls: list[int] = []
+    pages = [
+        KrakenLedgerPage(entries=(_entry("A", _END), _entry("B", _END)), count=2),
+        KrakenLedgerPage(entries=(_entry("C", _END),), count=2),
+    ]
 
     async def fetch(query: LedgerPageQuery) -> KrakenLedgerPage:
         calls.append(query.offset)
-        return KrakenLedgerPage(entries=(_entry("A", _END), _entry("B", _END)), count=2)
+        return pages.pop(0)
 
     outcome = await collect_ledger_window(_request(budget=6, page_size=2), fetch)
-    assert calls == [0]
+    assert calls == [0, 2]
     assert outcome.status == "ok"
+    assert [entry.venue_ledger_id for entry in outcome.entries] == ["A", "B", "C"]
 
 
 def _pages(

@@ -3,11 +3,13 @@
 from collections.abc import AsyncGenerator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -1263,3 +1265,109 @@ class TestReadGrantPlaneSeparation:
         repo.list_accessible_wallets_for_operators.assert_awaited()
         repo.list_readable_wallets_for_user.assert_not_awaited()
         repo.update_execution_plan_status.assert_not_awaited()
+
+
+class TestCreateTrailingStopCurrentPriceValidation:
+    """Reject trailing stops whose initial stop is already breached at current price."""
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            ("long", 1.0, 47500.0, 5.0, 0.0, 422),
+            ("long", 1.0, 46000.0, 5.0, 0.0, 422),
+            ("long", 1.0, 48000.0, 5.0, 0.0, 200),
+            ("long", 1.0, 46000.0, 5.0, 5.0, 200),
+            ("short", -1.0, 52500.0, 5.0, 0.0, 422),
+            ("short", -1.0, 54000.0, 5.0, 0.0, 422),
+            ("short", -1.0, 52000.0, 5.0, 0.0, 200),
+        ],
+    )
+    def test_create_trailing_stop_rejects_immediately_triggered_stop(
+        self,
+        case: tuple[str, float, float, float, float, int],
+    ) -> None:
+        """Refuse trailing stops that would fire on the first tick at current price.
+
+        Given: An open position with entry 50000 and a fresh current mark.
+        When: Creating a trailing stop whose immediate initial stop is already
+            breached (or not breached / gated by ``min_lock_pct > 0``).
+        Then: Immediately-triggered stops return 422; un-triggered ones return 200.
+        """
+        direction, quantity, mark_price, trailing_pct, min_lock_pct, expected_status = case
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(
+            return_value={**_make_cycle_row(), "direction": direction}
+        )
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
+        repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "paper",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "paper",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": quantity,
+                    "average_price": 50000.0,
+                    "mark_price": mark_price,
+                    "marked_at": datetime.now(UTC) - timedelta(seconds=10),
+                    "mark_stale": False,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.get_active_latest_1m_candle_price = AsyncMock(return_value=None)
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "ts-1"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        repo.get_execution_plan = AsyncMock(return_value=_make_plan_row())
+        client = _create_client(repo)
+        response = client.post(
+            "/api/trailing-stops",
+            json=_create_body(trailing_pct=trailing_pct, min_lock_pct=min_lock_pct),
+        )
+        assert response.status_code == expected_status
+        client.close()
+
+    def test_create_trailing_stop_arms_when_mark_age_unknown_and_candle_query_fails(self) -> None:
+        """Trailing-stop creation succeeds when mark age is unknown and candle DB lookup errors.
+
+        Given: A long position with ``marked_at=None`` and a repo whose
+            ``get_active_latest_1m_candle_price`` raises ``OSError``.
+        When: Creating a trailing stop.
+        Then: Creation succeeds (200) rather than refusing or returning 500.
+        """
+        repo = AsyncMock()
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=_make_cycle_row())
+        repo.get_instrument_tick_route = AsyncMock(return_value=_paper_tick_route())
+        repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "paper",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "paper",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": 1.0,
+                    "average_price": 50000.0,
+                    "mark_price": 46000.0,
+                    "marked_at": None,
+                    "mark_stale": False,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.get_active_latest_1m_candle_price = AsyncMock(side_effect=OSError("db unavailable"))
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "ts-1"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        repo.get_execution_plan = AsyncMock(return_value=_make_plan_row())
+        client = _create_client(repo)
+        response = client.post(
+            "/api/trailing-stops",
+            json=_create_body(trailing_pct=5.0, min_lock_pct=0.0),
+        )
+        assert response.status_code == 200
+        client.close()

@@ -611,6 +611,21 @@ is stored, but not longer than two hours after the last such write. The row can
 still reach the database afterwards. Its public ID is unique, so it can't appear
 twice.
 
+On a live venue, candle arrival time is captured before `on_candle` runs so a
+slow callback cannot make an on-time bar appear late. When a live candle closed
+more than five minutes ago (`LIVE_ENTRY_CANDLE_MAX_AGE`, overridable per
+strategy via positive finite `params["max_live_entry_candle_age_seconds"]`) or
+carries an unverified close age (unrecognized timeframe or naive `open_at`),
+the candle still updates the buffer and runs `on_candle`, and any flat closing
+target (`strength=0.0`, including bar-driven flat exit re-assertions) or proven
+position reduction passes through unchanged. Opposite-side flips are flattened
+to `strength=0.0` so the existing position closes without opening the reversed
+leg, repeats of an already-held target or idle re-assertions stay silent without
+false alerts, and blocked openings or position increases log a `WARNING` and
+publish a `late_candle_entry_skipped` notice on `bus.strategy_late_candle_entry`
+(deduplicated per strategy, instrument set, and candle window). Paper mode and
+replay / backtest runs are never guarded.
+
 ## Built-in Strategies
 
 ### RSIReversion

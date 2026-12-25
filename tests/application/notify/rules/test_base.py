@@ -142,6 +142,7 @@ class TestLoadDefaultRegistry:
 
         assert set(reg.all_subscribe_prefixes()) == {
             "bus.strategy_close_refused",
+            "bus.strategy_late_candle_entry",
             "orders.events.",
             "plans.decisions.",
             "system.heartbeats.",

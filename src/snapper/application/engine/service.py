@@ -54,8 +54,11 @@ from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import mark_cap_exemption_audited
+from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
 from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
@@ -1081,15 +1084,23 @@ class TradingEngineService:
                 insert_row["user_public_id"] = guard.submission.user_public_id
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
                 command_public_id = await self._insert_owned_wallet_command(
-                    repository, insert_row, close_inventory_owner
+                    repository,
+                    insert_row,
+                    close_inventory_owner,
+                    cap_exemption=pending_cap_exemption(guard),
                 )
+                mark_cap_exemption_audited(guard)
             return command_public_id
         if self._caps_enforcer is not None:
             async with self._caps_enforcer.guard_service_principal(submission) as guard:
                 insert_row["submitted_notional_usd"] = guard.submitted_notional_usd
                 command_public_id = await self._insert_owned_wallet_command(
-                    repository, insert_row, close_inventory_owner
+                    repository,
+                    insert_row,
+                    close_inventory_owner,
+                    cap_exemption=pending_cap_exemption(guard),
                 )
+                mark_cap_exemption_audited(guard)
             return command_public_id
         if self.exchange != ExchangeEnum.PAPER:
             raise CapsViolationError(
@@ -1105,6 +1116,8 @@ class TradingEngineService:
         repository: SQLAlchemyRepository,
         row: TradeCommandInsertRow,
         close_inventory_owner: CloseInventoryOwner | None = None,
+        *,
+        cap_exemption: PendingCapExemption | None = None,
     ) -> str:
         """Insert a strategy command with its ownership and wallet admission.
 
@@ -1112,8 +1125,19 @@ class TradingEngineService:
         the command's transaction, or refuses the order; the guard is mirrored
         once the insert returns, so no live command exists unguarded.
         """
-        admission = wallet_command_admission(
-            repository, row, close_inventory_owner=close_inventory_owner
+        admission = (
+            wallet_command_admission(
+                repository,
+                row,
+                close_inventory_owner=close_inventory_owner,
+            )
+            if cap_exemption is None
+            else wallet_command_admission(
+                repository,
+                row,
+                close_inventory_owner=close_inventory_owner,
+                cap_exemption=cap_exemption,
+            )
         )
         try:
             _, public_id = await repository.insert_trade_command(
@@ -1650,6 +1674,7 @@ class TradingEngineService:
             ai_review_dispatch_version=None,
         )
         async with self._caps_enforcer.guard_service_principal(submission) as guard:
+            mark_cap_exemption_audited(guard)
             return guard.submitted_notional_usd
 
     async def _admit_oneshot_order(
@@ -1755,6 +1780,7 @@ class TradingEngineService:
             reduce_only=intent.options.get("reduce_only", False),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
+            client_order_id=identity.client_order_id,
         )
         return await self._insert_strategy_trade_command(
             submission,

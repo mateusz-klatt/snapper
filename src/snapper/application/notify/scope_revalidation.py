@@ -84,7 +84,7 @@ def _detail_wallets(payload: JsonObject) -> set[str] | None:
         if not isinstance(wallet, str) or not wallet:
             return None
         wallets.add(wallet)
-    for key in ("open_positions", "cancelled_protective_orders"):
+    for key in ("open_positions", "cancelled_protective_orders", "kept_orders"):
         rows = payload.get(key)
         if rows is None:
             continue

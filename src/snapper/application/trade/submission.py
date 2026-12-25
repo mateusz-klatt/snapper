@@ -96,3 +96,7 @@ class TradeCommandSubmission:
     publish time so the bus event always uses the row-of-record value.
     Default ``None`` preserves byte-identical behaviour for every
     submission that does not thread AI-review attribution."""
+    plan_public_id: str | None = None
+    """UUID7 of the owning execution plan when known prior to cap admission."""
+    client_order_id: str | None = None
+    """Venue client order ID when known prior to cap admission."""

@@ -4462,6 +4462,7 @@ def _stranded_repo(target_status: str | None, ended_at: datetime | None) -> Asyn
     repo.get_order_lifecycle_events = AsyncMock(return_value=[])
     repo.get_exchange_order_id_for_client_order_id = AsyncMock(return_value="ex-1")
     repo.insert_trade_command = AsyncMock(return_value=(1, "cmd-1"))
+    repo.insert_plan_cancel_command_if_absent = AsyncMock(return_value=(True, _stranded_plan()))
     return repo
 
 
@@ -4574,7 +4575,35 @@ class TestStrandedCancelEndedTarget:
             trade_service=MagicMock(spec=TradeService),
         )
         try:
-            await repository.insert_trade_command(_strand_child_create(created_at))
+            _plan_id, plan_pid = await repository.insert_execution_plan(
+                {
+                    "plan_type": "manual_once",
+                    "created_via": "api",
+                    "instrument_public_id": "inst-1",
+                    "exchange": "kraken",
+                    "mode": "live",
+                    "shard_key": "kraken.BTC-USD.live",
+                    "wallet_public_id": "wallet-1",
+                    "total_quantity": 1.0,
+                    "side": "buy",
+                    "params": {
+                        "order_type": "limit",
+                        "side": "buy",
+                        "child_client_order_ids": ["cid-1"],
+                        "native_instrument": "BTC-USD",
+                        "venue_order_type": "limit",
+                    },
+                    "status": "cancel_requested",
+                    "created_at": created_at,
+                    "session_id": "s1",
+                    "sequence_id": 0,
+                    "timestamp": created_at,
+                }
+            )
+            child_create = _strand_child_create(created_at)
+            child_create["plan_public_id"] = plan_pid
+            child_create["correlation_id"] = plan_pid
+            await repository.insert_trade_command(child_create)
             await repository.insert_venue_event(
                 _strand_child_event("order_rejected", created_at + timedelta(seconds=10), 1)
             )
@@ -4590,7 +4619,9 @@ class TestStrandedCancelEndedTarget:
                 "cid-1", "kraken"
             )
 
-            await PlanExecutorService()._reemit_stranded_cancel(_stranded_plan())
+            plan_row = await repository.get_execution_plan(plan_pid, as_of=datetime.now(UTC))
+            assert plan_row is not None
+            await PlanExecutorService()._reemit_stranded_cancel(plan_row)
 
             pending = await repository.has_pending_cancel_command("cid-1", as_of=datetime.now(UTC))
         finally:
@@ -4622,6 +4653,7 @@ class TestStrandedCancelEndedTarget:
         await service._reemit_stranded_cancel(_stranded_plan())
 
         repo.insert_trade_command.assert_not_called()
+        repo.insert_plan_cancel_command_if_absent.assert_not_called()
         repo.get_active_create_command_by_client_order_id.assert_awaited_with("cid-1", "kraken")
 
     @pytest.mark.asyncio
@@ -4658,8 +4690,11 @@ class TestStrandedCancelEndedTarget:
 
         await service._reemit_stranded_cancel(_stranded_plan())
 
-        repo.insert_trade_command.assert_awaited_once()
-        assert repo.insert_trade_command.await_args[0][0]["command_type"] == "cancel"
+        repo.insert_plan_cancel_command_if_absent.assert_awaited_once()
+        assert (
+            repo.insert_plan_cancel_command_if_absent.await_args.kwargs["row"]["command_type"]
+            == "cancel"
+        )
 
     @pytest.mark.asyncio
     @patch("snapper.application.plans.service.get_settings")
@@ -4682,7 +4717,7 @@ class TestStrandedCancelEndedTarget:
 
         await service._reemit_stranded_cancel(_stranded_plan())
 
-        repo.insert_trade_command.assert_awaited_once()
+        repo.insert_plan_cancel_command_if_absent.assert_awaited_once()
 
 
 @dataclass(frozen=True)
@@ -4856,7 +4891,7 @@ class TestStrandedCancelNeverPlacedTarget:
 
         await service._reemit_stranded_cancel(_stranded_plan())
 
-        repo.insert_trade_command.assert_awaited_once()
+        repo.insert_plan_cancel_command_if_absent.assert_awaited_once()
         repo.update_execution_plan_status.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -5012,7 +5047,7 @@ class TestStrandedCancelNeverPlacedTarget:
 
         await service._reemit_stranded_cancel(_stranded_plan())
 
-        repo.insert_trade_command.assert_awaited_once()
+        repo.insert_plan_cancel_command_if_absent.assert_awaited_once()
         repo.update_execution_plan_status.assert_not_awaited()
 
     @pytest.mark.asyncio

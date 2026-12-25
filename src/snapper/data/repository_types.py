@@ -2478,7 +2478,9 @@ class UserRecentSubmitRow(TypedDict):
     Sum precedence in the enforcer: ``submitted_notional_usd`` (the
     admission-time USD quote snapshotted by the caps enforcer) when
     non-NULL, else legacy ``quantity × price`` only with explicit USD quote
-    evidence and a retained price. All other unpriced history fails closed.
+    evidence and a retained price, else skip unpriced protective closes
+    (closing children of ``bracket`` / ``trailing_stop`` plans). All other
+    unpriced history fails closed.
     """
 
     instrument: str
@@ -2487,6 +2489,7 @@ class UserRecentSubmitRow(TypedDict):
     price: float | None
     submitted_notional_usd: float | None
     legacy_usd_base_notional_is_proven: NotRequired[bool]
+    is_protective_close: NotRequired[bool]
 
 
 class VenueEventRow(TypedDict):

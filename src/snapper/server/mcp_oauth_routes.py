@@ -76,6 +76,7 @@ from snapper.mcp.oauth.contracts import OAuthRefreshExchangeCommand
 from snapper.mcp.oauth.contracts import OAuthRevocationCommand
 from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
+from snapper.mcp.oauth.scopes import READING_OAUTH_SCOPES
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -695,6 +696,7 @@ async def consent_request(
             scopes=list(detail.scopes),
             resource=detail.resource,
             operators=await _operator_options(repo, owner),
+            read_only=frozenset(detail.scopes) <= READING_OAUTH_SCOPES | {OFFLINE_ACCESS},
             expires_in=detail.expires_in,
         ),
     )

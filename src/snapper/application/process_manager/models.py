@@ -84,6 +84,22 @@ class RegisterableProcess(ABC):
         """
         return HealthStatusEnum.HEALTHY
 
+    def order_refusal_reason(self, *, exchange: str, instrument: str, shard_key: str) -> str | None:
+        """Say whether this process refuses new orders for this shard until a restart.
+
+        Called on manual order admission paths, so an override only looks at
+        in-memory state. It never waits, locks or reads the database.
+
+        Args:
+            exchange: Effective execution exchange of the order.
+            instrument: Native instrument symbol of the order.
+            shard_key: Computed shard key of the order.
+
+        Returns:
+            Plain-language refusal cause, or None when no refusal applies.
+        """
+        return None
+
     @abstractmethod
     async def start(self) -> None:
         """Start the process.

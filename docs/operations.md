@@ -772,6 +772,23 @@ A PARKED UNKNOWN order is retried by the 60s reconciliation loop
 (fresh venue-verification round each cycle); if it stays unresolved
 across cycles, check the venue's open and closed orders for the client
 id from the alert before taking any manual action.
+
+**"Order needs a manual check":** the venue has the order, but Snapper's own
+`orders` row contradicts it. The row names another venue order, or it has already
+ended while the order is open. Snapper then doesn't adopt the order: it books no
+fills for it, and the guards of its instrument can stay closed. It asks again every
+60 seconds and alerts once per process. The log has a CRITICAL line with the row ID,
+starting with `Recon: refusing`.
+
+1. The wallet owner looks the order up at the exchange and cancels it there if it
+   isn't wanted. Snapper can't cancel an order that it hasn't adopted.
+2. An operator compares the row with the venue order and its fills, and has the row
+   repaired. Never change the row in place: `orders` keeps every version.
+3. The next reconciliation cycle then adopts the order by itself.
+
+If the row can't be read at all, nothing is refused. The adoption waits for the
+next cycle, because the row can have fills that would be booked twice.
+
 The same 60s loop also heals fill gaps: when the venue reports more
 filled quantity than the executor has recorded, it emits a corrective
 fill, pricing market orders that lack a snapshot price from the VWAP
@@ -1064,9 +1081,12 @@ minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
 that, and so does every failed account read. A warning after two minutes that the
 order `has been unresolved` is normal for such an order. If Kraken
 lists the order as open after all, the guard closes again with that account
-reading and stays closed until an owner reset. An order that shows up late but
-fills or ends before the next reading isn't noticed that way, because a closed
-reservation is not looked up again. Conflicting wallet activity requires review.
+reading and stays closed until an owner reset. An order that shows up late may
+also have filled or ended before the next reading. After the `never_accepted`
+close, every account reading therefore asks Kraken for the order once more by its
+client order ID. This ends after ten minutes and ten good readings, or after a day.
+If Kraken reports the order, the guard closes again in the same way, even if the
+order ended without a fill. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
@@ -1487,6 +1507,16 @@ a strategy stored a signal. The strategy goes on. The code clears when a later
 signal is stored, or two hours after the last write that took too long. If the
 strategy reports a problem of its own or a missing candle at the same time, the
 heartbeat has the code of that one and the reason names both.
+
+When a live strategy blocks an opening or position-increasing signal on a live
+candle that closed past `LIVE_ENTRY_CANDLE_MAX_AGE` (five minutes by default,
+or `params["max_live_entry_candle_age_seconds"]`) — or whose close age cannot be
+verified — it publishes `late_candle_entry_skipped` directly on
+`bus.strategy_late_candle_entry` instead of sharing the single heartbeat
+degradation slot or its one-hour reopen floor. Closes and proven reductions go
+through, opposite-side flips flatten to close the old position, repeated
+standing targets stay silent, and each distinct late candle window alerts
+wallet owners and `read:system_status` observers immediately.
 
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are

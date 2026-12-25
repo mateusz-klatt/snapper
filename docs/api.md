@@ -1151,6 +1151,40 @@ Permission `read:orders`, and the same wallets as `GET /api/orders`.
 GET /api/orders/not-placed?hours=24&limit=20
 ```
 
+### Order proposals of an assistant
+
+An assistant proposes a paper order over MCP, and its owner decides here. All
+three routes need `create:orders`, `manage:ai_integration`, and the session
+cookies of the web app. A request with an `Authorization` header gets 403,
+whatever its token may do. Whoever has the owner's password or session cookies
+counts as the owner, as everywhere in the web app. The two `POST` routes need
+the CSRF token, and non-UUID path IDs return HTTP 422.
+
+| Route | What it does |
+|---|---|
+| `GET /api/order-proposals` | Up to 50 proposals of your assistants (`waiting` and `confirming` first, then newest decided). A waiting one also has `price_now_usd` |
+| `POST /api/order-proposals/{id}/reject` | Ends a waiting proposal |
+| `POST /api/order-proposals/{id}/confirm` | Checks everything again and makes the order |
+
+`confirm` returns the proposal. Its `status` says what happened:
+
+- `confirmed`: the execution plan and the owner's `create` command for this
+  wallet exist, `plan_public_id` is its execution plan. The ID of the proposal
+  is the idempotency key, so there is never a second order.
+- `confirming`: a timeout or server error left it open whether the order was
+  made. The database is checked again on the next access after the 2-minute
+  confirmation lease (well above the 60 s order timeout).
+- `refused`: no order was made and none will be. `refusal_code` is
+  `proposal_grant_ended`, `proposal_price_moved` (more than 1 % since the
+  proposal), `proposal_live_not_supported`, `instrument_identity_mismatch`,
+  `order_not_made` (a plan used the key without the owner's `create` command),
+  the `cap_type` or `error_code` of `POST /api/orders`, or `order_refused`.
+
+HTTP 409 with `proposal_not_waiting` means that the proposal is unknown, not
+yours, already decided, or being confirmed right now. HTTP 503 with
+`proposal_try_again` means that no order was made for a passing reason, for
+example a missing price. The proposal waits again.
+
 ### POST /api/orders
 
 Create a manual order via a `manual_once` execution plan. Requires
@@ -1233,8 +1267,19 @@ values. Always check the resolved venue, even when the quotes come from a live
 exchange. Paper fills simulate neither maker-only nor reduce-only enforcement.
 
 **Errors:** 400 (unsupported execution product or terms), 403 (disabled/forbidden),
-409 (idempotency conflict), 422 (validation or catalog capability denial),
-500 (plan could not be stored).
+409 (idempotency conflict), 422 (validation, catalog capability denial, caps
+violation, or local trader refusing orders until a restart), 500 (plan could not
+be stored).
+
+When the in-process `TraderCoordinator` owns the order's shard, has finished
+startup recovery, and refuses new orders until a restart (for all orders, an
+unassigned fill on that market, or a shard whose recovery could not be
+verified), `POST /api/orders` returns `422` at once with
+`{"detail": {"error_code": "trader_refusing_orders", "exchange": "...", "instrument": "...", "reason": "..."}}`
+and stores no plan or trade command. The `reason` matches the cause recorded in
+`last_error`. MCP `submit_manual_order` and `preview_order` apply the same check
+and return `error_code="trader_refusing_orders"`. Order cancellation remains
+unaffected.
 
 The 409 is returned only when `idempotency_key` already belongs to a current
 plan, that is, when the `uq_ep_idempotency_key` index rejects the insert. Its
@@ -1278,10 +1323,19 @@ venue-assigned `exchange_order_id` from the active `orders` row if
 available, and inserts a `cancel` `TradeCommand` so the outbox
 dispatcher can publish `OrderCancelData` on the
 `orders.commands.{ex}.{instr}.cancel` topic. If the cancel
-`TradeCommand` insert fails the plan is transitioned to `failed` with
-`last_error`, and HTTP 500 is returned — `PlanExecutorService` will
-re-emit the cancel on the next startup (idempotent via
-`has_pending_cancel_command`).
+`TradeCommand` insert fails on a standard plan, the plan is transitioned
+to `failed` with `last_error` and HTTP 500 is returned; live Kraken
+protective plans stay in `cancel_requested` so cancellation intent remains
+recoverable. Retrying cancel (with the same idempotency key or without a
+key) on a `cancel_requested` plan that has no pending cancel command (for
+example after a failed insert or after an earlier cancel command ended)
+immediately checks whether the child already ended with venue evidence and,
+if not, atomically emits the missing cancel command under the plan row lock
+and returns HTTP 200 instead of 409; because a same-key replay now emits
+the missing cancel command when stranded, it can also raise HTTP 422
+(`CapsViolationError`) or HTTP 500 (`PlanCancelEmitError`) instead of
+returning the plan unchanged. `PlanExecutorService` also re-emits any
+still-stranded cancel on the next startup under the same plan row lock.
 
 **Request:**
 

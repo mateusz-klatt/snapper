@@ -5,6 +5,7 @@ whose clock runs ahead of this process can never hide a latch, a position or a
 working order. Callers own the session and its transaction.
 """
 
+import json
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,8 +14,10 @@ from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from typing import Final
+from typing import cast as typing_cast
 from uuid import UUID
 
+from loguru import logger
 from sqlalchemy import String
 from sqlalchemy import and_
 from sqlalchemy import cast
@@ -32,10 +35,12 @@ from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.core.live_halt_risk import LIVE_HALT_CANCEL_KEY_PREFIX
+from snapper.core.live_halt_risk import LIVE_HALT_ORDER_DECISION_TYPE
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.core.live_halt_risk import OrderExecution
+from snapper.core.live_halt_risk import OrderKeepDecision
 from snapper.core.live_halt_risk import PositionProduct
 from snapper.core.live_halt_risk import on_step
 from snapper.core.live_loss_risk import LIVE_LOSS_REFUSAL_CODES
@@ -47,6 +52,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_wallet_inventory import WalletInventory
 from snapper.data.live_wallet_inventory import operator_releases
+from snapper.data.models import Control
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveHaltLatch
@@ -91,12 +97,47 @@ class LiveHaltEvidenceError(RuntimeError):
     """Durable evidence needed by the latch is missing or ambiguous."""
 
 
+class PositionBehindFillsError(LiveHaltEvidenceError):
+    """The live position projection has not yet consumed all durable fills."""
+
+
 @dataclass(frozen=True, slots=True)
 class LivePosition:
     """A signed live position and the last venue event its projection consumed."""
 
     quantity: Decimal
     consumed_event_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class CashMarketEvidence:
+    """Consistent position, product and per-order executed fill snapshot for one cash market."""
+
+    position: Decimal
+    consumed_event_id: int
+    product: PositionProduct | None
+    executed_by_client: dict[str, Decimal]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenCashSell:
+    """One open Kraken cash sell claiming base-asset inventory."""
+
+    client_order_id: str
+    instrument: str
+    quantity: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class StoredOrderDecision:
+    """Newest persisted keep, wait or cancel decision for one order in an episode."""
+
+    target_command_public_id: str
+    client_order_id: str
+    decision: OrderKeepDecision
+    reason: str
+    wait_since: datetime | None
+    decided_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,7 +303,7 @@ async def live_position_quantity(
     )
     consumed = rows[0].source_venue_event_id or 0 if rows else 0
     if (newest_fill or 0) > consumed:
-        raise LiveHaltEvidenceError("Live position is behind its durable fills")
+        raise PositionBehindFillsError("Live position is behind its durable fills")
     return LivePosition(Decimal(str(rows[0].quantity)) if rows else Decimal(0), consumed)
 
 
@@ -309,29 +350,7 @@ async def position_product(
             select(VenueEvent).where(*_live_fills(wallet_public_id, market)).order_by(VenueEvent.id)
         )
     ).all()
-    remaining = position
-    cycle: set[str | None] = set()
-    base = native_base_asset(market[1])
-    unit = resolve_position_quantity_unit(market[0])
-    for fill, booked in reversed(_trader_booking(fills)):
-        if abs(remaining) <= _QUANTITY_TOLERANCE:
-            break
-        direction = (fill.side or "").lower()
-        if direction not in ("buy", "sell"):
-            return None
-        signed = Decimal(
-            str(
-                booked_signed_quantity(
-                    direction, fill.fill_size or 0.0, fill.fee or 0.0, fill.fee_asset, base, unit
-                )
-            )
-        )
-        if booked:
-            remaining -= signed
-            cycle.add(fill.client_order_id)
-    if abs(remaining) > _QUANTITY_TOLERANCE or None in cycle:
-        return None
-    return await _commands_product(session, wallet_public_id, market, cycle)
+    return await _fills_product(session, wallet_public_id, market, position, fills)
 
 
 def _trader_booking(fills: Sequence[VenueEvent]) -> list[tuple[VenueEvent, bool]]:
@@ -1183,3 +1202,263 @@ async def stopped_by_live_halt(session: AsyncSession, command_public_ids: Sequen
         ),
     )
     return await session.scalar(evidence.limit(1)) is not None
+
+
+async def cash_market_evidence(
+    session: AsyncSession,
+    wallet_public_id: str,
+    instrument_public_id: str,
+    market: tuple[str, str],
+) -> CashMarketEvidence:
+    """Read the position first and durable fills after it for cash-sell keep decisions.
+
+    Reading the projected position before the fill rows ensures any fill that
+    arrives concurrently trips :class:`PositionBehindFillsError` rather than
+    being subtracted from a position that has not consumed it yet.
+
+    Args:
+        session: Caller-owned session.
+        wallet_public_id: Wallet holding the position.
+        instrument_public_id: Instrument public id of ``market``.
+        market: Venue and native venue symbol.
+
+    Returns:
+        Consistent position, product attribution and gross executed totals per client id.
+
+    Raises:
+        LiveHaltEvidenceError: When multiple active position rows exist.
+        PositionBehindFillsError: When any durable fill is newer than the projection.
+    """
+    rows = (
+        await session.scalars(
+            select(Position).where(
+                Position.wallet_public_id == wallet_public_id,
+                Position.instrument_public_id == instrument_public_id,
+                Position.mode == "live",
+                where_current_revision(Position.known_to),
+            )
+        )
+    ).all()
+    if len(rows) > 1:
+        raise LiveHaltEvidenceError("Live position identity is ambiguous")
+    fills = (
+        await session.scalars(
+            select(VenueEvent).where(*_live_fills(wallet_public_id, market)).order_by(VenueEvent.id)
+        )
+    ).all()
+    consumed = rows[0].source_venue_event_id or 0 if rows else 0
+    newest_fill = fills[-1].id if fills else 0
+    if newest_fill > consumed:
+        raise PositionBehindFillsError("Live position is behind its durable fills")
+    position = Decimal(str(rows[0].quantity)) if rows else Decimal(0)
+    product = await _fills_product(session, wallet_public_id, market, position, fills)
+    grouped: dict[str, list[VenueEvent]] = defaultdict(list)
+    for fill in fills:
+        if fill.client_order_id:
+            grouped[str(fill.client_order_id)].append(fill)
+    executed_by_client = {
+        client_id: _executed(order_fills) for client_id, order_fills in grouped.items()
+    }
+    return CashMarketEvidence(position, consumed, product, executed_by_client)
+
+
+async def _fills_product(
+    session: AsyncSession,
+    wallet_public_id: str,
+    market: tuple[str, str],
+    position: Decimal,
+    fills: Sequence[VenueEvent],
+) -> PositionProduct | None:
+    """Attribute ``position`` from an already-loaded sequence of durable fills."""
+    remaining = position
+    cycle: set[str | None] = set()
+    base = native_base_asset(market[1])
+    unit = resolve_position_quantity_unit(market[0])
+    for fill, booked in reversed(_trader_booking(fills)):
+        if abs(remaining) <= _QUANTITY_TOLERANCE:
+            break
+        direction = (fill.side or "").lower()
+        if direction not in ("buy", "sell"):
+            return None
+        signed = Decimal(
+            str(
+                booked_signed_quantity(
+                    direction, fill.fill_size or 0.0, fill.fee or 0.0, fill.fee_asset, base, unit
+                )
+            )
+        )
+        if booked:
+            remaining -= signed
+            cycle.add(fill.client_order_id)
+    if abs(remaining) > _QUANTITY_TOLERANCE or None in cycle:
+        return None
+    return await _commands_product(session, wallet_public_id, market, cycle)
+
+
+async def open_cash_sells(
+    session: AsyncSession, wallet_public_id: str, base_asset: str
+) -> list[OpenCashSell]:
+    """List every open Kraken cash sell claiming ``base_asset`` individually.
+
+    Includes open wallet reservations, contradicted and unconfirmed operator
+    releases, and legacy working commands without reservations, so callers can
+    exclude orders cancelled by the current stop without losing claims from
+    unsettled exits or reductions admitted under the stop.
+
+    Args:
+        session: Caller-owned session.
+        wallet_public_id: Wallet whose base custody is shared across pairs.
+        base_asset: Base currency code, such as ``BTC``.
+
+    Returns:
+        Individual open cash sell claims keyed by client order id.
+    """
+    wallet = str(UUID(wallet_public_id))
+    scope = SiblingScope(
+        wallet_public_id, (ExchangeEnum.KRAKEN.value, f"{base_asset}-USD"), "sell", None, "cash"
+    )
+    claims: dict[str, OpenCashSell] = {}
+    reservations = await WalletInventory(session, wallet).reservations()
+    contradicted, unconfirmed = await wallet_reservation_claims(session, wallet)
+    reservations.update(contradicted)
+    reservations.update({item.client_id: item for item in unconfirmed})
+    for client_id, reservation in reservations.items():
+        terms = reservation.terms
+        if (
+            terms.side == "sell"
+            and terms.leverage is None
+            and native_base_asset(terms.instrument) == base_asset
+        ):
+            quantity = terms.quantity if reservation.send is None else reservation.send.quantity
+            claims[client_id] = OpenCashSell(client_id, terms.instrument, quantity)
+    query = select(
+        TradeCommand.client_order_id,
+        TradeCommand.instrument,
+        TradeCommand.leverage,
+        TradeCommand.quantity,
+    ).where(
+        *_open_intents(scope, session.get_bind().dialect.name),
+        TradeCommand.status.notin_(TERMINAL_COMMAND_STATUSES),
+        TradeCommand.instrument.startswith(f"{base_asset}-", autoescape=True),
+        ~exists().where(
+            LiveWalletReservation.wallet_id == wallet,
+            LiveWalletReservation.client_id == TradeCommand.client_order_id,
+        ),
+    )
+    for client_id, instrument, leverage, raw_quantity in await session.execute(query):
+        if leverage is None and native_base_asset(instrument) == base_asset:
+            claims[str(client_id)] = OpenCashSell(
+                str(client_id), str(instrument), Decimal(str(raw_quantity))
+            )
+    return list(claims.values())
+
+
+async def latest_order_decisions(
+    session: AsyncSession, episode_id: str
+) -> dict[str, StoredOrderDecision]:
+    """Read the newest persisted keep, wait or cancel decision per order in an episode.
+
+    Uses the indexed ``(client_public_id, message_type, id)`` control rows so
+    the sweep, status, alerts and reset agree and wait deadlines survive restarts.
+
+    Args:
+        session: Caller-owned session.
+        episode_id: Active or historical stop episode id.
+
+    Returns:
+        Newest valid decision keyed by ``target_command_public_id``.
+    """
+    rows = await session.execute(
+        select(Control.payload, Control.timestamp)
+        .where(
+            Control.client_public_id == episode_id,
+            Control.message_type == LIVE_HALT_ORDER_DECISION_TYPE,
+        )
+        .order_by(Control.id)
+    )
+    latest: dict[str, StoredOrderDecision] = {}
+    for payload, timestamp in rows:
+        parsed = _parse_order_decision(payload, timestamp)
+        if parsed is not None:
+            latest[parsed.target_command_public_id] = parsed
+    return latest
+
+
+async def revoked_kept_order_decisions(
+    session: AsyncSession, episode_id: str
+) -> dict[str, StoredOrderDecision]:
+    """Return latest ``cancel`` decisions for orders previously marked ``keep`` in an episode.
+
+    Args:
+        session: Caller-owned session.
+        episode_id: Active or historical stop episode id.
+
+    Returns:
+        Newest ``cancel`` decision keyed by ``target_command_public_id`` for each
+        order that was kept earlier in ``episode_id`` and later cancelled.
+    """
+    rows = await session.execute(
+        select(Control.payload, Control.timestamp)
+        .where(
+            Control.client_public_id == episode_id,
+            Control.message_type == LIVE_HALT_ORDER_DECISION_TYPE,
+        )
+        .order_by(Control.id)
+    )
+    ever_kept: set[str] = set()
+    latest: dict[str, StoredOrderDecision] = {}
+    for payload, timestamp in rows:
+        parsed = _parse_order_decision(payload, timestamp)
+        if parsed is None:
+            continue
+        target_id = parsed.target_command_public_id
+        if parsed.decision == "keep":
+            ever_kept.add(target_id)
+        latest[target_id] = parsed
+    return {
+        target_id: decision
+        for target_id, decision in latest.items()
+        if target_id in ever_kept and decision.decision == "cancel"
+    }
+
+
+def _parse_order_decision(payload: str | None, timestamp: datetime) -> StoredOrderDecision | None:
+    """Decode one ``live-halt-order-decision`` control payload safely."""
+    try:
+        data = json.loads(payload or "")
+    except ValueError:
+        logger.warning("Ignoring malformed live-halt-order-decision payload")
+        return None
+    if not isinstance(data, dict):
+        return None
+    target_id = data.get("target_command_public_id")
+    client_id = data.get("client_order_id")
+    decision = data.get("decision")
+    reason = data.get("reason")
+    if (
+        not isinstance(target_id, str)
+        or not target_id
+        or not isinstance(client_id, str)
+        or decision not in ("keep", "cancel", "wait")
+        or not isinstance(reason, str)
+    ):
+        return None
+    raw_wait = data.get("wait_since")
+    wait_since: datetime | None = None
+    if raw_wait is not None:
+        if not isinstance(raw_wait, str):
+            return None
+        try:
+            wait_since = datetime.fromisoformat(raw_wait)
+        except ValueError:
+            return None
+        if wait_since.utcoffset() is None:
+            return None
+    return StoredOrderDecision(
+        target_command_public_id=target_id,
+        client_order_id=client_id,
+        decision=typing_cast(OrderKeepDecision, decision),
+        reason=reason,
+        wait_since=wait_since,
+        decided_at=timestamp,
+    )
