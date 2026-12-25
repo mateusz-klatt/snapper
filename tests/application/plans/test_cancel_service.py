@@ -28,6 +28,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 from sqlalchemy.exc import IntegrityError
 
+from snapper.application.plans import cancel_service
 from snapper.application.plans.cancel_service import PlanAlreadyTerminalError
 from snapper.application.plans.cancel_service import PlanCancelEmitError
 from snapper.application.plans.cancel_service import PlanCancelIdempotencyKeyMismatchError
@@ -37,6 +38,7 @@ from snapper.application.plans.cancel_service import PlanNotFoundError
 from snapper.application.plans.cancel_service import PlansCancelService
 from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.plans.cancel_service import _is_cancel_idempotency_key_unique_violation
+from snapper.application.plans.service import PlanExecutorService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -46,6 +48,7 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -2224,8 +2227,6 @@ class TestStrandedCancelRetry:
             caps enforcer); the live child inserts exactly one new cancel across
             all three replays; a raising lookup preserves re-emission.
         """
-        from snapper.application.plans.service import PlanExecutorService
-
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'ended_child.db'}")
         await repo.create_all()
         try:
@@ -2360,8 +2361,6 @@ class TestStrandedCancelRetry:
         When: Retrying cancellation with the same key and without a key.
         Then: Zero new cancel commands are persisted and status changes resolve cleanly.
         """
-        from snapper.application.plans import cancel_service
-
         repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'post_guard_end.db'}")
         await repo.create_all()
         try:
@@ -2481,8 +2480,6 @@ async def _seed_plan_with_failed_cancel(
     now: datetime,
 ) -> str:
     """Seed a cancel_requested protective plan with one failed cancel and optional venue end."""
-    from snapper.data.repository_types import VenueEventInsertRow
-
     child_cid, create_status, key, add_venue_end = spec
     shard_key = f"kraken:BTC-USD:live:{wallet_id[:8]}"
     _pid, plan_pid = await repo.insert_execution_plan(
