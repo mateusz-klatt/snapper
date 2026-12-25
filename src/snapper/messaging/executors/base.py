@@ -813,13 +813,15 @@ dropped, counted and logged: a later cumulative frame still carries its
 quantity, and a last-quantity-only frame is left to reconciliation.
 """
 
-_ORPHAN_UNANSWERED_SUBMIT_TTL_S = 120.0
+_ORPHAN_UNANSWERED_SUBMIT_TTL_S = 300.0
 """How long early frames are kept while a submit has no venue order id yet.
 
 Until the venue answers, or a lookup by client id finds the order, nothing says
-which order such a frame belongs to. A submit can take 30 s to fail and its
-lookups another 62 s. A fill dropped before that is booked from the order
-snapshot later, without its own exec id and without the venue's list of fees.
+which order such a frame belongs to. A submit can take 30 s to fail, its inline
+lookups another 62 s, and one or two reconciliation rounds (60 s each) may fail
+before adoption succeeds. Five minutes keeps early fills buffered across that
+window; a fill dropped before adoption is booked from the order snapshot later,
+without its own exec id and without the venue's list of fees.
 """
 
 _UNMATCHED_FILL_NOTICE_PAUSES_S = (0.0, 60.0, 300.0)
