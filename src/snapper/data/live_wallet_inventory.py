@@ -111,6 +111,33 @@ class WalletInventory:
         )
         return await self._decode_reservations(rows.all())
 
+    async def never_accepted_since(self, since: datetime) -> dict[str, WalletReservation]:
+        """Load reservations that closed because Kraken had no such order, and still has no report.
+
+        Kraken may show such an order late. An order that has filled or ended by
+        then is in no open set, so only a lookup by its client ID finds it.
+
+        Args:
+            since: Earliest close to include.
+
+        Returns:
+            Closed reservations without a terminal report, keyed by client order ID.
+        """
+        closed = await self.session.scalars(
+            select(LiveWalletReservationFact.client_id).where(
+                LiveWalletReservationFact.wallet_id == self.wallet_id,
+                LiveWalletReservationFact.fact == "closed",
+                LiveWalletReservationFact.recorded_at >= since,
+                LiveWalletReservationFact.detail["basis"].as_string() == "never_accepted",
+            )
+        )
+        reservations = await self.reservations_by_client(closed.all())
+        return {
+            client_id: item
+            for client_id, item in reservations.items()
+            if item.terminal is None and item.unusable_report_at is None
+        }
+
     async def _decode_reservations(
         self, rows: Sequence[LiveWalletReservation]
     ) -> dict[str, WalletReservation]:

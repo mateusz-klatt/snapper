@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
 from snapper.application.trade.order_resolution import OrderResolutionGuard
+from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.order_resolution_store import REJECTION_CONTRADICTED
@@ -134,6 +135,38 @@ async def _shown_after_the_release(
     assert await _reason(case, request) == REJECTION_CONTRADICTED
 
 
+async def _filled_after_the_release(
+    outage: _Outage, request: ExchangeOrderRequest, guard: OrderResolutionGuard
+) -> None:
+    """The order comes and fills between two readings, so only its client ID finds it.
+
+    Finding it discards the reading before it. The next buy is refused for that
+    at first, and by the guard after the following reading.
+    """
+    case = outage.case
+    await case.refresh_after(100)
+    await guard.sweep()
+    await case.refresh_after(100)
+    assert await case.facts(request.client_order_id) == {"started", "closed"}
+    assert guard.unresolved_orders() == []
+    case.venue.finish(case.venue.accept(case.venue.sent()), "0.2", record=False)
+
+    await case.refresh_after(100)
+
+    assert await case.facts(request.client_order_id) == {"started", "closed", "terminal"}
+    assert await case.venue_id(request.client_order_id) is not None
+    with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await case.command(case.request(0.1))
+    case.venue.calls.clear()
+    await case.refresh_after(10)
+    assert "ClosedOrders" not in case.venue.calls
+    with pytest.raises(CapsViolationError, match=REFUSAL_CODE):
+        await case.command(case.request(0.1))
+    await guard.sweep()
+    assert guard.unresolved_orders() == [request.client_order_id]
+    assert await _reason(case, request) == REJECTION_CONTRADICTED
+
+
 async def _shown_during_the_next_send(
     outage: _Outage, request: ExchangeOrderRequest, guard: OrderResolutionGuard
 ) -> None:
@@ -175,7 +208,13 @@ async def _assert_guard_follows_kraken(
     case.venue.create_order.assert_awaited_once()
 
 
-_OUTCOMES = [_never_accepted, _accepted, _shown_after_the_release, _shown_during_the_next_send]
+_OUTCOMES = [
+    _never_accepted,
+    _accepted,
+    _shown_after_the_release,
+    _filled_after_the_release,
+    _shown_during_the_next_send,
+]
 
 
 @pytest.mark.parametrize("outcome", _OUTCOMES)
@@ -190,6 +229,27 @@ async def test_guard_after_a_lost_answer_follows_kraken(
         Kraken shows the order later, and nothing is sent twice.
     """
     await _assert_guard_follows_kraken(wallet_case, monkeypatch, outcome)
+
+
+async def test_absent_order_is_looked_up_for_ten_minutes_only(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An order that Kraken never had costs a few extra reads, and then none.
+
+    Given: A lost answer whose order Kraken lists nowhere, so its reservation closed.
+    When: The wallet reads the account nine minutes later, and again after the window.
+    Then: Only the first of the two readings asks for the order.
+    """
+    _, request = await _lose_the_answer(wallet_case, monkeypatch)
+    await wallet_case.refresh_after(100)
+    wallet_case.venue.calls.clear()
+
+    await wallet_case.refresh_after(540)
+    assert wallet_case.venue.calls.count("ClosedOrders") == 1
+
+    await wallet_case.refresh_after(120)
+    assert wallet_case.venue.calls.count("ClosedOrders") == 1
+    assert await wallet_case.facts(request.client_order_id) == {"started", "closed"}
 
 
 @pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)

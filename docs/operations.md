@@ -1064,9 +1064,11 @@ minutes of the send. A longer `live_wallet_settlement_delay_seconds` adds to
 that, and so does every failed account read. A warning after two minutes that the
 order `has been unresolved` is normal for such an order. If Kraken
 lists the order as open after all, the guard closes again with that account
-reading and stays closed until an owner reset. An order that shows up late but
-fills or ends before the next reading isn't noticed that way, because a closed
-reservation is not looked up again. Conflicting wallet activity requires review.
+reading and stays closed until an owner reset. An order that shows up late may
+also have filled or ended before the next reading. For ten minutes after the
+`never_accepted` close, every account reading therefore asks Kraken for the order
+once more by its client order ID. If Kraken reports it, the guard closes again in
+the same way. Conflicting wallet activity requires review.
 The absence of venue events is sufficient only for a
 proven pre-dispatch expiry or cancellation, or a recorded pre-send refusal.
 A wallet `started` marker rules out this absence proof even if the command
