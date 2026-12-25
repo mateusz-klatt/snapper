@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
@@ -36,7 +37,10 @@ from snapper.data.repository_types import VenueEventRow
 
 PROTECTIVE_PLAN_TYPES = frozenset({"bracket", "trailing_stop"})
 PROTECTIVE_DISPATCH_EXPIRED = "protective_dispatch_expired"
-_PROTECTIVE_RETRY_CODES = LIVE_HALT_RETRYABLE_CODES | {PROTECTIVE_DISPATCH_EXPIRED}
+_PROTECTIVE_RETRY_CODES = LIVE_HALT_RETRYABLE_CODES | {
+    PROTECTIVE_DISPATCH_EXPIRED,
+    LIVE_CAPS_ROW_REQUIRED,
+}
 _OUTBOX_EXPIRY_PREFIX = "expired by outbox dispatch TTL"
 _AWAITING_FIRST_SEND = frozenset(
     {
