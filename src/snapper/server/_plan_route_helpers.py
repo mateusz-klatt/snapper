@@ -1,6 +1,7 @@
 """Shared helpers for execution-plan REST routes."""
 
 import datetime as dt
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -22,7 +23,10 @@ from snapper.application.plans.service import PlanExecutorService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.candle_price import candle_mark
+from snapper.core.candle_price import mark_is_stale
 from snapper.core.json_types import JsonObject
+from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.repository import Repository
@@ -169,6 +173,61 @@ def resolve_average_price(
     if average_value <= 0:
         return None
     return average_value
+
+
+def _fresh_position_mark(position: PositionRow | None) -> float | None:
+    """Return the position's fresh positive finite ``mark_price``, or ``None``."""
+    if position is None or position.get("mark_stale", False):
+        return None
+    mark = position.get("mark_price")
+    if isinstance(mark, bool) or not isinstance(mark, (int, float)):
+        return None
+    value = float(mark)
+    return value if is_positive_finite(value) else None
+
+
+def _fresh_candle_close(candle: object, now: datetime) -> float | None:
+    """Extract a fresh positive finite close price from a 1m candle projection."""
+    if not isinstance(candle, Mapping):
+        return None
+    close = candle.get("close")
+    open_at = candle.get("open_at")
+    if isinstance(close, bool) or not isinstance(close, (int, float)):
+        return None
+    if not isinstance(open_at, datetime):
+        return None
+    parsed = candle_mark(float(close), open_at, now)
+    if parsed is None or mark_is_stale(parsed[1], now):
+        return None
+    return parsed[0]
+
+
+async def resolve_current_price(
+    *,
+    positions: list[PositionRow],
+    cycle: PositionCycleRow,
+    repo: Repository,
+    now: datetime,
+) -> float | None:
+    """Return a fresh current market price for ``cycle``, if available.
+
+    Prefers the matched position's fresh ``mark_price`` and falls back to the
+    latest active 1m candle for ``cycle["instrument_public_id"]``.
+
+    Args:
+        positions: Open positions visible to the wallet at the route timestamp.
+        cycle: Open position cycle being protected.
+        repo: Repository supplying latest active 1m candle prices.
+        now: Route evaluation timestamp (UTC-aware).
+
+    Returns:
+        A fresh positive finite market price, or ``None`` when unavailable.
+    """
+    mark = _fresh_position_mark(find_matching_position(positions, cycle))
+    if mark is not None:
+        return mark
+    candle = await repo.get_active_latest_1m_candle_price(cycle["instrument_public_id"])
+    return _fresh_candle_close(candle, now)
 
 
 def resolve_plan_position(

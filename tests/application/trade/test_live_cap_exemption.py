@@ -36,11 +36,15 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.auth.domain.roles import UserRole
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import AiDelegate
 from snapper.data.models import Control
+from snapper.data.models import User
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -532,3 +536,116 @@ async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
             == "exit"
         )
     assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (UserRole.AI_DELEGATE.value, True, False, False, False),
+        (UserRole.AI_DELEGATE.value, False, False, False, False),
+        (UserRole.AI_DELEGATE.value, True, True, False, False),
+        (UserRole.OPERATOR.value, True, False, True, False),
+        (UserRole.OPERATOR.value, True, False, False, True),
+    ],
+    ids=[
+        "active-delegate",
+        "deactivated-delegate",
+        "delegate-by-username",
+        "delegate-table-row",
+        "human-operator",
+    ],
+)
+async def test_ai_delegate_protective_close_never_bypasses_creator_limits(
+    halt_repo: SQLAlchemyRepository,
+    case: tuple[str, bool, bool, bool, bool],
+) -> None:
+    """AI delegates cannot use a protective stop to exceed their own user limits.
+
+    Given: A held unit, ``live_cap_reduction_exemption_enabled=true``, a creator
+        with ``max_order_quantity_per_instrument=0.1``, and a User / AiDelegate
+        record describing either an AI delegate or a human operator.
+    When: A protective close of 1.0 unit is evaluated by ``TradingCapsEnforcer``.
+    Then: Only the human operator receives the reduction exemption; every AI
+        delegate variant keeps ``max_order_quantity_per_instrument`` with zero
+        exemption audit rows.
+    """
+    role, is_active, use_username, add_delegate_row, exempted = case
+    now = datetime.now(UTC)
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    user_pid = "00000000-0000-7000-8000-000000000901"
+    username = "delegate-user"
+    async with halt_repo.session() as session:
+        session.add(
+            User(
+                public_id=user_pid,
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username=username,
+                email=None,
+                password_hash="not-used",
+                role=role,
+                is_active=is_active,
+                created_at=now,
+            )
+        )
+        if add_delegate_row:
+            session.add(
+                AiDelegate(
+                    public_id="00000000-0000-7000-8000-000000000902",
+                    user_public_id=user_pid,
+                    active_reviews_count=0,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+        await session.commit()
+
+    order = replace(_CLOSE, user_public_id=username if use_username else user_pid)
+    pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
+    enforcer = TradingCapsEnforcer(halt_repo, pricing)
+    limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
+    with (
+        patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
+        patch.object(caps_enforcer, "require_live_submit_caps"),
+        patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
+    ):
+        if exempted:
+            async with enforcer.guard(order) as guard:
+                assert guard.submitted_notional_usd == 99.5
+            assert len(await _audits(halt_repo)) == 1
+            return
+        with pytest.raises(CapsViolationError) as caught:
+            async with enforcer.guard(order):
+                pytest.fail("AI delegate protective close must not bypass user caps")
+    assert caught.value.cap_type == "max_order_quantity_per_instrument"
+    assert await _audits(halt_repo) == []
+
+
+async def test_delegate_role_lookup_failure_stays_retryable_without_exempting(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """An unreadable delegate check fails closed as retryable without writing an audit.
+
+    Given: A live protective close refused by user limits when the session for
+        checking whether the creator is an AI delegate raises ``OSError``.
+    When: ``TradingCapsEnforcer.guard`` evaluates the protective close.
+    Then: Admission raises ``live_cap_reduction_unproven`` (retryable) with zero
+        exemption audits written.
+    """
+    pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
+    enforcer = TradingCapsEnforcer(halt_repo, pricing)
+    limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
+    with (
+        patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
+        patch.object(caps_enforcer, "_is_ai_delegate_user", AsyncMock(side_effect=OSError("down"))),
+        patch.object(caps_enforcer, "require_live_submit_caps"),
+        patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
+        pytest.raises(CapsViolationError) as caught,
+    ):
+        async with enforcer.guard(_CLOSE):
+            pytest.fail("Unreadable delegate role check must not grant an exemption")
+    assert caught.value.cap_type == LIVE_CAP_REDUCTION_UNPROVEN
+    assert await _audits(halt_repo) == []
