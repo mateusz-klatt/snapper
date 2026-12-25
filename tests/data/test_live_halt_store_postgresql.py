@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from sqlalchemy.exc import ArgumentError
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.data.live_halt_store import SiblingScope
 from snapper.data.live_halt_store import committed_same_side_quantity
+from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentSpec
 from snapper.data.models import LiveWalletReservation
@@ -224,3 +226,51 @@ async def test_postgres_sibling_scan_reads_the_partial_index(
         details = " ".join(str(row[0]) for row in plan)
     assert claim == Decimal("0.5")
     assert index_name in details
+
+
+async def test_postgres_bounded_contradiction_scan_keeps_an_old_order_with_a_new_fill(
+    postgres_repo: SQLAlchemyRepository,
+) -> None:
+    """Run the pager's bounded scan on the database that production uses.
+
+    Given: Two orders that closed 30 days ago with a fill that contradicts Kraken's report.
+    When: The fill of one of them arrived yesterday and the scan looks back seven days.
+    Then: Only that order is found, and a scan without a bound finds both.
+    """
+    now = datetime.now(UTC)
+    long_ago = now - timedelta(days=30)
+    terms = WalletOrderTerms(HALT_MARKET, "sell", "limit", Decimal("0.6"), Decimal(100), None)
+    fills = {"old-fill": long_ago, "new-fill": now - timedelta(days=1)}
+    async with postgres_repo.session() as session:
+        for client_id, received_at in fills.items():
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=HALT_WALLET,
+                    client_id=client_id,
+                    intent=terms.document(),
+                    upper_eur="60",
+                )
+            )
+            await session.flush()
+            for fact, detail in (
+                ("terminal", {"filled": "0"}),
+                ("closed", {"basis": "snapshot"}),
+            ):
+                session.add(
+                    LiveWalletReservationFact(
+                        wallet_id=HALT_WALLET,
+                        client_id=client_id,
+                        fact=fact,
+                        recorded_at=long_ago,
+                        detail=detail,
+                    )
+                )
+            fill = halt_event(client_id, side="sell", size=0.2)
+            fill.received_at = received_at
+            session.add(fill)
+        await session.commit()
+    async with postgres_repo.session() as session:
+        bounded = await contradicted_orders(session, since=now - timedelta(days=7))
+        unbounded = await contradicted_orders(session)
+    assert [order.client_order_id for order in bounded] == ["new-fill"]
+    assert {order.client_order_id for order in unbounded} == set(fills)
