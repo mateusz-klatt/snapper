@@ -1,10 +1,14 @@
 """Every MCP tool reads the text ``null`` in an optional argument as a real null."""
 
+from typing import Annotated
 from unittest.mock import AsyncMock
 
 import pytest
+from mcp.server import MCPServer
+from pydantic import Field
 
 from snapper.core.json_types import JsonValue
+from snapper.mcp._tool_arguments import ToolMetadata
 from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_tools import _ORDER_ROW_FIXTURE
 from tests.mcp.test_tools import _POSITION_ROW_FIXTURE
@@ -88,3 +92,62 @@ async def test_text_null_never_hides_anything(tool: str) -> None:
     if tool == "list_orders":
         with_text, without = repo.get_orders.await_args_list
         assert with_text.kwargs | {"as_of": None} == without.kwargs | {"as_of": None}
+
+
+type _OptionalFilter = str | None
+type _RequiredFilter = str
+
+
+def test_annotated_and_aliased_optional_arguments_parse_text_null() -> None:
+    """Annotated and PEP 695 type-aliased optional parameters convert ``"null"`` to ``None``.
+
+    Given: An MCP tool using ``Annotated[_OptionalFilter, Field(...)]``, bare ``_OptionalFilter``,
+        non-nullable ``_RequiredFilter``, ``str | int`` non-nullable union,
+        and a model preserving an ``Annotated[str | None, "doc"]`` field annotation,
+    When: ``pre_parse_json`` receives whitespace-padded ``"null"``,
+    Then: Nullable ``Annotated`` and ``TypeAliasType`` parameters become ``None``, while
+        non-nullable text parameters retain the raw string.
+    """
+    server = MCPServer("annotated-null-test")
+
+    @server.tool()
+    def sample_tool(
+        annotated_optional: Annotated[_OptionalFilter, Field(description="nullable")] = None,
+        union_of_annotated: Annotated[str, Field(description="inner")] | None = None,
+        aliased_optional: _OptionalFilter = None,
+        aliased_required: _RequiredFilter = "all",
+        non_null_union: str | int = "all",
+    ) -> dict[str, str | int | None]:
+        return {
+            "annotated_optional": annotated_optional,
+            "union_of_annotated": union_of_annotated,
+            "aliased_optional": aliased_optional,
+            "aliased_required": aliased_required,
+            "non_null_union": non_null_union,
+        }
+
+    tool = server._tool_manager.get_tool("sample_tool")
+    assert tool is not None
+    metadata = tool.fn_metadata
+    wrapped = ToolMetadata(
+        arg_model=metadata.arg_model,
+        output_schema=metadata.output_schema,
+        output_model=metadata.output_model,
+        wrap_output=metadata.wrap_output,
+    )
+    parsed = wrapped.pre_parse_json(
+        {
+            "annotated_optional": _NULL_TEXT,
+            "union_of_annotated": _NULL_TEXT,
+            "aliased_optional": _NULL_TEXT,
+            "aliased_required": _NULL_TEXT,
+            "non_null_union": _NULL_TEXT,
+        }
+    )
+    assert parsed == {
+        "annotated_optional": None,
+        "union_of_annotated": None,
+        "aliased_optional": None,
+        "aliased_required": _NULL_TEXT,
+        "non_null_union": _NULL_TEXT,
+    }
