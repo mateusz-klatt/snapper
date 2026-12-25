@@ -169,6 +169,7 @@ async def test_preview_shows_the_market_price_and_the_fee(
         "exchange": "kraken",
         "observed_at": "2026-12-25T08:00:00+00:00",
     }
+    assert details["market_price_missing"] is False
     assert details["estimated_fee"] == {
         "amount": pytest.approx(amount),
         "currency": "USD",
@@ -182,7 +183,7 @@ async def test_a_market_order_without_a_price_has_no_fee(repo: AsyncMock) -> Non
 
     Given: A market without a current price, and no limit that needs one.
     When: A market order is previewed.
-    Then: It would be accepted, and its value, price and fee are unknown.
+    Then: Its value, price and fee are unknown, and the answer says that it wouldn't fill.
     """
     order = {**_ORDER, "order_type": "market", "price": None}
     failure = PriceUnavailableError("price_stale", "source-inst-1")
@@ -194,6 +195,8 @@ async def test_a_market_order_without_a_price_has_no_fee(repo: AsyncMock) -> Non
     assert details["value_usd"] is None
     assert details["reference_price"] is None
     assert details["estimated_fee"] is None
+    assert details["market_price_missing"] is True
+    assert "cancelled without a fill" in str(answer["message"])
 
 
 async def test_no_fee_and_an_unknown_fee_look_different(

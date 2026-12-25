@@ -2345,14 +2345,18 @@ def _preview_result(
             "limit": outcome.limit,
             "detail": outcome.detail,
         }
+    message = "This order would be accepted now. Nothing was sent, stored or reserved."
+    if refused:
+        message = "A limit would refuse this order. Nothing was sent or stored."
+    elif costs["market_price_missing"]:
+        message = (
+            "This order would be accepted now, but then cancelled without a fill, because "
+            "there is no current market price. Nothing was sent, stored or reserved."
+        )
     return to_call_tool_result(
         success=True,
         error_code=None,
-        message=(
-            "A limit would refuse this order. Nothing was sent or stored."
-            if refused
-            else "This order would be accepted now. Nothing was sent, stored or reserved."
-        ),
+        message=message,
         details=sanitize_output(
             {
                 "would_be_accepted": not refused,
@@ -2469,8 +2473,9 @@ def _register_order_preview_tool(
             ``value_usd`` (``null`` when there is no price), ``reference_price``
             (the market price with its currency, venue and time),
             ``estimated_fee`` (amount, currency, rate and the price it is based
-            on), ``ignored_flags`` and ``checked_at``. The real fill price and fee
-            can differ. An order that fails before the limits, for example
+            on), ``market_price_missing`` (when true, the order would be accepted and
+            then cancelled without a fill), ``ignored_flags`` and ``checked_at``.
+            The real fill price and fee can differ. An order that fails before the limits, for example
             for an unknown instrument, returns an error with the code of a real
             order. An unknown wallet and one that this login may not see both
             return ``wallet_not_found``.

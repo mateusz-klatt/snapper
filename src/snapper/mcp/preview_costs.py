@@ -53,7 +53,10 @@ async def preview_costs(
         instrument: Native symbol of the order.
 
     Returns:
-        ``reference_price`` and ``estimated_fee``. Each is None when it is unknown.
+        ``reference_price`` and ``estimated_fee``, each None when it is unknown, and
+        ``market_price_missing``. That is true for an order without a price of its
+        own when the market has none either. The paper exchange accepts such an
+        order and then cancels it without a fill.
     """
     reference = await enforcer.reference_price(submission)
     price = submission.price
@@ -62,4 +65,8 @@ async def preview_costs(
     fee = None
     if price is not None and submission.quantity is not None:
         fee = await _estimated_fee(repo, instrument, float(submission.quantity), float(price))
-    return {"reference_price": _described(reference), "estimated_fee": fee}
+    return {
+        "reference_price": _described(reference),
+        "estimated_fee": fee,
+        "market_price_missing": price is None,
+    }
