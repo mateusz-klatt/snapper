@@ -23,9 +23,11 @@ from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy import tuple_
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
+from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
@@ -515,28 +517,37 @@ class ContradictedOrder:
 
 
 async def contradicted_orders(
-    session: AsyncSession, *, wallet_id: str | None = None
+    session: AsyncSession,
+    *,
+    wallet_id: str | None = None,
+    since: datetime | None = None,
 ) -> list[ContradictedOrder]:
     """Find contradictory execution evidence even after the reservation closed.
 
-    The pager reads every wallet. Both paging and admission honor explicit
-    account-lost overrides.
+    The pager reads every wallet within its paging horizon. Both paging and
+    admission honor explicit account-lost overrides.
 
     Args:
         session: Caller-owned session.
         wallet_id: Wallet to scan, or None to scan every wallet.
+        since: Optional lower bound for already-closed reservations without
+            newer venue events. Unclosed reservations are always included.
 
     Returns:
         One contradiction per affected wallet and client order.
     """
-    return await _contradicted_orders(session, wallet_id, {})
+    return await _contradicted_orders(session, wallet_id, {}, since=since)
 
 
 async def _contradicted_orders(
-    session: AsyncSession, wallet_id: str | None, confirmed_releases: dict[str, set[str]]
+    session: AsyncSession,
+    wallet_id: str | None,
+    confirmed_releases: dict[str, set[str]],
+    *,
+    since: datetime | None = None,
 ) -> list[ContradictedOrder]:
     """Scan contradictions and resolve incomplete reports using wallet confirmations."""
-    rows = await _terminal_reports(session, wallet_id)
+    rows = await _terminal_reports(session, wallet_id, since=since)
     clients_by_wallet: dict[str, set[str]] = defaultdict(set)
     for fact, _, _ in rows:
         clients_by_wallet[fact.wallet_id].add(fact.client_id)
@@ -599,8 +610,29 @@ def _fill_evidence_disagrees(
     return ended_evidence(WalletTerminal(reported_at, comparison), execution) == "disagrees"
 
 
+def _recent_contradiction_events(since: datetime, wallet_id: str | None) -> Select[str, str | None]:
+    """Select Kraken live fill/terminal order keys received at or after ``since``."""
+    recent = select(
+        cast(VenueEvent.wallet_public_id, String),
+        VenueEvent.client_order_id,
+    ).where(
+        VenueEvent.exchange == ExchangeEnum.KRAKEN.value,
+        VenueEvent.mode == "live",
+        VenueEvent.event_type.in_((_FILL_EVENT, _TERMINAL_EVENT)),
+        VenueEvent.received_at >= since,
+        VenueEvent.client_order_id.is_not(None),
+        where_current_revision(VenueEvent.known_to),
+    )
+    if wallet_id is not None:
+        recent = recent.where(VenueEvent.wallet_public_id == wallet_id)
+    return recent
+
+
 async def _terminal_reports(
-    session: AsyncSession, wallet_id: str | None
+    session: AsyncSession,
+    wallet_id: str | None,
+    *,
+    since: datetime | None = None,
 ) -> list[tuple[LiveWalletReservationFact, str | None, bool]]:
     """Read selected terminal reports and whether an operator closed each reservation."""
     fact = LiveWalletReservationFact
@@ -657,6 +689,25 @@ async def _terminal_reports(
     )
     if wallet_id is not None:
         query = query.where(fact.wallet_id == wallet_id)
+    if since is not None:
+        any_closed = aliased(fact)
+        query = query.outerjoin(
+            any_closed,
+            and_(
+                any_closed.wallet_id == fact.wallet_id,
+                any_closed.client_id == fact.client_id,
+                any_closed.fact == "closed",
+            ),
+        ).where(
+            or_(
+                fact.recorded_at >= since,
+                any_closed.client_id.is_(None),
+                any_closed.recorded_at >= since,
+                tuple_(fact.wallet_id, fact.client_id).in_(
+                    _recent_contradiction_events(since, wallet_id)
+                ),
+            )
+        )
     return [
         (fact, sent, operator_closed)
         for fact, sent, operator_closed in await session.execute(query)
