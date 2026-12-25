@@ -1,6 +1,7 @@
 """Page the owner for every live halt latch, whatever wrote it."""
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
@@ -25,6 +26,7 @@ from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
+from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -192,7 +194,11 @@ async def test_protection_page_waits_for_details_and_survives_restart(
         detail_timeout_seconds: float,
     ) -> HaltProtection:
         assert active
-        assert detail_timeout_seconds == live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+        assert (
+            live_halt_protection._DETAILS_TIMEOUT_SECONDS
+            < detail_timeout_seconds
+            <= live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
+        )
         assert len(emitted) >= 3
         return details
 
@@ -359,6 +365,118 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
         assert payload["protective_cancels_state"] == "known"
         assert "BTC-USD long 1.5" in row["body"]
         assert "remain unknown" not in row["body"]
+
+
+async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bound one scan pass to a single budget even across multiple hanging episodes.
+
+    Given: Two released episodes and one active episode whose detail queries all
+        hang indefinitely, with the pass budget narrowed to 0.25 s for speed.
+    When: ``LiveHaltPagingScanner.run_once`` executes one pass.
+    Then: The active episode runs first with concurrent detail reads, remaining
+        episodes skip once the pass budget expires, and total pass duration stays
+        near one budget instead of multiplying per query and per episode.
+    """
+    now = datetime.now(UTC)
+    episodes = [
+        LatchedEpisode(
+            "ep-rel-1", "drawdown", "system", "drawdown", now - timedelta(hours=3), False
+        ),
+        LatchedEpisode(
+            "ep-rel-2", "drawdown", "system", "drawdown", now - timedelta(hours=2), False
+        ),
+        LatchedEpisode(
+            "ep-active", "drawdown", "system", "drawdown", now - timedelta(minutes=1), True
+        ),
+    ]
+    seen_episodes: list[str] = []
+
+    async def hang_venue(_session: object, episode_id: str) -> object:
+        seen_episodes.append(episode_id)
+        await asyncio.Event().wait()
+        return None
+
+    async def hang_commands(_session: object, _episode_id: str, _latched_at: datetime) -> object:
+        await asyncio.Event().wait()
+        return None
+
+    async def hang_positions(_session: object) -> object:
+        await asyncio.Event().wait()
+        return None
+
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(live_halt_paging, "latched_episodes", AsyncMock(return_value=episodes))
+    monkeypatch.setattr(live_halt_protection, "_venue_cancels", hang_venue)
+    monkeypatch.setattr(live_halt_protection, "_command_cancels", hang_commands)
+    monkeypatch.setattr(live_halt_protection, "_open_positions", hang_positions)
+
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    started = time.monotonic()
+    await scanner.run_once(now)
+    elapsed = time.monotonic() - started
+
+    assert seen_episodes == ["ep-active"]
+    assert elapsed < 0.75
+    assert emit.await_count == 6
+
+
+async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_error(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Skip protection detail reads once every recipient already received the page.
+
+    Given: One latched episode where every recipient already has the persisted
+        ``.protection`` dedup row, and then a transient dedup-check error.
+    When: ``LiveHaltPagingScanner.run_once`` executes.
+    Then: ``read_halt_protection`` is not called when all recipients already have
+        the page, and is called when ``check_dedup_since`` raises.
+    """
+    episode = await _latch(halt_repo)
+    now = datetime.now(UTC)
+    recipients = {"user-a": "operator-a", "user-b": None}
+
+    for user, operator in recipients.items():
+        await halt_repo.insert_alert_event_if_dedup_absent(
+            AlertEventInsertRow(
+                user_public_id=user,
+                operator_public_id=operator,
+                wallet_public_id=None,
+                alert_type=live_halt_paging.LIVE_HALT_ALERT_TYPE,
+                priority="high",
+                is_safety_critical=True,
+                title="Live halt protection update",
+                body="done",
+                payload={"episode_id": episode},
+                dedup_key=f"live_halt.{episode}.protection",
+                thread_key=f"snapper.live_halt.{episode}",
+                source_topic=None,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=now,
+            )
+        )
+
+    read_mock = AsyncMock(return_value=HaltProtection("pending"))
+    monkeypatch.setattr(live_halt_paging, "read_halt_protection", read_mock)
+    monkeypatch.setattr(
+        live_halt_paging, "resolve_live_halt_recipients", AsyncMock(return_value=recipients)
+    )
+    emit = AsyncMock()
+    scanner = LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=emit, interval_seconds=0)
+
+    await scanner.run_once(now + timedelta(seconds=10))
+    read_mock.assert_not_awaited()
+
+    monkeypatch.setattr(
+        live_halt_paging,
+        "check_dedup_since",
+        AsyncMock(side_effect=RuntimeError("dedup lookup failed")),
+    )
+    await scanner.run_once(now + timedelta(seconds=20))
+    read_mock.assert_awaited_once()
 
 
 async def test_failed_page_is_isolated_and_retried(

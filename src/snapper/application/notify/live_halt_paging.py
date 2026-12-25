@@ -8,6 +8,7 @@ the next scan tries again.
 
 import asyncio
 import contextlib
+import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import asdict
@@ -39,7 +40,7 @@ LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
-"""Per-query detail budget for background protection paging."""
+"""Total monotonic time budget for all protection-detail reads in one scan pass."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode is history and no longer worth a page."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -330,8 +331,11 @@ class LiveHaltPagingScanner:
                 )
         await self._page_contradicted(reference)
         if recipients:
-            for episode in episodes:
-                await self._page_protection(episode, recipients, reference)
+            budget_deadline = time.monotonic() + _PROTECTION_DETAIL_TIMEOUT_SECONDS
+            for episode in sorted(episodes, key=lambda ep: not ep.active):
+                await self._page_protection(
+                    episode, recipients, reference, budget_deadline=budget_deadline
+                )
 
     async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
@@ -356,17 +360,46 @@ class LiveHaltPagingScanner:
         """List the users who may reset the latch and therefore see every wallet."""
         return set(await self._repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
 
+    async def _protection_page_needed(
+        self, episode: LatchedEpisode, recipients: dict[str, str | None]
+    ) -> bool:
+        """Return True when at least one recipient still lacks this episode's protection page."""
+        dedup_key = _dedup_key(episode, follow_up=True)
+        for user in sorted(recipients):
+            try:
+                already_sent = await check_dedup_since(
+                    repo=self._repo,
+                    user_public_id=user,
+                    dedup_key=dedup_key,
+                    since=episode.latched_at,
+                )
+            except Exception:
+                return True
+            if not already_sent:
+                return True
+        return False
+
     async def _page_protection(
-        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
+        self,
+        episode: LatchedEpisode,
+        recipients: dict[str, str | None],
+        now: datetime,
+        *,
+        budget_deadline: float,
     ) -> None:
         """Send at most one detail page once the protective cancels settle."""
+        if not await self._protection_page_needed(episode, recipients):
+            return
+        remaining = budget_deadline - time.monotonic()
+        if remaining <= 0.0:
+            return
         async with self._repo.session() as session:
             protection = await read_halt_protection(
                 session,
                 episode.episode_id,
                 episode.latched_at,
                 active=episode.active,
-                detail_timeout_seconds=_PROTECTION_DETAIL_TIMEOUT_SECONDS,
+                detail_timeout_seconds=remaining,
             )
         incomplete = protection.protective_cancels_state != "known"
         if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:

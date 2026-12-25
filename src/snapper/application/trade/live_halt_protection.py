@@ -129,21 +129,25 @@ async def read_halt_protection(
     Returns:
         Confirmed protective cancels and available live position projections.
     """
-    venue = await _detail(
+    venue_coro = _detail(
         session,
         partial(_venue_cancels, episode_id=episode_id),
         timeout_seconds=detail_timeout_seconds,
     )
-    commands = await _detail(
+    commands_coro = _detail(
         session,
         partial(_command_cancels, episode_id=episode_id, latched_at=latched_at),
         timeout_seconds=detail_timeout_seconds,
     )
-    positions = (
-        await _detail(session, _open_positions, timeout_seconds=detail_timeout_seconds)
-        if active
-        else None
-    )
+    if active:
+        venue, commands, positions = await asyncio.gather(
+            venue_coro,
+            commands_coro,
+            _detail(session, _open_positions, timeout_seconds=detail_timeout_seconds),
+        )
+    else:
+        venue, commands = await asyncio.gather(venue_coro, commands_coro)
+        positions = None
     confirmed = {}
     if venue is not None:
         confirmed.update(venue.confirmed)
