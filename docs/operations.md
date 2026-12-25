@@ -772,6 +772,23 @@ A PARKED UNKNOWN order is retried by the 60s reconciliation loop
 (fresh venue-verification round each cycle); if it stays unresolved
 across cycles, check the venue's open and closed orders for the client
 id from the alert before taking any manual action.
+
+**"Order needs a manual check":** the venue has the order, but Snapper's own
+`orders` row contradicts it. The row names another venue order, or it has already
+ended while the order is open. Snapper then doesn't adopt the order: it books no
+fills for it, and the guards of its instrument can stay closed. It asks again every
+60 seconds and alerts once per process. The log has a CRITICAL line with the row ID,
+starting with `Recon: refusing`.
+
+1. The wallet owner looks the order up at the exchange and cancels it there if it
+   isn't wanted. Snapper can't cancel an order that it hasn't adopted.
+2. An operator compares the row with the venue order and its fills, and has the row
+   repaired. Never change the row in place: `orders` keeps every version.
+3. The next reconciliation cycle then adopts the order by itself.
+
+If the row can't be read at all, nothing is refused. The adoption waits for the
+next cycle, because the row can have fills that would be booked twice.
+
 The same 60s loop also heals fill gaps: when the venue reports more
 filled quantity than the executor has recorded, it emits a corrective
 fill, pricing market orders that lack a snapshot price from the VWAP

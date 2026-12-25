@@ -9,6 +9,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.types import ORDER_STATUS_REASON_ROW_CONFLICT
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import OrderEventEnum
 from snapper.data.repository import Repository
@@ -96,6 +97,8 @@ class OrderUnknownRule(AlertRule):
                 or data.reason == ORDER_STATUS_REASON_VENUE_LOOKUP
             ):
                 return None
+            if data.reason == ORDER_STATUS_REASON_ROW_CONFLICT:
+                return self._row_conflict_content(data)
             reason_text = data.reason or data.error or "ambiguous venue response"
             body_args: list[JsonValue] = [
                 data.side.upper(),
@@ -142,6 +145,26 @@ class OrderUnknownRule(AlertRule):
                 "exchange_order_id": data.exchange_order_id,
                 "reason": data.reason,
                 "error": None,
+                "body_suppressed": False,
+            },
+        )
+
+    def _row_conflict_content(self, data: OrderData) -> _UnknownAlertContent:
+        """Say that the exchange has an order that contradicts our own record."""
+        return _UnknownAlertContent(
+            dedup_key=f"order_unknown.{data.client_order_id}",
+            thread_key=f"{self.thread_key_prefix}.{data.client_order_id}",
+            title="Order needs a manual check",
+            body=(
+                f"{data.side.upper()} {data.size} {data.instrument}: {data.exchange} has this "
+                f"order, but Snapper's own record contradicts it, so Snapper doesn't manage "
+                f"it. Check the order at the exchange."
+            ),
+            payload={
+                "deep_link_path": f"/orders/{data.client_order_id}",
+                "client_order_id": data.client_order_id,
+                "reason": data.reason,
+                "error": data.error,
                 "body_suppressed": False,
             },
         )
