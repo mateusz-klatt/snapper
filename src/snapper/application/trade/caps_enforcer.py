@@ -72,9 +72,9 @@ from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiDelegate
 from snapper.data.models import User
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository_types import UserTradingCapsRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -258,7 +258,7 @@ async def _is_ai_delegate_user(repository: Repository, user_public_id: str) -> b
                 .where(
                     or_(User.public_id == user_public_id, User.username == user_public_id),
                     User.role.in_(_AI_DELEGATE_ROLES),
-                    User.known_to == KNOWN_TO_MAX,
+                    where_current_revision(User.known_to),
                 )
                 .limit(1)
             )
