@@ -532,7 +532,8 @@ to `caps_enforcer_getter` at registration.
     After a lost answer, repeat the call with the same `idempotency_key` and
     the same arguments. You get the stored proposal, not a second one.
     They need an OAuth login with the scope `snapper.propose`. **No client can
-    get this scope yet,** because the owner can't confirm a proposal yet.
+    get this scope yet.** The owner confirms or rejects each proposal in the
+    web app, on the page of the orders.
 
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
