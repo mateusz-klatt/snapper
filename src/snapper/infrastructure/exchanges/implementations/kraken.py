@@ -4659,8 +4659,9 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         When ``_raw_ticker_capture`` is set (by
         :meth:`collect_raw_ticker_symbols`), every wire symbol in the
-        batch is recorded into the capture dict and the parse pipeline
-        is SKIPPED. Skipping parse during capture avoids two side
+        batch is recorded into the capture dict and both the parse
+        pipeline and subscription-health ``mark_data_seen`` updates are
+        SKIPPED. Skipping parse during capture avoids two side
         effects that are inappropriate when the client is being driven
         by the symbol updater (the only intended caller of
         ``collect_raw_ticker_symbols``):

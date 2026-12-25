@@ -1813,7 +1813,7 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         req: SubscriptionRequest,
         subscribed_client: SpotWSClient | None,
     ) -> None:
-        """Remove a closed reader's subscription and unsubscribe on its active socket.
+        """Remove a closed reader's subscription and unsubscribe unreferenced symbols.
 
         Args:
             req: Subscription cache entry created when the reader opened.
@@ -1823,9 +1823,18 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             del self._subscription_cache[req.key()]
         if subscribed_client is None or self._ws_client is not subscribed_client:
             return
+        still_needed = {
+            symbol
+            for cached in self._subscription_cache.values()
+            if cached.channel == req.channel
+            for symbol in cached.symbols
+        }
+        to_unsubscribe = [symbol for symbol in req.symbols if symbol not in still_needed]
+        if not to_unsubscribe:
+            return
         cleanup_params: dict[str, JsonValue] = {
             "channel": req.channel,
-            "symbol": cast(list[JsonValue], list(req.symbols)),
+            "symbol": cast(list[JsonValue], to_unsubscribe),
             "asset_class": "futures_contract",
         }
         try:

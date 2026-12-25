@@ -4575,6 +4575,74 @@ class TestSubscribeTicks:
         assert client._subscription_cache[cache_key] is replacement_req
 
     @pytest.mark.asyncio
+    async def test_subscribe_ticks_late_close_preserves_same_socket_successor_and_overlap(
+        self, client: KrakenEquitiesExchangeClient
+    ) -> None:
+        """Late close on the same socket never unsubscribes symbols still held by another reader.
+
+        Given: Reader A opens with ["CLM6-NYMEX"], Reader B replaces it with ["CLM6-NYMEX"],
+            and Reader C opens with ["CLM6-NYMEX", "MESM6-CME"] on the same socket,
+        When: Reader A closes and then Reader C closes while Reader B stays open,
+        Then: Closing A sends no unsubscribe and keeps B's cache entry, and closing C
+            unsubscribes only ["MESM6-CME"].
+        """
+        mock_ws = AsyncMock()
+        client._ws_client = mock_ws
+        client._ensure_ws_connected = AsyncMock()
+        for _ in range(3):
+            client._tick_queue.put_nowait(
+                TickerUpdate(
+                    symbol="CLM6-NYMEX",
+                    bid=90.10,
+                    bid_qty=3.0,
+                    ask=90.13,
+                    ask_qty=4.0,
+                    last=90.11,
+                    volume=148427.0,
+                    vwap=91.2,
+                    low=88.7,
+                    high=94.81,
+                    change=-3.05,
+                    change_pct=-3.27,
+                )
+            )
+
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.native_to_kraken_equities_ws",
+            side_effect=lambda sym: sym.replace("-", "."),
+        ):
+            reader_a = client.subscribe_ticks(["CLM6-NYMEX"])
+            await anext(reader_a)
+            reader_b = client.subscribe_ticks(["CLM6-NYMEX"])
+            await anext(reader_b)
+            b_req = next(iter(client._subscription_cache.values()))
+            await reader_a.aclose()
+            mock_ws.unsubscribe.assert_not_awaited()
+            assert list(client._subscription_cache.values()) == [b_req]
+
+            reader_c = client.subscribe_ticks(["CLM6-NYMEX", "MESM6-CME"])
+            await anext(reader_c)
+            other_channel_req = SubscriptionRequest(
+                channel="trade",
+                symbols=("MESM6.CME",),
+                parameters_json="{}",
+            )
+            client._subscription_cache[other_channel_req.key()] = other_channel_req
+            await reader_c.aclose()
+            mock_ws.unsubscribe.assert_awaited_once_with(
+                params={
+                    "channel": "ticker",
+                    "symbol": ["MESM6.CME"],
+                    "asset_class": "futures_contract",
+                }
+            )
+            assert list(client._subscription_cache.values()) == [b_req, other_channel_req]
+            del client._subscription_cache[other_channel_req.key()]
+            await reader_b.aclose()
+        assert client._subscription_cache == {}
+        assert mock_ws.unsubscribe.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_subscribe_ticks_raises_when_ws_none_after_connect(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
