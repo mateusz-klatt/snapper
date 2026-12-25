@@ -11768,6 +11768,7 @@ def _ledger_executor(
     executor._get_exchange_name = MagicMock(return_value=exchange)
     executor._publish_order_status = AsyncMock(return_value=True)
     executor._recovered_oneshot = AsyncMock(return_value=False)
+    pending.db_order_id = 1
     pending.order_public_id = "pub-c1"
     return executor, pending, recorded
 
@@ -13228,6 +13229,7 @@ async def test_unblock_partial_replay_failure_defers_against_lagging_snapshot() 
     executor, _ = _fresh_ledger_executor(order, "kraken", repo, [True, False, True], ledger)
     pending = base_module.PendingOrderState(
         request=order,
+        db_order_id=1,
         exchange_order_id="ex-1",
         order_public_id="pub-c1",
         oneshot=False,
@@ -13266,6 +13268,7 @@ async def test_disappeared_order_completed_during_unblock_emits_no_synthetic_ter
     executor, _ = _fresh_ledger_executor(order, "kraken", repo, [], ledger)
     pending = base_module.PendingOrderState(
         request=order,
+        db_order_id=1,
         exchange_order_id="ex-1",
         order_public_id="pub-c1",
         oneshot=False,
@@ -13306,6 +13309,7 @@ async def test_unread_plane_unblock_drains_retained_fill_before_corrective_or_cl
     ledger: list[ExecutionData] = []
     executor, live_rows = _fresh_ledger_executor(order, "kraken", repo, [], ledger)
     db_order = _make_db_order(instrument="BTC-EUR", exchange="kraken", size=0.4)
+    db_order["id"] = 1
     await executor._recover_single_order(db_order, {"ex-1": _venue_snapshot(order, 0.0)}, "kraken")
     pending = executor.pending_orders[order.client_order_id]
 
@@ -13895,6 +13899,7 @@ class TestRecoveryWatermarkSeeding:
         mock_client.get_order_fill_summary = AsyncMock(return_value=None)
         mock_client.supports_fill_summary = False
         order = db_order or _make_db_order()
+        order.setdefault("id", 1)
         order_size = float(order.get("size", 1.0))
         snap = SimpleNamespace(
             id="ex-1",
