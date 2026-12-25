@@ -147,6 +147,8 @@ _TRANSIENT_DISPATCH_ERRORS: tuple[type[Exception], ...] = (
 )
 _HALT_BLOCKED_ALERT_AFTER = timedelta(seconds=60)
 _HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
+_EVALUATOR_ERROR_ALERT_THRESHOLD = 3
+_EVALUATOR_ERROR_ALERT_INTERVAL = timedelta(seconds=900)
 _HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
 _HALT_HEARTBEAT_COMPONENT = "strategy.plan_executor"
 _HALT_WARNING_BURST_FRAMES = 3
@@ -282,6 +284,8 @@ class PlanExecutorService(RegisterableProcess):
         self._decision_outbox_task: asyncio.Task[None] | None = None
         self._halt_retry_state: dict[str, _HaltRetryState] = {}
         self._stop_notices: dict[str, dict[str, datetime]] = {}
+        self._evaluator_error_counts: dict[tuple[str, str], int] = {}
+        self._evaluator_error_alerted_at: dict[tuple[str, str], datetime] = {}
         self._halt_heartbeat_sequence = 0
         self._halt_alert_active = False
 
@@ -1629,6 +1633,9 @@ class PlanExecutorService(RegisterableProcess):
         self._plan_locks.pop(public_id, None)
         self._halt_retry_state.pop(public_id, None)
         self._stop_notices.pop(public_id, None)
+        for handler in ("on_tick", "on_clock"):
+            self._evaluator_error_counts.pop((public_id, handler), None)
+            self._evaluator_error_alerted_at.pop((public_id, handler), None)
         self._registered_route_bindings.pop(public_id, None)
         registered_key = self._registered_symbol_keys.pop(public_id, None)
         if registered_key is not None:
@@ -1927,18 +1934,18 @@ class PlanExecutorService(RegisterableProcess):
         frame_count = _HALT_WARNING_BURST_FRAMES if status == HealthStatusEnum.WARNING else 1
         for _ in range(frame_count):
             self._halt_heartbeat_sequence += 1
-            frame = HeartbeatData(
-                public_id=str(uuid7()),
-                timestamp=now,
-                session_id=self.tracker.session_id,
-                sequence_id=self.tracker.next_sequence(_HALT_HEARTBEAT_TOPIC),
-                component=_HALT_HEARTBEAT_COMPONENT,
-                sequence=self._halt_heartbeat_sequence,
-                status=status,
-                lag_ms=0,
-                meta=meta,
-            )
             try:
+                frame = HeartbeatData(
+                    public_id=str(uuid7()),
+                    timestamp=now,
+                    session_id=self.tracker.session_id,
+                    sequence_id=self.tracker.next_sequence(_HALT_HEARTBEAT_TOPIC),
+                    component=_HALT_HEARTBEAT_COMPONENT,
+                    sequence=self._halt_heartbeat_sequence,
+                    status=status,
+                    lag_ms=0,
+                    meta=meta,
+                )
                 await self._publisher.send_multipart(
                     topic=_HALT_HEARTBEAT_TOPIC,
                     payload=frame.publish_to(_HALT_HEARTBEAT_TOPIC),
@@ -2096,7 +2103,8 @@ class PlanExecutorService(RegisterableProcess):
         """Emit HEALTHY once after an alert when no plan stays blocked."""
         if self._halt_alert_active and not self._halt_retry_state:
             self._halt_alert_active = False
-            await self._publish_halt_heartbeat(HealthStatusEnum.HEALTHY, meta, now)
+            if not self._evaluator_error_alerted_at:
+                await self._publish_halt_heartbeat(HealthStatusEnum.HEALTHY, meta, now)
 
     async def _alert_stalled_halt_blocks(self, now: datetime) -> None:
         """Alert on clock ticks for protective plans still blocked without new ticks.
@@ -3071,21 +3079,73 @@ class PlanExecutorService(RegisterableProcess):
             return False
         return plan["status"] != ExecutionPlanStatusEnum.PAUSED
 
+    async def _record_evaluator_error(
+        self,
+        public_id: str,
+        plan: ExecutionPlanRow,
+        handler: str,
+        exc: Exception,
+    ) -> None:
+        """Log evaluator errors and emit a degraded alert after repeated failures."""
+        logger.error("{} failed for plan {}: {}", handler, public_id, exc)
+        if not self._is_protective_plan(plan) or plan["mode"] != ExecutionModeEnum.LIVE:
+            return
+        key = (public_id, handler)
+        count = self._evaluator_error_counts.get(key, 0) + 1
+        self._evaluator_error_counts[key] = count
+        if count < _EVALUATOR_ERROR_ALERT_THRESHOLD:
+            return
+        now = datetime.now(UTC)
+        last_alerted = self._evaluator_error_alerted_at.get(key)
+        if last_alerted is not None and now - last_alerted < _EVALUATOR_ERROR_ALERT_INTERVAL:
+            return
+        self._evaluator_error_alerted_at[key] = now
+        reason = (
+            f"protective plan {public_id} {handler} failed {count} consecutive times: "
+            f"{type(exc).__name__}"
+        )
+        await self._publish_halt_heartbeat(
+            HealthStatusEnum.WARNING,
+            {
+                DEGRADED_CODE_META_KEY: DEGRADED_EXIT_UNSETTLED,
+                DEGRADED_REASON_META_KEY: reason,
+                "plan_public_id": public_id,
+                "handler": handler,
+                "consecutive_errors": count,
+                "error_type": type(exc).__name__,
+            },
+            now,
+        )
+
+    async def _clear_evaluator_errors(self, public_id: str, handler: str, now: datetime) -> None:
+        """Reset one handler's error state and emit HEALTHY when all alerts clear."""
+        key = (public_id, handler)
+        self._evaluator_error_counts.pop(key, None)
+        was_alerted = self._evaluator_error_alerted_at.pop(key, None) is not None
+        if was_alerted and not self._evaluator_error_alerted_at and not self._halt_alert_active:
+            await self._publish_halt_heartbeat(
+                HealthStatusEnum.HEALTHY,
+                {"plan_public_id": public_id, "handler": handler},
+                now,
+            )
+
     async def _run_tick_evaluator(
         self,
         public_id: str,
         plan: ExecutionPlanRow,
         tick: TickData,
     ) -> list[JsonObject] | None:
-        """Run the plan evaluator for a tick and swallow handler errors."""
+        """Run the plan evaluator for a tick, alerting on repeated live stop failures."""
         evaluator = self.evaluators.get(public_id)
         if evaluator is None:
             return None
         try:
-            return await evaluator.on_tick(plan, tick)
+            commands = await evaluator.on_tick(plan, tick)
         except Exception as exc:
-            logger.error("on_tick failed for plan {}: {}", public_id, exc)
+            await self._record_evaluator_error(public_id, plan, "on_tick", exc)
             return None
+        await self._clear_evaluator_errors(public_id, "on_tick", datetime.now(UTC))
+        return commands
 
     async def _dispatch_clock_commands(self, now: datetime) -> None:
         """Run on_clock across runnable plans and dispatch emitted commands."""
@@ -3193,15 +3253,17 @@ class PlanExecutorService(RegisterableProcess):
         plan: ExecutionPlanRow,
         now: datetime,
     ) -> list[JsonObject] | None:
-        """Run the plan evaluator for a clock tick and swallow handler errors."""
+        """Run the plan evaluator for a clock tick, alerting on repeated live stop failures."""
         evaluator = self.evaluators.get(public_id)
         if evaluator is None:
             return None
         try:
-            return await evaluator.on_clock(plan, now)
+            commands = await evaluator.on_clock(plan, now)
         except Exception as exc:
-            logger.error("on_clock failed for plan {}: {}", public_id, exc)
+            await self._record_evaluator_error(public_id, plan, "on_clock", exc)
             return None
+        await self._clear_evaluator_errors(public_id, "on_clock", now)
+        return commands
 
     async def _sweep_cycle_closures_safely(self) -> None:
         """Run cycle-closure sweep without aborting the clock loop on failure."""
