@@ -46,6 +46,7 @@ from sqlalchemy.exc import IntegrityError
 from snapper.application.plans.params import core_order_type_from_plan_params
 from snapper.application.trade.cancel_target import CancelTargetIdentityReader
 from snapper.application.trade.cancel_target import cancel_target_exchange_order_id
+from snapper.application.trade.cancel_target import target_end_time
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
@@ -59,6 +60,7 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CancelClaimResult
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
@@ -341,6 +343,73 @@ def _cancel_target(plan: ExecutionPlanRow) -> tuple[str, str] | None:
     return child_id, native_instrument
 
 
+async def _stranded_cancel_target_ended(
+    repo: Repository,
+    plan: ExecutionPlanRow,
+    child_client_order_id: str,
+) -> bool:
+    """Return whether a stranded cancel must not be re-emitted for this child.
+
+    Matches :meth:`PlanExecutorService._stranded_cancel_target_ended`: a child
+    whose create/submit command already ended ``cancelled``, ``filled``, or
+    ``expired`` with venue evidence gets no new cancel command. A raising
+    lookup is logged and preserves the venue-cancel path.
+
+    Args:
+        repo: Repository supplying child create-command and venue evidence.
+        plan: Plan row currently in ``cancel_requested``.
+        child_client_order_id: Child order the cancel would target.
+
+    Returns:
+        True when the child has durable venue evidence of having ended.
+    """
+    if not isinstance(repo, SQLAlchemyRepository):
+        return False
+    try:
+        target = await repo.get_active_create_command_by_client_order_id(
+            child_client_order_id, plan["exchange"]
+        )
+        ended_at = (
+            None
+            if target is None
+            else await target_end_time(repo, target["status"], child_client_order_id)
+        )
+    except Exception as exc:
+        logger.error(
+            "Stranded cancel target lookup failed for plan {} child {}: {}",
+            plan["public_id"],
+            child_client_order_id,
+            exc,
+        )
+        return False
+    if ended_at is None:
+        return False
+    assert target is not None
+    logger.info(
+        "PlansCancelService: stranded cancel not re-emitted for plan {}: child {} "
+        "already ended {}",
+        plan["public_id"],
+        child_client_order_id,
+        target["status"],
+    )
+    return True
+
+
+async def _persist_cancel_command(
+    repo: Repository,
+    plan: ExecutionPlanRow,
+    command: TradeCommandInsertRow,
+) -> tuple[bool, ExecutionPlanRow | None]:
+    """Atomically persist ``command`` under the plan row lock when absent."""
+    if isinstance(repo, SQLAlchemyRepository):
+        return await repo.insert_plan_cancel_command_if_absent(
+            plan_public_id=plan["public_id"],
+            row=command,
+        )
+    await repo.insert_trade_command(command, ownership=None)
+    return (True, plan)
+
+
 async def _enforce_scope(
     *,
     repo: Repository,
@@ -531,6 +600,8 @@ class PlansCancelService:
             return None
         if await request.repo.has_pending_cancel_command(target[0], as_of=request.now):
             return None
+        if await _stranded_cancel_target_ended(request.repo, plan, target[0]):
+            return None
         submission = _build_cancel_submission(
             plan, request.principal, source_surface=request.source_surface
         )
@@ -543,7 +614,7 @@ class PlansCancelService:
         *,
         is_replay: bool,
     ) -> ExecutionPlanRow | None:
-        """Re-check plan state and pending cancel inside the user's caps lock."""
+        """Re-check plan state, child finality, and pending cancel under the plan lock."""
         recheck_at = datetime.now(UTC)
         latest = await request.repo.get_execution_plan(request.plan["public_id"], as_of=recheck_at)
         if latest is None or latest["status"] != _CANCEL_REQUESTED_STATUS:
@@ -556,6 +627,8 @@ class PlansCancelService:
         ):
             return None
         child_id, native_instrument = target
+        if await _stranded_cancel_target_ended(request.repo, latest, child_id):
+            return None
         refreshed = _CancelRequest(
             plan=latest,
             idempotency_key=request.idempotency_key,
@@ -567,12 +640,38 @@ class PlansCancelService:
             source_surface=request.source_surface,
         )
         if _is_live_kraken_protective_plan(latest):
-            await PlansCancelService._emit_protective_cancel(refreshed, latest)
+            inserted, locked_plan = await PlansCancelService._emit_protective_cancel(
+                refreshed, latest
+            )
         else:
-            await PlansCancelService._emit_standard_cancel(
+            inserted, locked_plan = await PlansCancelService._emit_standard_cancel(
                 refreshed, latest, child_id, native_instrument
             )
-        return latest
+        return PlansCancelService._resolve_stranded_emit_outcome(
+            request.plan,
+            latest,
+            inserted=inserted,
+            locked_plan=locked_plan,
+            is_replay=is_replay,
+        )
+
+    @staticmethod
+    def _resolve_stranded_emit_outcome(
+        initial_plan: ExecutionPlanRow,
+        latest: ExecutionPlanRow,
+        *,
+        inserted: bool,
+        locked_plan: ExecutionPlanRow | None,
+        is_replay: bool,
+    ) -> ExecutionPlanRow | None:
+        """Translate an atomic plan-locked cancel insert result for stranded retries."""
+        if inserted:
+            return locked_plan if locked_plan is not None else latest
+        if locked_plan is None or locked_plan["status"] != _CANCEL_REQUESTED_STATUS:
+            return PlansCancelService._resolve_post_guard_plan_change(
+                initial_plan, locked_plan, is_replay=is_replay
+            )
+        return None
 
     @staticmethod
     def _resolve_post_guard_plan_change(
@@ -594,7 +693,7 @@ class PlansCancelService:
         plan: ExecutionPlanRow,
         child_client_order_id: str,
         native_instrument: str,
-    ) -> None:
+    ) -> tuple[bool, ExecutionPlanRow | None]:
         """Persist the cancel TradeCommand for a stranded non-protective plan."""
         bus_time = max(dt.datetime.now(dt.UTC), plan["timestamp"])
         try:
@@ -613,7 +712,7 @@ class PlansCancelService:
                 sequence_id=request.tracker.next_sequence(_CANCEL_STREAM),
                 source_surface=request.source_surface,
             )
-            await request.repo.insert_trade_command(cancel_cmd, ownership=None)
+            return await _persist_cancel_command(request.repo, plan, cancel_cmd)
         except Exception as exc:
             raise PlanCancelEmitError(plan["public_id"], exc) from exc
 
@@ -683,7 +782,7 @@ class PlansCancelService:
                         source_surface=source_surface,
                     )
                     try:
-                        await repo.insert_trade_command(cancel_cmd, ownership=None)
+                        await _persist_cancel_command(repo, plan, cancel_cmd)
                     except Exception as exc:
                         await PlansCancelService._compensate_failed_cancel(
                             repo=repo,
@@ -753,12 +852,14 @@ class PlansCancelService:
             raise
 
     @staticmethod
-    async def _emit_protective_cancel(request: _CancelRequest, plan: ExecutionPlanRow) -> None:
+    async def _emit_protective_cancel(
+        request: _CancelRequest, plan: ExecutionPlanRow
+    ) -> tuple[bool, ExecutionPlanRow | None]:
         """Stage a cancel that waits for Kraken identity when the send is in flight."""
         child_id = protective_plan_cancel_child(plan["params"])
         native_instrument = _json_str_param(plan["params"], "native_instrument")
         if child_id is None or native_instrument is None:
-            return
+            return (False, plan)
         bus_time = max(dt.datetime.now(dt.UTC), plan["timestamp"])
         try:
             exchange_order_id = await cancel_target_exchange_order_id(
@@ -778,7 +879,7 @@ class PlansCancelService:
             )
             if not exchange_order_id:
                 command["status"] = TradeCommandStatusEnum.AWAITING_TARGET
-            await request.repo.insert_trade_command(command, ownership=None)
+            return await _persist_cancel_command(request.repo, plan, command)
         except Exception as exc:
             raise PlanCancelEmitError(plan["public_id"], exc) from exc
 

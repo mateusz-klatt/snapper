@@ -14,10 +14,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
@@ -40,6 +42,7 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanInsertRow
@@ -1785,9 +1788,9 @@ class TestStrandedCancelRetry:
             principal = _make_principal(role=UserRole.ADMIN)
             tracker = _make_tracker()
 
-            real_insert = repo.insert_trade_command
+            real_insert = repo.insert_plan_cancel_command_if_absent
             fault = AsyncMock(side_effect=RuntimeError("db hiccup"))
-            monkeypatch.setattr(repo, "insert_trade_command", fault)
+            monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", fault)
 
             with pytest.raises(PlanCancelEmitError):
                 await PlansCancelService.cancel_by_plan_public_id(
@@ -1803,7 +1806,7 @@ class TestStrandedCancelRetry:
                 "child-stop-1", as_of=datetime.now(UTC)
             )
 
-            monkeypatch.setattr(repo, "insert_trade_command", real_insert)
+            monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", real_insert)
             repaired = await PlansCancelService.cancel_by_plan_public_id(
                 plan_public_id=plan_public_id,
                 idempotency_key="retry-key-1",
@@ -1901,14 +1904,14 @@ class TestStrandedCancelRetry:
             enforcer = MagicMock(spec=TradingCapsEnforcer)
             enforcer.guard = _locked_guard
 
-            real_insert = repo.insert_trade_command
+            real_insert = repo.insert_plan_cancel_command_if_absent
 
-            async def _delayed_first_insert(row: Any, *, ownership: Any = None) -> tuple[int, str]:
+            async def _delayed_first_insert(*, plan_public_id: str, row: Any) -> tuple[bool, Any]:
                 claimed_ready.set()
                 await caller_b_waiting.wait()
-                return await real_insert(row, ownership=ownership)
+                return await real_insert(plan_public_id=plan_public_id, row=row)
 
-            monkeypatch.setattr(repo, "insert_trade_command", _delayed_first_insert)
+            monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", _delayed_first_insert)
 
             task_a = asyncio.create_task(
                 PlansCancelService.cancel_by_plan_public_id(
@@ -2001,3 +2004,580 @@ class TestStrandedCancelRetry:
             with pytest.raises(expected_error):
                 await call
         repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("user2_wins", [True, False])
+    async def test_two_users_with_separate_enforcers_store_single_cancel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user2_wins: bool
+    ) -> None:
+        """Atomic plan-locked insert prevents duplicate cancels across users and enforcers.
+
+        Given: User 1 claims ``cancel_requested`` on a live protective plan and
+            pauses before inserting the cancel command while User 2 (different
+            principal and separate caps enforcer) retries without a key.
+        When: Either User 2 or User 1 reaches ``insert_plan_cancel_command_if_absent``
+            first and the other runs second.
+        Then: Exactly one cancel command is persisted; when User 1 wins first,
+            User 2 raises :class:`PlanCancelInProgressError`.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'two_users.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            plan_row: ExecutionPlanInsertRow = {
+                "plan_type": "bracket",
+                "created_by_user_id": "user-1",
+                "created_via": "api",
+                "instrument_public_id": str(uuid7()),
+                "exchange": "kraken",
+                "mode": "live",
+                "shard_key": f"kraken:BTC-USD:live:{wallet_id[:8]}",
+                "wallet_public_id": wallet_id,
+                "operator_public_id": "op-1",
+                "total_quantity": 0.5,
+                "side": "sell",
+                "params": {
+                    "child_client_order_id": "child-two-users",
+                    "native_instrument": "BTC-USD",
+                    "order_type": "stop",
+                },
+                "status": "active",
+                "created_at": now,
+                "session_id": str(uuid7()),
+                "sequence_id": 1,
+                "timestamp": now,
+            }
+            _pid, plan_public_id = await repo.insert_execution_plan(plan_row)
+            user1 = _make_principal(role=UserRole.ADMIN)
+            user2 = AuthPrincipal(
+                user_public_id="user-2",
+                username="user-2",
+                role=UserRole.ADMIN,
+                operator_public_ids=["op-1"],
+            )
+
+            real_insert = repo.insert_plan_cancel_command_if_absent
+            user1_paused = asyncio.Event()
+            release_user1 = asyncio.Event()
+            user2_entered = asyncio.Event()
+            release_user2 = asyncio.Event()
+
+            async def _coordinated_insert(*, plan_public_id: str, row: Any) -> tuple[bool, Any]:
+                if row["user_public_id"] == user1.user_public_id:
+                    user1_paused.set()
+                    await release_user1.wait()
+                else:
+                    user2_entered.set()
+                    if not user2_wins:
+                        await release_user2.wait()
+                return await real_insert(plan_public_id=plan_public_id, row=row)
+
+            monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", _coordinated_insert)
+
+            task1 = asyncio.create_task(
+                PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_public_id,
+                    idempotency_key="u1-key",
+                    principal=user1,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_admit_enforcer(),
+                )
+            )
+            await user1_paused.wait()
+            task2 = asyncio.create_task(
+                PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_public_id,
+                    idempotency_key=None,
+                    principal=user2,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_admit_enforcer(),
+                )
+            )
+            await user2_entered.wait()
+            if user2_wins:
+                res2 = await task2
+                assert res2["status"] == "cancel_requested"
+                release_user1.set()
+                res1 = await task1
+                assert res1["status"] == "cancel_requested"
+            else:
+                release_user1.set()
+                res1 = await task1
+                assert res1["status"] == "cancel_requested"
+                release_user2.set()
+                with pytest.raises(PlanCancelInProgressError):
+                    await task2
+
+            async with repo.session() as session:
+                cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "child-two-users",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(cancels) == 1
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_atomic_plan_cancel_insert_handles_non_protective_missing_and_terminal_plans(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify atomic insert on paper plans, missing plans, and terminal plans.
+
+        Given: A paper ``manual_once`` plan in ``cancel_requested`` status, a
+            missing plan id, and a terminal ``cancelled`` plan.
+        When: Calling ``insert_plan_cancel_command_if_absent`` and stranded
+            retries against them.
+        Then: Paper plans insert once and dedup the second call; missing and
+            terminal plans insert nothing and surface accurate outcomes.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'paper_atomic.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            plan_row: ExecutionPlanInsertRow = {
+                "plan_type": "manual_once",
+                "created_by_user_id": "user-1",
+                "created_via": "api",
+                "instrument_public_id": str(uuid7()),
+                "exchange": "paper",
+                "mode": "paper",
+                "shard_key": f"paper:BTC-USD:paper:{wallet_id[:8]}",
+                "wallet_public_id": wallet_id,
+                "operator_public_id": "op-1",
+                "total_quantity": 0.5,
+                "side": "buy",
+                "params": {
+                    "child_client_order_id": "paper-child-1",
+                    "native_instrument": "BTC-USD",
+                    "order_type": "limit",
+                },
+                "status": "cancel_requested",
+                "cancel_idempotency_key": "paper-key",
+                "created_at": now,
+                "session_id": str(uuid7()),
+                "sequence_id": 1,
+                "timestamp": now,
+            }
+            _pid, plan_public_id = await repo.insert_execution_plan(plan_row)
+            principal = _make_principal(role=UserRole.ADMIN)
+
+            first = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_public_id,
+                idempotency_key="paper-key",
+                principal=principal,
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert first["status"] == "cancel_requested"
+
+            cmd = _make_cancel_row_for_test(plan_public_id, wallet_id, "paper-child-1", now)
+            inserted_dup, locked = await repo.insert_plan_cancel_command_if_absent(
+                plan_public_id=plan_public_id, row=cmd
+            )
+            assert not inserted_dup
+            assert locked is not None and locked["status"] == "cancel_requested"
+
+            inserted_missing, missing_plan = await repo.insert_plan_cancel_command_if_absent(
+                plan_public_id="no-such-plan", row=cmd
+            )
+            assert not inserted_missing and missing_plan is None
+
+            await repo.update_execution_plan_status(
+                public_id=plan_public_id,
+                new_status="cancelled",
+                bus_time=now + timedelta(seconds=1),
+                session_id=str(uuid7()),
+                sequence_id=2,
+                completed_at=now + timedelta(seconds=1),
+            )
+            inserted_term, term_plan = await repo.insert_plan_cancel_command_if_absent(
+                plan_public_id=plan_public_id,
+                row=_make_cancel_row_for_test(plan_public_id, wallet_id, "paper-child-2", now),
+            )
+            assert not inserted_term
+            assert term_plan is not None and term_plan["status"] == "cancelled"
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_ended_child_skips_reemit_after_failed_cancel_and_live_child_reemits_once(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stop re-emitting once the child ended with venue evidence; re-emit once if still live.
+
+        Given: Two ``cancel_requested`` live protective plans whose initial
+            cancel commands ended ``failed`` — one whose child create command
+            already ``filled`` with a durable ``VenueEvent``, and one whose
+            child is still ``accepted``.
+        When: Replaying cancel three times with the same key (and retrying once
+            without a key), plus exercising a raising lookup and post-guard end.
+        Then: The ended child inserts zero new cancels (even with a rejecting
+            caps enforcer); the live child inserts exactly one new cancel across
+            all three replays; a raising lookup preserves re-emission.
+        """
+        from snapper.application.plans.service import PlanExecutorService
+
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'ended_child.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            principal = _make_principal(role=UserRole.ADMIN)
+
+            ended_plan = await _seed_plan_with_failed_cancel(
+                repo, wallet_id, ("cid-ended", "filled", "k-end", True), now
+            )
+            for _ in range(3):
+                replayed = await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=ended_plan,
+                    idempotency_key="k-end",
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_reject_enforcer(),
+                )
+                assert replayed["status"] == "cancel_requested"
+            with pytest.raises(PlanCancelInProgressError):
+                await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=ended_plan,
+                    idempotency_key=None,
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_reject_enforcer(),
+                )
+            async with repo.session() as session:
+                ended_cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "cid-ended",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(ended_cancels) == 1
+
+            live_plan = await _seed_plan_with_failed_cancel(
+                repo, wallet_id, ("cid-live", "accepted", "k-live", False), now
+            )
+            for _ in range(3):
+                res = await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=live_plan,
+                    idempotency_key="k-live",
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_admit_enforcer(),
+                )
+                assert res["status"] == "cancel_requested"
+            async with repo.session() as session:
+                live_cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "cid-live",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(live_cancels) == 2
+
+            err_plan = await _seed_plan_with_failed_cancel(
+                repo, wallet_id, ("cid-err", "accepted", "k-err", False), now
+            )
+            from snapper.application.plans import cancel_service as cancel_service_mod
+
+            monkeypatch.setattr(
+                cancel_service_mod,
+                "target_end_time",
+                AsyncMock(side_effect=RuntimeError("lookup failed")),
+            )
+            res_err = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=err_plan,
+                idempotency_key="k-err",
+                principal=principal,
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert res_err["status"] == "cancel_requested"
+            assert await repo.has_pending_cancel_command("cid-err", as_of=datetime.now(UTC))
+
+            @asynccontextmanager
+            async def _plan_guard(submission: TradeCommandSubmission) -> AsyncIterator[Any]:
+                del submission
+                yield MagicMock(submitted_notional_usd=None, executable_quantity=None)
+
+            plan_enforcer = MagicMock(spec=TradingCapsEnforcer)
+            plan_enforcer.guard = _plan_guard
+            with (
+                patch(
+                    "snapper.application.plans.service.get_settings",
+                    return_value=MagicMock(),
+                ),
+                patch(
+                    "snapper.application.plans.service.get_repository",
+                    return_value=repo,
+                ),
+            ):
+                service = PlanExecutorService(caps_enforcer=plan_enforcer)
+            err_plan_row = await repo.get_execution_plan(err_plan, as_of=datetime.now(UTC))
+            assert err_plan_row is not None
+            await service._emit_trade_command(
+                _make_cancel_row_for_test(err_plan, wallet_id, "cid-err", now),
+                plan=err_plan_row,
+                dedup_under_plan_lock=True,
+            )
+            async with repo.session() as session:
+                err_cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "cid-err",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(err_cancels) == 2
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_post_guard_child_end_and_locked_plan_transition_skip_insert(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cover child ending during guard wait and plan leaving cancel_requested before lock.
+
+        Given: A stranded plan whose child ends while waiting for the guard, and
+            another whose DB row moves to ``cancelled`` before the atomic lock.
+        When: Retrying cancellation with the same key and without a key.
+        Then: Zero new cancel commands are persisted and status changes resolve cleanly.
+        """
+        from snapper.application.plans import cancel_service
+
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'post_guard_end.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            _pid, plan_pid = await repo.insert_execution_plan(
+                {
+                    "plan_type": "bracket",
+                    "created_by_user_id": "user-1",
+                    "created_via": "api",
+                    "instrument_public_id": str(uuid7()),
+                    "exchange": "kraken",
+                    "mode": "live",
+                    "shard_key": f"kraken:BTC-USD:live:{wallet_id[:8]}",
+                    "wallet_public_id": wallet_id,
+                    "operator_public_id": "op-1",
+                    "total_quantity": 0.5,
+                    "side": "sell",
+                    "params": {
+                        "child_client_order_id": "cid-mid-guard",
+                        "native_instrument": "BTC-USD",
+                        "order_type": "stop",
+                    },
+                    "status": "cancel_requested",
+                    "cancel_idempotency_key": "k-mid",
+                    "created_at": now,
+                    "session_id": str(uuid7()),
+                    "sequence_id": 1,
+                    "timestamp": now,
+                }
+            )
+            principal = _make_principal(role=UserRole.ADMIN)
+            monkeypatch.setattr(
+                cancel_service,
+                "_stranded_cancel_target_ended",
+                AsyncMock(side_effect=[False, True]),
+            )
+            res = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_pid,
+                idempotency_key="k-mid",
+                principal=principal,
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert res["status"] == "cancel_requested"
+            assert not await repo.has_pending_cancel_command(
+                "cid-mid-guard", as_of=datetime.now(UTC)
+            )
+
+            monkeypatch.setattr(
+                cancel_service,
+                "_stranded_cancel_target_ended",
+                AsyncMock(return_value=False),
+            )
+            monkeypatch.setattr(
+                repo,
+                "insert_plan_cancel_command_if_absent",
+                AsyncMock(
+                    return_value=(
+                        False,
+                        _make_plan(status="cancelled", cancel_idempotency_key="k-mid"),
+                    )
+                ),
+            )
+            with pytest.raises(PlanAlreadyTerminalError):
+                await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_pid,
+                    idempotency_key=None,
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_admit_enforcer(),
+                )
+        finally:
+            await repo.engine.dispose()
+
+
+def _make_cancel_row_for_test(
+    plan_public_id: str, wallet_id: str, client_order_id: str, now: datetime
+) -> Any:
+    """Build a minimal cancel ``TradeCommandInsertRow`` for atomic-insert tests."""
+    return {
+        "command_type": "cancel",
+        "shard_key": f"paper:BTC-USD:paper:{wallet_id[:8]}",
+        "exchange": "paper",
+        "instrument": "BTC-USD",
+        "mode": "paper",
+        "strategy_id": "manual",
+        "client_order_id": client_order_id,
+        "venue_client_id": client_order_id,
+        "side": "buy",
+        "order_type": "limit",
+        "quantity": 0.5,
+        "price": None,
+        "leverage": None,
+        "reduce_only": False,
+        "status": TradeCommandStatusEnum.CREATED,
+        "created_at": now,
+        "correlation_id": plan_public_id,
+        "session_id": str(uuid7()),
+        "sequence_id": 10,
+        "timestamp": now,
+        "wallet_public_id": wallet_id,
+        "operator_public_id": "op-1",
+        "user_public_id": "user-1",
+        "plan_public_id": plan_public_id,
+        "exchange_order_id": None,
+        "source_surface": "mcp",
+    }
+
+
+async def _seed_plan_with_failed_cancel(
+    repo: SQLAlchemyRepository,
+    wallet_id: str,
+    spec: tuple[str, str, str, bool],
+    now: datetime,
+) -> str:
+    """Seed a cancel_requested protective plan with one failed cancel and optional venue end."""
+    from snapper.data.repository_types import VenueEventInsertRow
+
+    child_cid, create_status, key, add_venue_end = spec
+    shard_key = f"kraken:BTC-USD:live:{wallet_id[:8]}"
+    _pid, plan_pid = await repo.insert_execution_plan(
+        {
+            "plan_type": "bracket",
+            "created_by_user_id": "user-1",
+            "created_via": "api",
+            "instrument_public_id": str(uuid7()),
+            "exchange": "kraken",
+            "mode": "live",
+            "shard_key": shard_key,
+            "wallet_public_id": wallet_id,
+            "operator_public_id": "op-1",
+            "total_quantity": 0.5,
+            "side": "sell",
+            "params": {
+                "child_client_order_id": child_cid,
+                "native_instrument": "BTC-USD",
+                "order_type": "stop",
+            },
+            "status": "cancel_requested",
+            "cancel_idempotency_key": key,
+            "created_at": now,
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "timestamp": now,
+        }
+    )
+    async with repo.session() as session:
+        session.add(
+            TradeCommand(
+                command_type="create",
+                shard_key=shard_key,
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                strategy_id="bracket",
+                client_order_id=child_cid,
+                venue_client_id=child_cid,
+                side="sell",
+                order_type="stop",
+                quantity=0.5,
+                status=create_status,
+                created_at=now,
+                correlation_id=plan_pid,
+                session_id=str(uuid7()),
+                sequence_id=2,
+                timestamp=now,
+                wallet_public_id=wallet_id,
+                operator_public_id="op-1",
+                user_public_id="user-1",
+                plan_public_id=plan_pid,
+            )
+        )
+        session.add(
+            TradeCommand(
+                command_type="cancel",
+                shard_key=shard_key,
+                exchange="kraken",
+                instrument="BTC-USD",
+                mode="live",
+                strategy_id="manual",
+                client_order_id=child_cid,
+                venue_client_id=child_cid,
+                side="sell",
+                order_type="stop",
+                quantity=0.5,
+                status="failed",
+                created_at=now,
+                correlation_id=plan_pid,
+                session_id=str(uuid7()),
+                sequence_id=3,
+                timestamp=now,
+                wallet_public_id=wallet_id,
+                operator_public_id="op-1",
+                user_public_id="user-1",
+                plan_public_id=plan_pid,
+            )
+        )
+        await session.commit()
+    if add_venue_end:
+        venue_event: VenueEventInsertRow = {
+            "event_type": "fill_observed",
+            "shard_key": shard_key,
+            "exchange": "kraken",
+            "instrument": "BTC-USD",
+            "mode": "live",
+            "received_at": now + timedelta(seconds=1),
+            "session_id": str(uuid7()),
+            "sequence_id": 4,
+            "timestamp": now + timedelta(seconds=1),
+            "client_order_id": child_cid,
+            "venue_client_id": child_cid,
+            "exchange_order_id": "ex-ended-1",
+            "wallet_public_id": wallet_id,
+        }
+        await repo.insert_venue_event(venue_event)
+    return plan_pid
