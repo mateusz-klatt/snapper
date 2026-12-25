@@ -163,6 +163,8 @@ async def test_close_without_owners_falls_back_to_system_observers(
         (_Terms(mode="paper"), False),
         (_Terms(exchange="kraken_futures"), False),
         (_Terms(instrument="EUR-USD"), False),
+        (_Terms(exchange="kraken_futures", instrument="EUR-USD", side="buy"), False),
+        (_Terms(instrument="EUR-USD", side="buy"), True),
         (_Terms(side="buy", leverage=2, reduce_only=True), True),
         (_Terms(exchange="kraken_futures", side="buy", reduce_only=True), True),
     ],
@@ -173,6 +175,8 @@ async def test_close_without_owners_falls_back_to_system_observers(
         "paper mode",
         "futures entry",
         "cash sell of euros",
+        "futures buy of eur pair without reduce_only",
+        "cash buy closing sold eur pair",
         "margin cover",
         "futures cover",
     ],
@@ -188,3 +192,38 @@ async def test_only_possible_live_reductions_notify(terms: _Terms, notifies: boo
     repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
     rows = await OrderRejectedRule().evaluate(TOPIC, _rejected(terms), repo, NOW)
     assert bool(rows) is notifies
+
+
+@pytest.mark.parametrize(
+    ("rule", "reason"),
+    [
+        (OrderRejectedRule(), LIVE_HALT_REDUCTION_UNPROVEN),
+        (MarginWarningRule(), "Insufficient funds"),
+    ],
+    ids=["order_rejected", "margin_warning"],
+)
+async def test_refused_eur_pair_closing_buy_notifies_wallet_owners(
+    rule: AlertRule, reason: str
+) -> None:
+    """Page wallet owners when a live Kraken Spot cash buy closing EUR-USD is refused.
+
+    Given: A refused live Kraken Spot cash buy of EUR-USD without a user.
+    When: OrderRejectedRule or MarginWarningRule evaluates the rejection event.
+    Then: Wallet owners receive a safety-critical alert keyed to EUR-USD reduction.
+    """
+    repo = _repo(owners=["owner-1", "owner-2"], observers=["admin"], notified=[])
+    repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+    rows = await rule.evaluate(
+        "orders.events.kraken.EUR-USD.rejected",
+        _rejected(_Terms(instrument="EUR-USD", side="buy"), reason=reason),
+        repo,
+        NOW,
+    )
+    assert [(row["user_public_id"], row.get("operator_public_id")) for row in rows] == [
+        ("owner-1", "desk-1"),
+        ("owner-2", "desk-1"),
+    ]
+    for row in rows:
+        assert row["is_safety_critical"] is True
+        assert row["dedup_key"] == "refused_reduction.final.wallet-1.kraken.EUR-USD"
+        assert reason in row["body"]
