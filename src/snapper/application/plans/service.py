@@ -18,6 +18,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from typing import Literal
 from typing import cast
 from uuid import uuid7
 
@@ -189,6 +190,7 @@ class _HaltRetryState:
     attempts: int
     last_code: str
     alerted_at: datetime | None = None
+    child_may_exist: bool = False
 
 
 def _halt_retry_delay_seconds(attempts: int) -> float:
@@ -1679,20 +1681,50 @@ class PlanExecutorService(RegisterableProcess):
         """Return whether a plan is a tick-armed protective close plan."""
         return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
 
-    async def _try_adopt_committed_protective_child(self, plan_public_id: str) -> bool:
-        """Adopt a deterministic protective close committed before a dispatch error."""
+    async def _probe_committed_protective_child(
+        self, plan_public_id: str
+    ) -> Literal["adopted", "missing", "unavailable"]:
+        """Check whether a deterministic protective close was committed before an error."""
         if not isinstance(self.repository, SQLAlchemyRepository):
-            return False
+            return "missing"
         try:
             await self._complete_protective_dispatches([plan_public_id])
-            return await self._refresh_dispatch_state(plan_public_id)
+            return "adopted" if await self._refresh_dispatch_state(plan_public_id) else "missing"
         except Exception as exc:
             logger.warning(
                 "PlanExecutorService: could not verify committed child for {}: {}",
                 plan_public_id,
                 exc,
             )
+            return "unavailable"
+
+    async def _defer_or_probe_dispatch(self, plan_public_id: str, now: datetime) -> bool:
+        """Hold dispatch during retry backoff or while a committed child is uncertain."""
+        retry_state = self._halt_retry_state.get(plan_public_id)
+        if retry_state is not None and now < retry_state.next_attempt_at:
+            return True
+        return await self._resolve_pending_protective_child(plan_public_id, now)
+
+    async def _resolve_pending_protective_child(self, plan_public_id: str, now: datetime) -> bool:
+        """Probe an uncertain protective child before allowing any new insert.
+
+        Returns:
+            True when the caller must stop (child adopted or database still unavailable).
+        """
+        state = self._halt_retry_state.get(plan_public_id)
+        if state is None or not state.child_may_exist:
             return False
+        probe = await self._probe_committed_protective_child(plan_public_id)
+        if probe == "adopted":
+            await self._clear_halt_retry_state(plan_public_id, now)
+            return True
+        if probe == "unavailable":
+            await self._record_retryable_halt_block(
+                plan_public_id, state.last_code, now, child_may_exist=True
+            )
+            return True
+        state.child_may_exist = False
+        return False
 
     async def _handle_protective_dispatch_error(
         self,
@@ -1708,10 +1740,16 @@ class PlanExecutorService(RegisterableProcess):
             )
             return True
         if plan["mode"] == ExecutionModeEnum.LIVE and isinstance(exc, _TRANSIENT_DISPATCH_ERRORS):
-            if await self._try_adopt_committed_protective_child(plan_public_id):
+            probe = await self._probe_committed_protective_child(plan_public_id)
+            if probe == "adopted":
                 await self._clear_halt_retry_state(plan_public_id, now)
                 return True
-            await self._record_retryable_halt_block(plan_public_id, self._failure_code(exc), now)
+            await self._record_retryable_halt_block(
+                plan_public_id,
+                self._failure_code(exc),
+                now,
+                child_may_exist=probe == "unavailable",
+            )
             return True
         return False
 
@@ -1941,6 +1979,8 @@ class PlanExecutorService(RegisterableProcess):
         plan_public_id: str,
         code: str,
         now: datetime,
+        *,
+        child_may_exist: bool = False,
     ) -> None:
         """Record backoff and alert when a protective plan hits a retryable refusal."""
         await self._report_waiting_stop(plan_public_id, code, now)
@@ -1951,11 +1991,13 @@ class PlanExecutorService(RegisterableProcess):
                 next_attempt_at=now + timedelta(seconds=_halt_retry_delay_seconds(1)),
                 attempts=1,
                 last_code=code,
+                child_may_exist=child_may_exist,
             )
             self._halt_retry_state[plan_public_id] = state
         else:
             existing.attempts += 1
             existing.last_code = code
+            existing.child_may_exist = existing.child_may_exist or child_may_exist
             existing.next_attempt_at = now + timedelta(
                 seconds=_halt_retry_delay_seconds(existing.attempts)
             )
@@ -2081,8 +2123,7 @@ class PlanExecutorService(RegisterableProcess):
             commands: List of command dicts from the evaluator.
         """
         now = datetime.now(UTC)
-        retry_state = self._halt_retry_state.get(plan_public_id)
-        if retry_state is not None and now < retry_state.next_attempt_at:
+        if await self._defer_or_probe_dispatch(plan_public_id, now):
             return
         is_protective = self._is_protective_plan(self.plans.get(plan_public_id))
         plan = await self._prepare_plan_for_dispatch(plan_public_id, activate=not is_protective)
@@ -3011,6 +3052,15 @@ class PlanExecutorService(RegisterableProcess):
                 continue
             if self._is_protective_plan(plan) and plan["status"] == ExecutionPlanStatusEnum.ACTIVE:
                 await self._retry_fired_protection_safely(public_id, now)
+            elif (
+                self._is_protective_plan(plan)
+                and plan["status"] == ExecutionPlanStatusEnum.ARMED
+                and (retry_state := self._halt_retry_state.get(public_id)) is not None
+                and retry_state.child_may_exist
+                and now >= retry_state.next_attempt_at
+            ):
+                async with self._get_plan_lock(public_id):
+                    await self._resolve_pending_protective_child(public_id, now)
             commands = await self._run_clock_evaluator(public_id, plan, now)
             if commands is None:
                 continue

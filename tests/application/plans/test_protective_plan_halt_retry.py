@@ -2730,3 +2730,87 @@ async def test_live_stop_still_fails_on_non_transient_dispatch_error(
     plan_after = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
     assert plan_after is not None
     assert plan_after["status"] == ExecutionPlanStatusEnum.FAILED
+
+
+@pytest.mark.parametrize("via_clock", [False, True], ids=["next-dispatch", "clock-tick"])
+async def test_live_stop_probes_uncertain_child_after_failed_adoption(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    via_clock: bool,
+) -> None:
+    """Adopt a committed close on retry or clock tick when the first probe failed.
+
+    Given: An armed live bracket whose insert commits and loses its reply, and whose
+        immediate adoption probe also fails with OperationalError during the outage.
+    When: Either the next dispatch runs or the clock ticks after backoff expires.
+    Then: The child is adopted without re-inserting, the plan becomes ACTIVE with one
+        command, and no ended-stop alert is emitted.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    send = AsyncMock()
+    service._publisher = MagicMock(send_multipart=send)
+    command: JsonObject = {
+        "command_type": "create",
+        "instrument": HALT_MARKET,
+        "side": "sell",
+        "order_type": "market",
+        "quantity": 1.0,
+        "reduce_only": True,
+        "leverage": 2,
+    }
+    real_insert = plan_service.insert_wallet_admitted_command
+    real_complete = service._complete_protective_dispatches
+    insert_calls = 0
+    probe_calls = 0
+
+    async def commit_then_lose_reply(
+        repository: SQLAlchemyRepository,
+        row: TradeCommandInsertRow,
+    ) -> None:
+        """Persist the child row once before raising OperationalError."""
+        nonlocal insert_calls
+        insert_calls += 1
+        await real_insert(repository, row)
+        raise OperationalError("COMMIT", {}, OSError("lost reply"))
+
+    async def fail_first_probe(plan_ids: list[str]) -> None:
+        """Simulate the database staying unreachable during the immediate probe."""
+        nonlocal probe_calls
+        probe_calls += 1
+        if probe_calls == 1:
+            raise OperationalError("SELECT", {}, OSError("still down"))
+        await real_complete(plan_ids)
+
+    monkeypatch.setattr(plan_service, "insert_wallet_admitted_command", commit_then_lose_reply)
+    monkeypatch.setattr(service, "_complete_protective_dispatches", fail_first_probe)
+
+    await service._dispatch_commands(plan_id, [command])
+    plan_during_outage = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_during_outage is not None
+    assert plan_during_outage["status"] == ExecutionPlanStatusEnum.ARMED
+    retry_state = service._halt_retry_state.get(plan_id)
+    assert retry_state is not None and retry_state.child_may_exist is True
+
+    retry_state.next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+    if via_clock:
+        await service._dispatch_clock_commands(datetime.now(UTC))
+    else:
+        await service._dispatch_commands(plan_id, [command])
+
+    plan_after = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_after is not None
+    assert plan_after["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert insert_calls == 1
+    assert probe_calls == 2
+    commands = await _plan_commands(plan_halt_repo, plan_id)
+    assert len(commands) == 1
+    assert commands[0].client_order_id in service._client_order_id_index
+    assert plan_id not in service._halt_retry_state
+    ended = [
+        call.kwargs
+        for call in send.await_args_list
+        if call.kwargs["topic"] == STRATEGY_CLOSE_REFUSED_TOPIC
+    ]
+    assert ended == []
