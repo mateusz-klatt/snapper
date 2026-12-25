@@ -58,14 +58,15 @@ class GapEnvelope(PartialBody):
         sequence_id: Per-table monotonic counter (zero when absent).
         type: Payload item type discriminator (empty string when absent).
         wallet_public_id: Owning wallet for per-wallet stream
-            partitioning. Empty string when absent — legacy
-            producers simply fall back to topic-only GapDetector keying.
+            partitioning. Empty string or ``None`` when absent — legacy
+            and system-wide alert producers fall back to topic-only
+            GapDetector keying.
     """
 
     session_id: str = ""
     sequence_id: int = 0
     type: str = ""
-    wallet_public_id: str = ""
+    wallet_public_id: str | None = ""
 
 
 class MessageParseError(Exception):
