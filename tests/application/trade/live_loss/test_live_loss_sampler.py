@@ -16,8 +16,11 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.trade import live_loss_account
 from snapper.application.trade import live_loss_sampler as sampler
 from snapper.application.trade import live_loss_watch as watch
+from snapper.application.trade.live_loss_account import LEDGER_READ_DEADLINE
+from snapper.application.trade.live_loss_account import READ_DEADLINE
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_account import LedgerPass
 from snapper.application.trade.live_loss_account import LedgerWalker
@@ -29,6 +32,8 @@ from snapper.application.trade.live_loss_sampler import Observation
 from snapper.application.trade.live_loss_sampler import store_observation
 from snapper.application.trade.trade_service import TradeService
 from snapper.config.credentials import CredentialVersion
+from snapper.core.live_loss_risk import BLOCK_AFTER
+from snapper.core.live_loss_risk import LEDGER_MAX_AGE
 from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import AssetMark
 from snapper.data.live_loss_store import LiveLossClockError
@@ -1928,3 +1933,180 @@ async def test_funding_value_keeps_fifty_digits(halt_repo: SQLAlchemyRepository)
         await session.commit()
         position = await LiveLossStore(session, HALT_WALLET).position(anchor)
     assert position.loss == 50
+
+
+async def test_ledger_walk_receives_fresh_budget_after_slow_equity_read(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Give LedgerWalker.advance its own budget so slow equity reads cannot starve it.
+
+    Given: Default deadlines (30 s equity, 20 s ledger, 55 s outer < BLOCK_AFTER)
+        narrowed for test speed, where ``read_account`` consumes most of
+        ``READ_DEADLINE`` and a 3-page ledger walk consumes most of
+        ``LEDGER_READ_DEADLINE`` (total > ``READ_DEADLINE``).
+    When: ``LiveLossSampler.sample()`` runs one observation pass.
+    Then: Both the equity reading and the 3-page ledger walk complete without
+        ``account_unreadable`` or a ``TimeoutError`` in ``advance()``.
+    """
+    assert READ_DEADLINE.total_seconds() == 30.0
+    assert LEDGER_READ_DEADLINE.total_seconds() == 20.0
+    assert READ_DEADLINE + LEDGER_READ_DEADLINE + timedelta(seconds=5) < BLOCK_AFTER
+    assert READ_DEADLINE + LEDGER_READ_DEADLINE + timedelta(seconds=5) < LEDGER_MAX_AGE
+
+    await _seal_at(halt_repo, "100", committed=0)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(ledger_through=datetime.now(UTC) - timedelta(seconds=60))
+        )
+        await session.commit()
+    monkeypatch.setattr(sampler, "READ_DEADLINE", timedelta(seconds=0.35))
+    monkeypatch.setattr(sampler, "LEDGER_READ_DEADLINE", timedelta(seconds=0.35))
+    monkeypatch.setattr(live_loss_account, "_PAUSE_SECONDS", 0.02)
+
+    venue = KrakenAccount(balances={"ZEUR": "100"})
+    client = venue.client(monkeypatch)
+
+    async def paced_balances() -> dict[str, Decimal]:
+        await asyncio.sleep(0.08)
+        return {"EUR": Decimal("100")}
+
+    async def paced_trade_balance() -> KrakenTradeBalance:
+        await asyncio.sleep(0.08)
+        return KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)
+
+    page_calls = 0
+
+    async def paced_ledger_page(start: int, end: int, offset: int) -> KrakenLedgerPage:
+        nonlocal page_calls
+        del start, end
+        await asyncio.sleep(0.08)
+        page_calls += 1
+        if page_calls < 3:
+            return KrakenLedgerPage(
+                tuple(_entry(f"p{page_calls}-{i}", "trade") for i in range(50)), 100
+            )
+        return KrakenLedgerPage((), 100)
+
+    monkeypatch.setattr(client, "read_account_balances", paced_balances)
+    monkeypatch.setattr(client, "read_eur_trade_balance", paced_trade_balance)
+    monkeypatch.setattr(client, "read_venue_ledger_page", paced_ledger_page)
+
+    worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
+    seen = await worker._observe()
+    assert seen.fault is None
+    assert seen.reading is not None
+    assert seen.ledger is not None and seen.ledger.complete
+    assert page_calls == 3
+
+
+async def test_split_reading_retake_succeeds_inside_equity_budget_while_yielding_to_busy(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allow a SplitReadingError retake inside READ_DEADLINE while yielding to busy().
+
+    Given: A client whose first bracket splits (requiring 6 paced calls) and a
+        ``busy`` callback that signals contention twice before clearing.
+    When: ``LiveLossSampler.sample()`` executes.
+    Then: The sampler yields cleanly to ``busy()`` and completes the retake
+        inside ``READ_DEADLINE`` as a valid sample.
+    """
+    await _seal_at(halt_repo, "100", committed=0)
+    monkeypatch.setattr(sampler, "READ_DEADLINE", timedelta(seconds=0.6))
+    monkeypatch.setattr(sampler, "LEDGER_READ_DEADLINE", timedelta(seconds=0.3))
+    monkeypatch.setattr(live_loss_account, "_PAUSE_SECONDS", 0.02)
+
+    venue = KrakenAccount(balances={"ZEUR": "100"})
+    client = venue.client(monkeypatch)
+    balance_replies = iter(
+        [
+            {"EUR": Decimal("100")},
+            {"EUR": Decimal("99")},
+            {"EUR": Decimal("99")},
+            {"EUR": Decimal("99")},
+        ]
+    )
+
+    async def split_then_stable_balances() -> dict[str, Decimal]:
+        await asyncio.sleep(0.04)
+        return next(balance_replies)
+
+    async def paced_trade_balance() -> KrakenTradeBalance:
+        await asyncio.sleep(0.04)
+        return KrakenTradeBalance("99", "0", "0", "0", "0", "0", None)
+
+    monkeypatch.setattr(client, "read_account_balances", split_then_stable_balances)
+    monkeypatch.setattr(client, "read_eur_trade_balance", paced_trade_balance)
+    monkeypatch.setattr(
+        client, "read_venue_ledger_page", AsyncMock(return_value=KrakenLedgerPage((), 0))
+    )
+
+    busy_calls = 0
+
+    def busy() -> bool:
+        nonlocal busy_calls
+        busy_calls += 1
+        return busy_calls <= 2
+
+    worker = LiveLossSampler(halt_repo, client, _REVISION, busy)
+    assert await worker.sample() == "valid"
+    assert busy_calls >= 3
+
+
+async def test_permanent_busy_stall_exhausts_equity_and_ledger_budgets_cleanly(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed at READ_DEADLINE on permanent equity stall and keep equity on ledger stall.
+
+    Given: Narrowed equity and ledger deadlines with ``busy()`` permanently True
+        first during the equity read, and second only after the equity read completes.
+    When: ``LiveLossSampler.sample()`` and ``_observe()`` execute.
+    Then: An equity stall records ``account_unreadable`` cleanly at ``READ_DEADLINE``;
+        a ledger-phase stall stops at ``LEDGER_READ_DEADLINE`` with an incomplete
+        ledger while retaining the committed equity reading.
+    """
+    await _seal_at(halt_repo, "100", committed=0)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(ledger_through=datetime.now(UTC) - timedelta(seconds=60))
+        )
+        await session.commit()
+    monkeypatch.setattr(sampler, "READ_DEADLINE", timedelta(seconds=0.12))
+    monkeypatch.setattr(sampler, "LEDGER_READ_DEADLINE", timedelta(seconds=0.12))
+    monkeypatch.setattr(live_loss_account, "_PAUSE_SECONDS", 0.02)
+
+    venue = KrakenAccount(balances={"ZEUR": "100"})
+    client = venue.client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "read_eur_trade_balance",
+        AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
+    )
+
+    stalled_equity = LiveLossSampler(halt_repo, client, _REVISION, lambda: True)
+    assert await stalled_equity.sample() == "invalid"
+    assert (await _last(halt_repo)).invalid_reason == "account_unreadable"
+
+    ledger_stalled = False
+
+    async def flip_busy_after_equity(start: int, end: int, offset: int) -> KrakenLedgerPage:
+        del start, end, offset
+        raise AssertionError("Ledger read must not fire while busy is permanently True")
+
+    orig_balances = client.read_account_balances
+    balance_reads = 0
+
+    async def mark_ledger_busy() -> dict[str, Decimal]:
+        nonlocal balance_reads, ledger_stalled
+        result = await orig_balances()
+        balance_reads += 1
+        if balance_reads >= 2:
+            ledger_stalled = True
+        return result
+
+    monkeypatch.setattr(client, "read_account_balances", mark_ledger_busy)
+    monkeypatch.setattr(client, "read_venue_ledger_page", flip_busy_after_equity)
+    worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: ledger_stalled)
+    seen = await worker._observe()
+    assert seen.fault is None
+    assert seen.reading is not None
+    assert seen.ledger is not None and not seen.ledger.complete

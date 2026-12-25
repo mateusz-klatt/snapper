@@ -32,6 +32,7 @@ from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
+from snapper.application.trade.live_loss_account import LEDGER_READ_DEADLINE
 from snapper.application.trade.live_loss_account import READ_DEADLINE
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_account import KrakenAccountReader
@@ -207,11 +208,13 @@ class LiveLossSampler:
     async def _observe(self) -> Observation:
         """Read the account, its marks and, when it is due, its ledger."""
         seen = Observation(datetime.now(UTC))
-        reader = PatientReader(
-            self.busy, asyncio.get_running_loop().time() + READ_DEADLINE.total_seconds()
-        )
+        loop = asyncio.get_running_loop()
+        reader = PatientReader(self.busy, loop.time() + READ_DEADLINE.total_seconds())
+        observe_timeout = (
+            READ_DEADLINE + LEDGER_READ_DEADLINE + timedelta(seconds=5)
+        ).total_seconds()
         try:
-            async with asyncio.timeout(2 * READ_DEADLINE.total_seconds()):
+            async with asyncio.timeout(observe_timeout):
                 account_id = await reader.read(self.client.read_wallet_account_id)
                 if self._walker is None or account_id != self._ledger_account:
                     self._walker = LedgerWalker(self.client)
@@ -226,7 +229,10 @@ class LiveLossSampler:
                 )
                 seen = replace(seen, reading=reading, marks=marks)
                 if self._walker.active or history.needs_ledger(seen):
-                    ledger = await self._walker.advance(reader, history.walk_from)
+                    ledger_reader = PatientReader(
+                        self.busy, loop.time() + LEDGER_READ_DEADLINE.total_seconds()
+                    )
+                    ledger = await self._walker.advance(ledger_reader, history.walk_from)
                     seen = replace(seen, ledger=ledger)
                     assets = {entry.asset for entry in ledger.funding().values()}
                     missing = assets - marks.keys() - {SETTLEMENT_CURRENCY}
