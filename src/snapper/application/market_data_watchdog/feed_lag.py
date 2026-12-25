@@ -42,6 +42,7 @@ from enum import StrEnum
 from typing import Final
 from typing import Protocol
 from typing import Self
+from typing import runtime_checkable
 
 from snapper.core.json_types import JsonObject
 from snapper.messaging.schemas.data import HeartbeatData
@@ -86,6 +87,14 @@ class FeedLagStatus(StrEnum):
     CAUGHT_UP = "caught_up"
 
 
+class FeedLagSnapshotStatus(StrEnum):
+    """Current candle-build delay state of a live feed with a fresh heartbeat."""
+
+    HEALTHY = "healthy"
+    ELEVATED = "elevated"
+    BEHIND = "behind"
+
+
 @dataclass(frozen=True, slots=True)
 class FeedLag:
     """Verdict on the candles of one feed.
@@ -101,6 +110,76 @@ class FeedLag:
     status: FeedLagStatus
     lag_seconds: int
     completed_through: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class FeedLagSnapshot:
+    """Latest candle-build delay reading for one exchange feed.
+
+    Attributes:
+        exchange: Exchange identifier of the feed.
+        status: ``"behind"`` while the sustained lag latch is active,
+            ``"elevated"`` while the newest reading exceeds the threshold
+            before the duration elapses, or ``"healthy"`` otherwise.
+        lag_seconds: Delay at the newest reading, in whole seconds.
+        completed_through: End of the newest minute the feed has finished.
+        heartbeat_at: Feed clock timestamp of the newest heartbeat.
+        threshold_seconds: Configured delay threshold in seconds.
+        duration_seconds: Configured sustained duration in seconds.
+    """
+
+    exchange: str
+    status: FeedLagSnapshotStatus
+    lag_seconds: int
+    completed_through: datetime
+    heartbeat_at: datetime
+    threshold_seconds: int
+    duration_seconds: int
+
+
+@runtime_checkable
+class FeedLagSnapshotSource(Protocol):
+    """Read-only provider of per-exchange candle-build lag snapshots."""
+
+    def snapshots(self) -> list[FeedLagSnapshot]:
+        """Return the newest candle-build delay reading for every fresh feed.
+
+        Returns:
+            Snapshots sorted by exchange for feeds with a recent heartbeat.
+        """
+
+
+_active_snapshot_source: list[FeedLagSnapshotSource | None] = [None]
+
+
+def set_active_feed_lag_snapshots(source: FeedLagSnapshotSource | None) -> None:
+    """Register or replace the process-local feed-lag snapshot provider.
+
+    Args:
+        source: Active snapshot source, or ``None`` to clear unconditionally.
+    """
+    _active_snapshot_source[0] = source
+
+
+def clear_active_feed_lag_snapshots(source: object) -> None:
+    """Detach ``source`` if it is still the registered snapshot provider.
+
+    Args:
+        source: Source stopping its lifecycle.
+    """
+    if _active_snapshot_source[0] is source:
+        _active_snapshot_source[0] = None
+
+
+def get_active_feed_lag_snapshots() -> list[FeedLagSnapshot]:
+    """Return current candle-build lag snapshots from the active provider.
+
+    Returns:
+        Sorted snapshots from the active source, or an empty list when none is
+        running.
+    """
+    source = _active_snapshot_source[0]
+    return source.snapshots() if source is not None else []
 
 
 class FeedLagSource(Protocol):
@@ -391,3 +470,51 @@ class FeedLagTracker:
         if _lasted(seen.level_since, seen.newest, _CAUGHT_UP_DURATION):
             return FeedLagStatus.CAUGHT_UP
         return None
+
+    def snapshots(self) -> list[FeedLagSnapshot]:
+        """Return the newest candle-build delay reading for every fresh feed.
+
+        Unlike :meth:`verdicts`, a fresh feed is visible immediately after its
+        first heartbeat and while wavering between healthy and behind.
+
+        Returns:
+            Snapshots sorted by exchange for feeds whose newest heartbeat
+            arrived within :data:`MAX_READING_GAP_SECONDS`.
+        """
+        items: list[FeedLagSnapshot] = []
+        threshold = self.threshold_seconds
+        duration = self.duration_seconds
+        for exchange in sorted(self._observations):
+            seen = self._observations[exchange]
+            if self._clock() - seen.received_at > MAX_READING_GAP_SECONDS:
+                continue
+            items.append(
+                FeedLagSnapshot(
+                    exchange=exchange,
+                    status=self._snapshot_status(seen),
+                    lag_seconds=int(seen.newest.lag.total_seconds()),
+                    completed_through=seen.newest.completed_through,
+                    heartbeat_at=seen.newest.read_at,
+                    threshold_seconds=threshold,
+                    duration_seconds=duration,
+                )
+            )
+        return items
+
+    @staticmethod
+    def _snapshot_status(seen: _Observation) -> FeedLagSnapshotStatus:
+        """Return the current candle-build delay state of an active observation.
+
+        Args:
+            seen: Fresh observation of one feed.
+
+        Returns:
+            ``BEHIND`` while the sustained lag latch is set, ``ELEVATED`` while
+            the newest reading exceeds the threshold before the duration has
+            elapsed, or ``HEALTHY`` otherwise.
+        """
+        if seen.behind:
+            return FeedLagSnapshotStatus.BEHIND
+        if seen.late_since is not None:
+            return FeedLagSnapshotStatus.ELEVATED
+        return FeedLagSnapshotStatus.HEALTHY

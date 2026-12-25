@@ -15,8 +15,13 @@ from snapper.application.market_data_watchdog.feed_lag import DEFAULT_LAG_THRESH
 from snapper.application.market_data_watchdog.feed_lag import MIN_LAG_DURATION_SECONDS
 from snapper.application.market_data_watchdog.feed_lag import MIN_LAG_THRESHOLD_SECONDS
 from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshot
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshotStatus
 from snapper.application.market_data_watchdog.feed_lag import FeedLagStatus
 from snapper.application.market_data_watchdog.feed_lag import FeedLagTracker
+from snapper.application.market_data_watchdog.feed_lag import clear_active_feed_lag_snapshots
+from snapper.application.market_data_watchdog.feed_lag import get_active_feed_lag_snapshots
+from snapper.application.market_data_watchdog.feed_lag import set_active_feed_lag_snapshots
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.messaging.schemas.data import HeartbeatData
@@ -397,3 +402,96 @@ class TestConfiguration:
         Then: They are 180 and 120 seconds.
         """
         assert (DEFAULT_LAG_THRESHOLD_SECONDS, DEFAULT_LAG_DURATION_SECONDS) == (180, 120)
+
+
+class TestSnapshots:
+    """Immediate per-exchange candle-build delay snapshots for health diagnostics."""
+
+    def test_snapshots_track_healthy_elevated_behind_and_stale_expiry(self) -> None:
+        """Snapshots expose fresh readings immediately and drop expired observations.
+
+        Given: A tracker watching kraken and walutomat heartbeats.
+        When: Readings transition from healthy to elevated to behind, waver below
+            threshold while still behind, and then go silent past the reading gap.
+        Then: snapshots() reports healthy, elevated, and behind states in sorted
+            exchange order and omits feeds whose heartbeat aged past 60 seconds.
+        """
+        clock = 10.0
+        tracker = FeedLagTracker(
+            threshold_seconds=180,
+            duration_seconds=120,
+            clock=lambda: clock,
+        )
+        at = _START
+        tracker.record(
+            "system.heartbeats.feed.walutomat",
+            _heartbeat(at, _candles((at - timedelta(seconds=25)).isoformat())),
+        )
+        tracker.record(
+            "system.heartbeats.feed.kraken",
+            _heartbeat(at, _candles((at - timedelta(seconds=210)).isoformat())),
+        )
+        assert tracker.snapshots() == [
+            FeedLagSnapshot(
+                exchange="kraken",
+                status=FeedLagSnapshotStatus.ELEVATED,
+                lag_seconds=210,
+                completed_through=at - timedelta(seconds=210),
+                heartbeat_at=at,
+                threshold_seconds=180,
+                duration_seconds=120,
+            ),
+            FeedLagSnapshot(
+                exchange="walutomat",
+                status=FeedLagSnapshotStatus.HEALTHY,
+                lag_seconds=25,
+                completed_through=at - timedelta(seconds=25),
+                heartbeat_at=at,
+                threshold_seconds=180,
+                duration_seconds=120,
+            ),
+        ]
+
+        for _ in range(120):
+            at += timedelta(seconds=1)
+            clock += 1.0
+            tracker.record(
+                "system.heartbeats.feed.kraken",
+                _heartbeat(at, _candles((at - timedelta(seconds=210)).isoformat())),
+            )
+        assert [(item.exchange, item.status, item.lag_seconds) for item in tracker.snapshots()] == [
+            ("kraken", FeedLagSnapshotStatus.BEHIND, 210),
+        ]
+
+        at += timedelta(seconds=1)
+        clock += 1.0
+        tracker.record(
+            "system.heartbeats.feed.kraken",
+            _heartbeat(at, _candles((at - timedelta(seconds=150)).isoformat())),
+        )
+        assert tracker.snapshots()[0].status is FeedLagSnapshotStatus.BEHIND
+
+        clock += 61.0
+        assert tracker.snapshots() == []
+
+    def test_active_snapshot_source_registry_checks_ownership(self) -> None:
+        """Clearing an older source does not detach a newer active source.
+
+        Given: Two trackers registered in sequence.
+        When: The first tracker clears its registration and then the second clears its own.
+        Then: The active source stays attached until its own owner clears it.
+        """
+        first = _Feed("kraken")
+        first.send(30)
+        second = _Feed("walutomat")
+        second.send(45)
+        try:
+            set_active_feed_lag_snapshots(first.tracker)
+            assert [item.exchange for item in get_active_feed_lag_snapshots()] == ["kraken"]
+            set_active_feed_lag_snapshots(second.tracker)
+            clear_active_feed_lag_snapshots(first.tracker)
+            assert [item.exchange for item in get_active_feed_lag_snapshots()] == ["walutomat"]
+            clear_active_feed_lag_snapshots(second.tracker)
+            assert get_active_feed_lag_snapshots() == []
+        finally:
+            set_active_feed_lag_snapshots(None)

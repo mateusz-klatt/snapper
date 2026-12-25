@@ -14,6 +14,7 @@ import zmq.asyncio
 
 from snapper.application.market_data_watchdog.feed_lag import FEED_HEARTBEAT_PREFIX
 from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshot
 from snapper.application.market_data_watchdog.feed_lag import FeedLagTracker
 from snapper.messaging.infrastructure.validated_socket import HWM_AUDIT
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
@@ -53,6 +54,14 @@ class FeedLagListener:
             The result of :meth:`FeedLagTracker.verdicts`.
         """
         return self._tracker.verdicts()
+
+    def snapshots(self) -> list[FeedLagSnapshot]:
+        """Return the newest candle-build delay reading for every fresh feed.
+
+        Returns:
+            The result of :meth:`FeedLagTracker.snapshots`.
+        """
+        return self._tracker.snapshots()
 
     async def start(self) -> None:
         """Subscribe to the feed heartbeats unless the listener already runs.

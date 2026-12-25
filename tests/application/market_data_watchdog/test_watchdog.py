@@ -33,7 +33,11 @@ import pytest
 
 from snapper.application.market_data_watchdog import watchdog as watchdog_module
 from snapper.application.market_data_watchdog.feed_lag import FeedLag
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshotStatus
 from snapper.application.market_data_watchdog.feed_lag import FeedLagStatus
+from snapper.application.market_data_watchdog.feed_lag import FeedLagTracker
+from snapper.application.market_data_watchdog.feed_lag import get_active_feed_lag_snapshots
+from snapper.application.market_data_watchdog.feed_lag_listener import FeedLagListener
 from snapper.application.market_data_watchdog.watchdog import DEFAULT_INTERVAL_SECONDS
 from snapper.application.market_data_watchdog.watchdog import DEFAULT_THRESHOLD_SECONDS
 from snapper.application.market_data_watchdog.watchdog import MIN_INTERVAL_SECONDS
@@ -938,3 +942,52 @@ class TestFeedLag:
         source.stop.assert_not_awaited()
         await watchdog.stop()
         source.stop.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_watchdog_exposes_and_publishes_active_feed_lag_snapshots(self) -> None:
+        """Running watchdog exposes listener snapshots and clears them on stop.
+
+        Given: A watchdog with a FeedLagListener holding one fresh reading and a
+            second watchdog without a snapshot-capable source.
+        When: The watchdogs start and stop.
+        Then: feed_lag_snapshots() and get_active_feed_lag_snapshots() report the
+            live reading while running and return empty lists otherwise.
+        """
+        plain_watchdog = _make_watchdog(_make_repo([]), None)
+        assert plain_watchdog.feed_lag_snapshots() == []
+
+        tracker = FeedLagTracker(threshold_seconds=180, duration_seconds=120)
+        at = datetime.now(UTC)
+        frame = HeartbeatData(
+            public_id="019dbb34-f439-77bd-afa8-ee5321d60307",
+            timestamp=at,
+            session_id="feed-1",
+            sequence_id=1,
+            component="feed.kraken",
+            sequence=1,
+            status=HealthStatusEnum.HEALTHY,
+            lag_ms=0,
+            meta={
+                "venue": {
+                    "trade_candles": {"completed_through": (at - timedelta(seconds=42)).isoformat()}
+                }
+            },
+        )
+        tracker.record("system.heartbeats.feed.kraken", frame.to_json().encode())
+        listener = FeedLagListener("tcp://127.0.0.1:1", tracker=tracker)
+        listener.start = AsyncMock()
+        listener.stop = AsyncMock()
+
+        watchdog = _make_watchdog(_make_repo([]), None)
+        watchdog.watch_feed_lag(listener)
+        await watchdog.start()
+        try:
+            snapshots = watchdog.feed_lag_snapshots()
+            assert len(snapshots) == 1
+            assert snapshots[0].exchange == "kraken"
+            assert snapshots[0].status is FeedLagSnapshotStatus.HEALTHY
+            assert snapshots[0].lag_seconds == 42
+            assert get_active_feed_lag_snapshots() == snapshots
+        finally:
+            await watchdog.stop()
+        assert get_active_feed_lag_snapshots() == []

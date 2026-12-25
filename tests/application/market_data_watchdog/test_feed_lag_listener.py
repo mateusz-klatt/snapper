@@ -158,3 +158,4 @@ async def test_stop_without_start_does_nothing() -> None:
     listener = FeedLagListener("tcp://127.0.0.1:1")
     await listener.stop()
     assert listener.verdicts() == []
+    assert listener.snapshots() == []
