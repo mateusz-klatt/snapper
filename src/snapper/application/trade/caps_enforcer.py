@@ -663,6 +663,19 @@ class TradingCapsEnforcer:
             failed=False,
         )
 
+    async def value_now_usd(self, submission: TradeCommandSubmission) -> float | None:
+        """Value an order the way its admission would, without admitting it.
+
+        Args:
+            submission: The order.
+
+        Returns:
+            Its value in USD at the newest price, or ``None`` without a usable price.
+        """
+        valuation = await self._resolve_valuation(submission)
+        quote = await self._quote_submitted_notional(submission, valuation, fail_closed=False)
+        return quote.storage
+
     async def _quote_submitted_notional(
         self,
         submission: TradeCommandSubmission,

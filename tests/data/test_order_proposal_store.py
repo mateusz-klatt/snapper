@@ -275,7 +275,7 @@ async def test_postgresql_counts_one_assistant_at_a_time(
         of the database. The withdrawal needs no lock.
     """
     now = datetime(2026, 12, 24, 15, 30, tzinfo=UTC)
-    answers = iter([None, now, 0])
+    answers = iter([None, now, None, None, 0])
     statements: list[str] = []
 
     async def execute(statement: object, *_: object) -> object:
@@ -287,9 +287,9 @@ async def test_postgresql_counts_one_assistant_at_a_time(
     session = MagicMock(execute=execute, flush=AsyncMock(), scalar=AsyncMock(return_value=None))
     session.get_bind.return_value.dialect.name = "postgresql"
     row = await store_proposal(session, desk.new)
-    answers = iter([now])
+    answers = iter([now, None, None])
     await withdraw_proposal(session, row.public_id, desk.new.proposer)
-    assert len(statements) == 4
+    assert len(statements) == 8
     assert "pg_advisory_xact_lock" in statements[0]
     assert "clock_timestamp" in statements[1]
     assert row.created_at == now

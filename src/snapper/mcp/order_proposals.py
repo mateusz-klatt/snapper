@@ -135,17 +135,23 @@ def _proposer(tool: str, claims: TokenClaims) -> Proposer:
 
 
 async def _owner_of(session: AsyncSession, proposer: Proposer) -> str:
-    """Return the person who approved this login and who decides its proposals."""
-    owner = await session.scalar(
-        select(OAuthGrant.owner_user_public_id).where(
+    """Return the person who approved this login and who decides its proposals.
+
+    If two people approved the same login, nobody can say who decides, so it is refused.
+    """
+    owners = await session.scalars(
+        select(OAuthGrant.owner_user_public_id)
+        .distinct()
+        .where(
             OAuthGrant.delegate_user_public_id == proposer.user_public_id,
             OAuthGrant.client_id == proposer.client_id,
             OAuthGrant.revoked_at.is_(None),
         )
     )
-    if owner is None:
+    found = owners.all()
+    if len(found) != 1:
         raise ProposalRefusedError("proposal_needs_oauth_login")
-    return owner
+    return found[0]
 
 
 def _describe(row: OrderProposal) -> JsonObject:
@@ -221,7 +227,7 @@ async def _propose(
     repo: Repository, proposer: Proposer, checked: _CheckedOrder, key: str, wish: ProposalWish
 ) -> CallToolResult:
     """Store a checked order as a proposal for the owner of the login."""
-    if checked.value_usd is None:
+    if not checked.value_usd:
         raise ProposalRefusedError("proposal_price_unavailable")
     async with repo.session() as session:
         row = await store_proposal(

@@ -275,6 +275,7 @@ from snapper.server.mcp_oauth_routes import unsupported_router as mcp_oauth_unsu
 from snapper.server.metrics_routes import router as metrics_router
 from snapper.server.oauth_no_store_middleware import OAuthNoStoreFastAPI
 from snapper.server.operator_routes import router as operator_router
+from snapper.server.order_proposal_routes import router as order_proposal_router
 from snapper.server.order_routes import router as order_router
 from snapper.server.paired_execution_routes import router as paired_execution_router
 from snapper.server.portfolio_timeline_routes import router as portfolio_timeline_router
@@ -1548,6 +1549,12 @@ def _prepare_request_context(request: Request) -> None:
     set_log_context("api")
 
 
+def _include_order_routers(app: FastAPI) -> None:
+    """Mount the orders and the proposals that become orders."""
+    app.include_router(order_router, prefix=API_PREFIX)
+    app.include_router(order_proposal_router, prefix=API_PREFIX)
+
+
 def _include_device_routers(app: FastAPI) -> None:
     """Register static Android paths before the shared device ownership routes."""
     app.include_router(android_device_router, prefix=API_PREFIX)
@@ -1660,7 +1667,7 @@ def create_app() -> FastAPI:
     app.include_router(market_coverage_router, prefix=API_PREFIX)
     app.include_router(market_feed_health_router, prefix=API_PREFIX)
     app.include_router(credential_router, prefix=API_PREFIX)
-    app.include_router(order_router, prefix=API_PREFIX)
+    _include_order_routers(app)
     app.include_router(execution_plan_router, prefix=API_PREFIX)
     app.include_router(position_cycle_router, prefix=API_PREFIX)
     app.include_router(portfolio_timeline_router, prefix=API_PREFIX)
