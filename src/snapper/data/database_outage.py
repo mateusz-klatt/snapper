@@ -18,7 +18,7 @@ class DatabaseUnavailableError(RuntimeError):
     """The database could not be reached, so the work was not attempted or not confirmed."""
 
 
-def _cause_chain(error: BaseException | None) -> Iterator[BaseException]:
+def cause_chain(error: BaseException | None) -> Iterator[BaseException]:
     """Yield an exception and its explicit causes.
 
     Implicit context is left out on purpose. A refusal raised while an outage
@@ -37,7 +37,7 @@ def _cause_chain(error: BaseException | None) -> Iterator[BaseException]:
         error = error.__cause__
 
 
-def _reports_outage(error: BaseException) -> bool:
+def reports_outage(error: BaseException) -> bool:
     """Return whether one exception says that the database was unreachable.
 
     The asyncpg driver raises connection failures unwrapped: a refused
@@ -80,7 +80,7 @@ def database_outage_boundary() -> Iterator[None]:
     except DatabaseUnavailableError:
         raise
     except Exception as error:
-        if any(_reports_outage(cause) for cause in _cause_chain(error)):
+        if any(reports_outage(cause) for cause in cause_chain(error)):
             raise DatabaseUnavailableError(
                 f"database unavailable: {type(error).__name__}"
             ) from error
@@ -96,4 +96,4 @@ def is_database_outage(error: BaseException | None) -> bool:
     Returns:
         Whether the failure or one of its causes is the named outage.
     """
-    return any(isinstance(cause, DatabaseUnavailableError) for cause in _cause_chain(error))
+    return any(isinstance(cause, DatabaseUnavailableError) for cause in cause_chain(error))

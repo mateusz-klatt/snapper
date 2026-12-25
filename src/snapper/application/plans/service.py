@@ -87,6 +87,8 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.database_outage import cause_chain
+from snapper.data.database_outage import reports_outage
 from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
@@ -215,6 +217,18 @@ def _decision_outbox_backoff_seconds(attempt_number: int) -> float:
     enabled=True,
     mode=ProcessModeEnum.THREAD,
 )
+def _is_transient_dispatch_error(exc: BaseException) -> bool:
+    """Return whether exc represents a database outage rather than a bare OSError."""
+    for cause in cause_chain(exc):
+        if isinstance(cause, _TRANSIENT_DISPATCH_ERRORS):
+            return True
+        if type(cause) is OSError:
+            continue
+        if reports_outage(cause):
+            return True
+    return False
+
+
 class PlanExecutorService(RegisterableProcess):
     """Evaluates active execution plans and emits TradeCommands.
 
@@ -1732,18 +1746,26 @@ class PlanExecutorService(RegisterableProcess):
         exc: Exception,
         now: datetime,
     ) -> bool:
-        """Keep a live stop armed or adopt its child after retryable or transient errors."""
+        """Keep a live stop armed or adopt its child after dispatch exceptions.
+
+        Always probes for a committed child on live protective plans so a lost
+        commit answer, post-commit refresh outage, or ``<plan>:0`` unique-key
+        collision adopts the stored close instead of reporting the stop ended.
+        The error class only decides retry versus fail when no child is found.
+        """
         plan_public_id = plan["public_id"]
         if self._is_retryable_refusal(plan, exc):
             await self._record_retryable_halt_block(
                 plan_public_id, cast(CapsViolationError, exc).cap_type, now
             )
             return True
-        if plan["mode"] == ExecutionModeEnum.LIVE and isinstance(exc, _TRANSIENT_DISPATCH_ERRORS):
-            probe = await self._probe_committed_protective_child(plan_public_id)
-            if probe == "adopted":
-                await self._clear_halt_retry_state(plan_public_id, now)
-                return True
+        if plan["mode"] != ExecutionModeEnum.LIVE:
+            return False
+        probe = await self._probe_committed_protective_child(plan_public_id)
+        if probe == "adopted":
+            await self._clear_halt_retry_state(plan_public_id, now)
+            return True
+        if probe == "unavailable" or _is_transient_dispatch_error(exc):
             await self._record_retryable_halt_block(
                 plan_public_id,
                 self._failure_code(exc),
@@ -2876,7 +2898,8 @@ class PlanExecutorService(RegisterableProcess):
                 continue
             if (
                 not commands
-                and public_id in self._halt_retry_state
+                and (retry_state := self._halt_retry_state.get(public_id)) is not None
+                and not retry_state.child_may_exist
                 and self.plans.get(public_id, active_plan)["status"]
                 == ExecutionPlanStatusEnum.ARMED
             ):
