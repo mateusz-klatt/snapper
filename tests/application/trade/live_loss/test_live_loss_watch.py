@@ -57,7 +57,7 @@ from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _add_wallet
 from tests.application.trade.test_live_wallet_admission import _book_partial_cover
 from tests.application.trade.test_live_wallet_admission import _buy_exemptions
-from tests.application.trade.test_live_wallet_admission import _cancel_stopped_wallet_order
+from tests.application.trade.test_live_wallet_admission import _cancel_kept_wallet_order
 from tests.application.trade.test_live_wallet_admission import _margin
 from tests.application.trade.test_live_wallet_admission import _store_booked_short
 from tests.application.trade.test_live_wallet_admission import _store_cash_position
@@ -375,7 +375,7 @@ async def test_proven_exit_under_block(
     await case.primary.update_trade_command_status(
         command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
     )
-    await _cancel_stopped_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
+    await _cancel_kept_wallet_order(case, _wallet_executor(case), sell, venue_id, monkeypatch)
 
 
 @pytest.mark.parametrize("state", _LOSS_BLOCKS)
@@ -447,7 +447,7 @@ async def test_proven_short_cover_under_block(
     await case.primary.update_trade_command_status(
         command_id, "accepted", datetime.now(UTC), str(uuid7()), 1, exchange_order_id=venue_id
     )
-    await _cancel_stopped_wallet_order(case, _wallet_executor(case), cover, venue_id, monkeypatch)
+    await _cancel_kept_wallet_order(case, _wallet_executor(case), cover, venue_id, monkeypatch)
 
 
 @pytest.mark.parametrize("condition", ["disabled", "revoked", "partial"])

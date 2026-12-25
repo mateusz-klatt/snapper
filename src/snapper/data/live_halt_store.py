@@ -1414,6 +1414,8 @@ def _parse_order_decision(payload: str | None, timestamp: datetime) -> StoredOrd
             wait_since = datetime.fromisoformat(raw_wait)
         except ValueError:
             return None
+        if wait_since.utcoffset() is None:
+            return None
     return StoredOrderDecision(
         target_command_public_id=target_id,
         client_order_id=client_id,
