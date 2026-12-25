@@ -109,7 +109,12 @@ _AUDIT_ADAPTER: Final = TypeAdapter(_VenueCancelAudit)
 
 
 async def read_halt_protection(
-    session: AsyncSession, episode_id: str, latched_at: datetime, *, active: bool = True
+    session: AsyncSession,
+    episode_id: str,
+    latched_at: datetime,
+    *,
+    active: bool = True,
+    detail_timeout_seconds: float = _DETAILS_TIMEOUT_SECONDS,
 ) -> HaltProtection:
     """Read optional details with independent time budgets and unknown fallbacks.
 
@@ -118,15 +123,27 @@ async def read_halt_protection(
         episode_id: Halt episode that owns the cancel attempts.
         latched_at: Time the episode started.
         active: Whether current positions belong with this still-active halt.
+        detail_timeout_seconds: Per-query timeout in seconds. Defaults to the
+            short interactive budget; background paging passes a wider budget.
 
     Returns:
         Confirmed protective cancels and available live position projections.
     """
-    venue = await _detail(session, partial(_venue_cancels, episode_id=episode_id))
-    commands = await _detail(
-        session, partial(_command_cancels, episode_id=episode_id, latched_at=latched_at)
+    venue = await _detail(
+        session,
+        partial(_venue_cancels, episode_id=episode_id),
+        timeout_seconds=detail_timeout_seconds,
     )
-    positions = await _detail(session, _open_positions) if active else None
+    commands = await _detail(
+        session,
+        partial(_command_cancels, episode_id=episode_id, latched_at=latched_at),
+        timeout_seconds=detail_timeout_seconds,
+    )
+    positions = (
+        await _detail(session, _open_positions, timeout_seconds=detail_timeout_seconds)
+        if active
+        else None
+    )
     confirmed = {}
     if venue is not None:
         confirmed.update(venue.confirmed)
@@ -143,12 +160,15 @@ async def read_halt_protection(
 
 
 async def _detail[T](
-    session: AsyncSession, read: Callable[[AsyncSession], Awaitable[T]]
+    session: AsyncSession,
+    read: Callable[[AsyncSession], Awaitable[T]],
+    *,
+    timeout_seconds: float = _DETAILS_TIMEOUT_SECONDS,
 ) -> T | None:
     """Give each optional read its own transaction so cancellation cannot poison another."""
     try:
         async with AsyncSession(bind=session.bind) as isolated:
-            async with asyncio.timeout(_DETAILS_TIMEOUT_SECONDS):
+            async with asyncio.timeout(timeout_seconds):
                 return await read(isolated)
     except Exception as exc:
         logger.warning("Live halt detail unavailable: {}", type(exc).__name__)

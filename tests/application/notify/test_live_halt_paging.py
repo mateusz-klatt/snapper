@@ -17,6 +17,7 @@ from sqlalchemy import update
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_halt_paging import resolve_live_halt_recipients
+from snapper.application.trade import live_halt_protection
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
@@ -183,9 +184,15 @@ async def test_protection_page_waits_for_details_and_survives_restart(
     )
 
     async def read(
-        _session: object, _episode: str, _latched_at: datetime, *, active: bool
+        _session: object,
+        _episode: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
     ) -> HaltProtection:
         assert active
+        assert detail_timeout_seconds == live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
         assert len(emitted) >= 3
         return details
 
@@ -300,6 +307,58 @@ async def test_deadline_reports_even_missing_details(
     await scanner.run_once(datetime.now(UTC) + timedelta(minutes=5))
     assert emit.await_count == 4
     assert "remain unknown" in emit.await_args_list[-1].args[0]["body"]
+
+
+async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep slow background detail reads from turning follow-up pages into unknown.
+
+    Given: A latched halt where reading open positions takes 0.35 s, exceeding
+        the interactive 0.25 s default timeout but well below the 5 s paging budget.
+    When: ``read_halt_protection`` runs with its default budget and then
+        ``LiveHaltPagingScanner`` runs at ``latched_at + 5 min``.
+    Then: The default interactive read degrades to ``unknown`` while the pager
+        follow-up resolves ``known`` with the real open position.
+    """
+    episode = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        started = (await read_live_halt(session)).latched_at
+    assert started is not None
+
+    async def slow_positions(_session: object) -> tuple[HaltOpenPosition, ...]:
+        await asyncio.sleep(0.35)
+        return (HaltOpenPosition(HALT_WALLET, "BTC-USD", "long", 1.5),)
+
+    monkeypatch.setattr(live_halt_protection, "_open_positions", slow_positions)
+
+    async with halt_repo.session() as session:
+        interactive = await live_halt_protection.read_halt_protection(session, episode, started)
+    assert interactive.protective_cancels_state == "unknown"
+    assert interactive.open_positions is None
+
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
+
+    await scanner.run_once(started + timedelta(minutes=5))
+    followups = [
+        call.args[0]
+        for call in emit.await_args_list
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+    ]
+    assert len(followups) == 2
+    for row in followups:
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["protective_cancels_state"] == "known"
+        assert "BTC-USD long 1.5" in row["body"]
+        assert "remain unknown" not in row["body"]
 
 
 async def test_failed_page_is_isolated_and_retried(

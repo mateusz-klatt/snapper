@@ -38,6 +38,8 @@ from snapper.data.repository_types import AlertEventInsertRow
 LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
+_PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
+"""Per-query detail budget for background protection paging."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode is history and no longer worth a page."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -360,7 +362,11 @@ class LiveHaltPagingScanner:
         """Send at most one detail page once the protective cancels settle."""
         async with self._repo.session() as session:
             protection = await read_halt_protection(
-                session, episode.episode_id, episode.latched_at, active=episode.active
+                session,
+                episode.episode_id,
+                episode.latched_at,
+                active=episode.active,
+                detail_timeout_seconds=_PROTECTION_DETAIL_TIMEOUT_SECONDS,
             )
         incomplete = protection.protective_cancels_state != "known"
         if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
