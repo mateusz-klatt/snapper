@@ -1167,6 +1167,8 @@ async def test_a_known_order_id_is_no_answer(scene: _Scene, events: tuple[JsonOb
         {"type": "CANCEL", "order": {"filled": 0.001}},
         {"type": "CANCEL", "order": {"filled": -0.001}},
         {"type": "CANCEL", "order": {"filled": "0"}},
+        {"type": "CANCEL", "order": {"filled": False}},
+        {"type": "CANCEL", "order": {"filled": True}},
         {"type": "REJECT", "reason": "REJECTED_AFTER_EXECUTION", "order": None},
         {"type": "PLACE", "order": {"filled": 0}},
         {"type": "SOMETHING_NEW"},
