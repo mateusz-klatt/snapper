@@ -17,11 +17,12 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 
+from snapper.application.notify.rules.rejection_audience import bound_dedup_key
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.notify.stop_ended_paging import STOP_ENDED_KEY_PREFIX
+from snapper.application.notify.stop_ended_paging import STOP_ENDED_SCAN_INTERVAL_SECONDS
 from snapper.application.notify.stop_ended_paging import StopEndedPagingScanner
-from snapper.application.notify.stop_ended_paging import bound_stop_ended_dedup_key
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -142,8 +143,14 @@ async def test_dropped_stop_ended_frame_is_paged_from_db_once(
     plan_id = await _seed_plan(repo, _PlanSpec(completed_at=_NOW - timedelta(minutes=2)))
     scanner = StopEndedPagingScanner(repo=repo, emit_alert_row=sidecar._persist_and_fanout_row)
 
+    assert STOP_ENDED_SCAN_INTERVAL_SECONDS == 60.0
     await scanner.run_once(_NOW)
-    await scanner.run_once(_NOW + timedelta(minutes=20))
+    assert plan_id in scanner._paged_plans
+    with patch.object(scanner, "_recipients", wraps=scanner._recipients) as resolve_spy:
+        await scanner.run_once(_NOW + timedelta(minutes=20))
+    resolve_spy.assert_not_awaited()
+    await scanner.run_once(_NOW + timedelta(days=8))
+    assert plan_id not in scanner._paged_plans
 
     alerts = await _alerts(repo)
     assert len(alerts) == 1
@@ -314,10 +321,14 @@ async def test_falls_back_to_system_observers_and_logs_when_empty(
     sink_id = logger.add(lambda msg: lines.append(str(msg)), format="{level} {message}")
     try:
         await scanner.run_once(_NOW + timedelta(seconds=10))
+        await scanner.run_once(_NOW + timedelta(seconds=70))
     finally:
         logger.remove(sink_id)
-    assert any("nobody to page" in line for line in lines)
+    critical_lines = [line for line in lines if "nobody to page" in line]
+    assert len(critical_lines) == 1
     assert len(await _alerts(repo)) == 3
+    await scanner.run_once(_NOW + timedelta(days=8))
+    assert scanner._no_recipient_logged == {}
 
 
 @pytest.mark.asyncio
@@ -420,11 +431,11 @@ def test_long_instrument_bounds_dedup_key() -> None:
     Then: The short key is unchanged and the long key is capped at 200 chars with a digest.
     """
     short = f"{STOP_ENDED_KEY_PREFIX}{WALLET}.kraken.BTC-USD.plan-1"
-    assert bound_stop_ended_dedup_key(short) == short
+    assert bound_dedup_key(short) == short
     long_a = f"{STOP_ENDED_KEY_PREFIX}{WALLET}.kraken.{'X' * 220}.plan-1"
     long_b = f"{STOP_ENDED_KEY_PREFIX}{WALLET}.kraken.{'X' * 220}.plan-2"
-    bounded_a = bound_stop_ended_dedup_key(long_a)
-    bounded_b = bound_stop_ended_dedup_key(long_b)
+    bounded_a = bound_dedup_key(long_a)
+    bounded_b = bound_dedup_key(long_b)
     assert len(bounded_a) == 200
     assert len(bounded_b) == 200
     assert bounded_a != bounded_b

@@ -118,8 +118,15 @@ async def _wallet_audience(
     return dict.fromkeys(observers)
 
 
-def _bound_dedup_key(key: str) -> str:
-    """Keep dedup keys within AlertEvent.dedup_key String(200) without collapsing distinct keys."""
+def bound_dedup_key(key: str) -> str:
+    """Keep dedup keys within AlertEvent.dedup_key String(200) without collapsing distinct keys.
+
+    Args:
+        key: Unbounded candidate dedup key.
+
+    Returns:
+        Original key when it fits, or a truncated prefix plus a 16-hex SHA-256 digest.
+    """
     if len(key) <= _MAX_DEDUP_KEY_LENGTH:
         return key
     digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_DEDUP_KEY_DIGEST_LENGTH]
@@ -156,7 +163,7 @@ async def resolve_reduction_audience(
         parts.append(position.plan_public_id)
     if position.stop == "waiting" and position.reason:
         parts.append(position.reason)
-    key = _bound_dedup_key(".".join(parts))
+    key = bound_dedup_key(".".join(parts))
     candidates = await _wallet_audience(position, repo, now)
     return await _without_notified(key, candidates, repo, now, REFUSED_REDUCTION_WINDOW_SECONDS)
 
