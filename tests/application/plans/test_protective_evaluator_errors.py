@@ -50,6 +50,14 @@ def _make_protective_plan(
         "started_at": None,
         "completed_at": None,
         "last_error": None,
+        "created_by_strategy": None,
+        "parent_plan_public_id": None,
+        "position_cycle_public_id": None,
+        "expires_at": None,
+        "cancel_requested_at": None,
+        "last_evaluated_at": None,
+        "idempotency_key": None,
+        "cancel_idempotency_key": None,
     }
 
 
@@ -116,6 +124,7 @@ async def test_live_protective_plan_alerts_after_repeated_evaluator_errors(
 
     assert await invoke() is None
     heartbeat.assert_awaited_once()
+    assert heartbeat.await_args is not None
     status, meta, _ = heartbeat.await_args.args
     assert status == HealthStatusEnum.WARNING
     assert meta[DEGRADED_CODE_META_KEY] == DEGRADED_EXIT_UNSETTLED
