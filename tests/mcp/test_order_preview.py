@@ -1,26 +1,42 @@
 """The preview of a paper order answers like a real order and leaves nothing behind."""
 
 from collections.abc import Callable
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
+from sqlalchemy import event
 
 import snapper.application.trade.execution_products as product_policy
+import snapper.mcp.preview_costs as preview_costs_module
 import snapper.mcp.tools as mcp_tools
 from snapper.application.pricing.usd_converter import PriceUnavailableError
+from snapper.application.pricing.usd_converter import ReferencePrice
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.json_types import JsonObject
+from snapper.data.models import Candle
+from snapper.data.models import Instrument
+from snapper.data.models import Symbol
+from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
+from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.paper_fees import PaperFeeTerms
 from snapper.mcp import tool_catalog
+from snapper.messaging.infrastructure.publisher import MessagePublisher
 from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_manual_order_capability import _accounting_repository
 from tests.mcp.test_tools import _build_server
@@ -63,6 +79,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Provide a paper wallet and a tradable instrument, without any limit."""
     monkeypatch.setattr(mcp_tools, "is_tradeable", lambda _symbol, _exchange: True)
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    _charge(monkeypatch, 0.008)
     repository = _accounting_repository("paper")
     repository.get_user_trading_caps.return_value = _NO_LIMITS
     repository.count_user_open_commands.return_value = 3
@@ -72,10 +89,23 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     return repository
 
 
+def _charge(
+    monkeypatch: pytest.MonkeyPatch, rate: float, quotes: frozenset[str] = frozenset({"USD"})
+) -> None:
+    """Set the fee rate and the quote currencies that the catalog knows."""
+    terms = AsyncMock(return_value=PaperFeeTerms(quotes, "kraken"))
+    settings = MagicMock(paper_fee_rate=MagicMock(return_value=rate))
+    monkeypatch.setattr(preview_costs_module, "paper_fee_terms", terms)
+    monkeypatch.setattr(preview_costs_module, "get_bootstrap_settings", lambda: settings)
+
+
 def _pricing(price: Exception | None = None) -> MagicMock:
-    """Value every order at 300 USD, or let the price fail."""
+    """Value every order at 300 USD with a market at 151 USD, or let the price fail."""
+    market = ReferencePrice(Decimal(151), "USD", "kraken", datetime(2026, 12, 25, 8, tzinfo=UTC))
     return MagicMock(
-        spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("300"), side_effect=price)
+        spec=USDConverter,
+        to_usd=AsyncMock(return_value=Decimal("300"), side_effect=price),
+        reference_price=AsyncMock(return_value=market, side_effect=price),
     )
 
 
@@ -115,6 +145,78 @@ async def test_accepted_order_is_described_and_not_stored(repo: AsyncMock) -> No
     assert details["ignored_flags"] == ["post_only"]
     assert details["exchange"] == "paper"
     assert _written(repo) == []
+
+
+@pytest.mark.parametrize(
+    ("change", "based_on", "amount"),
+    [({}, 150.0, 2.4), ({"order_type": "market", "price": None}, 151.0, 2.416)],
+)
+async def test_preview_shows_the_market_price_and_the_fee(
+    repo: AsyncMock, change: JsonObject, based_on: float, amount: float
+) -> None:
+    """Base the fee on the price at which the paper exchange would fill.
+
+    Given: A market at 151 USD and a fee of 0.8 percent.
+    When: An order for two units at 150 USD and one at the market are previewed.
+    Then: Both show the market with its time and venue, and the fee of their own price.
+    """
+    answer = await _call(repo, "preview_order", {"order": {**_ORDER, **change}})
+    details = cast(JsonObject, answer["details"])
+
+    assert details["reference_price"] == {
+        "price": 151.0,
+        "currency": "USD",
+        "exchange": "kraken",
+        "observed_at": "2026-12-25T08:00:00+00:00",
+    }
+    assert details["estimated_fee"] == {
+        "amount": pytest.approx(amount),
+        "currency": "USD",
+        "rate": 0.008,
+        "price": based_on,
+    }
+
+
+async def test_a_market_order_without_a_price_has_no_fee(repo: AsyncMock) -> None:
+    """Say nothing about costs that nobody can know.
+
+    Given: A market without a current price, and no limit that needs one.
+    When: A market order is previewed.
+    Then: It would be accepted, and its value, price and fee are unknown.
+    """
+    order = {**_ORDER, "order_type": "market", "price": None}
+    failure = PriceUnavailableError("price_stale", "source-inst-1")
+
+    answer = await _call(repo, "preview_order", {"order": order}, price=failure)
+    details = cast(JsonObject, answer["details"])
+
+    assert details["would_be_accepted"] is True
+    assert details["value_usd"] is None
+    assert details["reference_price"] is None
+    assert details["estimated_fee"] is None
+
+
+async def test_no_fee_and_an_unknown_fee_look_different(
+    repo: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep zero apart from unknown.
+
+    Given: Fees that are switched off, and then a symbol with two quote currencies.
+    When: The same order is previewed.
+    Then: The first fee is zero, the second is unknown.
+    """
+    _charge(monkeypatch, 0.0)
+    free = await _call(repo, "preview_order", {"order": _ORDER})
+    _charge(monkeypatch, 0.008, frozenset({"USD", "EUR"}))
+    unknown = await _call(repo, "preview_order", {"order": _ORDER})
+
+    assert cast(JsonObject, free["details"])["estimated_fee"] == {
+        "amount": 0.0,
+        "currency": None,
+        "rate": 0.0,
+        "price": 150.0,
+    }
+    assert cast(JsonObject, unknown["details"])["estimated_fee"] is None
 
 
 @pytest.mark.parametrize(
@@ -327,3 +429,159 @@ async def test_agents_get_no_preview(
         await _call(repo, "preview_order", {"order": _ORDER}, claims=_make_claims(role=role))
 
     assert repo.mock_calls == []
+
+
+_ROW_IDS = {
+    name: f"00000000-0000-7000-8000-{number:012d}"
+    for number, name in enumerate(("symbol", "source", "paper", "wallet"), start=1)
+}
+
+
+async def _fill_catalog(repository: SQLAlchemyRepository, now: datetime) -> None:
+    """Store a paper wallet and a paper instrument that follows Kraken at 151 USD."""
+    stamp: dict[str, datetime | str | int] = {
+        "timestamp": now,
+        "session_id": "seed",
+        "sequence_id": 1,
+    }
+    symbol_id = _ROW_IDS["symbol"]
+    async with repository.session() as session:
+        session.add(
+            Symbol(
+                public_id=symbol_id,
+                native_symbol="BTC-USD",
+                base="BTC",
+                quote="USD",
+                asset_type="crypto",
+                created_at=now,
+                **stamp,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=_ROW_IDS["source"], symbol_public_id=symbol_id, exchange="kraken", **stamp
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=_ROW_IDS["paper"],
+                symbol_public_id=symbol_id,
+                exchange="paper",
+                source_exchange="kraken",
+                **stamp,
+            )
+        )
+        session.add(
+            Candle(
+                instrument_public_id=_ROW_IDS["source"],
+                open_at=now,
+                timeframe="1m",
+                open=151.0,
+                high=151.0,
+                low=151.0,
+                close=151.0,
+                volume=1.0,
+                vwap=151.0,
+                trades=1,
+                source="calculated",
+                complete=False,
+                **stamp,
+            )
+        )
+        session.add(Wallet(public_id=_ROW_IDS["wallet"], label="paper", is_paper=True, **stamp))
+        session.add(
+            WalletCredential(
+                wallet_public_id=_ROW_IDS["wallet"],
+                exchange="paper",
+                credential_type="api_key_secret",
+                encrypted_payload="fixture",
+                **stamp,
+            )
+        )
+        session.add(
+            WalletOperatorScopeGrant(
+                operator_public_id="op-1",
+                wallet_public_id=_ROW_IDS["wallet"],
+                granted_by_user_public_id="user-1",
+                scope_kind="instrument",
+                instrument_public_id=_ROW_IDS["paper"],
+                **stamp,
+            )
+        )
+        await session.commit()
+
+
+async def test_preview_only_reads_the_real_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove with the database itself that a preview leaves no trace.
+
+    Given: A real database with a paper wallet, an instrument and its price.
+    When: A market order is previewed, with every statement recorded.
+    Then: It is valued and charged, no statement writes, and nothing goes to the bus.
+    """
+    monkeypatch.setattr(mcp_tools, "is_tradeable", lambda _symbol, _exchange: True)
+    monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    settings = MagicMock(paper_fee_rate=lambda venue: {"kraken": 0.008}[venue])
+    monkeypatch.setattr(preview_costs_module, "get_bootstrap_settings", lambda: settings)
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'preview.db'}")
+    statements: list[str] = []
+    try:
+        await repository.create_all()
+        await _fill_catalog(repository, datetime.now(UTC))
+        event.listen(
+            repository.engine.sync_engine,
+            "before_cursor_execute",
+            lambda _connection, _cursor, statement, *_rest: statements.append(statement),
+        )
+        publisher = MagicMock(spec=MessagePublisher)
+        enforcer = TradingCapsEnforcer(repository, USDConverter(repository))
+        enforcer.set_msg_publisher(publisher)
+        server = _build_server(repository, enforcer, _make_claims(role=UserRole.OPERATOR))
+        order: JsonObject = {
+            **_ORDER,
+            "instrument_public_id": _ROW_IDS["paper"],
+            "wallet_public_id": _ROW_IDS["wallet"],
+            "order_type": "market",
+            "price": None,
+        }
+        answer = _decode_envelope(await call_raw_tool(server, "preview_order", {"order": order}))
+    finally:
+        await repository.engine.dispose()
+
+    details = cast(JsonObject, answer["details"])
+    assert details["would_be_accepted"] is True
+    assert details["value_usd"] == pytest.approx(302)
+    assert cast(JsonObject, details["reference_price"])["exchange"] == "kraken"
+    assert cast(JsonObject, details["estimated_fee"])["amount"] == pytest.approx(2.416)
+    assert {statement.split()[0].upper() for statement in statements} == {"SELECT"}
+    assert publisher.mock_calls == []
+
+
+async def test_an_order_without_an_instrument_has_no_market_price(repo: AsyncMock) -> None:
+    """Ask for no price when it is unknown what the order is about.
+
+    Given: A submission without an instrument.
+    When: Its market price is asked for.
+    Then: There is none, and the price source isn't asked.
+    """
+    pricing = _pricing()
+    submission = TradeCommandSubmission(
+        user_public_id="user-1",
+        operator_public_id=None,
+        wallet_public_id="wallet-1",
+        instrument_public_id=None,
+        command_type="create",
+        side="buy",
+        order_type="market",
+        quantity=Decimal(1),
+        price=None,
+        source_surface="mcp",
+        idempotency_key=None,
+        execution_exchange="paper",
+    )
+
+    enforcer = TradingCapsEnforcer(cast(Repository, repo), pricing)
+
+    assert await enforcer.reference_price(submission) is None
+    pricing.reference_price.assert_not_awaited()

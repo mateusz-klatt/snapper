@@ -87,7 +87,7 @@ class PaperFeeTerms:
     def fee(
         self, order: ExchangeOrderSnapshot, price: float, rate: float
     ) -> ExecutionFeeBreakdown | None:
-        """Calculate one quote-currency fee, using the pair's name when the catalog has no quote.
+        """Calculate the fee of a filled paper order.
 
         Args:
             order: Paper order filled in full.
@@ -97,10 +97,23 @@ class PaperFeeTerms:
         Returns:
             One fee in quote units, or None if disabled or the fee cannot be valued.
         """
+        return self.fee_of(order.symbol, order.amount * price, rate)
+
+    def fee_of(self, symbol: str, value: float, rate: float) -> ExecutionFeeBreakdown | None:
+        """Calculate one quote-currency fee, using the pair's name when the catalog has no quote.
+
+        Args:
+            symbol: Symbol of the paper order.
+            value: Paper cash value of the fill, amount times price.
+            rate: Fraction of that value charged on each fill.
+
+        Returns:
+            One fee in quote units, or None if disabled or the fee cannot be valued.
+        """
         if not rate or len(self.quotes) > 1:
             return None
-        currency = next(iter(self.quotes), None) or _pair_quote(order.symbol)
-        amount = order.amount * price * rate
+        currency = next(iter(self.quotes), None) or _pair_quote(symbol)
+        amount = value * rate
         if not currency or not math.isfinite(amount):
             return None
         return ExecutionFeeBreakdown(asset=currency, quantity=amount)

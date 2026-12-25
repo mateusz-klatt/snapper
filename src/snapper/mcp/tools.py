@@ -139,6 +139,7 @@ from snapper.mcp.order_instruments import register_order_instrument_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
 from snapper.mcp.pending_work import serialize_pending_research_round
+from snapper.mcp.preview_costs import preview_costs
 from snapper.mcp.tool_catalog import is_mcp_tool_visible
 from snapper.mcp.wallet_overview import register_wallet_overview_tool
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -2329,9 +2330,12 @@ def _register_pending_work_tools(
 
 
 def _preview_result(
-    order: _ManualOrderInput, checked: _CheckedManualOrder, outcome: Guard | CapsViolationError
+    order: _ManualOrderInput,
+    checked: _CheckedManualOrder,
+    outcome: Guard | CapsViolationError,
+    costs: JsonObject,
 ) -> CallToolResult:
-    """Describe what the caps said about a checked paper order."""
+    """Describe what the caps said about a checked paper order, and what it would cost."""
     refused = isinstance(outcome, CapsViolationError)
     refusal: JsonObject | None = None
     if isinstance(outcome, CapsViolationError):
@@ -2369,6 +2373,7 @@ def _preview_result(
                     if isinstance(outcome, CapsViolationError)
                     else outcome.submitted_notional_usd
                 ),
+                **costs,
                 "ignored_flags": list(_inert_manual_order_flags(order, checked.execution_exchange)),
             }
         ),
@@ -2415,11 +2420,15 @@ async def _preview_paper_order(
     checked = await _check_manual_order(repo, claims, order, datetime.now(UTC))
     if isinstance(checked, CallToolResult):
         return checked
+    submission = _manual_order_submission(claims, order, checked)
+    outcome: Guard | CapsViolationError
     try:
-        async with enforcer.guard(_manual_order_submission(claims, order, checked)) as guard:
-            return _preview_result(order, checked, guard)
+        async with enforcer.guard(submission) as guard:
+            outcome = guard
     except CapsViolationError as exc:
-        return _preview_result(order, checked, exc)
+        outcome = exc
+    costs = await preview_costs(repo, enforcer, submission, order.instrument)
+    return _preview_result(order, checked, outcome, costs)
 
 
 def _register_order_preview_tool(
@@ -2457,8 +2466,11 @@ def _register_order_preview_tool(
         Returns:
             Envelope with these ``details``: ``would_be_accepted``, ``refusal``
             with the limit that refuses the order, the order as it was checked,
-            ``value_usd`` (``null`` when there is no price), ``ignored_flags`` and
-            ``checked_at``. An order that fails before the limits, for example
+            ``value_usd`` (``null`` when there is no price), ``reference_price``
+            (the market price with its currency, venue and time),
+            ``estimated_fee`` (amount, currency, rate and the price it is based
+            on), ``ignored_flags`` and ``checked_at``. The real fill price and fee
+            can differ. An order that fails before the limits, for example
             for an unknown instrument, returns an error with the code of a real
             order. An unknown wallet and one that this login may not see both
             return ``wallet_not_found``.
