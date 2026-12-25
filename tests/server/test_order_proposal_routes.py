@@ -41,8 +41,11 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OrderProposal
+from snapper.data.models import TradeCommand
 from snapper.data.models import User
 from snapper.data.order_proposal_store import CONFIRMATION_LEASE
+from snapper.data.order_proposal_store import Outcome
+from snapper.data.order_proposal_store import _plain
 from snapper.data.order_proposal_store import claim_proposal
 from snapper.data.order_proposal_store import settle_claim
 from snapper.data.order_proposal_store import store_proposal
@@ -168,7 +171,7 @@ def desk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Desk]:
     repo.get_user_trading_caps.return_value = _NO_LIMITS
     repo.count_user_open_commands.return_value = 0
     repo.get_user_recent_submits.return_value = []
-    repo.insert_trade_command.return_value = (1, "command-1")
+    repo.insert_trade_command = AsyncMock(side_effect=store.insert_trade_command)
     pricing = AsyncMock(return_value=Decimal("300"))
     caps = TradingCapsEnforcer(repo, MagicMock(spec=USDConverter, to_usd=pricing))
     app = FastAPI()
@@ -250,7 +253,12 @@ def test_the_owner_says_no(desk: _Desk) -> None:
     public_id = desk.propose()
 
     assert desk.decide(public_id, "reject")[1]["status"] == "rejected"
-    for proposal, what in ((public_id, "reject"), (public_id, "confirm"), ("x", "confirm")):
+    assert desk.decide("x", "confirm")[0] == 422
+    for proposal, what in (
+        (public_id, "reject"),
+        (public_id, "confirm"),
+        (str(uuid7()), "confirm"),
+    ):
         assert desk.decide(proposal, what)[0] == 409
     assert desk.plans() == []
 
@@ -328,7 +336,10 @@ def test_without_a_price_or_a_database_the_owner_can_try_again(
     with monkeypatch.context() as broken:
         failing = AsyncMock(side_effect=HTTPException(status_code=500, detail="x"))
         broken.setattr(routes, "create_order", failing)
-        assert desk.decide(public_id)[0] == 503
+        status_code, uncertain = desk.decide(public_id)
+        assert (status_code, uncertain["status"]) == (200, "confirming")
+    desk.change(OrderProposal, claimed_at=datetime.now(UTC) - CONFIRMATION_LEASE)
+    assert desk.listed()[0]["status"] == "waiting"
 
     assert desk.decide(public_id)[1]["status"] == "confirmed"
     assert len(desk.plans()) == 1
@@ -352,9 +363,16 @@ def test_an_answer_lost_after_the_plan_counts_as_an_order(
 
     monkeypatch.setattr(routes, "create_order", lost)
 
-    _, done = desk.decide(desk.propose())
+    _, done = desk.decide(public_id := desk.propose())
 
-    assert (done["status"], done["plan_public_id"]) == ("confirmed", desk.plans()[0][0])
+    assert (done["status"], done["plan_public_id"]) == ("confirming", None)
+    desk.change(OrderProposal, claimed_at=datetime.now(UTC) - CONFIRMATION_LEASE)
+    (listed,) = desk.listed()
+    assert (listed["proposal_public_id"], listed["status"], listed["plan_public_id"]) == (
+        public_id,
+        "confirmed",
+        desk.plans()[0][0],
+    )
 
 
 @pytest.mark.parametrize("has_plan", [True, False])
@@ -391,18 +409,20 @@ def test_a_crash_during_the_confirmation_is_settled_later(desk: _Desk, has_plan:
     async def settle() -> str:
         """Store the outcome of the lost confirmation."""
         async with desk.store.session() as session:
-            return (await settle_claim(session, claimed, refusal_code="late")).status
+            return (await settle_claim(session, claimed, Outcome(refusal_code="late"))).status
 
     assert anyio.run(settle) == "confirmed"
 
 
-def _make_plan(desk: _Desk, public_id: str) -> None:
+def _make_plan(desk: _Desk, public_id: str, *, with_command: bool = True) -> None:
     """Store the plan of a proposal through a confirmation of another one."""
 
     async def act() -> None:
-        """Give the plan the key of the crashed proposal."""
+        """Give the plan the key of the crashed proposal, optionally dropping its command."""
         async with desk.store.session() as session:
             await session.execute(update(ExecutionPlan).values(idempotency_key=public_id))
+            if not with_command:
+                await session.execute(update(TradeCommand).values(command_type="cancel"))
             await session.commit()
 
     other = desk.propose()
@@ -442,3 +462,82 @@ def test_only_a_person_in_the_web_app_decides(desk: _Desk) -> None:
     assert desk.listed() == []
     assert (desk.decide(public_id)[0], desk.decide(public_id, "reject")[0]) == (409, 409)
     assert desk.plans() == []
+
+
+def test_timeout_shorter_than_lease_stays_confirming(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Timeout leaves outcome open as confirming and sits well below the lease.
+
+    Given: A confirmation whose create_order call exceeds _ORDER_TIMEOUT_SECONDS.
+    When: The owner confirms.
+    Then: The timeout is shorter than CONFIRMATION_LEASE and the proposal stays confirming.
+    """
+    assert timedelta(seconds=routes._ORDER_TIMEOUT_SECONDS) < CONFIRMATION_LEASE
+    monkeypatch.setattr(routes, "_ORDER_TIMEOUT_SECONDS", 0.05)
+
+    async def slow(*_args: object) -> None:
+        """Sleep past the shortened confirmation timeout."""
+        await anyio.sleep(0.5)
+
+    monkeypatch.setattr(routes, "create_order", slow)
+    status_code, done = desk.decide(desk.propose())
+    assert (status_code, done["status"]) == (200, "confirming")
+
+
+def test_plan_without_owner_create_command_is_refused(desk: _Desk) -> None:
+    """A plan carrying the proposal key without the owner's create command refuses cleanly.
+
+    Given: A confirmation that crashed with a plan present but no matching create command.
+    When: The confirmation lease expires and the owner lists proposals.
+    Then: The proposal ends as refused with order_not_made.
+    """
+    public_id = desk.propose()
+
+    async def crash() -> None:
+        """Claim the proposal without settling it."""
+        async with desk.store.session() as session:
+            await claim_proposal(session, public_id, desk.new.owner_user_public_id)
+            await session.commit()
+
+    anyio.run(crash)
+    _make_plan(desk, public_id, with_command=False)
+    desk.change(OrderProposal, claimed_at=datetime.now(UTC) - CONFIRMATION_LEASE)
+    (listed,) = [row for row in desk.listed() if row["proposal_public_id"] == public_id]
+    assert (listed["status"], listed["refusal_code"]) == ("refused", "order_not_made")
+
+
+def test_create_order_409_reconciles_against_database(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HTTP 409 from create_order consults the database rather than blindly confirming.
+
+    Given: create_order raises HTTP 409 with no stored plan.
+    When: The owner confirms.
+    Then: The proposal returns to waiting instead of falsely confirming.
+    """
+    monkeypatch.setattr(
+        routes,
+        "create_order",
+        AsyncMock(side_effect=HTTPException(status_code=409, detail="duplicate")),
+    )
+    public_id = desk.propose()
+    status_code, done = desk.decide(public_id)
+    assert (status_code, done["status"], done["plan_public_id"]) == (200, "waiting", None)
+
+
+def test_waiting_proposal_survives_many_decided_and_reason_is_flattened(desk: _Desk) -> None:
+    """Open proposals stay at the top of the list and control characters are stripped.
+
+    Given: A waiting proposal with line breaks and bidi characters, followed by 55 rejected ones.
+    When: The owner lists proposals.
+    Then: The waiting proposal is still included and its reason is single-line plain text.
+    """
+    assert _plain("a\nb\u202ec\u2028d\u2029e\tf") == "a b c d e f"
+    waiting_id = desk.propose()
+    for _ in range(55):
+        desk.decide(desk.propose(), "reject")
+    rows = desk.listed()
+    assert len(rows) == 50
+    assert rows[0]["proposal_public_id"] == waiting_id
+    assert rows[0]["status"] == "waiting"

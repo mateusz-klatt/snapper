@@ -275,7 +275,7 @@ async def test_postgresql_counts_one_assistant_at_a_time(
         of the database. The withdrawal needs no lock.
     """
     now = datetime(2026, 12, 24, 15, 30, tzinfo=UTC)
-    answers = iter([None, now, None, None, 0])
+    answers = iter([None, now, 0])
     statements: list[str] = []
 
     async def execute(statement: object, *_: object) -> object:
@@ -284,12 +284,18 @@ async def test_postgresql_counts_one_assistant_at_a_time(
         return MagicMock(scalar_one=MagicMock(return_value=next(answers)))
 
     monkeypatch.setattr("snapper.data.order_proposal_store._decide", AsyncMock(return_value=0))
-    session = MagicMock(execute=execute, flush=AsyncMock(), scalar=AsyncMock(return_value=None))
+    empty_scalars = AsyncMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+    session = MagicMock(
+        execute=execute,
+        flush=AsyncMock(),
+        scalar=AsyncMock(return_value=None),
+        scalars=empty_scalars,
+    )
     session.get_bind.return_value.dialect.name = "postgresql"
     row = await store_proposal(session, desk.new)
-    answers = iter([now, None, None])
+    answers = iter([now])
     await withdraw_proposal(session, row.public_id, desk.new.proposer)
-    assert len(statements) == 8
+    assert len(statements) == 4
     assert "pg_advisory_xact_lock" in statements[0]
     assert "clock_timestamp" in statements[1]
     assert row.created_at == now
