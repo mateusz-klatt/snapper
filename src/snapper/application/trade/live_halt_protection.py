@@ -18,7 +18,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
+from snapper.data.live_halt_store import latest_order_decisions
+from snapper.data.live_halt_store import revoked_kept_order_decisions
 from snapper.data.live_halt_store import working_live_orders
 from snapper.data.models import Control
 from snapper.data.models import Instrument
@@ -63,6 +66,37 @@ class HaltProtectiveCancel:
     exchange_order_id: str | None
     order_type: str
     reduce_only: bool
+
+
+@dataclass(frozen=True, slots=True)
+class HaltKeptOrder:
+    """A working live order intentionally kept as a proven reduction during a halt."""
+
+    wallet_public_id: str | None
+    exchange: str
+    instrument: str
+    client_order_id: str | None
+    exchange_order_id: str | None
+    order_type: str
+    side: str
+    quantity: float
+    reduce_only: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class HaltRevokedKeptOrder:
+    """A previously kept order that later transitioned to cancel in the same episode."""
+
+    command_public_id: str
+    wallet_public_id: str
+    exchange: str
+    instrument: str
+    client_order_id: str | None
+    exchange_order_id: str | None
+    order_type: str
+    reduce_only: bool
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +271,106 @@ class _CancelEvidence:
     unknown: bool
 
 
+def _is_kept(order: TradeCommand, decisions: dict[str, StoredOrderDecision]) -> bool:
+    """Return whether ``order`` holds an active ``keep`` decision in this episode."""
+    decision = decisions.get(order.public_id)
+    return decision is not None and decision.decision == "keep"
+
+
+async def _kept_orders(session: AsyncSession, episode_id: str) -> tuple[HaltKeptOrder, ...]:
+    """Return working live orders currently marked ``keep`` in ``episode_id``."""
+    working = await working_live_orders(session, episode_id)
+    if not working:
+        return ()
+    decisions = await latest_order_decisions(session, episode_id)
+    kept: list[HaltKeptOrder] = []
+    for order in working:
+        decision = decisions.get(order.public_id)
+        if decision is None or decision.decision != "keep":
+            continue
+        kept.append(
+            HaltKeptOrder(
+                order.wallet_public_id,
+                order.exchange,
+                order.instrument,
+                order.client_order_id,
+                order.exchange_order_id,
+                order.order_type,
+                order.side,
+                order.quantity,
+                order.reduce_only,
+                decision.reason,
+            )
+        )
+    return tuple(kept)
+
+
+async def read_kept_halt_orders(
+    session: AsyncSession,
+    episode_id: str,
+    *,
+    detail_timeout_seconds: float = _DETAILS_TIMEOUT_SECONDS,
+) -> tuple[HaltKeptOrder, ...] | None:
+    """Read working orders intentionally kept during ``episode_id`` with a bounded timeout.
+
+    Args:
+        session: Caller-owned session whose engine hosts the isolated read.
+        episode_id: Active or historical stop episode id.
+        detail_timeout_seconds: Per-query timeout in seconds.
+
+    Returns:
+        Tuple of kept orders, or None when the optional read fails or times out.
+    """
+    return await _detail(
+        session,
+        partial(_kept_orders, episode_id=episode_id),
+        timeout_seconds=detail_timeout_seconds,
+    )
+
+
+async def read_revoked_kept_halt_orders(
+    session: AsyncSession, episode_id: str
+) -> tuple[HaltRevokedKeptOrder, ...]:
+    """Read orders that were kept in ``episode_id`` and later transitioned to ``cancel``.
+
+    Args:
+        session: Caller-owned session.
+        episode_id: Active or historical stop episode id.
+
+    Returns:
+        Revoked kept orders with durable wallet attribution, ordered by command id.
+    """
+    revoked = await revoked_kept_order_decisions(session, episode_id)
+    if not revoked:
+        return ()
+    commands = await session.scalars(
+        select(TradeCommand).where(
+            TradeCommand.public_id.in_(tuple(revoked)),
+            where_current_revision(TradeCommand.known_to),
+        )
+    )
+    by_id = {cmd.public_id: cmd for cmd in commands}
+    rows: list[HaltRevokedKeptOrder] = []
+    for command_id in sorted(revoked):
+        cmd = by_id.get(command_id)
+        if cmd is None or not cmd.wallet_public_id:
+            continue
+        rows.append(
+            HaltRevokedKeptOrder(
+                command_public_id=cmd.public_id,
+                wallet_public_id=cmd.wallet_public_id,
+                exchange=cmd.exchange,
+                instrument=cmd.instrument,
+                client_order_id=cmd.client_order_id,
+                exchange_order_id=cmd.exchange_order_id,
+                order_type=cmd.order_type,
+                reduce_only=cmd.reduce_only,
+                reason=revoked[command_id].reason,
+            )
+        )
+    return tuple(rows)
+
+
 async def _command_cancels(
     session: AsyncSession, episode_id: str, latched_at: datetime
 ) -> _CancelEvidence:
@@ -250,6 +384,7 @@ async def _command_cancels(
     )
     by_id = {target.public_id: target for target in targets}
     working = await working_live_orders(session, episode_id)
+    decisions = await latest_order_decisions(session, episode_id) if working else {}
     wallets = set(
         await session.scalars(
             select(Position.wallet_public_id)
@@ -262,7 +397,7 @@ async def _command_cancels(
     )
     confirmed: dict[_OrderKey, HaltProtectiveCancel] = {}
     unknown = False
-    pending = any(_protective(order) for order in working)
+    pending = any(_protective(order) for order in working if not _is_kept(order, decisions))
     for cancel in cancels:
         target = by_id.get(cancel.supersedes_command_id or "")
         if target is None:
@@ -331,7 +466,9 @@ async def unresolved_halt_orders(
     Returns:
         Command and venue identities, including orders without a Snapper command.
     """
-    targets = [row.public_id for row in await working_live_orders(session, episode_id)]
+    working = await working_live_orders(session, episode_id)
+    decisions = await latest_order_decisions(session, episode_id) if working else {}
+    targets = [row.public_id for row in working if not _is_kept(row, decisions)]
     latest, unknown = await _latest_venue_orders(session, episode_id)
     targets.extend(
         f"{row.wallet_public_id}:{row.exchange}:{row.exchange_order_id}"
