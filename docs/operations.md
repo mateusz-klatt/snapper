@@ -1491,6 +1491,16 @@ signal is stored, or two hours after the last write that took too long. If the
 strategy reports a problem of its own or a missing candle at the same time, the
 heartbeat has the code of that one and the reason names both.
 
+When a live strategy blocks an opening or position-increasing signal on a live
+candle that closed past `LIVE_ENTRY_CANDLE_MAX_AGE` (five minutes by default,
+or `params["max_live_entry_candle_age_seconds"]`) — or whose close age cannot be
+verified — it publishes `late_candle_entry_skipped` directly on
+`bus.strategy_late_candle_entry` instead of sharing the single heartbeat
+degradation slot or its one-hour reopen floor. Closes and proven reductions go
+through, opposite-side flips flatten to close the old position, repeated
+standing targets stay silent, and each distinct late candle window alerts
+wallet owners and `read:system_status` observers immediately.
+
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are
 delivered during quiet hours; every other code respects them.

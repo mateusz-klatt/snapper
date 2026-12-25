@@ -67,7 +67,6 @@ from typing import ClassVar
 from loguru import logger
 
 from snapper.application.ai_review.service import AiReviewDecisionOutcome
-from snapper.application.data_quality.candle_audit import candle_timeframe_seconds
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
 from snapper.core.degraded_codes import DEGRADED_FOREIGN_INVENTORY
@@ -91,6 +90,7 @@ from snapper.strategies.heartbeat_consult import DEFAULT_CONSULT_DEADLINE_SECOND
 from snapper.strategies.heartbeat_consult import DEFAULT_MACRO_CONTRACT_SYMBOL
 from snapper.strategies.heartbeat_consult import DEFAULT_MACRO_STALE_AFTER_MINUTES
 from snapper.strategies.heartbeat_consult import HeartbeatConsult
+from snapper.strategies.late_candles import candle_close_age
 
 DEFAULT_MAX_HOLD_HOURS = 24
 """Default wall-clock hold before the time exit."""
@@ -444,9 +444,36 @@ class HeartbeatConsultLive(HeartbeatConsult):
         if self._window_open_at is not None and candle.open_at <= self._window_open_at:
             return None
         self._window_open_at = candle.open_at
-        if not self._can_enter(await self._check_wallet()) or self._is_late(candle):
+        arrived_at = self._current_candle_arrived_at or datetime.now(UTC)
+        if not self._can_enter(await self._check_wallet()):
+            return None
+        late, age = self._check_entry_candle_age(candle, arrived_at)
+        if late:
+            await self._publish_late_candle_skip(
+                candle,
+                age,
+                (self.outputs[0],),
+                max_age=ENTRY_BAR_MAX_AGE,
+            )
             return None
         return await super().on_candle(instrument, candle)
+
+    def _check_entry_candle_age(
+        self,
+        candle: CandleData,
+        arrived_at: datetime,
+    ) -> tuple[bool, timedelta | None]:
+        """Evaluate whether ``candle`` closed within ``ENTRY_BAR_MAX_AGE`` of ``arrived_at``."""
+        age = candle_close_age(candle, arrived_at)
+        if age is not None and age <= ENTRY_BAR_MAX_AGE:
+            return False, age
+        age_desc = (
+            f"closed {age.total_seconds():.0f} s ago" if age is not None else "unverified close age"
+        )
+        logger.warning(
+            f"Strategy {self.name}: entry refused — window {candle.open_at.isoformat()} {age_desc}"
+        )
+        return True, age
 
     def _is_late(self, candle: CandleData) -> bool:
         """Refuse an entry decision on a bar whose window closed long ago.
@@ -455,17 +482,11 @@ class HeartbeatConsultLive(HeartbeatConsult):
             candle: The completed candle behind the entry.
 
         Returns:
-            True once the window closed more than ``ENTRY_BAR_MAX_AGE`` ago.
+            True once the window closed more than ``ENTRY_BAR_MAX_AGE`` ago or
+            when its close age cannot be verified.
         """
-        window_end = candle.open_at + timedelta(seconds=candle_timeframe_seconds(candle.timeframe))
-        age = datetime.now(UTC) - window_end
-        if age <= ENTRY_BAR_MAX_AGE:
-            return False
-        logger.warning(
-            f"Strategy {self.name}: entry refused — window {candle.open_at.isoformat()} "
-            f"closed {age.total_seconds():.0f} s ago"
-        )
-        return True
+        arrived_at = self._current_candle_arrived_at or datetime.now(UTC)
+        return self._check_entry_candle_age(candle, arrived_at)[0]
 
     def _can_enter(self, inventory: WalletInventory | None) -> bool:
         """Decide whether the wallet admits a new entry.
