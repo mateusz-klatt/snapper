@@ -62,6 +62,7 @@ from snapper.core.order_proposal import CK_ORDER_PROPOSAL_QUANTITY
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_REFUSAL
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_SIDE
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_STATUS
+from snapper.core.order_proposal import MAX_KEY_LENGTH
 from snapper.core.order_proposal import MAX_REASON_LENGTH
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
@@ -4523,11 +4524,19 @@ class OrderProposal(Base):
         CheckConstraint(CK_ORDER_PROPOSAL_STATUS, name="ck_order_proposals_status"),
         Index("ix_order_proposals_proposer", "proposed_by_user_public_id", "client_id", "status"),
         Index("ix_order_proposals_owner", "owner_user_public_id", "status"),
+        Index(
+            "ix_order_proposals_key",
+            "proposed_by_user_public_id",
+            "client_id",
+            "idempotency_key",
+            unique=True,
+        ),
     )
 
     public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
     proposed_by_user_public_id: Mapped[str] = mapped_column(UUIDColumn())
     client_id: Mapped[str] = mapped_column(String(255))
+    idempotency_key: Mapped[str] = mapped_column(String(MAX_KEY_LENGTH))
     owner_user_public_id: Mapped[str] = mapped_column(UUIDColumn())
     wallet_public_id: Mapped[str] = mapped_column(UUIDColumn())
     exchange: Mapped[str] = mapped_column(String(32))

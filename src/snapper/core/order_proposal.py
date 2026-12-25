@@ -16,6 +16,7 @@ ProposalStatus = Literal["waiting", "confirmed", "rejected", "withdrawn", "expir
 MAX_WAITING_PROPOSALS: Final[int] = 5
 """How many proposals of one assistant may wait at once, so that it can't flood the list."""
 MAX_REASON_LENGTH: Final[int] = 500
+MAX_KEY_LENGTH: Final[int] = 128
 
 CK_ORDER_PROPOSAL_MODE = "mode IN ('live', 'paper')"
 CK_ORDER_PROPOSAL_SIDE = "side IN ('buy', 'sell')"
@@ -65,6 +66,21 @@ class ProposedOrder:
 
 
 @dataclass(frozen=True, slots=True)
+class ProposalWish:
+    """What the assistant asks for, in its own words. A repeated call has the same.
+
+    Attributes:
+        order: The order.
+        reason: Why the assistant proposes it.
+        replaces: Public ID of the waiting proposal that this one replaces, or None.
+    """
+
+    order: ProposedOrder
+    reason: str
+    replaces: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class Proposer:
     """The login of an assistant.
 
@@ -85,6 +101,7 @@ class NewProposal:
         order: What is proposed.
         proposer: Who proposes it.
         owner_user_public_id: Who may decide.
+        idempotency_key: The same key from the same assistant names the same proposal.
         reason: The assistant's own words.
         reference_price: Price that the assistant's preview used.
         reference_price_at: Time of that price.
@@ -95,6 +112,7 @@ class NewProposal:
     order: ProposedOrder
     proposer: Proposer
     owner_user_public_id: str
+    idempotency_key: str
     reason: str
     reference_price: float
     reference_price_at: datetime

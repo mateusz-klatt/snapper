@@ -30,6 +30,7 @@ _CHECKS = {
 _INDEXES = {
     "proposer": ["proposed_by_user_public_id", "client_id", "status"],
     "owner": ["owner_user_public_id", "status"],
+    "key": ["proposed_by_user_public_id", "client_id", "idempotency_key"],
 }
 
 
@@ -40,6 +41,7 @@ def upgrade() -> None:
         sa.Column("public_id", _UUID, primary_key=True),
         sa.Column("proposed_by_user_public_id", _UUID, nullable=False),
         sa.Column("client_id", sa.String(length=255), nullable=False),
+        sa.Column("idempotency_key", sa.String(length=128), nullable=False),
         sa.Column("owner_user_public_id", _UUID, nullable=False),
         sa.Column("wallet_public_id", _UUID, nullable=False),
         sa.Column("exchange", sa.String(length=32), nullable=False),
@@ -69,7 +71,9 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     for name, columns in _INDEXES.items():
-        op.create_index(f"ix_{_TABLE}_{name}", _TABLE, columns, if_not_exists=True)
+        op.create_index(
+            f"ix_{_TABLE}_{name}", _TABLE, columns, unique=name == "key", if_not_exists=True
+        )
 
 
 def downgrade() -> None:

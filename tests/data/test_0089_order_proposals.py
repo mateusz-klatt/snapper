@@ -73,6 +73,7 @@ def _row(**values: str | float | datetime | None) -> dict[str, object]:
         "public_id": str(uuid7()),
         "proposed_by_user_public_id": _USER,
         "client_id": "assistant",
+        "idempotency_key": str(uuid7()),
         "owner_user_public_id": _USER,
         "wallet_public_id": _USER,
         "exchange": "paper",
@@ -131,6 +132,8 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
         assert indexes == {
             item.name: [column.name for column in item.columns] for item in table.indexes
         }
+        unique = {item["name"] for item in database.get_indexes(table.name) if item["unique"]}
+        assert unique == {item.name for item in table.indexes if item.unique}
         assert _MIGRATION.down_revision == "0088"
 
 
@@ -163,6 +166,7 @@ def test_impossible_proposals_are_refused(dialect: str, source: str) -> None:
         _row(status="refused", decided_at=_NOW),
         _row(refusal_code="proposal_price_moved"),
         _row(public_id=str(valid[0]["public_id"])),
+        _row(idempotency_key=str(valid[0]["idempotency_key"])),
     ]
     with _connection(dialect) as connection:
         if source == "migration":
