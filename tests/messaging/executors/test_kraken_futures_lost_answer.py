@@ -74,6 +74,8 @@ async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
     library.get_orders_status.return_value = {"orders": []}
     library.get_fills.return_value = _fills(*sizes)
     client._trade_client = library
+    client.repository = executor.repository
+    client._tracker = MagicMock()
     client._log_order_to_db = AsyncMock(return_value=(7, "pub-c1"))
     if not answered:
         pending.exchange_order_id = None
