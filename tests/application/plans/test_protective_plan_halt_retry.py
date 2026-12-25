@@ -2599,3 +2599,134 @@ async def test_only_a_lost_live_stop_is_reported(plan_halt_repo: SQLAlchemyRepos
     send.assert_awaited_once()
     page = StrategyCloseRefusedPage.model_validate_json(send.await_args_list[0].kwargs["payload"])
     assert (page.instrument, page.wallet_public_id) == (HALT_INSTRUMENT, "")
+
+
+async def test_live_stop_stays_armed_and_retries_after_transient_db_error(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a live stop armed when a transient DB error interrupts command insert.
+
+    Given: An armed live bracket plan whose first command insert raises OperationalError.
+    When: _dispatch_commands runs during the error and again after the database recovers.
+    Then: The plan stays ARMED instead of failing, and the retry emits one close and
+        activates the plan.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    now = datetime.now(UTC)
+    command: JsonObject = {
+        "command_type": "create",
+        "instrument": HALT_MARKET,
+        "side": "sell",
+        "order_type": "market",
+        "quantity": 1.0,
+        "reduce_only": True,
+        "leverage": 2,
+    }
+    real_insert = plan_service.insert_wallet_admitted_command
+    attempts = 0
+
+    async def fail_once(
+        repository: SQLAlchemyRepository,
+        row: TradeCommandInsertRow,
+    ) -> None:
+        """Raise a transient DB error on the first insert attempt only."""
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError("INSERT", {}, OSError("connection lost"))
+        await real_insert(repository, row)
+
+    monkeypatch.setattr(plan_service, "insert_wallet_admitted_command", fail_once)
+    await service._dispatch_commands(plan_id, [command])
+    plan_after_error = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_after_error is not None
+    assert plan_after_error["status"] == ExecutionPlanStatusEnum.ARMED
+    assert plan_id in service.plans
+
+    retry_state = service._halt_retry_state.get(plan_id)
+    assert retry_state is not None
+    retry_state.next_attempt_at = now - timedelta(seconds=1)
+    await service._dispatch_commands(plan_id, [command])
+    plan_after_retry = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_after_retry is not None
+    assert plan_after_retry["status"] == ExecutionPlanStatusEnum.ACTIVE
+    assert len(await _plan_commands(plan_halt_repo, plan_id)) == 1
+
+
+async def test_live_stop_adopts_committed_child_after_post_commit_db_error(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adopt a committed protective close when the insert reply is lost.
+
+    Given: An armed live bracket plan whose command insert commits and then raises
+        OperationalError.
+    When: _dispatch_commands handles the exception.
+    Then: The plan activates with the committed child instead of entering FAILED.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    command: JsonObject = {
+        "command_type": "create",
+        "instrument": HALT_MARKET,
+        "side": "sell",
+        "order_type": "market",
+        "quantity": 1.0,
+        "reduce_only": True,
+        "leverage": 2,
+    }
+    real_insert = plan_service.insert_wallet_admitted_command
+
+    async def commit_then_lose_reply(
+        repository: SQLAlchemyRepository,
+        row: TradeCommandInsertRow,
+    ) -> None:
+        """Persist the deterministic child row before losing the DB reply."""
+        await real_insert(repository, row)
+        raise OperationalError("COMMIT", {}, OSError("lost reply"))
+
+    monkeypatch.setattr(plan_service, "insert_wallet_admitted_command", commit_then_lose_reply)
+    await service._dispatch_commands(plan_id, [command])
+    plan_after = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_after is not None
+    assert plan_after["status"] == ExecutionPlanStatusEnum.ACTIVE
+    commands = await _plan_commands(plan_halt_repo, plan_id)
+    assert len(commands) == 1
+    assert commands[0].client_order_id in service._client_order_id_index
+
+
+async def test_live_stop_still_fails_on_non_transient_dispatch_error(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserve fail-closed termination for non-transient programming errors.
+
+    Given: An armed live bracket plan whose command insert raises ValueError.
+    When: _dispatch_commands runs.
+    Then: The plan transitions to FAILED rather than spinning indefinitely.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    await service._recover_plans()
+    command: JsonObject = {
+        "command_type": "create",
+        "instrument": HALT_MARKET,
+        "side": "sell",
+        "order_type": "market",
+        "quantity": 1.0,
+        "reduce_only": True,
+        "leverage": 2,
+    }
+    monkeypatch.setattr(
+        plan_service,
+        "insert_wallet_admitted_command",
+        AsyncMock(side_effect=ValueError("invalid close")),
+    )
+    await service._dispatch_commands(plan_id, [command])
+    plan_after = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan_after is not None
+    assert plan_after["status"] == ExecutionPlanStatusEnum.FAILED

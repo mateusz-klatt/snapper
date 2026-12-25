@@ -24,6 +24,9 @@ from uuid import uuid7
 import zmq
 import zmq.asyncio
 from loguru import logger
+from sqlalchemy.exc import DisconnectionError
+from sqlalchemy.exc import InterfaceError
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StopState
@@ -133,6 +136,12 @@ _DECISION_OUTBOX_STREAM = "plan_decisions_outbox"
 _TERMINAL_STATUSES: frozenset[str] = TERMINAL_EXECUTION_PLAN_STATUSES
 _HALT_RETRY_BASE_DELAY_S = 2.0
 _HALT_RETRY_MAX_DELAY_S = 30.0
+_TRANSIENT_DISPATCH_ERRORS: tuple[type[Exception], ...] = (
+    OperationalError,
+    InterfaceError,
+    DisconnectionError,
+    TimeoutError,
+)
 _HALT_BLOCKED_ALERT_AFTER = timedelta(seconds=60)
 _HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
 _HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
@@ -1670,6 +1679,42 @@ class PlanExecutorService(RegisterableProcess):
         """Return whether a plan is a tick-armed protective close plan."""
         return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
 
+    async def _try_adopt_committed_protective_child(self, plan_public_id: str) -> bool:
+        """Adopt a deterministic protective close committed before a dispatch error."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return False
+        try:
+            await self._complete_protective_dispatches([plan_public_id])
+            return await self._refresh_dispatch_state(plan_public_id)
+        except Exception as exc:
+            logger.warning(
+                "PlanExecutorService: could not verify committed child for {}: {}",
+                plan_public_id,
+                exc,
+            )
+            return False
+
+    async def _handle_protective_dispatch_error(
+        self,
+        plan: ExecutionPlanRow,
+        exc: Exception,
+        now: datetime,
+    ) -> bool:
+        """Keep a live stop armed or adopt its child after retryable or transient errors."""
+        plan_public_id = plan["public_id"]
+        if self._is_retryable_refusal(plan, exc):
+            await self._record_retryable_halt_block(
+                plan_public_id, cast(CapsViolationError, exc).cap_type, now
+            )
+            return True
+        if plan["mode"] == ExecutionModeEnum.LIVE and isinstance(exc, _TRANSIENT_DISPATCH_ERRORS):
+            if await self._try_adopt_committed_protective_child(plan_public_id):
+                await self._clear_halt_retry_state(plan_public_id, now)
+                return True
+            await self._record_retryable_halt_block(plan_public_id, self._failure_code(exc), now)
+            return True
+        return False
+
     @staticmethod
     def _is_retryable_refusal(plan: ExecutionPlanRow, exc: Exception) -> bool:
         """Return whether a refused protective close waits instead of ending its plan.
@@ -2065,10 +2110,11 @@ class PlanExecutorService(RegisterableProcess):
                     emitted_command_public_id=client_order_id,
                 )
         except Exception as exc:
-            if not child_ids and is_protective and self._is_retryable_refusal(plan, exc):
-                await self._record_retryable_halt_block(
-                    plan_public_id, cast(CapsViolationError, exc).cap_type, now
-                )
+            if (
+                not child_ids
+                and is_protective
+                and await self._handle_protective_dispatch_error(plan, exc, now)
+            ):
                 return
             logger.error("Command insert failed for plan {}: {}", plan_public_id, exc)
             if not child_ids:
