@@ -78,8 +78,6 @@ async def _insert_trade_command(
     instrument: str = "BTC-USD",
     exchange: str = "kraken",
     mode: str = "live",
-    side: str = "buy",
-    plan_public_id: str | None = None,
 ) -> None:
     """Seed a :class:`TradeCommand` row with defaults for cap-test scenarios."""
     async with repo.session() as s:
@@ -97,16 +95,15 @@ async def _insert_trade_command(
             instrument=instrument,
             mode=mode,
             strategy_id="manual",
-            client_order_id=f"cid-{command_type}-{status}-{instrument}-{side}",
-            venue_client_id=f"vcid-{command_type}-{status}-{instrument}-{side}",
-            side=side,
+            client_order_id=f"cid-{command_type}-{status}",
+            venue_client_id=f"vcid-{command_type}-{status}",
+            side="buy",
             order_type="market",
             quantity=quantity,
             price=price,
             status=status,
             created_at=created_at or _NOW,
             correlation_id=f"corr-{command_type}",
-            plan_public_id=plan_public_id,
         )
         s.add(cmd)
         await s.commit()
@@ -694,6 +691,45 @@ async def _insert_plan(
         await session.commit()
 
 
+async def _insert_plan_command(
+    repo: SQLAlchemyRepository,
+    *,
+    instrument: str,
+    side: str,
+    plan_public_id: str | None,
+) -> None:
+    """Seed one unpriced live plan-linked :class:`TradeCommand` for protective-close tests."""
+    async with repo.session() as session:
+        session.add(
+            TradeCommand(
+                timestamp=_NOW,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                command_type="create",
+                shard_key=f"kraken.{instrument}.live",
+                wallet_public_id="",
+                operator_public_id=None,
+                user_public_id="user-protective",
+                exchange="kraken",
+                instrument=instrument,
+                mode="live",
+                strategy_id="manual",
+                client_order_id=f"cid-{instrument}-{side}",
+                venue_client_id=f"vcid-{instrument}-{side}",
+                side=side,
+                order_type="market",
+                quantity=1.0,
+                price=None,
+                status=TradeCommandStatusEnum.DISPATCHED,
+                created_at=_NOW,
+                correlation_id=f"corr-{instrument}",
+                plan_public_id=plan_public_id,
+            )
+        )
+        await session.commit()
+
+
 @pytest.mark.asyncio
 async def test_get_user_recent_submits_marks_only_protective_plan_closes(
     repo: SQLAlchemyRepository,
@@ -721,12 +757,9 @@ async def test_get_user_recent_submits_marks_only_protective_plan_closes(
         ("MANUAL-NONE", "sell", None),
     ]
     for instrument, side, plan_public_id in cases:
-        await _insert_trade_command(
+        await _insert_plan_command(
             repo,
-            user_public_id="user-protective",
-            command_type="create",
             instrument=instrument,
-            price=None,
             side=side,
             plan_public_id=plan_public_id,
         )
