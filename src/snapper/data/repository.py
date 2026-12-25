@@ -49007,10 +49007,25 @@ class AndroidConfigurationStore:
                 raise AndroidConfigurationError("android_push_configuration_changed") from None
 
     async def disable(self, expected: str | None, write: RegistrationWrite) -> None:
-        """Explicitly retire the expected active configuration without reviving old IDs."""
+        """Explicitly retire the expected active configuration without reviving old IDs.
+
+        A process repeats this at every start with the same runtime file. Once the
+        head is disabled there is nothing left to retire, so a repeated disable
+        changes nothing, whatever revision it expects. An active configuration
+        still needs its exact revision.
+
+        Args:
+            expected: Revision of the head that the caller wants to retire.
+            write: Provenance of the new head.
+
+        Raises:
+            AndroidConfigurationError: When another configuration is active.
+        """
         try:
             async with self.repo.session() as session:
                 current = await self._head(session)
+                if current is not None and current.state == "disabled":
+                    return
                 actual = current.public_id if current is not None else None
                 if actual != expected:
                     raise AndroidConfigurationError("android_push_configuration_changed")
@@ -49019,7 +49034,14 @@ class AndroidConfigurationStore:
                 session.add(self._version(None, "{}", "disabled", write))
                 await session.commit()
         except IntegrityError:
-            raise AndroidConfigurationError("android_push_configuration_changed") from None
+            if not await self._is_disabled():
+                raise AndroidConfigurationError("android_push_configuration_changed") from None
+
+    async def _is_disabled(self) -> bool:
+        """Tell whether another process has already stored the disabled head."""
+        async with self.repo.session() as session:
+            current = await self._head(session)
+            return current is not None and current.state == "disabled"
 
     async def _head(self, session: AsyncSession) -> AndroidPushConfigurationState | None:
         """Lock the active head; its unique slot fences simultaneous first activation."""
