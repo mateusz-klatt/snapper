@@ -46,9 +46,10 @@ the `system.egress.snapshot` ZMQ topic, with sidecar
 Beyond the REST surface, each exchange feed runs a per-subscription
 data-liveness watchdog (`SubscriptionHealthTracker`,
 `infrastructure/exchanges/_subscription_health.py`): a confirmed
-subscription that receives no data for `data_stale_threshold_s` (default
-`300.0`s; `ack_timeout_s` default `15.0`s guards the initial subscribe
-ACK) is marked stale and emits a one-shot log line. Beyond the one-shot
+subscription that receives no decoded data for `data_stale_threshold_s`
+(default `300.0`s; `ack_timeout_s` default `15.0`s guards the initial
+subscribe ACK) is marked stale and emits a one-shot log line (unparseable
+venue payloads do not count as fresh data). Beyond the one-shot
 log line, each publisher periodically flushes the tracker's current
 state into the `instrument_feed_health` table. A token retaining
 `read:system_status` can query it through `GET /api/market/feed-health`

@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 from kraken.spot import SpotWSClient
 
+from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.implementations.kraken_equities import (
@@ -406,8 +407,33 @@ class TestKrakenEquitiesHealthMarks:
             ),
         ):
             client._handle_ticker_message(
-                {"data": ["malformed", {"symbol": 3}]},
+                {"data": ["malformed", {"symbol": 3}, {"symbol": ""}]},
                 envelope_delayed=False,
             )
             client._handle_trade_message({"data": ["malformed", {"symbol": 3}]})
         client._health_tracker.mark_data_seen.assert_not_called()
+
+    def test_unreadable_equities_ticker_leaves_symbol_stale(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Unreadable Equities ticker frame does not refresh subscription freshness.
+
+        Given: A confirmed Equities ticker subscription at t=100,
+        When: An unparseable ticker frame arrives at t=250 and staleness is checked at t=401,
+        Then: The symbol goes stale instead of counting as fresh data.
+        """
+        clock = 100.0
+        monkeypatch.setattr(
+            "snapper.infrastructure.exchanges._subscription_health.time.monotonic",
+            lambda: clock,
+        )
+        client = KrakenEquitiesExchangeClient()
+        client._health_tracker = SubscriptionHealthTracker(data_stale_threshold_s=300.0)
+        client._health_tracker.mark_confirmed("ticker", "MNQM6.CME")
+        clock = 250.0
+        client._handle_ticker_message(
+            {"data": [{"symbol": "MNQM6.CME", "bid": "not-a-number"}]},
+            envelope_delayed=False,
+        )
+        stale = client._health_tracker.list_stale_data(now=401.0)
+        assert [entry.symbol for entry in stale] == ["MNQM6.CME"]
