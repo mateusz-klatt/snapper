@@ -37,6 +37,7 @@ from tests.mcp.raw_dispatch import call_raw_tool
 from tests.mcp.test_manual_order_capability import _accounting_repository
 from tests.mcp.test_order_preview import _NO_LIMITS
 from tests.mcp.test_order_preview import _ORDER
+from tests.mcp.test_order_preview import _charge
 from tests.mcp.test_order_preview import _pricing
 from tests.mcp.test_order_preview import _written
 from tests.mcp.test_tools import _build_server
@@ -52,6 +53,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Provide a paper wallet and tradable BTC-USD instrument without trading limits."""
     monkeypatch.setattr(mcp_tools, "is_tradeable", lambda _symbol, _exchange: True)
     monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    _charge(monkeypatch, 0.008)
     repository = _accounting_repository("paper")
     repository.get_user_trading_caps.return_value = _NO_LIMITS
     repository.count_user_open_commands.return_value = 3

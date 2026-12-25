@@ -581,6 +581,21 @@ async def test_unpriced_exempted_protective_close_does_not_block_later_orders(
     await seed_cap_reduction_exemption(halt_repo, "true")
     async with halt_repo.session() as session:
         session.add(
+            User(
+                public_id="creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username="creator",
+                email=None,
+                password_hash="not-used",
+                role=UserRole.ADMIN.value,
+                is_active=True,
+                created_at=now,
+            )
+        )
+        session.add(
             UserTradingCaps(
                 public_id="caps-creator",
                 timestamp=now,
