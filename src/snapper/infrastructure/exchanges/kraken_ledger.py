@@ -517,12 +517,13 @@ def classify_ledger_window(
         unfaithful: Whether a row was outside the window or contradicted an earlier row.
 
     Returns:
-        ``ok`` when the unique ids equal ``count``, ``ledger_backlog`` when the
-        budget stops short, otherwise ``ledger_cursor_gap``.
+        ``ok`` when a finished faithful walk collected at least ``count`` unique ids,
+        ``ledger_backlog`` when the budget stops before a short page without unfaithful
+        rows, otherwise ``ledger_cursor_gap``.
     """
-    if reported is None or (exhausted and seen < reported and not unfaithful):
+    if reported is None or (exhausted and not unfaithful):
         return "ledger_backlog"
-    if unfaithful or seen != reported:
+    if unfaithful or seen < reported:
         return "ledger_cursor_gap"
     return "ok"
 
@@ -551,7 +552,11 @@ async def collect_ledger_window(
     request: LedgerCollectRequest,
     fetch_page: Callable[[LedgerPageQuery], Awaitable[KrakenLedgerPage]],
 ) -> LedgerWindowOutcome:
-    """Page Ledgers under a fixed end until the count is met or the budget stops.
+    """Page Ledgers under a fixed end until a short or empty page or budget stop.
+
+    Matches the Spot ``LedgerWalker`` contract: Kraken documents ``count`` as
+    unreliable, so paging never stops early on a full page and count changes
+    update ``state.reported`` to the latest page's value instead of aborting.
 
     Args:
         request: Frozen window and remaining API-counter points.
@@ -573,15 +578,9 @@ async def collect_ledger_window(
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
             return _outcome(state, request)
-        if not _accept_count(state, page.count):
-            return _outcome(state, request, forced="ledger_cursor_gap")
+        state.reported = page.count
         _absorb_page(state.absorb, page, request)
-        if _page_completes(
-            len(page.entries),
-            _received_count(state, request),
-            page.count,
-            request.page_size,
-        ):
+        if len(page.entries) < request.page_size:
             return _outcome(state, request)
     state.exhausted = True
     return _outcome(state, request)
@@ -717,21 +716,6 @@ def _absorb_page(absorb: _Absorb, page: KrakenLedgerPage, request: LedgerCollect
             continue
         if current != entry:
             absorb.unfaithful = True
-
-
-def _accept_count(state: _Collect, count: int) -> bool:
-    """Record the first count and refuse a later page whose count moved."""
-    if state.reported is not None and state.reported != count:
-        return False
-    state.reported = count
-    return True
-
-
-def _page_completes(page_len: int, seen: int, reported: int, page_size: int) -> bool:
-    """Return whether another offset page cannot add ids for this count."""
-    if page_len == 0 or page_len < page_size:
-        return True
-    return seen >= reported
 
 
 async def _fetch_page(
