@@ -1230,3 +1230,65 @@ def test_forgetting_a_symbol_drops_its_open_minute() -> None:
     builder.forget_symbol_history("BTC-USD")
     bars = builder.pop_completed(minute + timedelta(minutes=1))
     assert [bar.symbol for bar in bars] == ["ETH-USD"]
+
+
+@pytest.mark.parametrize(
+    ("complete_from_minute", "expected"),
+    [(19, [19, 20]), (20, [20]), (21, [])],
+)
+def test_first_traded_minute_of_a_live_stream_is_complete(
+    complete_from_minute: int, expected: list[int]
+) -> None:
+    """A new symbol's first trade completes its minute only inside the live stretch.
+
+    Given: A stream whose every trade arrived since the start of some minute.
+    When: The symbol's first two trades arrive at 21:19:18 and 21:20:18.
+    Then: Exactly the minutes since that start are emitted.
+    """
+    builder = TradeCandleBuilder()
+    minute = datetime(2026, 12, 23, 21, 0, tzinfo=UTC)
+    for offset in (19, 20):
+        at = minute + timedelta(minutes=offset, seconds=18)
+        builder.update(
+            _trade("EV-EUR", 1.0, 1.0, at),
+            observed_at=at,
+            complete_from=minute + timedelta(minutes=complete_from_minute),
+        )
+    bars = builder.pop_completed(minute + timedelta(minutes=30))
+    assert [bar.interval_begin.minute for bar in bars] == expected
+
+
+def test_live_stretch_proves_nothing_after_an_eviction() -> None:
+    """A builder that dropped a symbol for space can't trust the stream's start alone.
+
+    Given: Room for one symbol, and BTC-USD dropped for ETH-USD within 11:00.
+    When: BTC-USD trades again at 11:00 and 11:01, on a stream live since 10:00.
+    Then: Its 11:00 lacks the first trade and is withheld, 11:01 and 11:02 are emitted.
+    """
+    builder = TradeCandleBuilder(retention=TradeCandleRetentionPolicy(max_symbols=1))
+    base = datetime(2026, 12, 16, 11, 0, 5, tzinfo=UTC)
+    live = base.replace(hour=10, second=0)
+    for symbol, seconds in (("BTC-USD", 0), ("ETH-USD", 10), ("BTC-USD", 20)):
+        builder.update(
+            _trade(symbol, 1.0, 1.0, base + timedelta(seconds=seconds)), complete_from=live
+        )
+    for minutes in (1, 2):
+        builder.update(
+            _trade("BTC-USD", 1.0, 1.0, base + timedelta(minutes=minutes)), complete_from=live
+        )
+    bars = builder.pop_completed(base + timedelta(minutes=5))
+    assert [bar.interval_begin.minute for bar in bars] == [1, 2]
+
+
+def test_start_of_the_live_stretch_must_be_utc() -> None:
+    """Refuse a boundary whose instant is ambiguous.
+
+    Given: A live stretch that starts at a time without a zone.
+    When: A trade is folded with it.
+    Then: The builder refuses it.
+    """
+    with pytest.raises(ValueError, match="must be UTC"):
+        TradeCandleBuilder().update(
+            _trade("BTC-USD", 1.0, 1.0, datetime(2026, 12, 16, 11, tzinfo=UTC)),
+            complete_from=datetime(2026, 12, 16, 11),
+        )

@@ -1132,6 +1132,25 @@ GET /api/orders?symbol=BTC-USD&exchange=kraken&limit=100&offset=0&order_terms=1
 }
 ```
 
+### GET /api/orders/not-placed
+
+Orders that ended before a venue gave them an ID, newest first, each with its
+stored reason. Snapper refused or didn't send them, or the venue refused them.
+`GET /api/orders` doesn't have them. An order that the reconciliation finds at
+the venue later leaves this list.
+
+Permission `read:orders`, and the same wallets as `GET /api/orders`.
+
+| Parameter | Default | |
+|---|---|---|
+| `hours` | 24 | how far back to look, at most 168 |
+| `limit` | 20 | at most 100 |
+| `operator_public_id`, `wallet_public_id` | | optional scope |
+
+```http
+GET /api/orders/not-placed?hours=24&limit=20
+```
+
 ### POST /api/orders
 
 Create a manual order via a `manual_once` execution plan. Requires

@@ -1,5 +1,7 @@
 """Tests for Kraken Spot subscription ACK health tracking."""
 
+from datetime import datetime
+from datetime import tzinfo
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -12,6 +14,7 @@ from snapper.infrastructure.exchanges._subscription_health import SubscriptionHe
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 
 
@@ -97,7 +100,9 @@ class TestKrakenSpotSubscriptionAck:
                 "result": {"channel": "trade", "symbol": "ETH/USD"},
             }
         )
-        client._health_tracker.mark_confirmed.assert_called_once_with("trade", "ETH/USD")
+        client._health_tracker.mark_confirmed.assert_called_once_with(
+            "trade", "ETH/USD", venue_time=None
+        )
 
     @pytest.mark.asyncio
     async def test_trade_failure_ack_marks_failed(self, client: KrakenExchangeClient) -> None:
@@ -896,3 +901,163 @@ def test_fast_trade_dark_recovery_maps_known_symbols_and_skips_unknown() -> None
     ):
         client.set_fast_trade_dark_recovery(frozenset({"BTC-EUR", "NOPE-EUR"}))
     assert client._health_tracker._fast_dark_symbols == {"trade": frozenset({"BTC/EUR"})}
+
+
+def _raw_trade(at: datetime, trade_id: int) -> dict[str, object]:
+    """Build one BTC/EUR trade as Kraken sends it."""
+    return {
+        "symbol": "BTC/EUR",
+        "side": "buy",
+        "price": 90000.0,
+        "qty": 0.01,
+        "ord_type": "market",
+        "trade_id": trade_id,
+        "timestamp": at.isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _answer(symbol: str, time_out: str | None) -> dict[str, object]:
+    """Build Kraken's answer to a trade subscription."""
+    answer: dict[str, object] = {
+        "method": "subscribe",
+        "success": True,
+        "result": {"channel": "trade", "symbol": symbol},
+    }
+    return answer if time_out is None else {**answer, "time_out": time_out}
+
+
+def _at(text: str) -> datetime:
+    """Read a time of the day of the example."""
+    return datetime.fromisoformat(f"2026-12-23T{text}+00:00")
+
+
+class _LocalClock(datetime):
+    """A local clock that shows the time of the first trade."""
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        """Return the fixed time, which only the older rule reads."""
+        return _at("21:19:18").astimezone(tz)
+
+
+@pytest.fixture
+def local_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the client receive every trade on the day of the example."""
+    monkeypatch.setattr(kraken_module, "datetime", _LocalClock)
+
+
+def _quiet_client(clock: MagicMock) -> KrakenExchangeClient:
+    """Return a client whose BTC/EUR stream was quiet and was claimed for recovery."""
+    client = KrakenExchangeClient(api_key="k", api_secret="s")
+    client._trade_built_candles_enabled = True
+    client._trade_candle_fold_since = 0.0
+    clock.time.return_value = clock.monotonic.return_value = 1000.0
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR", venue_time=_at("18:00:00"))
+    clock.time.return_value = clock.monotonic.return_value = 11000.0
+    assert client._health_tracker.mark_dark_recovery("trade", "BTC/EUR")
+    client._on_dark_recovery_claimed("trade", "BTC/EUR")
+    return client
+
+
+def _minutes(client: KrakenExchangeClient) -> list[int]:
+    """Return the minutes of the hour that get a candle."""
+    bars = client._trade_built_candle_builder.pop_completed(_at("21:30:00"))
+    return [bar.interval_begin.minute for bar in bars]
+
+
+@pytest.mark.usefixtures("local_clock")
+@pytest.mark.parametrize(
+    ("time_out", "expected"),
+    [
+        pytest.param("2026-12-23T21:14:52.123456789Z", [19, 20], id="live-before-the-minute"),
+        pytest.param("2026-12-23T21:18:59.999999Z", [19, 20], id="live-just-before-the-minute"),
+        pytest.param("2026-12-23T21:19:00.350000Z", [20], id="live-within-the-minute"),
+        pytest.param("2026-12-23T23:14:52+02:00", [19, 20], id="another-zone"),
+        pytest.param("2026-12-23T21:14:52", [20], id="time-without-a-zone"),
+        pytest.param("soon", [20], id="unreadable-time"),
+        pytest.param(None, [20], id="no-time"),
+    ],
+)
+async def test_first_trade_after_a_quiet_stretch_gets_its_candle(
+    time_out: str | None, expected: list[int]
+) -> None:
+    """Kraken's own time of the answer decides whether the first traded minute is complete.
+
+    Given: A quiet stream that was claimed for recovery, and a tracker whose clock is years off.
+    When: Kraken answers, and trades arrive at 21:19:18 and 21:20:18.
+    Then: 21:19 gets a candle only if Kraken's answer is from an earlier minute.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _quiet_client(clock)
+        await client._on_message(_answer("BTC/EUR", time_out))
+        client._handle_trade_data([_raw_trade(_at("21:19:18"), 2)])
+        client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
+    assert _minutes(client) == expected
+
+
+@pytest.mark.usefixtures("local_clock")
+async def test_a_trade_before_the_answer_starts_an_unproven_stretch() -> None:
+    """A stream that came back with a trade can't vouch for that trade's minute.
+
+    Given: A quiet stream that was claimed for recovery.
+    When: A trade arrives at 21:19:18 before Kraken's answer, and another at 21:20:18.
+    Then: Only 21:20 gets a candle.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _quiet_client(clock)
+        client._handle_trade_data([_raw_trade(_at("21:19:18"), 2)])
+        await client._on_message(_answer("BTC/EUR", "2026-12-23T21:19:18.5Z"))
+        client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
+    assert _minutes(client) == [20]
+
+
+@pytest.mark.usefixtures("local_clock")
+@pytest.mark.parametrize(
+    ("time_out", "expected"),
+    [
+        pytest.param("2026-12-23T21:19:05Z", [20], id="answer-within-the-minute"),
+        pytest.param("2026-12-23T21:18:05Z", [19, 20], id="answer-before-the-minute"),
+        pytest.param(None, [20], id="answer-from-before-the-break"),
+    ],
+)
+async def test_after_a_reconnect_only_a_new_answer_proves_a_minute(
+    time_out: str | None, expected: list[int]
+) -> None:
+    """The builder is replaced when a connection breaks, so an older answer is void.
+
+    Given: A stream that Kraken confirmed at 21:14:52, and then a broken connection.
+    When: The builder is replaced, Kraken answers again or not, and trades arrive.
+    Then: The first traded minute gets a candle only after a new answer from before it.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _quiet_client(clock)
+        await client._on_message(_answer("BTC/EUR", "2026-12-23T21:14:52Z"))
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken.time.monotonic",
+            return_value=11100.0,
+        ):
+            client.reset_trade_candle_epoch()
+        clock.monotonic.return_value = 11200.0
+        if time_out is not None:
+            client.await_trade_replay(["BTC/EUR"])
+            await client._on_message(_answer("BTC/EUR", time_out))
+        client._handle_trade_data([_raw_trade(_at("21:19:18"), 2)])
+        client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
+    assert _minutes(client) == expected
+
+
+@pytest.mark.usefixtures("local_clock")
+async def test_a_lost_trade_voids_the_answer() -> None:
+    """After a trade that couldn't be read, the minute of the next one isn't complete.
+
+    Given: A stream that Kraken confirmed at 21:14:52.
+    When: A trade at 21:19:05 can't be parsed, and good ones follow at 21:19:18 and 21:20:18.
+    Then: Only 21:20 gets a candle.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _quiet_client(clock)
+        await client._on_message(_answer("BTC/EUR", "2026-12-23T21:14:52Z"))
+        client._handle_trade_data([{**_raw_trade(_at("21:19:05"), 1), "price": None}])
+        client._handle_trade_data([_raw_trade(_at("21:19:18"), 2)])
+        client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
+    assert _minutes(client) == [20]

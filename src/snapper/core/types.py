@@ -683,6 +683,15 @@ TERMINAL_FILL_TIMEOUT_SECONDS = 420.0
 TERMINAL_REVIEW_SECONDS = 60.0
 """Review a provisional terminal for one reconciliation interval."""
 
+ORDER_STATUS_REASON_VENUE_LOOKUP = "venue_lookup_running"
+"""``OrderData.reason`` marker on the first ``unknown`` of an order without an answer.
+
+The executor sends it before it asks the venue for the order. The trader holds
+the order's guard from then on, as for every ``unknown``. The owner isn't
+alerted yet, because the lookups may settle the order within seconds. If they
+don't, a second ``unknown`` without this marker follows, and that one alerts.
+"""
+
 ORDER_STATUS_REASON_ADOPTED = "adopted"
 """``OrderData.reason`` marker on adoption-shaped ACCEPTED publishes (#155).
 

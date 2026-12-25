@@ -94,7 +94,9 @@ class AmbiguousOrderSubmitError(RuntimeError):
             in flight, and any order under this client id has been
             resting since an earlier delivery, so the first lookup is
             already meaningful. Adapters must not set True for a failure
-            whose response never arrived.
+            whose response never arrived, for an error that a proxy or a
+            gateway wrote instead of the venue, or for a success without
+            a usable order id: that order probably exists.
     """
 
     def __init__(

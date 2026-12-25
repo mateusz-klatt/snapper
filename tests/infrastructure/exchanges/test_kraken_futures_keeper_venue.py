@@ -6,6 +6,9 @@ test can reach Kraken. All numbers are invented.
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import threading
 from asyncio import Task
@@ -687,6 +690,8 @@ async def test_reads_the_fills_of_our_orders(scene: _Scene) -> None:
         ({"fill_id": None}, "fill_id is missing or not a text"),
         ({"fill_id": ""}, "fill_id is missing or not a text"),
         ({"fill_id": "x" * (MAX_EVENT_LENGTH - 4)}, "fill_id is too long to be stored"),
+        ({"symbol": "PF_XBTUSD"}, "a fill of our order belongs to another contract"),
+        ({"symbol": None}, "symbol is missing or not a text"),
         ({"side": "long"}, "side is neither buy nor sell"),
         ({"side": None}, "side is missing or not a text"),
         ({"size": 0}, "size is not above zero"),
@@ -737,6 +742,36 @@ async def test_a_reply_without_fills_is_an_error(scene: _Scene) -> None:
     assert "fills is missing or not a list" in await _read_error(scene, "fills")
 
 
+def _signature(request: PreparedRequest) -> str:
+    """Sign a request as Kraken's documentation describes it, without the library."""
+    path = request.path_url.partition("?")[0].removeprefix("/derivatives")
+    body, nonce = request.body or "", request.headers["Nonce"]
+    assert isinstance(body, str) and isinstance(nonce, str)
+    message = f"{body}{nonce}{path}"
+    digest = hashlib.sha256(message.encode()).digest()
+    signature = hmac.new(base64.b64decode(_SECRET), digest, hashlib.sha512).digest()
+    return base64.b64encode(signature).decode()
+
+
+async def test_readings_are_signed_like_orders(scene: _Scene) -> None:
+    """Every private reading carries a signature that Kraken can verify.
+
+    Given: A connection with a known secret.
+    When: Position, account and fills are read.
+    Then: Each signature fits its request, and the public price has none.
+    """
+    with _as_executor():
+        await scene.venue.read_position(_ETH)
+        await scene.venue.read_account(_ETH)
+        await scene.venue.read_fills([_OPEN])
+
+    *_, price, fills = scene.kraken.requests
+    signed = [item for item in scene.kraken.requests if item is not price]
+    assert len(signed) == 4 and fills in signed
+    assert [item.headers["Authent"] for item in signed] == [_signature(item) for item in signed]
+    assert "Authent" not in price.headers
+
+
 async def test_an_opening_order_has_a_deadline(scene: _Scene) -> None:
     """The texts of an opening order are exactly these.
 
@@ -752,7 +787,7 @@ async def test_an_opening_order_has_a_deadline(scene: _Scene) -> None:
     assert request.method == "POST"
     assert request.url == "https://demo-futures.kraken.com/derivatives/api/v3/sendorder"
     assert request.headers["APIKey"] == _KEY
-    assert request.headers["Authent"]
+    assert request.headers["Authent"] == _signature(request)
     assert request.body == (
         "orderType=mkt&symbol=PF_ETHUSD&side=buy&size=0.018"
         f"&cliOrdId={_OPEN.client_order_id}"
@@ -910,6 +945,35 @@ async def test_a_closing_order_without_its_details_is_a_problem(scene: _Scene) -
 
     assert answer.problem == REDUCE_ONLY_IGNORED
     assert answer.record is not None
+
+
+@pytest.mark.parametrize(
+    ("details", "is_ours"),
+    [
+        ({"symbol": "PF_ETHUSD", "side": "buy"}, True),
+        ({"symbol": "pf_ethusd"}, True),
+        ({"symbol": "PF_XBTUSD", "side": "buy"}, False),
+        ({"symbol": 7}, False),
+        ({"symbol": "PF_ETHUSD", "side": "sell"}, False),
+        ({"side": ["buy"]}, False),
+    ],
+)
+async def test_an_execution_of_something_else_is_no_answer(
+    scene: _Scene, details: JsonObject, is_ours: bool
+) -> None:
+    """Contract and side of every execution have to fit the order.
+
+    Given: Two executions, of which the second one names a contract or a side.
+    When: An opening order gets them as its answer.
+    Then: They count only if nothing contradicts the order. Otherwise nobody knows.
+    """
+    named = _execution(0.009, 3000.5) | {"orderPriorExecution": details}
+    scene.reply("sendorder", _status("filled", _execution(0.009, 3000.5), named))
+
+    answer = await _send(scene, _sent())
+
+    assert (answer.record is not None) is is_ours
+    assert answer.problem == (None if is_ours else UNCLEAR_REPLY)
 
 
 async def test_the_replies_in_the_documentation_are_understood(scene: _Scene) -> None:
@@ -1416,7 +1480,8 @@ async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> 
 
     Given: A VPN that needs 21 seconds to fail before anything was sent.
     When: An opening and a closing order are sent.
-    Then: Only the closing one is tried again. The opening one was never sent, so it expired.
+    Then: Only the closing one is tried again. The opening one counts as possibly executed,
+        because its first try only seems to have failed before anything was sent.
     """
     scene.kraken.on_request = lambda: scene.clock.advance(21)
     scene.reply("sendorder", ConnectTimeout())
@@ -1426,9 +1491,7 @@ async def test_a_second_try_can_come_too_late(scene: _Scene, vpn: _VpnRoute) -> 
         assert scene.kraken.paths == ["sendorder"]
         closing = await scene.venue.send(_sent(_CLOSE))
 
-    assert opening.record is not None
-    assert opening.record.event == EXPIRED
-    assert closing == KeeperAnswer(None, NO_REPLY)
+    assert opening == closing == KeeperAnswer(None, NO_REPLY)
     assert scene.kraken.paths == ["sendorder"] * 3
     assert "released" in vpn.events
 

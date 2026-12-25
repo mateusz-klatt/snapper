@@ -134,6 +134,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ORDER_STATUS_REASON_ADOPTED
+from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import TERMINAL_FILL_TIMEOUT_SECONDS
 from snapper.core.types import TERMINAL_REVIEW_SECONDS
 from snapper.core.types import CancelEventType
@@ -459,6 +460,9 @@ Two recon intervals: gives the lifecycle fold and the ghost-adoption
 sweep a chance to resolve the command from durable evidence or the
 open-orders snapshot first, and comfortably exceeds the dispatch TTL
 so no in-flight frame is still legitimately pending."""
+
+_DISPATCHED_ALERT_MAX_AGE_S = 86400.0
+"""Older unresolved commands are only logged, so a restart can't alert for each of them."""
 
 _ABSENCE_REJECT_MAX_AGE_S = 3600.0
 """Command age beyond which venue absence stops being authoritative.
@@ -1375,6 +1379,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self._ambiguous_rotation_offset: int = 0
         self._dispatched_rotation_offset: int = 0
         self._dispatched_absence_counts: dict[str, int] = {}
+        self._dispatched_unknown_published: set[str] = set()
         self._ghost_foreign_warned: OrderedDict[str, None] = OrderedDict()
         self._pending_rejected_restores: dict[str, TradeCommandRow] = {}
         self._gap_fee_deferrals: dict[str, int] = {}
@@ -3546,7 +3551,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         on no evidence could fabricate a terminal state for a live
         order, while dropping leaves the row DISPATCHED for the
         reconciler's stale WARN and the engine's timeout valve. Only
-        an AUTHORITATIVE absence rejects.
+        an AUTHORITATIVE absence rejects. For an order that has only just
+        become stale it isn't authoritative yet, see :meth:`_find_stale_order`.
 
         REJECTED (not the expired suffix) is deliberate: the trader's
         OrderData handler clears engine intent only on ``rejected``;
@@ -3578,10 +3584,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return True
         try:
-            async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
-                snapshot = await self.exchange_client.find_order_by_client_id(
-                    order.client_order_id, order.instrument
-                )
+            snapshot = await self._find_stale_order(self.exchange_client, order, age_s - ttl)
         except Exception as e:
             logger.warning(
                 f"[{exchange_name}] STALE command {order.client_order_id} dropped "
@@ -3630,6 +3633,43 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             }
         )
         return True
+
+    async def _find_stale_order(
+        self, exchange_client: ExchangeClientBase, order: OrderRequestData, late_s: float
+    ) -> ExchangeOrderSnapshot | None:
+        """Look up a stale order, and trust its absence only when no send can be under way.
+
+        The process before this one may have sent the order and stopped before
+        it could store that the answer got lost. It sent nothing older than the
+        dispatch TTL, so the order's age tells how long the venue may still
+        accept it. One lookup is counted on top, because the TTL is checked
+        shortly before the send. A younger order stays dispatched, and the
+        sweep of the reconciliation decides after two later lookups. An older
+        one is settled here, also after a long outage.
+
+        Args:
+            exchange_client: Venue client to ask.
+            order: The stale order.
+            late_s: Seconds since the order passed the dispatch TTL.
+
+        Returns:
+            The venue's order, or None when the venue proves that it has none.
+
+        Raises:
+            RuntimeError: If the venue doesn't know the order but may still accept it.
+        """
+        async with asyncio.timeout(_AMBIGUOUS_VERIFY_TIMEOUT_S):
+            snapshot = await exchange_client.find_order_by_client_id(
+                order.client_order_id, order.instrument
+            )
+        acceptable_s = self._late_acceptance_s(order)
+        if (
+            snapshot is None
+            and acceptable_s > 0
+            and late_s < (acceptable_s + _AMBIGUOUS_VERIFY_TIMEOUT_S)
+        ):
+            raise RuntimeError("the venue may still accept an order sent before a restart")
+        return snapshot
 
     def _resolve_dispatch_ttl(self) -> float:
         """Return the dispatch TTL from settings, tolerating test doubles.
@@ -4757,8 +4797,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         That cost is only defensible where the delay buys something.
 
         - Response lost (``venue_answered`` False, or no originating
-          error at all — every transport failure, and the recon-cycle
-          re-verification of an already-parked entry):
+          error at all — every transport failure, a success without a
+          usable order id, and the recon-cycle re-verification of an
+          already-parked entry):
           ``_AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S``, worst case ~62s
           of blocking. Two rationales carry it, and BOTH are specific to
           a lost response. The venue needs a moment to materialize an
@@ -4768,8 +4809,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
           anyway, so resolving the current order's truth first is worth
           more than dispatching the next one into the same outage.
         - Venue answered but unclassifiable (``venue_answered`` True —
-          Kraken Spot or Futures unmapped refusals, plus any successful
-          venue response carrying a falsy order id):
+          Kraken Spot or Futures unmapped refusals):
           ``_AMBIGUOUS_VERIFY_DELAYS_VENUE_ANSWERED_S``, first lookup
           immediate. NEITHER rationale above transfers. The venue is
           healthy and answered synchronously, so the queued cancel
@@ -5131,8 +5171,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         authoritative not-found answers). Only when verification cannot
         resolve — venue unreachable, lookup unsupported — does the
         entry park: a non-terminal ``order_submit_unknown`` venue event
-        is recorded and a single UNKNOWN order event is published — the
-        engine holds its guard on it and the operator is alerted.
+        is recorded and an UNKNOWN order event is published that alerts
+        the operator.
+
+        The engine hears of it earlier: an UNKNOWN with the reason
+        ``ORDER_STATUS_REASON_VENUE_LOOKUP`` goes out before the first
+        lookup. The lookups can take longer than the engine's in-flight
+        timeout, and without this event it would drop its guard meanwhile.
+        That event alerts nobody and is sent once. If the send fails, the
+        lookups start anyway and the later event is still retried.
 
         The durable venue-event write is best-effort here: if it fails
         (likely the same outage), holding the engine guard via the
@@ -5158,6 +5205,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"[{exchange_name}] Order {order.client_order_id} submit AMBIGUOUS "
             f"(order may exist on venue): {error} (cause: {error.__cause__!r})"
         )
+        if not pending.unknown_published:
+            await self._publish_order_status(
+                order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_VENUE_LOOKUP
+            )
         if await self._verify_ambiguous_submit(order, pending, error):
             return
         await self._record_submit_unknown(order, error, exchange_name)
@@ -6551,8 +6602,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ambiguous network failures where the order may have executed —
         into the definitive-reject path. A missing snapshot or falsy
         venue id is equally placement-unproven: a successful venue
-        response without a usable identity cannot prove refusal, so it
-        raises ``AmbiguousOrderSubmitError`` with ``venue_answered=True``.
+        response without a usable identity cannot prove refusal. The order
+        probably exists, so it raises ``AmbiguousOrderSubmitError`` like a
+        lost answer, and the lookups wait until the venue must list it.
 
         Args:
             order: Order request data containing order details.
@@ -6618,7 +6670,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     f"{exchange_name} answered the submit without a usable exchange order id "
                     f"({None if result is None else result.id!r}; order may exist)"
                 ),
-                venue_answered=True,
             )
         exchange_order_id = result.id
         pending = self.pending_orders.get(order.client_order_id)
@@ -9629,6 +9680,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         for stale_cid in tuple(self._dispatched_absence_counts):
             if stale_cid not in candidate_cids:
                 self._dispatched_absence_counts.pop(stale_cid, None)
+        self._dispatched_unknown_published &= candidate_cids
         if not candidates:
             return
         budget = _DISPATCHED_VERIFY_PER_CYCLE_MAX
@@ -9678,15 +9730,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name = self._get_exchange_name()
         cid = cmd["client_order_id"]
         snapshot, lookup_finished = await self._lookup_dispatched_snapshot(cmd, cid, exchange_name)
-        if lookup_finished:
-            return
         order = self._reconstruct_dispatched_order(cmd, cid, exchange_name)
         if order is None:
+            return
+        if lookup_finished:
+            await self._report_dispatched_unknown(cmd, order)
             return
         if snapshot is not None:
             await self._adopt_dispatched_snapshot(cmd, order, snapshot, cid, exchange_name)
             return
         if await self._refuse_inconsistent_command_material(order):
+            await self._report_dispatched_unknown(cmd, order)
             return
         await self._handle_absent_dispatched_command(
             cmd, order, cid, allow_reject=allow_reject, exchange_name=exchange_name
@@ -9747,9 +9801,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Adopt an unresolved dispatched command that venue lookup found."""
         self._dispatched_absence_counts.pop(cid, None)
-        if cid in self.pending_orders or not self._can_address_snapshot(
-            snapshot, cid, instrument=order.instrument
-        ):
+        if cid in self.pending_orders:
+            return
+        if not self._can_address_snapshot(snapshot, cid, instrument=order.instrument):
+            await self._report_dispatched_unknown(cmd, order)
             return
         pending = PendingOrderState(request=order)
         await self._repair_adopted_order_row(order, snapshot, pending)
@@ -9783,6 +9838,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"x{count} but the dispatch TTL is disabled — a frame may still be in "
                 f"flight at any age, NOT auto-rejecting; operator attention required"
             )
+            await self._report_dispatched_unknown(cmd, order)
             return
         age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
         if age_s >= _ABSENCE_REJECT_MAX_AGE_S:
@@ -9792,8 +9848,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"absence non-authoritative; NOT auto-rejecting, operator attention "
                 f"required"
             )
+            await self._report_dispatched_unknown(cmd, order)
             return
         await self._reject_absent_dispatched_command(cmd, order, cid, exchange_name, count)
+
+    async def _report_dispatched_unknown(
+        self, cmd: TradeCommandRow, order: OrderRequestData
+    ) -> None:
+        """Alert once that a dispatched command could not be settled.
+
+        The process that sent the order may have died after its early
+        ``unknown``, which holds the engine's guard and alerts nobody. Without
+        this event the engine would wait in silence. A failed send is repeated
+        in the next cycle.
+
+        Args:
+            cmd: The unresolved command.
+            order: The order request rebuilt from it.
+        """
+        cid = order.client_order_id
+        age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
+        if cid in self._dispatched_unknown_published or age_s >= _DISPATCHED_ALERT_MAX_AGE_S:
+            return
+        if await self._publish_order_status(order, OrderEventEnum.UNKNOWN):
+            self._dispatched_unknown_published.add(cid)
 
     async def _reject_absent_dispatched_command(
         self,

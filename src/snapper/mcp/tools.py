@@ -1709,6 +1709,8 @@ async def _get_order_status_tool(
                     "plan_public_id": command_row["plan_public_id"],
                     "wallet_public_id": command_row["wallet_public_id"],
                     "status": "pending_dispatch",
+                    "command_status": command_row["status"],
+                    "last_error": command_row["last_error"],
                     "execution_history": [],
                 }
             ),
@@ -2900,7 +2902,9 @@ def register_mcp_tools(
             command exists but the exchange has not ACK'd a row yet,
             the envelope returns ``status="pending_dispatch"`` with
             ``plan_public_id`` populated from the trade-command row
-            (synthetic placeholder). When the command itself is
+            (synthetic placeholder). ``command_status`` and
+            ``last_error`` then say whether the command still waits,
+            has expired or is refused, and why. When the command itself is
             unknown OR not in the caller's wallet scope, returns
             ``error_code="order_not_found"`` (anti-enumeration).
         """
