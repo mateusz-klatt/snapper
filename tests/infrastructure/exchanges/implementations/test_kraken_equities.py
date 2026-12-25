@@ -1902,12 +1902,16 @@ class TestRealtimeAuthWebSocket:
             return_value="CLM6.NYMEX",
         ):
             await anext(gen)
+            req = next(iter(c._subscription_cache.values()))
             await gen.aclose()
-        assert ws.subscribe.await_count == 2
-        for call_args in ws.subscribe.await_args_list:
-            assert call_args.kwargs["params"]["token"] == "token-1"
-        req = next(iter(c._subscription_cache.values()))
+        ws.subscribe.assert_awaited_once()
+        ws.unsubscribe.assert_awaited_once()
+        assert ws.subscribe.await_args is not None
+        assert ws.unsubscribe.await_args is not None
+        assert ws.subscribe.await_args.kwargs["params"]["token"] == "token-1"
+        assert ws.unsubscribe.await_args.kwargs["params"]["token"] == "token-1"
         assert "token" not in req.parameters_json
+        assert c._subscription_cache == {}
 
     @pytest.mark.asyncio
     async def test_trade_subscribe_and_cleanup_inject_token_without_caching_it(self) -> None:
@@ -1938,12 +1942,16 @@ class TestRealtimeAuthWebSocket:
             return_value="CLM6.NYMEX",
         ):
             await anext(gen)
+            req = next(iter(c._subscription_cache.values()))
             await gen.aclose()
-        assert ws.subscribe.await_count == 2
-        for call_args in ws.subscribe.await_args_list:
-            assert call_args.kwargs["params"]["token"] == "token-1"
-        req = next(iter(c._subscription_cache.values()))
+        ws.subscribe.assert_awaited_once()
+        ws.unsubscribe.assert_awaited_once()
+        assert ws.subscribe.await_args is not None
+        assert ws.unsubscribe.await_args is not None
+        assert ws.subscribe.await_args.kwargs["params"]["token"] == "token-1"
+        assert ws.unsubscribe.await_args.kwargs["params"]["token"] == "token-1"
         assert "token" not in req.parameters_json
+        assert c._subscription_cache == {}
 
     @pytest.mark.asyncio
     async def test_ticker_initial_replaced_client_error_is_supervisor_signal(self) -> None:
@@ -2757,12 +2765,13 @@ async def test_subscribe_ticks_caches_asset_class_and_throttle(
         return_value="CLM6.NYMEX",
     ):
         await anext(gen)
+        req = next(iter(client._subscription_cache.values()))
     await gen.aclose()
-    req = next(iter(client._subscription_cache.values()))
     assert req.channel == "ticker"
     assert req.symbols == ("CLM6.NYMEX",)
     assert '"asset_class": "futures_contract"' in req.parameters_json
     assert '"throttle": 5000' in req.parameters_json
+    assert client._subscription_cache == {}
 
 
 @pytest.mark.asyncio
@@ -2793,10 +2802,11 @@ async def test_subscribe_trades_caches_trade_channel(
         return_value="CLM6.NYMEX",
     ):
         await anext(gen)
+        req = next(iter(client._subscription_cache.values()))
     await gen.aclose()
-    req = next(iter(client._subscription_cache.values()))
     assert req.channel == "trade"
     assert req.symbols == ("CLM6.NYMEX",)
+    assert client._subscription_cache == {}
 
 
 @pytest.mark.asyncio
@@ -4428,11 +4438,11 @@ class TestSubscribeTicks:
     async def test_subscribe_ticks_unsubscribes_on_break(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """Cleanup calls subscribe (unsubscribe) when consumer breaks out.
+        """Cleanup calls unsubscribe and clears cache when consumer breaks out.
 
         Given: WS client connected and tick_queue has an item,
         When: Consumer breaks out of iterator and aclose is called,
-        Then: Cleanup subscribe is invoked.
+        Then: Cleanup sends unsubscribe and removes the cached subscription.
         """
         mock_ws = AsyncMock()
         client._ws_client = mock_ws
@@ -4459,30 +4469,31 @@ class TestSubscribeTicks:
         ):
             gen = client.subscribe_ticks(["CLM6-NYMEX"])
             async for _ in gen:
+                assert len(client._subscription_cache) == 1
                 break
             await gen.aclose()
-        assert mock_ws.subscribe.await_count == 2
+        mock_ws.subscribe.assert_awaited_once()
+        mock_ws.unsubscribe.assert_awaited_once_with(
+            params={
+                "channel": "ticker",
+                "symbol": ["CLM6.NYMEX"],
+                "asset_class": "futures_contract",
+            }
+        )
+        assert client._subscription_cache == {}
 
     @pytest.mark.asyncio
     async def test_subscribe_ticks_cleanup_failure_handled(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """Handle cleanup subscribe failure gracefully.
+        """Handle cleanup unsubscribe failure gracefully.
 
-        Given: WS client raises on second subscribe (cleanup),
+        Given: WS client raises on unsubscribe during cleanup,
         When: Consumer breaks out of iterator,
-        Then: No exception propagated.
+        Then: No exception is propagated and cached subscription is cleared.
         """
-        call_count = 0
-
-        def subscribe_side_effect(**kwargs: dict[str, object]) -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count > 1:
-                raise RuntimeError("unsubscribe failed")
-
         mock_ws = AsyncMock()
-        mock_ws.subscribe = AsyncMock(side_effect=subscribe_side_effect)
+        mock_ws.unsubscribe = AsyncMock(side_effect=RuntimeError("unsubscribe failed"))
         client._ws_client = mock_ws
         client._ensure_ws_connected = AsyncMock()
         ticker = TickerUpdate(
@@ -4509,6 +4520,59 @@ class TestSubscribeTicks:
             async for _ in gen:
                 break
             await gen.aclose()
+        mock_ws.unsubscribe.assert_awaited_once()
+        assert client._subscription_cache == {}
+
+    @pytest.mark.asyncio
+    async def test_subscribe_ticks_cleanup_skips_swapped_client_and_replaced_cache(
+        self, client: KrakenEquitiesExchangeClient
+    ) -> None:
+        """Cleanup skips unsubscribing a swapped client and preserves a newer cache entry.
+
+        Given: An open tick iterator whose socket and cache entry were replaced before close,
+        When: The old iterator closes,
+        Then: Neither the original nor replacement socket receives unsubscribe and the
+            replacement cache entry stays intact.
+        """
+        original_ws = AsyncMock()
+        replacement_ws = AsyncMock()
+        client._ws_client = original_ws
+        client._ensure_ws_connected = AsyncMock()
+        ticker = TickerUpdate(
+            symbol="CLM6-NYMEX",
+            bid=90.10,
+            bid_qty=3.0,
+            ask=90.13,
+            ask_qty=4.0,
+            last=90.11,
+            volume=148427.0,
+            vwap=91.2,
+            low=88.7,
+            high=94.81,
+            change=-3.05,
+            change_pct=-3.27,
+        )
+        client._tick_queue.put_nowait(ticker)
+
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_equities.native_to_kraken_equities_ws",
+            return_value="CLM6.NYMEX",
+        ):
+            gen = client.subscribe_ticks(["CLM6-NYMEX"])
+            async for _ in gen:
+                cache_key, existing_req = next(iter(client._subscription_cache.items()))
+                replacement_req = SubscriptionRequest(
+                    channel=existing_req.channel,
+                    symbols=existing_req.symbols,
+                    parameters_json=existing_req.parameters_json,
+                )
+                client._subscription_cache[cache_key] = replacement_req
+                client._ws_client = replacement_ws
+                break
+            await gen.aclose()
+        original_ws.unsubscribe.assert_not_awaited()
+        replacement_ws.unsubscribe.assert_not_awaited()
+        assert client._subscription_cache[cache_key] is replacement_req
 
     @pytest.mark.asyncio
     async def test_subscribe_ticks_raises_when_ws_none_after_connect(
@@ -4611,11 +4675,11 @@ class TestSubscribeTrades:
     async def test_subscribe_trades_unsubscribes_on_break(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """Cleanup calls subscribe (unsubscribe) when consumer breaks out.
+        """Cleanup calls unsubscribe and clears cache when consumer breaks out.
 
         Given: WS client connected and trade_queue has an item,
         When: Consumer breaks out of iterator and aclose is called,
-        Then: Cleanup subscribe is invoked.
+        Then: Cleanup sends unsubscribe and removes the cached subscription.
         """
         mock_ws = AsyncMock()
         client._ws_client = mock_ws
@@ -4637,30 +4701,31 @@ class TestSubscribeTrades:
         ):
             gen = client.subscribe_trades(["CLM6-NYMEX"])
             async for _ in gen:
+                assert len(client._subscription_cache) == 1
                 break
             await gen.aclose()
-        assert mock_ws.subscribe.await_count == 2
+        mock_ws.subscribe.assert_awaited_once()
+        mock_ws.unsubscribe.assert_awaited_once_with(
+            params={
+                "channel": "trade",
+                "symbol": ["CLM6.NYMEX"],
+                "asset_class": "futures_contract",
+            }
+        )
+        assert client._subscription_cache == {}
 
     @pytest.mark.asyncio
     async def test_subscribe_trades_cleanup_failure_handled(
         self, client: KrakenEquitiesExchangeClient
     ) -> None:
-        """Handle cleanup subscribe failure gracefully.
+        """Handle cleanup unsubscribe failure gracefully.
 
-        Given: WS client raises on second subscribe (cleanup),
+        Given: WS client raises on unsubscribe during cleanup,
         When: Consumer breaks out of trade iterator,
-        Then: No exception propagated.
+        Then: No exception is propagated and cached subscription is cleared.
         """
-        call_count = 0
-
-        def subscribe_side_effect(**kwargs: dict[str, object]) -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count > 1:
-                raise RuntimeError("unsubscribe failed")
-
         mock_ws = AsyncMock()
-        mock_ws.subscribe = AsyncMock(side_effect=subscribe_side_effect)
+        mock_ws.unsubscribe = AsyncMock(side_effect=RuntimeError("unsubscribe failed"))
         client._ws_client = mock_ws
         client._ensure_ws_connected = AsyncMock()
         trade = TradeUpdate(
@@ -4682,6 +4747,8 @@ class TestSubscribeTrades:
             async for _ in gen:
                 break
             await gen.aclose()
+        mock_ws.unsubscribe.assert_awaited_once()
+        assert client._subscription_cache == {}
 
     @pytest.mark.asyncio
     async def test_subscribe_trades_raises_when_ws_none_after_connect(

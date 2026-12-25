@@ -717,15 +717,19 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 propagated into every resulting TickerUpdate.
         """
         for item in message.get("data", []):
+            wire_symbol: str | None = None
             if isinstance(item, dict):
-                wire_symbol = item.get("symbol")
-                if isinstance(wire_symbol, str):
-                    self._health_tracker.mark_data_seen("ticker", wire_symbol)
+                raw_symbol = item.get("symbol")
+                if isinstance(raw_symbol, str) and raw_symbol:
+                    wire_symbol = raw_symbol
             try:
                 tick = parse_kraken_equities_ticker(item, envelope_delayed=envelope_delayed)
-                _enqueue_or_drop_oldest(self._tick_queue, tick, "Tick")
             except (ValueError, KeyError) as exc:
                 logger.debug(f"Skipping unparseable equities ticker: {exc}")
+                continue
+            if wire_symbol is not None:
+                self._health_tracker.mark_data_seen("ticker", wire_symbol)
+            _enqueue_or_drop_oldest(self._tick_queue, tick, "Tick")
 
     def _record_stale_trade_rejections(self, count: int, received_at: datetime) -> None:
         """Accumulate stale live trades and emit a bounded warning summary.
@@ -1790,6 +1794,7 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         for ws_symbol in ws_symbols:
             self._health_tracker.mark_pending("ticker", ws_symbol)
         await self._send_ws_subscribe(params, allow_auth_demote=True)
+        subscribed_client = self._ws_client
         logger.info(f"Subscribed to Kraken Equities tickers: {symbols} -> {ws_symbols}")
         try:
             while True:
@@ -1801,18 +1806,33 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 except TimeoutError:
                     await asyncio.sleep(0.01)
         finally:
-            if self._ws_client:
-                try:
-                    cleanup_params: dict[str, JsonValue] = {
-                        "channel": "ticker",
-                        "symbol": cast(list[JsonValue], list(ws_symbols)),
-                        "snapshot": True,
-                        "throttle": _WS_THROTTLE_MS,
-                        "asset_class": "futures_contract",
-                    }
-                    await self._send_ws_subscribe(cleanup_params, allow_auth_demote=True)
-                except Exception:
-                    logger.debug("Failed to unsubscribe from equities tickers on cleanup")
+            await self._unsubscribe_reader(req, subscribed_client)
+
+    async def _unsubscribe_reader(
+        self,
+        req: SubscriptionRequest,
+        subscribed_client: SpotWSClient | None,
+    ) -> None:
+        """Remove a closed reader's subscription and unsubscribe on its active socket.
+
+        Args:
+            req: Subscription cache entry created when the reader opened.
+            subscribed_client: WebSocket client active after the reader subscribed.
+        """
+        if self._subscription_cache.get(req.key()) is req:
+            del self._subscription_cache[req.key()]
+        if subscribed_client is None or self._ws_client is not subscribed_client:
+            return
+        cleanup_params: dict[str, JsonValue] = {
+            "channel": req.channel,
+            "symbol": cast(list[JsonValue], list(req.symbols)),
+            "asset_class": "futures_contract",
+        }
+        try:
+            outbound = await self._decorate_ws_subscribe_params(cleanup_params)
+            await subscribed_client.unsubscribe(params=outbound)
+        except Exception:
+            logger.debug(f"Failed to unsubscribe from equities {req.channel} on cleanup")
 
     def subscribe_candles(
         self,
@@ -1919,6 +1939,7 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         for ws_symbol in ws_symbols:
             self._health_tracker.mark_pending("trade", ws_symbol)
         await self._send_ws_subscribe(params, allow_auth_demote=True)
+        subscribed_client = self._ws_client
         logger.info(f"Subscribed to Kraken Equities trades: {symbols} -> {ws_symbols}")
         try:
             while True:
@@ -1930,18 +1951,7 @@ class KrakenEquitiesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 except TimeoutError:
                     await asyncio.sleep(0.01)
         finally:
-            if self._ws_client:
-                try:
-                    cleanup_params: dict[str, JsonValue] = {
-                        "channel": "trade",
-                        "symbol": cast(list[JsonValue], list(ws_symbols)),
-                        "snapshot": True,
-                        "throttle": _WS_THROTTLE_MS,
-                        "asset_class": "futures_contract",
-                    }
-                    await self._send_ws_subscribe(cleanup_params, allow_auth_demote=True)
-                except Exception:
-                    logger.debug("Failed to unsubscribe from equities trades on cleanup")
+            await self._unsubscribe_reader(req, subscribed_client)
 
     def subscribe_executions(self) -> AsyncIterator[ExecutionUpdate]:
         """Subscribe to execution updates (not available).

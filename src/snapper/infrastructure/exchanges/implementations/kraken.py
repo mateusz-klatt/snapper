@@ -4597,33 +4597,30 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _handle_ohlc_data(self, data: Any) -> None:
         """Parse and enqueue OHLC candle data.
 
-        Args:
-            data: Raw OHLC data from WebSocket.
-        """
-        try:
-            self._mark_ohlc_health_seen(data)
-            candle_list = parse_kraken_candle_list(data) if isinstance(data, list) else []
-            for candle_data in candle_list:
-                self._enqueue_candle_data(candle_data)
-        except ValueError as e:
-            logger.warning(f"Failed to parse candle data: {e}")
-
-    def _mark_ohlc_health_seen(self, data: Any) -> None:
-        """Mark OHLC subscriptions as live from raw frames.
+        Each frame is parsed before updating subscription health so an
+        unreadable OHLC payload cannot keep a broken candle stream marked
+        fresh.
 
         Args:
             data: Raw OHLC data from WebSocket.
-
-        Returns:
-            None.
         """
         if not isinstance(data, list):
             return
-        for item in data:
-            self._mark_ohlc_frame_health(item)
+        try:
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                candle_list = parse_kraken_candle_list([item])
+                if not candle_list:
+                    continue
+                self._mark_ohlc_frame_health(item)
+                for candle_data in candle_list:
+                    self._enqueue_candle_data(candle_data)
+        except ValueError as e:
+            logger.warning(f"Failed to parse candle data: {e}")
 
-    def _mark_ohlc_frame_health(self, item: object) -> None:
-        """Mark one OHLC frame as seen when it carries symbol and interval.
+    def _mark_ohlc_frame_health(self, item: dict[str, Any]) -> None:
+        """Mark one parsed OHLC frame as seen when it carries symbol and interval.
 
         Args:
             item: Raw frame item from the WebSocket payload.
@@ -4631,11 +4628,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             None.
         """
-        if not isinstance(item, dict):
-            return
         wire_symbol = item.get("symbol")
         raw_interval = item.get("interval")
-        if not isinstance(wire_symbol, str) or not isinstance(raw_interval, int):
+        if not isinstance(wire_symbol, str) or not wire_symbol or not isinstance(raw_interval, int):
             return
         try:
             channel_key = f"ohlc:{interval_to_label(raw_interval)}"
@@ -4691,33 +4686,24 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not isinstance(data, list):
             return
-        self._mark_ticker_health_seen(data)
         capture = self._raw_ticker_capture
         if capture is not None:
             self._capture_raw_ticker_frames(data, capture)
             return
-        ticker_list = parse_kraken_ticker_list(data)
         stamp = kraken_venue_time(venue_time)
-        for ticker_data in ticker_list:
-            if ticker_data.venue_timestamp is None:
-                ticker_data.venue_timestamp = stamp
-            _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
-
-    def _mark_ticker_health_seen(self, data: list[Any]) -> None:
-        """Mark ticker subscriptions as live from raw frames.
-
-        Args:
-            data: Raw ticker frames from WebSocket.
-
-        Returns:
-            None.
-        """
         for frame in data:
             if not isinstance(frame, dict):
                 continue
+            ticker_list = parse_kraken_ticker_list([frame])
+            if not ticker_list:
+                continue
             wire_symbol = frame.get("symbol")
-            if isinstance(wire_symbol, str):
+            if isinstance(wire_symbol, str) and wire_symbol:
                 self._health_tracker.mark_data_seen("ticker", wire_symbol)
+            for ticker_data in ticker_list:
+                if ticker_data.venue_timestamp is None:
+                    ticker_data.venue_timestamp = stamp
+                _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
 
     @staticmethod
     def _capture_raw_ticker_frames(data: list[Any], capture: dict[str, dict[str, Any]]) -> None:
