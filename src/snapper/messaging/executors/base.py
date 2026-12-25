@@ -9277,7 +9277,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_oid = pending.exchange_order_id
             if not exchange_oid or pending.awaiting_terminal_review():
                 continue
-            if pending.db_order_id is None or pending.order_public_id is None:
+            if pending.db_order_id is None:
                 if await self._ensure_order_row(
                     pending, exchange_name, snapshot=exchange_by_id.get(exchange_oid)
                 ):
@@ -13369,7 +13369,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = self.pending_orders.get(client_order_id)
         if pending is None or self.exchange_client is None:
             return fill.status == FillStatusEnum.FILLED
-        if pending.db_order_id is None or pending.order_public_id is None:
+        has_sql_repo = isinstance(self.repository, SQLAlchemyRepository)
+        if has_sql_repo and pending.db_order_id is None:
             exchange_name = self._get_exchange_name()
             if await self._ensure_order_row(pending, exchange_name):
                 exclude = frozenset({execution.exec_id}) if execution.exec_id else frozenset()
@@ -13391,8 +13392,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 fee_asset=fill.fee_asset,
                 status=fill.status,
             )
-        if pending.db_order_id is None or pending.order_public_id is None:
-            return False
+        if pending.db_order_id is None:
+            return False if has_sql_repo else fill.status == FillStatusEnum.FILLED
         expected_qty = abs(float(pending.request.quantity))
         persisted_cum = await self._resolve_persisted_cumulative(
             execution, fill, client_order_id, pending
