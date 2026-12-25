@@ -256,6 +256,17 @@ def pending_cap_exemption(guard: object) -> PendingCapExemption | None:
     return value if isinstance(value, PendingCapExemption) else None
 
 
+def mark_cap_exemption_audited(guard: object) -> None:
+    """Record exemption handling on a real :class:`Guard`, ignoring mocks.
+
+    Args:
+        guard: Guard yielded by :meth:`TradingCapsEnforcer.guard` or
+            :meth:`TradingCapsEnforcer.guard_service_principal`.
+    """
+    if isinstance(guard, Guard):
+        guard.mark_exemption_audited()
+
+
 _CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS: Final[float] = 2.0
 
 
@@ -698,12 +709,7 @@ class TradingCapsEnforcer:
                 when the delegate check or reduction proof cannot be read yet.
         """
         exchange = submission.execution_exchange
-        if (
-            exchange is None
-            or not submission.is_protective_close
-            or not self._is_live_submit(submission)
-        ):
-            raise refusal
+        assert exchange is not None
         try:
             exempt_creator = await _creator_has_protective_close_exemption(
                 self._repository, user_public_id

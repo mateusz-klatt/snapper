@@ -54,6 +54,7 @@ from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.caps_enforcer import mark_cap_exemption_audited
 from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
@@ -1088,7 +1089,7 @@ class TradingEngineService:
                     close_inventory_owner,
                     cap_exemption=pending_cap_exemption(guard),
                 )
-                guard.mark_exemption_audited()
+                mark_cap_exemption_audited(guard)
             return command_public_id
         if self._caps_enforcer is not None:
             async with self._caps_enforcer.guard_service_principal(submission) as guard:
@@ -1099,7 +1100,7 @@ class TradingEngineService:
                     close_inventory_owner,
                     cap_exemption=pending_cap_exemption(guard),
                 )
-                guard.mark_exemption_audited()
+                mark_cap_exemption_audited(guard)
             return command_public_id
         if self.exchange != ExchangeEnum.PAPER:
             raise CapsViolationError(
@@ -1673,7 +1674,7 @@ class TradingEngineService:
             ai_review_dispatch_version=None,
         )
         async with self._caps_enforcer.guard_service_principal(submission) as guard:
-            guard.mark_exemption_audited()
+            mark_cap_exemption_audited(guard)
             return guard.submitted_notional_usd
 
     async def _admit_oneshot_order(

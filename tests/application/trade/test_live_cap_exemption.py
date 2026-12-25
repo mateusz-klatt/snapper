@@ -1221,6 +1221,14 @@ async def test_refused_or_aborted_submissions_leave_zero_orphan_audits_across_re
         plan_public_id="plan-rb",
     )
     assert wallet_command_admission(halt_repo, bad_row) is None
+    cancel_row = _live_command_row(
+        exchange=ExchangeEnum.KRAKEN,
+        client_order_id="cid-cancel",
+        user_public_id="creator",
+        plan_public_id="plan-cancel",
+    )
+    cancel_row["command_type"] = "cancel"
+    assert wallet_command_admission(halt_repo, cancel_row) is None
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         async with enforcer.guard(futures_close) as guard:
             exemption = pending_cap_exemption(guard)
