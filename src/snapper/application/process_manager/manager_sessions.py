@@ -13,31 +13,20 @@ it still runs, so its rows have to stay as they are.
 """
 
 import contextlib
-import importlib
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
-from typing import Protocol
-from typing import cast
+
+from snapper.utils.file_lock import acquire_nonblocking_file_lock
 
 SESSION_DIRECTORY: Final[Path] = Path("data/process-managers")
 """Directory of the lock files, relative to the working directory like the logs."""
 
-
-class _PosixLockApi(Protocol):
-    """Typed surface of ``fcntl``, which native Windows doesn't have."""
-
-    LOCK_EX: int
-    LOCK_NB: int
-
-    def flock(self, descriptor: int, operation: int) -> None:
-        """Apply one advisory lock operation to an open descriptor."""
-
-
-def _lock_api() -> _PosixLockApi:
-    """Load ``fcntl``, or raise ``ImportError`` where the platform has none."""
-    return cast(_PosixLockApi, importlib.import_module("fcntl"))
+_LOCK_SUFFIX: Final[str] = ".lock"
+_PENDING_SUFFIX: Final[str] = ".new"
+_READY_SUFFIX: Final[str] = ".ready"
 
 
 class ManagerSession:
@@ -55,32 +44,82 @@ class ManagerSession:
     def claim(self) -> None:
         """Lock the file of this session until the process ends.
 
-        The file gets its final name only after it is locked. Otherwise a manager
-        that starts at the same moment could take this one for dead.
+        On POSIX, the lock file gets its final ``.lock`` name only after it is
+        locked. On Windows, an open file cannot be renamed, so the locked
+        ``.lock`` file is published by creating a sibling ``.ready`` marker
+        after the lock is held. Either way, a manager starting at the same
+        moment is never taken for dead.
         """
         if self._descriptor is not None:
             return
-        fcntl = _lock_api()
         SESSION_DIRECTORY.mkdir(parents=True, exist_ok=True)
-        unlocked = SESSION_DIRECTORY / f"{self._session_id}.new"
+        if sys.platform == "win32":
+            self._descriptor = self._claim_windows()
+            return
+        self._descriptor = self._claim_posix()
+
+    def _claim_posix(self) -> int:
+        """Create, lock, and atomically rename the session lock file on POSIX."""
+        unlocked = SESSION_DIRECTORY / f"{self._session_id}{_PENDING_SUFFIX}"
         descriptor = os.open(unlocked, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o644)
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        unlocked.rename(SESSION_DIRECTORY / f"{self._session_id}.lock")
-        self._descriptor = descriptor
+        try:
+            acquire_nonblocking_file_lock(descriptor)
+            unlocked.rename(SESSION_DIRECTORY / f"{self._session_id}{_LOCK_SUFFIX}")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
+
+    def _claim_windows(self) -> int:
+        """Create and lock ``.lock`` first, then publish ``.ready`` on Windows."""
+        lock_path = SESSION_DIRECTORY / f"{self._session_id}{_LOCK_SUFFIX}"
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o644)
+        try:
+            os.write(descriptor, b"\0")
+            acquire_nonblocking_file_lock(descriptor)
+            ready_path = SESSION_DIRECTORY / f"{self._session_id}{_READY_SUFFIX}"
+            ready_path.write_bytes(b"")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
 
 
 def dead_sessions() -> Iterator[str]:
     """Go through the sessions of dead process managers.
 
-    A file is deleted when the caller asks for the next session. If the caller
-    fails before that, the file stays for the next start of a manager.
+    A session marker is deleted only when the caller asks for the next session.
+    If the caller fails before that, the marker stays for the next start of a
+    manager.
 
     Yields:
         The session ID of one dead manager, which no other manager gets meanwhile.
     """
-    fcntl = _lock_api()
-    for path in sorted(SESSION_DIRECTORY.glob("*.lock")):
+    if sys.platform == "win32":
+        yield from _dead_windows_sessions()
+        return
+    yield from _dead_posix_sessions()
+
+
+def _dead_posix_sessions() -> Iterator[str]:
+    """Yield dead sessions on POSIX by locking each ``.lock`` file."""
+    for path in sorted(SESSION_DIRECTORY.glob(f"*{_LOCK_SUFFIX}")):
         with contextlib.suppress(OSError), path.open("r+b") as file:
-            fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquire_nonblocking_file_lock(file.fileno())
             yield path.stem
             path.unlink()
+
+
+def _dead_windows_sessions() -> Iterator[str]:
+    """Yield dead sessions on Windows by locking ``.lock`` for each ``.ready`` marker."""
+    for ready_path in sorted(SESSION_DIRECTORY.glob(f"*{_READY_SUFFIX}")):
+        lock_path = ready_path.with_suffix(_LOCK_SUFFIX)
+        cleaned = False
+        with contextlib.suppress(OSError), lock_path.open("r+b") as file:
+            acquire_nonblocking_file_lock(file.fileno())
+            yield ready_path.stem
+            ready_path.unlink()
+            cleaned = True
+        if cleaned:
+            with contextlib.suppress(OSError):
+                lock_path.unlink()

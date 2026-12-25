@@ -3,7 +3,6 @@
 import asyncio
 import contextlib
 import os
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -135,7 +134,12 @@ async def test_start_closes_only_the_runs_of_a_dead_manager(
         (row,) = await _rows(repository, public_id)
         assert row.status == ProcessRunStatusEnum.RUNNING
     assert (await _rows(repository, finished))[-1].status == ProcessRunStatusEnum.SUCCEEDED
-    names = {f"{recorder._tracker.session_id}.lock" for recorder in (live, starting)}
+    suffixes = (".lock", ".ready") if sys.platform == "win32" else (".lock",)
+    names = {
+        f"{recorder._tracker.session_id}{suffix}"
+        for recorder in (live, starting)
+        for suffix in suffixes
+    }
     assert {path.name for path in sessions.iterdir()} == names
 
 
@@ -191,10 +195,12 @@ def test_lock_ends_with_a_killed_process(sessions: Path) -> None:
     command = [sys.executable, "-c", program, str(sessions)]
     environment = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
     with subprocess.Popen(command, stdout=subprocess.PIPE, env=environment) as other:
-        assert other.stdout is not None
-        assert other.stdout.readline() == b"claimed\n"
-        assert list(dead_sessions()) == []
-        other.send_signal(signal.SIGKILL)
+        try:
+            assert other.stdout is not None
+            assert other.stdout.readline().strip() == b"claimed"
+            assert list(dead_sessions()) == []
+        finally:
+            other.kill()
     assert list(dead_sessions()) == ["other"]
     assert list(sessions.iterdir()) == []
 
@@ -205,24 +211,171 @@ def test_session_has_its_final_name_only_when_it_is_locked(
     """A manager that is just starting can't be taken for dead.
 
     Given: A manager that claims its session.
-    When: Another one looks for dead managers before and after the lock.
+    When: Another one looks for dead managers before and after publication.
     Then: It never finds one, and claiming again changes nothing.
     """
     found: list[str] = []
-    rename = Path.rename
+    if sys.platform == "win32":
+        write_bytes = Path.write_bytes
 
-    def look_before_and_after(path: Path, target: Path) -> Path:
-        found.extend(dead_sessions())
-        renamed = rename(path, target)
-        found.extend(dead_sessions())
-        return renamed
+        def publish_windows(path: Path, data: bytes) -> int:
+            found.extend(dead_sessions())
+            written = write_bytes(path, data)
+            found.extend(dead_sessions())
+            return written
 
-    monkeypatch.setattr(Path, "rename", look_before_and_after)
+        monkeypatch.setattr(Path, "write_bytes", publish_windows)
+        expected = ["starting.lock", "starting.ready"]
+    else:
+        rename = Path.rename
+
+        def look_before_and_after(path: Path, target: Path) -> Path:
+            found.extend(dead_sessions())
+            renamed = rename(path, target)
+            found.extend(dead_sessions())
+            return renamed
+
+        monkeypatch.setattr(Path, "rename", look_before_and_after)
+        expected = ["starting.lock"]
+
     session = ManagerSession("starting")
     session.claim()
     session.claim()
     assert found == []
-    assert [path.name for path in sessions.iterdir()] == ["starting.lock"]
+    assert sorted(path.name for path in sessions.iterdir()) == expected
+
+
+def test_posix_session_lifecycle_and_claim_failure_cleanup(
+    sessions: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify POSIX session claiming, failure cleanup, and dead-session scanning on every OS.
+
+    Given: Simulated POSIX platform dispatch with a controlled lock probe.
+    When: A session fails to lock during claim, another session claims and is
+        scanned while live, then scanned after death.
+    Then: The failed claim closes its descriptor cleanly, live sessions are
+        skipped, and dead sessions are yielded and unlinked.
+    """
+    real_platform = sys.platform
+    monkeypatch.setattr(manager_sessions.sys, "platform", "linux")
+    closed_descriptors: list[int] = []
+    real_close = os.close
+
+    def track_close(descriptor: int) -> None:
+        closed_descriptors.append(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(manager_sessions.os, "close", track_close)
+
+    def fail_lock(_descriptor: int) -> None:
+        raise OSError("lock unavailable")
+
+    monkeypatch.setattr(manager_sessions, "acquire_nonblocking_file_lock", fail_lock)
+    with pytest.raises(OSError, match="lock unavailable"):
+        ManagerSession("failed-posix").claim()
+    assert len(closed_descriptors) == 1
+
+    locked_state = {"locked": False}
+
+    def controlled_lock(_descriptor: int) -> None:
+        if locked_state["locked"]:
+            raise OSError("busy")
+
+    monkeypatch.setattr(manager_sessions, "acquire_nonblocking_file_lock", controlled_lock)
+    renamed_targets: list[str] = []
+    real_rename = Path.rename
+
+    def safe_rename(path: Path, target: Path) -> Path:
+        renamed_targets.append(target.name)
+        if real_platform == "win32":
+            target.write_bytes(b"")
+            return target
+        return real_rename(path, target)
+
+    monkeypatch.setattr(Path, "rename", safe_rename)
+    session = ManagerSession("posix-live")
+    session.claim()
+    assert renamed_targets == ["posix-live.lock"]
+    assert session._descriptor is not None
+    real_close(session._descriptor)
+
+    locked_state["locked"] = True
+    assert list(dead_sessions()) == []
+
+    unlinked: list[str] = []
+    real_unlink = Path.unlink
+
+    def safe_unlink(path: Path, missing_ok: bool = False) -> None:
+        unlinked.append(path.name)
+        if real_platform == "win32":
+            return
+        real_unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", safe_unlink)
+    locked_state["locked"] = False
+    assert list(dead_sessions()) == ["posix-live"]
+    assert unlinked == ["posix-live.lock"]
+
+
+def test_windows_session_lifecycle_and_claim_failure_cleanup(
+    sessions: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Windows ready-marker claiming, failure cleanup, and two-step unlink on every OS.
+
+    Given: Simulated ``win32`` platform dispatch with a controlled lock probe.
+    When: A claim fails while acquiring the lock, another session claims and is
+        scanned while live, then scanned with an interrupted consumer, and
+        finally scanned cleanly after death.
+    Then: The failed claim closes its descriptor, live sessions are skipped, an
+        interrupted consumer leaves ``.ready`` and ``.lock`` intact, and a clean
+        scan deletes both ``.ready`` and ``.lock``.
+    """
+    monkeypatch.setattr(manager_sessions.sys, "platform", "win32")
+    closed_descriptors: list[int] = []
+    real_close = os.close
+
+    def track_close(descriptor: int) -> None:
+        closed_descriptors.append(descriptor)
+        real_close(descriptor)
+
+    monkeypatch.setattr(manager_sessions.os, "close", track_close)
+
+    def fail_lock(_descriptor: int) -> None:
+        raise OSError("lock unavailable")
+
+    monkeypatch.setattr(manager_sessions, "acquire_nonblocking_file_lock", fail_lock)
+    with pytest.raises(OSError, match="lock unavailable"):
+        ManagerSession("failed-win").claim()
+    assert len(closed_descriptors) == 1
+    assert not (sessions / "failed-win.ready").exists()
+
+    locked_state = {"locked": False}
+
+    def controlled_lock(_descriptor: int) -> None:
+        if locked_state["locked"]:
+            raise OSError("busy")
+
+    monkeypatch.setattr(manager_sessions, "acquire_nonblocking_file_lock", controlled_lock)
+    session = ManagerSession("win-live")
+    session.claim()
+    assert session._descriptor is not None
+    assert (sessions / "win-live.lock").exists()
+    assert (sessions / "win-live.ready").exists()
+    real_close(session._descriptor)
+
+    locked_state["locked"] = True
+    assert list(dead_sessions()) == []
+
+    locked_state["locked"] = False
+    scanner = dead_sessions()
+    assert next(scanner) == "win-live"
+    scanner.close()
+    assert (sessions / "win-live.ready").exists()
+    assert (sessions / "win-live.lock").exists()
+
+    assert list(dead_sessions()) == ["win-live"]
+    assert not (sessions / "win-live.ready").exists()
+    assert not (sessions / "win-live.lock").exists()
 
 
 async def test_full_stop_records_the_end_of_every_run(
