@@ -120,6 +120,15 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
     AllowedFinding(
         FindingSignature(
             "backend",
+            "src/snapper/server/order_proposal_routes.py",
+            "role-comparison",
+            "principal.role in _DECIDING_ROLES",
+        ),
+        "defense-in-depth human-only approval gate excluding AI assistant roles; capability still requires CREATE_ORDERS and no bearer token or delegate identity",
+    ),
+    AllowedFinding(
+        FindingSignature(
+            "backend",
             "src/snapper/cli/dev_pat.py",
             "role-comparison",
             'user.role == "admin"',
