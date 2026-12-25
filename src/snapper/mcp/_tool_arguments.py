@@ -1,14 +1,38 @@
 """Read tool arguments the same way with every version of the MCP SDK."""
 
 from types import NoneType
+from types import UnionType
+from typing import Annotated
 from typing import Any
+from typing import TypeAliasType
+from typing import Union
 from typing import get_args
+from typing import get_origin
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.utilities.func_metadata import FuncMetadata
 
 _MANUAL_ORDER_TOOL = "submit_manual_order"
 _MANUAL_ORDER_NUMERIC_FIELDS = ("quantity", "price", "stop_price", "leverage")
+
+
+def _allows_none(annotation: object) -> bool:
+    """Return whether ``annotation`` admits ``None`` across aliases, ``Annotated``, and unions.
+
+    Args:
+        annotation: Field type annotation from a tool argument model.
+
+    Returns:
+        True when ``None`` is accepted by ``annotation``.
+    """
+    if isinstance(annotation, TypeAliasType):
+        return _allows_none(annotation.__value__)
+    origin = get_origin(annotation)
+    if origin is Annotated:
+        return _allows_none(get_args(annotation)[0])
+    if origin in (Union, UnionType):
+        return any(_allows_none(arg) for arg in get_args(annotation))
+    return annotation is NoneType
 
 
 class ToolMetadata(FuncMetadata):
@@ -33,7 +57,7 @@ class ToolMetadata(FuncMetadata):
         for name, field in self.arg_model.model_fields.items():
             value = parsed.get(name)
             is_null = isinstance(value, str) and value.strip() == "null"
-            if is_null and NoneType in get_args(field.annotation):
+            if is_null and _allows_none(field.annotation):
                 parsed[name] = None
         return parsed
 
