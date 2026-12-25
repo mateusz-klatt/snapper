@@ -50,10 +50,15 @@ class _Desk:
     async def propose(self, new: NewProposal | None = None) -> str:
         """Store a proposal in its own transaction and return its public ID."""
         async with self.repository.session() as session:
-            row = await store_proposal(session, new or self.new)
+            fresh = replace(self.new, idempotency_key=str(uuid7()))
+            row = await store_proposal(session, new or fresh)
             public_id = row.public_id
             await session.commit()
         return public_id
+
+    def another(self, **changes: str) -> NewProposal:
+        """Return the usual proposal under a new key, with some terms changed."""
+        return replace(self.new, idempotency_key=str(uuid7()), **changes)
 
     async def statuses(self, whose: Proposer | str | None = None) -> dict[str, str]:
         """Return the status of every proposal, the newest first."""
@@ -108,6 +113,7 @@ async def desk(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator[
         order=order,
         proposer=Proposer(user, "assistant"),
         owner_user_public_id=user,
+        idempotency_key="first",
         reason=" The trend has turned. ",
         reference_price=80000.0,
         reference_price_at=datetime(2026, 12, 24, 15, 20, tzinfo=UTC),
@@ -188,10 +194,32 @@ async def test_a_change_is_a_new_proposal(desk: _Desk) -> None:
     Then: The old one is withdrawn, and the third is refused and not stored.
     """
     old = await desk.propose()
-    new = await desk.propose(replace(desk.new, replaces=old))
+    new = await desk.propose(desk.another(replaces=old))
     with pytest.raises(ProposalRefusedError, match="proposal_not_waiting"):
-        await desk.propose(replace(desk.new, replaces=old))
+        await desk.propose(desk.another(replaces=old))
     assert await desk.statuses() == {new: "waiting", old: "withdrawn"}
+
+
+async def test_a_repeated_call_gets_the_same_proposal(desk: _Desk) -> None:
+    """A lost answer must not show the owner two orders.
+
+    Given: A proposal that is sent three times at once, and again after it was withdrawn.
+    When: The same key then comes with another reason, from another assistant, or empty.
+    Then: Every repeat names the one proposal. The other reason and the empty key are refused,
+        and the other assistant gets a proposal of its own.
+    """
+    first, *others = await asyncio.gather(*(desk.propose(desk.new) for _ in range(3)))
+    assert await desk.withdraw(first, desk.new.proposer)
+
+    assert {*others, await desk.propose(desk.new)} == {first}
+    assert await desk.statuses() == {first: "withdrawn"}
+    with pytest.raises(ProposalRefusedError, match="proposal_key_reused"):
+        await desk.propose(replace(desk.new, reason="Another one."))
+    for key in (" ", "k" * 129):
+        with pytest.raises(ProposalRefusedError, match="proposal_key_invalid"):
+            await desk.propose(replace(desk.new, idempotency_key=key))
+    another = replace(desk.new.proposer, client_id="another")
+    assert await desk.propose(replace(desk.new, proposer=another)) != first
 
 
 async def test_only_the_right_side_decides_and_only_once(desk: _Desk) -> None:
@@ -256,7 +284,7 @@ async def test_postgresql_counts_one_assistant_at_a_time(
         return MagicMock(scalar_one=MagicMock(return_value=next(answers)))
 
     monkeypatch.setattr("snapper.data.order_proposal_store._decide", AsyncMock(return_value=0))
-    session = MagicMock(execute=execute, flush=AsyncMock())
+    session = MagicMock(execute=execute, flush=AsyncMock(), scalar=AsyncMock(return_value=None))
     session.get_bind.return_value.dialect.name = "postgresql"
     row = await store_proposal(session, desk.new)
     answers = iter([now])

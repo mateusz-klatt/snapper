@@ -8,6 +8,7 @@ second one finds nothing to change.
 
 from collections.abc import Sequence
 from dataclasses import asdict
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import Final
@@ -21,11 +22,14 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from snapper.core.order_proposal import MAX_KEY_LENGTH
 from snapper.core.order_proposal import MAX_REASON_LENGTH
 from snapper.core.order_proposal import MAX_WAITING_PROPOSALS
 from snapper.core.order_proposal import NewProposal
 from snapper.core.order_proposal import ProposalRefusedError
 from snapper.core.order_proposal import ProposalStatus
+from snapper.core.order_proposal import ProposalWish
+from snapper.core.order_proposal import ProposedOrder
 from snapper.core.order_proposal import Proposer
 from snapper.data.models import OrderProposal
 
@@ -82,6 +86,47 @@ def _is_from(proposer: Proposer) -> ColumnElement[bool]:
     )
 
 
+async def find_repeated(
+    session: AsyncSession, proposer: Proposer, key: str, wish: ProposalWish
+) -> OrderProposal | None:
+    """Find what an earlier call with this key has stored, whatever became of it since.
+
+    Args:
+        session: Transaction of the caller.
+        proposer: The assistant.
+        key: Its idempotency key.
+        wish: What the assistant asks for now.
+
+    Returns:
+        The stored proposal, or None when the key is new.
+
+    Raises:
+        ProposalRefusedError: The key belongs to a different wish.
+    """
+    await _begin(session)
+    return await _with_key(session, proposer, key, wish)
+
+
+async def _with_key(
+    session: AsyncSession, proposer: Proposer, key: str, wish: ProposalWish
+) -> OrderProposal | None:
+    """Read the proposal of a key, and refuse the key when it belongs to a different wish."""
+    statement = select(OrderProposal).where(
+        _is_from(proposer), OrderProposal.idempotency_key == key
+    )
+    row = await session.scalar(statement.execution_options(populate_existing=True))
+    if row is None:
+        return None
+    stored = ProposalWish(
+        order=ProposedOrder(**{name: getattr(row, name) for name in ProposedOrder.__slots__}),
+        reason=row.reason,
+        replaces=row.replaces_public_id,
+    )
+    if stored != replace(wish, reason=wish.reason.strip()):
+        raise ProposalRefusedError("proposal_key_reused")
+    return row
+
+
 async def store_proposal(session: AsyncSession, new: NewProposal) -> OrderProposal:
     """Store a proposal, which then waits for its owner.
 
@@ -90,16 +135,23 @@ async def store_proposal(session: AsyncSession, new: NewProposal) -> OrderPropos
         new: The proposal.
 
     Returns:
-        The stored row.
+        The stored row. A repeated call gets the row of the first one, also a decided one.
 
     Raises:
-        ProposalRefusedError: The reason is empty or too long, the proposal to replace doesn't
+        ProposalRefusedError: The key or the reason is empty or too long, the key belongs to
+            a different proposal, the proposal to replace doesn't
             wait any more, or too many wait already.
     """
     reason = new.reason.strip()
     if not reason or len(reason) > MAX_REASON_LENGTH:
         raise ProposalRefusedError("proposal_reason_invalid")
+    if not new.idempotency_key.strip() or len(new.idempotency_key) > MAX_KEY_LENGTH:
+        raise ProposalRefusedError("proposal_key_invalid")
     now = await _begin(session, new.proposer)
+    wish = ProposalWish(order=new.order, reason=reason, replaces=new.replaces)
+    repeated = await _with_key(session, new.proposer, new.idempotency_key, wish)
+    if repeated is not None:
+        return repeated
     if new.replaces is not None and not await _withdraw(session, new.replaces, new.proposer, now):
         raise ProposalRefusedError("proposal_not_waiting")
     waiting = select(func.count()).where(_is_from(new.proposer), OrderProposal.status == "waiting")
@@ -110,6 +162,7 @@ async def store_proposal(session: AsyncSession, new: NewProposal) -> OrderPropos
         public_id=str(uuid7()),
         proposed_by_user_public_id=new.proposer.user_public_id,
         client_id=new.proposer.client_id,
+        idempotency_key=new.idempotency_key,
         owner_user_public_id=new.owner_user_public_id,
         reason=reason,
         reference_price=new.reference_price,

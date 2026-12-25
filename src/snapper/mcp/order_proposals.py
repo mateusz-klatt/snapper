@@ -6,7 +6,6 @@ Only an OAuth login can use them, because its grant says which person approved i
 
 from collections.abc import Awaitable
 from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -32,10 +31,12 @@ from snapper.core.order_numbers import OrderLeverage
 from snapper.core.order_numbers import PositiveOrderNumber
 from snapper.core.order_proposal import NewProposal
 from snapper.core.order_proposal import ProposalRefusedError
+from snapper.core.order_proposal import ProposalWish
 from snapper.core.order_proposal import ProposedOrder
 from snapper.core.order_proposal import Proposer
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OrderProposal
+from snapper.data.order_proposal_store import find_repeated
 from snapper.data.order_proposal_store import list_proposals
 from snapper.data.order_proposal_store import store_proposal
 from snapper.data.order_proposal_store import withdraw_proposal
@@ -48,6 +49,8 @@ PAPER_PROPOSAL_VALID_FOR: Final[timedelta] = timedelta(minutes=60)
 
 _REFUSALS: Final[dict[str, str]] = {
     "proposal_reason_invalid": "Give a reason of 1 to 500 characters.",
+    "proposal_key_invalid": "Give an idempotency key of 1 to 128 characters.",
+    "proposal_key_reused": "This key belongs to a different proposal. Use a new key.",
     "proposal_not_waiting": "No waiting proposal of this login has this ID.",
     "too_many_waiting_proposals": "Too many proposals wait already. Withdraw one first.",
     "proposal_price_unavailable": "There is no price for this instrument now. Try again later.",
@@ -81,29 +84,10 @@ class PaperOrderPreview(BaseModel):
 type OrderPreview = Callable[[TokenClaims, PaperOrderPreview], Awaitable[CallToolResult]]
 
 
-@dataclass(frozen=True, slots=True)
-class OrderWish:
-    """What the assistant asked for, in its own words.
-
-    Attributes:
-        order: The order.
-        reason: Why the assistant proposes it.
-        replaces: ID of the proposal that it replaces, or None.
-    """
-
-    order: PaperOrderPreview
-    reason: str
-    replaces: str | None
-
-
 class _CheckedOrder(BaseModel):
-    """What ``preview_order`` says in its details, as far as a proposal needs it."""
+    """What ``preview_order`` says in its details, as far as a proposal needs it beyond the order."""
 
     checked_at: datetime
-    wallet_public_id: str
-    exchange: str
-    instrument: str
-    instrument_public_id: str
     value_usd: float | None
 
 
@@ -205,8 +189,36 @@ def _checked_order(preview: CallToolResult) -> _CheckedOrder | CallToolResult:
     return _CheckedOrder.model_validate(details)
 
 
+def _wish(order: PaperOrderPreview, reason: str, replaces: str | None) -> ProposalWish:
+    """Turn the arguments of the assistant into the order that would be sent."""
+    return ProposalWish(
+        order=ProposedOrder(mode="paper", **order.model_dump()), reason=reason, replaces=replaces
+    )
+
+
+def _stored(row: OrderProposal) -> CallToolResult:
+    """Answer with a stored proposal, the same way for the first call and a repeated one."""
+    return to_call_tool_result(
+        success=True,
+        error_code=None,
+        message="Stored. No order exists until the owner confirms this proposal.",
+        details=sanitize_output(_describe(row)),
+    )
+
+
+async def _repeated(
+    repo: Repository, proposer: Proposer, key: str, wish: ProposalWish
+) -> CallToolResult | None:
+    """Answer a repeated call without a new check, which could end differently by now."""
+    async with repo.session() as session:
+        row = await find_repeated(session, proposer, key, wish)
+        answer = None if row is None else _stored(row)
+        await session.commit()
+    return answer
+
+
 async def _propose(
-    repo: Repository, proposer: Proposer, checked: _CheckedOrder, wish: OrderWish
+    repo: Repository, proposer: Proposer, checked: _CheckedOrder, key: str, wish: ProposalWish
 ) -> CallToolResult:
     """Store a checked order as a proposal for the owner of the login."""
     if checked.value_usd is None:
@@ -215,23 +227,10 @@ async def _propose(
         row = await store_proposal(
             session,
             NewProposal(
-                order=ProposedOrder(
-                    wallet_public_id=checked.wallet_public_id,
-                    exchange=checked.exchange,
-                    instrument=checked.instrument,
-                    instrument_public_id=checked.instrument_public_id,
-                    mode="paper",
-                    side=wish.order.side,
-                    order_type=wish.order.order_type,
-                    quantity=wish.order.quantity,
-                    price=wish.order.price,
-                    stop_price=wish.order.stop_price,
-                    leverage=wish.order.leverage,
-                    reduce_only=wish.order.reduce_only,
-                    post_only=wish.order.post_only,
-                ),
+                order=wish.order,
                 proposer=proposer,
                 owner_user_public_id=await _owner_of(session, proposer),
+                idempotency_key=key,
                 reason=wish.reason,
                 reference_price=checked.value_usd / wish.order.quantity,
                 reference_price_at=checked.checked_at,
@@ -239,14 +238,9 @@ async def _propose(
                 replaces=wish.replaces,
             ),
         )
-        details = _describe(row)
+        answer = _stored(row)
         await session.commit()
-    return to_call_tool_result(
-        success=True,
-        error_code=None,
-        message="Stored. No order exists until the owner confirms this proposal.",
-        details=sanitize_output(details),
-    )
+    return answer
 
 
 async def _list(repo: Repository, proposer: Proposer) -> CallToolResult:
@@ -308,7 +302,7 @@ def register_order_proposal_tools(
 
     @mcp_server.tool(annotations=_annotations(is_reading=False))
     async def propose_order(
-        order: PaperOrderPreview, reason: str, replaces: str | None = None
+        order: PaperOrderPreview, reason: str, idempotency_key: str, replaces: str | None = None
     ) -> CallToolResult:
         """Propose a paper order to the owner. It creates no order.
 
@@ -319,6 +313,9 @@ def register_order_proposal_tools(
         Args:
             order: The order to propose.
             reason: Why, in 1 to 500 characters. The owner reads it as your words.
+            idempotency_key: Your own key for this proposal, 1 to 128 characters. If you
+                got no answer, repeat the call with the same key and the same arguments.
+                You get the proposal that is already stored instead of a second one.
             replaces: ID of your waiting proposal that this one replaces, if any.
 
         Returns:
@@ -327,11 +324,15 @@ def register_order_proposal_tools(
         """
 
         async def act(repo: Repository, proposer: Proposer) -> CallToolResult:
-            """Check the order and store the proposal."""
+            """Return the stored proposal of this key, or check the order and store it."""
+            wish = _wish(order, reason, replaces)
+            repeated = await _repeated(repo, proposer, idempotency_key, wish)
+            if repeated is not None:
+                return repeated
             checked = _checked_order(await preview(claims_getter(), order))
             if isinstance(checked, CallToolResult):
                 return checked
-            return await _propose(repo, proposer, checked, OrderWish(order, reason, replaces))
+            return await _propose(repo, proposer, checked, idempotency_key, wish)
 
         return await answer("propose_order", act)
 

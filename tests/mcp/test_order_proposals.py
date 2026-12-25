@@ -61,7 +61,12 @@ class _Desk:
 
     async def propose(self, **changes: str) -> JsonObject:
         """Propose the usual order and return the stored proposal."""
-        arguments: JsonObject = {"order": _ORDER, "reason": "Breakout", **changes}
+        arguments: JsonObject = {
+            "order": _ORDER,
+            "reason": "Breakout",
+            "idempotency_key": str(uuid7()),
+            **changes,
+        }
         answer = await self.call("propose_order", arguments)
         assert answer["success"] is True, answer
         return cast(JsonObject, answer["details"])
@@ -160,6 +165,24 @@ async def test_the_assistant_replaces_lists_and_withdraws_its_proposals(desk: _D
     assert all(p["decided_at"] is not None for p in shown)
 
 
+async def test_a_repeated_call_is_not_checked_again(desk: _Desk) -> None:
+    """Give the lost answer again, even if the order would be refused by now.
+
+    Given: A stored proposal, and a limit that has been reached since.
+    When: The assistant repeats the call, and then uses the key for another order.
+    Then: It gets the stored proposal, and the other order is refused.
+    """
+    stored = await desk.propose(idempotency_key="k")
+    desk.repo.get_user_trading_caps.return_value = {**_NO_LIMITS, "max_open_orders": 3}
+
+    assert await desk.propose(idempotency_key="k") == stored
+    other: JsonObject = {"order": {**_ORDER, "side": "sell"}, "reason": "Breakout"}
+    refused = await desk.call("propose_order", {**other, "idempotency_key": "k"})
+
+    assert refused["error_code"] == "proposal_key_reused"
+    assert await desk.statuses() == [(stored["proposal_public_id"], "waiting")]
+
+
 @pytest.mark.parametrize(
     ("change", "limits", "reason", "code"),
     [
@@ -179,7 +202,9 @@ async def test_a_refused_order_is_not_proposed(
     """
     desk.repo.get_user_trading_caps.return_value = {**_NO_LIMITS, **limits}
 
-    answer = await desk.call("propose_order", {"order": {**_ORDER, **change}, "reason": reason})
+    answer = await desk.call(
+        "propose_order", {"order": {**_ORDER, **change}, "reason": reason, "idempotency_key": "k"}
+    )
 
     assert (answer["success"], answer["error_code"]) == (False, code)
     assert await desk.statuses() == []
@@ -193,7 +218,9 @@ async def test_no_proposal_without_a_price(desk: _Desk) -> None:
     Then: It is refused.
     """
     missing = PriceUnavailableError("source-inst-1", "no_price", "none")
-    answer = await desk.call("propose_order", {"order": _ORDER, "reason": "Breakout"}, missing)
+    answer = await desk.call(
+        "propose_order", {"order": _ORDER, "reason": "Breakout", "idempotency_key": "k"}, missing
+    )
 
     assert answer["error_code"] == "proposal_price_unavailable"
     assert await desk.statuses() == []
@@ -208,7 +235,7 @@ async def test_only_a_login_that_its_owner_still_approves_can_propose(
     When: Each proposes an order.
     Then: Each is refused, and the owner sees nothing.
     """
-    arguments: JsonObject = {"order": _ORDER, "reason": "Breakout"}
+    arguments: JsonObject = {"order": _ORDER, "reason": "Breakout", "idempotency_key": "k"}
     for client in (None, "client-2"):
         _log_in(monkeypatch, client)
         answer = await desk.call("propose_order", arguments)
