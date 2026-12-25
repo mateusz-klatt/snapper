@@ -377,7 +377,7 @@ def _is_harmless(event: _Part) -> bool:
     """Report whether an order event ends the order without a sign of an execution."""
     order = event.fields.get("order")
     filled = order.get("filled") if isinstance(order, dict) else None
-    is_unfilled = filled is None or filled == 0
+    is_unfilled = filled is None or (not isinstance(filled, bool) and filled == 0)
     is_ending = event.text("type") in _ENDINGS
     return is_ending and is_unfilled and event.fields.get("reason") != _AFTER_EXECUTION
 
