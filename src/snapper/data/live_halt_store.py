@@ -1384,6 +1384,44 @@ async def latest_order_decisions(
     return latest
 
 
+async def revoked_kept_order_decisions(
+    session: AsyncSession, episode_id: str
+) -> dict[str, StoredOrderDecision]:
+    """Return latest ``cancel`` decisions for orders previously marked ``keep`` in an episode.
+
+    Args:
+        session: Caller-owned session.
+        episode_id: Active or historical stop episode id.
+
+    Returns:
+        Newest ``cancel`` decision keyed by ``target_command_public_id`` for each
+        order that was kept earlier in ``episode_id`` and later cancelled.
+    """
+    rows = await session.execute(
+        select(Control.payload, Control.timestamp)
+        .where(
+            Control.client_public_id == episode_id,
+            Control.message_type == LIVE_HALT_ORDER_DECISION_TYPE,
+        )
+        .order_by(Control.id)
+    )
+    ever_kept: set[str] = set()
+    latest: dict[str, StoredOrderDecision] = {}
+    for payload, timestamp in rows:
+        parsed = _parse_order_decision(payload, timestamp)
+        if parsed is None:
+            continue
+        target_id = parsed.target_command_public_id
+        if parsed.decision == "keep":
+            ever_kept.add(target_id)
+        latest[target_id] = parsed
+    return {
+        target_id: decision
+        for target_id, decision in latest.items()
+        if target_id in ever_kept and decision.decision == "cancel"
+    }
+
+
 def _parse_order_decision(payload: str | None, timestamp: datetime) -> StoredOrderDecision | None:
     """Decode one ``live-halt-order-decision`` control payload safely."""
     try:

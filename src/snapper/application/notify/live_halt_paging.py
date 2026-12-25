@@ -23,8 +23,12 @@ from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
 )
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.application.trade.live_halt_protection import HaltKeptOrder
 from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
 from snapper.application.trade.live_halt_protection import read_halt_protection
+from snapper.application.trade.live_halt_protection import read_kept_halt_orders
+from snapper.application.trade.live_halt_protection import read_revoked_kept_halt_orders
 from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -84,6 +88,8 @@ def build_live_halt_alert_row(
     user_public_id: str,
     operator_public_id: str | None,
     protection: HaltProtection | None = None,
+    *,
+    kept_orders: tuple[HaltKeptOrder, ...] | None = None,
 ) -> AlertEventInsertRow:
     """Build the safety-critical page for one recipient of one episode.
 
@@ -92,11 +98,12 @@ def build_live_halt_alert_row(
         user_public_id: Recipient.
         operator_public_id: Owning operator of the recipient, when known.
         protection: Details available for the follow-up page.
+        kept_orders: Working orders intentionally kept during this halt episode.
 
     Returns:
         The alert row for the normal persistence and delivery path.
     """
-    details = _protection_payload(protection or HaltProtection("pending"))
+    details = _protection_payload(protection or HaltProtection("pending"), kept_orders=kept_orders)
     follow_up = protection is not None
     return AlertEventInsertRow(
         user_public_id=user_public_id,
@@ -107,7 +114,7 @@ def build_live_halt_alert_row(
         is_safety_critical=True,
         title="Live halt protection update" if follow_up else "Live trading stopped",
         body=(
-            _protection_body(protection)
+            _protection_body(protection, kept_orders=kept_orders)
             if protection is not None
             else (
                 "The live halt was latched. Working live orders are being cancelled. "
@@ -121,6 +128,52 @@ def build_live_halt_alert_row(
             **details,
         },
         dedup_key=_dedup_key(episode, follow_up=follow_up),
+        thread_key=f"snapper.live_halt.{episode.episode_id}",
+        source_topic=None,
+    )
+
+
+def build_revoked_kept_order_alert_row(
+    episode: LatchedEpisode,
+    order: HaltRevokedKeptOrder,
+    user_public_id: str,
+    operator_public_id: str | None,
+) -> AlertEventInsertRow:
+    """Build a safety-critical page when a previously kept halt order is cancelled.
+
+    Args:
+        episode: Halt episode where the order was kept and later cancelled.
+        order: Previously kept order that transitioned to ``cancel``.
+        user_public_id: Recipient owning the order's wallet or able to reset.
+        operator_public_id: Owning operator of the recipient, when known.
+
+    Returns:
+        The alert row for the normal persistence and delivery path.
+    """
+    order_id = order.client_order_id or order.exchange_order_id
+    modifier = " reduce-only" if order.reduce_only else ""
+    return AlertEventInsertRow(
+        user_public_id=user_public_id,
+        operator_public_id=operator_public_id,
+        wallet_public_id=None,
+        alert_type=LIVE_HALT_ALERT_TYPE,
+        priority="high",
+        is_safety_critical=True,
+        title="Kept live halt order cancelled",
+        body=(
+            f"Previously kept reducing order {order.instrument} {order.order_type}{modifier} "
+            f"({order_id}) was cancelled during the live halt ({order.reason})."
+        ),
+        payload={
+            "episode_id": episode.episode_id,
+            "live_wallet_public_id": order.wallet_public_id,
+            "client_order_id": order.client_order_id,
+            "exchange_order_id": order.exchange_order_id,
+            "instrument": order.instrument,
+            "reason_code": order.reason,
+            "body_suppressed": False,
+        },
+        dedup_key=f"live_halt.kept_cancelled.{episode.episode_id}.{order.command_public_id}",
         thread_key=f"snapper.live_halt.{episode.episode_id}",
         source_topic=None,
     )
@@ -181,7 +234,11 @@ def _dedup_key(episode: LatchedEpisode, *, follow_up: bool) -> str:
     return f"live_halt.{episode.episode_id}{suffix}"
 
 
-def _protection_payload(protection: HaltProtection) -> JsonObject:
+def _protection_payload(
+    protection: HaltProtection,
+    *,
+    kept_orders: tuple[HaltKeptOrder, ...] | None = None,
+) -> JsonObject:
     """Encode the details without turning unknown evidence into empty lists."""
     orders = protection.cancelled_protective_orders
     positions = protection.open_positions
@@ -191,15 +248,22 @@ def _protection_payload(protection: HaltProtection) -> JsonObject:
     position_rows: list[JsonValue] | None = (
         None if positions is None else [asdict(position) for position in positions]
     )
-    return {
+    payload: JsonObject = {
         "protective_cancels_state": protection.protective_cancels_state,
         "cancelled_protective_orders": order_rows,
         "open_positions": position_rows,
     }
+    if kept_orders is not None:
+        payload["kept_orders"] = [asdict(order) for order in kept_orders]
+    return payload
 
 
-def _protection_body(protection: HaltProtection) -> str:
-    """Summarize confirmed cancels and projected positions in the page itself."""
+def _protection_body(
+    protection: HaltProtection,
+    *,
+    kept_orders: tuple[HaltKeptOrder, ...] | None = None,
+) -> str:
+    """Summarize confirmed cancels, kept reducing orders and projected positions."""
     orders = ", ".join(
         f"{order.instrument} {order.order_type}"
         f"{' reduce-only' if order.reduce_only else ''}"
@@ -221,10 +285,22 @@ def _protection_body(protection: HaltProtection) -> str:
         for position in protection.open_positions or ()
     )
     empty = "unknown" if protection.open_positions is None else "none"
-    return f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
+    summary = f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
+    if kept_orders:
+        kept = ", ".join(
+            f"{order.instrument} {order.side} {order.quantity:g} {order.order_type}"
+            f"{' reduce-only' if order.reduce_only else ''}"
+            f" ({order.client_order_id or order.exchange_order_id})"
+            for order in kept_orders
+        )
+        summary += f" Kept reducing orders: {kept}."
+    return summary
 
 
-def _protected_wallets(protection: HaltProtection) -> set[str]:
+def _protected_wallets(
+    protection: HaltProtection,
+    kept_orders: tuple[HaltKeptOrder, ...] | None = None,
+) -> set[str]:
     """List the wallets whose data a protection page shows."""
     wallets = {row.wallet_public_id for row in protection.open_positions or ()}
     wallets.update(
@@ -232,7 +308,19 @@ def _protected_wallets(protection: HaltProtection) -> set[str]:
         for row in protection.cancelled_protective_orders or ()
         if row.wallet_public_id is not None
     )
+    wallets.update(
+        row.wallet_public_id for row in kept_orders or () if row.wallet_public_id is not None
+    )
     return wallets
+
+
+def _scoped_kept_orders(
+    kept_orders: tuple[HaltKeptOrder, ...] | None, wallets: set[str]
+) -> tuple[HaltKeptOrder, ...] | None:
+    """Keep only kept orders visible to an owner of ``wallets``."""
+    if kept_orders is None:
+        return None
+    return tuple(row for row in kept_orders if row.wallet_public_id in wallets)
 
 
 async def _wallet_recipients(
@@ -336,6 +424,7 @@ class LiveHaltPagingScanner:
                 await self._page_protection(
                     episode, recipients, reference, budget_deadline=budget_deadline
                 )
+                await self._page_revoked_kept_orders(episode, reference)
 
     async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
@@ -394,36 +483,71 @@ class LiveHaltPagingScanner:
         if remaining <= 0.0:
             return
         async with self._repo.session() as session:
-            protection = await read_halt_protection(
-                session,
-                episode.episode_id,
-                episode.latched_at,
-                active=episode.active,
-                detail_timeout_seconds=remaining,
+            protection, kept_orders = await asyncio.gather(
+                read_halt_protection(
+                    session,
+                    episode.episode_id,
+                    episode.latched_at,
+                    active=episode.active,
+                    detail_timeout_seconds=remaining,
+                ),
+                read_kept_halt_orders(
+                    session,
+                    episode.episode_id,
+                    detail_timeout_seconds=remaining,
+                ),
             )
         incomplete = protection.protective_cancels_state != "known"
         if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
             return
         if not incomplete and not (
-            protection.cancelled_protective_orders or protection.open_positions
+            protection.cancelled_protective_orders or protection.open_positions or kept_orders
         ):
             return
-        owners = await _wallet_recipients(self._repo, _protected_wallets(protection), now)
+        owners = await _wallet_recipients(
+            self._repo, _protected_wallets(protection, kept_orders), now
+        )
         resetters = await self._resetters()
         for user, operator in sorted(recipients.items()):
-            visible = (
-                protection
-                if user in resetters
-                else _scoped_protection(
-                    protection, {wallet for wallet, users in owners.items() if user in users}
-                )
-            )
-            if incomplete or visible.cancelled_protective_orders or visible.open_positions:
+            if user in resetters:
+                visible = protection
+                visible_kept = kept_orders
+            else:
+                allowed = {wallet for wallet, users in owners.items() if user in users}
+                visible = _scoped_protection(protection, allowed)
+                visible_kept = _scoped_kept_orders(kept_orders, allowed)
+            if (
+                incomplete
+                or visible.cancelled_protective_orders
+                or visible.open_positions
+                or visible_kept
+            ):
                 await self._page(
-                    build_live_halt_alert_row(episode, user, operator, visible),
+                    build_live_halt_alert_row(
+                        episode, user, operator, visible, kept_orders=visible_kept
+                    ),
                     now,
                     episode.latched_at,
                 )
+
+    async def _page_revoked_kept_orders(self, episode: LatchedEpisode, now: datetime) -> None:
+        """Page wallet owners and resetters if a previously kept order is later cancelled."""
+        async with self._repo.session() as session:
+            revoked = await read_revoked_kept_halt_orders(session, episode.episode_id)
+        if not revoked:
+            return
+        wallets = sorted({order.wallet_public_id for order in revoked})
+        owners = {
+            wallet: await resolve_portfolio_drift_recipient_operators(
+                repo=self._repo, wallet_public_id=wallet, now=now
+            )
+            for wallet in wallets
+        }
+        resetters: dict[str, str | None] = dict.fromkeys(await self._resetters())
+        for order in revoked:
+            for user, operator in sorted((resetters | owners[order.wallet_public_id]).items()):
+                row = build_revoked_kept_order_alert_row(episode, order, user, operator)
+                await self._page(row, now, episode.latched_at)
 
     async def _page(self, row: AlertEventInsertRow, now: datetime, since: datetime) -> None:
         """Emit one page unless it exists, keeping other recipients independent."""
