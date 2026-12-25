@@ -20,10 +20,15 @@ _TIMESTAMP = sa.DateTime(timezone=True)
 _CHECKS = {
     "mode": "mode IN ('live', 'paper')",
     "side": "side IN ('buy', 'sell')",
-    "status": "status IN ('waiting', 'confirmed', 'rejected', 'withdrawn', 'expired', 'refused')",
+    "status": "status IN ('waiting', 'confirming', 'confirmed', 'rejected', 'withdrawn', "
+    "'expired', 'refused')",
+    "claimed": "status <> 'confirming' OR claimed_at IS NOT NULL",
     "quantity": "quantity > 0",
+    "amounts": "reference_price > 0 AND (price IS NULL OR price > 0) "
+    "AND (stop_price IS NULL OR stop_price > 0) AND (leverage IS NULL OR leverage > 0)",
+    "type": "order_type IN ('market', 'limit', 'stop', 'stop_limit')",
     "expiry": "expires_at > created_at",
-    "decided": "(status = 'waiting') = (decided_at IS NULL)",
+    "decided": "(status IN ('waiting', 'confirming')) = (decided_at IS NULL)",
     "plan": "(status = 'confirmed') = (plan_public_id IS NOT NULL)",
     "refusal": "(status = 'refused') = (refusal_code IS NOT NULL)",
 }
@@ -63,6 +68,7 @@ def upgrade() -> None:
         sa.Column("status", sa.String(length=16), nullable=False),
         sa.Column("created_at", _TIMESTAMP, nullable=False),
         sa.Column("expires_at", _TIMESTAMP, nullable=False),
+        sa.Column("claimed_at", _TIMESTAMP, nullable=True),
         sa.Column("decided_at", _TIMESTAMP, nullable=True),
         sa.Column("decided_by_user_public_id", _UUID, nullable=True),
         sa.Column("refusal_code", sa.String(length=64), nullable=True),

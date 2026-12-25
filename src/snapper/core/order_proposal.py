@@ -10,8 +10,11 @@ from datetime import timedelta
 from typing import Final
 from typing import Literal
 
-ProposalStatus = Literal["waiting", "confirmed", "rejected", "withdrawn", "expired", "refused"]
-"""``refused`` means that the owner confirmed, but a check at that moment said no."""
+ProposalStatus = Literal[
+    "waiting", "confirming", "confirmed", "rejected", "withdrawn", "expired", "refused"
+]
+"""``confirming`` lasts while the owner's order is being made, and nobody else can decide then.
+``refused`` means that the owner confirmed, but a check at that moment said no."""
 
 MAX_WAITING_PROPOSALS: Final[int] = 5
 """How many proposals of one assistant may wait at once, so that it can't flood the list."""
@@ -21,11 +24,18 @@ MAX_KEY_LENGTH: Final[int] = 128
 CK_ORDER_PROPOSAL_MODE = "mode IN ('live', 'paper')"
 CK_ORDER_PROPOSAL_SIDE = "side IN ('buy', 'sell')"
 CK_ORDER_PROPOSAL_STATUS = (
-    "status IN ('waiting', 'confirmed', 'rejected', 'withdrawn', 'expired', 'refused')"
+    "status IN ('waiting', 'confirming', 'confirmed', 'rejected', 'withdrawn', "
+    "'expired', 'refused')"
 )
 CK_ORDER_PROPOSAL_QUANTITY = "quantity > 0"
+CK_ORDER_PROPOSAL_AMOUNTS = (
+    "reference_price > 0 AND (price IS NULL OR price > 0) "
+    "AND (stop_price IS NULL OR stop_price > 0) AND (leverage IS NULL OR leverage > 0)"
+)
+CK_ORDER_PROPOSAL_TYPE = "order_type IN ('market', 'limit', 'stop', 'stop_limit')"
 CK_ORDER_PROPOSAL_EXPIRY = "expires_at > created_at"
-CK_ORDER_PROPOSAL_DECIDED = "(status = 'waiting') = (decided_at IS NULL)"
+CK_ORDER_PROPOSAL_DECIDED = "(status IN ('waiting', 'confirming')) = (decided_at IS NULL)"
+CK_ORDER_PROPOSAL_CLAIMED = "status <> 'confirming' OR claimed_at IS NOT NULL"
 CK_ORDER_PROPOSAL_PLAN = "(status = 'confirmed') = (plan_public_id IS NOT NULL)"
 CK_ORDER_PROPOSAL_REFUSAL = "(status = 'refused') = (refusal_code IS NOT NULL)"
 

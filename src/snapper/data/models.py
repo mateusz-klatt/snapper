@@ -54,6 +54,8 @@ from snapper.core.live_halt_risk import CK_LIVE_HALT_STATE
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_ANCHOR_KIND
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_FUNDING_STATE
 from snapper.core.live_loss_risk import CK_LIVE_LOSS_OUTAGE_STEP
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_AMOUNTS
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_CLAIMED
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_DECIDED
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_EXPIRY
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_MODE
@@ -62,6 +64,7 @@ from snapper.core.order_proposal import CK_ORDER_PROPOSAL_QUANTITY
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_REFUSAL
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_SIDE
 from snapper.core.order_proposal import CK_ORDER_PROPOSAL_STATUS
+from snapper.core.order_proposal import CK_ORDER_PROPOSAL_TYPE
 from snapper.core.order_proposal import MAX_KEY_LENGTH
 from snapper.core.order_proposal import MAX_REASON_LENGTH
 from snapper.core.types import AliasChannelEnum
@@ -4514,6 +4517,9 @@ class OrderProposal(Base):
 
     __tablename__ = "order_proposals"
     __table_args__ = (
+        CheckConstraint(CK_ORDER_PROPOSAL_AMOUNTS, name="ck_order_proposals_amounts"),
+        CheckConstraint(CK_ORDER_PROPOSAL_TYPE, name="ck_order_proposals_type"),
+        CheckConstraint(CK_ORDER_PROPOSAL_CLAIMED, name="ck_order_proposals_claimed"),
         CheckConstraint(CK_ORDER_PROPOSAL_DECIDED, name="ck_order_proposals_decided"),
         CheckConstraint(CK_ORDER_PROPOSAL_EXPIRY, name="ck_order_proposals_expiry"),
         CheckConstraint(CK_ORDER_PROPOSAL_MODE, name="ck_order_proposals_mode"),
@@ -4558,6 +4564,7 @@ class OrderProposal(Base):
     status: Mapped[str] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(TZDateTime())
     expires_at: Mapped[datetime] = mapped_column(TZDateTime())
+    claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     decided_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     decided_by_user_public_id: Mapped[str | None] = mapped_column(UUIDColumn())
     refusal_code: Mapped[str | None] = mapped_column(String(64))
