@@ -140,13 +140,79 @@ async def test_live_protective_plan_alerts_after_repeated_evaluator_errors(
     target.side_effect = None
     target.return_value = []
     assert await invoke() == []
+    assert heartbeat.await_count == 2
+    assert heartbeat.await_args_list[1].args[0] == HealthStatusEnum.HEALTHY
 
     target.side_effect = RuntimeError("secret=hidden")
     assert await invoke() is None
     assert await invoke() is None
-    assert heartbeat.await_count == 1
-    assert await invoke() is None
     assert heartbeat.await_count == 2
+    assert await invoke() is None
+    assert heartbeat.await_count == 3
+    assert heartbeat.await_args_list[2].args[0] == HealthStatusEnum.WARNING
+
+
+async def test_on_clock_success_does_not_reset_on_tick_errors_or_cooldown() -> None:
+    """Keep tick and clock evaluator error tracking completely independent.
+
+    Given: An armed live bracket whose on_tick always fails and on_clock always succeeds.
+    When: on_clock runs between failing on_tick calls, including after the alert fires.
+    Then: on_tick still alerts on failure 3, stays suppressed on failure 4, and never
+        emits a premature HEALTHY recovery heartbeat.
+    """
+    plan = _make_protective_plan(plan_type="bracket")
+    evaluator = AsyncMock()
+    evaluator.on_tick.side_effect = RuntimeError("tick boom")
+    evaluator.on_clock.return_value = []
+    service, heartbeat = _make_service(plan, evaluator)
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+
+    for _ in range(2):
+        assert await service._run_tick_evaluator(plan["public_id"], plan, _make_tick()) is None
+        assert await service._run_clock_evaluator(plan["public_id"], plan, now) == []
+    heartbeat.assert_not_awaited()
+
+    assert await service._run_tick_evaluator(plan["public_id"], plan, _make_tick()) is None
+    assert heartbeat.await_count == 1
+    assert heartbeat.await_args_list[0].args[0] == HealthStatusEnum.WARNING
+
+    assert await service._run_clock_evaluator(plan["public_id"], plan, now) == []
+    assert await service._run_tick_evaluator(plan["public_id"], plan, _make_tick()) is None
+    assert heartbeat.await_count == 1
+
+    service._halt_alert_active = True
+    await service._report_unblocked({}, now)
+    assert heartbeat.await_count == 1
+
+
+async def test_heartbeat_construction_error_does_not_escape_evaluator() -> None:
+    """Contain errors raised while building the heartbeat frame inside _publish_halt_heartbeat.
+
+    Given: An armed live trailing stop whose evaluator fails three times and HeartbeatData
+        construction raises ValueError.
+    When: _run_clock_evaluator runs three times.
+    Then: No exception escapes into the clock loop.
+    """
+    plan = _make_protective_plan(plan_type="trailing_stop")
+    evaluator = AsyncMock()
+    evaluator.on_clock.side_effect = RuntimeError("clock boom")
+    with (
+        patch("snapper.application.plans.service.get_settings", return_value=MagicMock()),
+        patch("snapper.application.plans.service.get_repository", return_value=AsyncMock()),
+    ):
+        service = PlanExecutorService()
+    service._publisher = MagicMock()
+    service.plans[plan["public_id"]] = plan
+    service.evaluators[plan["public_id"]] = evaluator
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+
+    with patch(
+        "snapper.application.plans.service.HeartbeatData",
+        side_effect=ValueError("bad frame"),
+    ):
+        for _ in range(3):
+            assert await service._run_clock_evaluator(plan["public_id"], plan, now) is None
+    assert service._evaluator_error_alerted_at[(plan["public_id"], "on_clock")] is not None
 
 
 async def test_paper_protective_plan_evaluator_errors_do_not_alert() -> None:
