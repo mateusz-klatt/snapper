@@ -2599,3 +2599,72 @@ async def test_only_a_lost_live_stop_is_reported(plan_halt_repo: SQLAlchemyRepos
     send.assert_awaited_once()
     page = StrategyCloseRefusedPage.model_validate_json(send.await_args_list[0].kwargs["payload"])
     assert (page.instrument, page.wallet_public_id) == (HALT_INSTRUMENT, "")
+
+
+@pytest.mark.parametrize(
+    ("last_error", "expected_found"),
+    [
+        (LIVE_CAPS_ROW_REQUIRED, True),
+        ("insufficient_balance", False),
+    ],
+)
+async def test_load_protective_retry_source_accepts_live_caps_row_required(
+    plan_halt_repo: SQLAlchemyRepository,
+    last_error: str,
+    expected_found: bool,
+) -> None:
+    """Retry a fired live protective child refused for missing user live caps.
+
+    Given: An active live bracket plan linked to a failed reduce-only create command.
+    When: load_protective_retry_source inspects last_error=live_caps_row_required vs a
+        non-retryable refusal.
+    Then: Missing live caps qualifies for no-send retry while other refusals do not.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    plan = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert plan is not None
+    child_cid = f"child-{uuid7()}"
+    now = datetime.now(UTC)
+    active_plan: ExecutionPlanRow = {
+        **plan,
+        "status": ExecutionPlanStatusEnum.ACTIVE,
+        "filled_quantity": 0.0,
+        "params": {**plan["params"], "child_client_order_ids": [child_cid]},
+    }
+    row: TradeCommandInsertRow = {
+        **command_row(child_cid, TradeCommandStatusEnum.CREATED),
+        "plan_public_id": plan_id,
+        "strategy_id": "bracket",
+        "instrument": HALT_MARKET,
+        "side": "sell",
+        "wallet_public_id": HALT_WALLET,
+        "shard_key": plan["shard_key"],
+        "exchange": "kraken",
+        "mode": "live",
+        "order_type": "market",
+        "quantity": 1.0,
+        "reduce_only": True,
+        "exchange_order_id": None,
+        "origin": "live",
+        "created_at": now,
+        "timestamp": now,
+    }
+    _, command_id = await plan_halt_repo.insert_trade_command(row)
+    await plan_halt_repo.update_trade_command_status(
+        command_id,
+        TradeCommandStatusEnum.FAILED,
+        now,
+        "test-s1",
+        2,
+        terminal_at=now,
+        last_error=last_error,
+    )
+    found = await protective_plan_recovery.load_protective_retry_source(
+        plan_halt_repo, active_plan, child_cid
+    )
+    if expected_found:
+        assert found is not None
+        assert found["client_order_id"] == child_cid
+        assert found["last_error"] == LIVE_CAPS_ROW_REQUIRED
+    else:
+        assert found is None
