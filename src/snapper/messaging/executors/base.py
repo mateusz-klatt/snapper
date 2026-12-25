@@ -2844,14 +2844,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if scope.mode == ExecutionModeEnum.LIVE and self._has_unpersisted_fill_row(
             execs, fill_rows
         ):
-            shard_key = compute_shard_key(
-                instrument=scope.instrument,
-                exchange=cast(OrderExchange, scope.exchange),
-                mode=ExecutionModeEnum.LIVE,
+            checkpoint = await self._load_checkpoint_watermark_safe(
+                repository,
                 wallet_public_id=scope.wallet_public_id,
-                strategy_tag=None,
+                exchange=scope.exchange,
+                client_order_id=client_order_id,
             )
-            checkpoint = await self._load_checkpoint_watermark_safe(repository, shard_key)
         exec_fees, published_exec_ids = self._published_recovery_evidence(
             execs, fill_rows, checkpoint=checkpoint
         )
@@ -13144,15 +13142,25 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return any(row["exec_id"] and row["exec_id"] not in persisted for row in fill_rows)
 
     async def _load_checkpoint_watermark_safe(
-        self, repository: SQLAlchemyRepository, shard_key: str
+        self,
+        repository: SQLAlchemyRepository,
+        *,
+        wallet_public_id: str,
+        exchange: str,
+        client_order_id: str,
     ) -> CheckpointFillWatermark | None:
-        """Load the engine checkpoint watermark without raising into recovery."""
+        """Load exact booked execution keys for an order without raising into recovery."""
         try:
-            return await get_checkpoint_fill_watermark(repository, shard_key)
+            return await get_checkpoint_fill_watermark(
+                repository,
+                wallet_public_id=wallet_public_id,
+                exchange=exchange,
+                client_order_id=client_order_id,
+            )
         except Exception as exc:
             logger.warning(
-                f"[{self._get_exchange_name()}] Recovery: checkpoint unreadable for "
-                f"{shard_key}: {exc}"
+                f"[{self._get_exchange_name()}] Recovery: booked-fill keys unreadable for "
+                f"{client_order_id}: {exc}"
             )
             return None
 
@@ -13186,6 +13194,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
         *,
         exclude_exec_ids: frozenset[str] = frozenset(),
+        skip_idless: bool = False,
     ) -> bool:
         """Insert missing ``executions`` rows from durable ``fill_observed`` events."""
         if (
@@ -13219,6 +13228,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         for event in TradeService.dedup_fill_events(raw_events):
             exec_id = event.get("exec_id")
+            if skip_idless and not exec_id:
+                continue
             if exec_id and exec_id in existing_ids:
                 continue
             update = _execution_update_from_venue_event(
@@ -13304,7 +13315,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending = PendingOrderState(request=order, exchange_order_id=snapshot.id)
         if not await self._ensure_order_row(pending, exchange_name, snapshot=snapshot):
             return
-        await self._backfill_missing_executions(pending, exchange_name)
+        backfilled = await self._backfill_missing_executions(pending, exchange_name)
+        if not backfilled and snapshot.filled > 0:
+            logger.warning(
+                f"[{exchange_name}] Recon: skipped fill/terminal update for {cid} "
+                f"(venue_id={snapshot.id}, filled={snapshot.filled}) because execution "
+                "backfill failed; leaving row open until executions can be written"
+            )
+            return
         if pending.db_order_id is None:
             return
         status = _order_row_status_from_snapshot(snapshot)
@@ -13356,7 +13374,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             if await self._ensure_order_row(pending, exchange_name):
                 exclude = frozenset({execution.exec_id}) if execution.exec_id else frozenset()
                 await self._backfill_missing_executions(
-                    pending, exchange_name, exclude_exec_ids=exclude
+                    pending,
+                    exchange_name,
+                    exclude_exec_ids=exclude,
+                    skip_idless=execution.exec_id is None,
                 )
         if pending.order_public_id is not None:
             await self.exchange_client._log_execution_to_db(

@@ -18,9 +18,9 @@ from snapper.data.missing_order_rows import is_fill_booked_by_checkpoint
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Instrument
 from snapper.data.models import Order
+from snapper.data.models import OrderBookedFill
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
-from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import VenueEventRow
@@ -188,131 +188,124 @@ def _event(
     return VenueEvent(**defaults)
 
 
-def _checkpoint(
-    seen_exec_ids: str | None,
+def _booked_fill(
+    client_order_id: str,
+    exec_key: str,
     *,
-    last_venue_event_id: int | None = 10,
-    checkpoint_at: datetime = CREATED_AT,
-    known_to: datetime = KNOWN_TO_MAX,
-) -> TradeProjectionCheckpoint:
-    """Build a TradeProjectionCheckpoint row."""
-    return TradeProjectionCheckpoint(
-        session_id=SESSION,
-        sequence_id=1,
-        timestamp=checkpoint_at,
-        known_to=known_to,
+    wallet_public_id: str = WALLET,
+    exchange: str = "kraken",
+) -> OrderBookedFill:
+    """Build an OrderBookedFill row for exact booked-identity tests."""
+    return OrderBookedFill(
+        wallet_public_id=wallet_public_id,
+        exchange=exchange,
+        client_order_id=client_order_id,
+        exec_key=exec_key,
+        quantity=1.0,
         shard_key=KRAKEN_SHARD,
-        wallet_public_id=WALLET,
-        cash=0.0,
-        peak_equity=0.0,
-        last_venue_event_id=last_venue_event_id,
-        seen_exec_ids=seen_exec_ids,
-        checkpoint_at=checkpoint_at,
+        booked_at=CREATED_AT,
     )
 
 
-def test_is_fill_booked_by_checkpoint_matches_event_id_or_exec_id() -> None:
-    """Booked check matches either the event-id ceiling or seen exec IDs.
+def test_is_fill_booked_by_checkpoint_matches_exact_aliases_only() -> None:
+    """Booked check matches only exact fill aliases and never event-id ordering.
 
-    Given: A checkpoint watermark with a venue event ID ceiling and seen exec IDs.
-    When: Events before, at, and after the ceiling are checked with varying exec IDs.
-    Then: Only events at or below the ceiling or carrying a seen exec ID return True.
+    Given: An order watermark holding Order B's booked execution key (and a
+        trade-id alias for Order A's second fill), plus an unbooked earlier fill
+        on Order A with a lower event ID.
+    When: Events are evaluated through is_fill_booked_by_checkpoint.
+    Then: The unbooked earlier fill on Order A returns False (preventing fill
+        loss after another order advances the shard watermark), while exact
+        exec_id and trade_id alias matches return True.
     """
     watermark = CheckpointFillWatermark(
-        last_venue_event_id=10,
-        seen_exec_ids=frozenset({"exec-seen"}),
+        booked_exec_keys=frozenset({"exec-order-b", "trade-a2"}),
     )
-    assert (
-        is_fill_booked_by_checkpoint(
-            watermark, cast(VenueEventRow, {"id": 10, "exec_id": "exec-new"})
-        )
-        is True
+    unbooked_order_a = cast(
+        VenueEventRow,
+        {
+            "id": 100,
+            "exec_id": "exec-order-a",
+            "trade_id": "trade-a1",
+            "client_order_id": "cid-a",
+            "fill_size": 0.5,
+            "fill_price": 100.0,
+        },
     )
-    assert (
-        is_fill_booked_by_checkpoint(
-            watermark, cast(VenueEventRow, {"id": 11, "exec_id": "exec-seen"})
-        )
-        is True
+    booked_by_exec = cast(
+        VenueEventRow,
+        {
+            "id": 105,
+            "exec_id": "exec-order-b",
+            "trade_id": None,
+            "client_order_id": "cid-b",
+            "fill_size": 0.5,
+            "fill_price": 100.0,
+        },
     )
-    assert (
-        is_fill_booked_by_checkpoint(
-            watermark, cast(VenueEventRow, {"id": 11, "exec_id": "exec-new"})
-        )
-        is False
+    booked_by_trade = cast(
+        VenueEventRow,
+        {
+            "id": 106,
+            "exec_id": "exec-a2",
+            "trade_id": "trade-a2",
+            "client_order_id": "cid-a",
+            "fill_size": 0.5,
+            "fill_price": 100.0,
+        },
     )
-    empty_wm = CheckpointFillWatermark(last_venue_event_id=None, seen_exec_ids=frozenset())
-    assert (
-        is_fill_booked_by_checkpoint(empty_wm, cast(VenueEventRow, {"id": 1, "exec_id": None}))
-        is False
+    idless_unbooked = cast(
+        VenueEventRow,
+        {
+            "id": 107,
+            "exec_id": None,
+            "trade_id": None,
+            "client_order_id": "cid-a",
+            "fill_size": 0.5,
+            "fill_price": 100.0,
+        },
     )
+    assert is_fill_booked_by_checkpoint(watermark, unbooked_order_a) is False
+    assert is_fill_booked_by_checkpoint(watermark, booked_by_exec) is True
+    assert is_fill_booked_by_checkpoint(watermark, booked_by_trade) is True
+    assert is_fill_booked_by_checkpoint(watermark, idless_unbooked) is False
 
 
 @pytest.mark.asyncio
-async def test_get_checkpoint_fill_watermark_returns_newest_active_row(
+async def test_get_checkpoint_fill_watermark_scopes_to_exact_order(
     repository: SQLAlchemyRepository,
 ) -> None:
-    """Watermark loader reads the newest active checkpoint for the shard.
+    """Watermark loader reads only order_booked_fills rows matching the exact order scope.
 
-    Given: A closed older checkpoint and an active newer checkpoint with seen exec IDs.
-    When: The checkpoint fill watermark is queried.
-    Then: The active checkpoint's ceiling and exec IDs are returned.
+    Given: Booked fills for the target order, another order on the same shard,
+        another wallet, and another exchange.
+    When: get_checkpoint_fill_watermark runs for the target order.
+    Then: Only the target order's exact execution keys are returned.
     """
-    assert await get_checkpoint_fill_watermark(repository, KRAKEN_SHARD) is None
+    empty = await get_checkpoint_fill_watermark(
+        repository,
+        wallet_public_id=WALLET,
+        exchange="kraken",
+        client_order_id="cid-a",
+    )
+    assert empty == CheckpointFillWatermark(booked_exec_keys=frozenset())
     await _add_all(
         repository,
         [
-            _checkpoint(
-                '["exec-old"]',
-                last_venue_event_id=5,
-                checkpoint_at=CREATED_AT,
-                known_to=CREATED_AT + timedelta(minutes=1),
-            ),
-            _checkpoint(
-                '["exec-a", "exec-b"]',
-                last_venue_event_id=42,
-                checkpoint_at=CREATED_AT + timedelta(minutes=2),
-            ),
+            _booked_fill("cid-a", "exec-a1"),
+            _booked_fill("cid-a", "exec-a2"),
+            _booked_fill("cid-b", "exec-b1"),
+            _booked_fill("cid-a", "exec-other-wallet", wallet_public_id=OTHER_WALLET),
+            _booked_fill("cid-a", "exec-other-ex", exchange="coinbase"),
         ],
     )
-    watermark = await get_checkpoint_fill_watermark(repository, KRAKEN_SHARD)
-    assert watermark == CheckpointFillWatermark(
-        last_venue_event_id=42,
-        seen_exec_ids=frozenset({"exec-a", "exec-b"}),
+    watermark = await get_checkpoint_fill_watermark(
+        repository,
+        wallet_public_id=WALLET,
+        exchange="kraken",
+        client_order_id="cid-a",
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "raw_seen",
-    ["{not-json", '{"exec": 1}', "[1, 2]"],
-    ids=["invalid-json", "non-list", "non-string-item"],
-)
-async def test_get_checkpoint_fill_watermark_fails_closed_on_malformed_json(
-    repository: SQLAlchemyRepository, raw_seen: str
-) -> None:
-    """Malformed seen_exec_ids fails closed by returning None.
-
-    Given: An active checkpoint whose seen_exec_ids payload is invalid.
-    When: The checkpoint fill watermark is queried.
-    Then: None is returned so recovery does not treat unverified fills as booked.
-    """
-    await _add_all(repository, [_checkpoint(raw_seen, last_venue_event_id=7)])
-    assert await get_checkpoint_fill_watermark(repository, KRAKEN_SHARD) is None
-
-
-@pytest.mark.asyncio
-async def test_get_checkpoint_fill_watermark_treats_empty_seen_as_empty_set(
-    repository: SQLAlchemyRepository,
-) -> None:
-    """Empty seen_exec_ids string decodes to an empty frozenset.
-
-    Given: An active checkpoint with an empty seen_exec_ids string.
-    When: The checkpoint fill watermark is queried.
-    Then: A watermark with an empty seen_exec_ids set is returned.
-    """
-    await _add_all(repository, [_checkpoint("", last_venue_event_id=3)])
-    watermark = await get_checkpoint_fill_watermark(repository, KRAKEN_SHARD)
-    assert watermark == CheckpointFillWatermark(last_venue_event_id=3, seen_exec_ids=frozenset())
+    assert watermark == CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-a1", "exec-a2"}))
 
 
 @pytest.mark.asyncio

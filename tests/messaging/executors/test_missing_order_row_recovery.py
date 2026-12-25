@@ -417,6 +417,23 @@ async def test_recover_orders_missing_db_row_handles_errors_and_missing_prerequi
     await ex._recover_one_missing_order_row(entry, "kraken")
     ex.exchange_client._log_order_update_to_db.assert_not_awaited()
 
+    ex = _make_sweep_executor()
+    filled_snap = _make_order_snapshot(
+        order_id="ex-1", filled=0.5, status=ExchangeOrderStatusEnum.CLOSED
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=filled_snap)
+
+    async def repair_ok(_req: Any, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
+        """Assign durable IDs while execution backfill fails."""
+        target.db_order_id = 9
+        target.order_public_id = "ord-pub-9"
+        return True
+
+    ex._repair_adopted_order_row = AsyncMock(side_effect=repair_ok)
+    ex._backfill_missing_executions = AsyncMock(return_value=False)
+    await ex._recover_one_missing_order_row(entry, "kraken")
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_ensure_and_backfill_edge_guards() -> None:
@@ -460,14 +477,58 @@ async def test_ensure_and_backfill_edge_guards() -> None:
 
 
 @pytest.mark.asyncio
-async def test_read_recovery_watermarks_consults_checkpoint_for_unpersisted_live_fills() -> None:
-    """LIVE recovery counts unpersisted fills already booked by the engine checkpoint.
+async def test_persist_correlated_fill_with_idless_exec_skips_idless_backfill() -> None:
+    """An id-less fill skips id-less backfill rows so the current fill is logged once.
 
-    Given: A LIVE order with one fill_observed row absent from executions and an active
-        checkpoint whose watermark covers that event.
-    When: _read_recovery_watermarks runs (and once when checkpoint loading fails).
-    Then: The booked fill is counted in published_exec_ids and exec_fees without raising,
-        while a failed checkpoint load leaves it uncounted.
+    Given: A pending order missing DB IDs, one durable id-bearing earlier fill,
+        and one id-less fill_observed row matching the current id-less fill.
+    When: _persist_correlated_fill runs with execution.exec_id=None.
+    Then: Backfill inserts only the earlier id-bearing fill and the current
+        id-less fill is logged exactly once.
+    """
+    ex = _make_sweep_executor()
+    pending = PendingOrderState(
+        request=make_order(client_order_id="cid-1", instrument="BTC-USD", quantity=1.0),
+        exchange_order_id="ex-1",
+    )
+    ex.pending_orders["cid-1"] = pending
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
+        return_value=[
+            _fill_event(event_id=1, exec_id="exec-prior", fill_size=0.25, fill_price=100.0),
+            _fill_event(event_id=2, exec_id=None, fill_size=0.75, fill_price=101.0),
+        ]
+    )
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=8)
+
+    async def repair(_req: Any, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
+        """Assign durable IDs to the repaired pending order."""
+        target.db_order_id = 7
+        target.order_public_id = "ord-pub-1"
+        return True
+
+    ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
+    terminal = await ex._persist_correlated_fill(
+        _execution_update(exec_id=None), _fill_data(trade_id=None), "cid-1", "wallet-1"
+    )
+    assert terminal is True
+    logged_exec_ids = [
+        call.kwargs["execution"].exec_id
+        for call in ex.exchange_client._log_execution_to_db.await_args_list
+    ]
+    assert logged_exec_ids == ["exec-prior", None]
+
+
+@pytest.mark.asyncio
+async def test_read_recovery_watermarks_consults_booked_fills_for_unpersisted_live_fills() -> None:
+    """LIVE recovery counts only unpersisted fills matched by exact order_booked_fills keys.
+
+    Given: A LIVE order with one booked fill and one unbooked earlier fill both
+        absent from executions.
+    When: _read_recovery_watermarks runs (and once when loading booked keys fails).
+    Then: Only the exact booked fill is counted in published_exec_ids and
+        published_fees; the unbooked fill stays replayable; load failures leave
+        both uncounted.
     """
     ex = _make_sweep_executor()
     ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
@@ -479,11 +540,19 @@ async def test_read_recovery_watermarks_consults_checkpoint_for_unpersisted_live
                 cum_fill_size=0.4,
                 fee=0.5,
                 fee_asset="USD",
-            )
+            ),
+            _fill_event(
+                event_id=4,
+                exec_id="exec-unbooked",
+                fill_size=0.2,
+                cum_fill_size=0.6,
+                fee=0.1,
+                fee_asset="USD",
+            ),
         ]
     )
     ex.repository.get_executions_for_order = AsyncMock(return_value=[])
-    watermark = CheckpointFillWatermark(last_venue_event_id=5, seen_exec_ids=frozenset())
+    watermark = CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-booked"}))
 
     with patch.object(
         base_module,
