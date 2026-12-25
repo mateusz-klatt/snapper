@@ -23,11 +23,9 @@ from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import or_
 from sqlalchemy import select
-from sqlalchemy import tuple_
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
-from sqlalchemy.sql import Select
 from sqlalchemy.sql.elements import ColumnElement
 
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
@@ -610,22 +608,23 @@ def _fill_evidence_disagrees(
     return ended_evidence(WalletTerminal(reported_at, comparison), execution) == "disagrees"
 
 
-def _recent_contradiction_events(since: datetime, wallet_id: str | None) -> Select[str, str | None]:
-    """Select Kraken live fill/terminal order keys received at or after ``since``."""
-    recent = select(
-        cast(VenueEvent.wallet_public_id, String),
-        VenueEvent.client_order_id,
-    ).where(
+def _has_recent_contradiction_event(
+    fact: type[LiveWalletReservationFact], since: datetime
+) -> ColumnElement[bool]:
+    """Check whether this reservation has a Kraken live fill/terminal event since ``since``.
+
+    Leads with ``client_order_id`` and ``event_type`` so PostgreSQL and SQLite
+    use ``ix_venue_events_cid_event_type`` instead of scanning all venue events.
+    """
+    return exists().where(
+        VenueEvent.client_order_id == fact.client_id,
+        VenueEvent.event_type.in_((_FILL_EVENT, _TERMINAL_EVENT)),
+        cast(VenueEvent.wallet_public_id, String) == fact.wallet_id,
         VenueEvent.exchange == ExchangeEnum.KRAKEN.value,
         VenueEvent.mode == "live",
-        VenueEvent.event_type.in_((_FILL_EVENT, _TERMINAL_EVENT)),
         VenueEvent.received_at >= since,
-        VenueEvent.client_order_id.is_not(None),
         where_current_revision(VenueEvent.known_to),
     )
-    if wallet_id is not None:
-        recent = recent.where(VenueEvent.wallet_public_id == wallet_id)
-    return recent
 
 
 async def _terminal_reports(
@@ -703,9 +702,7 @@ async def _terminal_reports(
                 fact.recorded_at >= since,
                 any_closed.client_id.is_(None),
                 any_closed.recorded_at >= since,
-                tuple_(fact.wallet_id, fact.client_id).in_(
-                    _recent_contradiction_events(since, wallet_id)
-                ),
+                _has_recent_contradiction_event(fact, since),
             )
         )
     return [
