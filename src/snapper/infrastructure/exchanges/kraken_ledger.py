@@ -772,12 +772,10 @@ def _window_cursor(
 def _outcome(
     state: _Collect,
     request: LedgerCollectRequest,
-    *,
-    forced: LedgerPassStatus | None = None,
 ) -> LedgerWindowOutcome:
     """Project walk state into paging progress and a possible success cursor."""
     received = _received_count(state, request)
-    status = _status(state, received, forced)
+    status = _status(state, received)
     entries = tuple(sorted(state.absorb.entries.values(), key=_entry_sort_key))
     window_second, window_ids = _window_cursor(state, request)
     next_ofs = state.offset
@@ -812,15 +810,12 @@ def _outcome(
 def _status(
     state: _Collect,
     received: int,
-    forced: LedgerPassStatus | None,
 ) -> LedgerPassStatus:
-    """Resolve permission, interruption, a forced gap, or count classification."""
+    """Resolve permission, interruption, or count classification."""
     if state.permission:
         return "ledger_permission_missing"
     if state.paused or state.timed_out:
         return "ledger_backlog"
-    if forced is not None:
-        return forced
     return classify_ledger_window(
         received,
         state.reported,
