@@ -1,10 +1,8 @@
 """Operator certification of durable consumer-wide FX requirement electorates."""
 
 import hashlib
-import importlib
 import json
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -12,7 +10,6 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
-from typing import Protocol
 from typing import cast
 
 from snapper.application.portfolio.execution_chain import ExecutionChainError
@@ -41,6 +38,8 @@ from snapper.data.repository_types import FxConversionSuccessfulQuery
 from snapper.data.repository_types import FxProofBackfillConsumer
 from snapper.data.repository_types import PnlTimelineAccrualRow
 from snapper.data.repository_types import PnlTimelineOpeningExecutionRow
+from snapper.utils.file_lock import acquire_nonblocking_file_lock
+from snapper.utils.file_lock import release_file_lock
 
 FX_PROOF_BACKFILL_BATCH_SIZE = 50
 _RANGE_ELECTION_CALC_VERSIONS = frozenset({"5A.13", "5B.1", "5B.2", "5C.1", "5C.2", "5C.3", "5C.4"})
@@ -51,27 +50,6 @@ _POINTWISE_SAMPLE_CALC_VERSIONS = frozenset({"5C.5", "5C.6"})
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[4]
 FX_PROOF_BACKFILL_CHECKPOINT = _PROJECT_ROOT / "data" / "fx-proof-backfill-checkpoint.json"
-
-
-class _WindowsLockApi(Protocol):
-    """Typed surface of the deferred Windows byte-lock module."""
-
-    LK_NBLCK: int
-    LK_UNLCK: int
-
-    def locking(self, descriptor: int, operation: int, length: int) -> None:
-        """Lock or unlock one byte on an open descriptor."""
-
-
-class _PosixLockApi(Protocol):
-    """Typed surface of the deferred POSIX advisory-lock module."""
-
-    LOCK_EX: int
-    LOCK_NB: int
-    LOCK_UN: int
-
-    def flock(self, descriptor: int, operation: int) -> None:
-        """Apply one advisory lock operation to an open descriptor."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,23 +235,13 @@ def fx_proof_backfill_apply_lock(checkpoint_path: Path) -> Iterator[None]:
 def _acquire_apply_lock(stream: BinaryIO) -> None:
     """Acquire the platform-native nonblocking writer lock."""
     stream.seek(0)
-    if sys.platform == "win32":
-        msvcrt = cast(_WindowsLockApi, importlib.import_module("msvcrt"))
-        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        return
-    fcntl = cast(_PosixLockApi, importlib.import_module("fcntl"))
-    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    acquire_nonblocking_file_lock(stream.fileno())
 
 
 def _release_apply_lock(stream: BinaryIO) -> None:
     """Release the platform-native writer lock held by this stream."""
     stream.seek(0)
-    if sys.platform == "win32":
-        msvcrt = cast(_WindowsLockApi, importlib.import_module("msvcrt"))
-        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        return
-    fcntl = cast(_PosixLockApi, importlib.import_module("fcntl"))
-    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    release_file_lock(stream.fileno())
 
 
 def _metric_delta(before: FxShadowPinMetrics, after: FxShadowPinMetrics) -> FxShadowPinMetrics:
