@@ -1597,7 +1597,7 @@ class TestStrandedCancelRetry:
             "native_instrument": "BTC-USD",
         }
         repo = _build_repo(plan=plan, exchange_order_id="exo-rep-1")
-        repo.has_pending_cancel_command = AsyncMock(side_effect=[False, True])
+        repo.has_pending_cancel_command = AsyncMock(side_effect=[False, False, True])
         repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
         repo.get_order_lifecycle_events = AsyncMock(return_value=[])
 
@@ -1838,3 +1838,166 @@ class TestStrandedCancelRetry:
             assert cancels[0].status == "awaiting_target"
         finally:
             await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("second_key", ["race-key-1", None])
+    async def test_concurrent_retry_waiting_on_guard_emits_single_cancel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_key: str | None
+    ) -> None:
+        """Re-check inside the user's guard so two simultaneous callers emit once.
+
+        Given: Caller A holds the user's caps lock, has moved a live protective
+            plan to ``cancel_requested``, and has not inserted the cancel command yet.
+        When: Caller B reads ``cancel_requested`` and no pending cancel, waits for
+            the caps lock while Caller A inserts the cancel command, and then
+            enters the lock.
+        Then: Caller B sees the fresh pending cancel inside the lock, persists no
+            second cancel command, and returns the plan (same key) or raises
+            :class:`PlanCancelInProgressError` (keyless).
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'cancel_race.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            instrument_id = str(uuid7())
+            plan_row: ExecutionPlanInsertRow = {
+                "plan_type": "bracket",
+                "created_by_user_id": "user-1",
+                "created_via": "api",
+                "instrument_public_id": instrument_id,
+                "exchange": "kraken",
+                "mode": "live",
+                "shard_key": f"kraken:BTC-USD:live:{wallet_id[:8]}",
+                "wallet_public_id": wallet_id,
+                "operator_public_id": "op-1",
+                "total_quantity": 0.5,
+                "side": "sell",
+                "params": {
+                    "child_client_order_id": "child-race-1",
+                    "native_instrument": "BTC-USD",
+                    "order_type": "stop",
+                },
+                "status": "active",
+                "created_at": now,
+                "session_id": str(uuid7()),
+                "sequence_id": 1,
+                "timestamp": now,
+            }
+            _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
+            principal = _make_principal(role=UserRole.ADMIN)
+            user_lock = asyncio.Lock()
+            claimed_ready = asyncio.Event()
+            caller_b_waiting = asyncio.Event()
+
+            @asynccontextmanager
+            async def _locked_guard(submission: TradeCommandSubmission) -> AsyncIterator[None]:
+                del submission
+                if user_lock.locked():
+                    caller_b_waiting.set()
+                async with user_lock:
+                    yield None
+
+            enforcer = MagicMock(spec=TradingCapsEnforcer)
+            enforcer.guard = _locked_guard
+
+            real_insert = repo.insert_trade_command
+
+            async def _delayed_first_insert(row: Any, *, ownership: Any = None) -> tuple[int, str]:
+                claimed_ready.set()
+                await caller_b_waiting.wait()
+                return await real_insert(row, ownership=ownership)
+
+            monkeypatch.setattr(repo, "insert_trade_command", _delayed_first_insert)
+
+            task_a = asyncio.create_task(
+                PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_public_id,
+                    idempotency_key="race-key-1",
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=enforcer,
+                )
+            )
+            await claimed_ready.wait()
+            task_b = asyncio.create_task(
+                PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_public_id,
+                    idempotency_key=second_key,
+                    principal=principal,
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=enforcer,
+                )
+            )
+            result_a = await task_a
+            assert result_a["status"] == "cancel_requested"
+
+            if second_key == "race-key-1":
+                result_b = await task_b
+                assert result_b["status"] == "cancel_requested"
+            else:
+                with pytest.raises(PlanCancelInProgressError):
+                    await task_b
+
+            async with repo.session() as session:
+                cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "child-race-1",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(cancels) == 1
+        finally:
+            await repo.engine.dispose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reloaded_status", "retry_key", "expected_error"),
+        [
+            ("cancelled", "key-1", None),
+            (None, "key-1", None),
+            ("cancelled", None, PlanAlreadyTerminalError),
+            ("active", None, PlanConcurrentChangeError),
+            (None, None, PlanConcurrentChangeError),
+        ],
+    )
+    async def test_post_guard_plan_transition_skips_duplicate_emit(
+        self,
+        reloaded_status: str | None,
+        retry_key: str | None,
+        expected_error: type[Exception] | None,
+    ) -> None:
+        """Handle a plan that moved out of ``cancel_requested`` while waiting on the guard.
+
+        Given: A stranded ``cancel_requested`` plan whose reloaded revision inside
+            the guard is terminal, active, or absent.
+        When: A same-key replay or keyless retry finishes waiting for the guard.
+        Then: No cancel command is inserted; replays return the latest row and
+            non-replays raise the matching terminal or concurrent-change error.
+        """
+        initial = _make_plan(status="cancel_requested", cancel_idempotency_key="key-1")
+        initial["plan_type"] = "bracket"
+        reloaded = None if reloaded_status is None else {**initial, "status": reloaded_status}
+        repo = _build_repo(plan=initial)
+        repo.get_execution_plan = AsyncMock(side_effect=[initial, reloaded])
+        repo.has_pending_cancel_command = AsyncMock(return_value=False)
+
+        call = PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key=retry_key,
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+        if expected_error is None:
+            result = await call
+            assert result == (reloaded if reloaded is not None else initial)
+        else:
+            with pytest.raises(expected_error):
+                await call
+        repo.insert_trade_command.assert_not_awaited()
