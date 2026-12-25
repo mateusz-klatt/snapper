@@ -1154,11 +1154,11 @@ GET /api/orders/not-placed?hours=24&limit=20
 ### Order proposals of an assistant
 
 An assistant proposes a paper order over MCP, and its owner decides here. All
-three routes need `create:orders`, the role `admin` or `operator`, and the
-session cookies of the web app. A request with an `Authorization` header gets
-403, whatever its token may do. Whoever has the owner's password or session
-cookies counts as the owner, as everywhere in the web app. The two `POST`
-routes need the CSRF token, and non-UUID path IDs return HTTP 422.
+three routes need `create:orders`, `manage:ai_integration`, and the session
+cookies of the web app. A request with an `Authorization` header gets 403,
+whatever its token may do. Whoever has the owner's password or session cookies
+counts as the owner, as everywhere in the web app. The two `POST` routes need
+the CSRF token, and non-UUID path IDs return HTTP 422.
 
 | Route | What it does |
 |---|---|

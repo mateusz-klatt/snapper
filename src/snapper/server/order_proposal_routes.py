@@ -5,10 +5,10 @@ makes the order through :func:`create_order`, as the owner, so every check and l
 order by hand applies again. The ID of the proposal is the idempotency key of the plan, so a
 double click or a crash can't make a second order.
 
-Only the session of a person with the role admin or operator gets in. Every request with an
-``Authorization`` header is refused, and so are delegates and the roles of assistants, whatever
-permissions they hold. Whoever has the owner's password or session cookies counts as the owner,
-as everywhere in the web app.
+Only the web-app session of a person who holds ``create:orders`` and ``manage:ai_integration``
+gets in. Every request with an ``Authorization`` header is refused, and so are delegates and
+assistants. Whoever has the owner's password or session cookies counts as the owner, as
+everywhere in the web app.
 
 ``confirmed`` is stored only when the command of the order exists. When a timeout or an error
 leaves that open, the proposal stays ``confirming``, and the next access after the lease looks
@@ -46,7 +46,6 @@ from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.dependencies import require_permission
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.permissions import Permission
-from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OrderProposal
@@ -68,8 +67,6 @@ from snapper.server.order_routes import create_order
 router = APIRouter(prefix="/order-proposals", tags=["orders"])
 
 _REST_STREAM = "rest.order_proposals"
-_DECIDING_ROLES: Final[frozenset[UserRole]] = frozenset({UserRole.ADMIN, UserRole.OPERATOR})
-"""Roles of people. The permission alone isn't enough, because ``ai_delegate`` has it too."""
 MAX_PRICE_MOVE: Final[float] = 0.01
 """How far the price may have moved since the proposal, as a share of it."""
 _PASSING_REFUSALS: Final[frozenset[str]] = frozenset({"no_reference_price", "price_unavailable"})
@@ -81,21 +78,25 @@ _ORDER_TIMEOUT_SECONDS: Final[float] = 60.0
 def _person(
     request: Request,
     principal: Annotated[AuthPrincipal, Depends(require_permission(Permission.CREATE_ORDERS))],
+    _ai_owner: Annotated[
+        AuthPrincipal, Depends(require_permission(Permission.MANAGE_AI_INTEGRATION))
+    ],
 ) -> AuthPrincipal:
     """Admit only a person who is signed in to the web app.
 
     Args:
         request: Request, whose headers show how the caller signed in.
         principal: Caller with ``CREATE_ORDERS``.
+        _ai_owner: Verification that the caller also holds ``MANAGE_AI_INTEGRATION``.
 
     Returns:
         The caller.
 
     Raises:
-        HTTPException: 403 for a bearer token, a delegate and every role of an assistant.
+        HTTPException: 403 for a bearer token, a delegate and any caller without
+            both ``CREATE_ORDERS`` and ``MANAGE_AI_INTEGRATION``.
     """
-    is_person = principal.role in _DECIDING_ROLES and principal.delegate_public_id is None
-    if "authorization" in request.headers or not is_person:
+    if "authorization" in request.headers or principal.delegate_public_id is not None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Only a signed-in person can decide this"
         )
