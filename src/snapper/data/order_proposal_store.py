@@ -8,16 +8,17 @@ second one finds nothing to change.
 
 from collections.abc import Sequence
 from dataclasses import asdict
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Final
+from unicodedata import category
+from uuid import UUID
 from uuid import uuid7
 
 from sqlalchemy import CursorResult
-from sqlalchemy import String
-from sqlalchemy import cast
 from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
@@ -36,13 +37,41 @@ from snapper.core.order_proposal import ProposedOrder
 from snapper.core.order_proposal import Proposer
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import OrderProposal
+from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 
 CONFIRMATION_LEASE: Final[timedelta] = timedelta(minutes=2)
 """How long a confirmation may take before another one can start. The order has to be made or
 given up well before."""
 _LISTED: Final[int] = 50
-"""How many proposals a list shows, the newest first."""
+"""How many proposals a list shows."""
+
+
+@dataclass(frozen=True, slots=True)
+class Outcome:
+    """What came of a confirmation: a plan with its order, a refusal, or nothing yet."""
+
+    plan_public_id: str | None = None
+    refusal_code: str | None = None
+
+
+def _plain(reason: str) -> str:
+    """Keep the words of a reason and drop line breaks, control and format characters.
+
+    The owner reads this foreign text beside the terms of the order, so it must not be able
+    to move or hide them.
+    """
+    kept = "".join(" " if category(sign) in {"Cc", "Cf", "Zl", "Zp"} else sign for sign in reason)
+    return " ".join(kept.split())
+
+
+def _is_id(public_id: str) -> bool:
+    """Tell whether the text can be an ID. PostgreSQL fails on a query with any other text."""
+    try:
+        UUID(public_id)
+    except ValueError:
+        return False
+    return True
 
 
 async def _clock(session: AsyncSession) -> datetime:
@@ -86,33 +115,21 @@ async def _take_turn(session: AsyncSession, proposer: Proposer) -> None:
 async def _settle_abandoned(
     session: AsyncSession, whose: ColumnElement[bool], now: datetime
 ) -> None:
-    """Finish the confirmations that a crash or a lost connection left open.
+    """Finish the confirmations that a crash, a timeout or an error left open.
 
-    The plan carries the ID of its proposal as idempotency key. If it is there, the order was
-    made. If not, the proposal waits again, or ends when its time is over.
+    By now nothing of them can still be running, so what is stored is the whole truth.
     """
-    plan = (
-        select(ExecutionPlan.public_id)
+    abandoned = await session.scalars(
+        select(OrderProposal)
         .where(
-            ExecutionPlan.idempotency_key == cast(OrderProposal.public_id, String),
-            where_current_revision(ExecutionPlan.known_to),
+            whose,
+            OrderProposal.status == "confirming",
+            OrderProposal.claimed_at <= now - CONFIRMATION_LEASE,
         )
-        .correlate(OrderProposal)
-        .scalar_subquery()
+        .execution_options(populate_existing=True)
     )
-    abandoned = update(OrderProposal).where(
-        whose,
-        OrderProposal.status == "confirming",
-        OrderProposal.claimed_at <= now - CONFIRMATION_LEASE,
-    )
-    made = abandoned.where(plan.is_not(None)).values(
-        status="confirmed",
-        plan_public_id=plan,
-        decided_at=now,
-        decided_by_user_public_id=OrderProposal.owner_user_public_id,
-    )
-    for statement in (made, abandoned.values(status="waiting")):
-        await session.execute(statement.execution_options(synchronize_session=False))
+    for row in abandoned.all():
+        await settle_claim(session, row, await find_outcome(session, row))
 
 
 async def _decide(
@@ -176,7 +193,7 @@ async def _with_key(
         reason=row.reason,
         replaces=row.replaces_public_id,
     )
-    if stored != replace(wish, reason=wish.reason.strip()):
+    if stored != replace(wish, reason=_plain(wish.reason)):
         raise ProposalRefusedError("proposal_key_reused")
     return row
 
@@ -203,7 +220,7 @@ async def store_proposal(session: AsyncSession, new: NewProposal) -> OrderPropos
             a different proposal, the proposal to replace doesn't
             wait any more, or too many wait already.
     """
-    reason = new.reason.strip()
+    reason = _plain(new.reason)
     if not reason or len(reason) > MAX_REASON_LENGTH:
         raise ProposalRefusedError("proposal_reason_invalid")
     if not new.idempotency_key.strip() or len(new.idempotency_key) > MAX_KEY_LENGTH:
@@ -243,6 +260,8 @@ async def _withdraw(
     session: AsyncSession, public_id: str, proposer: Proposer, now: datetime
 ) -> bool:
     """Withdraw a waiting proposal of this assistant and report whether there was one."""
+    if not _is_id(public_id):
+        return False
     which = (OrderProposal.public_id == public_id) & _is_from(proposer)
     return await _decide(session, which, "withdrawn", now, proposer.user_public_id) == 1
 
@@ -293,7 +312,8 @@ async def claim_proposal(
     Returns:
         The reserved proposal, or None when it doesn't wait for this user.
     """
-    now = await _begin(session, owner_public_id)
+    await _begin(session, owner_public_id)
+    now = await _clock(session)
     which = (OrderProposal.public_id == public_id) & _belongs_to(owner_public_id)
     return await session.scalar(
         update(OrderProposal)
@@ -304,51 +324,73 @@ async def claim_proposal(
     )
 
 
-async def find_plan(session: AsyncSession, public_id: str) -> str | None:
-    """Return the plan that was made for a proposal, if there is one."""
-    return await session.scalar(
-        select(ExecutionPlan.public_id).where(
-            ExecutionPlan.idempotency_key == public_id,
+async def find_outcome(session: AsyncSession, claimed: OrderProposal) -> Outcome:
+    """Look up whether the order of a proposal exists.
+
+    The plan carries the ID of its proposal as idempotency key. Only a command makes it an
+    order, because the plan is stored before the command.
+
+    Args:
+        session: Transaction of the caller.
+        claimed: The reserved proposal.
+
+    Returns:
+        The plan when the owner's order exists. A refusal when the key is used up without
+        such an order. Nothing when there is no plan, so the owner can try again.
+    """
+    plan = await session.scalar(
+        select(ExecutionPlan).where(
+            ExecutionPlan.idempotency_key == claimed.public_id,
             where_current_revision(ExecutionPlan.known_to),
         )
     )
+    if plan is None:
+        return Outcome()
+    command = await session.scalar(
+        select(TradeCommand.public_id)
+        .where(
+            TradeCommand.plan_public_id == plan.public_id,
+            TradeCommand.command_type == "create",
+            TradeCommand.user_public_id == claimed.owner_user_public_id,
+            TradeCommand.wallet_public_id == claimed.wallet_public_id,
+        )
+        .limit(1)
+    )
+    if command is None:
+        return Outcome(refusal_code="order_not_made")
+    return Outcome(plan_public_id=plan.public_id)
 
 
 async def settle_claim(
-    session: AsyncSession,
-    claimed: OrderProposal,
-    *,
-    plan_public_id: str | None = None,
-    refusal_code: str | None = None,
+    session: AsyncSession, claimed: OrderProposal, outcome: Outcome
 ) -> OrderProposal:
-    """Store what came of a confirmation. Without a plan and a code the proposal waits again.
+    """Store what came of a confirmation. After an empty outcome the proposal waits again.
 
     Args:
         session: Transaction of the caller.
         claimed: What :func:`claim_proposal` returned.
-        plan_public_id: Plan of the order that was made.
-        refusal_code: Why no order was made.
+        outcome: The order that was made, or why none was made.
 
     Returns:
         The proposal as it is now. If the lease ran out, that is what somebody else stored.
     """
-    now = await _clock(session)
-    which = (OrderProposal.public_id == claimed.public_id) & (
-        OrderProposal.claimed_at == claimed.claimed_at
-    )
-    outcome: dict[str, str | datetime | None] = {"status": "waiting"}
-    if plan_public_id is not None or refusal_code is not None:
-        outcome = {
-            "status": "confirmed" if plan_public_id is not None else "refused",
-            "plan_public_id": plan_public_id,
-            "refusal_code": refusal_code if plan_public_id is None else None,
-            "decided_at": now,
-            "decided_by_user_public_id": claimed.owner_user_public_id,
-        }
+    is_made = outcome.plan_public_id is not None
+    is_over = is_made or outcome.refusal_code is not None
+    status: ProposalStatus = "confirmed" if is_made else "refused" if is_over else "waiting"
     await session.execute(
         update(OrderProposal)
-        .where(OrderProposal.status == "confirming", which)
-        .values(outcome)
+        .where(
+            OrderProposal.status == "confirming",
+            OrderProposal.public_id == claimed.public_id,
+            OrderProposal.claimed_at == claimed.claimed_at,
+        )
+        .values(
+            status=status,
+            plan_public_id=outcome.plan_public_id,
+            refusal_code=outcome.refusal_code,
+            decided_at=await _clock(session) if is_over else None,
+            decided_by_user_public_id=claimed.owner_user_public_id if is_over else None,
+        )
         .execution_options(synchronize_session=False)
     )
     fresh = select(OrderProposal).where(OrderProposal.public_id == claimed.public_id)
@@ -358,7 +400,7 @@ async def settle_claim(
 async def list_proposals(
     session: AsyncSession, whose: Proposer | str, *, only_waiting: bool = False
 ) -> Sequence[OrderProposal]:
-    """List proposals, the newest first.
+    """List proposals: first those that are still open, then the newest.
 
     Args:
         session: Transaction of the caller.
@@ -372,6 +414,9 @@ async def list_proposals(
     statement = select(OrderProposal).where(_belongs_to(whose))
     if only_waiting:
         statement = statement.where(OrderProposal.status == "waiting")
-    newest = statement.order_by(OrderProposal.created_at.desc(), OrderProposal.public_id.desc())
-    fresh = newest.limit(_LISTED).execution_options(populate_existing=True)
+    is_open = OrderProposal.status.in_(("waiting", "confirming"))
+    ordered = statement.order_by(
+        is_open.desc(), OrderProposal.created_at.desc(), OrderProposal.public_id.desc()
+    )
+    fresh = ordered.limit(_LISTED).execution_options(populate_existing=True)
     return (await session.scalars(fresh)).all()

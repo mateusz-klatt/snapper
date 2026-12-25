@@ -5,8 +5,14 @@ makes the order through :func:`create_order`, as the owner, so every check and l
 order by hand applies again. The ID of the proposal is the idempotency key of the plan, so a
 double click or a crash can't make a second order.
 
-Only a person in a browser session gets in. A bearer token is refused, so that no assistant,
-delegate or script can confirm, whatever permissions it holds.
+Only the session of a person with the role admin or operator gets in. Every request with an
+``Authorization`` header is refused, and so are delegates and the roles of assistants, whatever
+permissions they hold. Whoever has the owner's password or session cookies counts as the owner,
+as everywhere in the web app.
+
+``confirmed`` is stored only when the command of the order exists. When a timeout or an error
+leaves that open, the proposal stays ``confirming``, and the next access after the lease looks
+again.
 """
 
 import asyncio
@@ -17,6 +23,7 @@ from typing import Annotated
 from typing import Final
 from typing import Literal
 from typing import cast
+from uuid import UUID
 from uuid import uuid7
 
 from fastapi import APIRouter
@@ -25,6 +32,7 @@ from fastapi import HTTPException
 from fastapi import Request
 from fastapi import status
 from loguru import logger
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,8 +52,9 @@ from snapper.data.models import OAuthGrant
 from snapper.data.models import OrderProposal
 from snapper.data.models import User
 from snapper.data.models import where_current_revision
+from snapper.data.order_proposal_store import Outcome
 from snapper.data.order_proposal_store import claim_proposal
-from snapper.data.order_proposal_store import find_plan
+from snapper.data.order_proposal_store import find_outcome
 from snapper.data.order_proposal_store import list_proposals
 from snapper.data.order_proposal_store import reject_proposal
 from snapper.data.order_proposal_store import settle_claim
@@ -63,6 +72,8 @@ _DECIDING_ROLES: Final[frozenset[UserRole]] = frozenset({UserRole.ADMIN, UserRol
 """Roles of people. The permission alone isn't enough, because ``ai_delegate`` has it too."""
 MAX_PRICE_MOVE: Final[float] = 0.01
 """How far the price may have moved since the proposal, as a share of it."""
+_PASSING_REFUSALS: Final[frozenset[str]] = frozenset({"no_reference_price", "price_unavailable"})
+"""Refusals that only mean that there is no price at the moment."""
 _ORDER_TIMEOUT_SECONDS: Final[float] = 60.0
 """Well below the lease of a confirmation, so that a second one can't overlap the first."""
 
@@ -163,6 +174,10 @@ async def _is_still_approved(session: AsyncSession, row: OrderProposal) -> bool:
     return any(SNAPPER_PROPOSE in scopes for scopes in granted)
 
 
+class _TryAgainError(Exception):
+    """No order was made for a passing reason, so the proposal can wait again."""
+
+
 def _refusal_code(error: HTTPException) -> str:
     """Name the check that refused the order, short enough for the table."""
     detail: object = error.detail
@@ -183,7 +198,7 @@ async def _refusal(repo: Repository, caps: TradingCapsEnforcer, row: OrderPropos
         The code of a refusal, or None when the order can be made.
 
     Raises:
-        TimeoutError: There is no price now, so the owner has to try again.
+        _TryAgainError: There is no price now.
     """
     if row.mode != "paper":
         return "proposal_live_not_supported"
@@ -194,7 +209,7 @@ async def _refusal(repo: Repository, caps: TradingCapsEnforcer, row: OrderPropos
         return "instrument_identity_mismatch"
     price_now = await _price_now(caps, row)
     if price_now is None:
-        raise TimeoutError("no price for the proposed instrument")
+        raise _TryAgainError
     has_moved = abs(price_now - row.reference_price) > MAX_PRICE_MOVE * row.reference_price
     return "proposal_price_moved" if has_moved else None
 
@@ -262,7 +277,7 @@ async def get_order_proposals(
 
 @router.post("/{proposal_public_id}/reject")
 async def reject_order_proposal(
-    proposal_public_id: str,
+    proposal_public_id: UUID,
     principal: Annotated[AuthPrincipal, Depends(_person)],
     _csrf: Annotated[None, Depends(validate_csrf_token)],
     repo: Annotated[Repository, Depends(get_repository_dependency)],
@@ -284,9 +299,11 @@ async def reject_order_proposal(
         HTTPException: 409 when it doesn't wait for this user.
     """
     async with repo.session() as session:
-        is_rejected = await reject_proposal(session, proposal_public_id, principal.user_public_id)
+        is_rejected = await reject_proposal(
+            session, str(proposal_public_id), principal.user_public_id
+        )
         row = await session.scalar(
-            select(OrderProposal).where(OrderProposal.public_id == proposal_public_id)
+            select(OrderProposal).where(OrderProposal.public_id == str(proposal_public_id))
         )
         await session.commit()
     if not is_rejected or row is None:
@@ -299,31 +316,69 @@ async def _claim(repo: Repository, public_id: str, owner: str) -> OrderProposal:
     async with repo.session() as session:
         row = await claim_proposal(session, public_id, owner)
         if row is not None and not await _is_still_approved(session, row):
-            row = await settle_claim(session, row, refusal_code="proposal_grant_ended")
+            row = await settle_claim(session, row, Outcome(refusal_code="proposal_grant_ended"))
         await session.commit()
     if row is None:
         raise _not_waiting()
     return row
 
 
-async def _settle(
-    repo: Repository, row: OrderProposal, refusal_code: str | None = None
-) -> OrderProposal:
-    """Store the outcome.
+async def _make_order(
+    request: Request,
+    principal: AuthPrincipal,
+    repo: Repository,
+    caps: TradingCapsEnforcer,
+    row: OrderProposal,
+) -> str | None:
+    """Check the proposal against this moment and make its order.
 
-    A plan with the key of the proposal counts as an order, also a failed one. The owner sees
-    its state in the list of orders, and a second order for the same proposal is impossible.
+    Returns:
+        Why no order was made, or None when the database has to tell.
+
+    Raises:
+        _TryAgainError: No order was made for a passing reason.
+        HTTPException: A server error. An order may have been made.
     """
+    refusal = await _refusal(repo, caps, row)
+    if refusal is not None:
+        return refusal
+    try:
+        command = _command(row, request.app.state.rest_tracker)
+    except ValidationError:
+        return "order_refused"
+    try:
+        await create_order(request, principal, None, command, repo, caps)
+    except HTTPException as error:
+        code = _refusal_code(error)
+        if code in _PASSING_REFUSALS:
+            raise _TryAgainError from error
+        if error.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+            raise
+        return None if error.status_code == status.HTTP_409_CONFLICT else code
+    return None
+
+
+async def _settle(repo: Repository, row: OrderProposal, refusal_code: str | None) -> OrderProposal:
+    """Store why there is no order, or what the database says about it."""
     async with repo.session() as session:
-        plan = None if refusal_code is not None else await find_plan(session, row.public_id)
-        settled = await settle_claim(session, row, plan_public_id=plan, refusal_code=refusal_code)
+        outcome = Outcome(refusal_code=refusal_code)
+        if refusal_code is None:
+            outcome = await find_outcome(session, row)
+        settled = await settle_claim(session, row, outcome)
         await session.commit()
     return settled
 
 
+async def _release(repo: Repository, row: OrderProposal) -> None:
+    """Let the proposal wait again."""
+    async with repo.session() as session:
+        await settle_claim(session, row, Outcome())
+        await session.commit()
+
+
 @router.post("/{proposal_public_id}/confirm")
 async def confirm_order_proposal(
-    proposal_public_id: str,
+    proposal_public_id: UUID,
     request: Request,
     principal: Annotated[AuthPrincipal, Depends(_person)],
     _csrf: Annotated[None, Depends(validate_csrf_token)],
@@ -341,32 +396,26 @@ async def confirm_order_proposal(
         caps: Enforcer of the owner's limits.
 
     Returns:
-        The proposal, ``confirmed`` with its plan or ``refused`` with the reason.
+        The proposal: ``confirmed`` with its plan, ``refused`` with the reason, or still
+        ``confirming`` when it isn't known yet whether the order was made.
 
     Raises:
         HTTPException: 409 when it doesn't wait for this user, 503 when no order was made
             for a passing reason. The proposal waits again then.
     """
-    row = await _claim(repo, proposal_public_id, principal.user_public_id)
+    row = await _claim(repo, str(proposal_public_id), principal.user_public_id)
     if row.status != "confirming":
         return _response(request, row)
-    refusal: str | None = None
     try:
         async with asyncio.timeout(_ORDER_TIMEOUT_SECONDS):
-            refusal = await _refusal(repo, caps, row)
-            if refusal is None:
-                command = _command(row, request.app.state.rest_tracker)
-                await create_order(request, principal, None, command, repo, caps)
-    except HTTPException as error:
-        has_plan = error.status_code == status.HTTP_409_CONFLICT
-        if error.status_code < status.HTTP_500_INTERNAL_SERVER_ERROR and not has_plan:
-            refusal = _refusal_code(error)
-    except Exception as error:
-        logger.error("Confirmation of proposal {} failed: {}", row.public_id, error)
-    settled = await _settle(repo, row, refusal)
-    if settled.status == "waiting":
+            refusal = await _make_order(request, principal, repo, caps, row)
+        return _response(request, await _settle(repo, row, refusal))
+    except _TryAgainError as error:
+        await _release(repo, row)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"error_code": "proposal_try_again"},
-        )
-    return _response(request, settled)
+        ) from error
+    except Exception as error:
+        logger.error("Outcome of proposal {} is open: {!r}", row.public_id, error)
+    return _response(request, row)
