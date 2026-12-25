@@ -313,9 +313,13 @@ async def test_adoption_writes_only_a_missing_order_row(known_row: int | None) -
     """
     executor = MergedDummyExecutor()
     steps: list[str] = []
-    executor._repair_adopted_order_row = AsyncMock(
-        side_effect=lambda *_: steps.append("row") or True
-    )
+
+    async def record_row(*_: object) -> bool:
+        """Record row repair and allow adoption to proceed."""
+        steps.append("row")
+        return True
+
+    executor._repair_adopted_order_row = AsyncMock(side_effect=record_row)
     executor._finalize_accepted_submit = AsyncMock(
         side_effect=lambda *_, **__: steps.append("accepted")
     )
