@@ -449,6 +449,83 @@ async def test_notional_cap_refuses_unpriced_market_history() -> None:
 
 
 @pytest.mark.asyncio
+async def test_notional_cap_skips_unpriced_protective_close_and_keeps_priced_and_manual_rules() -> (
+    None
+):
+    """Unpriced protective closes do not trigger ``prior_notional_unpriced``.
+
+    Given: ``max_daily_notional_usd=1000``, a prior unpriced protective close
+        (``submitted_notional_usd=None``, ``is_protective_close=True``), and a
+        prior priced protective close (``submitted_notional_usd=400.0``).
+    When: A later manual order is evaluated within and above the remaining budget,
+        and again once an unpriced non-protective row is also present.
+    Then: The unpriced protective close does not block subsequent orders, the
+        priced protective close still counts toward the 24h limit, and any
+        unpriced non-protective submit still fails closed with
+        ``prior_notional_unpriced``.
+    """
+    caps = _caps(max_daily_notional_usd=1_000.0)
+    protective_history: list[UserRecentSubmitRow] = [
+        {
+            "instrument": "BTC-EUR",
+            "exchange": "kraken",
+            "quantity": 1.0,
+            "price": None,
+            "submitted_notional_usd": None,
+            "legacy_usd_base_notional_is_proven": False,
+            "is_protective_close": True,
+        },
+        {
+            "instrument": "ETH-EUR",
+            "exchange": "kraken",
+            "quantity": 1.0,
+            "price": None,
+            "submitted_notional_usd": 400.0,
+            "legacy_usd_base_notional_is_proven": False,
+            "is_protective_close": True,
+        },
+    ]
+    within_budget = TradingCapsEnforcer(
+        _stub_repo(caps, recent_submits=protective_history),
+        _stub_pricing(Decimal("500")),
+        now=lambda: _NOW,
+    )
+    async with within_budget.guard(_submission()) as guard:
+        assert isinstance(guard, Guard)
+
+    over_budget = TradingCapsEnforcer(
+        _stub_repo(caps, recent_submits=protective_history),
+        _stub_pricing(Decimal("650")),
+        now=lambda: _NOW,
+    )
+    with pytest.raises(CapsViolationError) as exceeded:
+        async with over_budget.guard(_submission()):
+            pytest.fail("Priced protective close must still count toward the daily limit")
+    assert exceeded.value.cap_type == "max_daily_notional_usd"
+
+    with_unpriced_manual: list[UserRecentSubmitRow] = [
+        *protective_history,
+        {
+            "instrument": "SOL-EUR",
+            "exchange": "kraken",
+            "quantity": 1.0,
+            "price": None,
+            "submitted_notional_usd": None,
+            "legacy_usd_base_notional_is_proven": False,
+            "is_protective_close": False,
+        },
+    ]
+    manual_unpriced = TradingCapsEnforcer(
+        _stub_repo(caps, recent_submits=with_unpriced_manual),
+        _stub_pricing(Decimal("100")),
+        now=lambda: _NOW,
+    )
+    with pytest.raises(CapsViolationError, match="prior_notional_unpriced"):
+        async with manual_unpriced.guard(_submission()):
+            pytest.fail("Unpriced non-protective submit must still fail closed")
+
+
+@pytest.mark.asyncio
 async def test_notional_cap_skips_when_no_instrument_public_id() -> None:
     """Submission without instrument_public_id cannot be priced — skip.
 

@@ -1167,6 +1167,8 @@ async def test_a_known_order_id_is_no_answer(scene: _Scene, events: tuple[JsonOb
         {"type": "CANCEL", "order": {"filled": 0.001}},
         {"type": "CANCEL", "order": {"filled": -0.001}},
         {"type": "CANCEL", "order": {"filled": "0"}},
+        {"type": "CANCEL", "order": {"filled": False}},
+        {"type": "CANCEL", "order": {"filled": True}},
         {"type": "REJECT", "reason": "REJECTED_AFTER_EXECUTION", "order": None},
         {"type": "PLACE", "order": {"filled": 0}},
         {"type": "SOMETHING_NEW"},
@@ -1765,6 +1767,26 @@ async def test_closing_gives_the_thread_back(scene: _Scene) -> None:
     assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, NO_REPLY)
     assert await _read_error(scene, "openpositions") == "openpositions: no reply, RuntimeError"
     assert scene.kraken.paths == ["openpositions", "sendorder"]
+
+
+async def test_a_hanging_request_does_not_open_a_closed_venue(scene: _Scene) -> None:
+    """A closed venue stays closed, also when its last request never ends.
+
+    Given: A request that Kraken doesn't answer.
+    When: The venue is closed, and then the caller stops waiting.
+    Then: There is no new client, and a closing order gets no reply and never leaves.
+    """
+    reading = await _reach_kraken(scene, "openpositions", scene.venue.read_position(_ETH))
+    client = scene.venue._client
+
+    scene.venue.close()
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+
+    assert scene.venue._client is client
+    assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, NO_REPLY)
+    assert scene.kraken.paths == ["openpositions"]
 
 
 async def test_nothing_private_is_logged(

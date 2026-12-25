@@ -83,6 +83,8 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.stop_ended_paging import STOP_ENDED_KEY_PREFIX
+from snapper.application.notify.stop_ended_paging import StopEndedPagingScanner
 from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
 from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.notify.unmatched_fill_paging import build_unmatched_fill_alert_rows
@@ -409,6 +411,9 @@ class NotifySidecar(RegisterableProcess):
         self._futures_keeper_paging_scanner = FuturesKeeperPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._stop_ended_paging_scanner = StopEndedPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -446,6 +451,7 @@ class NotifySidecar(RegisterableProcess):
             await self._live_halt_paging_scanner.start()
             await self._live_loss_paging_scanner.start()
             await self._futures_keeper_paging_scanner.start()
+            await self._stop_ended_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -530,7 +536,8 @@ class NotifySidecar(RegisterableProcess):
             f"drift={_describe_scanner_state(self._portfolio_drift_recovery_scanner)},"
             f"halt={_describe_scanner_state(self._live_halt_paging_scanner)},"
             f"loss={_describe_scanner_state(self._live_loss_paging_scanner)},"
-            f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)}"
+            f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)},"
+            f"stop={_describe_scanner_state(self._stop_ended_paging_scanner)}"
         )
         return (
             f"running={self._running} stop={self._stop_event.is_set()} "
@@ -554,6 +561,7 @@ class NotifySidecar(RegisterableProcess):
             self._live_halt_paging_scanner.stop(),
             self._live_loss_paging_scanner.stop(),
             self._futures_keeper_paging_scanner.stop(),
+            self._stop_ended_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:
@@ -848,7 +856,9 @@ class NotifySidecar(RegisterableProcess):
         deliveries = [*android, *apns]
         if enriched["alert_type"] in (PORTFOLIO_DRIFT_ALERT_TYPE, LIVE_HALT_ALERT_TYPE) or (
             enriched.get("dedup_key") or ""
-        ).startswith((LIVE_WALLET_PAGE_PREFIX, RECOVERY_REFUSAL_PAGE_PREFIX)):
+        ).startswith(
+            (LIVE_WALLET_PAGE_PREFIX, RECOVERY_REFUSAL_PAGE_PREFIX, STOP_ENDED_KEY_PREFIX)
+        ):
             if await self._repo.insert_alert_event_if_dedup_absent(enriched, deliveries) is None:
                 return None
         else:

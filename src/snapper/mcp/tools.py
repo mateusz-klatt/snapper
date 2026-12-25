@@ -44,6 +44,7 @@ from typing import Annotated
 from typing import Any
 from typing import cast
 from uuid import uuid7
+from weakref import WeakKeyDictionary
 
 from fastapi import HTTPException
 from loguru import logger
@@ -75,6 +76,7 @@ from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.plans.manual_once import ManualOnceEvaluator
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -138,6 +140,7 @@ from snapper.mcp.order_proposals import register_order_proposal_tools
 from snapper.mcp.output_sanitizer import sanitize_output
 from snapper.mcp.pending_work import serialize_pending_ai_review
 from snapper.mcp.pending_work import serialize_pending_research_round
+from snapper.mcp.preview_costs import preview_costs
 from snapper.mcp.tool_catalog import is_mcp_tool_visible
 from snapper.mcp.wallet_overview import register_wallet_overview_tool
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -627,6 +630,100 @@ def _get_write_dependencies(
             "before lifespan startup."
         )
     return repo, enforcer
+
+
+_MCP_PROCESS_FACTORY_GETTERS: WeakKeyDictionary[
+    MCPServer, Callable[[], ProcessLauncherService | None]
+] = WeakKeyDictionary()
+
+
+def bind_mcp_process_factory_getter(
+    mcp_server: MCPServer,
+    process_factory_getter: Callable[[], ProcessLauncherService | None],
+) -> None:
+    """Bind a lazy process-factory getter to an :class:`MCPServer` instance.
+
+    Args:
+        mcp_server: Server whose order tools consult the local trader's
+            in-memory refusal state.
+        process_factory_getter: Zero-arg callable returning the running
+            :class:`ProcessLauncherService`, or ``None`` when unavailable.
+    """
+    _MCP_PROCESS_FACTORY_GETTERS[mcp_server] = process_factory_getter
+
+
+def _trader_order_refusal_result(
+    *,
+    mcp_server: MCPServer | None,
+    exchange: str,
+    instrument: str,
+    shard_key: str,
+) -> CallToolResult | None:
+    """Return the structured refusal envelope when the local trader refuses this shard.
+
+    Args:
+        mcp_server: Server whose bound process-factory getter is consulted,
+            or ``None`` when no server context was passed.
+        exchange: Effective execution exchange of the order.
+        instrument: Native instrument symbol of the order.
+        shard_key: Computed shard key of the order.
+
+    Returns:
+        Failure :class:`CallToolResult` with ``error_code="trader_refusing_orders"``,
+        or ``None`` when no local refusal applies.
+    """
+    if mcp_server is None:
+        return None
+    getter = _MCP_PROCESS_FACTORY_GETTERS.get(mcp_server)
+    if getter is None:
+        return None
+    process_factory = getter()
+    if not isinstance(process_factory, ProcessLauncherService):
+        return None
+    reason = process_factory.get_trader_order_refusal(
+        exchange=exchange,
+        instrument=instrument,
+        shard_key=shard_key,
+    )
+    if reason is None:
+        return None
+    return to_call_tool_result(
+        success=False,
+        error_code="trader_refusing_orders",
+        message=reason,
+        details=sanitize_output(
+            {
+                "exchange": exchange,
+                "instrument": instrument,
+                "reason": reason,
+            }
+        ),
+    )
+
+
+def _reject_if_trader_refuses_prepared(
+    mcp_server: MCPServer,
+    prepared: _PreparedManualOrder | CallToolResult,
+) -> _PreparedManualOrder | CallToolResult:
+    """Short-circuit a prepared manual order when the local trader refuses its shard.
+
+    Args:
+        mcp_server: Server whose bound process-factory getter is consulted.
+        prepared: Result from :func:`_prepare_manual_order`.
+
+    Returns:
+        The existing refusal, a new ``trader_refusing_orders`` refusal, or
+        the unchanged prepared manual order.
+    """
+    if isinstance(prepared, CallToolResult):
+        return prepared
+    refusal = _trader_order_refusal_result(
+        mcp_server=mcp_server,
+        exchange=prepared.exchange,
+        instrument=prepared.instrument,
+        shard_key=prepared.shard_key,
+    )
+    return refusal if refusal is not None else prepared
 
 
 def _manual_order_wallet_resolution_result(
@@ -2305,9 +2402,12 @@ def _register_pending_work_tools(
 
 
 def _preview_result(
-    order: _ManualOrderInput, checked: _CheckedManualOrder, outcome: Guard | CapsViolationError
+    order: _ManualOrderInput,
+    checked: _CheckedManualOrder,
+    outcome: Guard | CapsViolationError,
+    costs: JsonObject,
 ) -> CallToolResult:
-    """Describe what the caps said about a checked paper order."""
+    """Describe what the caps said about a checked paper order, and what it would cost."""
     refused = isinstance(outcome, CapsViolationError)
     refusal: JsonObject | None = None
     if isinstance(outcome, CapsViolationError):
@@ -2317,14 +2417,18 @@ def _preview_result(
             "limit": outcome.limit,
             "detail": outcome.detail,
         }
+    message = "This order would be accepted now. Nothing was sent, stored or reserved."
+    if refused:
+        message = "A limit would refuse this order. Nothing was sent or stored."
+    elif costs["market_price_missing"]:
+        message = (
+            "This order would be accepted now, but then cancelled without a fill, because "
+            "there is no current market price. Nothing was sent, stored or reserved."
+        )
     return to_call_tool_result(
         success=True,
         error_code=None,
-        message=(
-            "A limit would refuse this order. Nothing was sent or stored."
-            if refused
-            else "This order would be accepted now. Nothing was sent, stored or reserved."
-        ),
+        message=message,
         details=sanitize_output(
             {
                 "would_be_accepted": not refused,
@@ -2345,6 +2449,7 @@ def _preview_result(
                     if isinstance(outcome, CapsViolationError)
                     else outcome.submitted_notional_usd
                 ),
+                **costs,
                 "ignored_flags": list(_inert_manual_order_flags(order, checked.execution_exchange)),
             }
         ),
@@ -2352,7 +2457,11 @@ def _preview_result(
 
 
 async def _preview_paper_order(
-    repo: Repository, enforcer: TradingCapsEnforcer, claims: TokenClaims, order: _ManualOrderInput
+    repo: Repository,
+    enforcer: TradingCapsEnforcer,
+    claims: TokenClaims,
+    order: _ManualOrderInput,
+    mcp_server: MCPServer | None = None,
 ) -> CallToolResult:
     """Check a paper order like a real one, up to the point where it would be stored.
 
@@ -2364,6 +2473,8 @@ async def _preview_paper_order(
         enforcer: Enforcer that also guards real orders.
         claims: Claims of the authenticated caller, whose limits apply.
         order: Order to check.
+        mcp_server: Optional server whose bound process-factory getter is
+            checked for local trader refusals.
 
     Returns:
         The verdict, or the envelope of the first refusal before the caps.
@@ -2391,11 +2502,30 @@ async def _preview_paper_order(
     checked = await _check_manual_order(repo, claims, order, datetime.now(UTC))
     if isinstance(checked, CallToolResult):
         return checked
+    shard_key = compute_shard_key(
+        instrument=order.instrument,
+        exchange=cast(OrderExchange, checked.execution_exchange),
+        mode=checked.mode,
+        wallet_public_id=checked.wallet_public_id,
+        strategy_tag=None,
+    )
+    trader_refusal = _trader_order_refusal_result(
+        mcp_server=mcp_server,
+        exchange=checked.execution_exchange,
+        instrument=order.instrument,
+        shard_key=shard_key,
+    )
+    if trader_refusal is not None:
+        return trader_refusal
+    submission = _manual_order_submission(claims, order, checked)
+    outcome: Guard | CapsViolationError
     try:
-        async with enforcer.guard(_manual_order_submission(claims, order, checked)) as guard:
-            return _preview_result(order, checked, guard)
+        async with enforcer.guard(submission) as guard:
+            outcome = guard
     except CapsViolationError as exc:
-        return _preview_result(order, checked, exc)
+        outcome = exc
+    costs = await preview_costs(repo, enforcer, submission, order.instrument)
+    return _preview_result(order, checked, outcome, costs)
 
 
 def _register_order_preview_tool(
@@ -2424,7 +2554,9 @@ def _register_order_preview_tool(
             operator_public_id=None,
             ai_review_public_id=None,
         )
-        return await _preview_paper_order(repo, enforcer, claims, checked_input)
+        return await _preview_paper_order(
+            repo, enforcer, claims, checked_input, mcp_server=mcp_server
+        )
 
     @mcp_server.tool(
         annotations=ToolAnnotations(
@@ -2445,8 +2577,12 @@ def _register_order_preview_tool(
         Returns:
             Envelope with these ``details``: ``would_be_accepted``, ``refusal``
             with the limit that refuses the order, the order as it was checked,
-            ``value_usd`` (``null`` when there is no price), ``ignored_flags`` and
-            ``checked_at``. An order that fails before the limits, for example
+            ``value_usd`` (``null`` when there is no price), ``reference_price``
+            (the market price with its currency, venue and time),
+            ``estimated_fee`` (amount, currency, rate and the price it is based
+            on), ``market_price_missing`` (when true, the order would be accepted and
+            then cancelled without a fill), ``ignored_flags`` and ``checked_at``.
+            The real fill price and fee can differ. An order that fails before the limits, for example
             for an unknown instrument, returns an error with the code of a real
             order. An unknown wallet and one that this login may not see both
             return ``wallet_not_found``.
@@ -2692,12 +2828,15 @@ def register_mcp_tools(
             post_only=post_only,
             reduce_only=reduce_only,
         )
-        prepared = await _prepare_manual_order(
-            repository_getter=repository_getter,
-            caps_enforcer_getter=caps_enforcer_getter,
-            claims_getter=claims_getter,
-            order=order,
-            tracker=_tracker_getter() or SequenceTracker(),
+        prepared = _reject_if_trader_refuses_prepared(
+            mcp_server,
+            await _prepare_manual_order(
+                repository_getter=repository_getter,
+                caps_enforcer_getter=caps_enforcer_getter,
+                claims_getter=claims_getter,
+                order=order,
+                tracker=_tracker_getter() or SequenceTracker(),
+            ),
         )
         if isinstance(prepared, CallToolResult):
             return prepared

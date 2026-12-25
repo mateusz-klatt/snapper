@@ -2247,9 +2247,7 @@ class TestAdoptedOrderRowRepair:
         assert pending.submit_ambiguous is not matched
         assert pending.exchange_order_id == (snapshot.id if matched else None)
         if matched:
-            ex._finalize_accepted_submit.assert_awaited_once_with(
-                order, snapshot.id, flush_orphans=True, adopted=True
-            )
+            ex._finalize_accepted_submit.assert_awaited_once_with(order, snapshot.id, adopted=True)
         else:
             ex._finalize_accepted_submit.assert_not_awaited()
 

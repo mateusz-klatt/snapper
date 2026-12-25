@@ -111,6 +111,54 @@ class WalletInventory:
         )
         return await self._decode_reservations(rows.all())
 
+    async def nth_last_reading_at(self, count: int) -> datetime | None:
+        """Tell when the account was read successfully, a number of good readings ago.
+
+        Args:
+            count: Number of good readings to go back, with 1 for the newest.
+
+        Returns:
+            Start of that reading, or None when there are fewer good ones.
+        """
+        observed_at: datetime | None = await self.session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .where(
+                LiveWalletObservation.wallet_id == self.wallet_id,
+                LiveWalletObservation.account_id.is_not(None),
+            )
+            .order_by(LiveWalletObservation.id.desc())
+            .offset(count - 1)
+            .limit(1)
+        )
+        return observed_at
+
+    async def never_accepted_since(self, since: datetime) -> dict[str, WalletReservation]:
+        """Load reservations that closed because Kraken had no such order, and still has no report.
+
+        Kraken may show such an order late. An order that has filled or ended by
+        then is in no open set, so only a lookup by its client ID finds it.
+
+        Args:
+            since: Earliest close to include.
+
+        Returns:
+            Closed reservations without a terminal report, keyed by client order ID.
+        """
+        closed = await self.session.scalars(
+            select(LiveWalletReservationFact.client_id).where(
+                LiveWalletReservationFact.wallet_id == self.wallet_id,
+                LiveWalletReservationFact.fact == "closed",
+                LiveWalletReservationFact.recorded_at >= since,
+                LiveWalletReservationFact.detail["basis"].as_string() == "never_accepted",
+            )
+        )
+        reservations = await self.reservations_by_client(closed.all())
+        return {
+            client_id: item
+            for client_id, item in reservations.items()
+            if item.terminal is None and item.unusable_report_at is None
+        }
+
     async def _decode_reservations(
         self, rows: Sequence[LiveWalletReservation]
     ) -> dict[str, WalletReservation]:

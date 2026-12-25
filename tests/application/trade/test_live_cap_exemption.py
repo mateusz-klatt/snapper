@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_cap_exemption
@@ -36,11 +37,19 @@ from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.submission import TradeCommandSubmission
+from snapper.auth.domain.roles import UserRole
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import AiDelegate
 from snapper.data.models import Control
+from snapper.data.models import ExecutionPlan
+from snapper.data.models import TradeCommand
+from snapper.data.models import User
+from snapper.data.models import UserTradingCaps
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -337,6 +346,24 @@ async def test_only_a_proven_stop_passes_the_limits_of_its_creator(
     """
     await seed_position(halt_repo, 1.0)
     await seed_cap_reduction_exemption(halt_repo, setting)
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        session.add(
+            User(
+                public_id="creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username="creator-admin",
+                email=None,
+                password_hash="not-used",
+                role=UserRole.ADMIN.value,
+                is_active=True,
+                created_at=now,
+            )
+        )
+        await session.commit()
     if sibling:
         await add_rows(halt_repo, halt_order("resting", quantity=sibling))
     pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
@@ -532,3 +559,280 @@ async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
             == "exit"
         )
     assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]
+
+
+async def test_unpriced_exempted_protective_close_does_not_block_later_orders(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """An exempted protective close stored without USD notional never blocks the user for 24h.
+
+    Given: A user with ``max_daily_notional_usd=1000``, a held one-unit position,
+        the reduction opt-in enabled, an armed bracket plan, and a USD oracle
+        that is temporarily down.
+    When: The bracket's protective close passes via exemption with
+        ``submitted_notional_usd=None`` and is persisted, and later the oracle
+        recovers and the user submits a manual live order (within the daily cap).
+    Then: The manual order is admitted instead of failing with
+        ``prior_notional_unpriced``, while a subsequent unpriced non-protective
+        live submit still trips ``prior_notional_unpriced``.
+    """
+    now = datetime.now(UTC)
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    async with halt_repo.session() as session:
+        session.add(
+            User(
+                public_id="creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username="creator",
+                email=None,
+                password_hash="not-used",
+                role=UserRole.ADMIN.value,
+                is_active=True,
+                created_at=now,
+            )
+        )
+        session.add(
+            UserTradingCaps(
+                public_id="caps-creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                user_public_id="creator",
+                max_daily_notional_usd=Decimal("1000"),
+            )
+        )
+        session.add(
+            ExecutionPlan(
+                public_id="plan-stop-1",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                plan_type="bracket",
+                created_by_user_id="creator",
+                created_via="api",
+                instrument_public_id=HALT_INSTRUMENT,
+                exchange="kraken",
+                mode="live",
+                shard_key=f"kraken.{HALT_MARKET}.live",
+                wallet_public_id=HALT_WALLET,
+                total_quantity=1.0,
+                filled_quantity=0.0,
+                side="buy",
+                params={"native_instrument": HALT_MARKET, "sl_price": 90.0},
+                status="active",
+                created_at=now,
+            )
+        )
+        await session.commit()
+
+    pricing = MagicMock(
+        spec=USDConverter,
+        to_usd=AsyncMock(side_effect=PriceUnavailableError("snapshot_missing", HALT_INSTRUMENT)),
+    )
+    enforcer = TradingCapsEnforcer(halt_repo, pricing, now=lambda: now)
+    with patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()):
+        async with enforcer.guard(_CLOSE) as close_guard:
+            assert close_guard.submitted_notional_usd is None
+            async with halt_repo.session() as session:
+                session.add(
+                    TradeCommand(
+                        timestamp=now,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="seed",
+                        sequence_id=1,
+                        command_type="create",
+                        shard_key=f"kraken.{HALT_MARKET}.live",
+                        wallet_public_id=HALT_WALLET,
+                        operator_public_id=None,
+                        user_public_id="creator",
+                        exchange="kraken",
+                        instrument=HALT_MARKET,
+                        mode="live",
+                        strategy_id="bracket",
+                        client_order_id="cid-exempt-close",
+                        venue_client_id="vcid-exempt-close",
+                        side="sell",
+                        order_type="market",
+                        quantity=1.0,
+                        price=None,
+                        status=TradeCommandStatusEnum.DISPATCHED,
+                        created_at=now,
+                        correlation_id="plan-stop-1",
+                        plan_public_id="plan-stop-1",
+                        submitted_notional_usd=close_guard.submitted_notional_usd,
+                    )
+                )
+                await session.commit()
+
+        pricing.to_usd = AsyncMock(return_value=Decimal("250"))
+        manual_order = replace(_CLOSE, is_protective_close=False)
+        async with enforcer.guard(manual_order) as manual_guard:
+            assert manual_guard.submitted_notional_usd == 250.0
+
+        async with halt_repo.session() as session:
+            session.add(
+                TradeCommand(
+                    timestamp=now,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="seed",
+                    sequence_id=2,
+                    command_type="create",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    operator_public_id=None,
+                    user_public_id="creator",
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    strategy_id="manual",
+                    client_order_id="cid-unpriced-manual",
+                    venue_client_id="vcid-unpriced-manual",
+                    side="sell",
+                    order_type="market",
+                    quantity=1.0,
+                    price=None,
+                    status=TradeCommandStatusEnum.DISPATCHED,
+                    created_at=now,
+                    correlation_id="manual-1",
+                    plan_public_id=None,
+                    submitted_notional_usd=None,
+                )
+            )
+            await session.commit()
+
+        with pytest.raises(CapsViolationError, match="prior_notional_unpriced"):
+            async with enforcer.guard(manual_order):
+                pytest.fail("Unpriced non-protective order must still fail closed")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (UserRole.ADMIN.value, True, False, False, True),
+        (UserRole.ADMIN.value, True, True, False, True),
+        (UserRole.ADMIN.value, False, False, False, False),
+        (UserRole.ADMIN.value, True, False, True, False),
+        (UserRole.OPERATOR.value, True, False, False, False),
+        (UserRole.AI_DELEGATE.value, True, False, False, False),
+        (UserRole.AI_DELEGATE.value, True, True, False, False),
+        (UserRole.AI_REVIEWER.value, True, False, False, False),
+        (None, False, False, False, False),
+    ],
+    ids=[
+        "active-admin-by-public-id",
+        "active-admin-by-username",
+        "inactive-admin",
+        "admin-with-delegate-row",
+        "human-operator-non-owner",
+        "active-delegate",
+        "delegate-by-username",
+        "ai-reviewer",
+        "unknown-creator",
+    ],
+)
+async def test_only_owner_permission_creator_receives_protective_close_exemption(
+    halt_repo: SQLAlchemyRepository,
+    case: tuple[str | None, bool, bool, bool, bool],
+) -> None:
+    """Only an active creator whose role grants owner-only permissions gets the exemption.
+
+    Given: A held unit, ``live_cap_reduction_exemption_enabled=true``, a creator
+        with ``max_order_quantity_per_instrument=0.1``, and a User / AiDelegate
+        record (or none for an unknown creator).
+    When: A protective close of 1.0 unit is evaluated by ``TradingCapsEnforcer``.
+    Then: Only an active owner-permission principal without an ``ai_delegates``
+        row receives the reduction exemption; AI roles, non-owner roles,
+        inactive users, delegate-table rows, and unknown creators keep
+        ``max_order_quantity_per_instrument`` with zero exemption audit rows.
+    """
+    role, is_active, use_username, add_delegate_row, exempted = case
+    now = datetime.now(UTC)
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    user_pid = "00000000-0000-7000-8000-000000000901"
+    username = "creator-user"
+    if role is not None:
+        async with halt_repo.session() as session:
+            session.add(
+                User(
+                    public_id=user_pid,
+                    timestamp=now,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="seed",
+                    sequence_id=1,
+                    username=username,
+                    email=None,
+                    password_hash="not-used",
+                    role=role,
+                    is_active=is_active,
+                    created_at=now,
+                )
+            )
+            if add_delegate_row:
+                session.add(
+                    AiDelegate(
+                        public_id="00000000-0000-7000-8000-000000000902",
+                        user_public_id=user_pid,
+                        active_reviews_count=0,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            await session.commit()
+
+    order = replace(_CLOSE, user_public_id=username if use_username else user_pid)
+    pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
+    enforcer = TradingCapsEnforcer(halt_repo, pricing)
+    limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
+    with (
+        patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
+        patch.object(caps_enforcer, "require_live_submit_caps"),
+        patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
+    ):
+        if exempted:
+            async with enforcer.guard(order) as guard:
+                assert guard.submitted_notional_usd == 99.5
+            assert len(await _audits(halt_repo)) == 1
+            return
+        with pytest.raises(CapsViolationError) as caught:
+            async with enforcer.guard(order):
+                pytest.fail("Non-owner protective close must not bypass user caps")
+    assert caught.value.cap_type == "max_order_quantity_per_instrument"
+    assert await _audits(halt_repo) == []
+
+
+async def test_creator_exemption_lookup_failure_stays_retryable_without_exempting(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """An unreadable exemption check fails closed as retryable without writing an audit.
+
+    Given: A live protective close refused by user limits when checking the
+        creator's cap-exemption authority raises ``OSError``.
+    When: ``TradingCapsEnforcer.guard`` evaluates the protective close.
+    Then: Admission raises ``live_cap_reduction_unproven`` (retryable) with zero
+        exemption audits written.
+    """
+    pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
+    enforcer = TradingCapsEnforcer(halt_repo, pricing)
+    limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
+    with (
+        patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
+        patch.object(
+            halt_repo,
+            "user_has_protective_close_cap_exemption",
+            AsyncMock(side_effect=OSError("down")),
+        ),
+        patch.object(caps_enforcer, "require_live_submit_caps"),
+        patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
+        pytest.raises(CapsViolationError) as caught,
+    ):
+        async with enforcer.guard(_CLOSE):
+            pytest.fail("Unreadable creator exemption check must not grant an exemption")
+    assert caught.value.cap_type == LIVE_CAP_REDUCTION_UNPROVEN
+    assert await _audits(halt_repo) == []

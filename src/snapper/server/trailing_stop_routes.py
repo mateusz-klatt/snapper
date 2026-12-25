@@ -64,6 +64,7 @@ from snapper.server._plan_route_helpers import load_tradable_execution_plan
 from snapper.server._plan_route_helpers import prepare_cancel_trade_commands
 from snapper.server._plan_route_helpers import request_plan_status_transition
 from snapper.server._plan_route_helpers import resolve_average_price
+from snapper.server._plan_route_helpers import resolve_current_price
 from snapper.server.dependencies import get_caps_enforcer_dependency
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.json_body import json_body
@@ -160,6 +161,54 @@ def _resolve_entry_price(
             detail="Cannot determine entry price for this position",
         )
     return average_price
+
+
+def _validate_trailing_stop_not_triggered(
+    command: TrailingStopCreateCommand,
+    side: str,
+    entry_price: float,
+    current_price: float | None,
+) -> None:
+    """Reject a trailing stop whose initial stop would fire immediately.
+
+    Matches :class:`~snapper.application.plans.trailing_stop.TrailingStopEvaluator`:
+    when ``min_lock_pct == 0``, the initial stop activates at ``entry_price`` on
+    the first tick (``entry * (1 - trail_pct)`` for longs, ``entry * (1 + trail_pct)``
+    for shorts). Arming while ``current_price`` is already at or beyond that level
+    would execute an immediate market close.
+
+    Args:
+        command: Trailing stop create command carrying ``trailing_pct`` and ``min_lock_pct``.
+        side: Position entry side (``"buy"`` for long, ``"sell"`` for short).
+        entry_price: Resolved positive position entry price.
+        current_price: Fresh current market price, if available.
+
+    Raises:
+        HTTPException: 422 when the initial stop is already breached at ``current_price``.
+    """
+    if current_price is None or command.payload.min_lock_pct >= 1e-15:
+        return
+    trail_fraction = command.payload.trailing_pct / 100.0
+    if side == "buy":
+        initial_stop = entry_price * (1.0 - trail_fraction)
+        if current_price <= initial_stop:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"Trailing stop {initial_stop} would trigger immediately at "
+                    f"current market price {current_price} for long position"
+                ),
+            )
+        return
+    initial_stop = entry_price * (1.0 + trail_fraction)
+    if current_price >= initial_stop:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Trailing stop {initial_stop} would trigger immediately at "
+                f"current market price {current_price} for short position"
+            ),
+        )
 
 
 def _build_trailing_stop_plan_params(
@@ -345,6 +394,18 @@ async def create_trailing_stop(
     entry_price = _resolve_entry_price(
         cycle_context.positions,
         cycle_context.cycle,
+    )
+    current_price = await resolve_current_price(
+        positions=cycle_context.positions,
+        cycle=cycle_context.cycle,
+        repo=repo,
+        now=route_context.now,
+    )
+    _validate_trailing_stop_not_triggered(
+        command,
+        cycle_context.side,
+        entry_price,
+        current_price,
     )
 
     plan_public_id = await insert_execution_plan_or_raise(

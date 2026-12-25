@@ -36,6 +36,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp
 from starlette.types import Scope
 
+from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import ai_integration_enabled
 from snapper.application.services.settings import SettingsService
@@ -55,6 +56,7 @@ from snapper.mcp.rate_limiting import PrincipalRateLimitMiddleware
 from snapper.mcp.security_schemes import mirror_security_schemes
 from snapper.mcp.tool_catalog import filter_mcp_tools
 from snapper.mcp.tool_catalog import is_mcp_tool_visible
+from snapper.mcp.tools import bind_mcp_process_factory_getter
 from snapper.mcp.tools import register_mcp_tools
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -529,6 +531,15 @@ def build_mcp_app(
         stateless_http=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+
+    def _resolve_process_factory() -> ProcessLauncherService | None:
+        """Read the optional process-factory getter attached to ``downstream.state``."""
+        getter: Callable[[], ProcessLauncherService | None] | None = getattr(
+            downstream.state, "process_factory_getter", None
+        )
+        return None if getter is None else getter()
+
+    bind_mcp_process_factory_getter(mcp_server, _resolve_process_factory)
     downstream.add_middleware(PrincipalRateLimitMiddleware)
     downstream.add_middleware(AuthContextMiddleware)
     downstream.add_middleware(

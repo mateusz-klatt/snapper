@@ -377,7 +377,7 @@ def _is_harmless(event: _Part) -> bool:
     """Report whether an order event ends the order without a sign of an execution."""
     order = event.fields.get("order")
     filled = order.get("filled") if isinstance(order, dict) else None
-    is_unfilled = filled is None or filled == 0
+    is_unfilled = filled is None or (not isinstance(filled, bool) and filled == 0)
     is_ending = event.text("type") in _ENDINGS
     return is_ending and is_unfilled and event.fields.get("reason") != _AFTER_EXECUTION
 
@@ -491,6 +491,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
 
         self._clock = clock
         self._make_client = make_client
+        self._is_closed = False
         self._connect()
 
     def _connect(self) -> None:
@@ -503,8 +504,10 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         """Give the thread back.
 
         Requests that wait for their turn still leave, so a closing order isn't lost. Later
-        calls fail like requests without a reply.
+        calls fail like requests without a reply. A request that hangs doesn't bring a new
+        connection any more.
         """
+        self._is_closed = True
         self._thread.shutdown(wait=False)
 
     async def read_position(self, instrument: str) -> KeeperPosition:
@@ -697,4 +700,5 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         finally:
             if running.running() and thread is self._thread:
                 thread.shutdown(wait=False)
-                self._connect()
+                if not self._is_closed:
+                    self._connect()

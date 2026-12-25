@@ -65,8 +65,10 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 
-READ_DEADLINE: Final[timedelta] = timedelta(seconds=15)
-"""Longest wait for all venue reads of one sample, including the pauses."""
+READ_DEADLINE: Final[timedelta] = timedelta(seconds=30)
+"""Longest wait for the equity reads of one sample, including pauses and retakes."""
+LEDGER_READ_DEADLINE: Final[timedelta] = timedelta(seconds=20)
+"""Longest wait for one ledger walk pass after the equity read completes."""
 
 _PAIRED_TYPES: Final = frozenset({"trade", "collateralconversion"})
 _PAUSE_SECONDS: Final[float] = 0.25

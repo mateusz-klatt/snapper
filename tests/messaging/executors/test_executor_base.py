@@ -8755,7 +8755,9 @@ class TestAmbiguousVerification:
             acceptance semantics).
         """
         ex = self._executor(monkeypatch)
-        ex._try_process_orphaned = MagicMock()
+        ex._apply_buffered_execution = AsyncMock()
+        orphan = _orphan_trade("ex-ver-3", "f1", cum_qty=0.1, last_qty=0.1, price=1.0)
+        ex.orphaned_executions["ex-ver-3"] = [(orphan, 0.0)]
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
                 id="ex-ver-3", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
@@ -8763,7 +8765,9 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        ex._try_process_orphaned.assert_called_once_with("ex-ver-3", order.client_order_id)
+        ex._apply_buffered_execution.assert_awaited_once()
+        assert ex._apply_buffered_execution.await_args.args[0] is orphan
+        assert not ex.orphaned_executions
 
     @pytest.mark.asyncio
     async def test_found_terminal_drains_orphan_inline_before_reconcile(
@@ -11764,6 +11768,7 @@ def _ledger_executor(
     executor._get_exchange_name = MagicMock(return_value=exchange)
     executor._publish_order_status = AsyncMock(return_value=True)
     executor._recovered_oneshot = AsyncMock(return_value=False)
+    pending.db_order_id = 1
     pending.order_public_id = "pub-c1"
     return executor, pending, recorded
 
@@ -13224,6 +13229,7 @@ async def test_unblock_partial_replay_failure_defers_against_lagging_snapshot() 
     executor, _ = _fresh_ledger_executor(order, "kraken", repo, [True, False, True], ledger)
     pending = base_module.PendingOrderState(
         request=order,
+        db_order_id=1,
         exchange_order_id="ex-1",
         order_public_id="pub-c1",
         oneshot=False,
@@ -13262,6 +13268,7 @@ async def test_disappeared_order_completed_during_unblock_emits_no_synthetic_ter
     executor, _ = _fresh_ledger_executor(order, "kraken", repo, [], ledger)
     pending = base_module.PendingOrderState(
         request=order,
+        db_order_id=1,
         exchange_order_id="ex-1",
         order_public_id="pub-c1",
         oneshot=False,
@@ -13302,6 +13309,7 @@ async def test_unread_plane_unblock_drains_retained_fill_before_corrective_or_cl
     ledger: list[ExecutionData] = []
     executor, live_rows = _fresh_ledger_executor(order, "kraken", repo, [], ledger)
     db_order = _make_db_order(instrument="BTC-EUR", exchange="kraken", size=0.4)
+    db_order["id"] = 1
     await executor._recover_single_order(db_order, {"ex-1": _venue_snapshot(order, 0.0)}, "kraken")
     pending = executor.pending_orders[order.client_order_id]
 
@@ -13891,6 +13899,7 @@ class TestRecoveryWatermarkSeeding:
         mock_client.get_order_fill_summary = AsyncMock(return_value=None)
         mock_client.supports_fill_summary = False
         order = db_order or _make_db_order()
+        order.setdefault("id", 1)
         order_size = float(order.get("size", 1.0))
         snap = SimpleNamespace(
             id="ex-1",

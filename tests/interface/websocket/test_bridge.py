@@ -2108,6 +2108,28 @@ class TestCheckGap:
         assert bridge.topic_metrics["market.ticks"].invalid_messages == 0
         assert result is True
 
+    def test_null_wallet_public_id_reaches_gap_detector_as_empty_string(self) -> None:
+        """Wallet-less AlertEventData frames with wallet_public_id=null are not dropped.
+
+        Given: An alerts JSON envelope containing ``"wallet_public_id": null`` with
+            valid session_id and sequence_id,
+        When: _check_gap validates the envelope,
+        Then: GapDetector.check receives ``wallet_public_id=""``, invalid_messages stays 0,
+            and True is returned.
+        """
+        bridge = ZmqWebSocketBridgeService(connection_manager=None)
+        topic = "alerts.user-1.critical_system_error"
+        bridge.topic_metrics[topic] = TopicMetricsModel()
+        payload = (
+            '{"type":"alert_event","session_id":"notify-1","sequence_id":3,'
+            '"wallet_public_id":null}'
+        )
+        with patch.object(bridge._gap_detector, "check") as mock_check:
+            result = bridge._check_gap(topic, topic, payload)
+        mock_check.assert_called_once_with(topic, "notify-1", 3, wallet_public_id="")
+        assert bridge.topic_metrics[topic].invalid_messages == 0
+        assert result is True
+
     def test_missing_provenance_fields_rejects_unstamped(self) -> None:
         """Envelope without provenance fields is rejected as unstamped.
 

@@ -9,6 +9,7 @@ import pytest
 
 from snapper.application.notify.rules.order_rejected import OrderRejectedRule
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
+from snapper.core.types import ORDER_STATUS_REASON_ROW_CONFLICT
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import OrderEventType
 from snapper.i18n.catalog import resolve_alert_strings
@@ -99,6 +100,30 @@ class TestOrderUnknownRule:
             "orders.events.kraken.BTC-USD.unknown", _order(reason=reason), repo, _now()
         )
         assert len(rows) == alerts
+
+    async def test_row_conflict_does_not_promise_a_lookup(self) -> None:
+        """An order that Snapper refuses to manage asks for a manual check.
+
+        Given: An unknown order that our own record contradicts.
+        When: The rule evaluates the event.
+        Then: The text names the exchange and the manual check, has no localized
+            body that says something else, and is still safety-critical.
+        """
+        repo = MagicMock()
+        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+        [row] = await OrderUnknownRule().evaluate(
+            "orders.events.kraken.BTC-USD.unknown",
+            _order(reason=ORDER_STATUS_REASON_ROW_CONFLICT),
+            repo,
+            _now(),
+        )
+        assert row["title"] == "Order needs a manual check"
+        assert "Check the order at the exchange" in row["body"]
+        assert "verification pending" not in row["body"]
+        assert row["payload"] is not None
+        assert "body_loc_key" not in row["payload"]
+        assert row["is_safety_critical"] is True
+        assert row["dedup_key"] == "order_unknown.coid-unk"
 
     @pytest.mark.asyncio
     async def test_fires_on_unknown(self) -> None:

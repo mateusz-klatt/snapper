@@ -8614,6 +8614,43 @@ class TraderCoordinator(RegisterableProcess):
         self.engines[engine_key] = engine
         self.last_signal_time.setdefault(engine_key, 0.0)
 
+    def _scope_refusal_reason(
+        self, *, exchange: str, instrument: str, shard_key: str
+    ) -> str | None:
+        """Return why orders on this scope are refused until a restart, or None.
+
+        Shared by durable outbox error reporting and immediate API/MCP order
+        admission so every surface reports the exact same cause.
+
+        Args:
+            exchange: Effective execution exchange of the order.
+            instrument: Native instrument symbol of the order.
+            shard_key: Computed shard key of the order.
+
+        Returns:
+            Plain-language refusal cause, or None when none applies.
+        """
+        if getattr(self, "_recovery_certification_failed", False):
+            return (
+                "the trader could not verify its recorded positions "
+                "and refuses all orders until a restart"
+            )
+        if (exchange, instrument) in getattr(self, "_unowned_fill_scopes", set()):
+            return (
+                "a fill on this market could not be assigned, "
+                "so the trader refuses its orders until a restart"
+            )
+        parsed = parse_shard_key(shard_key)
+        failed: set[tuple[str, str, str, str]] = getattr(
+            self, "_failed_recovery_shard_prefixes", set()
+        )
+        if parsed is not None and parsed[:4] in failed:
+            return (
+                "the trader could not verify its recorded position on this market "
+                "and refuses its orders until a restart"
+            )
+        return None
+
     def _command_refusal(self, cmd: TradeCommandRow) -> str | None:
         """Say why the trader refuses this command until a restart, for the person who reads it.
 
@@ -8628,26 +8665,11 @@ class TraderCoordinator(RegisterableProcess):
         """
         if cmd["command_type"] == OrderCommandEnum.CANCEL.value:
             return None
-        if getattr(self, "_recovery_certification_failed", False):
-            return (
-                "the trader could not verify its recorded positions "
-                "and refuses all orders until a restart"
-            )
-        if (cmd["exchange"], cmd["instrument"]) in getattr(self, "_unowned_fill_scopes", set()):
-            return (
-                "a fill on this market could not be assigned, "
-                "so the trader refuses its orders until a restart"
-            )
-        parsed = parse_shard_key(cmd["shard_key"])
-        failed: set[tuple[str, str, str, str]] = getattr(
-            self, "_failed_recovery_shard_prefixes", set()
+        return self._scope_refusal_reason(
+            exchange=cmd["exchange"],
+            instrument=cmd["instrument"],
+            shard_key=cmd["shard_key"],
         )
-        if parsed is not None and parsed[:4] in failed:
-            return (
-                "the trader could not verify its recorded position on this market "
-                "and refuses its orders until a restart"
-            )
-        return None
 
     def _assert_command_scope_certified(self, cmd: TradeCommandRow) -> None:
         """Refuse dispatch against global contradictions or instrument uncertainty."""
@@ -9246,6 +9268,30 @@ class TraderCoordinator(RegisterableProcess):
         if any(refusal.market is None for refusal in refusals):
             return HealthStatusEnum.ERROR
         return HealthStatusEnum.WARNING if refusals else HealthStatusEnum.HEALTHY
+
+    def order_refusal_reason(self, *, exchange: str, instrument: str, shard_key: str) -> str | None:
+        """Say why this trader refuses a new order on this shard until a restart.
+
+        Checks in-memory state only, and only after startup recovery has
+        finished (workers started) and only when this coordinator owns
+        ``shard_key``. Before recovery finishes a retry can still certify the
+        shard, and a foreign shard belongs to another coordinator instance.
+
+        Args:
+            exchange: Effective execution exchange of the order.
+            instrument: Native instrument symbol of the order.
+            shard_key: Computed shard key of the order.
+
+        Returns:
+            Plain-language refusal cause matching ``last_error``, or None.
+        """
+        if not self._lifetime.workers:
+            return None
+        if self._ownership is not None and not self._ownership.owns(shard_key):
+            return None
+        return self._scope_refusal_reason(
+            exchange=exchange, instrument=instrument, shard_key=shard_key
+        )
 
     async def _routing_guard_outcome(
         self, signal: SignalData, context: SignalRoutingContext

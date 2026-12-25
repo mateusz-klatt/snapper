@@ -644,13 +644,16 @@ async def test_three_page_window_resumes_in_a_new_observer_instance() -> None:
     assert first.ingested_count == KRAKEN_LEDGER_PAGE_SIZE * 2
     resumed_repo = _Repo("margin_ledger_replay")
     resumed_repo.cursor = first_repo.cursor
-    resumed_reader = _Reader([_full("C", count)])
+    resumed_reader = _Reader([_full("C", count), KrakenLedgerPage(entries=(), count=count)])
     second = await _observe(
         resumed_repo,
         resumed_reader,
         started=_PASS + timedelta(minutes=4),
     )
-    assert resumed_reader.calls == [(_START, _END, KRAKEN_LEDGER_PAGE_SIZE * 2)]
+    assert resumed_reader.calls == [
+        (_START, _END, KRAKEN_LEDGER_PAGE_SIZE * 2),
+        (_START, _END, count),
+    ]
     assert second is not None
     assert second.evidence_status is None
     assert second.cursor_second == _END

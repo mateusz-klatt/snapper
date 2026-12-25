@@ -19,6 +19,7 @@ from snapper.core.live_wallet_risk import WalletTerminal
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import SiblingScope
+from snapper.data.live_halt_store import _terminal_reports
 from snapper.data.live_halt_store import committed_same_side_quantity
 from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.live_halt_store import ended_executions
@@ -747,3 +748,144 @@ async def test_probe_and_legacy_siblings_compete_only_for_their_product(
     scope = SiblingScope(HALT_WALLET, ("kraken", "BTC-EUR"), "sell", None, product="margin")
     async with halt_repo.session() as session:
         assert await committed_same_side_quantity(session, scope) == Decimal("0.5")
+
+
+async def test_bounded_contradiction_scan_skips_aged_closed_history_but_keeps_active_and_late(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Skip settled reservations older than ``since`` while keeping active and late-event ones.
+
+    Given: Five reservations across a 7-day cutoff:
+        (1) aged closed settled order (30 d old, old agreeing fill),
+        (2) aged closed contradicted order (30 d old, old contradicting fill),
+        (3) aged unclosed contradicted order (30 d old, no closed fact),
+        (4) aged terminal order closed recently (terminal 30 d old, closed 2 d old),
+        (5) aged closed order that received a late contradicting fill 1 d ago,
+        and (6) recent closed contradicted order (2 d old).
+    When: ``_terminal_reports`` and ``contradicted_orders`` run with ``since = now - 7 d``
+        (with and without ``wallet_id``) and ``committed_same_side_quantity`` checks claims.
+    Then: The bounded scan excludes the aged settled orders (1) and (2) from SQL results,
+        keeps (3), (4), (5), and (6), and admission claims without ``since`` still retain (2).
+    """
+    now = datetime.now(UTC)
+    cutoff = now - timedelta(days=7)
+    old_at = now - timedelta(days=30)
+    recent_at = now - timedelta(days=2)
+
+    async def seed(
+        client_id: str,
+        facts: tuple[tuple[str, JsonObject | None, datetime], ...],
+        *,
+        fill_at: datetime | None,
+        fill_size: float,
+    ) -> None:
+        terms = _sell(HALT_MARKET, "0.6")
+        async with halt_repo.session() as session:
+            session.add(
+                LiveWalletReservation(
+                    wallet_id=HALT_WALLET,
+                    client_id=client_id,
+                    intent=terms.document(),
+                    upper_eur="1",
+                )
+            )
+            await session.flush()
+            session.add(
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=client_id,
+                    fact="started",
+                    recorded_at=old_at,
+                    detail={
+                        "account_id": "acct",
+                        "quantity": "0.6",
+                        "deadline": old_at.isoformat(),
+                    },
+                )
+            )
+            for name, detail, recorded_at in facts:
+                session.add(
+                    LiveWalletReservationFact(
+                        wallet_id=HALT_WALLET,
+                        client_id=client_id,
+                        fact=name,
+                        recorded_at=recorded_at,
+                        detail=detail,
+                    )
+                )
+            if fill_at is not None:
+                event = halt_event(client_id, side="sell", size=fill_size)
+                event.received_at = fill_at
+                event.timestamp = fill_at
+                session.add(event)
+            await session.commit()
+
+    await seed(
+        "aged-settled-ok",
+        (
+            ("terminal", {"filled": "0.6"}, old_at),
+            ("closed", {"basis": "snapshot"}, old_at),
+        ),
+        fill_at=old_at,
+        fill_size=0.6,
+    )
+    await seed(
+        "aged-settled-contradicted",
+        (
+            ("terminal", {"filled": "0"}, old_at),
+            ("closed", {"basis": "snapshot"}, old_at),
+        ),
+        fill_at=old_at,
+        fill_size=0.2,
+    )
+    await seed(
+        "aged-unclosed",
+        (("terminal", {"filled": "0"}, old_at),),
+        fill_at=old_at,
+        fill_size=0.2,
+    )
+    await seed(
+        "aged-terminal-recent-close",
+        (
+            ("terminal", {"filled": "0"}, old_at),
+            ("closed", {"basis": "snapshot"}, recent_at),
+        ),
+        fill_at=old_at,
+        fill_size=0.2,
+    )
+    await seed(
+        "aged-closed-late-fill",
+        (
+            ("terminal", {"filled": "0"}, old_at),
+            ("closed", {"basis": "snapshot"}, old_at),
+        ),
+        fill_at=now - timedelta(days=1),
+        fill_size=0.2,
+    )
+    await seed(
+        "recent-closed",
+        (
+            ("terminal", {"filled": "0"}, recent_at),
+            ("closed", {"basis": "snapshot"}, recent_at),
+        ),
+        fill_at=recent_at,
+        fill_size=0.2,
+    )
+
+    expected = {
+        "aged-unclosed",
+        "aged-terminal-recent-close",
+        "aged-closed-late-fill",
+        "recent-closed",
+    }
+    async with halt_repo.session() as session:
+        bounded_rows = await _terminal_reports(session, None, since=cutoff)
+        assert {fact.client_id for fact, _, _ in bounded_rows} == expected
+        all_wallets = await contradicted_orders(session, since=cutoff)
+        assert {order.client_order_id for order in all_wallets} == expected
+        one_wallet = await contradicted_orders(session, wallet_id=HALT_WALLET, since=cutoff)
+        assert {order.client_order_id for order in one_wallet} == expected
+        unbounded = await contradicted_orders(session)
+        assert "aged-settled-contradicted" in {order.client_order_id for order in unbounded}
+
+    assert await _claim(halt_repo, HALT_MARKET) == Decimal("3.0")

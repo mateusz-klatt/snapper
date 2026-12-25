@@ -18,12 +18,16 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
+from typing import Literal
 from typing import cast
 from uuid import uuid7
 
 import zmq
 import zmq.asyncio
 from loguru import logger
+from sqlalchemy.exc import DisconnectionError
+from sqlalchemy.exc import InterfaceError
+from sqlalchemy.exc import OperationalError
 
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StopState
@@ -83,6 +87,8 @@ from snapper.core.types import OrderEventEnum
 from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.database_outage import cause_chain
+from snapper.data.database_outage import reports_outage
 from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
@@ -133,8 +139,16 @@ _DECISION_OUTBOX_STREAM = "plan_decisions_outbox"
 _TERMINAL_STATUSES: frozenset[str] = TERMINAL_EXECUTION_PLAN_STATUSES
 _HALT_RETRY_BASE_DELAY_S = 2.0
 _HALT_RETRY_MAX_DELAY_S = 30.0
+_TRANSIENT_DISPATCH_ERRORS: tuple[type[Exception], ...] = (
+    OperationalError,
+    InterfaceError,
+    DisconnectionError,
+    TimeoutError,
+)
 _HALT_BLOCKED_ALERT_AFTER = timedelta(seconds=60)
 _HALT_BLOCKED_ALERT_INTERVAL = timedelta(seconds=900)
+_EVALUATOR_ERROR_ALERT_THRESHOLD = 3
+_EVALUATOR_ERROR_ALERT_INTERVAL = timedelta(seconds=900)
 _HALT_HEARTBEAT_TOPIC = heartbeat_topic("strategy", "plan_executor")
 _HALT_HEARTBEAT_COMPONENT = "strategy.plan_executor"
 _HALT_WARNING_BURST_FRAMES = 3
@@ -180,6 +194,7 @@ class _HaltRetryState:
     attempts: int
     last_code: str
     alerted_at: datetime | None = None
+    child_may_exist: bool = False
 
 
 def _halt_retry_delay_seconds(attempts: int) -> float:
@@ -193,6 +208,18 @@ def _decision_outbox_backoff_seconds(attempt_number: int) -> float:
     exp = max(attempt_number - 1, 0)
     scaled: float = _DECISION_OUTBOX_BACKOFF_BASE_S * (2**exp)
     return min(scaled, _DECISION_OUTBOX_BACKOFF_CAP_S)
+
+
+def _is_transient_dispatch_error(exc: BaseException) -> bool:
+    """Return whether exc represents a database outage rather than a bare OSError."""
+    for cause in cause_chain(exc):
+        if isinstance(cause, _TRANSIENT_DISPATCH_ERRORS):
+            return True
+        if type(cause) is OSError:
+            continue
+        if reports_outage(cause):
+            return True
+    return False
 
 
 @register_process(
@@ -257,6 +284,8 @@ class PlanExecutorService(RegisterableProcess):
         self._decision_outbox_task: asyncio.Task[None] | None = None
         self._halt_retry_state: dict[str, _HaltRetryState] = {}
         self._stop_notices: dict[str, dict[str, datetime]] = {}
+        self._evaluator_error_counts: dict[tuple[str, str], int] = {}
+        self._evaluator_error_alerted_at: dict[tuple[str, str], datetime] = {}
         self._halt_heartbeat_sequence = 0
         self._halt_alert_active = False
 
@@ -1019,12 +1048,25 @@ class PlanExecutorService(RegisterableProcess):
         """
         return extract_plan_child_ids(params)
 
+    async def _insert_stranded_cancel_if_supported(
+        self, row: TradeCommandInsertRow, plan: ExecutionPlanRow
+    ) -> bool:
+        """Insert a stranded cancel under the plan row lock when supported by the repository."""
+        if isinstance(self.repository, SQLAlchemyRepository):
+            await self.repository.insert_plan_cancel_command_if_absent(
+                plan_public_id=plan["public_id"],
+                row=row,
+            )
+            return True
+        return False
+
     async def _emit_trade_command(
         self,
         row: TradeCommandInsertRow,
         *,
         plan: ExecutionPlanRow,
         previous: TradeCommandRow | None = None,
+        dedup_under_plan_lock: bool = False,
     ) -> ExecutionPlanRow | None:
         """Check executable child terms and persist the plan creator's attribution."""
         command_type = row["command_type"]
@@ -1037,7 +1079,10 @@ class PlanExecutorService(RegisterableProcess):
                 raise CapsViolationError(
                     LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Live caps enforcer unavailable"
                 )
-            await self.repository.insert_trade_command(row, ownership=None)
+            if not (
+                dedup_under_plan_lock and await self._insert_stranded_cancel_if_supported(row, plan)
+            ):
+                await self.repository.insert_trade_command(row, ownership=None)
             return None
         instrument_id = (
             plan.get("instrument_public_id")
@@ -1075,7 +1120,10 @@ class PlanExecutorService(RegisterableProcess):
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
             if previous is not None:
                 return await self._replace_protective_child(previous, row)
-            await insert_wallet_admitted_command(self.repository, row)
+            if not (
+                dedup_under_plan_lock and await self._insert_stranded_cancel_if_supported(row, plan)
+            ):
+                await insert_wallet_admitted_command(self.repository, row)
         return None
 
     async def _replace_protective_child(
@@ -1332,7 +1380,7 @@ class PlanExecutorService(RegisterableProcess):
             plan, child_client_order_id, resolved_instrument, exchange_order_id, now
         )
         try:
-            await self._emit_trade_command(row, plan=plan)
+            await self._emit_trade_command(row, plan=plan, dedup_under_plan_lock=True)
             logger.info(
                 "PlanExecutorService: re-emitted stranded cancel for plan {} child {}",
                 plan["public_id"],
@@ -1585,6 +1633,9 @@ class PlanExecutorService(RegisterableProcess):
         self._plan_locks.pop(public_id, None)
         self._halt_retry_state.pop(public_id, None)
         self._stop_notices.pop(public_id, None)
+        for handler in ("on_tick", "on_clock"):
+            self._evaluator_error_counts.pop((public_id, handler), None)
+            self._evaluator_error_alerted_at.pop((public_id, handler), None)
         self._registered_route_bindings.pop(public_id, None)
         registered_key = self._registered_symbol_keys.pop(public_id, None)
         if registered_key is not None:
@@ -1669,6 +1720,86 @@ class PlanExecutorService(RegisterableProcess):
     def _is_protective_plan(plan: ExecutionPlanRow | None) -> bool:
         """Return whether a plan is a tick-armed protective close plan."""
         return plan is not None and plan["plan_type"] in PROTECTIVE_PLAN_TYPES
+
+    async def _probe_committed_protective_child(
+        self, plan_public_id: str
+    ) -> Literal["adopted", "missing", "unavailable"]:
+        """Check whether a deterministic protective close was committed before an error."""
+        if not isinstance(self.repository, SQLAlchemyRepository):
+            return "missing"
+        try:
+            await self._complete_protective_dispatches([plan_public_id])
+            return "adopted" if await self._refresh_dispatch_state(plan_public_id) else "missing"
+        except Exception as exc:
+            logger.warning(
+                "PlanExecutorService: could not verify committed child for {}: {}",
+                plan_public_id,
+                exc,
+            )
+            return "unavailable"
+
+    async def _defer_or_probe_dispatch(self, plan_public_id: str, now: datetime) -> bool:
+        """Hold dispatch during retry backoff or while a committed child is uncertain."""
+        retry_state = self._halt_retry_state.get(plan_public_id)
+        if retry_state is not None and now < retry_state.next_attempt_at:
+            return True
+        return await self._resolve_pending_protective_child(plan_public_id, now)
+
+    async def _resolve_pending_protective_child(self, plan_public_id: str, now: datetime) -> bool:
+        """Probe an uncertain protective child before allowing any new insert.
+
+        Returns:
+            True when the caller must stop (child adopted or database still unavailable).
+        """
+        state = self._halt_retry_state.get(plan_public_id)
+        if state is None or not state.child_may_exist:
+            return False
+        probe = await self._probe_committed_protective_child(plan_public_id)
+        if probe == "adopted":
+            await self._clear_halt_retry_state(plan_public_id, now)
+            return True
+        if probe == "unavailable":
+            await self._record_retryable_halt_block(
+                plan_public_id, state.last_code, now, child_may_exist=True
+            )
+            return True
+        state.child_may_exist = False
+        return False
+
+    async def _handle_protective_dispatch_error(
+        self,
+        plan: ExecutionPlanRow,
+        exc: Exception,
+        now: datetime,
+    ) -> bool:
+        """Keep a live stop armed or adopt its child after dispatch exceptions.
+
+        Always probes for a committed child on live protective plans so a lost
+        commit answer, post-commit refresh outage, or ``<plan>:0`` unique-key
+        collision adopts the stored close instead of reporting the stop ended.
+        The error class only decides retry versus fail when no child is found.
+        """
+        plan_public_id = plan["public_id"]
+        if self._is_retryable_refusal(plan, exc):
+            await self._record_retryable_halt_block(
+                plan_public_id, cast(CapsViolationError, exc).cap_type, now
+            )
+            return True
+        if plan["mode"] != ExecutionModeEnum.LIVE:
+            return False
+        probe = await self._probe_committed_protective_child(plan_public_id)
+        if probe == "adopted":
+            await self._clear_halt_retry_state(plan_public_id, now)
+            return True
+        if probe == "unavailable" or _is_transient_dispatch_error(exc):
+            await self._record_retryable_halt_block(
+                plan_public_id,
+                self._failure_code(exc),
+                now,
+                child_may_exist=probe == "unavailable",
+            )
+            return True
+        return False
 
     @staticmethod
     def _is_retryable_refusal(plan: ExecutionPlanRow, exc: Exception) -> bool:
@@ -1803,18 +1934,18 @@ class PlanExecutorService(RegisterableProcess):
         frame_count = _HALT_WARNING_BURST_FRAMES if status == HealthStatusEnum.WARNING else 1
         for _ in range(frame_count):
             self._halt_heartbeat_sequence += 1
-            frame = HeartbeatData(
-                public_id=str(uuid7()),
-                timestamp=now,
-                session_id=self.tracker.session_id,
-                sequence_id=self.tracker.next_sequence(_HALT_HEARTBEAT_TOPIC),
-                component=_HALT_HEARTBEAT_COMPONENT,
-                sequence=self._halt_heartbeat_sequence,
-                status=status,
-                lag_ms=0,
-                meta=meta,
-            )
             try:
+                frame = HeartbeatData(
+                    public_id=str(uuid7()),
+                    timestamp=now,
+                    session_id=self.tracker.session_id,
+                    sequence_id=self.tracker.next_sequence(_HALT_HEARTBEAT_TOPIC),
+                    component=_HALT_HEARTBEAT_COMPONENT,
+                    sequence=self._halt_heartbeat_sequence,
+                    status=status,
+                    lag_ms=0,
+                    meta=meta,
+                )
                 await self._publisher.send_multipart(
                     topic=_HALT_HEARTBEAT_TOPIC,
                     payload=frame.publish_to(_HALT_HEARTBEAT_TOPIC),
@@ -1896,6 +2027,8 @@ class PlanExecutorService(RegisterableProcess):
         plan_public_id: str,
         code: str,
         now: datetime,
+        *,
+        child_may_exist: bool = False,
     ) -> None:
         """Record backoff and alert when a protective plan hits a retryable refusal."""
         await self._report_waiting_stop(plan_public_id, code, now)
@@ -1906,11 +2039,13 @@ class PlanExecutorService(RegisterableProcess):
                 next_attempt_at=now + timedelta(seconds=_halt_retry_delay_seconds(1)),
                 attempts=1,
                 last_code=code,
+                child_may_exist=child_may_exist,
             )
             self._halt_retry_state[plan_public_id] = state
         else:
             existing.attempts += 1
             existing.last_code = code
+            existing.child_may_exist = existing.child_may_exist or child_may_exist
             existing.next_attempt_at = now + timedelta(
                 seconds=_halt_retry_delay_seconds(existing.attempts)
             )
@@ -1968,7 +2103,8 @@ class PlanExecutorService(RegisterableProcess):
         """Emit HEALTHY once after an alert when no plan stays blocked."""
         if self._halt_alert_active and not self._halt_retry_state:
             self._halt_alert_active = False
-            await self._publish_halt_heartbeat(HealthStatusEnum.HEALTHY, meta, now)
+            if not self._evaluator_error_alerted_at:
+                await self._publish_halt_heartbeat(HealthStatusEnum.HEALTHY, meta, now)
 
     async def _alert_stalled_halt_blocks(self, now: datetime) -> None:
         """Alert on clock ticks for protective plans still blocked without new ticks.
@@ -2036,8 +2172,7 @@ class PlanExecutorService(RegisterableProcess):
             commands: List of command dicts from the evaluator.
         """
         now = datetime.now(UTC)
-        retry_state = self._halt_retry_state.get(plan_public_id)
-        if retry_state is not None and now < retry_state.next_attempt_at:
+        if await self._defer_or_probe_dispatch(plan_public_id, now):
             return
         is_protective = self._is_protective_plan(self.plans.get(plan_public_id))
         plan = await self._prepare_plan_for_dispatch(plan_public_id, activate=not is_protective)
@@ -2065,10 +2200,11 @@ class PlanExecutorService(RegisterableProcess):
                     emitted_command_public_id=client_order_id,
                 )
         except Exception as exc:
-            if not child_ids and is_protective and self._is_retryable_refusal(plan, exc):
-                await self._record_retryable_halt_block(
-                    plan_public_id, cast(CapsViolationError, exc).cap_type, now
-                )
+            if (
+                not child_ids
+                and is_protective
+                and await self._handle_protective_dispatch_error(plan, exc, now)
+            ):
                 return
             logger.error("Command insert failed for plan {}: {}", plan_public_id, exc)
             if not child_ids:
@@ -2789,7 +2925,8 @@ class PlanExecutorService(RegisterableProcess):
                 continue
             if (
                 not commands
-                and public_id in self._halt_retry_state
+                and (retry_state := self._halt_retry_state.get(public_id)) is not None
+                and not retry_state.child_may_exist
                 and self.plans.get(public_id, active_plan)["status"]
                 == ExecutionPlanStatusEnum.ARMED
             ):
@@ -2942,21 +3079,73 @@ class PlanExecutorService(RegisterableProcess):
             return False
         return plan["status"] != ExecutionPlanStatusEnum.PAUSED
 
+    async def _record_evaluator_error(
+        self,
+        public_id: str,
+        plan: ExecutionPlanRow,
+        handler: str,
+        exc: Exception,
+    ) -> None:
+        """Log evaluator errors and emit a degraded alert after repeated failures."""
+        logger.error("{} failed for plan {}: {}", handler, public_id, exc)
+        if not self._is_protective_plan(plan) or plan["mode"] != ExecutionModeEnum.LIVE:
+            return
+        key = (public_id, handler)
+        count = self._evaluator_error_counts.get(key, 0) + 1
+        self._evaluator_error_counts[key] = count
+        if count < _EVALUATOR_ERROR_ALERT_THRESHOLD:
+            return
+        now = datetime.now(UTC)
+        last_alerted = self._evaluator_error_alerted_at.get(key)
+        if last_alerted is not None and now - last_alerted < _EVALUATOR_ERROR_ALERT_INTERVAL:
+            return
+        self._evaluator_error_alerted_at[key] = now
+        reason = (
+            f"protective plan {public_id} {handler} failed {count} consecutive times: "
+            f"{type(exc).__name__}"
+        )
+        await self._publish_halt_heartbeat(
+            HealthStatusEnum.WARNING,
+            {
+                DEGRADED_CODE_META_KEY: DEGRADED_EXIT_UNSETTLED,
+                DEGRADED_REASON_META_KEY: reason,
+                "plan_public_id": public_id,
+                "handler": handler,
+                "consecutive_errors": count,
+                "error_type": type(exc).__name__,
+            },
+            now,
+        )
+
+    async def _clear_evaluator_errors(self, public_id: str, handler: str, now: datetime) -> None:
+        """Reset one handler's error state and emit HEALTHY when all alerts clear."""
+        key = (public_id, handler)
+        self._evaluator_error_counts.pop(key, None)
+        was_alerted = self._evaluator_error_alerted_at.pop(key, None) is not None
+        if was_alerted and not self._evaluator_error_alerted_at and not self._halt_alert_active:
+            await self._publish_halt_heartbeat(
+                HealthStatusEnum.HEALTHY,
+                {"plan_public_id": public_id, "handler": handler},
+                now,
+            )
+
     async def _run_tick_evaluator(
         self,
         public_id: str,
         plan: ExecutionPlanRow,
         tick: TickData,
     ) -> list[JsonObject] | None:
-        """Run the plan evaluator for a tick and swallow handler errors."""
+        """Run the plan evaluator for a tick, alerting on repeated live stop failures."""
         evaluator = self.evaluators.get(public_id)
         if evaluator is None:
             return None
         try:
-            return await evaluator.on_tick(plan, tick)
+            commands = await evaluator.on_tick(plan, tick)
         except Exception as exc:
-            logger.error("on_tick failed for plan {}: {}", public_id, exc)
+            await self._record_evaluator_error(public_id, plan, "on_tick", exc)
             return None
+        await self._clear_evaluator_errors(public_id, "on_tick", datetime.now(UTC))
+        return commands
 
     async def _dispatch_clock_commands(self, now: datetime) -> None:
         """Run on_clock across runnable plans and dispatch emitted commands."""
@@ -2965,6 +3154,15 @@ class PlanExecutorService(RegisterableProcess):
                 continue
             if self._is_protective_plan(plan) and plan["status"] == ExecutionPlanStatusEnum.ACTIVE:
                 await self._retry_fired_protection_safely(public_id, now)
+            elif (
+                self._is_protective_plan(plan)
+                and plan["status"] == ExecutionPlanStatusEnum.ARMED
+                and (retry_state := self._halt_retry_state.get(public_id)) is not None
+                and retry_state.child_may_exist
+                and now >= retry_state.next_attempt_at
+            ):
+                async with self._get_plan_lock(public_id):
+                    await self._resolve_pending_protective_child(public_id, now)
             commands = await self._run_clock_evaluator(public_id, plan, now)
             if commands is None:
                 continue
@@ -3055,15 +3253,17 @@ class PlanExecutorService(RegisterableProcess):
         plan: ExecutionPlanRow,
         now: datetime,
     ) -> list[JsonObject] | None:
-        """Run the plan evaluator for a clock tick and swallow handler errors."""
+        """Run the plan evaluator for a clock tick, alerting on repeated live stop failures."""
         evaluator = self.evaluators.get(public_id)
         if evaluator is None:
             return None
         try:
-            return await evaluator.on_clock(plan, now)
+            commands = await evaluator.on_clock(plan, now)
         except Exception as exc:
-            logger.error("on_clock failed for plan {}: {}", public_id, exc)
+            await self._record_evaluator_error(public_id, plan, "on_clock", exc)
             return None
+        await self._clear_evaluator_errors(public_id, "on_clock", now)
+        return commands
 
     async def _sweep_cycle_closures_safely(self) -> None:
         """Run cycle-closure sweep without aborting the clock loop on failure."""

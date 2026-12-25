@@ -1500,9 +1500,31 @@ class TestGenerateIosTypes:
 
         ws_content = (ios_dir / "WSMessages.swift").read_text()
         api_content = (ios_dir / "APITypes.swift").read_text()
-        assert "enum UserRole" in api_content
-        assert "enum UserRole" not in ws_content
+        assert "struct UserRole: RawRepresentable" in api_content
+        assert "struct UserRole" not in ws_content
         assert "struct UserProfile" in api_content
+
+    def test_generates_open_user_role_struct(self) -> None:
+        """UserRole emits an open value type preserving unknown backend roles.
+
+        Given: Role values including snake_case and a Swift reserved keyword.
+        When: generate_swift_enum generates UserRole.
+        Then: It emits a RawRepresentable Codable struct with allCases and isKnown.
+        """
+        rendered = "\n".join(generate_swift_enum("UserRole", ["ai_delegate", "operator", "viewer"]))
+
+        assert (
+            "struct UserRole: RawRepresentable, Hashable, Codable, CaseIterable, Sendable {"
+            in rendered
+        )
+        assert 'static let aiDelegate = UserRole(rawValue: "ai_delegate")' in rendered
+        assert 'static let operatorRole = UserRole(rawValue: "operator")' in rendered
+        assert 'static let viewer = UserRole(rawValue: "viewer")' in rendered
+        assert "static let allCases: [UserRole] = [" in rendered
+        assert "var isKnown: Bool {" in rendered
+        assert "Self.allCases.contains(self)" in rendered
+        assert "rawValue = try container.decode(String.self)" in rendered
+        assert "enum UserRole" not in rendered
 
     def test_deduplicates_shared_structs_across_files(self, tmp_path: Path) -> None:
         """Shared structs between WS and API schemas appear only in APITypes."""

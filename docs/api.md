@@ -1267,8 +1267,19 @@ values. Always check the resolved venue, even when the quotes come from a live
 exchange. Paper fills simulate neither maker-only nor reduce-only enforcement.
 
 **Errors:** 400 (unsupported execution product or terms), 403 (disabled/forbidden),
-409 (idempotency conflict), 422 (validation or catalog capability denial),
-500 (plan could not be stored).
+409 (idempotency conflict), 422 (validation, catalog capability denial, caps
+violation, or local trader refusing orders until a restart), 500 (plan could not
+be stored).
+
+When the in-process `TraderCoordinator` owns the order's shard, has finished
+startup recovery, and refuses new orders until a restart (for all orders, an
+unassigned fill on that market, or a shard whose recovery could not be
+verified), `POST /api/orders` returns `422` at once with
+`{"detail": {"error_code": "trader_refusing_orders", "exchange": "...", "instrument": "...", "reason": "..."}}`
+and stores no plan or trade command. The `reason` matches the cause recorded in
+`last_error`. MCP `submit_manual_order` and `preview_order` apply the same check
+and return `error_code="trader_refusing_orders"`. Order cancellation remains
+unaffected.
 
 The 409 is returned only when `idempotency_key` already belongs to a current
 plan, that is, when the `uq_ep_idempotency_key` index rejects the insert. Its
@@ -1312,10 +1323,19 @@ venue-assigned `exchange_order_id` from the active `orders` row if
 available, and inserts a `cancel` `TradeCommand` so the outbox
 dispatcher can publish `OrderCancelData` on the
 `orders.commands.{ex}.{instr}.cancel` topic. If the cancel
-`TradeCommand` insert fails the plan is transitioned to `failed` with
-`last_error`, and HTTP 500 is returned — `PlanExecutorService` will
-re-emit the cancel on the next startup (idempotent via
-`has_pending_cancel_command`).
+`TradeCommand` insert fails on a standard plan, the plan is transitioned
+to `failed` with `last_error` and HTTP 500 is returned; live Kraken
+protective plans stay in `cancel_requested` so cancellation intent remains
+recoverable. Retrying cancel (with the same idempotency key or without a
+key) on a `cancel_requested` plan that has no pending cancel command (for
+example after a failed insert or after an earlier cancel command ended)
+immediately checks whether the child already ended with venue evidence and,
+if not, atomically emits the missing cancel command under the plan row lock
+and returns HTTP 200 instead of 409; because a same-key replay now emits
+the missing cancel command when stranded, it can also raise HTTP 422
+(`CapsViolationError`) or HTTP 500 (`PlanCancelEmitError`) instead of
+returning the plan unchanged. `PlanExecutorService` also re-emits any
+still-stranded cancel on the next startup under the same plan row lock.
 
 **Request:**
 

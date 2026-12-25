@@ -247,6 +247,15 @@ _ALLOWED_FINDINGS: tuple[AllowedFinding, ...] = (
         FindingSignature(
             "backend",
             "src/snapper/data/repository.py",
+            "role-query-membership",
+            "User.role.in_(_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES)",
+        ),
+        "protective-close cap exemption lookup from a permission-derived role set",
+    ),
+    AllowedFinding(
+        FindingSignature(
+            "backend",
+            "src/snapper/data/repository.py",
             "role-comparison",
             "User.role == UserRole.AI_RESEARCHER.value",
         ),
