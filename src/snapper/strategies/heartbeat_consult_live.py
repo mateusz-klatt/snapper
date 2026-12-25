@@ -461,6 +461,12 @@ class HeartbeatConsultLive(HeartbeatConsult):
         age = datetime.now(UTC) - window_end
         if age <= ENTRY_BAR_MAX_AGE:
             return False
+        self._late_candles.record_skip(
+            candle,
+            age,
+            limit=ENTRY_BAR_MAX_AGE,
+            instruments=(self.outputs[0],),
+        )
         logger.warning(
             f"Strategy {self.name}: entry refused — window {candle.open_at.isoformat()} "
             f"closed {age.total_seconds():.0f} s ago"

@@ -611,6 +611,19 @@ is stored, but not longer than two hours after the last such write. The row can
 still reach the database afterwards. Its public ID is unique, so it can't appear
 twice.
 
+On a live venue, a live candle whose window closed more than five minutes ago
+(`LIVE_ENTRY_CANDLE_MAX_AGE`, overridable per strategy via positive finite
+`params["max_live_entry_candle_age_seconds"]`) still updates the candle buffer
+and runs `on_candle`, and any flat closing target (`strength=0.0`, including
+bar-driven flat exit re-assertions) always goes through. Any non-flat opening
+or position-bearing target (including non-flat standing-target re-assertions)
+is skipped, logged at `WARNING`, and reported on the strategy heartbeat with
+`degraded_code = late_candle_entry_skipped` across four published heartbeats
+(bounded by five minutes) so `critical_system_error` alerts operators without
+keeping an idle strategy in `WARNING` indefinitely. Paper mode and replay /
+backtest runs are never guarded, keeping historical and paper comparisons
+unchanged.
+
 ## Built-in Strategies
 
 ### RSIReversion

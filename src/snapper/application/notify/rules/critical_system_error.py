@@ -14,6 +14,7 @@ from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
+from snapper.core.degraded_codes import DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_NO_MARKET_VIEW
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
@@ -71,6 +72,7 @@ _DEGRADED_CODE_PATTERN: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9_]{0,6
 _CODES_WITH_REASON: Final[frozenset[str]] = frozenset(
     {
         DEGRADED_CANDLES_BEHIND,
+        DEGRADED_LATE_CANDLE_ENTRY_SKIPPED,
         DEGRADED_MISSING_CLOSED_CANDLE,
         DEGRADED_NO_MARKET_VIEW,
         DEGRADED_REVIEWER_OFFLINE,

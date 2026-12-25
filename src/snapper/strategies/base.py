@@ -11,7 +11,6 @@ existing imports.
 import asyncio
 import contextlib
 import logging
-import math
 import time
 from abc import ABC
 from abc import abstractmethod
@@ -72,6 +71,10 @@ from snapper.strategies.frame_context import restore_frame_provenance
 from snapper.strategies.frame_context import set_frame_provenance
 from snapper.strategies.frame_context import snapshot_frame_provenance
 from snapper.strategies.health import StrategyHealthMonitor
+from snapper.strategies.late_candles import DEFAULT_LIVE_ENTRY_CANDLE_MAX_AGE
+from snapper.strategies.late_candles import LateCandleEntryGuard
+from snapper.strategies.late_candles import is_flat_signal
+from snapper.strategies.late_candles import resolve_live_entry_candle_max_age
 from snapper.strategies.liveness import stall_timeout_from_env
 from snapper.strategies.missing_candles import MissingCandleTracker
 from snapper.strategies.missing_candles import missing_candle_alert_enabled
@@ -302,6 +305,9 @@ class BaseStrategy(ABC):
 
     SUPPORTS_MISSING_CANDLE_ALERT: ClassVar[bool] = True
 
+    LIVE_ENTRY_CANDLE_MAX_AGE: ClassVar[timedelta] = DEFAULT_LIVE_ENTRY_CANDLE_MAX_AGE
+    """Longest delay after window close that still admits a live entry."""
+
     def __init__(self, config: StrategyConfig) -> None:
         """Initialize the strategy.
 
@@ -339,6 +345,10 @@ class BaseStrategy(ABC):
         self._feed_heartbeats: dict[str, dict[str, Any]] = {}
         self._last_data_ts: float | None = None
         self._is_paper_input = any(StrategyConfig._is_paper_or_replay(inp) for inp in self.inputs)
+        self._late_candles = LateCandleEntryGuard(
+            config.name,
+            resolve_live_entry_candle_max_age(config.params, self.LIVE_ENTRY_CANDLE_MAX_AGE),
+        )
         self._signal_writes = SignalWrites(config.name)
         self._health_monitor = StrategyHealthMonitor(self)
         self._system_router = SystemMessageRouter(self)
@@ -976,6 +986,10 @@ class BaseStrategy(ABC):
         finally:
             restore_frame_provenance(provenance_token)
 
+    def _is_live_candle_entry_mode(self) -> bool:
+        """Return whether live late-candle entry protection applies to this strategy."""
+        return self.exchange != ExchangeEnum.PAPER
+
     async def _handle_candle_data(
         self, instrument: str, payload: str, *, topic: str | None = None
     ) -> list[StrategySignal]:
@@ -991,6 +1005,12 @@ class BaseStrategy(ABC):
         by design. Replay and :class:`CompositeStrategy` reuse this
         handler and inherit the guard.
 
+        Live late-candle guard: in live mode, non-flat opening targets on a
+        live candle whose window closed more than ``LIVE_ENTRY_CANDLE_MAX_AGE``
+        (or ``params["max_live_entry_candle_age_seconds"]``) ago are skipped,
+        logged, and surfaced via ``late_candle_entry_skipped`` heartbeats,
+        while flat closing targets always pass through.
+
         Args:
             instrument: The instrument symbol.
             payload: The JSON payload string.
@@ -998,13 +1018,15 @@ class BaseStrategy(ABC):
 
         Returns:
             The validated signal group from ``on_candle`` (empty when the
-            handler produced no signal or the bar sits under the warm-up
-            floor). The group is normalized and fail-closed-validated
-            before return, so callers receive only publishable signals.
+            handler produced no signal, the bar sits under the warm-up
+            floor, or live late-candle protection skipped every signal).
+            The group is normalized and fail-closed-validated before return,
+            so callers receive only publishable signals.
         """
         candle = CandleData.from_json(payload)
+        now = datetime.now(UTC)
         if topic is not None and self._missing_candles is not None:
-            self._missing_candles.record(topic, candle, datetime.now(UTC))
+            self._missing_candles.record(topic, candle, now)
         set_frame_provenance(candle.origin, candle.replay_window_start, candle.replay_window_end)
         self._last_data_ts = candle.open_at.timestamp()
         self._buffer_candle(instrument, candle)
@@ -1015,15 +1037,38 @@ class BaseStrategy(ABC):
                 f"below the warmup high-water {high_water.isoformat()}; buffered without callback"
             )
             return []
-        group = self._normalize_signal_group(await self.on_candle(instrument, candle))
+        raw_group = self._normalize_signal_group(await self.on_candle(instrument, candle))
+        signaled_this_bar = {sig.instrument for sig in raw_group}
+        group = self._late_candles.filter_signals(
+            raw_group,
+            is_live_mode=self._is_live_candle_entry_mode(),
+            candle=candle,
+            now=datetime.now(UTC),
+        )
         try:
-            await self._emit_reassertions(candle, {sig.instrument for sig in group})
+            await self._emit_reassertions(candle, signaled_this_bar)
         except Exception as exc:
             logger.warning(
                 f"Strategy {self.name}: target re-assertion failed ({exc}); "
                 "the bar's fresh signals still emit"
             )
         return group
+
+    async def _emit_reasserted_group(
+        self, repriced: list[StrategySignal], candle: CandleData
+    ) -> None:
+        """Publish a repriced re-assertion group unless a late live bar blocks an entry."""
+        if all(is_flat_signal(sig) for sig in repriced):
+            for leg in repriced:
+                await self._emit_signal_group([leg], is_reassertion=True)
+            return
+        filtered = self._late_candles.filter_signals(
+            repriced,
+            is_live_mode=self._is_live_candle_entry_mode(),
+            candle=candle,
+            now=datetime.now(UTC),
+        )
+        await self._emit_signal_group(filtered, is_reassertion=True)
 
     async def _emit_reassertions(self, candle: CandleData, signaled_this_bar: set[str]) -> None:
         """Re-emit standing absolute targets for instruments idle this bar.
@@ -1086,11 +1131,7 @@ class BaseStrategy(ABC):
                 continue
             repriced = [self._reprice_reassertion(sig) for sig in group]
             reasserted.update(sig.instrument for sig in repriced)
-            if all(math.isclose(sig.strength, 0.0, abs_tol=1e-12) for sig in repriced):
-                for leg in repriced:
-                    await self._emit_signal_group([leg], is_reassertion=True)
-            else:
-                await self._emit_signal_group(repriced, is_reassertion=True)
+            await self._emit_reasserted_group(repriced, candle)
 
     def _reprice_reassertion(self, standing: StrategySignal) -> StrategySignal:
         """Return a fresh re-assertion signal repriced to current market.

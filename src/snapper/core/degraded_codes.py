@@ -51,6 +51,9 @@ DEGRADED_UNOWNED_POSITION: Final[str] = "unowned_position"
 DEGRADED_MISSING_CLOSED_CANDLE: Final[str] = "missing_closed_candle"
 """An expected closed candle did not reach a subscribed strategy in time."""
 
+DEGRADED_LATE_CANDLE_ENTRY_SKIPPED: Final[str] = "late_candle_entry_skipped"
+"""A live strategy skipped a new entry because the candle arrived too late."""
+
 DEGRADED_REVIEWER_OFFLINE: Final[str] = "reviewer_offline"
 """No AI reviewer is connected."""
 
