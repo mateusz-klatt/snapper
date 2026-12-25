@@ -9806,6 +9806,33 @@ class Repository(ABC):
         ...
 
     @abstractmethod
+    async def insert_plan_cancel_command_if_absent(
+        self,
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        """Atomically insert a cancel command under the active plan row lock.
+
+        Locks the current active ``execution_plans`` row for ``plan_public_id``
+        (plus the wallet execution fence for live Kraken protective plans),
+        verifies the plan is still ``cancel_requested`` and that no current
+        non-terminal cancel ``TradeCommand`` exists for
+        ``row["client_order_id"]``, and inserts ``row`` in the same
+        transaction.
+
+        Args:
+            plan_public_id: Plan whose active row serializes cancel emission.
+            row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+
+        Returns:
+            ``(inserted, plan_row)`` where ``inserted`` is True only when this
+            call persisted ``row`` and ``plan_row`` is the locked current
+            plan row (or ``None`` if the plan no longer exists).
+        """
+        ...
+
+    @abstractmethod
     async def insert_position_cycle(
         self,
         row: PositionCycleInsertRow,
@@ -29850,6 +29877,74 @@ class SQLAlchemyRepository(Repository):
         """
         pending = await self.get_pending_cancel_command_for_client_order_id(client_order_id, as_of)
         return pending is not None
+
+    async def insert_plan_cancel_command_if_absent(
+        self,
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        """Atomically check and insert a cancel command under the plan row lock.
+
+        Takes the wallet execution fence for live Kraken protective plans or
+        opens a serialized ``READ COMMITTED`` / ``BEGIN IMMEDIATE`` transaction
+        for other plans, locks the current active ``execution_plans`` row
+        ``FOR UPDATE``, checks that the plan is still ``cancel_requested`` and
+        that no current non-terminal cancel ``TradeCommand`` exists for
+        ``row["client_order_id"]``, and inserts ``row`` in the same
+        transaction.
+
+        Args:
+            plan_public_id: Plan whose active row serializes cancel emission.
+            row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+
+        Returns:
+            ``(inserted, plan_row)`` where ``inserted`` is True only when this
+            call inserted ``row``, and ``plan_row`` is the locked current plan
+            revision (or ``None`` if absent).
+        """
+        _require_command_wallet(row)
+        wallet_id = await self._live_protective_cancel_wallet(plan_public_id)
+        writer = self.live_wallet_writer(wallet_id) if wallet_id is not None else self.session()
+        async with writer as s:
+            if wallet_id is None:
+                await self._begin_execution_insert_transaction(s)
+            plan = (
+                (
+                    await s.execute(
+                        select(ExecutionPlan)
+                        .where(
+                            ExecutionPlan.public_id == plan_public_id,
+                            where_current_revision(ExecutionPlan.known_to),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if plan is None:
+                return (False, None)
+            plan_row = self._plan_row_to_dict(plan)
+            if plan.status != "cancel_requested":
+                return (False, plan_row)
+            pending = await s.scalar(
+                select(TradeCommand.id)
+                .where(
+                    TradeCommand.client_order_id == row["client_order_id"],
+                    TradeCommand.command_type == "cancel",
+                    TradeCommand.status.notin_(_TRADE_COMMAND_TERMINAL_STATUSES),
+                    TradeCommand.known_to == KNOWN_TO_MAX,
+                )
+                .limit(1)
+            )
+            if pending is not None:
+                return (False, plan_row)
+            cmd = TradeCommand(**row)
+            s.add(cmd)
+            await s.commit()
+            return (True, plan_row)
 
     async def update_trade_command_status(
         self,

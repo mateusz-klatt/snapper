@@ -1044,12 +1044,25 @@ class PlanExecutorService(RegisterableProcess):
         """
         return extract_plan_child_ids(params)
 
+    async def _insert_stranded_cancel_if_supported(
+        self, row: TradeCommandInsertRow, plan: ExecutionPlanRow
+    ) -> bool:
+        """Insert a stranded cancel under the plan row lock when supported by the repository."""
+        if isinstance(self.repository, SQLAlchemyRepository):
+            await self.repository.insert_plan_cancel_command_if_absent(
+                plan_public_id=plan["public_id"],
+                row=row,
+            )
+            return True
+        return False
+
     async def _emit_trade_command(
         self,
         row: TradeCommandInsertRow,
         *,
         plan: ExecutionPlanRow,
         previous: TradeCommandRow | None = None,
+        dedup_under_plan_lock: bool = False,
     ) -> ExecutionPlanRow | None:
         """Check executable child terms and persist the plan creator's attribution."""
         command_type = row["command_type"]
@@ -1062,7 +1075,10 @@ class PlanExecutorService(RegisterableProcess):
                 raise CapsViolationError(
                     LIVE_ORDER_NOTIONAL_CAP_EXCEEDED, detail="Live caps enforcer unavailable"
                 )
-            await self.repository.insert_trade_command(row, ownership=None)
+            if not (
+                dedup_under_plan_lock and await self._insert_stranded_cancel_if_supported(row, plan)
+            ):
+                await self.repository.insert_trade_command(row, ownership=None)
             return None
         instrument_id = (
             plan.get("instrument_public_id")
@@ -1100,7 +1116,10 @@ class PlanExecutorService(RegisterableProcess):
             row["quantity"] = caps_guard.executable_quantity or row["quantity"]
             if previous is not None:
                 return await self._replace_protective_child(previous, row)
-            await insert_wallet_admitted_command(self.repository, row)
+            if not (
+                dedup_under_plan_lock and await self._insert_stranded_cancel_if_supported(row, plan)
+            ):
+                await insert_wallet_admitted_command(self.repository, row)
         return None
 
     async def _replace_protective_child(
@@ -1357,7 +1376,7 @@ class PlanExecutorService(RegisterableProcess):
             plan, child_client_order_id, resolved_instrument, exchange_order_id, now
         )
         try:
-            await self._emit_trade_command(row, plan=plan)
+            await self._emit_trade_command(row, plan=plan, dedup_under_plan_lock=True)
             logger.info(
                 "PlanExecutorService: re-emitted stranded cancel for plan {} child {}",
                 plan["public_id"],

@@ -1289,10 +1289,19 @@ venue-assigned `exchange_order_id` from the active `orders` row if
 available, and inserts a `cancel` `TradeCommand` so the outbox
 dispatcher can publish `OrderCancelData` on the
 `orders.commands.{ex}.{instr}.cancel` topic. If the cancel
-`TradeCommand` insert fails the plan is transitioned to `failed` with
-`last_error`, and HTTP 500 is returned — `PlanExecutorService` will
-re-emit the cancel on the next startup (idempotent via
-`has_pending_cancel_command`).
+`TradeCommand` insert fails on a standard plan, the plan is transitioned
+to `failed` with `last_error` and HTTP 500 is returned; live Kraken
+protective plans stay in `cancel_requested` so cancellation intent remains
+recoverable. Retrying cancel (with the same idempotency key or without a
+key) on a `cancel_requested` plan that has no pending cancel command (for
+example after a failed insert or after an earlier cancel command ended)
+immediately checks whether the child already ended with venue evidence and,
+if not, atomically emits the missing cancel command under the plan row lock
+and returns HTTP 200 instead of 409; because a same-key replay now emits
+the missing cancel command when stranded, it can also raise HTTP 422
+(`CapsViolationError`) or HTTP 500 (`PlanCancelEmitError`) instead of
+returning the plan unchanged. `PlanExecutorService` also re-emits any
+still-stranded cancel on the next startup under the same plan row lock.
 
 **Request:**
 
