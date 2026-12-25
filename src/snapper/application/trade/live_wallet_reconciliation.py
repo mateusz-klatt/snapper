@@ -7,6 +7,7 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from operator import itemgetter
 from uuid import UUID
@@ -72,6 +73,23 @@ seconds, and the refresh waits for the same fence right afterwards anyway.
 """
 
 _PROBE_SETTLEMENT_WAIT_S = 90
+
+_LATE_ORDER_WINDOW = timedelta(minutes=10)
+"""How long an order that Kraken didn't have is looked up again after its close, at least.
+
+Every account reading in this time asks once more. A lost answer is rare, so the
+extra reads don't matter for Kraken's limits.
+"""
+
+_LATE_ORDER_READINGS = 10
+"""How many good account readings have to follow the close before the lookups end.
+
+An answer often gets lost because Kraken is away. Time alone would then run out
+before anybody could ask.
+"""
+
+_LATE_ORDER_LIMIT = timedelta(hours=24)
+"""When the lookups of such an order end in any case."""
 
 
 class WalletReleaseRefusedError(Exception):
@@ -171,14 +189,17 @@ class KrakenWalletAdmission:
 
         The questions run after the snapshot committed and without the fence, so
         a slow or failing lookup can neither block nor invalidate it. Order IDs
-        that could not be stored at their placement are stored first.
+        that could not be stored at their placement are stored first. An order
+        that closed as never accepted is asked for again for a while, because
+        Kraken may show it only after it has filled or ended.
         """
         await self._store_pending_order_ids()
         try:
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
                 store = await self._open_current(session)
                 snapshot = await self._observe(store)
-                doubtful = _doubtful_sends(await store.reservations(), snapshot)
+                late = await store.never_accepted_since(await self._late_orders_since(store))
+                doubtful = _doubtful_sends(late | await store.reservations(), snapshot)
                 await session.commit()
         except Exception as exc:
             logger.warning("Kraken wallet snapshot unavailable: {}", exc)
@@ -188,6 +209,15 @@ class KrakenWalletAdmission:
                 await self._resolve_send(client_id, send)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+
+    @staticmethod
+    async def _late_orders_since(store: LiveWalletStore) -> datetime:
+        """Return since when an order must have closed to be looked up again."""
+        now = datetime.now(UTC)
+        reading = await store.nth_last_reading_at(_LATE_ORDER_READINGS)
+        if reading is None:
+            return now - _LATE_ORDER_LIMIT
+        return max(min(reading, now - _LATE_ORDER_WINDOW), now - _LATE_ORDER_LIMIT)
 
     async def close_unsent(self, client_id: str) -> bool:
         """Release an order that was never claimed for sending, without asking Kraken.
@@ -507,18 +537,27 @@ class KrakenWalletAdmission:
         return spent
 
     async def _resolve_send(self, client_id: str, send: WalletSend) -> None:
-        """Record Kraken's terminal report, or the proven absence of an expired send."""
+        """Record Kraken's terminal report, or the proven absence of an expired send.
+
+        An order whose absence was recorded before stays as it is while Kraken
+        still doesn't have it. If Kraken reports it now, its ID closes a released
+        order guard again, and the report is kept as evidence.
+        """
         requested_at = datetime.now(UTC)
         async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
             report = await self.client.read_wallet_order_report(client_id)
         received_at = datetime.now(UTC)
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
             store = await self._open_current(session)
-            reservation = (await store.reservations()).get(client_id)
+            late = await store.never_accepted_since(requested_at - _LATE_ORDER_LIMIT)
+            reservation = (late | await store.reservations()).get(client_id)
             if reservation is None or reservation.terminal is not None:
                 return
             if report is None:
-                if requested_at < send.deadline + await store.settlement_delay():
+                if (
+                    client_id in late
+                    or requested_at < send.deadline + await store.settlement_delay()
+                ):
                     return
                 if reservation.accepted or await store.has_venue_order(client_id):
                     raise ValueError("Kraken accepted this order and no longer lists it")
