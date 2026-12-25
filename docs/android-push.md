@@ -70,9 +70,11 @@ fails startup rather than overwriting a newer decision.
 For a global disable, read the current revision and provision explicit JSON with
 `enabled:false` and that `expected_configuration_revision`. This atomically
 retires the active configuration and its Android bindings and records a disabled
-head. Initial null is never valid again after any decision, including initial
-disable. Read the new revision before another decision or reapplication of a
-disable. Removing a process's filename is only a local disable.
+head. Every start applies the file again, and a disabled head stays as it is, so a
+process with an unchanged disable file restarts normally. Initial null is never
+valid for an activation after any decision, including initial disable. Read the new
+revision before the next activation. A disable with a stale revision still fails
+startup while another configuration is active. Removing a process's filename is only a local disable.
 
 ## Registration and delivery
 

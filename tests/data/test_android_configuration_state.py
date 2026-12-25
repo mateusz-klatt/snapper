@@ -138,11 +138,70 @@ async def test_explicit_disable_is_predecessor_fenced_and_irreversible(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["activate", "disable"])
-async def test_concurrent_first_configuration_decisions_have_one_winner(
+@pytest.mark.parametrize("expected", [None, "revision-of-an-older-file"])
+async def test_repeated_disable_changes_nothing(
+    repo: SQLAlchemyRepository, expected: str | None
+) -> None:
+    """A restarted process may apply its unchanged disable file again.
+
+    Given: A head that an earlier start has disabled.
+    When: The next start disables it with the revision from its old file.
+    Then: The start succeeds, and the head keeps its revision and its only row.
+    """
+    store = AndroidConfigurationStore(repo)
+    await store.disable(None, _write())
+    before = await store.revision()
+    await store.disable(expected, _write(1))
+    assert await store.revision() == before
+    async with repo.session() as session:
+        assert len((await session.scalars(select(AndroidPushConfigurationState))).all()) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["activate", "disable"])
+async def test_first_disable_that_loses_a_race_accepts_only_a_disabled_head(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, other: str
+) -> None:
+    """Two processes that start together with a disable file both start.
+
+    Given: Two first decisions that both read an absent head.
+    When: The other one is stored first, as a disable or as an activation.
+    Then: The late disable succeeds after a disable and is refused after an activation.
+    """
+    store = AndroidConfigurationStore(repo)
+    configuration = _configuration()
+    original = store._head
+    reads = 0
+
+    async def overtaken(session: AsyncSession) -> AndroidPushConfigurationState | None:
+        """Store the other decision after the first read has found no head."""
+        nonlocal reads
+        current = await original(session)
+        reads += 1
+        if reads == 1:
+            winner = AndroidConfigurationStore(repo)
+            if other == "disable":
+                await winner.disable(None, _write())
+            else:
+                await winner.activate(configuration, None, _write())
+        return current
+
+    monkeypatch.setattr(store, "_head", overtaken)
+    if other == "disable":
+        await store.disable(None, _write())
+        assert not await store.matches(configuration)
+    else:
+        with pytest.raises(AndroidConfigurationError, match="configuration_changed"):
+            await store.disable(None, _write())
+        assert await store.matches(configuration)
+    async with repo.session() as session:
+        assert len((await session.scalars(select(AndroidPushConfigurationState))).all()) == 1
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_activations_have_one_winner(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
-    operation: str,
 ) -> None:
     """The singleton head also fences absent-head concurrency on actual SQLite."""
     store = AndroidConfigurationStore(repo)
@@ -160,16 +219,11 @@ async def test_concurrent_first_configuration_decisions_have_one_winner(
         return current
 
     monkeypatch.setattr(store, "_head", aligned_read)
-    if operation == "activate":
-        results = await asyncio.gather(
-            store.activate(_configuration(), None, _write()),
-            store.activate(_configuration(), None, _write()),
-            return_exceptions=True,
-        )
-    else:
-        results = await asyncio.gather(
-            store.disable(None, _write()), store.disable(None, _write()), return_exceptions=True
-        )
+    results = await asyncio.gather(
+        store.activate(_configuration(), None, _write()),
+        store.activate(_configuration(), None, _write()),
+        return_exceptions=True,
+    )
     assert sum(result is None for result in results) == 1
     errors = [result for result in results if result is not None]
     assert len(errors) == 1 and isinstance(errors[0], AndroidConfigurationError)
