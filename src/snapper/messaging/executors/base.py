@@ -9822,6 +9822,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return
         pending = PendingOrderState(request=order)
         if not await self._repair_adopted_order_row(order, snapshot, pending):
+            await self._report_dispatched_unknown(cmd, order)
             return
         if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return

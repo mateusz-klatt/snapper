@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
+from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
@@ -457,3 +458,30 @@ async def test_adoption_proceeds_when_row_repair_hits_database_error() -> None:
         is True
     )
     executor._finalize_accepted_submit.assert_awaited_once()
+
+
+async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> None:
+    """Alert the owner once when a dispatched snapshot's DB row contradicts Kraken.
+
+    Given: An unresolved dispatched command whose existing orders row holds a different
+        usable venue order ID than Kraken's open snapshot.
+    When: _adopt_dispatched_snapshot runs twice on consecutive reconciliation cycles.
+    Then: The order is never added to pending_orders or adopted, and UNKNOWN is
+        published once and not repeated on the second round.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", "ex-other", 0.0, "open", None)
+    )
+    executor._adopt_found_order = AsyncMock()
+    executor._publish_order_status = AsyncMock(return_value=True)
+    cmd = _make_cmd_row(created_at=datetime.now(UTC))
+    order = make_order(client_order_id=cmd["client_order_id"], instrument=cmd["instrument"])
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+
+    assert order.client_order_id not in executor.pending_orders
+    executor._adopt_found_order.assert_not_awaited()
+    executor._publish_order_status.assert_awaited_once_with(order, OrderEventEnum.UNKNOWN)
