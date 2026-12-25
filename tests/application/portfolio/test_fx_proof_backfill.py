@@ -1018,9 +1018,9 @@ def test_posix_apply_lock_uses_guarded_native_api(
         """Return the guarded POSIX API for the deferred import."""
         return posix_api
 
-    monkeypatch.setattr("snapper.application.portfolio.fx_proof_backfill.sys.platform", "linux")
+    monkeypatch.setattr("snapper.utils.file_lock.sys.platform", "linux")
     monkeypatch.setattr(
-        "snapper.application.portfolio.fx_proof_backfill.importlib.import_module",
+        "snapper.utils.file_lock.importlib.import_module",
         load_module,
     )
     lock_path = tmp_path / "native.lock"
@@ -1055,9 +1055,9 @@ def test_windows_apply_lock_uses_guarded_native_api(
         """Return the guarded Windows API for the deferred import."""
         return windows_api
 
-    monkeypatch.setattr("snapper.application.portfolio.fx_proof_backfill.sys.platform", "win32")
+    monkeypatch.setattr("snapper.utils.file_lock.sys.platform", "win32")
     monkeypatch.setattr(
-        "snapper.application.portfolio.fx_proof_backfill.importlib.import_module",
+        "snapper.utils.file_lock.importlib.import_module",
         load_module,
     )
     lock_path = tmp_path / "native.lock"
