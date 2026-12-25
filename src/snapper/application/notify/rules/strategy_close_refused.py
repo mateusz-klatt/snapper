@@ -17,7 +17,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.rejection_audience import RefusedReduction
 from snapper.application.notify.rules.rejection_audience import resolve_reduction_audience
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
+from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 
@@ -26,7 +26,7 @@ STRATEGY_CLOSE_REFUSED_TOPIC: Final[str] = "bus.strategy_close_refused"
 CLOSE_NOT_SENT: Final[str] = "not-sent"
 """Reason of a close for which the engine returned no order and no code."""
 
-_TEMPORARY_REASONS: Final[frozenset[str]] = LIVE_HALT_RETRYABLE_CODES | {CLOSE_NOT_SENT}
+_TEMPORARY_REASONS: Final[frozenset[str]] = EXIT_RETRYABLE_CODES | {CLOSE_NOT_SENT}
 """Refusals that a later attempt may overcome."""
 
 

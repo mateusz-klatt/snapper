@@ -20,8 +20,10 @@ from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
 from snapper.auth.domain.permissions import Permission
+from snapper.core.live_wallet_risk import is_settlement_currency_base
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
 from snapper.messaging.schemas.data import OrderData
 
@@ -79,7 +81,7 @@ def _is_live_reduction(data: OrderData) -> bool:
     """Return whether the order's terms allow it to be a live reduction."""
     if data.exchange == ExchangeEnum.PAPER or data.mode != ExecutionModeEnum.LIVE:
         return False
-    return may_only_reduce(
+    if may_only_reduce(
         LiveHaltOrder(
             exchange=data.exchange,
             wallet_public_id=data.wallet_public_id,
@@ -89,6 +91,13 @@ def _is_live_reduction(data: OrderData) -> bool:
             leverage=data.leverage,
             reduce_only=data.reduce_only,
         )
+    ):
+        return True
+    return (
+        data.exchange == ExchangeEnum.KRAKEN
+        and data.leverage is None
+        and data.side == TradeSideEnum.BUY
+        and is_settlement_currency_base(data.instrument)
     )
 
 

@@ -105,6 +105,27 @@ async def test_runtime_relative_path_and_local_absence_do_not_disable_active_sen
 
 
 @pytest.mark.asyncio
+async def test_process_with_a_disable_file_starts_again(
+    repo: SQLAlchemyRepository, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A restart must not keep the notification service or the API down.
+
+    Given: A runtime file that disables Android and expects no earlier decision.
+    When: Both processes start, and start again with the unchanged file.
+    Then: Every start succeeds with Android disabled.
+    """
+    path = tmp_path / "push.json"
+    path.write_text(json.dumps({"enabled": False, "expected_configuration_revision": None}))
+    monkeypatch.setenv("SNAPPER_ANDROID_PUSH_CONFIG_FILE", str(path))
+    app = FastAPI()
+    for _ in range(2):
+        async with android_runtime_context(repo, str(path)) as runtime:
+            assert runtime.sender is None and runtime.available_configuration is None
+        async with android_runtime_lifespan(app, repo):
+            assert app.state.android_push_runtime.sender is None
+
+
+@pytest.mark.asyncio
 async def test_lifespan_always_resets_public_capability_and_closes_sender(
     repo: SQLAlchemyRepository,
     tmp_path: Path,
