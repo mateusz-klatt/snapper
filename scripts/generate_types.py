@@ -898,8 +898,61 @@ def generate_swift_struct(
     return lines
 
 
+def _generate_swift_user_role(values: list[str]) -> list[str]:
+    """Generate an open role value that preserves additive backend identities.
+
+    Args:
+        values: Known backend role strings in schema order.
+
+    Returns:
+        Swift code preserving unknown strings without recognizing new roles.
+    """
+    case_names = [
+        SWIFT_KEYWORD_RENAMES.get(case_name, case_name)
+        for value in values
+        for case_name in [to_camel_case(value.replace(":", "_"))]
+    ]
+    constants = [
+        f'    static let {case_name} = UserRole(rawValue: "{value}")'
+        for case_name, value in zip(case_names, values, strict=True)
+    ]
+    return [
+        "struct UserRole: RawRepresentable, Hashable, Codable, CaseIterable, Sendable {",
+        "    let rawValue: String",
+        "",
+        "    init(rawValue: String) {",
+        "        self.rawValue = rawValue",
+        "    }",
+        "",
+        *constants,
+        "",
+        "    static let allCases: [UserRole] = [",
+        *(f"        .{case_name}," for case_name in case_names),
+        "    ]",
+        "",
+        "    var isKnown: Bool {",
+        "        Self.allCases.contains(self)",
+        "    }",
+        "",
+        "    init(from decoder: Decoder) throws {",
+        "        let container = try decoder.singleValueContainer()",
+        "        rawValue = try container.decode(String.self)",
+        "    }",
+        "",
+        "    func encode(to encoder: Encoder) throws {",
+        "        var container = encoder.singleValueContainer()",
+        "        try container.encode(rawValue)",
+        "    }",
+        "}",
+    ]
+
+
 def generate_swift_enum(name: str, values: list[str]) -> list[str]:
-    """Generate Swift enum from JSON Schema enum.
+    """Generate a Swift enum or forward-compatible authenticated role value.
+
+    ``UserRole`` is an open string value so newly added backend roles do not
+    invalidate otherwise valid authentication responses. Recognition remains
+    explicit through its generated ``isKnown`` property.
 
     Both ``_`` and ``:`` are treated as word separators when deriving the Swift
     case identifier, because scope-style enum values such as ``read:market_data``
@@ -914,6 +967,8 @@ def generate_swift_enum(name: str, values: list[str]) -> list[str]:
     Returns:
         List of Swift code lines for the enum.
     """
+    if name == "UserRole":
+        return _generate_swift_user_role(values)
     lines: list[str] = []
     lines.append(f"enum {name}: String, Codable, Sendable {{")
     for value in values:
@@ -3021,14 +3076,14 @@ def _perm_name_to_swift_case(name: str) -> str:
 
 
 def _role_value_to_swift_case(value: str) -> str:
-    """Return the Swift enum case name for a role string value.
+    """Return the Swift value constant name for a role string value.
 
     Applies the same transformation pipeline used when ``UserRole`` is emitted
     in ``APITypes.swift``: snake_case values like ``"ai_delegate"`` become
     camelCase (``"aiDelegate"``), then ``SWIFT_KEYWORD_RENAMES`` maps reserved
     words (e.g. ``"operator"`` → ``"operatorRole"``). Without the snake→camel
-    step, the generated ``rolePermissions`` dictionary
-    reference enum cases that do not exist.
+    step, the generated ``rolePermissions`` dictionary would reference constants
+    that do not exist.
 
     Args:
         value: Raw role string value, e.g. ``"operator"`` or ``"ai_delegate"``.
