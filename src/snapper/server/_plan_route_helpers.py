@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from typing import Final
 from typing import cast
 from uuid import uuid7
 
@@ -24,7 +25,6 @@ from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.candle_price import candle_mark
-from snapper.core.candle_price import mark_is_stale
 from snapper.core.json_types import JsonObject
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ExecutionPlanStatusEnum
@@ -175,19 +175,39 @@ def resolve_average_price(
     return average_value
 
 
-def _fresh_position_mark(position: PositionRow | None) -> float | None:
-    """Return the position's fresh positive finite ``mark_price``, or ``None``."""
+_CURRENT_PRICE_MAX_AGE_SECONDS: Final[float] = 60.0
+
+
+def _is_recent_evidence(observed_at: datetime | None, now: datetime) -> bool:
+    """Return whether ``observed_at`` is an aware timestamp within the recency window."""
+    if observed_at is None or observed_at.utcoffset() is None:
+        return False
+    age_seconds = (now - observed_at).total_seconds()
+    return 0.0 <= age_seconds <= _CURRENT_PRICE_MAX_AGE_SECONDS
+
+
+def _fresh_position_mark(
+    position: PositionRow | None,
+    now: datetime,
+) -> tuple[float, datetime] | None:
+    """Return ``(mark_price, marked_at)`` when the position mark is recent and valid."""
     if position is None or position.get("mark_stale", False):
         return None
     mark = position.get("mark_price")
+    marked_at = position.get("marked_at")
     if isinstance(mark, bool) or not isinstance(mark, (int, float)):
         return None
+    if not isinstance(marked_at, datetime) or not _is_recent_evidence(marked_at, now):
+        return None
     value = float(mark)
-    return value if is_positive_finite(value) else None
+    return (value, marked_at) if is_positive_finite(value) else None
 
 
-def _fresh_candle_close(candle: object, now: datetime) -> float | None:
-    """Extract a fresh positive finite close price from a 1m candle projection."""
+def _fresh_candle_close(
+    candle: object,
+    now: datetime,
+) -> tuple[float, datetime] | None:
+    """Extract ``(close, evidence_at)`` from a recent active 1m candle projection."""
     if not isinstance(candle, Mapping):
         return None
     close = candle.get("close")
@@ -197,9 +217,9 @@ def _fresh_candle_close(candle: object, now: datetime) -> float | None:
     if not isinstance(open_at, datetime):
         return None
     parsed = candle_mark(float(close), open_at, now)
-    if parsed is None or mark_is_stale(parsed[1], now):
+    if parsed is None or not _is_recent_evidence(parsed[1], now):
         return None
-    return parsed[0]
+    return parsed
 
 
 async def resolve_current_price(
@@ -209,10 +229,13 @@ async def resolve_current_price(
     repo: Repository,
     now: datetime,
 ) -> float | None:
-    """Return a fresh current market price for ``cycle``, if available.
+    """Return a recent current market price for ``cycle``, if available.
 
-    Prefers the matched position's fresh ``mark_price`` and falls back to the
-    latest active 1m candle for ``cycle["instrument_public_id"]``.
+    Compares the matched position's recent ``mark_price`` (requiring an aware
+    ``marked_at`` within ``_CURRENT_PRICE_MAX_AGE_SECONDS``) against the latest
+    active 1m candle close within the same recency window and prefers whichever
+    evidence is newer. Database errors from the candle lookup are logged and
+    ignored so this convenience guard never prevents arming a stop.
 
     Args:
         positions: Open positions visible to the wallet at the route timestamp.
@@ -221,13 +244,28 @@ async def resolve_current_price(
         now: Route evaluation timestamp (UTC-aware).
 
     Returns:
-        A fresh positive finite market price, or ``None`` when unavailable.
+        A recent positive finite market price, or ``None`` when unavailable.
     """
-    mark = _fresh_position_mark(find_matching_position(positions, cycle))
-    if mark is not None:
-        return mark
-    candle = await repo.get_active_latest_1m_candle_price(cycle["instrument_public_id"])
-    return _fresh_candle_close(candle, now)
+    mark_candidate = _fresh_position_mark(find_matching_position(positions, cycle), now)
+    candle: object = None
+    try:
+        candle = await repo.get_active_latest_1m_candle_price(cycle["instrument_public_id"])
+    except Exception as exc:
+        logger.warning(
+            "Current-price 1m candle lookup failed for instrument {}: {}",
+            cycle["instrument_public_id"],
+            type(exc).__name__,
+        )
+    candle_candidate = _fresh_candle_close(candle, now)
+    if mark_candidate is not None and candle_candidate is not None:
+        return (
+            mark_candidate[0] if mark_candidate[1] >= candle_candidate[1] else candle_candidate[0]
+        )
+    if mark_candidate is not None:
+        return mark_candidate[0]
+    if candle_candidate is not None:
+        return candle_candidate[0]
+    return None
 
 
 def resolve_plan_position(

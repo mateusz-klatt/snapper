@@ -51,8 +51,6 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
-from sqlalchemy import or_
-from sqlalchemy import select
 
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
@@ -66,15 +64,11 @@ from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_notional import executable_live_quantity
 from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
-from snapper.auth.domain.roles import UserRole
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExchangeEnum
-from snapper.data.models import AiDelegate
-from snapper.data.models import User
-from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository_types import UserTradingCapsRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -229,45 +223,24 @@ class Guard:
     """Lot-sized live quantity to persist when admission owns rounding."""
 
 
-_AI_DELEGATE_ROLES: Final[tuple[str, ...]] = (
-    UserRole.AI_DELEGATE.value,
-    UserRole.AI_REVIEWER.value,
-    UserRole.AI_RESEARCHER.value,
-)
-_DELEGATE_CHECK_TIMEOUT_SECONDS: Final[float] = 2.0
+_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS: Final[float] = 2.0
 
 
-async def _is_ai_delegate_user(repository: Repository, user_public_id: str) -> bool:
-    """Return whether ``user_public_id`` identifies an AI or delegate account.
-
-    Matches active user rows by ``public_id`` or legacy ``username`` (without
-    filtering ``is_active``, so a deactivated delegate cannot gain an exemption
-    on an already-armed plan) and also checks the ``ai_delegates`` table.
+async def _creator_has_protective_close_exemption(
+    repository: Repository, user_public_id: str
+) -> bool:
+    """Return whether ``user_public_id`` currently holds owner-only cap-exemption authority.
 
     Args:
-        repository: Repository providing the database session.
+        repository: Repository providing the permission-derived role lookup.
         user_public_id: Creator UUID or legacy username recorded on the plan.
 
     Returns:
-        True when the creator is an AI or delegate account.
+        True only when the creator's active role grants ``HUMAN_OWNER_PERMISSIONS``
+        and has no ``ai_delegates`` registration.
     """
-    async with asyncio.timeout(_DELEGATE_CHECK_TIMEOUT_SECONDS):
-        async with repository.session() as session:
-            ai_user = await session.scalar(
-                select(User.id)
-                .where(
-                    or_(User.public_id == user_public_id, User.username == user_public_id),
-                    User.role.in_(_AI_DELEGATE_ROLES),
-                    where_current_revision(User.known_to),
-                )
-                .limit(1)
-            )
-            if ai_user is not None:
-                return True
-            delegate = await session.scalar(
-                select(AiDelegate.id).where(AiDelegate.user_public_id == user_public_id).limit(1)
-            )
-            return delegate is not None
+    async with asyncio.timeout(_CAP_EXEMPTION_CHECK_TIMEOUT_SECONDS):
+        return await repository.user_has_protective_close_cap_exemption(user_public_id)
 
 
 def _reduction_order(submission: TradeCommandSubmission, exchange: str) -> LiveHaltOrder:
@@ -630,11 +603,16 @@ class TradingCapsEnforcer:
         ):
             raise refusal
         try:
-            is_delegate = await _is_ai_delegate_user(self._repository, user_public_id)
+            exempt_creator = await _creator_has_protective_close_exemption(
+                self._repository, user_public_id
+            )
         except Exception as exc:
-            logger.error("Delegate role check failed for protective close: {}", type(exc).__name__)
+            logger.error(
+                "Creator cap-exemption check failed for protective close: {}",
+                type(exc).__name__,
+            )
             raise CapsViolationError(LIVE_CAP_REDUCTION_UNPROVEN) from exc
-        if is_delegate:
+        if not exempt_creator:
             raise refusal
         cap = LiveSubmitRefusalError(refusal.cap_type)
         try:

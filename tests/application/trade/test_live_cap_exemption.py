@@ -341,6 +341,24 @@ async def test_only_a_proven_stop_passes_the_limits_of_its_creator(
     """
     await seed_position(halt_repo, 1.0)
     await seed_cap_reduction_exemption(halt_repo, setting)
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        session.add(
+            User(
+                public_id="creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username="creator-admin",
+                email=None,
+                password_hash="not-used",
+                role=UserRole.ADMIN.value,
+                is_active=True,
+                created_at=now,
+            )
+        )
+        await session.commit()
     if sibling:
         await add_rows(halt_repo, halt_order("resting", quantity=sibling))
     pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
@@ -541,67 +559,77 @@ async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
 @pytest.mark.parametrize(
     "case",
     [
+        (UserRole.ADMIN.value, True, False, False, True),
+        (UserRole.ADMIN.value, True, True, False, True),
+        (UserRole.ADMIN.value, False, False, False, False),
+        (UserRole.ADMIN.value, True, False, True, False),
+        (UserRole.OPERATOR.value, True, False, False, False),
         (UserRole.AI_DELEGATE.value, True, False, False, False),
-        (UserRole.AI_DELEGATE.value, False, False, False, False),
         (UserRole.AI_DELEGATE.value, True, True, False, False),
-        (UserRole.OPERATOR.value, True, False, True, False),
-        (UserRole.OPERATOR.value, True, False, False, True),
+        (UserRole.AI_REVIEWER.value, True, False, False, False),
+        (None, False, False, False, False),
     ],
     ids=[
+        "active-admin-by-public-id",
+        "active-admin-by-username",
+        "inactive-admin",
+        "admin-with-delegate-row",
+        "human-operator-non-owner",
         "active-delegate",
-        "deactivated-delegate",
         "delegate-by-username",
-        "delegate-table-row",
-        "human-operator",
+        "ai-reviewer",
+        "unknown-creator",
     ],
 )
-async def test_ai_delegate_protective_close_never_bypasses_creator_limits(
+async def test_only_owner_permission_creator_receives_protective_close_exemption(
     halt_repo: SQLAlchemyRepository,
-    case: tuple[str, bool, bool, bool, bool],
+    case: tuple[str | None, bool, bool, bool, bool],
 ) -> None:
-    """AI delegates cannot use a protective stop to exceed their own user limits.
+    """Only an active creator whose role grants owner-only permissions gets the exemption.
 
     Given: A held unit, ``live_cap_reduction_exemption_enabled=true``, a creator
         with ``max_order_quantity_per_instrument=0.1``, and a User / AiDelegate
-        record describing either an AI delegate or a human operator.
+        record (or none for an unknown creator).
     When: A protective close of 1.0 unit is evaluated by ``TradingCapsEnforcer``.
-    Then: Only the human operator receives the reduction exemption; every AI
-        delegate variant keeps ``max_order_quantity_per_instrument`` with zero
-        exemption audit rows.
+    Then: Only an active owner-permission principal without an ``ai_delegates``
+        row receives the reduction exemption; AI roles, non-owner roles,
+        inactive users, delegate-table rows, and unknown creators keep
+        ``max_order_quantity_per_instrument`` with zero exemption audit rows.
     """
     role, is_active, use_username, add_delegate_row, exempted = case
     now = datetime.now(UTC)
     await seed_position(halt_repo, 1.0)
     await seed_cap_reduction_exemption(halt_repo, "true")
     user_pid = "00000000-0000-7000-8000-000000000901"
-    username = "delegate-user"
-    async with halt_repo.session() as session:
-        session.add(
-            User(
-                public_id=user_pid,
-                timestamp=now,
-                known_to=KNOWN_TO_MAX,
-                session_id="seed",
-                sequence_id=1,
-                username=username,
-                email=None,
-                password_hash="not-used",
-                role=role,
-                is_active=is_active,
-                created_at=now,
-            )
-        )
-        if add_delegate_row:
+    username = "creator-user"
+    if role is not None:
+        async with halt_repo.session() as session:
             session.add(
-                AiDelegate(
-                    public_id="00000000-0000-7000-8000-000000000902",
-                    user_public_id=user_pid,
-                    active_reviews_count=0,
+                User(
+                    public_id=user_pid,
+                    timestamp=now,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="seed",
+                    sequence_id=1,
+                    username=username,
+                    email=None,
+                    password_hash="not-used",
+                    role=role,
+                    is_active=is_active,
                     created_at=now,
-                    updated_at=now,
                 )
             )
-        await session.commit()
+            if add_delegate_row:
+                session.add(
+                    AiDelegate(
+                        public_id="00000000-0000-7000-8000-000000000902",
+                        user_public_id=user_pid,
+                        active_reviews_count=0,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+            await session.commit()
 
     order = replace(_CLOSE, user_public_id=username if use_username else user_pid)
     pricing = MagicMock(spec=USDConverter, to_usd=AsyncMock(return_value=Decimal("99.5")))
@@ -619,18 +647,18 @@ async def test_ai_delegate_protective_close_never_bypasses_creator_limits(
             return
         with pytest.raises(CapsViolationError) as caught:
             async with enforcer.guard(order):
-                pytest.fail("AI delegate protective close must not bypass user caps")
+                pytest.fail("Non-owner protective close must not bypass user caps")
     assert caught.value.cap_type == "max_order_quantity_per_instrument"
     assert await _audits(halt_repo) == []
 
 
-async def test_delegate_role_lookup_failure_stays_retryable_without_exempting(
+async def test_creator_exemption_lookup_failure_stays_retryable_without_exempting(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """An unreadable delegate check fails closed as retryable without writing an audit.
+    """An unreadable exemption check fails closed as retryable without writing an audit.
 
-    Given: A live protective close refused by user limits when the session for
-        checking whether the creator is an AI delegate raises ``OSError``.
+    Given: A live protective close refused by user limits when checking the
+        creator's cap-exemption authority raises ``OSError``.
     When: ``TradingCapsEnforcer.guard`` evaluates the protective close.
     Then: Admission raises ``live_cap_reduction_unproven`` (retryable) with zero
         exemption audits written.
@@ -640,12 +668,16 @@ async def test_delegate_role_lookup_failure_stays_retryable_without_exempting(
     limits = {"max_order_quantity_per_instrument": 0.1, "max_open_orders": None}
     with (
         patch.object(halt_repo, "get_user_trading_caps", AsyncMock(return_value=limits)),
-        patch.object(caps_enforcer, "_is_ai_delegate_user", AsyncMock(side_effect=OSError("down"))),
+        patch.object(
+            halt_repo,
+            "user_has_protective_close_cap_exemption",
+            AsyncMock(side_effect=OSError("down")),
+        ),
         patch.object(caps_enforcer, "require_live_submit_caps"),
         patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()),
         pytest.raises(CapsViolationError) as caught,
     ):
         async with enforcer.guard(_CLOSE):
-            pytest.fail("Unreadable delegate role check must not grant an exemption")
+            pytest.fail("Unreadable creator exemption check must not grant an exemption")
     assert caught.value.cap_type == LIVE_CAP_REDUCTION_UNPROVEN
     assert await _audits(halt_repo) == []

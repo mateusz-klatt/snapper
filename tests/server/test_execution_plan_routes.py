@@ -24,6 +24,7 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server._plan_route_helpers import _fresh_candle_close
 from snapper.server._plan_route_helpers import _fresh_position_mark
+from snapper.server._plan_route_helpers import _is_recent_evidence
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.dependencies import get_caps_enforcer_dependency
@@ -1408,6 +1409,11 @@ class TestCreateBracketCurrentPriceValidation:
                     "quantity": quantity,
                     "average_price": 50000.0,
                     "mark_price": mark_price,
+                    "marked_at": (
+                        datetime.now(UTC) - timedelta(seconds=10)
+                        if mark_price is not None
+                        else None
+                    ),
                     "mark_stale": False,
                     "position_cycle_public_id": "cycle-1",
                 }
@@ -1493,19 +1499,153 @@ class TestCreateBracketCurrentPriceValidation:
         )
         client_stale.close()
 
-    def test_current_price_helpers_reject_missing_invalid_and_non_mapping_values(self) -> None:
-        """Current-price helpers reject missing, boolean, non-positive, and malformed inputs.
+    def test_create_bracket_requires_recent_marked_at_and_prefers_newer_evidence(self) -> None:
+        """Ignore unknown-age or stale marks and prefer the newer of mark and candle.
 
-        Given: Missing/stale/boolean/non-positive position marks and malformed
-            1m candle projections.
-        When: ``_fresh_position_mark`` and ``_fresh_candle_close`` parse them.
-        Then: Each invalid input yields ``None`` rather than a misleading price.
+        Given: A long position with entry 50000 and combinations of unknown-age
+            marks (``marked_at=None``), stale marks (>60s), and fresh marks paired
+            with newer or older 1m candles.
+        When: Creating a bracket with ``sl_price=49000``.
+        Then: Unknown-age or >60s marks never refuse the stop; when both mark and
+            candle are within 60s, the newer timestamp governs.
         """
         now = datetime.now(UTC)
-        assert _fresh_position_mark(None) is None
-        assert _fresh_position_mark(cast(Any, {"mark_price": True, "mark_stale": False})) is None
-        assert _fresh_position_mark(cast(Any, {"mark_price": 0.0, "mark_stale": False})) is None
+
+        unknown_age_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        unknown_age_repo.get_positions.return_value[0]["marked_at"] = None
+        client_unknown = _create_client(unknown_age_repo)
+        assert (
+            client_unknown.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_unknown.close()
+
+        aged_mark_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        aged_mark_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=90)
+        client_aged = _create_client(aged_mark_repo)
+        assert (
+            client_aged.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_aged.close()
+
+        newer_candle_repo = self._setup_repo(
+            mark_price=48000.0,
+            candle={"close": 50000.0, "open_at": now - timedelta(seconds=20)},
+        )
+        newer_candle_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=45)
+        client_newer_candle = _create_client(newer_candle_repo)
+        assert (
+            client_newer_candle.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_newer_candle.close()
+
+        newer_mark_repo = self._setup_repo(
+            mark_price=48000.0,
+            candle={"close": 50000.0, "open_at": now - timedelta(seconds=100)},
+        )
+        newer_mark_repo.get_positions.return_value[0]["marked_at"] = now - timedelta(seconds=5)
+        client_newer_mark = _create_client(newer_mark_repo)
+        assert (
+            client_newer_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 422
+        )
+        client_newer_mark.close()
+
+    def test_create_bracket_ignores_candle_lookup_db_error(self) -> None:
+        """Database errors in the 1m candle lookup never break stop creation.
+
+        Given: A repo whose ``get_active_latest_1m_candle_price`` raises
+            ``RuntimeError``.
+        When: Creating a bracket with no fresh mark (and separately with a fresh
+            breached mark).
+        Then: With no fresh mark the stop is armed (200); with a fresh breached
+            mark the mark still refuses the already-triggered stop (422).
+        """
+        no_mark_repo = self._setup_repo(mark_price=None, candle=None)
+        no_mark_repo.get_active_latest_1m_candle_price = AsyncMock(
+            side_effect=RuntimeError("db down")
+        )
+        client_no_mark = _create_client(no_mark_repo)
+        assert (
+            client_no_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 200
+        )
+        client_no_mark.close()
+
+        mark_repo = self._setup_repo(mark_price=48000.0, candle=None)
+        mark_repo.get_active_latest_1m_candle_price = AsyncMock(side_effect=RuntimeError("db down"))
+        client_mark = _create_client(mark_repo)
+        assert (
+            client_mark.post(
+                "/api/execution-plans",
+                json=_create_bracket_body(sl_price=49000.0, tp_price=None),
+            ).status_code
+            == 422
+        )
+        client_mark.close()
+
+    def test_current_price_helpers_reject_missing_invalid_and_non_mapping_values(self) -> None:
+        """Current-price helpers reject missing, unknown-age, naive, stale, and invalid inputs.
+
+        Given: Missing/stale/boolean/non-positive/unknown-age position marks and
+            malformed or stale 1m candle projections.
+        When: ``_is_recent_evidence``, ``_fresh_position_mark``, and
+            ``_fresh_candle_close`` parse them.
+        Then: Each invalid or stale input yields ``False`` or ``None``.
+        """
+        now = datetime.now(UTC)
+        assert not _is_recent_evidence(None, now)
+        assert not _is_recent_evidence(datetime(2026, 12, 25, 0, 0, 0), now)
+        assert not _is_recent_evidence(now + timedelta(seconds=5), now)
+        assert not _is_recent_evidence(now - timedelta(seconds=61), now)
+        assert _is_recent_evidence(now - timedelta(seconds=30), now)
+        assert _fresh_position_mark(None, now) is None
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": True, "marked_at": now, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": 0.0, "marked_at": now, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
+        assert (
+            _fresh_position_mark(
+                cast(Any, {"mark_price": 100.0, "marked_at": None, "mark_stale": False}),
+                now,
+            )
+            is None
+        )
         assert _fresh_candle_close(None, now) is None
         assert _fresh_candle_close({"close": True, "open_at": now}, now) is None
         assert _fresh_candle_close({"close": 100.0, "open_at": "bad"}, now) is None
         assert _fresh_candle_close({"close": -1.0, "open_at": now}, now) is None
+        assert (
+            _fresh_candle_close(
+                {"close": 100.0, "open_at": now - timedelta(seconds=150)},
+                now,
+            )
+            is None
+        )

@@ -225,6 +225,7 @@ from snapper.application.portfolio.reconciliation_invariants import (
 from snapper.application.portfolio.spot_anchor_ownership import build_owned_order_population
 from snapper.application.portfolio.spot_anchor_ownership import is_venue_order_id
 from snapper.application.trade.command_request import parse_shard_key
+from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
@@ -712,6 +713,13 @@ _AI_REVIEW_DECISION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
         role.value
         for role, permissions in ROLE_PERMISSIONS.items()
         if Permission.SUBMIT_AI_REVIEW_DECISION in permissions
+    )
+)
+_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
+    sorted(
+        role.value
+        for role, permissions in ROLE_PERMISSIONS.items()
+        if permissions >= HUMAN_OWNER_PERMISSIONS
     )
 )
 _HUMAN_DESK_MEMBER_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
@@ -11125,6 +11133,23 @@ class Repository(ABC):
             with ``is_active`` TRUE only, so deactivated users never
             receive fan-out alert rows. Empty list when no active user
             holds a role granting the permission.
+        """
+        ...
+
+    @abstractmethod
+    async def user_has_protective_close_cap_exemption(self, user_public_id: str) -> bool:
+        """Return whether ``user_public_id`` holds owner-only cap-exemption authority.
+
+        Derives eligible roles from ``ROLE_PERMISSIONS`` and
+        ``HUMAN_OWNER_PERMISSIONS`` so no AI, delegate, service, or unknown
+        creator can bypass user limits via a protective close.
+
+        Args:
+            user_public_id: Creator public id or legacy username recorded on the plan.
+
+        Returns:
+            True only when the creator's current active user revision holds
+            ``HUMAN_OWNER_PERMISSIONS`` and has no ``ai_delegates`` row.
         """
         ...
 
@@ -43922,6 +43947,42 @@ class SQLAlchemyRepository(Repository):
                 .order_by(User.timestamp.desc())
             )
             return list(result.scalars().all())
+
+    async def user_has_protective_close_cap_exemption(self, user_public_id: str) -> bool:
+        """Return whether ``user_public_id`` holds owner-only cap-exemption authority.
+
+        Matches the current active user revision by ``public_id`` or legacy
+        ``username``, requires every permission in ``HUMAN_OWNER_PERMISSIONS``
+        via ``_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES``, and excludes any
+        principal registered in ``ai_delegates``. Unknown creators return False.
+
+        Args:
+            user_public_id: Creator public id or legacy username recorded on the plan.
+
+        Returns:
+            True only when the creator holds owner-only cap-exemption authority.
+        """
+        async with self.session() as s:
+            delegate_exists = exists(
+                select(AiDelegate.id).where(
+                    or_(
+                        AiDelegate.user_public_id == User.public_id,
+                        AiDelegate.user_public_id == user_public_id,
+                    )
+                )
+            )
+            eligible = await s.scalar(
+                select(User.id)
+                .where(
+                    or_(User.public_id == user_public_id, User.username == user_public_id),
+                    User.role.in_(_PROTECTIVE_CLOSE_CAP_EXEMPTION_ROLE_VALUES),
+                    User.known_to == KNOWN_TO_MAX,
+                    User.is_active.is_(True),
+                    ~delegate_exists,
+                )
+                .limit(1)
+            )
+            return eligible is not None
 
     async def insert_alert_delivery(self, row: AlertDeliveryInsertRow) -> str:
         """Insert a new SCD2 active version of an alert_delivery row.
