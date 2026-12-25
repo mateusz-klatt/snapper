@@ -1488,13 +1488,15 @@ signal is stored, or two hours after the last write that took too long. If the
 strategy reports a problem of its own or a missing candle at the same time, the
 heartbeat has the code of that one and the reason names both.
 
-`late_candle_entry_skipped` means a live strategy skipped a new non-flat target
-because the live candle arrived more than five minutes after its window closed
-(or past `params["max_live_entry_candle_age_seconds"]`). Flat closing targets
-always go through, and paper or replay runs never skip entries. The code holds
-for four published warning heartbeats (or at most five minutes) so the
-three-heartbeat `critical_system_error` gate pages operators with the skipped
-instrument and candle age and then closes cleanly.
+When a live strategy blocks an opening or position-increasing signal on a live
+candle that closed past `LIVE_ENTRY_CANDLE_MAX_AGE` (five minutes by default,
+or `params["max_live_entry_candle_age_seconds"]`) — or whose close age cannot be
+verified — it publishes `late_candle_entry_skipped` directly on
+`bus.strategy_late_candle_entry` instead of sharing the single heartbeat
+degradation slot or its one-hour reopen floor. Closes and proven reductions go
+through, opposite-side flips flatten to close the old position, repeated
+standing targets stay silent, and each distinct late candle window alerts
+wallet owners and `read:system_status` observers immediately.
 
 `exit_unsettled`, `no_fresh_price`, `position_unguarded` and
 `unowned_position` mean a live position may have no working stop or exit. Those alerts are safety-critical and are

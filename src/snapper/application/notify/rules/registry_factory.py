@@ -7,6 +7,7 @@ dependency (every rule module imports ``AlertRule`` from ``base``).
 
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
+from snapper.application.notify.rules.late_candle_entry_skipped import LateCandleEntrySkippedRule
 from snapper.application.notify.rules.margin_warning import MarginWarningRule
 from snapper.application.notify.rules.order_fill_full import OrderFillFullRule
 from snapper.application.notify.rules.order_rejected import OrderRejectedRule
@@ -45,4 +46,5 @@ def load_default_registry() -> RuleRegistry:
     registry.register(PortfolioDriftRule())
     registry.register(CriticalSystemErrorRule())
     registry.register(StrategyCloseRefusedRule())
+    registry.register(LateCandleEntrySkippedRule())
     return registry

@@ -1,4 +1,4 @@
-"""Tests for the live-mode late-candle entry guard and alert reporting."""
+"""Tests for the live-mode late-candle entry guard and direct alert rule."""
 
 from datetime import UTC
 from datetime import datetime
@@ -8,38 +8,40 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
+from snapper.application.notify.rules import late_candle_entry_skipped as rule_module
+from snapper.application.notify.rules.late_candle_entry_skipped import (
+    LATE_CANDLE_ENTRY_SKIPPED_TOPIC,
+)
+from snapper.application.notify.rules.late_candle_entry_skipped import LateCandleEntrySkippedPage
+from snapper.application.notify.rules.late_candle_entry_skipped import LateCandleEntrySkippedRule
 from snapper.application.services.signals.service import signal_service
-from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
-from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
-from snapper.core.degraded_codes import DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
-from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FrameOrigin
-from snapper.core.types import HealthStatusEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import PairedExecutionPolicyEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.repository import Repository
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import CandleData
-from snapper.messaging.schemas.data import HeartbeatData
 from snapper.strategies import base as base_module
-from snapper.strategies import late_candles
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.heartbeat_consult_live import ENTRY_BAR_MAX_AGE
 from snapper.strategies.heartbeat_consult_live import HeartbeatConsultLive
+from snapper.strategies.heartbeat_consult_live import WalletInventory
 from snapper.strategies.late_candles import DEFAULT_LIVE_ENTRY_CANDLE_MAX_AGE
-from snapper.strategies.late_candles import LATE_ENTRY_REPORT_SECONDS
+from snapper.strategies.late_candles import LateCandleContext
 from snapper.strategies.late_candles import LateCandleEntryGuard
 from snapper.strategies.late_candles import candle_close_age
+from snapper.strategies.late_candles import format_late_entry_reason
 from snapper.strategies.late_candles import resolve_live_entry_candle_max_age
+from snapper.strategies.late_candles import signed_signal_target
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
 from snapper.strategies.models import StrategySignalResult
 
 
 class _ScriptedLiveStrategy(BaseStrategy):
-    """Test strategy returning scripted signals and optional target re-assertion."""
+    """Test strategy returning scripted signals with optional callback delay."""
 
     PAIRED_EXECUTION_POLICY = PairedExecutionPolicyEnum.SIMULTANEOUS
 
@@ -49,31 +51,23 @@ class _ScriptedLiveStrategy(BaseStrategy):
         results: list[StrategySignalResult],
         *,
         reassert: bool = False,
-        own_degraded: tuple[str, str] | None = None,
+        on_candle_hook: MagicMock | None = None,
     ) -> None:
-        """Bind scripted callback results and optional health flags."""
+        """Bind scripted callback results and optional re-assertion flag."""
         super().__init__(config)
         self._results = list(results)
         self._reassert = reassert
-        self._own_degraded = own_degraded
+        self._on_candle_hook = on_candle_hook
 
     def reasserts_targets(self) -> bool:
         """Return whether bar-driven target re-assertion is enabled."""
         return self._reassert
 
-    @property
-    def degraded_reason(self) -> str | None:
-        """Return an optional higher-priority strategy degradation reason."""
-        return self._own_degraded[1] if self._own_degraded is not None else None
-
-    @property
-    def degraded_code(self) -> str | None:
-        """Return an optional higher-priority strategy degradation code."""
-        return self._own_degraded[0] if self._own_degraded is not None else None
-
     async def on_candle(self, instrument: str, candle: CandleData) -> StrategySignalResult:
-        """Pop the next scripted signal result."""
+        """Run optional hook and pop the next scripted signal result."""
         del instrument, candle
+        if self._on_candle_hook is not None:
+            self._on_candle_hook()
         return self._results.pop(0) if self._results else None
 
     async def reset(self) -> None:
@@ -87,6 +81,7 @@ def _config(
     inputs: list[str] | None = None,
     outputs: list[str] | None = None,
     params: dict[str, object] | None = None,
+    wallet_public_id: str = "",
 ) -> StrategyConfig:
     """Build a strategy config for live or paper late-candle tests."""
     return StrategyConfig(
@@ -95,7 +90,8 @@ def _config(
         inputs=inputs or ["market.kraken.BTC-USD.candles.1m"],
         outputs=outputs or ["BTC-USD"],
         exchange=exchange,
-        max_order_base_qty=1.0,
+        wallet_public_id=wallet_public_id,
+        max_order_base_qty=5.0,
         order_base_qty=0.1,
         params=params or {},
     )
@@ -129,13 +125,17 @@ def _candle(
     )
 
 
-def _entry(instrument: str = "BTC-USD", side: TradeSideEnum = TradeSideEnum.BUY) -> StrategySignal:
-    """Build a non-flat opening target signal."""
+def _signal(
+    instrument: str = "BTC-USD",
+    side: TradeSideEnum = TradeSideEnum.BUY,
+    strength: float = 0.5,
+) -> StrategySignal:
+    """Build a target signal with custom side and strength."""
     return StrategySignal(
         instrument=instrument,
         side=side,
-        strength=0.5,
-        reason="open target",
+        strength=strength,
+        reason="target",
         price=100.0,
     )
 
@@ -151,6 +151,20 @@ def _flat(instrument: str = "BTC-USD") -> StrategySignal:
     )
 
 
+def _attach_bus_capture(
+    strategy: BaseStrategy,
+) -> list[tuple[str, LateCandleEntrySkippedPage]]:
+    """Attach a mock MessagePublisher capturing published skipped-entry notices."""
+    captured: list[tuple[str, LateCandleEntrySkippedPage]] = []
+
+    async def _send(topic: str, message: object, **_kwargs: object) -> None:
+        if isinstance(message, LateCandleEntrySkippedPage):
+            captured.append((topic, message))
+
+    strategy.msg_publisher = MagicMock(send=_send, tracker=SequenceTracker())
+    return captured
+
+
 @pytest.fixture(autouse=True)
 def _stub_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stub signal persistence so live emits succeed synchronously in unit tests."""
@@ -162,14 +176,14 @@ def _stub_signal_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestConfigAndAgeHelpers:
-    """Parameter parsing and candle window-close age helpers."""
+    """Parameter parsing, signed target helpers, and candle window-close age."""
 
-    def test_resolve_max_age_defaults_and_custom_values(self) -> None:
-        """Default and configured positive numbers resolve to timedeltas.
+    def test_resolve_max_age_and_signed_target_and_reason_formatting(self) -> None:
+        """Parameter resolution, signed target conversion, and reason formatting handle all shapes.
 
-        Given: None, empty params, or a positive int/float override,
-        When: resolve_live_entry_candle_max_age is called,
-        Then: The matching timedelta is returned.
+        Given: Default/custom max-age options, BUY/SELL/flat signals, and known/unverified ages,
+        When: The helper functions evaluate them,
+        Then: Exact timedeltas, signed target floats, and human-readable strings are returned.
         """
         assert resolve_live_entry_candle_max_age(None) == DEFAULT_LIVE_ENTRY_CANDLE_MAX_AGE
         assert resolve_live_entry_candle_max_age({}) == timedelta(minutes=5)
@@ -180,12 +194,35 @@ class TestConfigAndAgeHelpers:
             {"max_live_entry_candle_age_seconds": 45.5}
         ) == timedelta(seconds=45.5)
 
+        assert signed_signal_target(_flat()) == 0.0
+        assert signed_signal_target(_signal(side=TradeSideEnum.BUY, strength=2.0)) == 2.0
+        assert signed_signal_target(_signal(side=TradeSideEnum.SELL, strength=1.5)) == -1.5
+
+        bar = _candle(datetime(2026, 12, 25, 12, 0, tzinfo=UTC))
+        assert "unverified close age" in format_late_entry_reason(
+            bar, None, timedelta(minutes=5), ()
+        )
+        assert "closed 540 s ago" in format_late_entry_reason(
+            bar, timedelta(seconds=540), timedelta(minutes=5), ("BTC-USD",)
+        )
+
+        guard = LateCandleEntryGuard("test", timedelta(minutes=5))
+        fresh_ctx = LateCandleContext(
+            candle=bar,
+            now=datetime(2026, 12, 25, 12, 2, tzinfo=UTC),
+            is_live_mode=True,
+            present_positions={},
+            standing_targets={},
+        )
+        assert guard.evaluate([], fresh_ctx).skipped_instruments == ()
+        assert len(guard.evaluate([_signal()], fresh_ctx).signals) == 1
+
     @pytest.mark.parametrize("bad_value", [True, False, 0, -10, float("nan"), float("inf"), "180"])
     def test_resolve_max_age_rejects_invalid_values(self, bad_value: object) -> None:
         """Invalid max-age overrides fail closed with ValueError.
 
         Given: A non-numeric, boolean, non-positive, or non-finite parameter value,
-        When: A strategy or resolver parses the parameter,
+        When: A strategy parses the parameter,
         Then: ValueError is raised.
         """
         with pytest.raises(
@@ -196,7 +233,7 @@ class TestConfigAndAgeHelpers:
             )
 
     def test_candle_close_age_handles_supported_unknown_and_naive_bars(self) -> None:
-        """Close age measures time past open_at + timeframe width and ignores invalid bars.
+        """Close age measures time past open_at + timeframe width and flags invalid bars as None.
 
         Given: A valid 5m UTC bar, an unknown timeframe bar, and a naive open_at bar,
         When: candle_close_age is evaluated at a known UTC instant,
@@ -214,74 +251,280 @@ class TestConfigAndAgeHelpers:
 
 
 class TestLiveLateCandleGuard:
-    """Live entries are skipped on late candles while exits, paper, and replay proceed."""
+    """Flips flatten, reductions pass, repeats stay silent, and entries block on late bars."""
 
     @pytest.mark.asyncio
-    async def test_live_entry_skipped_on_late_candle_with_log_and_no_standing_target(
+    async def test_live_entry_from_flat_skipped_with_log_and_bus_notice(
         self, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """A live non-flat entry on a late candle is suppressed and logged.
+        """A live entry from flat on a late candle is dropped, logged, and published to notify.
 
-        Given: A live Kraken strategy receiving a 1m candle that closed 361 s ago,
+        Given: A live Kraken strategy receiving a 1m candle that closed over 5 minutes ago,
         When: _handle_candle_data runs on_candle returning a BUY entry,
-        Then: The returned signal list is empty, _target stays empty, a warning is logged,
-            and the guard exposes an active degradation reason.
+        Then: No signal is returned, a warning is logged, and one LateCandleEntrySkippedPage
+            is published on bus.strategy_late_candle_entry.
         """
         now = datetime.now(UTC)
         late_open = now - timedelta(minutes=7, seconds=1)
-        strategy = _ScriptedLiveStrategy(_config(), [_entry()])
+        strategy = _ScriptedLiveStrategy(_config(), [_signal()])
+        notices = _attach_bus_capture(strategy)
 
         signals = await strategy._handle_candle_data("BTC-USD", _candle(late_open).to_json())
 
         assert signals == []
         assert strategy._target == {}
         assert "skipped live entry for BTC-USD on BTC-USD 1m bar" in caplog.text
-        assert strategy._late_candles.active_reason is not None
+        assert len(notices) == 1
+        assert notices[0][0] == LATE_CANDLE_ENTRY_SKIPPED_TOPIC
+        assert notices[0][1].instruments == ("BTC-USD",)
+        assert notices[0][1].age_seconds is not None
 
     @pytest.mark.asyncio
-    async def test_live_flat_close_always_goes_through_on_late_candle(
-        self, caplog: pytest.LogCaptureFixture
+    async def test_known_positions_allow_reductions_flatten_flips_ignore_repeats_and_block_increases(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A live flat exit on a late candle passes through without warning or alert.
+        """With known wallet positions, reductions pass, flips flatten, repeats stay silent, increases block.
 
-        Given: A live Kraken strategy receiving a 1m candle that closed 10 minutes ago,
-        When: _handle_candle_data runs on_candle returning a flat (strength=0.0) close,
-        Then: The flat signal is returned unchanged and no late-entry degradation is recorded.
+        Given: A wallet holding +2.0 BTC-USD (and later -2.0 BTC-USD),
+        When: Late live candles produce reduction (+1.0), repeat (+2.0), increase (+3.0),
+            flip (-1.0), short reduction (-1.0), short repeat (-2.0), short increase (-3.0),
+            and short->long flip (+1.0),
+        Then: Reductions pass unchanged without alerts, repeats drop without alerts, increases
+            drop with alerts, and flips emit flat (0.0) closes while alerting the blocked entry.
         """
-        now = datetime.now(UTC)
-        late_open = now - timedelta(minutes=11)
-        strategy = _ScriptedLiveStrategy(_config(), [_flat()])
+        current_qty = 2.0
+        fake_repo = MagicMock()
+        fake_repo.get_positions = AsyncMock(
+            side_effect=lambda *_a, **_kw: [
+                {"exchange": "kraken", "instrument": "BTC-USD", "quantity": current_qty},
+                {"exchange": "kraken", "instrument": "OTHER-USD", "quantity": 9.0},
+            ]
+        )
+        monkeypatch.setattr(base_module, "get_repository", lambda _url: fake_repo)
 
-        signals = await strategy._handle_candle_data("BTC-USD", _candle(late_open).to_json())
+        wallet_id = "01975a8b-3c7d-7000-8000-000000000001"
+        strategy = _ScriptedLiveStrategy(
+            _config(wallet_public_id=wallet_id),
+            [
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.BUY, strength=2.0),
+                _signal(side=TradeSideEnum.BUY, strength=3.0),
+                _signal(side=TradeSideEnum.SELL, strength=1.0),
+                _signal(side=TradeSideEnum.SELL, strength=1.0),
+                _signal(side=TradeSideEnum.SELL, strength=2.0),
+                _signal(side=TradeSideEnum.SELL, strength=3.0),
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+            ],
+        )
+        notices = _attach_bus_capture(strategy)
+        late_open = datetime.now(UTC) - timedelta(minutes=8)
 
-        assert len(signals) == 1
-        assert signals[0].strength == 0.0
-        assert strategy._late_candles.active_reason is None
-        assert "skipped live entry" not in caplog.text
+        reduced = await strategy._handle_candle_data("BTC-USD", _candle(late_open, seq=1).to_json())
+        assert len(reduced) == 1 and reduced[0].strength == 1.0
+        assert len(notices) == 0
+
+        repeated = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=2).to_json()
+        )
+        assert repeated == []
+        assert len(notices) == 0
+
+        increased = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=3).to_json()
+        )
+        assert increased == []
+        assert len(notices) == 1
+
+        flipped_to_short = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=4).to_json()
+        )
+        assert len(flipped_to_short) == 1
+        assert flipped_to_short[0].strength == 0.0
+        assert "late-candle flip flattened" in flipped_to_short[0].reason
+        assert len(notices) == 2
+
+        current_qty = -2.0
+        short_reduced = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=5).to_json()
+        )
+        assert len(short_reduced) == 1 and short_reduced[0].side == TradeSideEnum.SELL
+        assert short_reduced[0].strength == 1.0
+        assert len(notices) == 2
+
+        short_repeated = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=6).to_json()
+        )
+        assert short_repeated == []
+        assert len(notices) == 2
+
+        short_increased = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=7).to_json()
+        )
+        assert short_increased == []
+        assert len(notices) == 3
+
+        flipped_to_long = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=8).to_json()
+        )
+        assert len(flipped_to_long) == 1 and flipped_to_long[0].strength == 0.0
+        assert len(notices) == 4
+
+        current_qty = 0.0
+        from_flat = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=9).to_json()
+        )
+        assert from_flat == []
+        assert len(notices) == 5
 
     @pytest.mark.asyncio
-    async def test_mixed_group_keeps_flat_close_and_drops_new_entry_on_late_candle(
-        self, monkeypatch: pytest.MonkeyPatch
+    async def test_unknown_position_flattens_against_standing_target_and_ignores_standing_repeat(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """In a multi-leg group on a late live candle, flat closes emit while entries drop.
+        """When DB positions fail, opposite signals flatten to 0.0 and standing repeats stay silent.
 
-        Given: A two-instrument live strategy returning [flat BTC-USD, buy ETH-USD] on a late bar,
-        When: _handle_candle_data filters the normalized group,
-        Then: Only the flat BTC-USD close remains and the skipped ETH-USD entry is recorded.
+        Given: A strategy whose wallet position read fails, after establishing a BUY 1.0 target,
+        When: Late bars emit a repeated BUY 1.0 and then an opposite SELL 1.0,
+        Then: The repeat emits nothing and no alert, while the opposite SELL flattens to 0.0
+            so any open position closes and alerts the skipped short entry.
+        """
+        fake_repo = MagicMock()
+        fake_repo.get_positions = AsyncMock(side_effect=RuntimeError("db offline"))
+        monkeypatch.setattr(base_module, "get_repository", lambda _url: fake_repo)
+
+        now = datetime.now(UTC)
+        strategy = _ScriptedLiveStrategy(
+            _config(wallet_public_id="01975a8b-3c7d-7000-8000-000000000001"),
+            [
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.SELL, strength=1.0),
+            ],
+        )
+        notices = _attach_bus_capture(strategy)
+
+        opened = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(seconds=70), seq=1).to_json()
+        )
+        await strategy._emit_signal_group(opened)
+        assert len(opened) == 1 and strategy._target["BTC-USD"].strength == 1.0
+
+        repeated = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=8), seq=2).to_json()
+        )
+        assert repeated == []
+        assert len(notices) == 0
+
+        flipped = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=9), seq=3).to_json()
+        )
+        await strategy._emit_signal_group(flipped)
+        assert len(flipped) == 1
+        assert flipped[0].strength == 0.0
+        assert strategy._target["BTC-USD"].strength == 0.0
+        assert len(notices) == 1
+
+    @pytest.mark.asyncio
+    async def test_arrival_time_before_slow_callback_and_unknown_timeframe_fail_closed(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Arrival time is captured before on_candle, and unknown timeframes fail closed on live bars.
+
+        Given: An on-time live candle whose on_candle callback takes 10 virtual minutes, followed
+            by a live candle with an unrecognized '2m' timeframe,
+        When: _handle_candle_data evaluates both bars,
+        Then: The on-time bar's entry is admitted despite the slow callback, whereas the '2m'
+            live bar fails closed and publishes an unverified-age skipped-entry notice.
+        """
+        base_clock = datetime(2026, 12, 25, 12, 2, 0, tzinfo=UTC)
+        current_now = base_clock
+
+        class _FakeDatetime:
+            @staticmethod
+            def now(tz: object = None) -> datetime:
+                del tz
+                return current_now
+
+        def _advance_during_callback() -> None:
+            nonlocal current_now
+            current_now = base_clock + timedelta(minutes=10)
+
+        monkeypatch.setattr(base_module, "datetime", _FakeDatetime)
+        strategy = _ScriptedLiveStrategy(
+            _config(),
+            [_signal(), _signal(), None],
+            on_candle_hook=MagicMock(side_effect=_advance_during_callback),
+        )
+        notices = _attach_bus_capture(strategy)
+
+        on_time_bar = _candle(datetime(2026, 12, 25, 12, 0, 0, tzinfo=UTC), seq=1)
+        admitted = await strategy._handle_candle_data("BTC-USD", on_time_bar.to_json())
+        assert len(admitted) == 1
+        assert len(notices) == 0
+
+        unknown_tf_bar = _candle(
+            datetime(2026, 12, 25, 12, 11, 0, tzinfo=UTC), timeframe="2m", seq=2
+        )
+        blocked = await strategy._handle_candle_data("BTC-USD", unknown_tf_bar.to_json())
+        assert blocked == []
+        assert len(notices) == 1
+        assert notices[0][1].age_seconds is None
+
+        idle = await strategy._handle_candle_data("BTC-USD", unknown_tf_bar.to_json())
+        assert idle == []
+        assert len(notices) == 1
+
+    @pytest.mark.asyncio
+    async def test_multi_leg_partial_skip_holds_non_flat_partner_leg_and_keeps_flat_closes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A paired rebalance where one leg increases drops the non-flat partner leg; flat closes stay.
+
+        Given: A two-leg live strategy holding +2.0 BTC-USD and -1.0 ETH-USD,
+        When: A late bar requests [+1.0 BTC-USD (reduction), -2.0 ETH-USD (increase)] and next
+            [flat BTC-USD, +1.0 ETH-USD (flip)],
+        Then: The first bar drops both non-flat legs so the pair is not unhedged, and the second
+            bar emits both flat closes [flat BTC-USD, flat ETH-USD].
         """
         monkeypatch.setattr(base_module._bootstrap_settings, "paired_execution_guard_enabled", True)
-        now = datetime.now(UTC)
-        late_open = now - timedelta(minutes=8)
-        cfg = _config(outputs=["BTC-USD", "ETH-USD"])
-        strategy = _ScriptedLiveStrategy(cfg, [[_flat("BTC-USD"), _entry("ETH-USD")]])
+        fake_repo = MagicMock()
+        fake_repo.get_positions = AsyncMock(
+            return_value=[
+                {"exchange": "kraken", "instrument": "BTC-USD", "quantity": 2.0},
+                {"exchange": "kraken", "instrument": "ETH-USD", "quantity": -1.0},
+            ]
+        )
+        monkeypatch.setattr(base_module, "get_repository", lambda _url: fake_repo)
 
-        signals = await strategy._handle_candle_data("BTC-USD", _candle(late_open).to_json())
+        cfg = _config(
+            outputs=["BTC-USD", "ETH-USD"],
+            wallet_public_id="01975a8b-3c7d-7000-8000-000000000001",
+        )
+        strategy = _ScriptedLiveStrategy(
+            cfg,
+            [
+                [
+                    _signal("BTC-USD", TradeSideEnum.BUY, 1.0),
+                    _signal("ETH-USD", TradeSideEnum.SELL, 2.0),
+                ],
+                [
+                    _flat("BTC-USD"),
+                    _signal("ETH-USD", TradeSideEnum.BUY, 1.0),
+                ],
+            ],
+        )
+        late_open = datetime.now(UTC) - timedelta(minutes=8)
 
-        assert [s.instrument for s in signals] == ["BTC-USD"]
-        assert signals[0].strength == 0.0
-        reason = strategy._late_candles.active_reason
-        assert reason is not None
-        assert "for ETH-USD" in reason
+        first = await strategy._handle_candle_data("BTC-USD", _candle(late_open, seq=1).to_json())
+        assert first == []
+
+        second = await strategy._handle_candle_data("BTC-USD", _candle(late_open, seq=2).to_json())
+        assert [s.instrument for s in second] == ["BTC-USD", "ETH-USD"]
+        assert all(s.strength == 0.0 for s in second)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -298,64 +541,44 @@ class TestLiveLateCandleGuard:
         inputs: list[str],
         origin: FrameOrigin,
     ) -> None:
-        """Paper strategies, paper inputs, and replay candles remain completely unguarded.
+        """Paper strategies and replay candles remain completely unguarded.
 
-        Given: A paper exchange, paper input topic, or replay-origin candle dated days ago,
+        Given: A paper exchange or replay-origin candle dated days ago,
         When: _handle_candle_data processes an opening BUY signal,
-        Then: The entry signal passes through untouched with no degradation.
+        Then: The entry signal passes through untouched with zero notices.
         """
         old_open = datetime.now(UTC) - timedelta(days=3)
-        strategy = _ScriptedLiveStrategy(_config(exchange=exchange, inputs=inputs), [_entry()])
-        bar = _candle(old_open, origin=origin)
+        strategy = _ScriptedLiveStrategy(_config(exchange=exchange, inputs=inputs), [_signal()])
+        notices = _attach_bus_capture(strategy)
 
-        signals = await strategy._handle_candle_data("BTC-USD", bar.to_json())
+        signals = await strategy._handle_candle_data(
+            "BTC-USD", _candle(old_open, origin=origin).to_json()
+        )
 
         assert len(signals) == 1
         assert signals[0].strength == pytest.approx(0.5)
-        assert strategy._late_candles.active_reason is None
+        assert notices == []
 
     @pytest.mark.asyncio
-    async def test_on_time_live_candle_and_unknown_timeframe_admit_entries(self) -> None:
-        """Live candles within max_age (or unrecognized timeframe width) admit entries.
-
-        Given: A live strategy receiving a fresh 1m candle (30 s after close) and an unknown-tf bar,
-        When: _handle_candle_data runs,
-        Then: Both opening signals pass through with no degradation.
-        """
-        now = datetime.now(UTC)
-        fresh_open = now - timedelta(seconds=90)
-        strategy = _ScriptedLiveStrategy(_config(), [_entry(), _entry()])
-
-        fresh_signals = await strategy._handle_candle_data(
-            "BTC-USD", _candle(fresh_open, seq=1).to_json()
-        )
-        unknown_tf_signals = await strategy._handle_candle_data(
-            "BTC-USD",
-            _candle(now - timedelta(hours=2), timeframe="2m", seq=2).to_json(),
-        )
-
-        assert len(fresh_signals) == 1
-        assert len(unknown_tf_signals) == 1
-        assert strategy._late_candles.active_reason is None
-
-    @pytest.mark.asyncio
-    async def test_reassertion_skips_standing_entry_on_late_bar_but_emits_standing_flat_exit(
+    async def test_reassertion_stays_silent_on_idle_late_bars_while_flat_exits_reassert(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Standing non-flat re-assertions skip on late live bars while flat exits still re-assert.
+        """Idle late bars suppress non-flat re-assertions without false alerts and keep flat exits.
 
-        Given: A live re-asserting strategy that first establishes a BUY on a fresh bar and later a flat exit,
-        When: Subsequent idle late bars arrive,
-        Then: The idle late bar does NOT re-assert the BUY (recording a skip), whereas the standing
-            flat exit DOES re-assert on an idle late bar.
+        Given: A re-asserting live strategy that opens on a fresh bar, sees an idle late bar,
+            sees an idle on-time bar, then flattens and sees an idle late bar,
+        When: _handle_candle_data and _emit_signal_group run across all five bars,
+        Then: Idle late bar #2 emits neither a stale re-assertion nor a false alert, on-time
+            idle bar #3 re-asserts normally, and flat exit bar #4 re-asserts on late bar #5.
         """
         published: list[StrategySignal] = []
         strategy = _ScriptedLiveStrategy(
             _config(),
-            [_entry(), None, _flat(), None],
+            [_signal(), None, None, _flat(), None],
             reassert=True,
         )
+        notices = _attach_bus_capture(strategy)
         monkeypatch.setattr(
             strategy,
             "emit_signal",
@@ -363,185 +586,229 @@ class TestLiveLateCandleGuard:
         )
         now = datetime.now(UTC)
 
-        first = await strategy._handle_candle_data(
+        bar1 = await strategy._handle_candle_data(
             "BTC-USD", _candle(now - timedelta(seconds=80), seq=1).to_json()
         )
-        await strategy._emit_signal_group(first)
+        await strategy._emit_signal_group(bar1)
         assert len(published) == 1
 
-        second = await strategy._handle_candle_data(
+        bar2 = await strategy._handle_candle_data(
             "BTC-USD", _candle(now - timedelta(minutes=8), seq=2).to_json()
         )
-        await strategy._emit_signal_group(second)
+        await strategy._emit_signal_group(bar2)
         assert len(published) == 1
-        assert strategy._late_candles.active_reason is not None
+        assert notices == []
 
-        strategy._late_candles.clear()
-        third = await strategy._handle_candle_data(
-            "BTC-USD", _candle(now - timedelta(minutes=7), seq=3).to_json()
+        bar3 = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(seconds=70), seq=3).to_json()
         )
-        await strategy._emit_signal_group(third)
+        await strategy._emit_signal_group(bar3)
         assert len(published) == 2
-        assert published[-1].strength == 0.0
 
-        fourth = await strategy._handle_candle_data(
-            "BTC-USD", _candle(now - timedelta(minutes=9), seq=4).to_json()
+        bar4 = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=7), seq=4).to_json()
         )
-        await strategy._emit_signal_group(fourth)
-        assert len(published) == 3
-        assert published[-1].strength == 0.0
-        assert strategy._late_candles.active_reason is None
+        await strategy._emit_signal_group(bar4)
+        assert len(published) == 3 and published[-1].strength == 0.0
 
+        bar5 = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=9), seq=5).to_json()
+        )
+        await strategy._emit_signal_group(bar5)
+        assert len(published) == 4 and published[-1].strength == 0.0
+        assert notices == []
 
-class TestHeartbeatAndAlertPipeline:
-    """Skipped live entries surface through strategy heartbeats into CriticalSystemErrorRule."""
+        await strategy._emit_reassertions(_candle(now - timedelta(seconds=70), seq=6), set())
+        assert len(published) == 5
 
     @pytest.mark.asyncio
-    async def test_skipped_entry_pages_critical_system_error_and_clears_after_four_heartbeats(
+    async def test_publisher_send_failure_is_logged_and_does_not_abort_candle_handling(
         self,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """Four published WARNING beats trigger the system alert and then restore HEALTHY.
+        """A ZMQ send error while publishing the late-candle notice logs a warning and continues.
 
-        Given: A live strategy that skipped an entry on a late candle,
-        When: StrategyHealthMonitor publishes 4 heartbeats into CriticalSystemErrorRule,
-        Then: Beat 3 emits an AlertEventInsertRow with code late_candle_entry_skipped and the
-            skip reason in the label, and beat 5 returns to HEALTHY.
+        Given: A live strategy whose msg_publisher.send raises RuntimeError,
+        When: A late live candle triggers a skipped entry,
+        Then: _handle_candle_data returns [] cleanly and logs the send failure class name.
         """
-        sent_frames: list[tuple[str, HeartbeatData]] = []
-
-        async def _send(topic: str, message: HeartbeatData) -> None:
-            sent_frames.append((topic, message))
-
-        strategy = _ScriptedLiveStrategy(_config(), [_entry()])
-        strategy.msg_publisher = MagicMock(send=_send, tracker=SequenceTracker())
-        now = datetime.now(UTC)
-        late_open = now - timedelta(minutes=8)
+        strategy = _ScriptedLiveStrategy(_config(), [_signal()])
+        strategy.msg_publisher = MagicMock(
+            send=AsyncMock(side_effect=RuntimeError("zmq full")),
+            tracker=SequenceTracker(),
+        )
+        late_open = datetime.now(UTC) - timedelta(minutes=8)
 
         assert await strategy._handle_candle_data("BTC-USD", _candle(late_open).to_json()) == []
+        assert "could not publish late-candle alert (RuntimeError)" in caplog.text
 
-        hb_topic = "system.heartbeats.strategy.late_guard_test"
-        rule = CriticalSystemErrorRule()
-        repo = AsyncMock()
-        repo.list_users_with_permission = AsyncMock(return_value=["user-admin-1"])
-        repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
 
-        alerts_by_beat: list[int] = []
-        for step in range(4):
-            strategy.last_data_timestamp = now.timestamp()
-            await strategy._health_monitor._publish_heartbeat(hb_topic, 0)
-            _, frame = sent_frames[-1]
-            assert frame.status == HealthStatusEnum.WARNING
-            assert frame.meta is not None
-            assert frame.meta[DEGRADED_CODE_META_KEY] == DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
-            rows = await rule.evaluate(
-                hb_topic,
-                frame.publish_to(hb_topic),
-                repo,
-                now + timedelta(seconds=step * 2),
-            )
-            alerts_by_beat.append(len(rows))
-            if rows:
-                payload = rows[0]["payload"]
-                assert payload is not None
-                assert payload["degraded_code"] == DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
-                assert "late_candle_entry_skipped: skipped live entry" in rows[0]["body"]
+class TestLateCandleEntrySkippedRuleAndConsultLive:
+    """Direct alert rule pages consecutive late bars without an hourly floor, plus consult live."""
 
-        assert alerts_by_beat == [0, 0, 1, 0]
-
-        await strategy._health_monitor._publish_heartbeat(hb_topic, 0)
-        _, recovered_frame = sent_frames[-1]
-        assert recovered_frame.status == HealthStatusEnum.HEALTHY
-        assert recovered_frame.meta is not None
-        assert DEGRADED_CODE_META_KEY not in recovered_frame.meta
-
-    def test_monotonic_expiry_and_priority_ordering_and_reset(
-        self, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.asyncio
+    async def test_rule_pages_back_to_back_late_windows_and_deduplicates_identical_window(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Guard expires after LATE_ENTRY_REPORT_SECONDS, respects own-problem priority, and resets.
+        """Two distinct late candle windows page within seconds while duplicate frames deduplicate.
 
-        Given: A strategy with both an own unprotected-position code and a skipped late entry,
-        When: Heartbeats are built before and after monotonic expiry and reset_observations,
-        Then: The own code stays primary while both reasons join, mark_reported on an empty
-            guard is a no-op, and expiry clears the degradation without heartbeats.
+        Given: Wallet owners and system observers receiving notices for two consecutive 1m bars,
+        When: LateCandleEntrySkippedRule evaluates bar 1 twice, bar 2 once, an empty-recipient
+            frame, and a malformed frame,
+        Then: Bar 1 pages once, its duplicate is suppressed, bar 2 pages immediately despite
+            arriving 60 s later, and malformed or recipient-less frames return [].
         """
-        clock = 10_000.0
-        monkeypatch.setattr(late_candles, "time", MagicMock(monotonic=lambda: clock))
-
-        guard = LateCandleEntryGuard("solo", timedelta(minutes=5))
-        guard.mark_reported()
-        assert guard.active_reason is None
-
-        bar = _candle(datetime(2026, 12, 25, 12, 0, tzinfo=UTC))
-        guard.record_skip(bar, timedelta(minutes=6))
-        assert guard.active_reason is not None
-        clock += LATE_ENTRY_REPORT_SECONDS
-        assert guard.active_reason is None
-
-        strategy = _ScriptedLiveStrategy(
-            _config(),
-            [],
-            own_degraded=(DEGRADED_EXIT_UNSETTLED, "exit still open"),
+        monkeypatch.setattr(
+            rule_module,
+            "resolve_portfolio_drift_recipient_operators",
+            AsyncMock(return_value={"owner-1": "op-1"}),
         )
-        strategy._late_candles.record_skip(bar, timedelta(minutes=6), instruments=("BTC-USD",))
-        hb = strategy._health_monitor.build_heartbeat_envelope(
-            0, "system.heartbeats.strategy.late_guard_test"
+        seen_keys: set[tuple[str, str]] = set()
+
+        async def _list_dedup(
+            *, user_public_id: str, dedup_key: str, since: datetime
+        ) -> list[dict[str, object]]:
+            del since
+            return [{"id": 1}] if (user_public_id, dedup_key) in seen_keys else []
+
+        repo = MagicMock(spec=Repository)
+        repo.list_users_with_permission = AsyncMock(return_value=["admin-1", "owner-1"])
+        repo.list_alert_events_with_dedup_key = AsyncMock(side_effect=_list_dedup)
+
+        rule = LateCandleEntrySkippedRule()
+        now = datetime(2026, 12, 25, 12, 10, tzinfo=UTC)
+
+        assert await rule.evaluate(LATE_CANDLE_ENTRY_SKIPPED_TOPIC, b"not-json", repo, now) == []
+
+        long_name = "s" * 210
+        page1 = LateCandleEntrySkippedPage(
+            public_id="p-1",
+            timestamp=now,
+            session_id="sess-1",
+            sequence_id=1,
+            strategy_name=long_name,
+            wallet_public_id="01975a8b-3c7d-7000-8000-000000000001",
+            exchange="kraken",
+            instruments=("BTC-USD",),
+            timeframe="1m",
+            candle_open_at=datetime(2026, 12, 25, 12, 0, tzinfo=UTC),
+            age_seconds=540.0,
+            max_age_seconds=300.0,
         )
-        assert hb.status == HealthStatusEnum.WARNING
-        assert hb.meta is not None
-        assert hb.meta[DEGRADED_CODE_META_KEY] == DEGRADED_EXIT_UNSETTLED
-        assert "exit still open" in str(hb.meta[DEGRADED_REASON_META_KEY])
-        assert "skipped live entry for BTC-USD" in str(hb.meta[DEGRADED_REASON_META_KEY])
+        rows1 = await rule.evaluate(
+            LATE_CANDLE_ENTRY_SKIPPED_TOPIC,
+            page1.publish_to(LATE_CANDLE_ENTRY_SKIPPED_TOPIC),
+            repo,
+            now,
+        )
+        assert len(rows1) == 2
+        assert all(len(str(row["dedup_key"])) <= 200 for row in rows1)
+        by_user = {row["user_public_id"]: row for row in rows1}
+        assert by_user["owner-1"]["operator_public_id"] == "op-1"
+        assert by_user["admin-1"]["operator_public_id"] is None
+        assert "closed 540 s ago, limit 300 s" in rows1[0]["body"]
+        for row in rows1:
+            seen_keys.add((row["user_public_id"], str(row["dedup_key"])))
 
-        strategy._health_monitor.reset_observations()
-        assert strategy._late_candles.active_reason is None
+        dup_rows = await rule.evaluate(
+            LATE_CANDLE_ENTRY_SKIPPED_TOPIC,
+            page1.publish_to(LATE_CANDLE_ENTRY_SKIPPED_TOPIC),
+            repo,
+            now + timedelta(seconds=5),
+        )
+        assert dup_rows == []
 
-    def test_heartbeat_consult_live_records_late_candle_degradation(self) -> None:
-        """HeartbeatConsultLive._is_late also records DEGRADED_LATE_CANDLE_ENTRY_SKIPPED.
+        page2 = LateCandleEntrySkippedPage(
+            public_id="p-2",
+            timestamp=now + timedelta(seconds=60),
+            session_id="sess-1",
+            sequence_id=2,
+            strategy_name="short_name",
+            wallet_public_id="",
+            exchange="kraken",
+            instruments=(),
+            timeframe="2m",
+            candle_open_at=datetime(2026, 12, 25, 12, 1, tzinfo=UTC),
+            age_seconds=None,
+            max_age_seconds=300.0,
+        )
+        rows2 = await rule.evaluate(
+            LATE_CANDLE_ENTRY_SKIPPED_TOPIC,
+            page2.publish_to(LATE_CANDLE_ENTRY_SKIPPED_TOPIC),
+            repo,
+            now + timedelta(seconds=60),
+        )
+        assert len(rows2) == 2
+        assert "unverified candle close age" in rows2[0]["body"]
+        assert rows2[0]["wallet_public_id"] is None
 
-        Given: A HeartbeatConsultLive instance and a candle older than ENTRY_BAR_MAX_AGE,
-        When: _is_late evaluates the candle,
-        Then: It returns True and the strategy's next heartbeat reports late_candle_entry_skipped,
-            while an on-time candle returns False with a HEALTHY heartbeat.
+        repo.list_users_with_permission = AsyncMock(return_value=[])
+        assert (
+            await rule.evaluate(
+                LATE_CANDLE_ENTRY_SKIPPED_TOPIC,
+                page2.publish_to(LATE_CANDLE_ENTRY_SKIPPED_TOPIC),
+                repo,
+                now + timedelta(seconds=90),
+            )
+            == []
+        )
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_consult_live_uses_arrival_time_and_publishes_late_skip_notice(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """HeartbeatConsultLive checks arrival age and publishes a late-candle skip notice.
+
+        Given: A HeartbeatConsultLive instance with an empty wallet inventory,
+        When: An on-time candle and a late candle are evaluated through on_candle and _is_late,
+        Then: _is_late is False on the fresh bar, and the late bar publishes one notice with
+            ENTRY_BAR_MAX_AGE and skips super().on_candle.
         """
         cfg = StrategyConfig(
-            name="hb_live_late_test",
+            name="hb_consult_live_test",
             strategy_class="HeartbeatConsultLive",
             inputs=["market.kraken.BTC-EUR.candles.1h"],
             outputs=["BTC-EUR"],
             exchange=ExchangeEnum.KRAKEN,
-            wallet_public_id="01950000-0000-7000-8000-000000000001",
-            operator_public_id="01950000-0000-7000-8000-000000000002",
-            max_order_base_qty=0.001,
-            order_base_qty=0.0004,
+            wallet_public_id="01975a8b-3c7d-7000-8000-000000000001",
+            operator_public_id="01975a8b-3c7d-7000-8000-000000000002",
+            max_order_base_qty=0.01,
+            order_base_qty=0.001,
             params={
-                "ai_review_user_public_id": "01950000-0000-7000-8000-000000000003",
-                "ai_review_strategy_public_id": "01950000-0000-7000-8000-000000000004",
+                "ai_review_user_public_id": "01975a8b-3c7d-7000-8000-000000000004",
+                "ai_review_strategy_public_id": "01975a8b-3c7d-7000-8000-000000000003",
                 "ai_review_deadline_seconds": 30,
             },
         )
         strategy = HeartbeatConsultLive(cfg)
+        notices = _attach_bus_capture(strategy)
+        empty_inv = WalletInventory(
+            quantity=strategy.lot * 0,
+            average_price=None,
+            working=False,
+            foreign=(),
+            owned=strategy.lot * 0,
+        )
+        monkeypatch.setattr(strategy, "_check_wallet", AsyncMock(return_value=empty_inv))
+
         now = datetime.now(UTC)
-
         fresh_bar = _candle(
-            now - timedelta(hours=1, seconds=30), instrument="BTC-EUR", timeframe="1h"
-        )
-        assert strategy._is_late(fresh_bar) is False
-        assert (
-            strategy._health_monitor.build_heartbeat_envelope(
-                0, "system.heartbeats.strategy.hb_live_late_test"
-            ).status
-            == HealthStatusEnum.HEALTHY
-        )
-
-        late_bar = _candle(
-            now - timedelta(hours=1) - ENTRY_BAR_MAX_AGE - timedelta(seconds=15),
+            now - timedelta(hours=1, seconds=30),
             instrument="BTC-EUR",
             timeframe="1h",
+            seq=1,
         )
-        assert strategy._is_late(late_bar) is True
-        hb = strategy._health_monitor.build_heartbeat_envelope(
-            0, "system.heartbeats.strategy.hb_live_late_test"
+        assert strategy._is_late(fresh_bar) is False
+
+        late_bar = _candle(
+            now - timedelta(hours=1) - ENTRY_BAR_MAX_AGE - timedelta(seconds=30),
+            instrument="BTC-EUR",
+            timeframe="1h",
+            seq=2,
         )
-        assert hb.status == HealthStatusEnum.WARNING
-        assert hb.meta is not None
-        assert hb.meta[DEGRADED_CODE_META_KEY] == DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
+        assert await strategy.on_candle("BTC-EUR", late_bar) is None
+        assert len(notices) == 1
+        assert notices[0][1].instruments == ("BTC-EUR",)
+        assert notices[0][1].max_age_seconds == ENTRY_BAR_MAX_AGE.total_seconds()

@@ -14,7 +14,6 @@ from typing import Any
 from uuid import uuid7
 
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
-from snapper.core.degraded_codes import DEGRADED_LATE_CANDLE_ENTRY_SKIPPED
 from snapper.core.degraded_codes import DEGRADED_MISSING_CLOSED_CANDLE
 from snapper.core.degraded_codes import DEGRADED_REASON_META_KEY
 from snapper.core.degraded_codes import DEGRADED_SIGNAL_WRITE_HUNG
@@ -78,7 +77,6 @@ class StrategyHealthMonitor:
         """Clear observations when starting a new strategy run."""
         self.strategy._feed_heartbeats.clear()
         self._latest_candle_closes.clear()
-        self.strategy._late_candles.clear()
 
     def record_closed_candle(self, topic: str, candle: CandleData) -> None:
         """Record the latest closed live candle matching an exact input.
@@ -173,9 +171,6 @@ class StrategyHealthMonitor:
             problems.append((own, self.strategy.degraded_code))
         if missing is not None:
             problems.append((missing.reason, DEGRADED_MISSING_CLOSED_CANDLE))
-        late_entry: str | None = self.strategy._late_candles.active_reason
-        if late_entry is not None:
-            problems.append((late_entry, DEGRADED_LATE_CANDLE_ENTRY_SKIPPED))
         hung: str | None = self.strategy._signal_writes.hung_reason
         if hung is not None:
             problems.append((hung, DEGRADED_SIGNAL_WRITE_HUNG))
@@ -238,8 +233,6 @@ class StrategyHealthMonitor:
         code = message.meta.get(DEGRADED_CODE_META_KEY)
         if candles is not None and code == DEGRADED_MISSING_CLOSED_CANDLE:
             candles.mark_reported()
-        elif code == DEGRADED_LATE_CANDLE_ENTRY_SKIPPED:
-            self.strategy._late_candles.mark_reported()
 
     async def heartbeat_loop(self) -> None:
         """Background loop for emitting strategy heartbeats."""
