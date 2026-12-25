@@ -225,10 +225,10 @@ async def test_store_order_ids_acquires_orders_in_sorted_client_id_order(
     Then: store.record_venue_order is called in ascending client_order_id order.
     """
     recorded: list[str] = []
-    original = live_wallet_reconciliation.LiveWalletStore.record_venue_order
+    original = LiveWalletStore.record_venue_order
 
     async def spy(
-        store: live_wallet_reconciliation.LiveWalletStore,
+        store: LiveWalletStore,
         client_id: str,
         exchange_id: str,
     ) -> None:
@@ -236,7 +236,7 @@ async def test_store_order_ids_acquires_orders_in_sorted_client_id_order(
         recorded.append(client_id)
         await original(store, client_id, exchange_id)
 
-    monkeypatch.setattr(live_wallet_reconciliation.LiveWalletStore, "record_venue_order", spy)
+    monkeypatch.setattr(LiveWalletStore, "record_venue_order", spy)
     await placements.gate._store_order_ids(
         {"cid-z": "ex-z", "cid-a": "ex-a"},
         live_wallet_reconciliation._REMEMBER_RETRY_TIMEOUT_S,
