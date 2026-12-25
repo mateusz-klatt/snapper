@@ -922,11 +922,16 @@ class TradingCapsEnforcer:
         notional must not consume the user's live allowance):
 
         1. ``submitted_notional_usd`` — the admission-time USD quote
-           snapshotted on the row (covers market orders).
+           snapshotted on the row (covers market orders and priced
+           protective closes).
         2. Legacy ``quantity × price`` when a submit price exists and
            catalog versions at creation prove a known spot venue, USD quote
            and no derivative quantity, product or payoff interpretation.
-        3. Refuse other unpriced history without historical revaluation.
+        3. Unpriced protective closes (``is_protective_close=True``) are
+           skipped rather than triggering ``prior_notional_unpriced``, so
+           an exempted stop emitted while the USD oracle was unavailable
+           cannot block subsequent creator orders for 24 hours.
+        4. Refuse other unpriced history without historical revaluation.
 
         The CURRENT submission's ``new_notional`` was quoted by
         :meth:`_quote_submitted_notional` (fail-closed, since a cap is
@@ -950,6 +955,8 @@ class TradingCapsEnforcer:
                 prior_sum += Decimal(str(stored_notional))
             elif r["price"] is not None and r.get("legacy_usd_base_notional_is_proven", False):
                 prior_sum += Decimal(str(r["quantity"])) * Decimal(str(r["price"]))
+            elif r.get("is_protective_close", False):
+                continue
             else:
                 raise CapsViolationError(
                     "prior_notional_unpriced",

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import prepare_configured_strategy_order
+from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_cap_exemption
@@ -40,7 +41,12 @@ from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Control
+from snapper.data.models import ExecutionPlan
+from snapper.data.models import TradeCommand
+from snapper.data.models import UserTradingCaps
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -532,3 +538,138 @@ async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
             == "exit"
         )
     assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]
+
+
+async def test_unpriced_exempted_protective_close_does_not_block_later_orders(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """An exempted protective close stored without USD notional never blocks the user for 24h.
+
+    Given: A user with ``max_daily_notional_usd=1000``, a held one-unit position,
+        the reduction opt-in enabled, an armed bracket plan, and a USD oracle
+        that is temporarily down.
+    When: The bracket's protective close passes via exemption with
+        ``submitted_notional_usd=None`` and is persisted, and later the oracle
+        recovers and the user submits a manual live order (within the daily cap).
+    Then: The manual order is admitted instead of failing with
+        ``prior_notional_unpriced``, while a subsequent unpriced non-protective
+        live submit still trips ``prior_notional_unpriced``.
+    """
+    now = datetime.now(UTC)
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    async with halt_repo.session() as session:
+        session.add(
+            UserTradingCaps(
+                public_id="caps-creator",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                user_public_id="creator",
+                max_daily_notional_usd=Decimal("1000"),
+            )
+        )
+        session.add(
+            ExecutionPlan(
+                public_id="plan-stop-1",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                plan_type="bracket",
+                created_by_user_id="creator",
+                created_via="api",
+                instrument_public_id=HALT_INSTRUMENT,
+                exchange="kraken",
+                mode="live",
+                shard_key=f"kraken.{HALT_MARKET}.live",
+                wallet_public_id=HALT_WALLET,
+                total_quantity=1.0,
+                filled_quantity=0.0,
+                side="buy",
+                params={"native_instrument": HALT_MARKET, "sl_price": 90.0},
+                status="active",
+                created_at=now,
+            )
+        )
+        await session.commit()
+
+    pricing = MagicMock(
+        spec=USDConverter,
+        to_usd=AsyncMock(side_effect=PriceUnavailableError("snapshot_missing", HALT_INSTRUMENT)),
+    )
+    enforcer = TradingCapsEnforcer(halt_repo, pricing, now=lambda: now)
+    with patch.object(caps_enforcer, "require_live_notional_or_reduction", AsyncMock()):
+        async with enforcer.guard(_CLOSE) as close_guard:
+            assert close_guard.submitted_notional_usd is None
+            async with halt_repo.session() as session:
+                session.add(
+                    TradeCommand(
+                        timestamp=now,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="seed",
+                        sequence_id=1,
+                        command_type="create",
+                        shard_key=f"kraken.{HALT_MARKET}.live",
+                        wallet_public_id=HALT_WALLET,
+                        operator_public_id=None,
+                        user_public_id="creator",
+                        exchange="kraken",
+                        instrument=HALT_MARKET,
+                        mode="live",
+                        strategy_id="bracket",
+                        client_order_id="cid-exempt-close",
+                        venue_client_id="vcid-exempt-close",
+                        side="sell",
+                        order_type="market",
+                        quantity=1.0,
+                        price=None,
+                        status=TradeCommandStatusEnum.DISPATCHED,
+                        created_at=now,
+                        correlation_id="plan-stop-1",
+                        plan_public_id="plan-stop-1",
+                        submitted_notional_usd=close_guard.submitted_notional_usd,
+                    )
+                )
+                await session.commit()
+
+        pricing.to_usd = AsyncMock(return_value=Decimal("250"))
+        manual_order = replace(_CLOSE, is_protective_close=False)
+        async with enforcer.guard(manual_order) as manual_guard:
+            assert manual_guard.submitted_notional_usd == 250.0
+
+        async with halt_repo.session() as session:
+            session.add(
+                TradeCommand(
+                    timestamp=now,
+                    known_to=KNOWN_TO_MAX,
+                    session_id="seed",
+                    sequence_id=2,
+                    command_type="create",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    operator_public_id=None,
+                    user_public_id="creator",
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    strategy_id="manual",
+                    client_order_id="cid-unpriced-manual",
+                    venue_client_id="vcid-unpriced-manual",
+                    side="sell",
+                    order_type="market",
+                    quantity=1.0,
+                    price=None,
+                    status=TradeCommandStatusEnum.DISPATCHED,
+                    created_at=now,
+                    correlation_id="manual-1",
+                    plan_public_id=None,
+                    submitted_notional_usd=None,
+                )
+            )
+            await session.commit()
+
+        with pytest.raises(CapsViolationError, match="prior_notional_unpriced"):
+            async with enforcer.guard(manual_order):
+                pytest.fail("Unpriced non-protective order must still fail closed")
