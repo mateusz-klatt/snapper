@@ -2996,3 +2996,54 @@ async def test_price_recovery_preserves_uncertain_child_flag(
     await service._handle_tick(f"market.kraken.{HALT_MARKET}.ticks", _tick(105.0, now))
     state = service._halt_retry_state.get(plan_id)
     assert state is not None and state.child_may_exist is True
+
+
+async def test_paper_protective_plan_dispatch_error_fails_without_child_probe(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail non-live protective dispatch errors without probing for a committed child.
+
+    Given: An armed paper protective plan and a transient database OperationalError.
+    When: ``_handle_protective_dispatch_error`` evaluates the exception.
+    Then: It returns False immediately without probing committed children or arming retry state.
+    """
+    now = datetime.now(UTC)
+    row: ExecutionPlanInsertRow = {
+        "plan_type": "bracket",
+        "created_by_user_id": _OWNER_USER_ID,
+        "created_via": "api",
+        "instrument_public_id": HALT_INSTRUMENT,
+        "exchange": "paper",
+        "mode": "paper",
+        "shard_key": compute_shard_key(
+            instrument=HALT_MARKET,
+            exchange="paper",
+            mode="paper",
+            wallet_public_id=HALT_WALLET,
+            strategy_tag=None,
+        ),
+        "wallet_public_id": HALT_WALLET,
+        "total_quantity": 1.0,
+        "side": "sell",
+        "params": {"native_instrument": HALT_MARKET, "sl_price": 105.0},
+        "status": ExecutionPlanStatusEnum.ARMED,
+        "created_at": now,
+        "session_id": "plan-paper-s1",
+        "sequence_id": 1,
+        "timestamp": now,
+    }
+    _, plan_id = await plan_halt_repo.insert_execution_plan(row)
+    paper_plan = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert paper_plan is not None
+    service = _build_service(plan_halt_repo)
+    probe = AsyncMock(return_value="missing")
+    monkeypatch.setattr(service, "_probe_committed_protective_child", probe)
+    kept = await service._handle_protective_dispatch_error(
+        paper_plan,
+        OperationalError("INSERT", {}, Exception("transient")),
+        now,
+    )
+    assert kept is False
+    probe.assert_not_awaited()
+    assert plan_id not in service._halt_retry_state
