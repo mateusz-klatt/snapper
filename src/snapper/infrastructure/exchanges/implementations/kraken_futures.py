@@ -235,7 +235,8 @@ _FILLS_PAGE_SIZE: Final[int] = 100
 _PARTIAL_END_AFTER_S: Final[float] = 60.0
 """How old the last fill of an unlisted, partly filled order must be before it counts as over.
 
-Kraken can list a new order a moment late, and its clock may differ from ours."""
+Kraken can list a new order a moment late. The check adds ``MIN_SETTLEMENT_DELAY_SECONDS``
+to absorb clock skew between this host and Kraken, matching ``_reaches_back_to_order``."""
 
 _PUBLIC_SUBSCRIBE_MIN_INTERVAL_S = 0.075
 _RATE_LIMITED_COOLDOWN_S = 5.0
@@ -2207,7 +2208,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             return replace(ended, status=ExchangeOrderStatusEnum.CLOSED)
         if (
             _reaches_back_to_order(fills, order.client_order_id)
-            and time.time() - order.timestamp >= _PARTIAL_END_AFTER_S
+            and time.time() - order.timestamp >= _PARTIAL_END_AFTER_S + MIN_SETTLEMENT_DELAY_SECONDS
         ):
             return replace(
                 ended,

@@ -271,19 +271,20 @@ async def test_unlisted_order_stays_unknown_while_its_end_is_not_proven(fills: l
 
 @pytest.mark.parametrize(
     ("ages_s", "over"),
-    [((45,), False), ((75,), True), ((600, 45), False), ((600, 75), True)],
-    ids=["new", "old", "last-is-new", "last-is-old"],
+    [((89,), False), ((91,), True), ((600, 89), False), ((600, 91), True)],
+    ids=["within-skew", "past-skew", "last-within-skew", "last-past-skew"],
 )
-async def test_partly_filled_order_is_over_a_minute_after_its_last_fill(
+async def test_partly_filled_order_is_over_after_minute_plus_skew_buffer(
     ages_s: tuple[int, ...], over: bool
 ) -> None:
-    """Give Kraken a minute to list an order before a part counts as its end.
+    """Wait past the minute plus clock-skew buffer before a part counts as an order's end.
 
-    Given: An order that Kraken doesn't list, partly filled less or more than a minute ago,
-        in one fill or with an older one before it.
+    Given: An order that Kraken doesn't list, partly filled inside or past the
+        60 s wait plus the 30 s MIN_SETTLEMENT_DELAY_SECONDS skew buffer, in one
+        fill or with an older one before it.
     When: The order is read by Kraken's own ID.
-    Then: It's cancelled with that part only after the minute. Kraken may list a new order a
-        moment late, and the rest of it could still be open.
+    Then: It counts as cancelled only once the last fill is older than 90 s,
+        matching the skew buffer in _reaches_back_to_order.
     """
     now = datetime.now(UTC)
     fills = [
