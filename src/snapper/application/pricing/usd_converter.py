@@ -103,6 +103,23 @@ class _CacheEntry:
 
 
 @dataclass(frozen=True)
+class ReferencePrice:
+    """Market price that values an order, before any conversion to USD.
+
+    Attributes:
+        price: Close of the newest 1m candle.
+        currency: Quote currency of the price.
+        exchange: Venue of the candle.
+        observed_at: Time that the freshness check of the price uses.
+    """
+
+    price: Decimal
+    currency: str
+    exchange: str
+    observed_at: datetime
+
+
+@dataclass(frozen=True)
 class _FxRate:
     """Normalized USD-per-quote rate retaining raw price and orientation evidence."""
 
@@ -425,6 +442,30 @@ class USDConverter:
             return result
         except (DecimalException, ValueError) as exc:
             raise PriceUnavailableError("fx_price_invalid", instrument_public_id) from exc
+
+    async def reference_price(self, instrument_public_id: str) -> ReferencePrice:
+        """Return the price that ``to_usd`` uses now, with its time and venue.
+
+        Both read the same cache, so a call right after ``to_usd`` normally
+        returns the price behind that value.
+
+        Args:
+            instrument_public_id: UUID7 of the instrument.
+
+        Returns:
+            The price in the quote currency of the instrument.
+
+        Raises:
+            PriceUnavailableError: When there is no current price.
+        """
+        entry = await self._price_entry(instrument_public_id)
+        self._assert_fresh(entry, self._now(), instrument_public_id)
+        return ReferencePrice(
+            price=entry.last_price,
+            currency=entry.valuation_metadata["quote"],
+            exchange=entry.valuation_metadata["exchange"],
+            observed_at=entry.evidence_timestamp,
+        )
 
     async def _price_entry(self, instrument_public_id: str) -> _CacheEntry:
         """Coalesce cold loads while keeping metadata and FX awaits outside the lock."""

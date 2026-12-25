@@ -54,6 +54,7 @@ from loguru import logger
 
 from snapper.application.ai_review.citation import validate_ai_review_citation_for_strategy
 from snapper.application.pricing.usd_converter import PriceUnavailableError
+from snapper.application.pricing.usd_converter import ReferencePrice
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade.live_cap_exemption import commit_exemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
@@ -621,6 +622,24 @@ class TradingCapsEnforcer:
         except LiveSubmitRefusalError as exc:
             raise CapsViolationError(exc.refusal_reason) from exc
         return submission
+
+    async def reference_price(self, submission: TradeCommandSubmission) -> ReferencePrice | None:
+        """Show the market price that values a submission. It decides nothing.
+
+        Args:
+            submission: Order whose instrument is priced. A paper instrument
+                is priced on the venue that it stands for.
+
+        Returns:
+            The price, or None when there is no current one.
+        """
+        valuation = await self._resolve_valuation(submission)
+        if valuation.valuation_public_id is None:
+            return None
+        try:
+            return await self._pricing.reference_price(valuation.valuation_public_id)
+        except PriceUnavailableError:
+            return None
 
     async def _resolve_valuation(self, submission: TradeCommandSubmission) -> _Valuation:
         """Resolve the canonical VALUATION identity for the submission.
