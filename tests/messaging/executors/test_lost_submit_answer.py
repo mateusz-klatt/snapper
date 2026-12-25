@@ -313,7 +313,9 @@ async def test_adoption_writes_only_a_missing_order_row(known_row: int | None) -
     """
     executor = MergedDummyExecutor()
     steps: list[str] = []
-    executor._repair_adopted_order_row = AsyncMock(side_effect=lambda *_: steps.append("row"))
+    executor._repair_adopted_order_row = AsyncMock(
+        side_effect=lambda *_: steps.append("row") or True
+    )
     executor._finalize_accepted_submit = AsyncMock(
         side_effect=lambda *_, **__: steps.append("accepted")
     )
@@ -362,13 +364,92 @@ async def test_adoption_waits_while_the_booked_fills_cannot_be_read() -> None:
     order = make_order(client_order_id="cid-1", instrument="BTC-USD")
     pending = PendingOrderState(request=order, submit_ambiguous=True)
 
-    async def bind(*_: object) -> None:
+    async def bind(*_: object) -> bool:
         """Bind the row that exists already."""
         pending.db_order_id = 5
+        pending.order_public_id = "ord-pub-1"
         pending.published_total_record = 1.0
+        return True
 
     executor._repair_adopted_order_row = AsyncMock(side_effect=bind)
     assert await executor._adopt_found_order(order, pending, _make_order_snapshot()) is False
     executor._finalize_accepted_submit.assert_not_awaited()
     assert pending.submit_ambiguous is True
-    assert (pending.exchange_order_id, pending.db_order_id) == (None, None)
+    assert (
+        pending.exchange_order_id,
+        pending.db_order_id,
+        pending.order_public_id,
+        pending.published_total_record,
+    ) == (None, None, None, None)
+
+
+@pytest.mark.parametrize(
+    ("existing_venue_id", "existing_status", "repaired_id"),
+    [
+        ("ex-other", "open", 7),
+        ("ex-1", "filled", 7),
+        ("", "open", None),
+    ],
+    ids=["mismatched-venue-id", "terminal-row-vs-open-venue", "venue-id-repair-failed"],
+)
+async def test_adoption_stops_when_row_repair_refuses_contradicting_row(
+    existing_venue_id: str, existing_status: str, repaired_id: int | None
+) -> None:
+    """Refuse adoption when an existing orders row contradicts the venue snapshot.
+
+    Given: An active SQLAlchemy-backed executor whose existing orders row has a
+        different usable venue ID, is terminal while the venue reports open, or
+        cannot repair a missing venue ID.
+    When: _adopt_found_order runs for that order.
+    Then: Adoption returns False, resets pending state, and never publishes ACCEPTED.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", existing_venue_id, 0.0, existing_status, None)
+    )
+    executor._repair_order_row_venue_id = AsyncMock(return_value=repaired_id)
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    assert await executor._adopt_found_order(order, pending, snapshot) is False
+    executor._finalize_accepted_submit.assert_not_awaited()
+    assert pending.submit_ambiguous is True
+    assert (
+        pending.exchange_order_id,
+        pending.db_order_id,
+        pending.order_public_id,
+        pending.published_total_record,
+    ) == (None, None, None, None)
+
+
+async def test_adoption_proceeds_when_row_repair_hits_database_error() -> None:
+    """Keep best-effort adoption when row repair fails with a storage error.
+
+    Given: An executor whose existing-row lookup raises a database error.
+    When: _adopt_found_order runs for that order.
+    Then: Adoption still proceeds and publishes ACCEPTED, matching the documented
+        best-effort storage failure contract.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        side_effect=RuntimeError("db down")
+    )
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+
+    assert (
+        await executor._adopt_found_order(
+            order, pending, _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+        )
+        is True
+    )
+    executor._finalize_accepted_submit.assert_awaited_once()

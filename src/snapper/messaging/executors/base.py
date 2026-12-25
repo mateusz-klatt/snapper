@@ -5136,6 +5136,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         A new row starts without fills. A row that existed before can have some,
         and with watermarks at zero the reconciler would book them a second time.
+        An explicit refusal from :meth:`_repair_adopted_order_row` stops adoption
+        even when no existing row was bound, while a best-effort database write
+        error still allows adoption to proceed.
 
         Args:
             order: The original order request.
@@ -5143,15 +5146,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             pending: The pending entry being adopted.
 
         Returns:
-            False when the fills of an existing row can't be read. The adoption
-            then has to wait for the next lookup.
+            False when row repair explicitly refused the adoption, or when the
+            fills of an existing row can't be read. The adoption then waits for
+            the next lookup.
         """
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            return False
         if pending.published_total_record is None or await self._seed_adoption_watermarks(
             pending, order.client_order_id, exchange_order_id=snapshot.id
         ):
             return True
         pending.db_order_id = None
+        pending.order_public_id = None
+        pending.published_total_record = None
         return False
 
     async def _handle_ambiguous_submit(
@@ -9368,7 +9375,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if order is None:
             return
         pending = PendingOrderState(request=order)
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            return
         if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
@@ -9412,7 +9420,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         order: OrderRequestData,
         snapshot: ExchangeOrderSnapshot,
         pending: PendingOrderState,
-    ) -> None:
+    ) -> bool:
         """Ensure an adopted order has an active durable ``orders`` row.
 
         Coordinator restart recovery re-arms engine in-flight intent
@@ -9425,17 +9433,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         seeding (which needs the logical order identity for the
         executions read) can run. An existing row also supplies its filled
         quantity as the published total that seeding must explain.
-        Best-effort like the original write: never raises, a miss is
-        logged — the seeding step then defers the adoption rather than
-        guessing watermarks.
+        Best-effort for storage failures: never raises, a miss is
+        logged and returns ``True`` so adoption can proceed — while
+        explicit identity/state refusals return ``False`` so callers
+        never adopt a contradicting order.
 
         Args:
             order: The reconstructed original request.
             snapshot: The venue snapshot for the adopted order.
             pending: The pending entry being adopted.
+
+        Returns:
+            ``False`` when an existing row explicitly contradicts the venue
+            snapshot or cannot repair its venue ID; ``True`` otherwise.
         """
         if self.exchange_client is None or not isinstance(self.repository, SQLAlchemyRepository):
-            return
+            return True
         try:
             scope = OrderIdentityScope(
                 exchange=self._get_exchange_name(),
@@ -9464,7 +9477,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         f"already carries usable exchange_order_id {venue_id!r} != "
                         f"venue snapshot {snapshot.id!r}"
                     )
-                    return
+                    return False
                 if (
                     existing_status.strip().lower() in _ORDER_TERMINAL_STATUSES
                     and _classify_recovery_snapshot(snapshot) == "open"
@@ -9475,18 +9488,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         f"is terminal ({existing_status!r}) while venue snapshot "
                         f"{snapshot.id} is open ({snapshot.status})"
                     )
-                    return
+                    return False
                 if not _is_usable_venue_order_id(venue_id):
                     repaired = await self._repair_order_row_venue_id(
                         db_order_id, existing_status, snapshot.id, existing_error
                     )
                     if repaired is None:
-                        return
+                        return False
                     db_order_id = repaired
                 pending.db_order_id = db_order_id
                 pending.order_public_id = order_public_id
                 pending.published_total_record = filled
-                return
+                return True
             request = _exchange_order_request_from_core(order, self.wallet_public_id)
             logged = await self.exchange_client._log_order_to_db(
                 request, _first_order_row_snapshot(order, snapshot)
@@ -9499,6 +9512,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"for {order.client_order_id}: {e} — adoption proceeds; the durable "
                 f"row stays missing until the next adoption-path retry"
             )
+        return True
 
     def _mark_foreign_order_warned(self, cid: str) -> None:
         """Record a warned foreign cid with an LRU bound on the set."""
@@ -9807,7 +9821,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._report_dispatched_unknown(cmd, order)
             return
         pending = PendingOrderState(request=order)
-        await self._repair_adopted_order_row(order, snapshot, pending)
+        if not await self._repair_adopted_order_row(order, snapshot, pending):
+            return
         if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
             return
         self.pending_orders[cid] = pending
