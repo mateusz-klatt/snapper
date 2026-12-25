@@ -2632,7 +2632,7 @@ async def test_load_protective_retry_source_accepts_live_caps_row_required(
         "params": {**plan["params"], "child_client_order_ids": [child_cid]},
     }
     row: TradeCommandInsertRow = {
-        **command_row(child_cid, TradeCommandStatusEnum.FAILED),
+        **command_row(child_cid, TradeCommandStatusEnum.CREATED),
         "plan_public_id": plan_id,
         "strategy_id": "bracket",
         "instrument": HALT_MARKET,
@@ -2645,13 +2645,20 @@ async def test_load_protective_retry_source_accepts_live_caps_row_required(
         "quantity": 1.0,
         "reduce_only": True,
         "exchange_order_id": None,
-        "acked_at": None,
         "origin": "live",
-        "last_error": last_error,
         "created_at": now,
         "timestamp": now,
     }
-    await plan_halt_repo.insert_trade_command(row)
+    _, command_id = await plan_halt_repo.insert_trade_command(row)
+    await plan_halt_repo.update_trade_command_status(
+        command_id,
+        TradeCommandStatusEnum.FAILED,
+        now,
+        "test-s1",
+        2,
+        terminal_at=now,
+        last_error=last_error,
+    )
     found = await protective_plan_recovery.load_protective_retry_source(
         plan_halt_repo, active_plan, child_cid
     )
