@@ -2814,3 +2814,48 @@ async def test_live_stop_probes_uncertain_child_after_failed_adoption(
         if call.kwargs["topic"] == STRATEGY_CLOSE_REFUSED_TOPIC
     ]
     assert ended == []
+
+
+async def test_probe_and_resolve_pending_protective_child_branches(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover non-SQLAlchemy probe and uncertain-child unavailable/missing retry paths.
+
+    Given: A live protective plan with ``child_may_exist=True`` in ``_halt_retry_state``.
+    When: ``_probe_committed_protective_child`` runs with a non-SQLAlchemy repository, and
+        ``_resolve_pending_protective_child`` sees ``unavailable`` then ``missing``.
+    Then: The non-SQLAlchemy probe returns ``missing``, ``unavailable`` keeps
+        ``child_may_exist=True`` and holds dispatch, and ``missing`` clears the flag
+        and lets dispatch proceed.
+    """
+    plan_id = await _insert_protective_plan(plan_halt_repo, plan_type="bracket")
+    service = _build_service(plan_halt_repo)
+    now = datetime.now(UTC)
+
+    service.repository = cast(SQLAlchemyRepository, MagicMock())
+    assert await service._probe_committed_protective_child(plan_id) == "missing"
+    service.repository = plan_halt_repo
+
+    service._halt_retry_state[plan_id] = plan_service._HaltRetryState(
+        first_blocked_at=now - timedelta(seconds=5),
+        next_attempt_at=now - timedelta(seconds=1),
+        attempts=1,
+        last_code="OperationalError",
+        child_may_exist=True,
+    )
+    monkeypatch.setattr(
+        service,
+        "_probe_committed_protective_child",
+        AsyncMock(return_value="unavailable"),
+    )
+    assert await service._resolve_pending_protective_child(plan_id, now) is True
+    assert service._halt_retry_state[plan_id].child_may_exist is True
+
+    monkeypatch.setattr(
+        service,
+        "_probe_committed_protective_child",
+        AsyncMock(return_value="missing"),
+    )
+    assert await service._resolve_pending_protective_child(plan_id, now) is False
+    assert service._halt_retry_state[plan_id].child_may_exist is False
