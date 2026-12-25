@@ -556,9 +556,14 @@ to `caps_enforcer_getter` at registration.
     future, or contradictory rows never classify as `healthy`, and
     raw `last_error` text, logs, and secrets are never relayed.
     A receipt before the latest confirmation cannot prove liveness after
-    a reconnect (`awaiting_current_data`). The publisher does not record
-    venue event times here. A healthy subscription alone cannot establish
-    quote freshness or measure exchange delay.
+    a reconnect (`awaiting_current_data`). In addition to per-symbol
+    rows, `details.candle_build_lag` reports live trade-candle build
+    delay snapshots (`exchange`, `status` in `healthy`/`elevated`/`behind`,
+    `lag_seconds`, `completed_through`, `heartbeat_at`,
+    `threshold_seconds`, `duration_seconds`) observed from recent feed
+    heartbeats (filtered by `exchange` when provided). The per-symbol
+    table itself does not record venue event times, so a healthy
+    subscription row alone cannot establish quote freshness.
 
 - **`list_recent_signals(since, instrument?, strategy?, exchange?,
     wallet_public_id?, limit=50)`** — strategy signals fired after
@@ -1264,7 +1269,7 @@ effective Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 | `list_market_views` | `read:market_views` | Newest market views with status, times and sources, also those that are no longer valid |
 | `get_market_view` | `read:market_views` | One complete market view by its ID, with its status |
 | `list_research_rounds` | `read:market_views` | Newest research rounds and what became of them |
-| `market_data_health` | `read:system_status` | Persisted per-feed health (`healthy`, `stale`, `unknown`) with explicit observation and data timestamps |
+| `market_data_health` | `read:system_status` | Persisted per-feed health (`healthy`, `stale`, `unknown`) plus live trade-candle build delay (`candle_build_lag`) |
 
 Write and decision tools (`submit_manual_order`, `cancel_order`,
 `submit_ai_review_decision`, `submit_market_view`) are not exposed to

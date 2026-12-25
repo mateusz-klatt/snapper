@@ -32,6 +32,8 @@ from mcp.types import TextContent
 from starlette.testclient import TestClient
 from starlette.types import ASGIApp
 
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshot
+from snapper.application.market_data_watchdog.feed_lag import FeedLagSnapshotStatus
 from snapper.application.services.settings import SettingsService
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
@@ -1173,3 +1175,73 @@ def test_http_transport_enforces_bearer_auth_rate_limit_and_catalog_visibility(
         )
         assert throttled_call.status_code == 429
         assert throttled_call.json()["error_code"] == "rate_limit_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_market_data_health_includes_filtered_candle_build_lag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The MCP envelope reports per-exchange trade-candle build lag snapshots.
+
+    Given: Live feed-lag snapshots for kraken (behind) and walutomat (healthy).
+    When: market_data_health is called unfiltered and with exchange="kraken" (both
+        when feed rows match and when symbol filter has no match).
+    Then: details["candle_build_lag"] exposes sorted per-exchange lag telemetry and
+        honors the normalized exchange filter.
+    """
+    _pin_clock(monkeypatch)
+    completed = _NOW - timedelta(seconds=245)
+    snapshots = [
+        FeedLagSnapshot(
+            exchange="walutomat",
+            status=FeedLagSnapshotStatus.HEALTHY,
+            lag_seconds=20,
+            completed_through=_NOW - timedelta(seconds=20),
+            heartbeat_at=_NOW,
+            threshold_seconds=180,
+            duration_seconds=120,
+        ),
+        FeedLagSnapshot(
+            exchange="kraken",
+            status=FeedLagSnapshotStatus.BEHIND,
+            lag_seconds=245,
+            completed_through=completed,
+            heartbeat_at=_NOW,
+            threshold_seconds=180,
+            duration_seconds=120,
+        ),
+    ]
+    repo = _mock_repo([_feed_row(exchange="kraken", channel="trade", symbol="BTC/EUR")])
+    server = PermissionAwareMCPServer("lag-health-test")
+    claims = _make_claims()
+    health_module.register_market_data_health_tools(
+        server,
+        repository_getter=lambda: cast(Repository, repo),
+        claims_getter=lambda: claims,
+        feed_lag_getter=lambda: snapshots,
+    )
+
+    _, _, all_env = _decode(await call_raw_tool(server, "market_data_health", {}))
+    all_details = cast(JsonObject, all_env["details"])
+    all_lag = cast(list[JsonObject], all_details["candle_build_lag"])
+    assert [item["exchange"] for item in all_lag] == ["kraken", "walutomat"]
+    assert all_lag[0] == {
+        "exchange": "kraken",
+        "status": "behind",
+        "lag_seconds": 245,
+        "completed_through": completed.isoformat(),
+        "heartbeat_at": _NOW.isoformat(),
+        "threshold_seconds": 180,
+        "duration_seconds": 120,
+    }
+
+    _, _, filtered_env = _decode(
+        await call_raw_tool(
+            server,
+            "market_data_health",
+            {"exchange": "KRAKEN", "symbol": "NO_SUCH/PAIR"},
+        )
+    )
+    filtered_details = cast(JsonObject, filtered_env["details"])
+    filtered_lag = cast(list[JsonObject], filtered_details["candle_build_lag"])
+    assert [item["exchange"] for item in filtered_lag] == ["kraken"]
