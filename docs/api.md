@@ -1233,8 +1233,19 @@ values. Always check the resolved venue, even when the quotes come from a live
 exchange. Paper fills simulate neither maker-only nor reduce-only enforcement.
 
 **Errors:** 400 (unsupported execution product or terms), 403 (disabled/forbidden),
-409 (idempotency conflict), 422 (validation or catalog capability denial),
-500 (plan could not be stored).
+409 (idempotency conflict), 422 (validation, catalog capability denial, caps
+violation, or local trader refusing orders until a restart), 500 (plan could not
+be stored).
+
+When the in-process `TraderCoordinator` owns the order's shard, has finished
+startup recovery, and refuses new orders until a restart (for all orders, an
+unassigned fill on that market, or a shard whose recovery could not be
+verified), `POST /api/orders` returns `422` at once with
+`{"detail": {"error_code": "trader_refusing_orders", "exchange": "...", "instrument": "...", "reason": "..."}}`
+and stores no plan or trade command. The `reason` matches the cause recorded in
+`last_error`. MCP `submit_manual_order` and `preview_order` apply the same check
+and return `error_code="trader_refusing_orders"`. Order cancellation remains
+unaffected.
 
 The 409 is returned only when `idempotency_key` already belongs to a current
 plan, that is, when the `uq_ep_idempotency_key` index rejects the insert. Its

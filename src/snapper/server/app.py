@@ -1588,6 +1588,7 @@ def _mount_mcp(app: FastAPI) -> None:
         tracker_getter=lambda: getattr(app.state, "rest_tracker", None),
         oauth_transport=oauth_transport,
     )
+    mcp_sub_app.state.process_factory_getter = lambda: getattr(app.state, "process_factory", None)
     app.state.mcp_sub_app = mcp_sub_app
     app.mount("/api/mcp", mcp_sub_app)
 
