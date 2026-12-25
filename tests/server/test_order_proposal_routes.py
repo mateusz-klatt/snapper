@@ -541,3 +541,40 @@ def test_waiting_proposal_survives_many_decided_and_reason_is_flattened(desk: _D
     assert len(rows) == 50
     assert rows[0]["proposal_public_id"] == waiting_id
     assert rows[0]["status"] == "waiting"
+
+
+def test_invalid_command_terms_refuse_and_passing_create_order_refusal_retries(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse malformed order terms cleanly and release proposals on transient price errors.
+
+    Given: One proposal whose leverage overflows OrderLeverage, and one whose create_order
+        raises a transient price_unavailable HTTPException.
+    When: The owner confirms each proposal.
+    Then: The invalid-terms proposal ends as refused with order_refused, while the transient
+        price refusal answers HTTP 503 and returns the proposal to waiting.
+    """
+    bad_id = desk.propose()
+    desk.change(OrderProposal, leverage=2_147_483_648)
+    bad_code, bad_done = desk.decide(bad_id)
+    assert (bad_code, bad_done["status"], bad_done["refusal_code"]) == (
+        200,
+        "refused",
+        "order_refused",
+    )
+
+    retry_id = desk.propose()
+    monkeypatch.setattr(
+        routes,
+        "create_order",
+        AsyncMock(
+            side_effect=HTTPException(
+                status_code=422,
+                detail={"error_code": "price_unavailable"},
+            )
+        ),
+    )
+    retry_code, retry_body = desk.decide(retry_id)
+    assert (retry_code, retry_body) == (503, {"error_code": "proposal_try_again"})
+    (listed,) = [row for row in desk.listed() if row["proposal_public_id"] == retry_id]
+    assert listed["status"] == "waiting"

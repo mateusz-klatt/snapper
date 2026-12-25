@@ -299,3 +299,15 @@ async def test_postgresql_counts_one_assistant_at_a_time(
     assert "pg_advisory_xact_lock" in statements[0]
     assert "clock_timestamp" in statements[1]
     assert row.created_at == now
+
+
+async def test_withdraw_non_uuid_identifier_returns_false(desk: _Desk) -> None:
+    """Reject non-UUID proposal identifiers without querying PostgreSQL UUID columns.
+
+    Given: A waiting proposal in the store.
+    When: The assistant attempts to withdraw a non-UUID identifier.
+    Then: withdraw_proposal returns False and leaves the waiting proposal untouched.
+    """
+    public_id = await desk.propose()
+    assert not await desk.withdraw("not-a-uuid", desk.new.proposer)
+    assert await desk.statuses() == {public_id: "waiting"}
