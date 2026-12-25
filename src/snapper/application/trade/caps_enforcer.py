@@ -231,7 +231,11 @@ class Guard:
 
     @property
     def exemption_audited(self) -> bool:
-        """Return whether the caller already committed ``cap_exemption`` with the order."""
+        """Return whether the caller already committed ``cap_exemption`` with the order.
+
+        Returns:
+            True once the order transaction has written or suppressed the audit row.
+        """
         return bool(self._exemption_audited)
 
     def mark_exemption_audited(self) -> None:
