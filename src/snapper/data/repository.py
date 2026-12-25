@@ -29413,7 +29413,10 @@ class SQLAlchemyRepository(Repository):
         ``price`` column is NULL still count against the rolling sum;
         the enforcer falls back to ``quantity × price`` only when catalog
         versions at command creation prove a USD quote. Missing or conflicting
-        quote evidence never borrows today's interpretation.
+        quote evidence never borrows today's interpretation. Also projects
+        ``is_protective_close`` for closing children of ``bracket`` and
+        ``trailing_stop`` plans so an unpriced exempted stop does not block
+        subsequent user orders for 24 hours.
         """
         unsafe_spec = (
             select(InstrumentSpec.id)
@@ -29456,6 +29459,17 @@ class SQLAlchemyRepository(Repository):
                 or_(Symbol.quote.is_(None), Symbol.quote != "USD", ~spot_venue, unsafe_spec)
             ).exists()
         )
+        is_protective_close = (
+            select(ExecutionPlan.id)
+            .where(
+                ExecutionPlan.public_id == TradeCommand.plan_public_id,
+                ExecutionPlan.plan_type.in_(("bracket", "trailing_stop")),
+                ExecutionPlan.side != TradeCommand.side,
+                ExecutionPlan.known_to == KNOWN_TO_MAX,
+            )
+            .correlate(TradeCommand)
+            .exists()
+        )
         async with self.session() as s:
             result = await s.execute(
                 select(
@@ -29465,6 +29479,7 @@ class SQLAlchemyRepository(Repository):
                     TradeCommand.price,
                     TradeCommand.submitted_notional_usd,
                     legacy_usd_base_notional_is_proven.label("legacy_usd_base_notional_is_proven"),
+                    is_protective_close.label("is_protective_close"),
                 ).where(
                     TradeCommand.user_public_id == user_public_id,
                     TradeCommand.command_type.in_(("create", "submit", "replace")),
@@ -29486,6 +29501,7 @@ class SQLAlchemyRepository(Repository):
                         else None
                     ),
                     "legacy_usd_base_notional_is_proven": r.legacy_usd_base_notional_is_proven,
+                    "is_protective_close": r.is_protective_close,
                 }
                 for r in result.all()
             ]
