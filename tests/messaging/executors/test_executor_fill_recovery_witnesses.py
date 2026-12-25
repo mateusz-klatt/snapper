@@ -126,6 +126,7 @@ def _setup_durable_futures_witness_executor() -> tuple[
     repo.insert_execution = AsyncMock(return_value=1)
     repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
+    repo.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenFuturesExchangeClient)
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)
@@ -285,6 +286,7 @@ def _setup_durable_witness_executor(
     repo.insert_execution = AsyncMock(return_value=1)
     repo.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     repo.get_executions_for_order = AsyncMock(return_value=[])
+    repo.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
     executor.repository = repo
     executor.exchange_client = AsyncMock(spec=KrakenExchangeClient)
     executor.exchange_client._log_order_update_to_db = AsyncMock(return_value=1)

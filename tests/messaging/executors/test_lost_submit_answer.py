@@ -568,3 +568,28 @@ async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> No
     executor._publish_order_status.assert_awaited_once_with(
         order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
     )
+
+
+async def test_dispatched_unreadable_row_defers_without_alert() -> None:
+    """Defer a dispatched snapshot silently when its orders row cannot be read.
+
+    Given: An unresolved dispatched command whose orders-row lookup fails transiently.
+    When: _adopt_dispatched_snapshot runs for the open venue snapshot.
+    Then: The order is not added to pending_orders, _adopt_found_order is skipped, and
+        no UNKNOWN row-conflict alert is published.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        side_effect=RuntimeError("db read failed")
+    )
+    executor._adopt_found_order = AsyncMock()
+    executor._publish_order_status = AsyncMock(return_value=True)
+    cmd = _make_cmd_row(created_at=datetime.now(UTC))
+    order = make_order(client_order_id=cmd["client_order_id"], instrument=cmd["instrument"])
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    await executor._adopt_dispatched_snapshot(cmd, order, snapshot, order.client_order_id, "kraken")
+
+    assert order.client_order_id not in executor.pending_orders
+    executor._adopt_found_order.assert_not_awaited()
+    executor._publish_order_status.assert_not_awaited()
