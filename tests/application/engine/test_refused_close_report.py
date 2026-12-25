@@ -388,7 +388,7 @@ async def test_refused_stop_alerts_apart_from_a_refused_close(desk: _Desk) -> No
         ("Stop ended", f"The trailing stop {ended}"),
     ]
     assert stored[1:] == [
-        f"refused_reduction.stop_waiting.{scope}.plan-1",
+        f"refused_reduction.stop_waiting.{scope}.plan-1.{LIVE_HALT_LATCHED}",
         f"refused_reduction.stop_ended.{scope}.plan-1",
         f"refused_reduction.stop_ended.{scope}.plan-2",
     ]

@@ -6,6 +6,7 @@ live position goes to the owners of its wallet: the position may still be open.
 Refused entries and paper orders without a user stay silent.
 """
 
+import hashlib
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final
@@ -35,6 +36,9 @@ Every retry is a new order, so the client order id cannot identify repeats.
 
 REFUSED_REDUCTION_KEY_PREFIX: Final[str] = "refused_reduction"
 """Start of the key that all alerts about one refused close share."""
+
+_MAX_DEDUP_KEY_LENGTH: Final[int] = 200
+_DEDUP_KEY_DIGEST_LENGTH: Final[int] = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +70,8 @@ class RefusedReduction:
         plan_public_id: Plan of that stop, or an empty string. Each plan and state
             has a window of its own, so one stop never hides what became of
             another one.
+        reason: Refusal code, used to give waiting-stop reasons separate dedup
+            windows so a second refusal is never suppressed for 15 minutes.
     """
 
     wallet_public_id: str
@@ -75,6 +81,7 @@ class RefusedReduction:
     paired: bool = False
     stop: Literal["waiting", "ended"] | None = None
     plan_public_id: str = ""
+    reason: str = ""
 
 
 def _is_live_reduction(data: OrderData) -> bool:
@@ -120,6 +127,15 @@ async def _wallet_audience(
     return dict.fromkeys(observers)
 
 
+def _bound_dedup_key(key: str) -> str:
+    """Keep dedup keys within AlertEvent.dedup_key String(200) without collapsing distinct keys."""
+    if len(key) <= _MAX_DEDUP_KEY_LENGTH:
+        return key
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:_DEDUP_KEY_DIGEST_LENGTH]
+    prefix_len = _MAX_DEDUP_KEY_LENGTH - _DEDUP_KEY_DIGEST_LENGTH - 1
+    return f"{key[:prefix_len]}.{digest}"
+
+
 async def resolve_reduction_audience(
     position: RefusedReduction, repo: Repository, now: datetime
 ) -> RejectionAudience:
@@ -147,7 +163,9 @@ async def resolve_reduction_audience(
     ]
     if position.plan_public_id:
         parts.append(position.plan_public_id)
-    key = ".".join(parts)
+    if position.stop == "waiting" and position.reason:
+        parts.append(position.reason)
+    key = _bound_dedup_key(".".join(parts))
     candidates = await _wallet_audience(position, repo, now)
     return await _without_notified(key, candidates, repo, now, REFUSED_REDUCTION_WINDOW_SECONDS)
 
