@@ -692,6 +692,13 @@ alerted yet, because the lookups may settle the order within seconds. If they
 don't, a second ``unknown`` without this marker follows, and that one alerts.
 """
 
+ORDER_STATUS_REASON_ROW_CONFLICT = "own_record_conflict"
+"""``OrderData.reason`` marker on ``unknown`` when our own row contradicts the venue.
+
+The venue has the order, but the executor doesn't adopt it, because its
+``orders`` row names another venue order or has already ended.
+"""
+
 ORDER_STATUS_REASON_ADOPTED = "adopted"
 """``OrderData.reason`` marker on adoption-shaped ACCEPTED publishes (#155).
 

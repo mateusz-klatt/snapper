@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.core.types import ORDER_STATUS_REASON_ROW_CONFLICT
 from snapper.core.types import ORDER_STATUS_REASON_VENUE_LOOKUP
 from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
@@ -438,21 +439,55 @@ async def test_adoption_stops_when_row_repair_refuses_contradicting_row(
     ) == (None, None, None, None)
 
 
-async def test_adoption_proceeds_when_row_repair_hits_database_error() -> None:
-    """Keep best-effort adoption when row repair fails with a storage error.
+@pytest.mark.parametrize("earlier_round", [False, True], ids=["first-round", "second-round"])
+async def test_adoption_waits_while_the_row_cannot_be_read(earlier_round: bool) -> None:
+    """Never adopt at zero fills when the row and its fills are unreadable.
 
-    Given: An executor whose existing-row lookup raises a database error.
-    When: _adopt_found_order runs for that order.
-    Then: Adoption still proceeds and publishes ACCEPTED, matching the documented
-        best-effort storage failure contract.
+    Given: An order whose row has 0.5 booked, in a database outage that either
+        starts before the first round or while that round reads the fills.
+    When: _adopt_found_order runs.
+    Then: Every round waits, and nothing is bound or accepted.
     """
     executor = _make_sweep_executor()
     executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
         executor, type(executor)
     )
+    outage = RuntimeError("db down")
     executor.repository.get_order_identity_for_client_order_id = AsyncMock(
-        side_effect=RuntimeError("db down")
+        side_effect=(
+            [(5, "ord-pub-1", "ex-1", 0.5, "open", None), outage] if earlier_round else outage
+        )
     )
+    executor.repository.get_executions_for_order = AsyncMock(side_effect=outage)
+    if earlier_round:
+        executor._seed_adoption_watermarks = AsyncMock(return_value=False)
+    executor._finalize_accepted_submit = AsyncMock()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD")
+    pending = PendingOrderState(request=order, submit_ambiguous=True)
+    snapshot = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    for _ in range(1 + earlier_round):
+        assert await executor._adopt_found_order(order, pending, snapshot) is False
+
+    executor._finalize_accepted_submit.assert_not_awaited()
+    executor.exchange_client._log_order_to_db.assert_not_awaited()
+    assert pending.submit_ambiguous is True
+    assert pending.adoption_refused is False
+    assert (pending.db_order_id, pending.published_total_record) == (None, None)
+
+
+async def test_adoption_proceeds_when_the_first_row_cannot_be_written() -> None:
+    """An order that has no row has no booked fills either.
+
+    Given: A lookup that finds no row, and a failing write of the first one.
+    When: _adopt_found_order runs.
+    Then: The order is adopted without a row.
+    """
+    executor = _make_sweep_executor()
+    executor._adopt_found_order = type(executor)._adopt_found_order.__get__(
+        executor, type(executor)
+    )
+    executor.exchange_client._log_order_to_db = AsyncMock(side_effect=RuntimeError("db down"))
     executor._finalize_accepted_submit = AsyncMock()
     order = make_order(client_order_id="cid-1", instrument="BTC-USD")
     pending = PendingOrderState(request=order, submit_ambiguous=True)
@@ -464,6 +499,52 @@ async def test_adoption_proceeds_when_row_repair_hits_database_error() -> None:
         is True
     )
     executor._finalize_accepted_submit.assert_awaited_once()
+    assert pending.db_order_id is None
+
+
+async def test_refused_ghost_alerts_once_from_the_second_cycle() -> None:
+    """Report an open order that contradicts our row, but not a listing that lags.
+
+    Given: An open venue order whose row names another venue order, and a first
+        send of the alert that fails.
+    When: The ghost sweep runs four times.
+    Then: The first cycle is silent, the second and third send, the fourth is silent.
+    """
+    executor = _make_sweep_executor()
+    executor.repository.get_active_create_command_by_client_order_id = AsyncMock(
+        return_value=_make_cmd_row()
+    )
+    executor.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-1", "ex-other", 0.0, "open", None)
+    )
+    executor._publish_order_status = AsyncMock(side_effect=[False, True])
+    sent = []
+
+    for _ in range(4):
+        await executor._adopt_ghost_orders([_make_order_snapshot()], set(), set())
+        sent.append(executor._publish_order_status.await_count)
+
+    assert sent == [0, 1, 2, 2]
+    assert executor._publish_order_status.await_args.kwargs == {
+        "reason": ORDER_STATUS_REASON_ROW_CONFLICT
+    }
+    assert executor.pending_orders == {}
+
+
+async def test_refused_ghosts_are_forgotten_beyond_the_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The memory of refused orders stays small.
+
+    Given: Room for one refused order.
+    When: Two orders are refused.
+    Then: Only the newer one is remembered.
+    """
+    monkeypatch.setattr(executor_base, "_GHOST_FOREIGN_WARNED_MAX", 1)
+    executor = _make_sweep_executor()
+    for cid in ("cid-1", "cid-2"):
+        await executor._report_refused_ghost(make_order(client_order_id=cid))
+    assert list(executor._refused_ghosts) == ["cid-2"]
 
 
 async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> None:
@@ -490,7 +571,9 @@ async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> No
 
     assert order.client_order_id not in executor.pending_orders
     executor._adopt_found_order.assert_not_awaited()
-    executor._publish_order_status.assert_awaited_once_with(order, OrderEventEnum.UNKNOWN)
+    executor._publish_order_status.assert_awaited_once_with(
+        order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
+    )
 
 
 async def test_second_lookup_leaves_an_order_alone_that_the_first_one_rejected(
