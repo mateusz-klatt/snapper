@@ -531,6 +531,19 @@ to `caps_enforcer_getter` at registration.
     exchange other than `paper` returns `live_preview_unavailable`. Access is the
     same as for `get_wallet_overview`.
 
+- **`propose_order(order: PaperOrderPreview, reason, idempotency_key, replaces?)`**,
+    **`list_order_proposals()`** and
+    **`withdraw_order_proposal(proposal_public_id)`** — proposals for the owner
+    of the login. They create no order. `propose_order` runs `preview_order`
+    first and stores only an order that would be accepted now, else it returns
+    `order_would_be_refused` or the code of the preview. A proposal waits 60
+    minutes, at most 5 wait at once, and it can't be changed, only replaced.
+    After a lost answer, repeat the call with the same `idempotency_key` and
+    the same arguments. You get the stored proposal, not a second one.
+    They need an OAuth login with the scope `snapper.propose`. **No client can
+    get this scope yet.** The owner confirms or rejects each proposal in the
+    web app, on the page of the orders.
+
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
     mode (both `since` + `until` ISO 8601 UTC) returns chronological

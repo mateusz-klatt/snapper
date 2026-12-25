@@ -6,6 +6,9 @@ from snapper.auth.domain.permissions import Permission
 
 SNAPPER_READ = "snapper.read"
 SNAPPER_ACCOUNT_READ = "snapper.account.read"
+SNAPPER_PROPOSE = "snapper.propose"
+"""Propose orders for the owner to confirm. No login can get it yet: it stays outside the
+ceiling below until the owner can confirm a proposal and the consent page names the scope."""
 SNAPPER_TRADE = "snapper.trade"
 SNAPPER_REVIEW_WRITE = "snapper.review.write"
 SNAPPER_RESEARCH_WRITE = "snapper.research.write"
@@ -21,12 +24,18 @@ VALID_OAUTH_SCOPES = frozenset(
     {
         SNAPPER_READ,
         SNAPPER_ACCOUNT_READ,
+        SNAPPER_PROPOSE,
         SNAPPER_TRADE,
         SNAPPER_REVIEW_WRITE,
         SNAPPER_RESEARCH_WRITE,
         OFFLINE_ACCESS,
     }
 )
+
+READING_OAUTH_SCOPES = frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ})
+"""A tool that needs nothing else changes nothing."""
+
+_PROPOSING_SCOPES = READING_OAUTH_SCOPES | {SNAPPER_PROPOSE}
 
 TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "list_instruments": frozenset({SNAPPER_READ}),
@@ -41,6 +50,9 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "list_venue_account_states": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
     "get_wallet_overview": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
     "preview_order": frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ}),
+    "propose_order": _PROPOSING_SCOPES,
+    "list_order_proposals": _PROPOSING_SCOPES,
+    "withdraw_order_proposal": _PROPOSING_SCOPES,
     "get_position_cycle": frozenset({SNAPPER_READ}),
     "list_ai_reviews": frozenset({SNAPPER_READ}),
     "get_ai_review_aftermath": frozenset({SNAPPER_READ}),
@@ -67,6 +79,7 @@ _SCOPE_PERMISSIONS: dict[str, frozenset[Permission]] = {
         }
     ),
     SNAPPER_ACCOUNT_READ: frozenset({Permission.READ_ACCOUNT_STATE}),
+    SNAPPER_PROPOSE: frozenset({Permission.PROPOSE_ORDERS}),
     SNAPPER_TRADE: frozenset({Permission.CREATE_ORDERS, Permission.CANCEL_ORDERS}),
     SNAPPER_REVIEW_WRITE: frozenset({Permission.SUBMIT_AI_REVIEW_DECISION}),
     SNAPPER_RESEARCH_WRITE: frozenset({Permission.SUBMIT_MARKET_VIEW}),

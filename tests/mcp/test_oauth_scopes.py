@@ -9,6 +9,7 @@ import snapper.mcp.oauth.scopes as oauth_scopes
 from snapper.auth.domain.permissions import Permission
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
+from snapper.mcp.oauth.scopes import SNAPPER_PROPOSE
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import SNAPPER_RESEARCH_WRITE
 from snapper.mcp.oauth.scopes import SNAPPER_REVIEW_WRITE
@@ -111,6 +112,7 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
             {
                 SNAPPER_READ,
                 SNAPPER_ACCOUNT_READ,
+                SNAPPER_PROPOSE,
                 SNAPPER_TRADE,
                 SNAPPER_REVIEW_WRITE,
                 SNAPPER_RESEARCH_WRITE,

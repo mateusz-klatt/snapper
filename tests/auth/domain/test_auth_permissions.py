@@ -2252,7 +2252,9 @@ class TestCapabilityPermissionSets:
         named = [Permission.READ_POSITIONS.value, account.value]
         version_two = [p.value for p in self._v2_role_permissions(UserRole.AI_DELEGATE)]
 
-        assert {UserRole.AI_DELEGATE: frozenset({account})} == OAUTH_ONLY_PERMISSIONS
+        assert {
+            UserRole.AI_DELEGATE: frozenset({account, Permission.PROPOSE_ORDERS})
+        } == OAUTH_ONLY_PERMISSIONS
         assert account not in get_effective_permissions(UserRole.AI_DELEGATE)
         assert account not in get_effective_permissions(UserRole.AI_DELEGATE, version_two, 2)
         assert account in get_effective_permissions(UserRole.AI_DELEGATE, named, 4)

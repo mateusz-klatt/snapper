@@ -1151,6 +1151,40 @@ Permission `read:orders`, and the same wallets as `GET /api/orders`.
 GET /api/orders/not-placed?hours=24&limit=20
 ```
 
+### Order proposals of an assistant
+
+An assistant proposes a paper order over MCP, and its owner decides here. All
+three routes need `create:orders`, `manage:ai_integration`, and the session
+cookies of the web app. A request with an `Authorization` header gets 403,
+whatever its token may do. Whoever has the owner's password or session cookies
+counts as the owner, as everywhere in the web app. The two `POST` routes need
+the CSRF token, and non-UUID path IDs return HTTP 422.
+
+| Route | What it does |
+|---|---|
+| `GET /api/order-proposals` | Up to 50 proposals of your assistants (`waiting` and `confirming` first, then newest decided). A waiting one also has `price_now_usd` |
+| `POST /api/order-proposals/{id}/reject` | Ends a waiting proposal |
+| `POST /api/order-proposals/{id}/confirm` | Checks everything again and makes the order |
+
+`confirm` returns the proposal. Its `status` says what happened:
+
+- `confirmed`: the execution plan and the owner's `create` command for this
+  wallet exist, `plan_public_id` is its execution plan. The ID of the proposal
+  is the idempotency key, so there is never a second order.
+- `confirming`: a timeout or server error left it open whether the order was
+  made. The database is checked again on the next access after the 2-minute
+  confirmation lease (well above the 60 s order timeout).
+- `refused`: no order was made and none will be. `refusal_code` is
+  `proposal_grant_ended`, `proposal_price_moved` (more than 1 % since the
+  proposal), `proposal_live_not_supported`, `instrument_identity_mismatch`,
+  `order_not_made` (a plan used the key without the owner's `create` command),
+  the `cap_type` or `error_code` of `POST /api/orders`, or `order_refused`.
+
+HTTP 409 with `proposal_not_waiting` means that the proposal is unknown, not
+yours, already decided, or being confirmed right now. HTTP 503 with
+`proposal_try_again` means that no order was made for a passing reason, for
+example a missing price. The proposal waits again.
+
 ### POST /api/orders
 
 Create a manual order via a `manual_once` execution plan. Requires

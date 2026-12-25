@@ -10,6 +10,7 @@ import base64
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -36,6 +37,7 @@ from snapper.core.json_types import JsonObject
 from snapper.data.models import OAuthAuthorizationRequest
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OAuthRefreshToken
+from snapper.mcp.oauth.contracts import OAuthPendingDescription
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
@@ -405,6 +407,34 @@ def test_invalid_authorize_parameters_redirect_back_with_an_error(
     assert f"{target.scheme}://{target.netloc}{target.path}" == _REDIRECT_URI
     query = parse_qs(target.query)
     assert query == {"error": [error], "state": ["opaque-state"], "iss": [_ISSUER]}
+
+
+@pytest.mark.parametrize(
+    ("scopes", "is_read_only"),
+    [
+        (("snapper.read", "snapper.account.read", "offline_access"), True),
+        (("snapper.read", "snapper.propose"), False),
+        (("snapper.read", "snapper.trade"), False),
+    ],
+)
+def test_consent_says_read_only_only_when_it_is(
+    case: HttpCase, monkeypatch: pytest.MonkeyPatch, scopes: tuple[str, ...], is_read_only: bool
+) -> None:
+    """The consent page promises reading only to a client that can do nothing else.
+
+    Given a pending request with only reading scopes, or with another one among them.
+    When the owner's consent page reads it.
+    Then read_only is true only for the first.
+    """
+    describe = MCPOAuthService.describe_authorization_request
+
+    async def with_scopes(service: MCPOAuthService, raw: str) -> OAuthPendingDescription:
+        """Return the real detail with other scopes, which no client can request yet."""
+        return replace(await describe(service, raw), scopes=scopes)
+
+    monkeypatch.setattr(MCPOAuthService, "describe_authorization_request", with_scopes)
+    payload = _describe(case, _pending(case)).json()["payload"]
+    assert (payload["scopes"], payload["read_only"]) == (list(scopes), is_read_only)
 
 
 def test_authorize_is_refused_while_live_integration_is_disabled(case: HttpCase) -> None:

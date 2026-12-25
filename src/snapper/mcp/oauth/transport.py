@@ -14,6 +14,7 @@ from mcp.types import ToolAnnotations
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.data.repository import Repository
 from snapper.mcp.oauth.contracts import MCPOAuthError
+from snapper.mcp.oauth.scopes import READING_OAUTH_SCOPES
 from snapper.mcp.oauth.scopes import TOOL_OAUTH_SCOPES
 from snapper.mcp.oauth.service import MCPOAuthService
 
@@ -76,14 +77,14 @@ class MCPOAuthTransport:
 
 
 def oauth_tool_list(tools: list[Tool], access: AccessToken) -> list[Tool]:
-    """Filter and describe protected tools for the initial read-only OAuth catalog.
+    """Filter and describe protected tools for the OAuth catalog.
 
     Args:
         tools: Tool descriptors from the SDK registration.
         access: Verified OAuth context carrying the current scopes.
 
     Returns:
-        Scope-eligible descriptors with read annotations and security schemes.
+        Scope-eligible descriptors with security schemes.
     """
     visible: list[Tool] = []
     granted = set(access.scopes)
@@ -91,12 +92,14 @@ def oauth_tool_list(tools: list[Tool], access: AccessToken) -> list[Tool]:
         required = TOOL_OAUTH_SCOPES.get(tool.name)
         if required is None or not required <= granted:
             continue
-        annotation = ToolAnnotations(
-            read_only_hint=True,
-            destructive_hint=False,
-            idempotent_hint=True,
-            open_world_hint=False,
-        )
+        annotation = tool.annotations
+        if required <= READING_OAUTH_SCOPES:
+            annotation = ToolAnnotations(
+                read_only_hint=True,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
+            )
         metadata = {
             **(tool.meta or {}),
             "securitySchemes": [{"type": "oauth2", "scopes": sorted(required)}],
