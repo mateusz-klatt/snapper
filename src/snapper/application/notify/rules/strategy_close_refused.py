@@ -154,6 +154,7 @@ class StrategyCloseRefusedRule(AlertRule):
                 paired=page.paired_leg is not None,
                 stop=page.stop,
                 plan_public_id=page.plan_public_id,
+                reason=page.reason,
             ),
             repo,
             now,
