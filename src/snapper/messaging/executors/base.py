@@ -1044,6 +1044,8 @@ class PendingOrderState:
             one atomic section (see ``_book_correlated_fill``). Lifecycle
             is tied to the entry itself, so the lock vanishes with the
             order and cannot leak.
+        lookup_lock: Lets one lookup at a time decide what became of an
+            ambiguous submit. Two at once could reject and accept the same order.
         confirmed_requested_cancel: Venue-confirmed cancel awaiting evidence
             or projection. Native Futures reconciliation retries it directly.
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
@@ -1127,6 +1129,7 @@ class PendingOrderState:
     adopted_accept_publish_pending: bool = field(default=False)
     open_row_projected: bool = field(default=False)
     fill_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    lookup_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     confirmed_requested_cancel: OrderCancelData | None = field(default=None)
     terminal_filled_quantity: float = 0.0
     terminal_review_at: float | None = None
@@ -4683,7 +4686,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         order: OrderRequestData,
         exchange_order_id: str,
         *,
-        flush_orphans: bool = True,
         adopted: bool = False,
     ) -> None:
         """Record and publish acceptance of a venue-confirmed live order.
@@ -4697,21 +4699,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         accepted, fills correlate via client_by_exchange) takes priority
         over the durable row, which recon heals.
 
-        Orphaned-execution flushing happens AFTER the durable-write
-        attempt: a buffered fill can complete the order and pop its
-        pending entry, which would make the ``accept_event_pending``
-        flag unsettable if the write failed. Callers that immediately
-        project the order from a REST snapshot (the terminal-verified
-        ambiguous path) pass ``flush_orphans=False`` to skip the
-        BACKGROUND flush here and instead drain the orphan buffer
-        inline via ``_flush_orphaned_inline`` before reconciling — full
-        WS fill fidelity, no interleaving with the synthetic terminal.
+        The order's ``fill_lock`` is held from the moment its venue ID is
+        linked until its buffered early fills are booked. A report that ends
+        the order can arrive while the acceptance is being stored. Without the
+        lock it would close the order first, and the early fill, with its trade
+        ID and its fees, would find no order any more. The early fills are
+        booked last, because one of them can complete the order and drop its
+        entry, which the flags of a failed write or publish still need.
 
         Args:
             order: The original order request.
             exchange_order_id: Venue-assigned order id from the submit.
-            flush_orphans: When False, skip orphaned-execution flushing
-                for this order (caller projects fills from REST).
             adopted: When True the ACCEPTED publish carries
                 ``reason="adopted"`` — the running engine's re-arm
                 signal (#155) — and a FAILED publish parks
@@ -4721,7 +4719,41 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 intent it armed at submit time).
         """
         exchange_name = self._get_exchange_name()
-        self.client_by_exchange[exchange_order_id] = order.client_order_id
+        pending = self.pending_orders.get(order.client_order_id)
+        if pending is None:
+            self.client_by_exchange[exchange_order_id] = order.client_order_id
+            await self._announce_accepted_order(order, exchange_order_id, None, adopted=adopted)
+            self._try_process_orphaned(exchange_order_id, order.client_order_id)
+        else:
+            async with pending.fill_lock:
+                self.client_by_exchange[exchange_order_id] = order.client_order_id
+                await self._announce_accepted_order(
+                    order, exchange_order_id, pending, adopted=adopted
+                )
+                orphans = self.orphaned_executions.pop(exchange_order_id, [])
+                await self._book_orphans(orphans, pending, exchange_name)
+        logger.info(
+            f"[{exchange_name}] Order {order.client_order_id} "
+            f"accepted as {exchange_order_id}, waiting for execution"
+        )
+
+    async def _announce_accepted_order(
+        self,
+        order: OrderRequestData,
+        exchange_order_id: str,
+        pending: PendingOrderState | None,
+        *,
+        adopted: bool,
+    ) -> None:
+        """Store the acceptance and publish it, and mark on the entry what failed.
+
+        Args:
+            order: The original order request.
+            exchange_order_id: Venue-assigned order id.
+            pending: The tracked entry, or None when the order isn't tracked.
+            adopted: Whether the publish carries the re-arm reason.
+        """
+        exchange_name = self._get_exchange_name()
         accept_event: RecordVenueEventParams = {
             "event_type": "order_accepted",
             "exchange_name": exchange_name,
@@ -4740,30 +4772,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"persist — order is LIVE; recon will retry the durable write"
             )
             self._unhealed_accept_events[order.client_order_id] = accept_event
-            pending = self.pending_orders.get(order.client_order_id)
             if pending is not None:
                 pending.accept_event_pending = True
-        if flush_orphans:
-            self._try_process_orphaned(exchange_order_id, order.client_order_id)
         published = await self._publish_order_status(
             order,
             OrderEventEnum.ACCEPTED,
             exchange_order_id,
             reason=_ADOPTED_REARM_REASON if adopted else None,
         )
-        if adopted and not published:
-            adopted_pending = self.pending_orders.get(order.client_order_id)
-            if adopted_pending is not None:
-                adopted_pending.adopted_accept_publish_pending = True
-                logger.warning(
-                    f"[{exchange_name}] adoption ACCEPTED publish failed for "
-                    f"{order.client_order_id} — the running engine's re-arm signal "
-                    f"is parked; recon retries until it lands"
-                )
-        logger.info(
-            f"[{exchange_name}] Order {order.client_order_id} "
-            f"accepted as {exchange_order_id}, waiting for execution"
-        )
+        if adopted and not published and pending is not None:
+            pending.adopted_accept_publish_pending = True
+            logger.warning(
+                f"[{exchange_name}] adoption ACCEPTED publish failed for "
+                f"{order.client_order_id} — the running engine's re-arm signal "
+                f"is parked; recon retries until it lands"
+            )
 
     async def _verify_ambiguous_submit(
         self,
@@ -4840,6 +4863,31 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Returns:
             True when the order was resolved (accepted or rejected);
             False when verification could not produce an answer.
+        """
+        async with pending.lookup_lock:
+            if pending.exchange_order_id or self._is_forgotten(order, pending):
+                return True
+            return await self._look_up_ambiguous_submit(order, pending, error)
+
+    def _is_forgotten(self, order: OrderRequestData, pending: PendingOrderState) -> bool:
+        """Tell whether an earlier lookup already rejected this order and dropped its entry."""
+        return self.pending_orders.get(order.client_order_id) is not pending
+
+    async def _look_up_ambiguous_submit(
+        self,
+        order: OrderRequestData,
+        pending: PendingOrderState,
+        error: AmbiguousOrderSubmitError | None,
+    ) -> bool:
+        """Run one bounded round of lookups while the caller holds ``lookup_lock``.
+
+        Args:
+            order: The original order request.
+            pending: The parked pending entry for the order.
+            error: The failure that made the submit ambiguous, or None.
+
+        Returns:
+            True when the order was accepted or rejected, False without an answer.
         """
         exchange_name = self._get_exchange_name()
         if self.exchange_client is None:
@@ -5037,9 +5085,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Adopt an order the venue confirmed exists under our client id.
 
         Shared by the ambiguous-submit verifier and the stale-frame
-        gate: records the venue id on the pending entry, writes the
-        ``orders`` row that only an answered submit writes by itself,
-        finalizes acceptance, and — for an already-terminal snapshot —
+        gate: writes the ``orders`` row that only an answered submit writes
+        by itself, then records the venue id on the pending entry (from then
+        on reconciliation compares its fills, so the booked ones must be
+        known), finalizes acceptance, and — for an already-terminal snapshot —
         drains any buffered orphan fill inline before projecting through
         the disappeared-order reconciler (full WS fidelity, no background
         interleaving).
@@ -5103,14 +5152,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return False
         exchange_name = self._get_exchange_name()
-        pending.submit_ambiguous = False
-        pending.exchange_order_id = snapshot.id
         if pending.db_order_id is None and not await self._bind_adopted_order_row(
             order, snapshot, pending
         ):
             pending.submit_ambiguous = True
-            pending.exchange_order_id = None
             return False
+        pending.submit_ambiguous = False
+        pending.exchange_order_id = snapshot.id
         is_live = snapshot.status in (
             ExchangeOrderStatusEnum.PENDING,
             ExchangeOrderStatusEnum.PENDING_NEW,
@@ -5118,11 +5166,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ExchangeOrderStatusEnum.OPEN,
             ExchangeOrderStatusEnum.PARTIALLY_FILLED,
         )
-        await self._finalize_accepted_submit(
-            order, snapshot.id, flush_orphans=is_live, adopted=is_live
-        )
+        await self._finalize_accepted_submit(order, snapshot.id, adopted=is_live)
         if not is_live:
-            await self._flush_orphaned_inline(snapshot.id)
             await self._reconcile_disappeared_order(exchange_name, snapshot.id, pending)
         return True
 
@@ -9116,7 +9161,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._ambiguous_rotation_offset = start + min(ambiguous_budget, len(ambiguous_cids))
         for cid in ambiguous_cids[:ambiguous_budget]:
             entry = self.pending_orders.get(cid)
-            if entry is None or entry.exchange_order_id:
+            if entry is None or entry.exchange_order_id or entry.lookup_lock.locked():
                 continue
             await self._resolve_ambiguous_pending(entry)
         if len(ambiguous_cids) > ambiguous_budget:
@@ -11279,8 +11324,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 await self._process_execution(execution)
             return
         async with holder.fill_lock:
-            for execution, _ in orphans:
-                await self._apply_buffered_execution(execution, holder, exchange_name)
+            await self._book_orphans(orphans, holder, exchange_name)
+
+    async def _book_orphans(
+        self,
+        orphans: list[tuple[ExecutionUpdate, float]],
+        holder: PendingOrderState,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Book buffered frames in arrival order while the caller holds ``holder.fill_lock``."""
+        for execution, _ in orphans:
+            await self._apply_buffered_execution(execution, holder, exchange_name)
 
     async def _apply_buffered_execution(
         self,

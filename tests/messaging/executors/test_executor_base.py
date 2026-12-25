@@ -8755,7 +8755,9 @@ class TestAmbiguousVerification:
             acceptance semantics).
         """
         ex = self._executor(monkeypatch)
-        ex._try_process_orphaned = MagicMock()
+        ex._apply_buffered_execution = AsyncMock()
+        orphan = _orphan_trade("ex-ver-3", "f1", cum_qty=0.1, last_qty=0.1, price=1.0)
+        ex.orphaned_executions["ex-ver-3"] = [(orphan, 0.0)]
         ex.exchange_client.find_order_by_client_id = AsyncMock(
             return_value=SimpleNamespace(
                 id="ex-ver-3", status=base_module.ExchangeOrderStatusEnum.OPEN, symbol="BTC-USD"
@@ -8763,7 +8765,9 @@ class TestAmbiguousVerification:
         )
         order = make_order()
         await ex._handle_ambiguous_submit(order, self._ambiguous(order))
-        ex._try_process_orphaned.assert_called_once_with("ex-ver-3", order.client_order_id)
+        ex._apply_buffered_execution.assert_awaited_once()
+        assert ex._apply_buffered_execution.await_args.args[0] is orphan
+        assert not ex.orphaned_executions
 
     @pytest.mark.asyncio
     async def test_found_terminal_drains_orphan_inline_before_reconcile(
