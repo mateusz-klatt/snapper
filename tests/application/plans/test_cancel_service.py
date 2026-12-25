@@ -14,12 +14,15 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 from asyncpg.exceptions import UniqueViolationError
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql.asyncpg import AsyncAdapt_asyncpg_dbapi
 from sqlalchemy.exc import IntegrityError
 
@@ -37,6 +40,9 @@ from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import ExecutionPlanInsertRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 
@@ -1562,3 +1568,273 @@ class TestIsCancelIdempotencyKeyUniqueViolation:
             _SqliteOrigError("UNIQUE constraint failed: trade_commands.client_order_id"),
         )
         assert _is_cancel_idempotency_key_unique_violation(exc) is False
+
+
+class TestStrandedCancelRetry:
+    """Immediate re-emission when a ``cancel_requested`` plan lacks a pending cancel command."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stored_key", "retry_key"),
+        [("key-1", "key-1"), ("key-1", None), (None, None), (None, "key-2")],
+    )
+    async def test_protective_retry_emits_missing_cancel_immediately(
+        self, stored_key: str | None, retry_key: str | None
+    ) -> None:
+        """Re-emit the missing protective cancel on same-key or keyless retry.
+
+        Given: A live Kraken protective plan stranded in ``cancel_requested``
+            with no pending cancel command.
+        When: The caller retries cancellation with the same key, no key, or a
+            key after a keyless claim, and then calls once more after emission.
+        Then: The retry inserts the cancel command immediately and returns the
+            plan; once a pending cancel exists, no duplicate is inserted.
+        """
+        plan = _make_plan(status="cancel_requested", cancel_idempotency_key=stored_key)
+        plan["plan_type"] = "bracket"
+        plan["params"] = {
+            "child_client_order_ids": ["replacement-1"],
+            "native_instrument": "BTC-USD",
+        }
+        repo = _build_repo(plan=plan, exchange_order_id="exo-rep-1")
+        repo.has_pending_cancel_command = AsyncMock(side_effect=[False, True])
+        repo.get_active_create_command_by_client_order_id = AsyncMock(return_value=None)
+        repo.get_order_lifecycle_events = AsyncMock(return_value=[])
+
+        repaired = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key=retry_key,
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+        assert repaired == plan
+        repo.insert_trade_command.assert_awaited_once()
+        cmd = repo.insert_trade_command.await_args.args[0]
+        assert cmd["client_order_id"] == "replacement-1"
+        assert cmd["exchange_order_id"] == "exo-rep-1"
+
+        if stored_key is not None and stored_key == retry_key:
+            replay = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id="plan-1",
+                idempotency_key=retry_key,
+                principal=_make_principal(),
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert replay == plan
+            repo.insert_trade_command.assert_awaited_once()
+        else:
+            with pytest.raises(PlanCancelInProgressError):
+                await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id="plan-1",
+                    idempotency_key=retry_key,
+                    principal=_make_principal(),
+                    repo=repo,
+                    tracker=_make_tracker(),
+                    caps_enforcer=_admit_enforcer(),
+                )
+            repo.insert_trade_command.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_stranded_cancel_without_target_keeps_existing_behavior(self) -> None:
+        """Do not emit when the plan lacks a cancellable child target.
+
+        Given: A ``cancel_requested`` protective plan missing ``native_instrument``.
+        When: Retried with the same key and then without a key.
+        Then: Same-key replay returns the plan without emitting and keyless
+            retry raises :class:`PlanCancelInProgressError`.
+        """
+        plan = _make_plan(
+            status="cancel_requested",
+            cancel_idempotency_key="key-1",
+            native_instrument=None,
+        )
+        plan["plan_type"] = "trailing_stop"
+        repo = _build_repo(plan=plan)
+        repo.has_pending_cancel_command = AsyncMock(return_value=False)
+
+        replayed = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+        assert replayed == plan
+        repo.has_pending_cancel_command.assert_not_awaited()
+        repo.insert_trade_command.assert_not_awaited()
+
+        with pytest.raises(PlanCancelInProgressError):
+            await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id="plan-1",
+                idempotency_key=None,
+                principal=_make_principal(),
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+
+    @pytest.mark.asyncio
+    async def test_standard_stranded_plan_retry_emits_and_surfaces_emit_errors(self) -> None:
+        """Re-emit a missing cancel for a non-protective plan stuck in ``cancel_requested``.
+
+        Given: A ``manual_once`` plan stuck in ``cancel_requested`` with no
+            pending cancel command.
+        When: Retried once while insert fails and then again after the fault clears.
+        Then: The failed retry raises :class:`PlanCancelEmitError`, and the
+            following retry inserts the cancel command immediately.
+        """
+        plan = _make_plan(status="cancel_requested", cancel_idempotency_key="key-1")
+        failure = RuntimeError("transient db error")
+        repo = _build_repo(plan=plan, exchange_order_id="exo-1")
+        repo.has_pending_cancel_command = AsyncMock(return_value=False)
+        repo.insert_trade_command = AsyncMock(side_effect=[failure, (1, "cmd-cancel-2")])
+
+        with pytest.raises(PlanCancelEmitError) as raised:
+            await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id="plan-1",
+                idempotency_key="key-1",
+                principal=_make_principal(),
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_admit_enforcer(),
+            )
+        assert raised.value.__cause__ is failure
+
+        repaired = await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id="plan-1",
+            idempotency_key="key-1",
+            principal=_make_principal(),
+            repo=repo,
+            tracker=_make_tracker(),
+            caps_enforcer=_admit_enforcer(),
+        )
+        assert repaired == plan
+        assert repo.insert_trade_command.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_stranded_retry_respects_cancel_caps(self) -> None:
+        """Keep the cancel rate-limit guard active when re-emitting a stranded cancel.
+
+        Given: A stranded protective plan and a caps enforcer rejecting cancels.
+        When: The caller retries cancellation with the same key.
+        Then: :class:`CapsViolationError` propagates and no command is inserted.
+        """
+        plan = _make_plan(status="cancel_requested", cancel_idempotency_key="key-1")
+        plan["plan_type"] = "bracket"
+        repo = _build_repo(plan=plan)
+        repo.has_pending_cancel_command = AsyncMock(return_value=False)
+
+        with pytest.raises(CapsViolationError):
+            await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id="plan-1",
+                idempotency_key="key-1",
+                principal=_make_principal(),
+                repo=repo,
+                tracker=_make_tracker(),
+                caps_enforcer=_reject_enforcer(),
+            )
+        repo.insert_trade_command.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_real_sqlite_protective_cancel_retry_emits_once_after_insert_fault(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """End-to-end SQLite proof that retrying a failed protective cancel emits at once.
+
+        Given: A real SQLite repository holding an active live Kraken bracket
+            plan whose first cancel fails while inserting the cancel command.
+        When: The fault clears and the caller retries with the same key twice.
+        Then: The first retry persists exactly one cancel command immediately
+            and the second retry is an idempotent no-op without duplicating it.
+        """
+        repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'cancel_retry.db'}")
+        await repo.create_all()
+        try:
+            now = datetime.now(UTC)
+            wallet_id = str(uuid7())
+            instrument_id = str(uuid7())
+            plan_row: ExecutionPlanInsertRow = {
+                "plan_type": "bracket",
+                "created_by_user_id": "user-1",
+                "created_via": "api",
+                "instrument_public_id": instrument_id,
+                "exchange": "kraken",
+                "mode": "live",
+                "shard_key": f"kraken:BTC-USD:live:{wallet_id[:8]}",
+                "wallet_public_id": wallet_id,
+                "operator_public_id": "op-1",
+                "total_quantity": 0.5,
+                "side": "sell",
+                "params": {
+                    "child_client_order_id": "child-stop-1",
+                    "native_instrument": "BTC-USD",
+                    "order_type": "stop",
+                },
+                "status": "active",
+                "created_at": now,
+                "session_id": str(uuid7()),
+                "sequence_id": 1,
+                "timestamp": now,
+            }
+            _plan_id, plan_public_id = await repo.insert_execution_plan(plan_row)
+            principal = _make_principal(role=UserRole.ADMIN)
+            tracker = _make_tracker()
+
+            real_insert = repo.insert_trade_command
+            fault = AsyncMock(side_effect=RuntimeError("db hiccup"))
+            monkeypatch.setattr(repo, "insert_trade_command", fault)
+
+            with pytest.raises(PlanCancelEmitError):
+                await PlansCancelService.cancel_by_plan_public_id(
+                    plan_public_id=plan_public_id,
+                    idempotency_key="retry-key-1",
+                    principal=principal,
+                    repo=repo,
+                    tracker=tracker,
+                    caps_enforcer=_admit_enforcer(),
+                )
+
+            assert not await repo.has_pending_cancel_command(
+                "child-stop-1", as_of=datetime.now(UTC)
+            )
+
+            monkeypatch.setattr(repo, "insert_trade_command", real_insert)
+            repaired = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_public_id,
+                idempotency_key="retry-key-1",
+                principal=principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert repaired["status"] == "cancel_requested"
+            assert await repo.has_pending_cancel_command("child-stop-1", as_of=datetime.now(UTC))
+
+            replayed = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_public_id,
+                idempotency_key="retry-key-1",
+                principal=principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=_admit_enforcer(),
+            )
+            assert replayed["status"] == "cancel_requested"
+
+            async with repo.session() as session:
+                cancels = list(
+                    await session.scalars(
+                        select(TradeCommand).where(
+                            TradeCommand.client_order_id == "child-stop-1",
+                            TradeCommand.command_type == "cancel",
+                        )
+                    )
+                )
+            assert len(cancels) == 1
+            assert cancels[0].status == "awaiting_target"
+        finally:
+            await repo.engine.dispose()

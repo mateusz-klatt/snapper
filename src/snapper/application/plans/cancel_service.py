@@ -305,8 +305,8 @@ def _build_cancel_trade_command(
 
 
 @dataclass(frozen=True, slots=True)
-class _ProtectiveCancelRequest:
-    """Request and provenance for canceling a live Kraken protective child."""
+class _CancelRequest:
+    """Request and provenance for cancelling a plan or re-emitting a stranded cancel."""
 
     plan: ExecutionPlanRow
     idempotency_key: str | None
@@ -316,6 +316,29 @@ class _ProtectiveCancelRequest:
     caps_enforcer: TradingCapsEnforcer
     now: datetime
     source_surface: str
+
+
+def _is_live_kraken_protective_plan(plan: ExecutionPlanRow) -> bool:
+    """Return True when ``plan`` is a live Kraken protective stop or bracket."""
+    return (
+        plan["plan_type"] in PROTECTIVE_PLAN_TYPES
+        and plan["exchange"] == ExchangeEnum.KRAKEN
+        and plan["mode"] == ExecutionModeEnum.LIVE
+    )
+
+
+def _cancel_target(plan: ExecutionPlanRow) -> tuple[str, str] | None:
+    """Return ``(child_client_order_id, native_instrument)`` when cancellable, else None."""
+    params = plan["params"]
+    child_id = (
+        protective_plan_cancel_child(params)
+        if _is_live_kraken_protective_plan(plan)
+        else _json_str_param(params, "child_client_order_id")
+    )
+    native_instrument = _json_str_param(params, "native_instrument")
+    if child_id is None or native_instrument is None:
+        return None
+    return child_id, native_instrument
 
 
 async def _enforce_scope(
@@ -431,12 +454,25 @@ class PlansCancelService:
         if plan is None:
             raise PlanNotFoundError(plan_public_id)
         await _enforce_scope(repo=repo, principal=principal, plan=plan)
+        request = _CancelRequest(
+            plan=plan,
+            idempotency_key=idempotency_key,
+            principal=principal,
+            repo=repo,
+            tracker=tracker,
+            caps_enforcer=caps_enforcer,
+            now=now,
+            source_surface=source_surface,
+        )
         if _check_idempotency_replay(plan=plan, idempotency_key=idempotency_key):
+            await PlansCancelService._reemit_missing_cancel_if_stranded(request)
             return plan
         _enforce_idempotency_key_consistency(plan=plan, idempotency_key=idempotency_key)
         if plan["status"] in _TERMINAL_STATUSES:
             raise PlanAlreadyTerminalError(plan["public_id"], plan["status"])
         if plan["status"] == _CANCEL_REQUESTED_STATUS:
+            if await PlansCancelService._reemit_missing_cancel_if_stranded(request):
+                return plan
             raise PlanCancelInProgressError(plan["public_id"])
         return await PlansCancelService._execute_cancel(
             plan=plan,
@@ -448,6 +484,74 @@ class PlansCancelService:
             now=now,
             source_surface=source_surface,
         )
+
+    @staticmethod
+    async def _reemit_missing_cancel_if_stranded(request: _CancelRequest) -> bool:
+        """Emit a missing cancel command for a ``cancel_requested`` plan on retry.
+
+        When an earlier cancel claim moved a plan to ``cancel_requested`` and
+        persisting its venue cancel ``TradeCommand`` failed (for a live Kraken
+        protective plan, which intentionally preserves ``cancel_requested``, or
+        a standard plan whose failure compensation also failed), a retry emits
+        the missing cancel command immediately instead of waiting for restart
+        recovery.
+
+        Args:
+            request: Plan, caller, repository, tracker, caps enforcer, and time.
+
+        Returns:
+            ``True`` when a missing cancel command was emitted, ``False`` when
+            no target exists or a pending cancel command already exists.
+        """
+        plan = request.plan
+        if plan["status"] != _CANCEL_REQUESTED_STATUS:
+            return False
+        target = _cancel_target(plan)
+        if target is None:
+            return False
+        child_id, native_instrument = target
+        if await request.repo.has_pending_cancel_command(child_id, as_of=request.now):
+            return False
+        submission = _build_cancel_submission(
+            plan, request.principal, source_surface=request.source_surface
+        )
+        async with request.caps_enforcer.guard(submission):
+            if _is_live_kraken_protective_plan(plan):
+                await PlansCancelService._emit_protective_cancel(request, plan)
+            else:
+                await PlansCancelService._emit_standard_cancel(
+                    request, plan, child_id, native_instrument
+                )
+        return True
+
+    @staticmethod
+    async def _emit_standard_cancel(
+        request: _CancelRequest,
+        plan: ExecutionPlanRow,
+        child_client_order_id: str,
+        native_instrument: str,
+    ) -> None:
+        """Persist the cancel TradeCommand for a stranded non-protective plan."""
+        bus_time = max(dt.datetime.now(dt.UTC), plan["timestamp"])
+        try:
+            exchange_order_id = await request.repo.get_exchange_order_id_for_client_order_id(
+                child_client_order_id, as_of=request.now
+            )
+            cancel_cmd = _build_cancel_trade_command(
+                plan=plan,
+                principal=request.principal,
+                child_client_order_id=child_client_order_id,
+                native_instrument=native_instrument,
+                exchange_order_id=exchange_order_id,
+                bus_time=bus_time,
+                now=request.now,
+                session_id=request.tracker.session_id,
+                sequence_id=request.tracker.next_sequence(_CANCEL_STREAM),
+                source_surface=request.source_surface,
+            )
+            await request.repo.insert_trade_command(cancel_cmd, ownership=None)
+        except Exception as exc:
+            raise PlanCancelEmitError(plan["public_id"], exc) from exc
 
     @staticmethod
     async def _execute_cancel(
@@ -462,13 +566,9 @@ class PlansCancelService:
         source_surface: str,
     ) -> ExecutionPlanRow:
         """Run the SCD2 transition + (conditional) cancel command emit."""
-        if (
-            plan["plan_type"] in PROTECTIVE_PLAN_TYPES
-            and plan["exchange"] == ExchangeEnum.KRAKEN
-            and plan["mode"] == ExecutionModeEnum.LIVE
-        ):
+        if _is_live_kraken_protective_plan(plan):
             return await PlansCancelService._execute_protective_cancel(
-                _ProtectiveCancelRequest(
+                _CancelRequest(
                     plan=plan,
                     idempotency_key=idempotency_key,
                     principal=principal,
@@ -558,7 +658,7 @@ class PlansCancelService:
         return updated
 
     @staticmethod
-    async def _execute_protective_cancel(request: _ProtectiveCancelRequest) -> ExecutionPlanRow:
+    async def _execute_protective_cancel(request: _CancelRequest) -> ExecutionPlanRow:
         """Claim and cancel the child carried by the winning protective plan revision."""
         plan_id = request.plan["public_id"]
         submission = _build_cancel_submission(
@@ -589,9 +689,7 @@ class PlansCancelService:
             raise
 
     @staticmethod
-    async def _emit_protective_cancel(
-        request: _ProtectiveCancelRequest, plan: ExecutionPlanRow
-    ) -> None:
+    async def _emit_protective_cancel(request: _CancelRequest, plan: ExecutionPlanRow) -> None:
         """Stage a cancel that waits for Kraken identity when the send is in flight."""
         child_id = protective_plan_cancel_child(plan["params"])
         native_instrument = _json_str_param(plan["params"], "native_instrument")
