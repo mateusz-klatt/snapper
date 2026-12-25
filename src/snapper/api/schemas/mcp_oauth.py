@@ -34,7 +34,8 @@ class ConsentRequestDetail(StrictBody):
         scopes: Requested OAuth scopes in request order.
         resource: Exact protected resource the grant is bound to.
         operators: Operators the owner may select for the binding.
-        read_only: Always true for the first-release scope ceiling.
+        read_only: Whether every requested scope only reads. False when the client could
+            propose orders.
         expires_in: Seconds until the pending request expires.
     """
 
@@ -42,7 +43,7 @@ class ConsentRequestDetail(StrictBody):
     scopes: list[str]
     resource: str
     operators: list[ConsentOperatorOption]
-    read_only: Literal[True] = True
+    read_only: bool
     expires_in: int = Field(..., ge=1)
 
 
