@@ -2240,18 +2240,14 @@ async def test_rotated_executor_resends_and_can_cancel(
     assert page.wallet_public_id == request.wallet_public_id and page.client_order_id is None
 
 
-async def _cancel_stopped_wallet_order(
-    wallet_case: WalletCase,
+async def _dispatch_wallet_cancel(
     executor: KrakenOrderExecutor,
     request: ExchangeOrderRequest,
     venue_id: str,
+    command_public_id: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Dispatch the stop sweep's durable cancel through the still-loaded client."""
-    await _stop(wallet_case.rival)
-    report = await sweep_live_halt(wallet_case.rival, LiveHaltActor("system", "test", "system"))
-    (result,) = report.results
-    assert result.outcome == "requested" and result.cancel_command_public_id is not None
+    """Dispatch one durable cancel command through the still-loaded Kraken client."""
     client = executor.exchange_client
     cancel_order = AsyncMock()
     monkeypatch.setattr(client, "cancel_order", cancel_order)
@@ -2268,10 +2264,68 @@ async def _cancel_stopped_wallet_order(
             exchange_order_id=venue_id,
             client_order_id=request.client_order_id,
             wallet_public_id=request.wallet_public_id,
-            command_public_id=result.cancel_command_public_id,
+            command_public_id=command_public_id,
         )
     )
     cancel_order.assert_awaited_once_with(venue_id, request.symbol)
+
+
+async def _cancel_stopped_wallet_order(
+    wallet_case: WalletCase,
+    executor: KrakenOrderExecutor,
+    request: ExchangeOrderRequest,
+    venue_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dispatch the stop sweep's durable cancel through the still-loaded client."""
+    await _stop(wallet_case.rival)
+    report = await sweep_live_halt(wallet_case.rival, LiveHaltActor("system", "test", "system"))
+    (result,) = report.results
+    assert result.outcome == "requested" and result.cancel_command_public_id is not None
+    await _dispatch_wallet_cancel(
+        executor, request, venue_id, result.cancel_command_public_id, monkeypatch
+    )
+
+
+async def _cancel_kept_wallet_order(
+    wallet_case: WalletCase,
+    executor: KrakenOrderExecutor,
+    request: ExchangeOrderRequest,
+    venue_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify the stop sweep keeps a proven close and an explicit cancel still executes."""
+    await _stop(wallet_case.rival)
+    report = await sweep_live_halt(wallet_case.rival, LiveHaltActor("system", "test", "system"))
+    assert not report.results
+    now = datetime.now(UTC)
+    tracker = SequenceTracker()
+    cancel_row: TradeCommandInsertRow = {
+        "command_type": "cancel",
+        "shard_key": f"kraken.{request.symbol}.live",
+        "exchange": "kraken",
+        "instrument": request.symbol,
+        "mode": "live",
+        "strategy_id": "manual-cancel",
+        "client_order_id": request.client_order_id,
+        "venue_client_id": request.client_order_id,
+        "exchange_order_id": venue_id,
+        "side": request.side.value,
+        "order_type": request.type.value,
+        "quantity": request.amount,
+        "price": request.price,
+        "status": "created",
+        "created_at": now,
+        "correlation_id": str(uuid7()),
+        "session_id": tracker.session_id,
+        "sequence_id": tracker.next_sequence("cancel"),
+        "timestamp": now,
+        "wallet_public_id": request.wallet_public_id,
+        "operator_public_id": None,
+        "source_surface": "rest",
+    }
+    _, cancel_public_id = await wallet_case.primary.insert_trade_command(cancel_row, ownership=None)
+    await _dispatch_wallet_cancel(executor, request, venue_id, cancel_public_id, monkeypatch)
 
 
 async def test_report_read_during_rotation_leaves_order_reserved(
@@ -4237,6 +4291,10 @@ async def test_episode_reduction_survives_sweep(
         await reset_live_halt(session, "review", OWNER_ACTOR, episode_id=state.episode_id)
         await session.commit()
     await _stop(wallet_case.rival)
+    assert not (await sweep_live_halt(wallet_case.rival, actor)).results
+    async with wallet_case.primary.session() as session:
+        await session.execute(update(Position).values(quantity=0.0))
+        await session.commit()
     report = await sweep_live_halt(wallet_case.rival, actor)
     assert [row.client_order_id for row in report.results] == [request.client_order_id]
 
