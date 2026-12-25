@@ -31,8 +31,8 @@ from tests.messaging.executors.test_executor_reconciliation import _submit_comma
 @pytest.mark.parametrize(
     ("venue_id", "age_s", "kept"),
     [
-        (None, 100.0, True),
-        (None, 121.0, False),
+        (None, 121.0, True),
+        (None, 301.0, False),
         ("ex-2", 100.0, False),
         ("ex-1", 1000.0, True),
     ],
@@ -45,7 +45,7 @@ def test_early_fill_is_kept_while_a_submit_waits_for_its_answer(
 
     Given: A fill for an unknown order and one submit, with or without a venue order id.
     When: Expired reports are cleaned up.
-    Then: The fill outlives the usual five seconds only while the submit waits, up to two
+    Then: The fill outlives the usual five seconds only while the submit waits, up to five
         minutes, or once the submit turns out to be its order.
     """
     executor = MergedDummyExecutor()
