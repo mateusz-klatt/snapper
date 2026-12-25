@@ -13379,8 +13379,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "backfill failed; leaving row open until executions can be written"
             )
             return
-        if pending.db_order_id is None:
-            return
+        assert pending.db_order_id is not None
         status = _order_row_status_from_snapshot(snapshot)
         await self._require_exchange_client()._log_order_update_to_db(
             db_order_id=pending.db_order_id,

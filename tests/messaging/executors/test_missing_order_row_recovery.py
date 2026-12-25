@@ -576,3 +576,54 @@ async def test_read_recovery_watermarks_consults_booked_fills_for_unpersisted_li
     assert fallback_seeds is not None
     assert fallback_seeds.published_exec_ids == frozenset()
     assert fallback_seeds.last_seen_cum_qty == 0.0
+
+
+@pytest.mark.asyncio
+async def test_fetch_missing_order_snapshot_falls_back_to_client_id_without_venue_id() -> None:
+    """Missing-row snapshot lookup skips get_order when exchange_order_id is absent.
+
+    Given: A missing-row command whose exchange_order_id is None and a venue client
+        that resolves the order by client_order_id.
+    When: _fetch_missing_order_snapshot runs.
+    Then: get_order is not called and find_order_by_client_id returns the snapshot.
+    """
+    ex = _make_sweep_executor()
+    snap = _make_order_snapshot(order_id="ex-from-cid", client_order_id="cid-no-ex")
+    ex.exchange_client.get_order = AsyncMock()
+    ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=snap)
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-no-ex"), exchange_order_id=None)
+
+    found = await ex._fetch_missing_order_snapshot(entry, "cid-no-ex", "kraken")
+    assert found is snap
+    ex.exchange_client.get_order.assert_not_awaited()
+    ex.exchange_client.find_order_by_client_id.assert_awaited_once_with("cid-no-ex", "BTC-USD")
+
+
+@pytest.mark.asyncio
+async def test_book_fill_under_lock_stops_when_drain_clears_pending_order() -> None:
+    """Draining an unpublished fill exits early if that fill removes the pending order.
+
+    Given: A tracked pending order with a queued unpublished fill whose booking removes
+        the order from pending_orders.
+    When: _book_fill_under_lock runs for a later fill on the same client_order_id.
+    Then: Only the drained unpublished fill is booked and the method returns immediately.
+    """
+    ex = _make_sweep_executor()
+    order = make_order(client_order_id="cid-1", instrument="BTC-USD", quantity=1.0)
+    queued = _execution_update(exec_id="exec-prior", last_qty=0.5, cum_qty=0.5)
+    later = _execution_update(exec_id="exec-2", last_qty=0.5, cum_qty=1.0)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="ex-1",
+        unpublished_fills={"exec-prior": queued},
+    )
+    ex.pending_orders["cid-1"] = pending
+
+    async def clear_pending(*_args: Any, **_kwargs: Any) -> None:
+        """Simulate a drained fill completing and untracking the pending order."""
+        ex.pending_orders.pop("cid-1", None)
+
+    ex._book_single_fill = AsyncMock(side_effect=clear_pending)
+    await ex._book_fill_under_lock(later, "ex-1", "cid-1", order, "kraken")
+
+    ex._book_single_fill.assert_awaited_once_with(queued, "ex-1", order, "kraken")
