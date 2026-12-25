@@ -42,6 +42,7 @@ from snapper.mcp.tool_catalog import MCP_TOOL_VISIBILITY_POLICY
 from snapper.mcp.tool_catalog import is_mcp_tool_visible
 from snapper.server import app as server_app
 from snapper.server import provenance_middleware
+from snapper.server.mcp_oauth_routes import oauth_settings
 from tests.mcp.test_oauth_http import HttpCase
 from tests.mcp.test_oauth_http import _approve
 from tests.mcp.test_oauth_http import _authorize_params
@@ -188,8 +189,6 @@ def test_discovery_metadata_follows_read_only_switch(
     Then: ``scopes_supported`` equals all 7 valid scopes, and toggling read-only
         back to True advertises only ``snapper.read`` and ``offline_access``.
     """
-    from snapper.server.mcp_oauth_routes import oauth_settings
-
     for path in (
         "/.well-known/oauth-protected-resource/api/mcp",
         "/api/mcp/.well-known/oauth-protected-resource",
