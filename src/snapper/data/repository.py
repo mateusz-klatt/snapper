@@ -29925,6 +29925,7 @@ class SQLAlchemyRepository(Repository):
             )
             if pending is not None:
                 return (False, plan_row)
+            await admit_live_create(s, row)
             cmd = TradeCommand(**row)
             s.add(cmd)
             await s.commit()
