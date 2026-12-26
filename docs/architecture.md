@@ -520,10 +520,13 @@ once its last fill is a minute old, if the list reaches back to the order. An
 order without fills isn't found, so it stays tracked.
 
 Kraken may show the last fill late, so such a part isn't final yet
-(`final_fill_inferred`). The executor books it at once, but closes the order
-only when a second read, at least a minute later, finds the same quantity. A
-larger quantity is booked and starts a new minute. If a read during this review
-fails, the executor asks again until seven minutes after the cancel.
+(`final_fill_inferred`). The executor books it at once, but takes it as final
+only when a second read, at least a minute later, finds the same quantity and
+every listed fill is booked under its own id. Until then the order stays
+tracked, also if a read fails or the cancel is repeated. The review ends at the
+first read later than six minutes after its start, before the trader stops
+routing fills of the order after seven. Without proof the order then closes
+with no final quantity. A reported fill that isn't booked still holds it.
 
 #### Ghost-order adoption and dispatched-command verification
 

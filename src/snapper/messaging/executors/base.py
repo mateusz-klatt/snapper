@@ -1208,8 +1208,10 @@ class PendingOrderState:
             or projection. Native Futures reconciliation retries it directly.
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
-        review_read_failed: The last venue read of a Futures review gave no answer.
-        inferred_fill: Highest final fill that the venue client only inferred.
+        review_unanswered: No venue read of a Futures review has settled it yet.
+        review_deadline: Fixed end of a Futures review. It lies before the end of
+            the trader's route, so every fill that is booked still has a consumer.
+        inferred_fill: Final fill that the last inferred venue read showed.
         inferred_fill_since: Monotonic time of the first read with that fill.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
         held_because: Code of the refusal that last held a possible reduction back.
@@ -1296,7 +1298,8 @@ class PendingOrderState:
     confirmed_requested_cancel: OrderCancelData | None = field(default=None)
     terminal_filled_quantity: float = 0.0
     terminal_review_at: float | None = None
-    review_read_failed: bool = False
+    review_unanswered: bool = False
+    review_deadline: float | None = None
     inferred_fill: float | None = None
     inferred_fill_since: float = 0.0
     recovery_failed: bool = False
@@ -1382,25 +1385,61 @@ class PendingOrderState:
             < TERMINAL_FILL_TIMEOUT_SECONDS - TERMINAL_REVIEW_SECONDS
         )
 
-    def confirm_inferred_fill(self, filled: float) -> bool:
-        """Compare an inferred final fill with the previous venue read.
-
-        The venue may show the last fill late. Only the same quantity in two
-        reads that are one review interval apart is final. Every other
-        quantity starts a new interval.
+    def start_native_review(self, elapsed_s: float = 0.0) -> None:
+        """Start the review of a Futures order and fix its end once.
 
         Args:
-            filled: Final fill inferred by this read.
+            elapsed_s: Time since the end of the order was recorded, after a restart.
+        """
+        now = time.monotonic()
+        if self.review_deadline is None:
+            self.review_unanswered = True
+            self.review_deadline = (
+                now + TERMINAL_FILL_TIMEOUT_SECONDS - TERMINAL_REVIEW_SECONDS - max(elapsed_s, 0.0)
+            )
+        if self.terminal_review_at is None:
+            self.terminal_review_at = now + TERMINAL_REVIEW_SECONDS
+
+    def review_continues(self) -> bool:
+        """Say whether the review still keeps this order from being closed.
 
         Returns:
-            Whether the quantity is now proven.
+            True inside the interval, and for Futures until a venue read has
+            settled the final fill or the fixed end of the review has passed.
+        """
+        return self.cancel_proven_filled is None and (
+            self.awaiting_terminal_review()
+            or (
+                self.review_unanswered
+                and self.review_deadline is not None
+                and time.monotonic() < self.review_deadline
+            )
+        )
+
+    def repeats_inferred_fill(self, filled: float) -> bool:
+        """Compare an inferred final fill with the previous venue read.
+
+        The venue may show the last fill late. A quantity counts as repeated
+        only if two reads that are one review interval apart agree. Every other
+        quantity starts a new interval, but never moves the end of the review.
+
+        Args:
+            filled: Final fill of this read, exactly as the venue's fills add up.
+
+        Returns:
+            Whether an earlier read showed the same quantity.
         """
         now = time.monotonic()
         if self.inferred_fill is not None and math.isclose(self.inferred_fill, filled):
             return now - self.inferred_fill_since >= TERMINAL_REVIEW_SECONDS
-        self.inferred_fill = max(self.inferred_fill or 0.0, filled)
+        self.inferred_fill = filled
         self.inferred_fill_since = now
-        self.terminal_review_at = now + TERMINAL_REVIEW_SECONDS
+        interval_end = now + TERMINAL_REVIEW_SECONDS
+        self.terminal_review_at = (
+            interval_end
+            if self.review_deadline is None
+            else min(interval_end, self.review_deadline)
+        )
         return False
 
 
@@ -2301,6 +2340,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     fills, venue_id, pending, exchange, lock_held=True
                 )
                 if self.pending_orders.get(client_id) is pending:
+                    if cum_qty is None and isinstance(
+                        self.exchange_client, KrakenFuturesExchangeClient
+                    ):
+                        recorded_for = datetime.now(UTC) - terminal["timestamp"]
+                        pending.start_native_review(recorded_for.total_seconds())
                     if cum_qty is None and await self._review_unproven_cancel(pending, exchange):
                         pending.remember_terminal(update, private_stream=False)
                     else:
@@ -5847,8 +5891,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not await self._may_review_end(holder, exchange_name):
             return False
         if holder.terminal_review_at is None:
-            holder.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
-        return holder.awaiting_terminal_review()
+            if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
+                holder.start_native_review()
+            else:
+                holder.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
+        return holder.review_continues()
 
     async def _may_review_end(
         self, holder: PendingOrderState, exchange_name: OrderExchange
@@ -9077,7 +9124,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         window) before retrying finalization. A withheld ``CANCELLED`` publishes
         once the cancel finishes; any fill that still cannot be proven or booked
         stays held and escalates once. A failed read during a review is repeated
-        until the fill timeout, so it cannot close an order too early.
+        until the fixed end of the review, so it cannot close an order too early.
         """
         for client_id in tuple(self.pending_orders):
             pending = self.pending_orders.get(client_id)
@@ -9095,12 +9142,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
             ):
                 await self._recover_native_held_cancel_fills(pending, exchange_name)
-            if not (
-                pending.review_read_failed
-                and pending.cancel_proven_filled is None
-                and pending.may_retry_review_read()
-            ):
-                await self._finish_native_terminal(pending, exchange_name)
+            await self._finish_native_terminal(pending, exchange_name)
             self._escalate_unbookable_cancel_fill(pending, exchange_name)
 
     async def _finish_native_terminal(
@@ -9114,7 +9156,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         if pending.stream_terminal_pending is not None:
             tracked = self.pending_orders.get(pending.request.client_order_id) is pending
-            if tracked and not pending.awaiting_terminal_review():
+            if tracked and not pending.review_continues():
                 await self._process_execution(pending.stream_terminal_pending)
         elif (cancel := pending.confirmed_requested_cancel) is not None:
             was_held = pending.cancel_event_held
@@ -9148,7 +9190,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_name: OrderExchange,
     ) -> None:
         """Attempt one corroborated status read-back when a held cancel lacks a proven fill."""
-        pending.review_read_failed = False
         try:
             snapshot = await self._get_order_for_expected_amount(
                 exchange_oid,
@@ -9160,16 +9201,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"[{exchange_name}] Native held-cancel status read-back unavailable for "
                 f"{exchange_oid}: {exc}"
             )
-            pending.review_read_failed = True
             return
         if _is_inferred_end(snapshot):
-            async with pending.fill_lock:
-                self._note_inferred_end(pending, snapshot)
+            await self._note_inferred_end(pending, snapshot, exchange_name)
         elif snapshot.status in (
             ExchangeOrderStatusEnum.CLOSED,
             ExchangeOrderStatusEnum.CANCELED,
             ExchangeOrderStatusEnum.EXPIRED,
         ):
+            pending.review_unanswered = False
             await self._hold_for_reported_fill(pending, snapshot)
         elif pending.terminal_review_at is not None:
             pending.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
@@ -10558,23 +10598,50 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._emit_disappeared_terminal(exchange_name, exchange_oid, pending, snapshot)
         return True
 
-    def _note_inferred_end(
-        self, pending: PendingOrderState, snapshot: ExchangeOrderSnapshot
+    async def _note_inferred_end(
+        self,
+        pending: PendingOrderState,
+        snapshot: ExchangeOrderSnapshot,
+        exchange_name: OrderExchange,
     ) -> None:
-        """Take an inferred final fill as reported, or as proven once a second read agrees.
+        """Take an inferred final fill as reported, or as proven once all evidence agrees.
 
-        A fill that the stream booked already counts, also while the venue's list
-        of fills doesn't show it yet.
+        It is proven only when an earlier read showed the same quantity, every
+        fill in the venue's list is booked under its own id, and nothing else
+        is booked. Otherwise the stream has seen a fill that the list lacks, or
+        the other way round, and the review goes on.
 
         Args:
-            pending: Tracked order whose ``fill_lock`` the caller holds.
+            pending: Tracked order whose ``fill_lock`` the caller doesn't hold.
             snapshot: Venue read whose end is only inferred from the fills.
+            exchange_name: Executor exchange.
         """
-        filled = max(snapshot.filled, pending.last_seen_cum_qty)
-        self._update_cancel_fill_floor(
-            pending,
-            reported_filled=filled,
-            proven_filled=filled if pending.confirm_inferred_fill(filled) else None,
+        filled = snapshot.filled
+        listed = (
+            await self._listed_fills_are_booked(pending, snapshot.id, filled, exchange_name)
+            if pending.repeats_inferred_fill(filled)
+            else False
+        )
+        async with pending.fill_lock:
+            proven = listed and self._native_fills_match_total(
+                [], filled, prior_booked=pending.last_seen_cum_qty
+            )
+            self._update_cancel_fill_floor(
+                pending, reported_filled=filled, proven_filled=filled if proven else None
+            )
+
+    async def _listed_fills_are_booked(
+        self,
+        pending: PendingOrderState,
+        exchange_oid: str,
+        filled: float,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Check that the venue's fills add up to ``filled`` and are all booked by id."""
+        client = cast(KrakenFuturesExchangeClient, self.exchange_client)
+        fills = await self._fetch_native_order_fills(client, exchange_oid, exchange_name) or []
+        return self._native_fills_match_total(fills, filled) and all(
+            self._has_published_exec_id(fill.fill_id, pending) for fill in fills
         )
 
     async def _review_inferred_end(
@@ -10598,10 +10665,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             True while the order must stay tracked.
         """
         exchange_name = self._get_exchange_name()
+        if not await self._may_review_end(pending, exchange_name):
+            return False
+        pending.start_native_review()
         async with pending.fill_lock:
-            self._note_inferred_end(pending, snapshot)
-            if not await self._may_review_end(pending, exchange_name):
-                return False
             terminal = self._disappeared_terminal(exchange_oid, pending, snapshot)
             pending.remember_terminal(terminal, private_stream=False)
             await self._record_or_hold_order_terminal(

@@ -19837,6 +19837,7 @@ def _retained_restart_executor(exchange: OrderExchange, scenario: str) -> Merged
         "event_type": "order_terminal",
         "status": "expired",
         "cum_fill_size": 0.25,
+        "timestamp": datetime(2024, 1, 1, tzinfo=UTC),
     }
     ex.repository.get_order_lifecycle_events.return_value = [
         terminal,
@@ -20432,7 +20433,8 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
 
     Given: A durable terminal without a quantity and an active order row,
     When: The executor restarts and the venue keeps refusing the order read,
-    Then: Both retry until the fill timeout, and then close the order as expired.
+    Then: Spot retries until the fill timeout, Futures stops after the interval, because
+        its terminal was recorded long ago, and both close the order as expired.
     """
     ex = _retained_restart_executor(exchange, "unavailable")
     repo = cast(AsyncMock, ex.repository)
@@ -20447,11 +20449,35 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 161.0
         await _retry_terminals(ex, exchange)
-        assert "c1" in ex.pending_orders
+        assert ("c1" in ex.pending_orders) is (exchange == "kraken")
         clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
     assert not ex.pending_orders and not ex.client_by_exchange
     assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] is None
+
+
+@pytest.mark.asyncio
+async def test_restarted_futures_review_keeps_its_original_end() -> None:
+    """Count the time before the restart, because the trader's route counts it too.
+
+    Given: A Futures terminal without a quantity, recorded 100 seconds before the restart,
+    When: Every venue read fails afterwards,
+    Then: The order stays tracked until six minutes after the record, and then closes.
+    """
+    ex = _retained_restart_executor("kraken_futures", "unavailable")
+    repo = cast(AsyncMock, ex.repository)
+    events = repo.get_order_lifecycle_events.return_value
+    recorded_at = datetime.now(UTC) - timedelta(seconds=100)
+    events[:] = [{**events[0], "cum_fill_size": None, "timestamp": recorded_at}]
+    with patch.object(base_module, "time", wraps=time_module) as clock:
+        clock.monotonic.return_value = 1000.0
+        await ex._recover_pending_orders("kraken_futures")
+        clock.monotonic.return_value = 1250.0
+        await ex._retry_native_confirmed_terminals("kraken_futures")
+        assert "c1" in ex.pending_orders
+        clock.monotonic.return_value = 1261.0
+        await ex._retry_native_confirmed_terminals("kraken_futures")
+    assert not ex.pending_orders
 
 
 @pytest.mark.asyncio

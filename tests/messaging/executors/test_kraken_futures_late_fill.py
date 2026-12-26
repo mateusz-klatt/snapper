@@ -13,6 +13,10 @@ import pytest
 
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.messaging.executors import base as executor_base
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.schemas.data import ExecutionData
@@ -219,37 +223,112 @@ async def test_failed_read_does_not_close_the_order(venue: _Venue) -> None:
     assert (venue.booked, venue.tracked) == (1.5, True)
 
 
-async def test_failing_reads_end_the_review_after_the_fill_timeout(venue: _Venue) -> None:
+async def test_failing_reads_end_the_review_before_the_trader_route(venue: _Venue) -> None:
     """Close the order without a quantity when Kraken never answers.
 
     Given: A cancel without a quantity and reads that all fail.
-    When: Seven minutes have passed since the cancel.
+    When: Six minutes have passed since the cancel.
     Then: The order closes, and its record claims no final quantity.
     """
     await venue.cancel()
     venue.library.get_fills.side_effect = OSError("offline")
-    await venue.reconcile(400)
+    await venue.reconcile(359)
     assert venue.tracked
-    await venue.reconcile(21)
+    await venue.reconcile(1)
     assert (venue.booked, venue.tracked) == (0, False)
     assert set(venue.recorded) == {None}
 
 
-async def test_fill_booked_from_the_stream_is_not_taken_back(venue: _Venue) -> None:
-    """Keep what the stream booked when the list of fills is behind.
+async def test_late_part_does_not_move_the_end_of_the_review(venue: _Venue) -> None:
+    """Keep the end of the review, because the trader stops routing fills after seven minutes.
 
-    Given: The stream has booked the whole 2.0, and the list shows only 1.5.
-    When: Two reads agree on the list.
-    Then: The order closes with 2.0, and nothing is booked twice.
+    Given: Reads that failed until 350 seconds after the cancel.
+    When: The first part appears then, and the next cycle comes at 370 seconds.
+    Then: The part is booked at once, and the order closes without a claimed quantity.
     """
     await venue.cancel()
-    venue.pending.last_seen_cum_qty = 2.0
+    venue.library.get_fills.side_effect = OSError("offline")
+    await venue.reconcile(300)
+    venue.library.get_fills.side_effect = None
     venue.library.get_fills.return_value = _fills(1.5)
+    await venue.reconcile(50)
+    assert (venue.booked, venue.tracked) == (1.5, True)
+    await venue.reconcile(20)
+    assert not venue.tracked
+    assert set(venue.recorded) == {None}
+
+
+@pytest.mark.parametrize("read_first", [True, False], ids=["read-failed", "no-read-yet"])
+async def test_repeated_cancel_does_not_end_the_review(venue: _Venue, read_first: bool) -> None:
+    """Keep the order when it is cancelled again before Kraken has answered.
+
+    Given: A due review without an answer, because its read failed or hasn't run yet.
+    When: A second cancel without a quantity succeeds.
+    Then: The order keeps its route, and the fill that shows up later is booked.
+    """
+    await venue.cancel()
+    venue.library.get_fills.side_effect = OSError("offline")
+    if read_first:
+        await venue.reconcile(61)
+    venue.now += 62
+    await venue.cancel()
+    assert venue.tracked and venue.executor.client_by_exchange == {"ex-1": "c1"}
+    venue.library.get_fills.side_effect = None
+    venue.library.get_fills.return_value = _fills(1.5, 0.5)
+    await venue.reconcile(60)
+    assert (venue.booked, venue.tracked) == (2.0, False)
+
+
+@pytest.mark.parametrize("missing", [1.5, 0.5], ids=["larger", "same-size"])
+async def test_list_without_the_streamed_fill_proves_nothing(venue: _Venue, missing: float) -> None:
+    """Don't take a list as final that lacks a fill which the stream has booked.
+
+    Given: The stream booked 0.5, and two reads show only the other fill of the order.
+    When: The list becomes complete.
+    Then: Nothing was proven before, and every fill is booked once.
+    """
+    await venue.cancel()
+    complete = _fills(missing, 0.5)
+    streamed = complete["fills"][1]
+    await venue.executor._process_execution(
+        ExecutionUpdate(
+            order_id="ex-1",
+            exec_type="trade",
+            symbol="BTC-USD-PERP",
+            side=OrderSideEnum.BUY,
+            order_type=ExchangeOrderTypeEnum.LIMIT,
+            order_status=ExchangeOrderStatusEnum.OPEN,
+            timestamp=datetime.now(UTC),
+            last_qty=0.5,
+            last_price=100.0,
+            exec_id=str(streamed["fill_id"]),
+            fee_usd_equiv=0.05,
+        )
+    )
+    assert venue.booked == 0.5
+    venue.library.get_fills.return_value = _fills(missing)
     await venue.reconcile(61)
-    assert venue.tracked
     await venue.reconcile(61)
-    assert (venue.booked, venue.tracked) == (0, False)
-    assert venue.recorded[-1] == 2.0
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
+    venue.library.get_fills.return_value = complete
+    await venue.reconcile(61)
+    assert venue.booked == missing + 0.5
+    assert len(venue.ledger) == 2
+
+
+async def test_changing_list_is_no_repeated_read(venue: _Venue) -> None:
+    """Compare what Kraken shows, not what is booked.
+
+    Given: A part of 1.5 that is booked after the first read.
+    When: The next read shows only 1.0 of it.
+    Then: The order stays tracked without a proven quantity.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(1.0, 0.5)
+    await venue.reconcile(61)
+    venue.library.get_fills.return_value = _fills(1.0)
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (1.5, True, None)
 
 
 async def test_adopted_order_waits_for_the_second_read(venue: _Venue) -> None:
