@@ -65,6 +65,7 @@ from snapper.application.ai_review.service import ERROR_NOT_AUTHORIZED
 from snapper.application.ai_review.service import ERROR_REVIEW_NOT_FOUND
 from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.plans.cancel_service import OAuthPlanCancelRequest
 from snapper.application.plans.cancel_service import PlanAlreadyTerminalError
 from snapper.application.plans.cancel_service import PlanCancelEmitError
 from snapper.application.plans.cancel_service import PlanCancelIdempotencyKeyMismatchError
@@ -2100,16 +2101,26 @@ async def _cancel_order_tool(
         )
     tracker = tracker_getter() or SequenceTracker()
     try:
-        updated = await PlansCancelService.cancel_by_plan_public_id(
-            plan_public_id=plan_public_id,
-            idempotency_key=idempotency_key,
-            principal=_build_cancel_principal(access.claims),
-            repo=access.repo,
-            tracker=tracker,
-            caps_enforcer=enforcer,
-            enforce_instrument_scope=isinstance(access.claims, MCPOAuthAccessTokenClaims),
-            enforce_live_cancel_caps=isinstance(access.claims, MCPOAuthAccessTokenClaims),
-        )
+        if isinstance(access.claims, MCPOAuthAccessTokenClaims):
+            updated = await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=plan_public_id,
+                    idempotency_key=idempotency_key,
+                    principal=_build_cancel_principal(access.claims),
+                    repo=access.repo,
+                    tracker=tracker,
+                    caps_enforcer=enforcer,
+                )
+            )
+        else:
+            updated = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_public_id,
+                idempotency_key=idempotency_key,
+                principal=_build_cancel_principal(access.claims),
+                repo=access.repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
     except (
         PlanAlreadyTerminalError,
         PlanCancelEmitError,

@@ -1909,10 +1909,16 @@ class TestStrandedCancelRetry:
 
             real_insert = repo.insert_plan_cancel_command_if_absent
 
-            async def _delayed_first_insert(*, plan_public_id: str, row: Any) -> tuple[bool, Any]:
+            async def _delayed_first_insert(
+                *, plan_public_id: str, row: Any, require_live_halt_clear: bool = False
+            ) -> tuple[bool, Any]:
                 claimed_ready.set()
                 await caller_b_waiting.wait()
-                return await real_insert(plan_public_id=plan_public_id, row=row)
+                return await real_insert(
+                    plan_public_id=plan_public_id,
+                    row=row,
+                    require_live_halt_clear=require_live_halt_clear,
+                )
 
             monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", _delayed_first_insert)
 
@@ -2066,7 +2072,9 @@ class TestStrandedCancelRetry:
             user2_entered = asyncio.Event()
             release_user2 = asyncio.Event()
 
-            async def _coordinated_insert(*, plan_public_id: str, row: Any) -> tuple[bool, Any]:
+            async def _coordinated_insert(
+                *, plan_public_id: str, row: Any, require_live_halt_clear: bool = False
+            ) -> tuple[bool, Any]:
                 if row["user_public_id"] == user1.user_public_id:
                     user1_paused.set()
                     await release_user1.wait()
@@ -2074,7 +2082,11 @@ class TestStrandedCancelRetry:
                     user2_entered.set()
                     if not user2_wins:
                         await release_user2.wait()
-                return await real_insert(plan_public_id=plan_public_id, row=row)
+                return await real_insert(
+                    plan_public_id=plan_public_id,
+                    row=row,
+                    require_live_halt_clear=require_live_halt_clear,
+                )
 
             monkeypatch.setattr(repo, "insert_plan_cancel_command_if_absent", _coordinated_insert)
 

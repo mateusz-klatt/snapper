@@ -213,14 +213,8 @@
       }
     },
     "src/snapper/application/plans/cancel_service.py": {
-      "PlansCancelService._claim_cancel_transition": {
-        "PLR0913": 7
-      },
       "PlansCancelService._compensate_failed_cancel": {
         "PLR0913": 6
-      },
-      "PlansCancelService._execute_cancel": {
-        "PLR0913": 8
       },
       "PlansCancelService.cancel_by_plan_public_id": {
         "PLR0913": 7

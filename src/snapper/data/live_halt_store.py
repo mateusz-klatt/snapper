@@ -97,6 +97,10 @@ class LiveHaltEvidenceError(RuntimeError):
     """Durable evidence needed by the latch is missing or ambiguous."""
 
 
+class LiveHaltCancelBlockedError(RuntimeError):
+    """Raised inside a fenced write transaction when a live halt blocks a cancel."""
+
+
 class PositionBehindFillsError(LiveHaltEvidenceError):
     """The live position projection has not yet consumed all durable fills."""
 

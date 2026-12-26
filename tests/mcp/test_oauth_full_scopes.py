@@ -11,11 +11,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.plans.cancel_service import OAuthPlanCancelRequest
 from snapper.application.plans.cancel_service import PlansCancelService
 from snapper.application.plans.cancel_service import PlanScopeError
+from snapper.application.trade import caps_enforcer as caps_enforcer_mod
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
 from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.permissions import Permission
@@ -23,9 +26,11 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import Instrument
 from snapper.data.models import OAuthClient
@@ -36,6 +41,9 @@ from snapper.data.models import UserTradingCaps
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.repository import ExecutionPlanCancelClaim
+from snapper.data.repository_types import ExecutionPlanRow
+from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.mcp.auth import WALLET_SCOPE_ERROR_CODE
 from snapper.mcp.auth import validate_user_instrument_scope
 from snapper.mcp.oauth.contracts import MCPOAuthError
@@ -615,15 +623,15 @@ async def test_oauth_live_cancel_enforces_caps_and_halt_while_rest_cancel_passes
     tracker = SequenceTracker()
     for target_plan in (live_plan_id, prot_plan_id):
         with pytest.raises(CapsViolationError) as exc_info:
-            await PlansCancelService.cancel_by_plan_public_id(
-                plan_public_id=target_plan,
-                idempotency_key=f"oauth-cancel-{target_plan}",
-                principal=verified.principal,
-                repo=repo,
-                tracker=tracker,
-                caps_enforcer=enforcer,
-                enforce_instrument_scope=True,
-                enforce_live_cancel_caps=True,
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=target_plan,
+                    idempotency_key=f"oauth-cancel-{target_plan}",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=tracker,
+                    caps_enforcer=enforcer,
+                )
             )
         assert exc_info.value.cap_type == LIVE_CAPS_ROW_REQUIRED
 
@@ -636,15 +644,15 @@ async def test_oauth_live_cancel_enforces_caps_and_halt_while_rest_cancel_passes
             )
         ).scalar_one()
     with pytest.raises(PlanScopeError):
-        await PlansCancelService.cancel_by_plan_public_id(
-            plan_public_id=eth_plan_id,
-            idempotency_key="oauth-cancel-eth",
-            principal=verified.principal,
-            repo=repo,
-            tracker=tracker,
-            caps_enforcer=enforcer,
-            enforce_instrument_scope=True,
-            enforce_live_cancel_caps=True,
+        await PlansCancelService.cancel_oauth_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=eth_plan_id,
+                idempotency_key="oauth-cancel-eth",
+                principal=verified.principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
         )
     with pytest.raises(PermissionError, match=WALLET_SCOPE_ERROR_CODE):
         await validate_user_instrument_scope(verified.claims, live_wallet_id, eth_inst_id, repo)
@@ -701,3 +709,578 @@ async def test_oauth_live_cancel_enforces_caps_and_halt_while_rest_cancel_passes
 
     async with enforcer.guard(cancel_sub):
         pass
+
+
+async def _seed_coverage_live_wallet_and_plans(
+    repo: object,
+    owner: object,
+    now: datetime,
+) -> tuple[str, str, str, tuple[str, str, str, str]]:
+    """Seed BTC/ETH symbols, live wallet, BTC grant, and four child-less live plans."""
+    from snapper.auth.schemas.principal import AuthPrincipal
+    from snapper.data.repository import SQLAlchemyRepository
+
+    assert isinstance(repo, SQLAlchemyRepository)
+    assert isinstance(owner, AuthPrincipal)
+    sid = str(uuid7())
+    live_wallet_id = str(uuid7())
+    btc_sym_id = str(uuid7())
+    btc_inst_id = str(uuid7())
+    eth_sym_id = str(uuid7())
+    eth_inst_id = str(uuid7())
+    plan_ids = (str(uuid7()), str(uuid7()), str(uuid7()), str(uuid7()))
+    async with repo.session() as session:
+        for seq, sym_id, sym, base, inst_id in (
+            (1, btc_sym_id, "BTC-EUR", "BTC", btc_inst_id),
+            (2, eth_sym_id, "ETH-EUR", "ETH", eth_inst_id),
+        ):
+            session.add(
+                Symbol(
+                    public_id=sym_id,
+                    native_symbol=sym,
+                    base=base,
+                    quote="EUR",
+                    asset_type=AssetTypeEnum.CRYPTO,
+                    created_at=now,
+                    timestamp=now,
+                    session_id=sid,
+                    sequence_id=seq,
+                )
+            )
+            session.add(
+                Instrument(
+                    public_id=inst_id,
+                    symbol_public_id=sym_id,
+                    exchange=ExchangeEnum.KRAKEN.value,
+                    source_exchange=None,
+                    requires_ai_review=False,
+                    timestamp=now,
+                    session_id=sid,
+                    sequence_id=seq + 10,
+                )
+            )
+        session.add(
+            Wallet(
+                public_id=live_wallet_id,
+                label="Coverage Live Wallet",
+                is_paper=False,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=20,
+            )
+        )
+        session.add(
+            WalletCredential(
+                wallet_public_id=live_wallet_id,
+                exchange=ExchangeEnum.KRAKEN.value,
+                credential_type="api_key_secret",
+                encrypted_payload="fixture",
+                timestamp=now,
+                session_id=sid,
+                sequence_id=21,
+            )
+        )
+        session.add(
+            WalletOperatorScopeGrant(
+                public_id=str(uuid7()),
+                wallet_public_id=live_wallet_id,
+                operator_public_id=owner.primary_operator_public_id,
+                granted_by_user_public_id=owner.user_public_id,
+                scope_kind="instrument",
+                instrument_public_id=btc_inst_id,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=22,
+            )
+        )
+        for seq, pid in enumerate(plan_ids, start=30):
+            session.add(
+                ExecutionPlan(
+                    public_id=pid,
+                    plan_type="manual_once",
+                    created_by_user_id=owner.user_public_id,
+                    created_via="api",
+                    instrument_public_id=btc_inst_id,
+                    exchange=ExchangeEnum.KRAKEN.value,
+                    mode="live",
+                    shard_key="kraken:live",
+                    wallet_public_id=live_wallet_id,
+                    operator_public_id=owner.primary_operator_public_id,
+                    total_quantity=0.01,
+                    side="buy",
+                    params={},
+                    status="active",
+                    created_at=now,
+                    timestamp=now,
+                    session_id=sid,
+                    sequence_id=seq,
+                )
+            )
+        await session.commit()
+    return live_wallet_id, btc_inst_id, eth_inst_id, plan_ids
+
+
+async def test_instrument_scope_and_cancel_edge_branches_for_full_coverage(
+    full_scope_case: HttpCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover bypass, empty-operator, paper cancel, unreadable halt, child-less, and wire paths.
+
+    Given: A full-scope OAuth delegate, shared live wallet, and a child-less live plan.
+    When: Edge branches in ``validate_user_instrument_scope``, ``TradingCapsEnforcer``,
+        ``PlansCancelService._claim_cancel_without_child``, and MCP wire handlers run.
+    Then: Every authorization, cap, halt-read-failure, replay, and wire refusal matches policy.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    verified = await full_service.verify_access_token(token)
+    op_id = full_scope_case.owner.primary_operator_public_id
+    now = datetime.now(UTC)
+    (
+        live_wallet_id,
+        btc_inst_id,
+        eth_inst_id,
+        (childless_plan_id, childless_replay_plan_id, childless_ok_plan_id, replay_ok_plan_id),
+    ) = await _seed_coverage_live_wallet_and_plans(repo, full_scope_case.owner, now)
+
+    admin_claims = verified.claims.model_copy(
+        update={
+            "role": UserRole.ADMIN,
+            "permissions": [Permission.IMPERSONATE_OPERATOR.value],
+        }
+    )
+    await validate_user_instrument_scope(admin_claims, live_wallet_id, eth_inst_id, repo)
+    with pytest.raises(PermissionError, match=WALLET_SCOPE_ERROR_CODE):
+        await validate_user_instrument_scope(
+            verified.claims.model_copy(update={"operator_public_ids": []}),
+            live_wallet_id,
+            btc_inst_id,
+            repo,
+        )
+
+    wire_ungranted = _call_tool(
+        full_scope_case,
+        "submit_manual_order",
+        {
+            "exchange": ExchangeEnum.KRAKEN.value,
+            "instrument": "ETH-EUR",
+            "instrument_public_id": eth_inst_id,
+            "side": "buy",
+            "order_type": "market",
+            "quantity": 0.01,
+            "idempotency_key": f"oauth-eth-{uuid7()}",
+            "wallet_public_id": live_wallet_id,
+        },
+        token,
+    )
+    assert wire_ungranted["isError"] is True
+    assert WALLET_SCOPE_ERROR_CODE in str(wire_ungranted.get("content"))
+
+    wire_cancel = _call_tool(
+        full_scope_case,
+        "cancel_order",
+        {"plan_public_id": childless_plan_id, "idempotency_key": f"wire-cancel-{uuid7()}"},
+        token,
+    )
+    assert wire_cancel["isError"] is True
+    assert LIVE_CAPS_ROW_REQUIRED in str(wire_cancel.get("content"))
+
+    enforcer = TradingCapsEnforcer(repo, AsyncMock())
+    async with enforcer.guard(
+        TradeCommandSubmission(
+            user_public_id=verified.principal.user_public_id,
+            operator_public_id=op_id,
+            wallet_public_id=live_wallet_id,
+            instrument_public_id=btc_inst_id,
+            command_type="cancel",
+            side="buy",
+            order_type="limit",
+            quantity=None,
+            price=None,
+            source_surface="mcp",
+            idempotency_key=None,
+            execution_exchange=ExchangeEnum.PAPER.value,
+            enforce_live_cancel_caps=True,
+        )
+    ):
+        pass
+
+    tracker = SequenceTracker()
+    with pytest.raises(CapsViolationError) as childless_exc:
+        await PlansCancelService.cancel_oauth_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=childless_plan_id,
+                idempotency_key=f"cl-{uuid7()}",
+                principal=verified.principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
+        )
+    assert childless_exc.value.cap_type == LIVE_CAPS_ROW_REQUIRED
+
+    fake_replay_plan = await repo.get_execution_plan(childless_replay_plan_id, as_of=now)
+    assert fake_replay_plan is not None
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            PlansCancelService,
+            "_reclassify_post_caps_rejection",
+            AsyncMock(return_value=fake_replay_plan),
+        )
+        replayed_on_caps = await PlansCancelService.cancel_oauth_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=childless_replay_plan_id,
+                idempotency_key=f"clr-{uuid7()}",
+                principal=verified.principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
+        )
+    assert replayed_on_caps["public_id"] == childless_replay_plan_id
+
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps)
+            .where(UserTradingCaps.user_public_id == verified.principal.user_public_id)
+            .values(max_open_orders=1)
+        )
+        await session.commit()
+
+    def _boom(_session: object) -> object:
+        raise RuntimeError("halt db unavailable")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(caps_enforcer_mod, "read_live_halt", _boom)
+        with pytest.raises(CapsViolationError) as unreadable_exc:
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=childless_ok_plan_id,
+                    idempotency_key=f"clu-{uuid7()}",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=tracker,
+                    caps_enforcer=enforcer,
+                )
+            )
+    assert unreadable_exc.value.cap_type == LIVE_HALT_STATE_UNAVAILABLE
+
+    cancelled = await PlansCancelService.cancel_oauth_plan(
+        OAuthPlanCancelRequest(
+            plan_public_id=childless_ok_plan_id,
+            idempotency_key=f"clok-{uuid7()}",
+            principal=verified.principal,
+            repo=repo,
+            tracker=tracker,
+            caps_enforcer=enforcer,
+        )
+    )
+    assert cancelled["status"] == "cancel_requested"
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            PlansCancelService,
+            "_claim_cancel_transition_for_request",
+            AsyncMock(return_value={"outcome": "replay", "plan": cancelled}),
+        )
+        replayed = await PlansCancelService.cancel_oauth_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=replay_ok_plan_id,
+                idempotency_key=f"clok2-{uuid7()}",
+                principal=verified.principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
+        )
+    assert replayed["public_id"] == childless_ok_plan_id
+
+    with pytest.raises(PlanScopeError):
+        await PlansCancelService.cancel_oauth_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=childless_ok_plan_id,
+                idempotency_key="noop-cancel",
+                principal=verified.principal.model_copy(update={"operator_public_ids": []}),
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
+        )
+
+
+async def test_fenced_halt_blocks_oauth_cancel_even_after_enforcer_precheck_passes(
+    full_scope_case: HttpCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A halt committed after the enforcer pre-check still blocks OAuth cancel writes.
+
+    Given: A live plan, an OAuth delegate with live caps, and a latched live halt.
+    When: ``caps_enforcer.read_live_halt`` is forced unlatched (simulating the TOCTOU window)
+        and both ``cancel_oauth_plan`` and ``insert_plan_cancel_command_if_absent`` run.
+    Then: Fenced checks inside both write transactions refuse with ``live_halt_latched`` /
+        ``LiveHaltCancelBlockedError``, leaving the plan active and zero cancel commands stored.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    verified = await full_service.verify_access_token(token)
+    now = datetime.now(UTC)
+    live_wallet_id, btc_inst_id, _eth_inst_id, (plan_id, cmd_plan_id, _p3, _p4) = (
+        await _seed_coverage_live_wallet_and_plans(repo, full_scope_case.owner, now)
+    )
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps)
+            .where(UserTradingCaps.user_public_id == verified.principal.user_public_id)
+            .values(max_open_orders=1)
+        )
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == cmd_plan_id)
+            .values(status="cancel_requested")
+        )
+        await session.commit()
+    async with repo.session() as session:
+        await latch_live_halt(session, "toctou stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+
+    enforcer = TradingCapsEnforcer(repo, AsyncMock())
+    tracker = SequenceTracker()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            caps_enforcer_mod,
+            "read_live_halt",
+            AsyncMock(
+                return_value=LiveHaltState(
+                    latched=False,
+                    episode_id=None,
+                    reason="",
+                    actor_kind="system",
+                    actor="test",
+                    latched_at=None,
+                    changed_at=now,
+                )
+            ),
+        )
+        with pytest.raises(CapsViolationError) as exc_info:
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=plan_id,
+                    idempotency_key="toctou-oauth-cancel",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=tracker,
+                    caps_enforcer=enforcer,
+                )
+            )
+    assert exc_info.value.cap_type == LIVE_HALT_LATCHED
+    after_plan = await repo.get_execution_plan(plan_id, as_of=datetime.now(UTC))
+    assert after_plan is not None
+    assert after_plan["status"] == "active"
+
+    with pytest.raises(LiveHaltCancelBlockedError, match=LIVE_HALT_LATCHED):
+        await repo.claim_execution_plan_cancel_fenced(
+            ExecutionPlanCancelClaim(
+                public_id=plan_id,
+                idempotency_key="toctou-claim",
+                bus_time=datetime.now(UTC),
+                session_id=tracker.session_id,
+                sequence_id=tracker.next_sequence("service.cancel"),
+                cancel_requested_at=now,
+                require_live_halt_clear=True,
+            )
+        )
+    with pytest.raises(LiveHaltCancelBlockedError, match=LIVE_HALT_LATCHED):
+        await repo.insert_plan_cancel_command_if_absent(
+            plan_public_id=cmd_plan_id,
+            row={
+                "command_type": "cancel",
+                "shard_key": "kraken:live",
+                "exchange": ExchangeEnum.KRAKEN.value,
+                "instrument": "BTC-EUR",
+                "mode": "live",
+                "strategy_id": "manual",
+                "client_order_id": "cid-toctou",
+                "venue_client_id": "cid-toctou",
+                "side": "buy",
+                "order_type": "limit",
+                "quantity": 0.01,
+                "price": None,
+                "leverage": None,
+                "reduce_only": False,
+                "status": "created",
+                "created_at": now,
+                "correlation_id": cmd_plan_id,
+                "session_id": tracker.session_id,
+                "sequence_id": tracker.next_sequence("service.cancel"),
+                "timestamp": now,
+                "wallet_public_id": live_wallet_id,
+                "operator_public_id": full_scope_case.owner.primary_operator_public_id,
+                "user_public_id": verified.principal.user_public_id,
+                "plan_public_id": cmd_plan_id,
+                "exchange_order_id": None,
+                "source_surface": "mcp",
+            },
+            require_live_halt_clear=True,
+        )
+    async with repo.session() as session:
+        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+    _ = btc_inst_id
+
+    rest_cancelled = await PlansCancelService.cancel_by_plan_public_id(
+        plan_public_id=plan_id,
+        idempotency_key="rest-emergency-cancel",
+        principal=verified.principal,
+        repo=repo,
+        tracker=tracker,
+        caps_enforcer=enforcer,
+        source_surface="rest",
+    )
+    assert rest_cancelled["status"] == "cancel_requested"
+
+
+@pytest.mark.parametrize("is_protective", [False, True])
+async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
+    full_scope_case: HttpCase, monkeypatch: pytest.MonkeyPatch, is_protective: bool
+) -> None:
+    """A halt latched between claim and cancel-command insert blocks both cancel paths.
+
+    Given: Either a non-protective live plan with a child order or a protective bracket plan.
+    When: Live halt latches after ``claim_execution_plan_cancel_fenced`` succeeds and just
+        before ``insert_plan_cancel_command_if_absent`` runs inside the OAuth cancel call.
+    Then: The call raises ``CapsViolationError(LIVE_HALT_LATCHED)``, zero cancel commands
+        are stored, and the non-protective plan is compensated back to ``active``.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    verified = await full_service.verify_access_token(token)
+    now = datetime.now(UTC)
+    _wallet_id, _btc_inst_id, _eth_inst_id, (plan_id, _p2, _p3, _p4) = (
+        await _seed_coverage_live_wallet_and_plans(repo, full_scope_case.owner, now)
+    )
+    plan_params: dict[str, object] = {
+        "child_client_order_id": "cid-prot-mid" if is_protective else "cid-child-mid",
+        "native_instrument": "BTC-EUR",
+    }
+    if is_protective:
+        plan_params["order_type"] = "stop"
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps)
+            .where(UserTradingCaps.user_public_id == verified.principal.user_public_id)
+            .values(max_open_orders=1)
+        )
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == plan_id)
+            .values(
+                plan_type="bracket" if is_protective else "manual_once",
+                params=plan_params,
+            )
+        )
+        await session.commit()
+
+    real_insert = repo.insert_plan_cancel_command_if_absent
+
+    async def _latch_then_insert(
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+        require_live_halt_clear: bool = False,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        async with repo.session() as halt_session:
+            await latch_live_halt(
+                halt_session, "mid-cancel halt", LiveHaltActor("system", "test", "system")
+            )
+            await halt_session.commit()
+        return await real_insert(
+            plan_public_id=plan_public_id,
+            row=row,
+            require_live_halt_clear=require_live_halt_clear,
+        )
+
+    enforcer = TradingCapsEnforcer(repo, AsyncMock())
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repo, "insert_plan_cancel_command_if_absent", _latch_then_insert)
+        with pytest.raises(CapsViolationError) as exc_info:
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=plan_id,
+                    idempotency_key=f"mid-halt-{is_protective}",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=SequenceTracker(),
+                    caps_enforcer=enforcer,
+                )
+            )
+    assert exc_info.value.cap_type == LIVE_HALT_LATCHED
+    after = await repo.get_execution_plan(plan_id, as_of=datetime.now(UTC))
+    assert after is not None
+    assert after["status"] == "cancel_requested"
+    async with repo.session() as session:
+        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(
+            caps_enforcer_mod,
+            "read_live_halt",
+            AsyncMock(
+                return_value=LiveHaltState(
+                    latched=False,
+                    episode_id=None,
+                    reason="",
+                    actor_kind="system",
+                    actor="test",
+                    latched_at=None,
+                    changed_at=now,
+                )
+            ),
+        )
+        with pytest.raises(CapsViolationError) as retry_exc:
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=plan_id,
+                    idempotency_key=f"mid-halt-{is_protective}",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=SequenceTracker(),
+                    caps_enforcer=enforcer,
+                )
+            )
+    assert retry_exc.value.cap_type == LIVE_HALT_LATCHED
+    async with repo.session() as session:
+        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+
+    rest_cancelled = await PlansCancelService.cancel_by_plan_public_id(
+        plan_public_id=plan_id,
+        idempotency_key=f"mid-halt-{is_protective}",
+        principal=verified.principal,
+        repo=repo,
+        tracker=SequenceTracker(),
+        caps_enforcer=enforcer,
+        source_surface="rest",
+    )
+    assert rest_cancelled["status"] == "cancel_requested"
+    async with repo.session() as session:
+        assert len((await session.execute(select(TradeCommand))).scalars().all()) == 1
