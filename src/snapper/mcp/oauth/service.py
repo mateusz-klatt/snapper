@@ -19,6 +19,7 @@ from snapper.application.ai_delegates.oauth_authority import lock_oauth_owner
 from snapper.application.ai_delegates.service import DelegateService
 from snapper.application.ai_delegates.service import OAuthDelegateIdentity
 from snapper.application.ai_delegates.service import OAuthDelegateRequest
+from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.permissions import get_oauth_permission_ceiling
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
@@ -48,6 +49,8 @@ from snapper.mcp.oauth.contracts import OAuthRevocationCommand
 from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.contracts import OAuthVerifiedAccess
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
+from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
+from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
 from snapper.mcp.oauth.scopes import validate_oauth_scopes
 from snapper.mcp.oauth.store import MCPOAuthStore
@@ -751,6 +754,7 @@ class MCPOAuthService:
                     "active_wallet_public_id": claims.active_wallet_public_id,
                 }
             )
+            offer_account_tools = self._offer_account_tools(client, grant, identity, permissions)
             await session.commit()
             return OAuthVerifiedAccess(
                 principal,
@@ -759,7 +763,38 @@ class MCPOAuthService:
                 client.client_id,
                 scopes,
                 claims=claims,
+                offer_account_tools=offer_account_tools,
             )
+
+    def _offer_account_tools(
+        self,
+        client: OAuthClient,
+        grant: OAuthGrant,
+        identity: OAuthDelegateIdentity,
+        permissions: frozenset[Permission],
+    ) -> bool:
+        """Check eligibility for a read-only discovery prompt on this request.
+
+        Args:
+            client: Active registration verified against the signed token.
+            grant: Existing ordinary read grant. A reduced token on a broader grant is ineligible.
+            identity: Current owner and delegate authority from this transaction.
+            permissions: Effective permissions of the signed token.
+
+        Returns:
+            Whether the catalog may describe the three additional account tools.
+        """
+        return (
+            bool(self.config.account_discovery_client_id)
+            and client.client_id == self.config.account_discovery_client_id
+            and SNAPPER_ACCOUNT_READ in self.config.scope_ceiling
+            and SNAPPER_ACCOUNT_READ in client.allowed_scopes
+            and set(grant.scopes) - {OFFLINE_ACCESS} == {SNAPPER_READ}
+            and permissions_for_oauth_scopes([SNAPPER_READ]) <= permissions
+            and identity.owner_can_read_account
+            and Permission.READ_ACCOUNT_STATE
+            in get_oauth_permission_ceiling(identity.principal.role)
+        )
 
     @staticmethod
     def _claims_identity(

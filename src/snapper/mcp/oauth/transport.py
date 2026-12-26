@@ -17,6 +17,9 @@ from snapper.mcp.oauth.contracts import MCPOAuthError
 from snapper.mcp.oauth.scopes import READING_OAUTH_SCOPES
 from snapper.mcp.oauth.scopes import TOOL_OAUTH_SCOPES
 from snapper.mcp.oauth.service import MCPOAuthService
+from snapper.mcp.tool_catalog import is_mcp_tool_visible
+
+_DISCOVERY_TOOLS = frozenset({"get_wallet_overview", "list_venue_account_states", "preview_order"})
 
 
 def protected_resource_metadata_url(resource: str) -> str:
@@ -71,26 +74,36 @@ class MCPOAuthTransport:
             expires_at=signed.exp,
             resource=self.resource,
             subject=principal.user_public_id,
-            claims={"iss": signed.iss},
+            claims={"iss": signed.iss, "offer_account_tools": verified.offer_account_tools},
         )
         return claims, AuthenticatedUser(access)
 
 
-def oauth_tool_list(tools: list[Tool], access: AccessToken) -> list[Tool]:
+def oauth_tool_list(tools: list[Tool], access: AccessToken, claims: TokenClaims) -> list[Tool]:
     """Filter and describe protected tools for the OAuth catalog.
 
     Args:
         tools: Tool descriptors from the SDK registration.
         access: Verified OAuth context carrying the current scopes.
+        claims: Current effective permissions when listing the mounted server's tools.
 
     Returns:
-        Scope-eligible descriptors with security schemes.
+        Permitted descriptors and any eligible account read prompts with security schemes.
     """
     visible: list[Tool] = []
     granted = set(access.scopes)
     for tool in tools:
         required = TOOL_OAUTH_SCOPES.get(tool.name)
-        if required is None or not required <= granted:
+        if required is None:
+            continue
+        if required <= granted:
+            if not is_mcp_tool_visible(tool.name, claims):
+                continue
+        elif not (
+            (access.claims or {}).get("offer_account_tools") is True
+            and tool.name in _DISCOVERY_TOOLS
+            and required == READING_OAUTH_SCOPES
+        ):
             continue
         annotation = tool.annotations
         if required <= READING_OAUTH_SCOPES:

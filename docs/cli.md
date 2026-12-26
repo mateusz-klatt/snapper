@@ -2692,9 +2692,11 @@ snapper mcp-oauth set-client-scopes \
 
 Omit `--dry-run` to commit the change and record one `control` audit row
 (`transport=cli`, `message_type=mcp-oauth-set-client-scopes`). Narrowing takes
-effect immediately on token verification; widening takes effect only after the
-owner reconnects the assistant and approves the new scopes on the consent page
-(in ChatGPT, click "Odśwież narzędzia" afterwards).
+effect immediately on token verification. A wider allowlist grants no new access
+until the assistant requests the additional scopes and the owner approves them.
+Check the scopes on the consent page before refreshing tools. The optional
+[account discovery pilot](ai-integration.md#account-tool-discovery-pilot)
+can show account tool descriptions before approval.
 
 Successful stdout is a one-line JSON object containing `client_id`,
 `client_secret`, and the registered public metadata. Save it immediately in the

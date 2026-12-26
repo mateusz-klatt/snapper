@@ -1,10 +1,12 @@
 """Exercise OAuth authority at the real MCP resource server over JSON-RPC."""
 
+import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from urllib.parse import parse_qs
@@ -18,6 +20,7 @@ from httpx import Response
 from mcp.server.auth.provider import AccessToken
 from sqlalchemy import update
 
+from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
@@ -25,8 +28,11 @@ from snapper.auth.tokens import MCPOAuthAccessTokenRequest
 from snapper.auth.tokens import hash_token
 from snapper.core.json_types import JsonObject
 from snapper.data.models import OAuthClient
+from snapper.data.models import User
 from snapper.data.repository_types import UserActiveTokenInsertRow
 from snapper.mcp import tools
+from snapper.mcp.oauth.contracts import OAuthCodeExchangeCommand
+from snapper.mcp.oauth.contracts import OAuthConsentApprovalCommand
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
 from snapper.mcp.oauth.scopes import SNAPPER_READ
@@ -42,6 +48,7 @@ from tests.mcp.test_oauth_http import _authorize_params
 from tests.mcp.test_oauth_http import _basic
 from tests.mcp.test_oauth_http import _build_case
 from tests.mcp.test_oauth_http import _describe
+from tests.mcp.test_oauth_http import _envelope
 from tests.mcp.test_oauth_http import _exchange
 from tests.mcp.test_oauth_http import _pending
 from tests.mcp.test_oauth_http import _refresh_form
@@ -49,7 +56,11 @@ from tests.mcp.test_oauth_http import _settings
 from tests.mcp.test_oauth_http import _tokens
 from tests.mcp.test_oauth_service import _CLIENT_ID
 from tests.mcp.test_oauth_service import _ISSUER
+from tests.mcp.test_oauth_service import _OPERATOR_A
+from tests.mcp.test_oauth_service import _OTHER_CLIENT_ID
+from tests.mcp.test_oauth_service import _OTHER_CLIENT_SECRET
 from tests.mcp.test_oauth_service import _RESOURCE
+from tests.mcp.test_oauth_service import _VERIFIER
 from tests.mcp.test_oauth_service import _build_harness
 from tests.mcp.test_oauth_service import _principal
 from tests.mcp.test_oauth_service import _seed_user_with_membership
@@ -61,6 +72,7 @@ _METADATA_URL = "https://snapper.ch/.well-known/oauth-protected-resource/api/mcp
 _ACCEPT = "application/json, text/event-stream"
 _PROTOCOL = "2025-11-25"
 _ACCOUNT_SCOPES = [SNAPPER_READ, SNAPPER_ACCOUNT_READ, OFFLINE_ACCESS]
+_ACCOUNT_TOOLS = {"get_wallet_overview", "list_venue_account_states", "preview_order"}
 
 
 @asynccontextmanager
@@ -72,7 +84,9 @@ async def _mcp_lifespan(app: FastAPI) -> AsyncGenerator[None]:
 
 
 @pytest.fixture
-async def wire_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[HttpCase]:
+async def wire_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> AsyncGenerator[HttpCase]:
     """Use one real repository and synthetic OAuth client, owner and delegate."""
     harness = await _build_harness(tmp_path)
     owner_id = str(uuid7())
@@ -80,10 +94,13 @@ async def wire_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncGen
     owner = _principal(owner_id, membership_public_id=membership_id)
     try:
         with monkeypatch.context() as scoped:
-            scoped.setattr(server_app, "get_settings", lambda: _settings(enabled=True))
+            selected, read_only = getattr(request, "param", ("", True))
+            scoped.setenv("MCP_OAUTH_ACCOUNT_DISCOVERY_CLIENT_ID", selected)
+            settings = _settings(enabled=True, read_only=read_only)
+            scoped.setattr(server_app, "get_settings", lambda: settings)
             scoped.setattr(server_app, "get_repository_dependency", lambda: harness.repository)
             scoped.setattr(provenance_middleware, "get_repository", lambda _url: harness.repository)
-            case = _build_case(harness, owner, enabled=True)
+            case = _build_case(harness, owner, enabled=True, read_only=read_only)
             case.app.router.lifespan_context = _mcp_lifespan
             with case.client:
                 yield case
@@ -241,6 +258,223 @@ def test_oauth_catalog_projects_read_scope_over_the_wire(wire_case: HttpCase, ve
         assert annotations["openWorldHint"] is False
 
 
+async def _allow_account_read(case: HttpCase) -> None:
+    """Widen the live registration without replacing its grant or token."""
+    async with case.harness.repository.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=_ACCOUNT_SCOPES)
+        )
+        await session.commit()
+
+
+@pytest.mark.parametrize("wire_case", [(_CLIENT_ID, False)], indirect=True)
+@pytest.mark.parametrize("version", ALL_ERAS)
+async def test_account_discovery_prompts_before_calling(
+    wire_case: HttpCase, version: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An opted-in registration can discover how to request additional read access.
+
+    Given: The current grant allows ordinary reads only.
+    When: The registration is widened, the client refreshes tools and calls each account tool.
+    Then: Only account descriptors appear and every call is challenged before resolution.
+    """
+    token = _access_token(wire_case)
+    original = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token, version=version))
+    assert len(original) == 15
+    await _allow_account_read(wire_case)
+    catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token, version=version))
+    assert catalog.keys() == original.keys() | _ACCOUNT_TOOLS
+    handler = AsyncMock()
+    monkeypatch.setattr(tools, "_list_venue_account_states_tool", handler)
+    scopes = sorted([SNAPPER_READ, SNAPPER_ACCOUNT_READ])
+    for name in _ACCOUNT_TOOLS:
+        item = catalog[name]
+        meta = item["_meta"]
+        assert isinstance(meta, dict)
+        assert (
+            item["securitySchemes"]
+            == meta["securitySchemes"]
+            == [{"type": "oauth2", "scopes": scopes}]
+        )
+        result = _result(
+            _rpc(
+                wire_case.client,
+                "tools/call",
+                {"name": name, "arguments": {}},
+                token=token,
+                version=version,
+            )
+        )
+        assert result["isError"] is True
+        assert _challenge(result) == (
+            f'Bearer error="insufficient_scope", resource_metadata="{_METADATA_URL}", '
+            f'scope="{" ".join(scopes)}"'
+        )
+    handler.assert_not_called()
+    verified = await wire_case.harness.service.verify_access_token(token)
+    assert SNAPPER_ACCOUNT_READ not in verified.scopes
+    assert Permission.READ_ACCOUNT_STATE not in verified.permissions
+
+
+@pytest.mark.parametrize("wire_case", [(_CLIENT_ID, False)], indirect=True)
+async def test_account_discovery_requires_a_new_grant(wire_case: HttpCase) -> None:
+    """A refusal leaves the existing grant usable and only a new consent enables account reads.
+
+    Given: An opted-in registration with a read-only token and advertised account tools.
+    When: The owner declines once and later consents to the additional scope.
+    Then: The old token cannot access the account, and the new token still cannot trade.
+    """
+    token = _access_token(wire_case)
+    await _allow_account_read(wire_case)
+    scope = " ".join(_ACCOUNT_SCOPES)
+    request = _pending(wire_case, scope=scope)
+    denied = wire_case.client.post(
+        "/api/mcp-oauth/consent/deny",
+        json=_envelope(
+            "mcp_oauth_consent_deny_request",
+            {"oauth_request": request, "operator_public_id": _OPERATOR_A},
+        ),
+    )
+    assert denied.status_code == 200
+    refused = _call_tool(wire_case, "list_venue_account_states", {}, token)
+    assert "insufficient_scope" in _challenge(refused)
+    assert _call_tool(wire_case, "market_data_health", {}, token).get("isError") is not True
+    approved = _approve(wire_case, _pending(wire_case, scope=scope), replace=True)
+    granted = _exchange(wire_case, approved["code"][0])
+    new_token = str(granted["access_token"])
+    account = _call_tool(wire_case, "list_venue_account_states", {}, new_token)
+    assert account.get("isError") is not True
+    assert _rpc(wire_case.client, "tools/list", {}, token=token).status_code == 401
+    assert "insufficient_scope" in _challenge(_call_tool(wire_case, "cancel_order", {}, new_token))
+    refreshed = wire_case.client.post(
+        "/api/mcp/token",
+        headers=_basic(),
+        data=_refresh_form(str(granted["refresh_token"]), scope=SNAPPER_READ),
+    )
+    assert refreshed.status_code == 200
+    reduced = refreshed.json()["access_token"]
+    catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=reduced))
+    assert len(catalog) == 15
+    assert catalog.keys().isdisjoint(_ACCOUNT_TOOLS)
+
+
+@pytest.mark.parametrize(
+    "wire_case", [("", False), (_OTHER_CLIENT_ID, False), (_CLIENT_ID, True)], indirect=True
+)
+async def test_discovery_does_not_apply_to_another_client(wire_case: HttpCase) -> None:
+    """Verify opt-in by exact registration.
+
+    Given: No selected client, another selected client or the default server ceiling.
+    When: The current client becomes eligible to request the account scope.
+    Then: Its existing read-only grant still lists only ordinary reads.
+    """
+    token = _access_token(wire_case)
+    await _allow_account_read(wire_case)
+    catalog = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
+    assert len(catalog) == 15
+    assert catalog.keys().isdisjoint(_ACCOUNT_TOOLS)
+
+
+@pytest.mark.parametrize("wire_case", [(_CLIENT_ID, False)], indirect=True)
+async def test_account_discovery_rechecks_authority(
+    wire_case: HttpCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recheck eligibility for each tools request.
+
+    Given: The selected client has a valid read grant and may ask for account read.
+    When: A token expires, the registration narrows or the owner loses authority.
+    Then: Expired tokens fail, the preview disappears and a demoted owner loses access.
+    """
+    token = _access_token(wire_case)
+    await _allow_account_read(wire_case)
+    listed = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
+    assert listed.keys() >= _ACCOUNT_TOOLS
+    with monkeypatch.context() as scoped:
+        role = wire_case.owner.role
+        scoped.setitem(
+            ROLE_PERMISSIONS, role, ROLE_PERMISSIONS[role] - {Permission.READ_ACCOUNT_STATE}
+        )
+        ordinary = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
+        assert listed.keys() - ordinary.keys() == _ACCOUNT_TOOLS
+    verified = await wire_case.harness.service.verify_access_token(token)
+    expired = wire_case.harness.token_manager.create_mcp_oauth_access_token(
+        MCPOAuthAccessTokenRequest(
+            user=verified.principal,
+            issued_at=datetime.now(UTC) - timedelta(hours=1),
+            ttl_seconds=60,
+            grant_id=verified.grant_public_id,
+            client_id=verified.client_id,
+            issuer=_ISSUER,
+            audience=_RESOURCE,
+            scopes=(SNAPPER_READ,),
+            permissions=tuple(verified.permissions),
+        )
+    )
+    assert _rpc(wire_case.client, "tools/list", {}, token=expired.access_token).status_code == 401
+    async with wire_case.harness.repository.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=[SNAPPER_READ, OFFLINE_ACCESS])
+        )
+        await session.commit()
+    narrowed = _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
+    assert listed.keys() - narrowed.keys() == _ACCOUNT_TOOLS
+    await _allow_account_read(wire_case)
+    async with wire_case.harness.repository.session() as session:
+        await session.execute(
+            update(User)
+            .where(User.public_id == wire_case.owner.user_public_id)
+            .values(role=UserRole.VIEWER.value)
+        )
+        await session.commit()
+    assert _rpc(wire_case.client, "tools/list", {}, token=token).status_code == 401
+
+
+@pytest.mark.parametrize("wire_case", [(_CLIENT_ID, False)], indirect=True)
+async def test_account_discovery_is_per_request(wire_case: HttpCase) -> None:
+    """Share one server and owner across two active clients.
+
+    Given: Both registrations allow account read, but only one opted into discovery.
+    When: Both ordinary read credentials list tools concurrently.
+    Then: Only the selected registration receives the additional descriptions.
+    """
+    token = _access_token(wire_case)
+    other_redirect = "https://claude.ai/api/mcp/auth_callback"
+    pending = _pending(wire_case, client_id=_OTHER_CLIENT_ID, redirect_uri=other_redirect)
+    service = wire_case.harness.service
+    approval = await service.approve_authorization_request(
+        OAuthConsentApprovalCommand(
+            raw_request_id=pending,
+            owner=wire_case.owner,
+            operator_public_id=_OPERATOR_A,
+            label="Other assistant",
+        )
+    )
+    other = await service.exchange_authorization_code(
+        OAuthCodeExchangeCommand(
+            client_id=_OTHER_CLIENT_ID,
+            client_secret=_OTHER_CLIENT_SECRET,
+            auth_method="client_secret_post",
+            raw_code=approval.raw_code,
+            code_verifier=_VERIFIER,
+            redirect_uri=other_redirect,
+            resource=_RESOURCE,
+        )
+    )
+    async with wire_case.harness.repository.session() as session:
+        await session.execute(update(OAuthClient).values(allowed_scopes=_ACCOUNT_SCOPES))
+        await session.commit()
+    offered, ordinary = await asyncio.gather(
+        asyncio.to_thread(_rpc, wire_case.client, "tools/list", {}, token=token),
+        asyncio.to_thread(_rpc, wire_case.client, "tools/list", {}, token=other.access_token),
+    )
+    assert len(_catalog(ordinary)) == 15
+    assert _catalog(offered).keys() == _catalog(ordinary).keys() | _ACCOUNT_TOOLS
+
+
 async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
     wire_case: HttpCase,
 ) -> None:
@@ -251,13 +485,7 @@ async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
     Then: The account tools are added to the reading tools, still after the refresh,
         they answer, and an order is refused.
     """
-    async with wire_case.harness.repository.session() as session:
-        await session.execute(
-            update(OAuthClient)
-            .where(OAuthClient.client_id == _CLIENT_ID)
-            .values(allowed_scopes=_ACCOUNT_SCOPES)
-        )
-        await session.commit()
+    await _allow_account_read(wire_case)
     plain = _catalog(_rpc(wire_case.client, "tools/list", {}, token=_access_token(wire_case)))
     request = _pending(wire_case, scope=" ".join(_ACCOUNT_SCOPES))
     assert _describe(wire_case, request).json()["payload"]["scopes"] == _ACCOUNT_SCOPES
@@ -307,6 +535,7 @@ def test_client_without_the_account_scope_narrows_to_its_ceiling(wire_case: Http
     assert "insufficient_scope" in _challenge(refused)
 
 
+@pytest.mark.parametrize("wire_case", [("", True), (_CLIENT_ID, False)], indirect=True)
 async def test_oauth_never_widens_narrow_signed_permissions(
     wire_case: HttpCase, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -319,6 +548,7 @@ async def test_oauth_never_widens_narrow_signed_permissions(
     read_handler = AsyncMock()
     monkeypatch.setattr(tools, "_list_recent_signals_tool", read_handler)
     token = _access_token(wire_case)
+    await _allow_account_read(wire_case)
     verified = await wire_case.harness.service.verify_access_token(token)
     narrower = wire_case.harness.token_manager.create_mcp_oauth_access_token(
         MCPOAuthAccessTokenRequest(
@@ -337,6 +567,7 @@ async def test_oauth_never_widens_narrow_signed_permissions(
     narrowed = _catalog(_rpc(wire_case.client, "tools/list", {}, token=narrower.access_token))
     expected = {name for name in wider_catalog if is_mcp_tool_visible(name, narrower.claims)}
     assert narrowed.keys() == expected
+    assert narrowed.keys().isdisjoint(_ACCOUNT_TOOLS)
     assert "list_instruments" in narrowed
     assert narrowed.keys() < wider_catalog.keys()
     assert "list_recent_signals" in wider_catalog
@@ -468,7 +699,8 @@ def test_oauth_refusal_with_sdk_token_without_resource_omits_metadata_url() -> N
     }
 
 
-def test_wire_rejects_grant_immediately_after_public_revocation(wire_case: HttpCase) -> None:
+@pytest.mark.parametrize("wire_case", [("", True), (_CLIENT_ID, False)], indirect=True)
+async def test_wire_rejects_grant_immediately_after_public_revocation(wire_case: HttpCase) -> None:
     """Revoking a grant takes effect on its next MCP request.
 
     Given: A valid OAuth credential whose catalog has just been observed.
@@ -476,6 +708,7 @@ def test_wire_rejects_grant_immediately_after_public_revocation(wire_case: HttpC
     Then: The same unexpired credential no longer lists tools.
     """
     token = _access_token(wire_case)
+    await _allow_account_read(wire_case)
     assert _catalog(_rpc(wire_case.client, "tools/list", {}, token=token))
     response = wire_case.client.post("/api/mcp/revoke", headers=_basic(), data={"token": token})
     assert response.status_code == 200
