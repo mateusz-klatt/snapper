@@ -1540,17 +1540,17 @@ def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     return None
 
 
-def _fee_breakdown_payload(execution: ExecutionUpdate, stored_size: float) -> str:
+def _fee_breakdown_payload(execution: ExecutionUpdate, *booked_sizes: float) -> str:
     """Preserve the venue's per-asset fee list without collapsing it.
 
     Args:
         execution: Execution update from the venue.
-        stored_size: Quantity of the durable fill row.
+        booked_sizes: Quantity of the durable fill row and of the published fill.
 
     Returns:
         A JSON list of asset and exact quantity. An empty list means the
         venue charged no fee. The scalar fee on the execution row is unchanged.
-        One more entry marks a row that covers more than this execution, because
+        One more entry marks a fill that isn't exactly this execution, because
         the venue time then doesn't date the whole quantity.
     """
     rows: list[dict[str, str | bool]] = []
@@ -1559,8 +1559,8 @@ def _fee_breakdown_payload(execution: ExecutionUpdate, stored_size: float) -> st
         if not quantity:
             quantity = format(Decimal(str(item.quantity)), "f")
         rows.append({"asset": item.asset, "quantity": quantity})
-    if execution.last_qty is not None and not math.isclose(
-        stored_size, execution.last_qty, rel_tol=1e-6, abs_tol=1e-12
+    if execution.last_qty is None or not all(
+        math.isclose(size, execution.last_qty, rel_tol=1e-6, abs_tol=1e-12) for size in booked_sizes
     ):
         rows.append({AGGREGATED_FILL_KEY: True})
     return json.dumps(rows, sort_keys=True)
@@ -13861,7 +13861,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "fee_asset": fill.fee_asset,
                 "exec_id": getattr(execution, "exec_id", None),
                 "trade_id": str(raw_tid) if raw_tid else None,
-                "payload_json": _fee_breakdown_payload(execution, accounting.durable_size),
+                "payload_json": _fee_breakdown_payload(
+                    execution, accounting.durable_size, fill.last_size
+                ),
                 "venue_timestamp": getattr(execution, "timestamp", None),
                 "strategy_tag": original_order.strategy_tag,
                 "liquidity_role": fill.liquidity_role,

@@ -23,20 +23,19 @@ from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.cash_fill_log import CashFillLog
+from snapper.application.portfolio.cash_fill_log import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import place_cash_fill
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
-from snapper.application.portfolio.fill_booking import CashFillTerms
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import proven_fill_time
-from snapper.application.portfolio.fill_booking import remember_uncovered_sale
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
-from snapper.application.portfolio.fill_booking import settle_late_purchase
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.trade.command_request import parse_shard_key
@@ -691,7 +690,7 @@ def _replay_fills(
     """Fold deduplicated Kraken Spot fills into net quantity and active pool financing."""
     qty = 0.0
     pool: SpotPoolFinancing | None = None
-    sales: UncoveredSales = ()
+    log = CashFillLog()
     base_asset = native_base_asset(scope[2])
     quantity_unit = resolve_position_quantity_unit(ExchangeEnum.KRAKEN)
     for fill in _dedup_fills(fills):
@@ -714,27 +713,26 @@ def _replay_fills(
         terms = CashFillTerms(
             ExchangeEnum.KRAKEN,
             fill_financing,
+            raw_delta,
             fill.fill_price or 0.0,
             proven_fill_time(
                 (fill.exec_id, fill.trade_id), fill.payload_json, fill.venue_timestamp
             ),
         )
         try:
-            late = settle_late_purchase(terms, raw_delta, sales)
             qty, pool = spot_pool_before_fill(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
             validate_spot_pool_financing(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
+            placed = place_cash_fill(log, qty, None, terms)
             effective = resolve_effective_signed_quantity(
                 ExchangeEnum.KRAKEN,
                 qty,
-                late.signed_quantity,
+                raw_delta,
                 spot_financing=fill_financing,
             )
         except AmbiguousSpotFinancingError:
             return 0.0, "conflict"
-        sales = remember_uncovered_sale(
-            terms, late.signed_quantity, effective, late.uncovered_sales
-        )
-        new_qty = qty + effective
+        log = placed.log
+        new_qty = qty + effective if placed.position is None else placed.position.quantity
         if abs(new_qty) < FLAT_POSITION_TOLERANCE:
             new_qty = 0.0
         pool = next_spot_pool_financing(ExchangeEnum.KRAKEN, new_qty, pool, fill_financing)

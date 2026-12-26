@@ -64,6 +64,8 @@ from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLO
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.cash_fill_log import UNKNOWN_CASH_FILL_LOG
+from snapper.application.portfolio.cash_fill_log import CashFillLog
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
@@ -71,7 +73,6 @@ from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
@@ -1982,7 +1983,7 @@ class TraderCoordinator(RegisterableProcess):
         delta_events: list[VenueEventRow],
         *,
         pool_spot_financing: SpotPoolFinancing | None = None,
-        uncovered_sales: UncoveredSales = (),
+        cash_fill_log: CashFillLog = UNKNOWN_CASH_FILL_LOG,
     ) -> None:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
@@ -2010,7 +2011,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if pool_spot_financing is not None:
             self.trade_service._shards[shard_key].pool_spot_financing = pool_spot_financing
-        self.trade_service._shards[shard_key].uncovered_sales = uncovered_sales
+        self.trade_service._shards[shard_key].cash_fill_log = cash_fill_log
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:
@@ -2451,7 +2452,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
-        shard.uncovered_sales = projection.get("uncovered_sales", ())
+        shard.cash_fill_log = projection.get("cash_fill_log", UNKNOWN_CASH_FILL_LOG)
         self.trade_service.restore_fee_accounting(
             shard_key,
             fee_accounting_incomplete=bool(projection.get("fee_accounting_incomplete", False)),
@@ -3372,7 +3373,7 @@ class TraderCoordinator(RegisterableProcess):
         shard = self.trade_service._shards[shard_key]
         engine.position_qty = shard.position.position_qty
         engine.pool_spot_financing = shard.pool_spot_financing
-        engine.uncovered_sales = shard.uncovered_sales
+        engine.cash_fill_log = shard.cash_fill_log
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
@@ -6803,13 +6804,13 @@ class TraderCoordinator(RegisterableProcess):
             )
         return financing
 
-    async def _checkpoint_uncovered_sales(
+    async def _checkpoint_cash_fill_log(
         self,
         context: CheckpointRecoveryContext,
         checkpoint: TradeProjectionCheckpointRow,
         delta_events: list[VenueEventRow],
-    ) -> UncoveredSales:
-        """Derive the uncovered cash sales behind a checkpoint from its durable events.
+    ) -> CashFillLog:
+        """Derive the cash fills behind a checkpoint from its durable events.
 
         The checkpoint row doesn't store them. They matter only when a fill
         follows in the delta, so other restores skip the read.
@@ -6820,7 +6821,7 @@ class TraderCoordinator(RegisterableProcess):
             or not isinstance(repository, SQLAlchemyRepository)
             or not any(event["event_type"] == "fill_observed" for event in delta_events)
         ):
-            return ()
+            return UNKNOWN_CASH_FILL_LOG
         watermark = checkpoint["last_venue_event_id"] or 0
         history = [
             event
@@ -6829,7 +6830,9 @@ class TraderCoordinator(RegisterableProcess):
         ]
         history = self._bookable_recovery_events(history)
         await self._resolve_spot_fill_financing(history)
-        return self.trade_service.project_fill_state_from_events(history).get("uncovered_sales", ())
+        return self.trade_service.project_fill_state_from_events(history).get(
+            "cash_fill_log", UNKNOWN_CASH_FILL_LOG
+        )
 
     async def _restore_checkpoint_trade_service(
         self,
@@ -6848,7 +6851,7 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 delta_events,
                 pool_spot_financing=pool_spot_financing,
-                uncovered_sales=await self._checkpoint_uncovered_sales(
+                cash_fill_log=await self._checkpoint_cash_fill_log(
                     context, checkpoint, delta_events
                 ),
             )

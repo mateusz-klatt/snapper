@@ -7455,7 +7455,6 @@ async def test_purchase_after_the_route_expired_settles_the_earlier_sale(
         await coord._dispatch_order_event(fill_topic, purchase.publish_to(fill_topic))
     assert engine.booked_by_order["order-123"] == Decimal("0.25")
     assert engine.position_qty == pytest.approx(0.0)
-    assert [(sale.quantity, sale.settled) for sale in engine.uncovered_sales] == [(0.0, True)]
     assert engine.portfolio.positions["BTC-USD"].realized_pnl == pytest.approx(
         25.0 - purchase.fee - sale.fee
     )

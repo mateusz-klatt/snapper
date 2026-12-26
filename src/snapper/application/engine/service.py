@@ -37,21 +37,20 @@ from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.average_cost import weighted_average_price
-from snapper.application.portfolio.fill_booking import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import CashFillLog
+from snapper.application.portfolio.cash_fill_log import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import place_cash_fill
 from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
-from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import proven_fill_time
-from snapper.application.portfolio.fill_booking import remember_uncovered_sale
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
-from snapper.application.portfolio.fill_booking import settle_late_purchase
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.portfolio.models import PortfolioTracker
@@ -455,7 +454,7 @@ class TradingEngineService:
         self.risk = risk or RiskEvaluator(RiskConfigModel())
         self.position_qty = 0.0
         self.pool_spot_financing: SpotPoolFinancing | None = None
-        self.uncovered_sales: UncoveredSales = ()
+        self.cash_fill_log = CashFillLog()
         self.peak_equity = self.cfg.initial_cash
         self.entry_price: float | None = None
         self.instrument_specs = instrument_specs or {}
@@ -778,14 +777,6 @@ class TradingEngineService:
             fee_asset=fill.fee_asset,
         )
         booking = resolve_fill_booking(fill_input)
-        terms = CashFillTerms(
-            self.exchange,
-            spot_financing,
-            fill.last_price,
-            proven_fill_time((fill.trade_id,), venue_payload, fill.executed_at),
-        )
-        late = settle_late_purchase(terms, booking.signed_quantity, self.uncovered_sales)
-        raw_delta = late.signed_quantity
         start_qty, start_financing = spot_pool_before_fill(
             self.exchange, self.position_qty, self.pool_spot_financing, spot_financing
         )
@@ -796,6 +787,19 @@ class TradingEngineService:
             None if reset_dust else start_financing,
             spot_financing,
         )
+        placed = place_cash_fill(
+            self.cash_fill_log,
+            0.0 if reset_dust else self.position_qty,
+            None if reset_dust else self.entry_price,
+            CashFillTerms(
+                self.exchange,
+                spot_financing,
+                booking.signed_quantity,
+                fill.last_price,
+                proven_fill_time((fill.trade_id,), venue_payload, fill.executed_at),
+            ),
+        )
+        raw_delta = booking.signed_quantity if placed.position is None else 0.0
         position_delta = resolve_effective_signed_quantity(
             self.exchange,
             0.0 if reset_dust else self.position_qty,
@@ -820,10 +824,12 @@ class TradingEngineService:
             position_delta,
             fill.last_price,
         )
+        if placed.position is not None:
+            new_qty, new_entry = placed.position.quantity, placed.position.entry_price
         portfolio_booking = replace(
             booking,
             signed_quantity=portfolio_delta,
-            realized_fee=booking.realized_fee - late.realized_pnl,
+            realized_fee=booking.realized_fee - placed.realized_pnl,
         )
         if not (
             isfinite(position_delta)
@@ -854,9 +860,11 @@ class TradingEngineService:
         )
         self.position_qty = new_qty
         self.entry_price = new_entry
-        self.uncovered_sales = remember_uncovered_sale(
-            terms, raw_delta, position_delta, late.uncovered_sales
-        )
+        if placed.position is not None:
+            held = self.portfolio.positions[self.instrument]
+            held.quantity = new_qty
+            held.average_price = new_entry or 0.0
+        self.cash_fill_log = placed.log
         self.pool_spot_financing = next_spot_pool_financing(
             self.exchange,
             self.position_qty,

@@ -2034,17 +2034,19 @@ sleeps 500 ms for ZMQ XPUB/XSUB slow-joiner stabilization before
 recovery to avoid losing terminal events triggered by stranded-cancel
 re-emits.
 
-**Late purchases:** a Kraken Spot cash sale never opens a short. Snapper
-books only the part that closes recorded inventory, and remembers the rest with
-its price and venue time. If a cash purchase with an earlier venue time arrives
-later, for example after a lost private stream, it settles that rest first. A
-purchase made after the sale is new inventory. If a part of the late purchase
-stays open and its average entry price would depend on the order of the fills,
-the shard is held instead. It is also held when the order in time isn't proven
-(a corrective fill, or one that absorbed a missed execution), and when a fill
-older than an already settled sale arrives. The checkpoint doesn't store the remembered sales. A
-restart derives them from the venue events. The P&L timeline has its own fold
-and doesn't apply this rule.
+**Cash fills out of order:** a Kraken Spot cash sale never opens a short, so
+Snapper drops the part that exceeds the recorded inventory. The position then
+depends on the order of the fills, and a lost private stream can deliver them in
+another order than Kraken executed them. Each shard therefore keeps its newest 64
+cash fills. A fill older than a booked one is put at its place by venue time, and
+the quantity, entry price and result are computed again. The shard is held when
+that place isn't proven and could matter: a corrective fill or one that absorbed
+a missed execution after a sale of more than the inventory, a purchase and a sale
+with the same time, or a fill older than the kept ones. A sale of external coins
+that only a corrective fill reported holds the shard at its next purchase, until
+the owner reviews it. The checkpoint doesn't store the fills. A restart reads
+them from the venue events. The P&L timeline has its own fold and doesn't apply
+this rule.
 
 **Position cycles:** the `position_cycles` table represents one
 flat→non-flat→flat lifetime per shard via the standard
