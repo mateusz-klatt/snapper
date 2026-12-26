@@ -639,7 +639,14 @@ async def test_flat_unattributed_and_zero_remaining_cash_branches(
 
 
 def test_keep_decision_timeout_relaxed_by_default() -> None:
-    """Give halt-keep evidence reads the relaxed bound under loaded xdist hosts."""
+    """Give halt-keep evidence reads the relaxed bound under loaded xdist hosts.
+
+    Given: A normal test that does not apply ``@pytest.mark.halt_read_bound``.
+    When: ``relax_halt_read_bound`` runs before the test body.
+    Then: ``KEEP_DECISION_TIMEOUT_SECONDS`` and the ``timeout`` kw-only defaults
+        on ``evaluate_halt_episode_orders`` and ``decide_working_orders`` are
+        all set to ``60.0`` seconds.
+    """
     assert live_halt_keep.KEEP_DECISION_TIMEOUT_SECONDS == 60.0
     for fn in (
         live_halt_keep.evaluate_halt_episode_orders,
@@ -651,7 +658,14 @@ def test_keep_decision_timeout_relaxed_by_default() -> None:
 
 @pytest.mark.halt_read_bound
 def test_keep_decision_timeout_preserves_production_bound_when_marked() -> None:
-    """Keep the 2-second production bound when a test opts in with ``halt_read_bound``."""
+    """Keep the 2-second production bound when a test opts in with ``halt_read_bound``.
+
+    Given: A test decorated with ``@pytest.mark.halt_read_bound``.
+    When: ``relax_halt_read_bound`` runs before the test body.
+    Then: ``KEEP_DECISION_TIMEOUT_SECONDS`` and the ``timeout`` kw-only defaults
+        on ``evaluate_halt_episode_orders`` and ``decide_working_orders`` stay
+        at the production ``2.0``-second bound.
+    """
     assert live_halt_keep.KEEP_DECISION_TIMEOUT_SECONDS == 2.0
     for fn in (
         live_halt_keep.evaluate_halt_episode_orders,
