@@ -17,7 +17,11 @@ from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.data.execution_plan_conflicts import execution_plan_idempotency_key_exists
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import ExecutionPlan
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderRow
 from snapper.server.app import _orders_with_owned_keys
 from snapper.server.app import create_app
@@ -166,3 +170,73 @@ def test_orders_endpoint_returns_the_key_in_the_payload(query: str) -> None:
         for item in (live, simulated):
             assert "post_only" not in item
             assert "inert_flags" not in item
+
+
+async def test_execution_plan_idempotency_key_exists_matches_current_revisions() -> None:
+    """Match only open revisions carrying a non-empty idempotency key.
+
+    Given: An in-memory SQLite ``execution_plans`` table containing one current
+        plan with ``key-live`` and one closed historical revision with
+        ``key-closed``.
+    When: :func:`execution_plan_idempotency_key_exists` is queried for
+        ``key-live``, ``key-closed``, ``key-missing``, ``None``, and ``""``.
+    Then: Only ``key-live`` returns ``True``.
+    """
+    repo = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    try:
+        async with repo.engine.begin() as conn:
+            await conn.run_sync(ExecutionPlan.__table__.create)
+        async with repo.session() as session:
+            session.add_all(
+                [
+                    ExecutionPlan(
+                        public_id="0194f000-0000-7000-8000-00000000c001",
+                        timestamp=_NOW,
+                        session_id="s1",
+                        sequence_id=1,
+                        known_to=KNOWN_TO_MAX,
+                        plan_type="manual_once",
+                        created_via="api",
+                        instrument_public_id="0194f000-0000-7000-8000-00000000d001",
+                        exchange="kraken",
+                        mode="live",
+                        shard_key="shard-1",
+                        wallet_public_id="0194f000-0000-7000-8000-00000000e001",
+                        total_quantity=1.0,
+                        side="buy",
+                        params={},
+                        status="active",
+                        created_at=_NOW,
+                        idempotency_key="key-live",
+                    ),
+                    ExecutionPlan(
+                        public_id="0194f000-0000-7000-8000-00000000c002",
+                        timestamp=_NOW,
+                        session_id="s1",
+                        sequence_id=2,
+                        known_to=_NOW,
+                        plan_type="manual_once",
+                        created_via="api",
+                        instrument_public_id="0194f000-0000-7000-8000-00000000d001",
+                        exchange="kraken",
+                        mode="live",
+                        shard_key="shard-1",
+                        wallet_public_id="0194f000-0000-7000-8000-00000000e001",
+                        total_quantity=1.0,
+                        side="buy",
+                        params={},
+                        status="cancelled",
+                        created_at=_NOW,
+                        idempotency_key="key-closed",
+                    ),
+                ]
+            )
+            await session.commit()
+
+        assert await execution_plan_idempotency_key_exists(repo, "key-live") is True
+        assert await execution_plan_idempotency_key_exists(repo, "key-closed") is False
+        assert await execution_plan_idempotency_key_exists(repo, "key-missing") is False
+        assert await execution_plan_idempotency_key_exists(repo, None) is False
+        assert await execution_plan_idempotency_key_exists(repo, "") is False
+    finally:
+        await repo.engine.dispose()

@@ -9,6 +9,8 @@ from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
+from fastapi import HTTPException
+from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
 import snapper.application.trade.execution_products as product_policy
@@ -48,6 +50,25 @@ coordinator = engine_fixtures.coordinator
 _TEST_TOKEN = "dummy.value.used.by.tests.only"
 
 
+_IDEMPOTENCY_READ_CALLS = {
+    "session",
+    "session().__aenter__",
+    "session().__aenter__().scalar",
+    "session().__aexit__",
+}
+
+
+def _arm_idempotency_lookup(repo: AsyncMock, *, exists: bool) -> AsyncMock:
+    """Stub ``repo.session()`` so idempotency lookup reports whether a plan exists."""
+    session = AsyncMock()
+    session.scalar.return_value = 1 if exists else None
+    cm = AsyncMock()
+    cm.__aenter__.return_value = session
+    cm.__aexit__.return_value = None
+    repo.session.return_value = cm
+    return session
+
+
 @pytest.fixture
 def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     """Provide a paper wallet and tradable BTC-USD instrument without trading limits."""
@@ -60,6 +81,7 @@ def repo(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     repository.get_user_recent_submits.return_value = []
     repository.insert_execution_plan.return_value = (1, "plan-1")
     repository.insert_trade_command.return_value = (1, "command-1")
+    _arm_idempotency_lookup(repository, exists=False)
     return repository
 
 
@@ -156,7 +178,53 @@ async def test_submit_and_preview_refuse_immediately_for_all_causes(
     assert preview["error_code"] == "trader_refusing_orders"
     assert preview["message"] == cause
     assert preview["details"] == expected_details
-    assert _written(repo) == []
+    assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
+    repo.session.assert_called_once()
+
+
+async def test_submit_manual_order_returns_409_when_key_exists_under_refusal(
+    repo: AsyncMock,
+    coordinator: tuple[TraderCoordinator, MagicMock],
+) -> None:
+    """Raise HTTP 409 on a retried MCP order whose key already exists under refusal.
+
+    Given: An MCP server whose local trader refuses orders and a repository
+        reporting an existing current execution plan for the idempotency key.
+    When: A caller invokes ``submit_manual_order`` with that key and ``preview_order``.
+    Then: Submission raises a ``ToolError`` caused by HTTP 409
+        ``idempotency_key_reused``, writes nothing, and preview still returns
+        ``trader_refusing_orders``.
+    """
+    coord, _publisher = coordinator
+    _arm_paper_refusal(coord, "global")
+    session = _arm_idempotency_lookup(repo, exists=True)
+    enforcer = TradingCapsEnforcer(cast(Repository, repo), cast(USDConverter, _pricing()))
+    server = _build_server(repo, enforcer, _make_claims(role=UserRole.OPERATOR))
+    bind_mcp_process_factory_getter(server, lambda: _launcher(coord))
+
+    with pytest.raises(ToolError) as exc_info:
+        await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {**_ORDER, "idempotency_key": "existing-key-1"},
+        )
+
+    assert "Idempotency key already used" in str(exc_info.value)
+    anticipated = exc_info.value.__cause__
+    assert isinstance(anticipated, ToolError)
+    http_cause = anticipated.__cause__
+    assert isinstance(http_cause, HTTPException)
+    assert http_cause.status_code == 409
+    assert http_cause.detail == {
+        "error_code": "idempotency_key_reused",
+        "message": "Idempotency key already used",
+    }
+    session.scalar.assert_awaited_once()
+    assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
+
+    preview = _decode_envelope(await call_raw_tool(server, "preview_order", {"order": _ORDER}))
+    assert preview["error_code"] == "trader_refusing_orders"
+    session.scalar.assert_awaited_once()
 
 
 async def test_mcp_order_allowed_when_local_refusal_does_not_apply(
@@ -309,4 +377,5 @@ def test_build_mcp_app_wires_process_factory_getter_lazily(
     assert refused_preview["success"] is False
     assert refused_preview["error_code"] == "trader_refusing_orders"
     assert refused_preview["message"] == ALL_ORDERS
-    assert _written(repo) == []
+    assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
+    repo.session.assert_called_once()

@@ -12,8 +12,12 @@ exactly ``UNIQUE constraint failed: execution_plans.idempotency_key``; a
 composite index that merely includes the column never matches.
 """
 
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from snapper.data.models import ExecutionPlan
+from snapper.data.models import where_current_revision
+from snapper.data.repository import Repository
 from snapper.data.unique_violations import is_unique_violation_of
 
 EXECUTION_PLAN_IDEMPOTENCY_INDEX = "uq_ep_idempotency_key"
@@ -49,3 +53,36 @@ def idempotency_key_reused_detail() -> dict[str, str]:
         "error_code": IDEMPOTENCY_KEY_REUSED_ERROR_CODE,
         "message": IDEMPOTENCY_KEY_REUSED_MESSAGE,
     }
+
+
+async def execution_plan_idempotency_key_exists(
+    repo: Repository,
+    idempotency_key: str | None,
+) -> bool:
+    """Return whether a current execution plan already uses ``idempotency_key``.
+
+    Matches the partial unique index ``uq_ep_idempotency_key`` scope so a
+    submission rejected by local trader refusal still reports HTTP 409
+    ``idempotency_key_reused`` when a retry already persisted a plan.
+    Database errors propagate so admission never claims no plan was stored
+    without checking.
+
+    Args:
+        repo: Active repository providing a database session.
+        idempotency_key: Caller-supplied idempotency key, if any.
+
+    Returns:
+        ``True`` if a current ``ExecutionPlan`` row carries ``idempotency_key``.
+    """
+    if not idempotency_key:
+        return False
+    async with repo.session() as session:
+        existing_id = await session.scalar(
+            select(ExecutionPlan.id)
+            .where(
+                ExecutionPlan.idempotency_key == idempotency_key,
+                where_current_revision(ExecutionPlan.known_to),
+            )
+            .limit(1)
+        )
+    return existing_id is not None
