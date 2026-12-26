@@ -6059,8 +6059,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         candidates = [row for row in rows if row["open_at"] < minute_floor]
         if any(not row["complete"] for row in candidates):
             return
+        tf_seconds = aggregator.timeframe_seconds(timeframe)
+        by_window: dict[datetime, list[CandleRow]] = {}
         for row in candidates:
+            open_at = row["open_at"]
+            window_begin = datetime.fromtimestamp(
+                int(open_at.timestamp()) // tf_seconds * tf_seconds, UTC
+            )
+            by_window.setdefault(window_begin, []).append(row)
             aggregator.seed_1m(timeframe, self._candle_update_from_row(row, native_symbol))
+        for window_begin, window_rows in by_window.items():
+            self._record_derived_repair_unknown_stats(
+                _CandleRepairKey(native_symbol, timeframe, window_begin),
+                window_rows,
+            )
 
     @staticmethod
     def _candle_update_from_row(row: CandleRow, symbol: str) -> CandleUpdate:

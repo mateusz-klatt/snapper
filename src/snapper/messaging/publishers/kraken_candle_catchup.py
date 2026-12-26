@@ -167,6 +167,7 @@ class CatchupPolicy:
     )
     sweep_spacing_seconds: float = 3.0
     allow_unknown_statistics: bool = False
+    notify_unchanged: bool = False
 
     def __post_init__(self) -> None:
         """Reject policies that would remove a resource or pacing bound."""
@@ -369,6 +370,7 @@ class KrakenCandleCatchup:
         self._callbacks = callbacks
         self._policy = policy
         self._allow_unknown_statistics = policy.allow_unknown_statistics
+        self._notify_unchanged = policy.notify_unchanged
         self._priority_cursor = 0
         self._fair_cursor = 0
         self._priority_size = 0
@@ -764,6 +766,8 @@ class KrakenCandleCatchup:
         inserts.update(row["open_at"] for row in rows if self._callbacks.pending_identity(row))
         candidates = inserts | corrections
         if not candidates:
+            if self._notify_unchanged:
+                await self._callbacks.committed(symbol, start, end, frozenset())
             return
         hour = self._callbacks.interrupted_hour(symbol, self._callbacks.clock(), changes)
         if hour is not None:
@@ -822,6 +826,8 @@ class KrakenCandleCatchup:
                 if zeros:
                     changed.update(row["open_at"] for row in await correct(zeros))
                 await asyncio.sleep(0)
+            if not changed and self._notify_unchanged:
+                await self._callbacks.committed(symbol, start, end, frozenset())
         finally:
             if changed:
                 await self._callbacks.committed(symbol, start, end, frozenset(changed))

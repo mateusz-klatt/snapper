@@ -586,23 +586,30 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
         """Resume at the next whole minute because a break discards its partial minute."""
         return super()._feed_break_resume_at() + timedelta(minutes=1)
 
+    def _mark_trade_replay_pending(self) -> None:
+        """Require fresh trade subscribe ACKs across a socket break or rebuild."""
+        client = self._exchange_client
+        if client is None:
+            return
+        trade_products = [
+            product
+            for (channel, product) in client.subscription_health_snapshot()
+            if channel == "trade"
+        ]
+        if trade_products:
+            client.await_trade_replay(trade_products)
+
     def _suspend_candle_synthesis_across_break(self) -> None:
         """Void interrupted higher-TF buckets, reset partial 1m state, and trigger catchup."""
         super()._suspend_candle_synthesis_across_break()
         client = self._exchange_client
         if client is not None:
             client.reset_trade_candle_epoch()
-            trade_products = [
-                product
-                for (channel, product) in client.subscription_health_snapshot()
-                if channel == "trade"
-            ]
-            if trade_products:
-                client.await_trade_replay(trade_products)
         self._request_candle_catchup()
 
     def _on_sdk_reconnect_wait(self) -> None:
         """Fence candle synthesis and minute completion when the SDK starts reconnecting."""
+        self._mark_trade_replay_pending()
         self._suspend_candle_synthesis_across_break()
         self._mark_minute_feed_break()
 
@@ -889,6 +896,7 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
             CatchupPolicy(
                 priority_symbols=_FUTURES_CATCHUP_PRIORITY_SYMBOLS,
                 allow_unknown_statistics=True,
+                notify_unchanged=True,
             ),
         )
         return [asyncio.create_task(self._candle_catchup.run())]
@@ -926,6 +934,7 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
             None.
         """
         logger.error("kraken_futures publisher: liveness recovery triggered ({})", reason)
+        self._mark_trade_replay_pending()
         self._suspend_candle_synthesis_across_break()
         self._mark_minute_feed_break()
         client = self._exchange_client

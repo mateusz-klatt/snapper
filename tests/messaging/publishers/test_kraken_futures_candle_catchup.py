@@ -31,6 +31,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
 )
 from snapper.infrastructure.exchanges.kraken_futures_closed_candles import FuturesClosedCandle
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
+from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
@@ -595,6 +596,7 @@ def test_futures_sdk_reconnect_notifies_registered_publisher() -> None:
             asyncio.run(kraken_sdk_patches._patched_futures_reconnect(connector))
     finally:
         _CURRENT_PUBLISHER.reset(token)
+        reset_egress_pool()
 
     client.reset_trade_candle_epoch.assert_called_once()
     client.await_trade_replay.assert_called_once_with([_PRODUCT])
@@ -907,5 +909,305 @@ async def test_futures_reconcile_guards_and_catchup_background_task(
         publisher.running = False
         tasks[0].cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_liveness_recovery_preserves_quiet_contract_trade_ack() -> None:
+    """Post-recovery synthesis suspension keeps fresh trade ACKs for quiet contracts.
+
+    Given: A Futures publisher with a real client health tracker where quiet BTC-USD-PERP
+        and active ETH-USD-PERP trade subscriptions were confirmed before a feed stall.
+    When: ``_run_recovery_under_lock`` runs ``_attempt_liveness_recovery`` (rebuilding the
+        socket), BTC-USD-PERP receives its fresh trade subscribe ACK on the rebuilt socket,
+        and an ETH-USD-PERP ticker satisfies ``_await_recovery_progress``.
+    Then: Pre-break ``live_since`` is cleared before socket rebuild, the post-recovery
+        ``_suspend_candle_synthesis_across_break`` does not wipe the fresh BTC-USD-PERP
+        ACK, BTC-USD-PERP stays eligible in ``_confirmed_trade_roster``, and
+        ``MinuteCompletionEmitter`` emits a flat 1m bar on the next full minute.
+    """
+    publisher = KrakenFuturesMarketDataPublisher(symbols=[_SYMBOL, "ETH-USD-PERP"])
+    publisher.running = True
+    publisher._mark_trade_replay_pending()
+
+    client = KrakenFuturesExchangeClient()
+    publisher._exchange_client = client
+    publisher._mark_trade_replay_pending()
+
+    client._health_tracker.mark_pending("trade", _PRODUCT)
+    client._health_tracker.mark_confirmed("trade", _PRODUCT)
+    pre_break_live_since = client.trade_live_since(_PRODUCT)
+    assert pre_break_live_since is not None
+
+    saw_cleared_before_disconnect = False
+    fresh_ack_time = _at(10).timestamp() + 15.0
+
+    async def _disconnect() -> None:
+        nonlocal saw_cleared_before_disconnect
+        saw_cleared_before_disconnect = client.trade_live_since(_PRODUCT) is None
+
+    async def _connect() -> None:
+        with patch(
+            "snapper.infrastructure.exchanges._subscription_health.time.time",
+            return_value=fresh_ack_time,
+        ):
+            client._health_tracker.mark_confirmed("trade", _PRODUCT)
+        publisher._last_message_at = 999999.0
+
+    emitter = MinuteCompletionEmitter(
+        roster=publisher._confirmed_trade_roster,
+        enabled=lambda: True,
+        settle_seconds=8.0,
+    )
+    publisher._minute_emitter = emitter
+    publisher._last_message_at = 1.0
+
+    with (
+        patch.object(publisher, "_public_egress_wait_active", return_value=False),
+        patch.object(client, "disconnect_websocket", new=AsyncMock(side_effect=_disconnect)),
+        patch.object(client, "_ensure_ws_connected", new=AsyncMock(side_effect=_connect)),
+        patch(
+            "snapper.messaging.publishers.kraken_futures.kraken_futures_ws_to_native",
+            return_value=_SYMBOL,
+        ),
+        patch(
+            "snapper.messaging.publishers.minute_completion.time.time",
+            return_value=_at(10).timestamp() + 20.0,
+        ),
+        patch(
+            "snapper.messaging.publishers.base.datetime",
+            wraps=datetime,
+        ) as mock_base_dt,
+    ):
+        mock_base_dt.now.return_value = _at(10) + timedelta(seconds=20)
+        await publisher._run_recovery_under_lock("silence")
+
+    assert saw_cleared_before_disconnect is True
+    assert client.trade_live_since(_PRODUCT) == fresh_ack_time
+    with patch(
+        "snapper.messaging.publishers.kraken_futures.kraken_futures_ws_to_native",
+        return_value=_SYMBOL,
+    ):
+        assert publisher._confirmed_trade_roster() == {_SYMBOL: int(_at(11).timestamp())}
+        assert emitter.due_flat_bars(_at(12).timestamp() + 8.0) == []
+        for offset_s in range(0, 180, 4):
+            emitter.observe_feed_frame(_at(11).timestamp() + offset_s)
+        emitter.observe_real_bar(_live_update(_at(11)))
+        due = emitter.due_flat_bars(_at(13).timestamp() + 8.0)
+    assert [(bar.symbol, bar.interval_begin, bar.volume, bar.trades) for bar in due] == [
+        (_SYMBOL, _at(12), 0.0, 0)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_restart_seed_at_window_boundary_preserves_unknown_vwap_and_trades(
+    tmp_path: Path,
+) -> None:
+    """Restart seeding preserves null VWAP and trade counts on emitted higher-TF bars.
+
+    Given: All 240 persisted 1m bars for 16:00-19:59 where minute 17:30 came from Charts
+        catchup with positive volume, ``vwap=None``, and ``trades=None``.
+    When: The publisher restarts at 20:00:15Z, seeds the 4h aggregator from DB, folds the
+        20:00 live 1m bar, and publishes the emitted complete 16:00 4h bar.
+    Then: Both the published ZMQ message and the queued durable 4h row retain
+        ``vwap=None`` and ``trades=None`` alongside the exact OHLCV totals.
+    """
+    repo, instrument_id = await _init_repo(tmp_path)
+    try:
+        charts_override: dict[str, object] = {
+            "high": 125.0,
+            "volume": 2.0,
+            "vwap": None,
+            "trades": None,
+            "source": "native",
+        }
+        rows = [
+            _minute_row(instrument_id, _at(idx), charts_override if idx == 90 else None)
+            for idx in range(240)
+        ]
+        await repo.upsert_candles(rows)
+
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        publisher = _configured_publisher(repo, client, timeframes=["1m", "4h"])
+        agg = CandleAggregator(["4h"], forward_fill=False)
+        publisher._candle_aggregator = agg
+
+        restart_now = _at(240) + timedelta(seconds=15)
+        await publisher._seed_aggregator_from_db([_SYMBOL], ["4h"], restart_now)
+        agg.set_live_epoch(restart_now)
+
+        assert agg.fold(_live_update(_at(240))) == []
+        emitted = agg.fold(_live_update(_at(241)))
+        assert len(emitted) == 1
+        tf_label, synth = emitted[0]
+        assert tf_label == "4h"
+        assert synth.interval_begin == _at(0)
+        assert synth.complete is True
+
+        published: list[tuple[str, object]] = []
+
+        async def _capture(topic: str, message: object) -> str:
+            published.append((topic, message))
+            return "ok"
+
+        with patch.object(publisher, "_publish_message", new=AsyncMock(side_effect=_capture)):
+            await publisher._publish_synthesized_candle(synth, ExchangeEnum.KRAKEN_FUTURES, "4h")
+
+        assert len(published) == 1
+        msg = published[0][1]
+        assert getattr(msg, "high") == 125.0
+        assert getattr(msg, "volume") == 241.0
+        assert getattr(msg, "vwap") is None
+        assert getattr(msg, "trades") is None
+        assert getattr(msg, "complete") is True
+
+        queued = publisher._candle_write_queue.get_nowait()
+        assert (queued["high"], queued["volume"], queued["vwap"], queued["trades"]) == (
+            125.0,
+            241.0,
+            None,
+            None,
+        )
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_futures_catchup_runner_repairs_missing_4h_on_complete_1m_grid(
+    tmp_path: Path,
+) -> None:
+    """Futures catchup repairs missing higher-TF bars even when 1m catchup writes zero rows.
+
+    Given: An isolated SQLite repository containing all 240 complete 1m bars of 16:00-19:59
+        (including Charts bars with null VWAP/trades) and no persisted 16:00 4h bar.
+    When: A Futures ``KrakenCandleCatchup`` (``notify_unchanged=True``) runs ``run_pass``
+        with zero 1m inserts/corrections, and a Spot policy (``notify_unchanged=False``)
+        runs on the same complete 1m grid; plus ``_commit_chunks`` finishes with zero
+        acknowledged changes under both policies.
+    Then: The Futures catchup schedules and commits the missing 16:00 4h candle with exact
+        OHLCV and null stats, while the Spot policy keeps its no-op behavior.
+    """
+    repo, instrument_id = await _init_repo(tmp_path)
+    try:
+        charts_override: dict[str, object] = {
+            "high": 115.0,
+            "volume": 2.0,
+            "vwap": None,
+            "trades": None,
+            "source": "native",
+        }
+        rows = [
+            _minute_row(instrument_id, _at(idx), charts_override if idx == 200 else None)
+            for idx in range(240)
+        ]
+        await repo.upsert_candles(rows)
+
+        rest_candles = [
+            FuturesClosedCandle(
+                symbol=_SYMBOL,
+                open=100.0,
+                high=115.0 if idx == 200 else 100.0,
+                low=100.0,
+                close=100.0,
+                volume=2.0 if idx == 200 else 1.0,
+                interval_begin=_at(idx),
+                vwap=None,
+                trades=None,
+            )
+            for idx in range(180, 240)
+        ]
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        client.get_closed_1m_candles = AsyncMock(return_value=rest_candles)
+
+        publisher = _configured_publisher(repo, client, timeframes=["1m", "4h"])
+        publisher._candle_aggregator = CandleAggregator(["4h"], forward_fill=False)
+
+        spot_committed = AsyncMock()
+        spot_catchup = KrakenCandleCatchup(
+            repo,
+            client,
+            CatchupCallbacks(
+                symbols=lambda: [_SYMBOL],
+                resolve=publisher._ensure_instrument,
+                committed=spot_committed,
+                active=lambda: True,
+                tracker=publisher._tracker,
+                clock=lambda: _at(241),
+            ),
+            CatchupPolicy(priority_symbols=(_SYMBOL,), allow_unknown_statistics=True),
+        )
+        await spot_catchup.run_pass()
+        spot_committed.assert_not_awaited()
+
+        futures_catchup = KrakenCandleCatchup(
+            repo,
+            client,
+            CatchupCallbacks(
+                symbols=lambda: [_SYMBOL],
+                resolve=publisher._ensure_instrument,
+                committed=publisher._reconcile_catchup_repairs,
+                active=lambda: True,
+                tracker=publisher._tracker,
+                clock=lambda: _at(241),
+            ),
+            CatchupPolicy(
+                priority_symbols=(_SYMBOL,),
+                allow_unknown_statistics=True,
+                notify_unchanged=True,
+            ),
+        )
+        await futures_catchup.run_pass()
+        await _run_all_scheduled_repairs(publisher, {_CandleRepairKey(_SYMBOL, "4h", _at(0))})
+
+        four_hour = await repo.get_candles(
+            _SYMBOL, "4h", _at(0), _at(0), ExchangeEnum.KRAKEN_FUTURES, None
+        )
+        assert len(four_hour) == 1
+        assert (
+            four_hour[0]["high"],
+            four_hour[0]["volume"],
+            four_hour[0]["vwap"],
+            four_hour[0]["trades"],
+            four_hour[0]["complete"],
+        ) == (115.0, 241.0, None, None, True)
+
+        empty_insert_committed = AsyncMock()
+        raced_futures = KrakenCandleCatchup(
+            repo,
+            client,
+            CatchupCallbacks(
+                symbols=lambda: [_SYMBOL],
+                resolve=publisher._ensure_instrument,
+                committed=empty_insert_committed,
+                active=lambda: True,
+                tracker=publisher._tracker,
+                insert_missing=AsyncMock(return_value=[]),
+            ),
+            CatchupPolicy(
+                priority_symbols=(_SYMBOL,),
+                allow_unknown_statistics=True,
+                notify_unchanged=True,
+            ),
+        )
+        await raced_futures._commit_chunks(_SYMBOL, _at(180), _at(240), iter([([rows[-1]], [])]))
+        empty_insert_committed.assert_awaited_once_with(_SYMBOL, _at(180), _at(240), frozenset())
+
+        raced_spot_committed = AsyncMock()
+        raced_spot = KrakenCandleCatchup(
+            repo,
+            client,
+            CatchupCallbacks(
+                symbols=lambda: [_SYMBOL],
+                resolve=publisher._ensure_instrument,
+                committed=raced_spot_committed,
+                active=lambda: True,
+                tracker=publisher._tracker,
+                insert_missing=AsyncMock(return_value=[]),
+            ),
+            CatchupPolicy(priority_symbols=(_SYMBOL,), allow_unknown_statistics=True),
+        )
+        await raced_spot._commit_chunks(_SYMBOL, _at(180), _at(240), iter([([rows[-1]], [])]))
+        raced_spot_committed.assert_not_awaited()
     finally:
         await repo.engine.dispose()
