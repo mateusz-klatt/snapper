@@ -5,13 +5,17 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 
+from snapper.application.trade.futures_inventory_read import CurrentFuturesInventoryRead
+from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -51,6 +55,21 @@ def _fills(*sizes: float) -> _Fills:
             for number, size in enumerate(sizes)
         ]
     }
+
+
+def _open_status() -> dict[str, list[dict[str, object]]]:
+    """Return Kraken's status reply for the order while it is open, with 0.5 filled."""
+    order = {
+        "orderId": "ex-1",
+        "cliOrdId": "c1",
+        "symbol": "PF_XBTUSD",
+        "side": "buy",
+        "type": "limit",
+        "quantity": 2.0,
+        "filled": 0.5,
+        "limitPrice": 100.0,
+    }
+    return {"orders": [{"order": order, "status": "ENTERED_BOOK"}]}
 
 
 class _Venue:
@@ -546,6 +565,48 @@ async def test_fill_sizes_are_added_exactly(venue: _Venue) -> None:
     assert venue.recorded[-1] == 0.3
 
 
+@pytest.mark.parametrize("opens_after_s", [61, 360])
+@pytest.mark.parametrize("shown_by", ["status", "inventory"])
+async def test_order_that_opens_again_starts_the_inference_over(
+    venue: _Venue, shown_by: str, opens_after_s: int
+) -> None:
+    """Don't confirm a fill with a read from before the order was open again.
+
+    Given: An inferred 0.5, after which Kraken shows the order as open again, before or
+        after the end of the review.
+    When: The order is gone once more, and one read shows 0.5.
+    Then: That read proves nothing. The late 1.0 is booked once, and the order closes.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    if shown_by == "status":
+        venue.library.get_orders_status.return_value = _open_status()
+        await venue.reconcile(opens_after_s)
+        venue.library.get_orders_status.return_value = {"orders": []}
+        await venue.reconcile(61)
+    else:
+        listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
+        listed.orders = (
+            SimpleNamespace(venue_order_id="ex-1"),
+            SimpleNamespace(venue_order_id="other"),
+        )
+        venue.executor.repository = None
+        read = CurrentFuturesInventoryRead(listed, None, "available")
+        with patch.object(venue.executor, "_current_native_inventory", return_value=read):
+            await _FuturesWitnessExecutor._recover_native_inventory_orders(
+                venue.executor,
+                venue.executor._require_exchange_client(),
+                ExchangeEnum.KRAKEN_FUTURES,
+            )
+        await venue.reconcile(opens_after_s)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
+    venue.library.get_fills.return_value = _fills(0.5, 1.0)
+    for _ in range(3):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (1.5, False)
+
+
 async def test_restored_review_reads_twice_as_well(venue: _Venue) -> None:
     """Go on with the review after a restart between the two reads.
 
@@ -577,3 +638,30 @@ async def test_journaled_order_is_left_to_its_journal(venue: _Venue) -> None:
     futures = ExchangeEnum.KRAKEN_FUTURES
     assert await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
     assert (venue.booked, venue.tracked, venue.recorded) == (1.5, False, [None])
+
+
+@pytest.mark.parametrize("status", ["ENTERED_BOOK", "CANCELLED"])
+async def test_late_status_of_a_closed_order_changes_nothing(venue: _Venue, status: str) -> None:
+    """Leave an order alone that was closed while its status was read.
+
+    Given: A cancelled order with 0.5 booked, whose status is being read.
+    When: The order is closed, and only then the status arrives with 1.5 filled.
+    Then: The status isn't noted, so the next report of 1.5 reopens the order.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    executor = venue.executor
+
+    def close_first(*_: object, **__: object) -> dict[str, list[dict[str, object]]]:
+        """Close the order before the answer is there."""
+        executor._retired_pending["c1"] = executor.pending_orders.pop("c1")
+        reply = _open_status()
+        reply["orders"][0]["status"] = status
+        cast(dict[str, object], reply["orders"][0]["order"])["filled"] = 1.5
+        return reply
+
+    venue.library.get_orders_status.side_effect = close_first
+    await venue.reconcile(61)
+    assert (venue.pending.cancel_reported_filled, venue.pending.cancel_proven_filled) == (0.5, None)
+    assert executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
