@@ -4,6 +4,7 @@ Every test uses a real SQLite database and the real startup of the executor. Onl
 Kraken's SDK, the message bus and the clock are replaced.
 """
 
+import asyncio
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC
@@ -473,3 +474,48 @@ async def test_inventory_of_the_same_cycle_comes_before_the_close(
         else:
             assert await venue.executor._reconcile_with_exchange()
     assert (venue.order is None) is fails
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ended_by", ["cycle", "shutdown", "inventory"])
+async def test_hanging_inventory_and_the_review(venue: _Venue, ended_by: str) -> None:
+    """Review confirmed ends after a hanging inventory, but never after a cancellation.
+
+    Given: A cancelled order whose review is due, and an inventory read that hangs.
+    When: The whole cycle runs out of time, the task is cancelled, or only the
+        inventory's half of the cycle is over.
+    Then: The review runs only in the last case.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_fills.return_value = _fills(0.25)
+    venue.now += 61
+    entered = asyncio.Event()
+
+    async def hang(*_: object) -> CurrentFuturesInventoryRead:
+        """Wait for an answer that never comes."""
+        entered.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    executor = venue.executor
+    with (
+        patch.object(executor, "_current_native_inventory", side_effect=hang),
+        patch.object(
+            executor_base, "_RECON_CYCLE_TIMEOUT_S", 0.02 if ended_by == "inventory" else 60.0
+        ),
+    ):
+        if ended_by == "cycle":
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.05):
+                    await executor._reconcile_with_exchange_unlocked()
+        elif ended_by == "shutdown":
+            task = asyncio.create_task(executor._reconcile_with_exchange())
+            await entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(TimeoutError):
+                await executor._reconcile_with_exchange_unlocked()
+    assert venue.booked == ([("fill-0", 0.25)] if ended_by == "inventory" else [])
+    assert not executor._recon_lock.locked()

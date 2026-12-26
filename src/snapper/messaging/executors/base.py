@@ -1441,10 +1441,14 @@ class PendingOrderState:
     def forget_inferred_fill(self) -> None:
         """Start over when the venue shows the order as open again.
 
-        A fill inferred before that can't confirm one inferred later. Booked
-        and reported quantities stay.
+        A fill inferred before that can't confirm one inferred later. The review
+        then waits for a new answer and one more interval, even if its end has
+        already passed. Booked and reported quantities stay.
         """
         self.inferred_fill = None
+        if self.review_deadline is not None:
+            self.review_unanswered = True
+            self.review_unread = True
 
     def repeats_inferred_fill(self, filled: float) -> bool:
         """Compare an inferred final fill with the previous venue read.
@@ -9241,10 +9245,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         it sticks — the 60s loop is the steady-state resolver for
         everything the inline paths could not settle. Confirmed cancel
         terminals that could not be recorded inline are retried first, so
-        the Kraken Futures early return cannot skip them. Futures reads its
-        inventory before it closes confirmed ends, because an order that is
-        listed as open again must not close in the same cycle. An order that
-        this cycle restores waits for the next one.
+        the Kraken Futures early return cannot skip them.
 
         Returns:
             True when the venue answered. False without a client, or when the
@@ -9258,13 +9259,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._enforce_live_halt_at_venue(self.exchange_client)
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
-            tracked = tuple(self.pending_orders)
-            try:
-                return await self._recover_native_inventory_orders(
-                    self.exchange_client, exchange_name
-                )
-            finally:
-                await self._retry_native_confirmed_terminals(exchange_name, tracked)
+            return await self._reconcile_native_orders(self.exchange_client, exchange_name)
 
         try:
             await self._reconcile_order_reads(self.exchange_client, exchange_name)
@@ -9275,6 +9270,37 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._refresh_kraken_wallet_exposure()
         await self._warn_on_balance_mismatches(exchange_name)
         return True
+
+    async def _reconcile_native_orders(
+        self, client: KrakenFuturesExchangeClient, exchange_name: OrderExchange
+    ) -> bool:
+        """Read the Futures inventory, and then go on with confirmed ends.
+
+        This order matters, because an order that is listed as open again must
+        not close in the same cycle. An order that this cycle restores waits for
+        the next one. The inventory gets half of the cycle, so that a hanging
+        read can't keep the ends waiting for ever. A cancellation from outside
+        starts nothing new.
+
+        Args:
+            client: Kraken Futures client.
+            exchange_name: Executor exchange.
+
+        Returns:
+            Whether the venue inventory was available.
+
+        Raises:
+            TimeoutError: When the inventory used up its half of the cycle.
+        """
+        tracked = tuple(self.pending_orders)
+        try:
+            async with asyncio.timeout(_RECON_CYCLE_TIMEOUT_S / 2):
+                available = await self._recover_native_inventory_orders(client, exchange_name)
+        except Exception:
+            await self._retry_native_confirmed_terminals(exchange_name, tracked)
+            raise
+        await self._retry_native_confirmed_terminals(exchange_name, tracked)
+        return available
 
     async def _reconcile_order_reads(
         self, client: ExchangeClientBase, exchange_name: OrderExchange

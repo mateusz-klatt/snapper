@@ -564,13 +564,15 @@ async def test_fill_sizes_are_added_exactly(venue: _Venue) -> None:
     assert venue.recorded[-1] == 0.3
 
 
+@pytest.mark.parametrize("opens_after_s", [61, 360])
 @pytest.mark.parametrize("shown_by", ["status", "inventory"])
 async def test_order_that_opens_again_starts_the_inference_over(
-    venue: _Venue, shown_by: str
+    venue: _Venue, shown_by: str, opens_after_s: int
 ) -> None:
     """Don't confirm a fill with a read from before the order was open again.
 
-    Given: An inferred 0.5, after which Kraken shows the order as open again.
+    Given: An inferred 0.5, after which Kraken shows the order as open again, before or
+        after the end of the review.
     When: The order is gone once more, and one read shows 0.5.
     Then: That read proves nothing. The late 1.0 is booked once, and the order closes.
     """
@@ -579,8 +581,9 @@ async def test_order_that_opens_again_starts_the_inference_over(
     await venue.reconcile(61)
     if shown_by == "status":
         venue.library.get_orders_status.return_value = _open_status()
-        await venue.reconcile(61)
+        await venue.reconcile(opens_after_s)
         venue.library.get_orders_status.return_value = {"orders": []}
+        await venue.reconcile(61)
     else:
         listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
         listed.orders = (
@@ -595,7 +598,7 @@ async def test_order_that_opens_again_starts_the_inference_over(
                 venue.executor._require_exchange_client(),
                 ExchangeEnum.KRAKEN_FUTURES,
             )
-    await venue.reconcile(61)
+        await venue.reconcile(opens_after_s)
     assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
     venue.library.get_fills.return_value = _fills(0.5, 1.0)
     for _ in range(3):
