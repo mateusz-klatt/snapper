@@ -94,7 +94,15 @@ _CANDLE_OPERATION_LOCK_SPECS: tuple[_CandleLockSpec, ...] = (
         "exclusive",
         True,
         "ROW EXCLUSIVE",
-        "_begin_candle_reconciliation_write",
+        "_apply_false_zero_corrections",
+    ),
+    _CandleLockSpec(
+        "SQLAlchemyRepository",
+        "correct_false_zero_candles_from_ohlcv",
+        "exclusive",
+        True,
+        "ROW EXCLUSIVE",
+        "_apply_false_zero_corrections",
     ),
     _CandleLockSpec(
         "SQLAlchemyRepository",
@@ -714,6 +722,9 @@ def test_every_candle_writer_in_src_is_inventoried_and_fenced() -> None:
     )
     assert "_insert_missing_candles_in_session" in _called_names(
         repo_methods[("SQLAlchemyRepository", "_repair_missing_candles")]
+    )
+    assert "_begin_candle_reconciliation_write" in _called_names(
+        repo_methods[("SQLAlchemyRepository", "_apply_false_zero_corrections")]
     )
     assert "_begin_candle_reconciliation_write" in _called_names(
         repo_methods[("SQLAlchemyRepository", "_insert_missing_candles_in_session")]
