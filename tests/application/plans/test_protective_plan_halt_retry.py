@@ -31,6 +31,8 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
+from snapper.application.notify.rules.dedup import STOP_WAITING_DEDUP_KEY_META_KEY
+from snapper.application.notify.rules.rejection_audience import waiting_stop_dedup_key
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedRule
@@ -3116,3 +3118,73 @@ async def test_paper_protective_plan_dispatch_error_fails_without_child_probe(
     assert kept is False
     probe.assert_not_awaited()
     assert plan_id not in service._halt_retry_state
+
+
+@pytest.mark.asyncio
+async def test_alert_blocked_exit_attaches_stop_waiting_dedup_key(
+    plan_halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Include stop_waiting_dedup_key in exit_unsettled heartbeats only for stop-notice codes.
+
+    Given: A registered live bracket plan blocked for 90s first by max_open_orders
+        and second by a non-stop-notice code (live_halt_latched).
+    When: ``_alert_blocked_exit`` publishes each heartbeat.
+    Then: The stop-notice heartbeat carries the exact shared ``waiting_stop_dedup_key``;
+        the non-stop-notice heartbeat omits it.
+    """
+    now = datetime.now(UTC)
+    row: ExecutionPlanInsertRow = {
+        "plan_type": "bracket",
+        "created_by_user_id": _OWNER_USER_ID,
+        "created_via": "api",
+        "instrument_public_id": HALT_INSTRUMENT,
+        "exchange": "kraken",
+        "mode": "live",
+        "shard_key": compute_shard_key(
+            instrument=HALT_MARKET,
+            exchange="kraken",
+            mode="live",
+            wallet_public_id=HALT_WALLET,
+            strategy_tag=None,
+        ),
+        "wallet_public_id": HALT_WALLET,
+        "total_quantity": 1.0,
+        "side": "sell",
+        "params": {"native_instrument": HALT_MARKET, "sl_price": 105.0},
+        "status": ExecutionPlanStatusEnum.ARMED,
+        "created_at": now,
+        "session_id": "plan-dedup-s1",
+        "sequence_id": 1,
+        "timestamp": now,
+    }
+    _, plan_id = await plan_halt_repo.insert_execution_plan(row)
+    live_plan = await plan_halt_repo.get_execution_plan(plan_id, as_of=None)
+    assert live_plan is not None
+    service = _build_service(plan_halt_repo)
+    service.plans[plan_id] = live_plan
+    captured: list[JsonObject] = []
+
+    async def _capture(_status: object, meta: JsonObject, _at: datetime) -> None:
+        captured.append(meta)
+
+    monkeypatch.setattr(service, "_publish_halt_heartbeat", _capture)
+    state = plan_service._HaltRetryState(
+        first_blocked_at=now - timedelta(seconds=90),
+        next_attempt_at=now,
+        last_code="max_open_orders",
+        attempts=3,
+    )
+    await service._maybe_alert_halt_blocked(plan_id, state, now)
+    assert captured[-1][STOP_WAITING_DEDUP_KEY_META_KEY] == waiting_stop_dedup_key(
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        plan_public_id=plan_id,
+        reason="max_open_orders",
+    )
+
+    state.alerted_at = None
+    state.last_code = LIVE_HALT_LATCHED
+    await service._maybe_alert_halt_blocked(plan_id, state, now)
+    assert STOP_WAITING_DEDUP_KEY_META_KEY not in captured[-1]

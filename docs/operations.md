@@ -2228,11 +2228,13 @@ the database can't be read at the moment a stop fires, or when a fired stop need
 order. An unreadable position is not a closed one, so the plan tries again.
 
 Any other final refusal ends the plan of a live stop as `failed`, for example when
-the close is larger than the position, when the market can't be routed any more,
-when the venue took a capability away or when the close can't be stored. Nothing
-closes the position then, so the wallet's owners get a safety-critical alert at once
-("Stop ended"), one for each plan. Check the position, then set a new stop or close it
-by hand.
+the market can't be routed any more, when the venue took a capability away or when the
+close can't be stored. Without a halt or loss stop active, a close that is larger than
+the position hits `live_wallet_exposure_cap_exceeded` during admission and keeps the
+stop waiting (as listed above); an uncontested oversized close fails for good with
+`live_wallet_exit_not_covered` at the send claim. Nothing closes the position then, so
+the wallet's owners get a safety-critical alert at once ("Stop ended"), one for each
+plan. Check the position, then set a new stop or close it by hand.
 
 The plan of a paper stop ends as `failed` in all these cases and nobody is alerted.
 

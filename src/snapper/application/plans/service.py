@@ -29,6 +29,8 @@ from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.exc import InterfaceError
 from sqlalchemy.exc import OperationalError
 
+from snapper.application.notify.rules.dedup import STOP_WAITING_DEDUP_KEY_META_KEY
+from snapper.application.notify.rules.rejection_audience import waiting_stop_dedup_key
 from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLOSE_REFUSED_TOPIC
 from snapper.application.notify.rules.strategy_close_refused import StopState
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
@@ -2017,15 +2019,28 @@ class PlanExecutorService(RegisterableProcess):
                 "blocked_seconds": blocked_seconds,
             },
         )
+        meta: JsonObject = {
+            DEGRADED_CODE_META_KEY: DEGRADED_EXIT_UNSETTLED,
+            DEGRADED_REASON_META_KEY: reason,
+            "plan_public_id": plan_public_id,
+            "refusal_code": state.last_code,
+            "blocked_seconds": blocked_seconds,
+        }
+        plan = self.plans.get(plan_public_id)
+        if plan is not None and state.last_code in _STOP_NOTICE_CODES:
+            instrument = str(
+                plan["params"].get("native_instrument") or plan["instrument_public_id"]
+            )
+            meta[STOP_WAITING_DEDUP_KEY_META_KEY] = waiting_stop_dedup_key(
+                wallet_public_id=plan["wallet_public_id"] or "",
+                exchange=plan["exchange"],
+                instrument=instrument,
+                plan_public_id=plan_public_id,
+                reason=state.last_code,
+            )
         await self._publish_halt_heartbeat(
             HealthStatusEnum.WARNING,
-            {
-                DEGRADED_CODE_META_KEY: DEGRADED_EXIT_UNSETTLED,
-                DEGRADED_REASON_META_KEY: reason,
-                "plan_public_id": plan_public_id,
-                "refusal_code": state.last_code,
-                "blocked_seconds": blocked_seconds,
-            },
+            meta,
             now,
         )
 

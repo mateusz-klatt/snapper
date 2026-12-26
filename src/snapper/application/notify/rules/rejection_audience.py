@@ -17,6 +17,7 @@ from loguru import logger
 from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
 )
+from snapper.application.notify.rules.dedup import REFUSED_REDUCTION_WINDOW_SECONDS
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import may_only_reduce
@@ -27,12 +28,6 @@ from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
 from snapper.messaging.schemas.data import OrderData
-
-REFUSED_REDUCTION_WINDOW_SECONDS: Final[int] = 900
-"""Spacing between pages while retries of one close keep being refused.
-
-Every retry is a new order, so the client order id cannot identify repeats.
-"""
 
 REFUSED_REDUCTION_KEY_PREFIX: Final[str] = "refused_reduction"
 """Start of the key that all alerts about one refused close share."""
@@ -143,6 +138,37 @@ def bound_dedup_key(key: str) -> str:
     return f"{key[:prefix_len]}.{digest}"
 
 
+def waiting_stop_dedup_key(
+    *,
+    wallet_public_id: str,
+    exchange: str,
+    instrument: str,
+    plan_public_id: str,
+    reason: str,
+) -> str:
+    """Build the bounded dedup key shared by ``stop_waiting`` owner and admin alerts.
+
+    Args:
+        wallet_public_id: Wallet holding the position.
+        exchange: Execution exchange.
+        instrument: Native instrument symbol or public ID fallback.
+        plan_public_id: Waiting protective plan public ID.
+        reason: Refusal code.
+
+    Returns:
+        Bounded dedup key matching ``resolve_reduction_audience`` for ``stop="waiting"``.
+    """
+    parts = [
+        REFUSED_REDUCTION_KEY_PREFIX,
+        "stop_waiting",
+        wallet_public_id,
+        exchange,
+        instrument,
+    ]
+    parts.extend(part for part in (plan_public_id, reason) if part)
+    return bound_dedup_key(".".join(parts))
+
+
 async def resolve_reduction_audience(
     position: RefusedReduction, repo: Repository, now: datetime
 ) -> RejectionAudience:
@@ -158,21 +184,28 @@ async def resolve_reduction_audience(
         users who got an alert of the same kind (temporary, final, waiting stop
         or ended stop) about this position and plan in the last 15 minutes.
     """
-    kind = "temporary" if position.temporary else "final"
-    if position.stop is not None:
-        kind = f"stop_{position.stop}"
-    parts = [
-        REFUSED_REDUCTION_KEY_PREFIX,
-        f"paired_{kind}" if position.paired else kind,
-        position.wallet_public_id,
-        position.exchange,
-        position.instrument,
-    ]
-    if position.plan_public_id:
-        parts.append(position.plan_public_id)
-    if position.stop == "waiting" and position.reason:
-        parts.append(position.reason)
-    key = bound_dedup_key(".".join(parts))
+    if position.stop == "waiting" and not position.paired:
+        key = waiting_stop_dedup_key(
+            wallet_public_id=position.wallet_public_id,
+            exchange=position.exchange,
+            instrument=position.instrument,
+            plan_public_id=position.plan_public_id,
+            reason=position.reason,
+        )
+    else:
+        kind = "temporary" if position.temporary else "final"
+        if position.stop is not None:
+            kind = f"stop_{position.stop}"
+        parts = [
+            REFUSED_REDUCTION_KEY_PREFIX,
+            f"paired_{kind}" if position.paired else kind,
+            position.wallet_public_id,
+            position.exchange,
+            position.instrument,
+        ]
+        if position.plan_public_id:
+            parts.append(position.plan_public_id)
+        key = bound_dedup_key(".".join(parts))
     candidates = await _wallet_audience(position, repo, now)
     return await _without_notified(key, candidates, repo, now, REFUSED_REDUCTION_WINDOW_SECONDS)
 
