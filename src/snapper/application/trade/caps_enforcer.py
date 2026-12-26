@@ -61,6 +61,7 @@ from snapper.application.trade.live_cap_exemption import PendingCapExemption
 from snapper.application.trade.live_cap_exemption import commit_pending_exemption
 from snapper.application.trade.live_cap_exemption import prove_reduction_exemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
@@ -70,6 +71,8 @@ from snapper.application.trade.live_notional import require_live_submit_caps
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.types import ExchangeEnum
@@ -591,6 +594,15 @@ class TradingCapsEnforcer:
         user_public_id = submission.user_public_id
         caps = await self._repository.get_user_trading_caps(user_public_id)
         if submission.command_type == "cancel":
+            if (
+                submission.enforce_live_cancel_caps
+                and submission.execution_exchange != ExchangeEnum.PAPER
+            ):
+                try:
+                    require_live_submit_caps(caps)
+                except LiveSubmitRefusalError as exc:
+                    raise CapsViolationError(exc.refusal_reason) from exc
+                await self._require_live_cancel_halt_clear()
             if caps is not None:
                 await self._check_cancels_cap(user_public_id, caps)
             return submission, None, None
@@ -731,6 +743,18 @@ class TradingCapsEnforcer:
             if exc is cap:
                 raise refusal from None
             raise CapsViolationError(exc.refusal_reason) from exc
+
+    async def _require_live_cancel_halt_clear(self) -> None:
+        """Refuse an OAuth live cancel while the durable halt latch is set or unreadable."""
+        try:
+            async with asyncio.timeout(2.0):
+                async with self._repository.session() as session:
+                    state = await read_live_halt(session)
+        except Exception as exc:
+            logger.error("Live halt latch unreadable, refusing live cancel: {}", type(exc).__name__)
+            raise CapsViolationError(LIVE_HALT_STATE_UNAVAILABLE) from exc
+        if state.latched:
+            raise CapsViolationError(LIVE_HALT_LATCHED)
 
     @staticmethod
     def _is_live_submit(submission: TradeCommandSubmission) -> bool:

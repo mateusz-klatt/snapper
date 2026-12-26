@@ -1276,8 +1276,10 @@ in to any combination of the closed 7-scope catalog: `snapper.read` (required),
 `snapper.review.write`, and `snapper.research.write`. Discovery then advertises
 all 7 scopes, while `/authorize` applies RFC 6749 §3.3 narrowing against each
 client's registered `allowed_scopes` so existing read-only clients keep their
-exact read-only grant. Flipping `MCP_CHATGPT_READ_ONLY` back to `true`
-immediately rejects write-scoped requests, grants, and already-minted tokens.
+exact read-only grant. Flipping `MCP_CHATGPT_READ_ONLY` back to `true` and
+restarting/reloading serving processes (bootstrap settings are cached at app
+construction) immediately rejects write-scoped requests, grants, and
+already-minted tokens.
 Every `/api/mcp` request intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES`
 in `src/snapper/mcp/oauth/scopes.py`) with the bound `ai_delegate`'s effective
 Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
@@ -1564,10 +1566,11 @@ token or bridge entry directly.)
     exchange/refresh). Keep `MCP_PUBLIC_RESOURCE_URL`,
     `MCP_OAUTH_ISSUER`, and the assistant URL identical with no trailing
     slash.
-- **`invalid_scope`** — `scope` was omitted, empty, contained only
+- **`invalid_scope`** — `scope` was omitted, empty, unknown, contained only
     `offline_access` or `snapper.account.read` without `snapper.read`, or
-    named a scope that is not read-only or that the client's `--scope` options
-    don't include.
+    requested write scopes while `MCP_CHATGPT_READ_ONLY=true` (or when
+    RFC 6749 §3.3 narrowing against the client's registered `--scope` options
+    under `MCP_CHATGPT_READ_ONLY=false` dropped `snapper.read`).
 - **Connected, but no tools appear or tool calls fail** — Check that
     `ai_integration_enabled` is `true` (when `false`, metadata still
     returns `200`, while `/api/mcp` returns `503 feature_disabled`,

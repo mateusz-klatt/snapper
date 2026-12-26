@@ -734,10 +734,11 @@ class MCPOAuthService:
                 )
             except ValueError as error:
                 raise MCPOAuthError("invalid_token") from error
-            scopes = tuple(
-                s for s in signed_scopes if s in grant.scopes and s in client.allowed_scopes
-            )
-            scopes = self._scopes(scopes, client)
+            if not set(signed_scopes) <= set(grant.scopes) or not set(signed_scopes) <= set(
+                client.allowed_scopes
+            ):
+                raise MCPOAuthError("invalid_token")
+            scopes = self._scopes(signed_scopes, client)
             permissions = permissions_for_oauth_scopes(scopes) & get_effective_permissions(
                 identity.principal.role, claims.permissions, claims.permission_scope_version
             )

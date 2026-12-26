@@ -3,26 +3,41 @@
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.plans.cancel_service import PlansCancelService
+from snapper.application.plans.cancel_service import PlanScopeError
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
+from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
+from snapper.core.types import AssetTypeEnum
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import ExecutionPlan
+from snapper.data.models import Instrument
 from snapper.data.models import OAuthClient
+from snapper.data.models import OAuthGrant
+from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.models import UserTradingCaps
 from snapper.data.models import Wallet
+from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
+from snapper.mcp.auth import WALLET_SCOPE_ERROR_CODE
+from snapper.mcp.auth import validate_user_instrument_scope
 from snapper.mcp.oauth.contracts import MCPOAuthError
 from snapper.mcp.oauth.contracts import MCPOAuthServiceConfig
 from snapper.mcp.oauth.scopes import INITIAL_OAUTH_SCOPE_CEILING
@@ -40,6 +55,7 @@ from snapper.mcp.oauth.scopes import validate_oauth_scopes
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.mcp.tool_catalog import MCP_TOOL_VISIBILITY_POLICY
 from snapper.mcp.tool_catalog import is_mcp_tool_visible
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server import app as server_app
 from snapper.server import provenance_middleware
 from snapper.server.mcp_oauth_routes import oauth_settings
@@ -124,6 +140,8 @@ async def full_scope_case(
             )
             scoped.setattr(server_app, "get_repository_dependency", lambda: harness.repository)
             scoped.setattr(provenance_middleware, "get_repository", lambda _url: harness.repository)
+            real_enforcer = TradingCapsEnforcer(harness.repository, AsyncMock())
+            scoped.setattr(server_app, "_safe_get_caps_enforcer", lambda: real_enforcer)
             case = _build_case(harness, owner, enabled=True, read_only=False)
             case.app.router.lifespan_context = _mcp_lifespan
             with case.client:
@@ -359,6 +377,32 @@ async def test_full_scope_oauth_live_manual_order_refuses_without_caps_row(
     inst_id = str(uuid7())
     sid = str(uuid7())
     async with repo.session() as session:
+        btc_sym_id = str(uuid7())
+        session.add(
+            Symbol(
+                public_id=btc_sym_id,
+                native_symbol="BTC-EUR",
+                base="BTC",
+                quote="EUR",
+                asset_type=AssetTypeEnum.CRYPTO,
+                created_at=now,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=inst_id,
+                symbol_public_id=btc_sym_id,
+                exchange=ExchangeEnum.KRAKEN.value,
+                source_exchange=None,
+                requires_ai_review=False,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=2,
+            )
+        )
         session.add(
             Wallet(
                 public_id=live_wallet_id,
@@ -366,7 +410,18 @@ async def test_full_scope_oauth_live_manual_order_refuses_without_caps_row(
                 is_paper=False,
                 timestamp=now,
                 session_id=sid,
-                sequence_id=1,
+                sequence_id=3,
+            )
+        )
+        session.add(
+            WalletCredential(
+                wallet_public_id=live_wallet_id,
+                exchange=ExchangeEnum.KRAKEN.value,
+                credential_type="api_key_secret",
+                encrypted_payload="fixture",
+                timestamp=now,
+                session_id=sid,
+                sequence_id=5,
             )
         )
         session.add(
@@ -379,7 +434,7 @@ async def test_full_scope_oauth_live_manual_order_refuses_without_caps_row(
                 instrument_public_id=inst_id,
                 timestamp=now,
                 session_id=sid,
-                sequence_id=2,
+                sequence_id=4,
             )
         )
         await session.commit()
@@ -389,26 +444,6 @@ async def test_full_scope_oauth_live_manual_order_refuses_without_caps_row(
     assert not caps_row["max_order_quantity_per_instrument"]
     assert caps_row["max_open_orders"] is None
     assert caps_row["max_daily_notional_usd"] is None
-    enforcer = TradingCapsEnforcer(repo, AsyncMock())
-    submission = TradeCommandSubmission(
-        user_public_id=verified.principal.user_public_id,
-        operator_public_id=full_scope_case.owner.primary_operator_public_id,
-        wallet_public_id=live_wallet_id,
-        instrument_public_id=inst_id,
-        command_type="create",
-        side="buy",
-        order_type="market",
-        quantity=Decimal("0.01"),
-        price=None,
-        source_surface="mcp",
-        idempotency_key=f"oauth-live-{uuid7()}",
-        execution_exchange=ExchangeEnum.KRAKEN.value,
-        round_to_lot=True,
-    )
-    with pytest.raises(CapsViolationError) as exc_info:
-        async with enforcer.guard(submission):
-            raise AssertionError("live submit without caps row must be refused")
-    assert exc_info.value.cap_type == LIVE_CAPS_ROW_REQUIRED
 
     wire_result = _call_tool(
         full_scope_case,
@@ -425,5 +460,244 @@ async def test_full_scope_oauth_live_manual_order_refuses_without_caps_row(
         },
         token,
     )
-    assert "insufficient_scope" not in str(wire_result.get("content"))
-    assert "OAuth grant does not allow" not in str(wire_result.get("content"))
+    assert wire_result["isError"] is True
+    assert LIVE_CAPS_ROW_REQUIRED in str(wire_result.get("content"))
+    async with repo.session() as session:
+        commands = (await session.execute(select(TradeCommand))).scalars().all()
+        assert commands == []
+
+
+async def test_verify_access_token_rejects_jwt_when_signed_scope_removed(
+    full_scope_case: HttpCase,
+) -> None:
+    """Removing a signed scope from the client or grant rejects the JWT without narrowing.
+
+    Given: A valid access JWT minted with all 7 scopes.
+    When: ``snapper.trade`` is removed from ``client.allowed_scopes``, then restored and removed
+        from ``grant.scopes``.
+    Then: Both verifications raise ``MCPOAuthError("invalid_token")``.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    reduced = [s for s in _ALL_SCOPES if s != SNAPPER_TRADE]
+    async with repo.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=reduced)
+        )
+        await session.commit()
+    with pytest.raises(MCPOAuthError, match="invalid_token"):
+        await full_service.verify_access_token(token)
+
+    async with repo.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=list(_ALL_SCOPES))
+        )
+        await session.execute(update(OAuthGrant).values(scopes=reduced))
+        await session.commit()
+    with pytest.raises(MCPOAuthError, match="invalid_token"):
+        await full_service.verify_access_token(token)
+
+
+async def test_oauth_live_cancel_enforces_caps_and_halt_while_rest_cancel_passes(
+    full_scope_case: HttpCase,
+) -> None:
+    """OAuth live cancels require live caps and a clear halt latch; REST cancels remain open.
+
+    Given: A full-scope OAuth delegate with an empty caps row and live Kraken plans (standard
+        and protective).
+    When: OAuth cancels run without caps and after ``latch_live_halt`` is set.
+    Then: OAuth live cancels refuse with ``live_caps_row_required`` and ``live_halt_latched``,
+        while ``enforce_live_cancel_caps=False`` (REST/emergency path) passes.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    verified = await full_service.verify_access_token(token)
+    now = datetime.now(UTC)
+    sid = str(uuid7())
+    live_wallet_id = str(uuid7())
+    btc_inst_id = str(uuid7())
+    eth_inst_id = str(uuid7())
+    live_plan_id = str(uuid7())
+    prot_plan_id = str(uuid7())
+    op_id = full_scope_case.owner.primary_operator_public_id
+    async with repo.session() as session:
+        session.add(
+            Wallet(
+                public_id=live_wallet_id,
+                label="Shared Live Wallet",
+                is_paper=False,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=1,
+            )
+        )
+        session.add(
+            WalletOperatorScopeGrant(
+                public_id=str(uuid7()),
+                wallet_public_id=live_wallet_id,
+                operator_public_id=op_id,
+                granted_by_user_public_id=full_scope_case.owner.user_public_id,
+                scope_kind="instrument",
+                instrument_public_id=btc_inst_id,
+                timestamp=now,
+                session_id=sid,
+                sequence_id=2,
+            )
+        )
+        for seq, plan_id, plan_type, inst_id, params in (
+            (
+                3,
+                live_plan_id,
+                "manual_once",
+                btc_inst_id,
+                {"child_client_order_id": "cid-live", "native_instrument": "BTC-EUR"},
+            ),
+            (
+                4,
+                prot_plan_id,
+                "bracket",
+                btc_inst_id,
+                {"stop_client_order_id": "cid-stop", "native_instrument": "BTC-EUR"},
+            ),
+            (
+                5,
+                str(uuid7()),
+                "manual_once",
+                eth_inst_id,
+                {"child_client_order_id": "cid-eth", "native_instrument": "ETH-EUR"},
+            ),
+        ):
+            session.add(
+                ExecutionPlan(
+                    public_id=plan_id,
+                    plan_type=plan_type,
+                    created_by_user_id=full_scope_case.owner.user_public_id,
+                    created_via="api",
+                    instrument_public_id=inst_id,
+                    exchange=ExchangeEnum.KRAKEN.value,
+                    mode="live",
+                    shard_key="kraken:live",
+                    wallet_public_id=live_wallet_id,
+                    operator_public_id=op_id,
+                    total_quantity=0.01,
+                    side="buy",
+                    params=params,
+                    status="active",
+                    created_at=now,
+                    timestamp=now,
+                    session_id=sid,
+                    sequence_id=seq,
+                )
+            )
+        await session.commit()
+
+    enforcer = TradingCapsEnforcer(repo, AsyncMock())
+    tracker = SequenceTracker()
+    for target_plan in (live_plan_id, prot_plan_id):
+        with pytest.raises(CapsViolationError) as exc_info:
+            await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=target_plan,
+                idempotency_key=f"oauth-cancel-{target_plan}",
+                principal=verified.principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+                enforce_instrument_scope=True,
+                enforce_live_cancel_caps=True,
+            )
+        assert exc_info.value.cap_type == LIVE_CAPS_ROW_REQUIRED
+
+    async with repo.session() as session:
+        eth_plan_id = (
+            await session.execute(
+                select(ExecutionPlan.public_id).where(
+                    ExecutionPlan.instrument_public_id == eth_inst_id
+                )
+            )
+        ).scalar_one()
+    with pytest.raises(PlanScopeError):
+        await PlansCancelService.cancel_by_plan_public_id(
+            plan_public_id=eth_plan_id,
+            idempotency_key="oauth-cancel-eth",
+            principal=verified.principal,
+            repo=repo,
+            tracker=tracker,
+            caps_enforcer=enforcer,
+            enforce_instrument_scope=True,
+            enforce_live_cancel_caps=True,
+        )
+    with pytest.raises(PermissionError, match=WALLET_SCOPE_ERROR_CODE):
+        await validate_user_instrument_scope(verified.claims, live_wallet_id, eth_inst_id, repo)
+    await validate_user_instrument_scope(verified.claims, live_wallet_id, btc_inst_id, repo)
+
+    cancel_sub = TradeCommandSubmission(
+        user_public_id=verified.principal.user_public_id,
+        operator_public_id=op_id,
+        wallet_public_id=live_wallet_id,
+        instrument_public_id=btc_inst_id,
+        command_type="cancel",
+        side="buy",
+        order_type="limit",
+        quantity=None,
+        price=None,
+        source_surface="rest",
+        idempotency_key=None,
+        execution_exchange=ExchangeEnum.KRAKEN.value,
+        enforce_live_cancel_caps=False,
+    )
+    async with enforcer.guard(cancel_sub):
+        pass
+
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps)
+            .where(UserTradingCaps.user_public_id == verified.principal.user_public_id)
+            .values(max_open_orders=1)
+        )
+        await session.commit()
+    async with repo.session() as session:
+        await latch_live_halt(session, "test stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+
+    oauth_cancel_sub = TradeCommandSubmission(
+        user_public_id=verified.principal.user_public_id,
+        operator_public_id=op_id,
+        wallet_public_id=live_wallet_id,
+        instrument_public_id=btc_inst_id,
+        command_type="cancel",
+        side="buy",
+        order_type="limit",
+        quantity=None,
+        price=None,
+        source_surface="mcp",
+        idempotency_key=None,
+        execution_exchange=ExchangeEnum.KRAKEN.value,
+        enforce_live_cancel_caps=True,
+    )
+    with pytest.raises(CapsViolationError) as halt_exc:
+        async with enforcer.guard(oauth_cancel_sub):
+            raise AssertionError("halted OAuth live cancel must be refused")
+    assert halt_exc.value.cap_type == LIVE_HALT_LATCHED
+
+    async with enforcer.guard(cancel_sub):
+        pass

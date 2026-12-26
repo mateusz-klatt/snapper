@@ -20,11 +20,13 @@ from typing import Annotated
 from typing import NoReturn
 
 import typer
+from sqlalchemy import select
 
 from snapper.cli.operator_support import database_identity
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
 from snapper.data.models import Control
+from snapper.data.models import OAuthGrant
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
@@ -162,6 +164,7 @@ def _scope_audit_payload(change: OAuthClientScopeChange, operator: str) -> str:
         "new": list(change.new_scopes),
         "old": list(change.old_scopes),
         "operator": operator,
+        "revoked_grant_ids": list(change.revoked_grant_ids),
     }
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
@@ -169,21 +172,44 @@ def _scope_audit_payload(change: OAuthClientScopeChange, operator: str) -> str:
 async def _apply_client_scope_change(
     repository: Repository, request: _ScopeChangeRequest
 ) -> OAuthClientScopeChange:
-    """Lock the active client, then replace its scopes and audit it, or roll back."""
+    """Lock the active client, retire grants losing scopes, update scopes, and audit."""
     tracker = SequenceTracker()
+    new_scope_set = set(request.scopes)
+    now = datetime.now(UTC)
     async with MCPOAuthStore(repository).begin_write_transaction() as session:
-        client = await OAuthTransaction(session).client(request.client_id)
+        tx = OAuthTransaction(session)
+        client = await tx.client(request.client_id)
         if client is None:
             raise OAuthClientNotFoundError(f"no active OAuth client: {request.client_id}")
+        active_grants = list(
+            (
+                await session.execute(
+                    select(OAuthGrant).where(
+                        OAuthGrant.client_id == client.client_id,
+                        OAuthGrant.revoked_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        affected = sorted(
+            (grant for grant in active_grants if not set(grant.scopes) <= new_scope_set),
+            key=lambda grant: (grant.owner_user_public_id, grant.public_id),
+        )
+        revoked_ids = tuple(grant.public_id for grant in affected)
         change = OAuthClientScopeChange(
             client_id=client.client_id,
             client_name=client.client_name,
             old_scopes=tuple(client.allowed_scopes),
             new_scopes=request.scopes,
+            revoked_grant_ids=revoked_ids,
         )
         if request.dry_run:
             await session.rollback()
             return change
+        for grant_id in revoked_ids:
+            await tx.revoke_grant(grant_id, now)
         client.allowed_scopes = list(request.scopes)
         session.add(
             Control(
@@ -197,7 +223,7 @@ async def _apply_client_scope_change(
                 client_public_id=None,
                 session_id=tracker.session_id,
                 sequence_id=tracker.next_sequence("cli.control"),
-                timestamp=datetime.now(UTC),
+                timestamp=now,
             )
         )
         await session.commit()
@@ -271,4 +297,5 @@ def set_client_scopes(
     typer.echo(f"client_id={change.client_id} action={action}")
     typer.echo(f"old: {' '.join(change.old_scopes)}")
     typer.echo(f"new: {' '.join(change.new_scopes)}")
+    typer.echo(f"revoked_grants={len(change.revoked_grant_ids)}")
     typer.echo(f"target database: {database}")

@@ -2,9 +2,13 @@
 
 import asyncio
 import json
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NoReturn
+from uuid import uuid7
 
 import bcrypt
 import pytest
@@ -13,9 +17,12 @@ from typer.testing import CliRunner
 
 import snapper.cli.mcp_oauth as mcp_oauth_cli
 import snapper.mcp.oauth.client_provisioning as provisioning
+from snapper.auth.tokens import hash_token
 from snapper.cli.app import app
 from snapper.data.models import Control
 from snapper.data.models import OAuthClient
+from snapper.data.models import OAuthGrant
+from snapper.data.models import OAuthRefreshToken
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
@@ -398,3 +405,152 @@ def test_set_client_scopes_dry_run_commits_and_audits_and_narrows(
     )
     assert blank_op.exit_code == 1
     assert "--operator must not be empty" in blank_op.stderr
+
+
+async def _seed_grant_and_refresh(
+    database_url: str,
+    *,
+    client_id: str,
+    grant_id: str,
+    refresh_id: str,
+    scopes: list[str],
+) -> None:
+    """Seed one active OAuth grant and refresh token for scope-removal tests."""
+    repository = SQLAlchemyRepository(database_url)
+    now = datetime.now(UTC)
+    async with repository.session() as session:
+        session.add(
+            OAuthGrant(
+                public_id=grant_id,
+                owner_user_public_id=str(uuid7()),
+                delegate_user_public_id=str(uuid7()),
+                client_id=client_id,
+                resource="https://snapper.ch/api/mcp",
+                scopes=scopes,
+                operator_public_id=str(uuid7()),
+                created_at=now,
+            )
+        )
+        session.add(
+            OAuthRefreshToken(
+                public_id=refresh_id,
+                token_hash=hash_token(f"raw-{refresh_id}"),
+                family_public_id=str(uuid7()),
+                grant_public_id=grant_id,
+                scopes=scopes,
+                created_at=now,
+                expires_at=now + timedelta(days=30),
+            )
+        )
+        await session.commit()
+    await repository.engine.dispose()
+
+
+async def _load_grant_and_refresh_state(
+    database_url: str, grant_id: str, refresh_id: str
+) -> tuple[bool, bool]:
+    """Return ``(grant_revoked, refresh_revoked)`` booleans."""
+    repository = SQLAlchemyRepository(database_url)
+    async with repository.session() as session:
+        grant = (
+            await session.execute(select(OAuthGrant).where(OAuthGrant.public_id == grant_id))
+        ).scalar_one()
+        refresh = (
+            await session.execute(
+                select(OAuthRefreshToken).where(OAuthRefreshToken.public_id == refresh_id)
+            )
+        ).scalar_one()
+    await repository.engine.dispose()
+    return grant.revoked_at is not None, refresh.revoked_at is not None
+
+
+def test_set_client_scopes_revokes_affected_grants_and_blocks_restore_reactivation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+) -> None:
+    """Removing a scope atomically revokes affected grants; restoring it does not revive them.
+
+    Given: A client with ``snapper.trade`` and an active grant + refresh token holding it.
+    When: Dry-run removes ``snapper.trade``, real run removes it, then a later run restores it.
+    Then: Dry-run leaves grant/refresh active; real removal revokes both and records the grant
+        ID in the audit row; restoring ``snapper.trade`` leaves both revoked.
+    """
+    database_path = tmp_path / "oauth-revoke-cli.db"
+    database_url = f"sqlite+aiosqlite:///{database_path}"
+    asyncio.run(_create_database(database_url))
+    monkeypatch.setattr(
+        mcp_oauth_cli,
+        "get_bootstrap_settings",
+        lambda: SimpleNamespace(db_url=database_url, mcp_chatgpt_read_only=False),
+    )
+    created = runner.invoke(
+        app,
+        [
+            "mcp-oauth",
+            "provision-client",
+            "--name",
+            "ChatGPT",
+            "--redirect-uri",
+            _REDIRECT_URI,
+            "--scope",
+            SNAPPER_READ,
+            "--scope",
+            OFFLINE_ACCESS,
+            "--scope",
+            SNAPPER_TRADE,
+        ],
+    )
+    assert created.exit_code == 0
+    client_id = str(json.loads(created.stdout)["client_id"])
+    grant_id = str(uuid7())
+    refresh_id = str(uuid7())
+    asyncio.run(
+        _seed_grant_and_refresh(
+            database_url,
+            client_id=client_id,
+            grant_id=grant_id,
+            refresh_id=refresh_id,
+            scopes=[SNAPPER_READ, OFFLINE_ACCESS, SNAPPER_TRADE],
+        )
+    )
+
+    narrow_args = [
+        "mcp-oauth",
+        "set-client-scopes",
+        "--client-id",
+        client_id,
+        "--operator",
+        "mateusz",
+        "--scope",
+        SNAPPER_READ,
+        "--scope",
+        OFFLINE_ACCESS,
+    ]
+    dry = runner.invoke(app, [*narrow_args, "--dry-run"])
+    assert dry.exit_code == 0
+    assert "revoked_grants=1" in dry.stdout
+    assert asyncio.run(_load_grant_and_refresh_state(database_url, grant_id, refresh_id)) == (
+        False,
+        False,
+    )
+
+    removed = runner.invoke(app, narrow_args)
+    assert removed.exit_code == 0
+    assert "revoked_grants=1" in removed.stdout
+    assert asyncio.run(_load_grant_and_refresh_state(database_url, grant_id, refresh_id)) == (
+        True,
+        True,
+    )
+    audit = asyncio.run(_load_audit_rows(database_url))
+    assert len(audit) == 1
+    assert audit[0].payload is not None
+    assert json.loads(audit[0].payload)["revoked_grant_ids"] == [grant_id]
+
+    restored = runner.invoke(app, [*narrow_args, "--scope", SNAPPER_TRADE])
+    assert restored.exit_code == 0
+    assert "revoked_grants=0" in restored.stdout
+    assert asyncio.run(_load_grant_and_refresh_state(database_url, grant_id, refresh_id)) == (
+        True,
+        True,
+    )

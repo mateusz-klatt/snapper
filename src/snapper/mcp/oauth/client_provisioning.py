@@ -84,6 +84,7 @@ class OAuthClientScopeChange:
     client_name: str
     old_scopes: tuple[str, ...]
     new_scopes: tuple[str, ...]
+    revoked_grant_ids: tuple[str, ...] = ()
 
 
 class OAuthClientStore(Protocol):

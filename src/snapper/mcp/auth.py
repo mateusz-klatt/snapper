@@ -181,3 +181,48 @@ async def validate_user_wallet_scope(
             f"{WALLET_SCOPE_ERROR_CODE}: wallet '{wallet_public_id}' is not in "
             f"the caller's accessible scope set."
         )
+
+
+async def validate_user_instrument_scope(
+    claims: TokenClaims,
+    wallet_public_id: str,
+    instrument_public_id: str,
+    repository: Repository,
+    *,
+    as_of: datetime | None = None,
+) -> None:
+    """Reject the current MCP call when no operator grant covers the instrument.
+
+    Args:
+        claims: Verified :class:`TokenClaims` for the current call.
+        wallet_public_id: Target wallet UUID7.
+        instrument_public_id: Resolved target instrument UUID7.
+        repository: Shared :class:`Repository` instance.
+        as_of: Point-in-time cutoff, or None for current scope grants.
+
+    Raises:
+        PermissionError: When the caller lacks ``IMPERSONATE_OPERATOR`` and no
+            active direct instrument or underlying grant covers the target pair.
+    """
+    if has_effective_permission(
+        claims.role,
+        claims.permissions,
+        claims.permission_scope_version,
+        Permission.IMPERSONATE_OPERATOR,
+    ):
+        return
+    if not claims.operator_public_ids:
+        raise PermissionError(
+            f"{WALLET_SCOPE_ERROR_CODE}: caller has no operator memberships; "
+            f"instrument '{instrument_public_id}' on wallet '{wallet_public_id}' is out of scope."
+        )
+    for operator_public_id in claims.operator_public_ids:
+        covered = await repository.list_grant_covered_instrument_public_ids(
+            operator_public_id, wallet_public_id, as_of
+        )
+        if instrument_public_id in covered:
+            return
+    raise PermissionError(
+        f"{WALLET_SCOPE_ERROR_CODE}: instrument '{instrument_public_id}' on wallet "
+        f"'{wallet_public_id}' is not in the caller's active scope grants."
+    )
