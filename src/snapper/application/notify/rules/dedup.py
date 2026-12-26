@@ -19,8 +19,18 @@ replay via this helper.
 
 from datetime import datetime
 from datetime import timedelta
+from typing import Final
 
 from snapper.data.repository import Repository
+
+REFUSED_REDUCTION_WINDOW_SECONDS: Final[int] = 900
+"""Spacing between pages while retries of one close keep being refused.
+
+Every retry is a new order, so the client order id cannot identify repeats.
+"""
+
+STOP_WAITING_DEDUP_KEY_META_KEY: Final[str] = "stop_waiting_dedup_key"
+"""Heartbeat meta key carrying the owner alert dedup key for a waiting stop."""
 
 
 async def check_dedup_window(

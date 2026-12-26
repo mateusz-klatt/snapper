@@ -255,6 +255,9 @@ class TestCreateTrailingStop:
         Then: HTTP 200 arms the plan on walutomat:BTC-USD without source_exchange in params.
         """
         repo = AsyncMock()
+        repo.get_user_trading_caps = AsyncMock(
+            return_value={"max_order_quantity_per_instrument": None}
+        )
         repo.get_position_cycle_by_public_id = AsyncMock(
             return_value=_make_cycle_row(exchange="walutomat", mode="live")
         )
@@ -708,6 +711,54 @@ class TestCreateTrailingStop:
         decision_call = repo.insert_execution_plan_decision.call_args
         evidence = decision_call.kwargs["row"]["evidence"]
         assert "warning" in evidence
+
+    def test_create_live_trailing_stop_preserves_min_lock_and_cap_warning(self) -> None:
+        """A live trailing stop with missing caps keeps warning and adds cap_warning.
+
+        Given: A live cycle whose creator has no UserTradingCaps row and min_lock_pct > 0,
+        When: POST /api/trailing-stops creates the trailing stop,
+        Then: HTTP 200 returns and both warning and cap_warning are persisted.
+        """
+        repo = AsyncMock()
+        live_cycle = {**_make_cycle_row(), "mode": "live", "exchange": "kraken"}
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=live_cycle)
+        repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="kraken",
+                source_exchange=None,
+                source_instrument_public_id=None,
+            )
+        )
+        repo.get_instrument_capabilities = AsyncMock(return_value=[{"supports_reduce_only": True}])
+        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "live",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": 1.0,
+                    "average_price": 50000.0,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "ts-live-1"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        repo.get_execution_plan = AsyncMock(
+            return_value={**_make_plan_row(), "mode": "live", "exchange": "kraken"}
+        )
+        client = _create_client(repo)
+        response = client.post("/api/trailing-stops", json=_create_body(min_lock_pct=5.0))
+        assert response.status_code == 200
+        assert "cap_warning" in repo.insert_execution_plan.await_args.args[0]["params"]
+        evidence = repo.insert_execution_plan_decision.call_args.kwargs["row"]["evidence"]
+        assert "warning" in evidence
+        assert "cap_warning" in evidence
+        client.close()
 
 
 class TestCancelTrailingStop:

@@ -1072,3 +1072,58 @@ class TestRecovery:
         await harness.behind(_base_now())
         rows = await harness.recovered(_base_now() + timedelta(minutes=5), reason=None)
         assert rows[0]["body"] == "marketdata/kraken has recovered: candles_behind"
+
+    @pytest.mark.asyncio
+    async def test_exit_unsettled_skips_owner_admin_already_paged_by_stop_waiting(self) -> None:
+        """Suppress duplicate exit_unsettled alerts for owner-admins who already got stop_waiting.
+
+        Given: Two admins where owner-admin already received stop_waiting for the plan
+            within 15 minutes and other-admin did not,
+        When: CriticalSystemErrorRule evaluates a 3-warning DEGRADED_EXIT_UNSETTLED burst
+            carrying stop_waiting_dedup_key (and also one with empty/missing key),
+        Then: Only other-admin receives exit_unsettled when the key matched; both admins
+            receive it when stop_waiting_dedup_key is absent.
+        """
+        harness = _RecoveryHarness("system.heartbeats.strategy.plan_executor")
+        harness.repo.list_users_with_permission = AsyncMock(
+            return_value=["owner-admin", "other-admin"]
+        )
+        now = _base_now()
+        dedup_key = "refused_reduction.stop_waiting.wallet-1.kraken.BTC-USD.plan-1.max_open_orders"
+        harness.stored.append(
+            cast(
+                AlertEventInsertRow,
+                {
+                    "user_public_id": "owner-admin",
+                    "dedup_key": dedup_key,
+                    "timestamp": now - timedelta(seconds=60),
+                },
+            )
+        )
+        meta: JsonObject = {
+            "degraded_code": "exit_unsettled",
+            "degraded_reason": "blocked",
+            "stop_waiting_dedup_key": dedup_key,
+        }
+        rows: list[AlertEventInsertRow] = []
+        for second in range(3):
+            rows.extend(await harness._send(now + timedelta(seconds=second), "warning", meta))
+        assert [row["user_public_id"] for row in rows] == ["other-admin"]
+
+        harness_no_key = _RecoveryHarness("system.heartbeats.strategy.plan_executor")
+        harness_no_key.repo.list_users_with_permission = AsyncMock(
+            return_value=["owner-admin", "other-admin"]
+        )
+        rows_no_key: list[AlertEventInsertRow] = []
+        for second in range(3):
+            rows_no_key.extend(
+                await harness_no_key._send(
+                    now + timedelta(seconds=second),
+                    "warning",
+                    {"degraded_code": "exit_unsettled", "degraded_reason": "blocked"},
+                )
+            )
+        assert sorted(row["user_public_id"] for row in rows_no_key) == [
+            "other-admin",
+            "owner-admin",
+        ]
