@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -223,20 +224,36 @@ async def test_failed_read_does_not_close_the_order(venue: _Venue) -> None:
     assert (venue.booked, venue.tracked) == (1.5, True)
 
 
-async def test_failing_reads_end_the_review_before_the_trader_route(venue: _Venue) -> None:
-    """Close the order without a quantity when Kraken never answers.
+async def test_order_without_a_visible_fill_closes_after_six_minutes(venue: _Venue) -> None:
+    """Close the order without a quantity when Kraken answers but shows no fill.
 
-    Given: A cancel without a quantity and reads that all fail.
+    Given: A cancel without a quantity, and reads that find nothing.
     When: Six minutes have passed since the cancel.
     Then: The order closes, and its record claims no final quantity.
     """
     await venue.cancel()
-    venue.library.get_fills.side_effect = OSError("offline")
     await venue.reconcile(359)
     assert venue.tracked
     await venue.reconcile(1)
     assert (venue.booked, venue.tracked) == (0, False)
     assert set(venue.recorded) == {None}
+
+
+async def test_outage_alone_never_closes_the_order(venue: _Venue) -> None:
+    """Wait for Kraken when it couldn't be read at all.
+
+    Given: A cancel without a quantity, and an outage that lasts longer than the review.
+    When: Kraken answers again and shows 1.5.
+    Then: The order was still tracked, and the 1.5 is booked before it closes.
+    """
+    await venue.cancel()
+    venue.library.get_fills.side_effect = OSError("offline")
+    await venue.reconcile(900)
+    assert (venue.booked, venue.tracked) == (0, True)
+    venue.library.get_fills.side_effect = None
+    venue.library.get_fills.return_value = _fills(1.5)
+    await venue.reconcile(60)
+    assert (venue.booked, venue.tracked) == (1.5, False)
 
 
 async def test_late_part_does_not_move_the_end_of_the_review(venue: _Venue) -> None:
@@ -401,8 +418,112 @@ async def test_order_closed_during_the_read_is_left_alone(venue: _Venue) -> None
     snapshot = await venue.executor._get_order_for_expected_amount("ex-1", "BTC-USD-PERP", 2.0)
     venue.executor.pending_orders.clear()
     await venue.executor._note_inferred_end(venue.pending, snapshot, ExchangeEnum.KRAKEN_FUTURES)
+    await venue.executor._note_listed_fills(venue.pending, "ex-1", ExchangeEnum.KRAKEN_FUTURES)
     assert venue.pending.cancel_reported_filled == 0.0
     assert venue.executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
+
+
+async def test_order_filled_during_the_adoption_gets_no_cancel(venue: _Venue) -> None:
+    """Don't record a cancel for an order that the stream has just filled.
+
+    Given: An adoption whose status read shows 1.5 of 2.0.
+    When: The stream books the whole order before that answer is handled.
+    Then: The order is closed as filled, and no cancel is recorded for it.
+    """
+    venue.library.get_fills.return_value = _fills(1.5)
+    note = venue.executor._note_inferred_end
+
+    async def fill_first(*args: Any) -> None:
+        """Close the order, as the stream does, and go on with the read."""
+        venue.executor.pending_orders.clear()
+        await note(*args)
+
+    with patch.object(venue.executor, "_note_inferred_end", side_effect=fill_first):
+        await venue.executor._reconcile_disappeared_order(
+            ExchangeEnum.KRAKEN_FUTURES, "ex-1", venue.pending
+        )
+    assert (venue.recorded, venue.booked) == ([], 0)
+    assert venue.pending.stream_terminal_pending is None
+
+
+async def test_reported_part_is_booked_while_the_status_is_unavailable(venue: _Venue) -> None:
+    """Use the healthy list of fills when only the order status fails.
+
+    Given: A cancel that is read back once with 1.5, before the status starts to fail.
+    When: The reconciliation runs.
+    Then: The 1.5 is booked from the list, and ``CANCELLED`` no longer waits.
+    """
+    venue.library.cancel_order.return_value = {"cancelStatus": {"status": "notFound"}}
+    venue.library.get_fills.return_value = _fills(1.5)
+    await venue.cancel()
+    venue.library.get_orders_status.side_effect = OSError("offline")
+    await venue.reconcile(1)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_event_held) == (1.5, True, False)
+
+
+async def test_higher_report_stays_the_target_after_a_lower_read(venue: _Venue) -> None:
+    """Fetch the missing fill also after a lower read and a failing status.
+
+    Given: A booked 0.5, an unbooked report of 1.5, and then a read with only 0.5.
+    When: The status fails while the list shows all fills again.
+    Then: The missing fill is booked.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    venue.library.get_fills.side_effect = [_fills(0.5, 1.0), OSError("offline")]
+    await venue.reconcile(61)
+    venue.library.get_fills.side_effect = None
+    await venue.reconcile(61)
+    assert venue.booked == 0.5
+    venue.library.get_orders_status.side_effect = OSError("offline")
+    venue.library.get_fills.return_value = _fills(0.5, 1.0)
+    await venue.reconcile(61)
+    assert venue.booked == 1.5
+
+
+async def test_restart_finds_an_unbooked_report_again(venue: _Venue) -> None:
+    """Read the fills again after a restart that forgot an unbooked report.
+
+    Given: A restored review whose report of 1.5 was lost, with 0.5 booked.
+    When: The status fails for longer than the review, and later the list can be read.
+    Then: The order stays tracked until then, and the missing 1.0 is booked.
+    """
+    complete = _fills(0.5, 1.0)
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    venue.pending.terminal_review_at = venue.pending.review_deadline = None
+    venue.pending.inferred_fill = None
+    venue.pending.cancel_reported_filled = venue.pending.cancel_unproven_filled = 0.0
+    venue.pending.start_native_review(elapsed_s=500)
+    venue.library.get_orders_status.side_effect = OSError("offline")
+    venue.library.get_fills.side_effect = OSError("offline")
+    await venue.reconcile(400)
+    assert venue.tracked
+    venue.library.get_fills.side_effect = None
+    venue.library.get_fills.return_value = complete
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (1.5, False)
+
+
+async def test_fill_sizes_are_added_exactly(venue: _Venue) -> None:
+    """Recognise the whole list although its sizes have no exact binary form.
+
+    Given: Fills whose sizes Kraken writes as the texts "0.1" and "0.2".
+    When: Two reads agree.
+    Then: Both are booked, and the order closes with 0.3.
+    """
+    await venue.cancel()
+    fills = _fills(0.1, 0.2)
+    for fill in fills["fills"]:
+        fill["size"] = str(fill["size"])
+    venue.library.get_fills.return_value = fills
+    await venue.reconcile(61)
+    assert len(venue.ledger) == 2
+    await venue.reconcile(61)
+    assert not venue.tracked
+    assert venue.recorded[-1] == 0.3
 
 
 async def test_restored_review_reads_twice_as_well(venue: _Venue) -> None:

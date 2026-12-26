@@ -222,12 +222,14 @@ from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFill
+from snapper.infrastructure.exchanges.implementations.kraken_futures import total_fill_size
 from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_pool import initialize_executor_egress
@@ -1209,7 +1211,9 @@ class PendingOrderState:
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
         review_unanswered: No venue read of a Futures review has settled it yet.
-        review_deadline: Fixed end of a Futures review.
+        review_unread: The venue could not be read at all since this review started.
+        review_deadline: Fixed end of a Futures review. It waits for the first
+            venue read, so an outage or a restart alone never closes an order.
         inferred_fill: Final fill that the last inferred venue read showed.
         inferred_fill_since: Monotonic time of the first read with that fill.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
@@ -1298,6 +1302,7 @@ class PendingOrderState:
     terminal_filled_quantity: float = 0.0
     terminal_review_at: float | None = None
     review_unanswered: bool = False
+    review_unread: bool = False
     review_deadline: float | None = None
     inferred_fill: float | None = None
     inferred_fill_since: float = 0.0
@@ -1393,6 +1398,7 @@ class PendingOrderState:
         now = time.monotonic()
         if self.review_deadline is None:
             self.review_unanswered = True
+            self.review_unread = True
             self.review_deadline = (
                 now + TERMINAL_FILL_TIMEOUT_SECONDS - TERMINAL_REVIEW_SECONDS - max(elapsed_s, 0.0)
             )
@@ -1404,14 +1410,15 @@ class PendingOrderState:
 
         Returns:
             True inside the interval, and for Futures until a venue read has
-            settled the final fill or the fixed end of the review has passed.
+            settled the final fill, or the fixed end of the review has passed and
+            the venue could be read at least once.
         """
         return self.cancel_proven_filled is None and (
             self.awaiting_terminal_review()
             or (
                 self.review_unanswered
                 and self.review_deadline is not None
-                and time.monotonic() < self.review_deadline
+                and (self.review_unread or time.monotonic() < self.review_deadline)
             )
         )
 
@@ -9188,19 +9195,31 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_oid: str,
         exchange_name: OrderExchange,
     ) -> None:
-        """Attempt one corroborated status read-back when a held cancel lacks a proven fill."""
+        """Attempt one corroborated status read-back when a held cancel lacks a proven fill.
+
+        If the status can't be read, the list of fills alone still says what to book.
+        """
         try:
             snapshot = await self._get_order_for_expected_amount(
                 exchange_oid,
                 pending.request.instrument,
                 float(pending.request.quantity),
             )
+        except OrderNotFoundError:
+            pending.review_unread = False
+            logger.info(
+                f"[{exchange_name}] Native held-cancel read-back: {exchange_oid} is not listed "
+                f"and its end is not visible yet"
+            )
+            return
         except Exception as exc:
             logger.warning(
                 f"[{exchange_name}] Native held-cancel status read-back unavailable for "
                 f"{exchange_oid}: {exc}"
             )
+            await self._note_listed_fills(pending, exchange_oid, exchange_name)
             return
+        pending.review_unread = False
         if _is_inferred_end(snapshot):
             await self._note_inferred_end(pending, snapshot, exchange_name)
         elif snapshot.status in (
@@ -9212,6 +9231,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             await self._hold_for_reported_fill(pending, snapshot)
         elif pending.terminal_review_at is not None:
             pending.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
+
+    async def _note_listed_fills(
+        self, pending: PendingOrderState, exchange_oid: str, exchange_name: OrderExchange
+    ) -> None:
+        """Take the venue's list of fills as reported while the order's status is unavailable."""
+        client = cast(KrakenFuturesExchangeClient, self.exchange_client)
+        fills = await self._fetch_native_order_fills(client, exchange_oid, exchange_name)
+        if not fills:
+            return
+        async with pending.fill_lock:
+            if self.pending_orders.get(pending.request.client_order_id) is pending:
+                pending.review_unread = False
+                self._update_cancel_fill_floor(
+                    pending, reported_filled=total_fill_size(fills), proven_filled=None
+                )
 
     @staticmethod
     def _build_native_recovered_fill_update(
@@ -9338,12 +9372,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_oid: str,
         exchange_name: OrderExchange,
     ) -> float | None:
-        """Refresh unproven cancel status, drain local queues, and return target filled qty."""
+        """Refresh unproven cancel status, drain local queues, and return target filled qty.
+
+        Without proof the highest report is the target. The replay checks the
+        whole list of fills against it, and booking doesn't make it final.
+        """
         if pending.cancel_proven_filled is None:
             await self._refresh_native_held_cancel_status(pending, exchange_oid, exchange_name)
         target_filled = pending.cancel_proven_filled
         if target_filled is None:
-            target_filled = pending.inferred_fill
+            target_filled = pending.cancel_unproven_filled
         if target_filled is None or target_filled <= pending.last_seen_cum_qty + 1e-12:
             return None
         if pending.recovery_blocked is not None:
@@ -10670,7 +10708,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             snapshot: Venue read whose end is only inferred from the fills.
 
         Returns:
-            True while the order must stay tracked.
+            True when nothing may close the order now: its review goes on, or
+            the stream has already closed it.
         """
         exchange_name = self._get_exchange_name()
         if not await self._may_review_end(pending, exchange_name):
@@ -10678,6 +10717,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending.start_native_review()
         await self._note_inferred_end(pending, snapshot, exchange_name)
         async with pending.fill_lock:
+            if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                return True
             terminal = self._disappeared_terminal(exchange_oid, pending, snapshot)
             pending.remember_terminal(terminal, private_stream=False)
             await self._record_or_hold_order_terminal(

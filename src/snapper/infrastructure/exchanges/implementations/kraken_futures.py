@@ -96,6 +96,7 @@ from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.execution_observation_capture import (
     build_private_execution_observation,
@@ -482,6 +483,21 @@ class KrakenFuturesOrderFill:
     price_decimal: str | None = None
     size_decimal: str | None = None
     fee_decimal: str | None = None
+
+
+def total_fill_size(fills: list[KrakenFuturesOrderFill]) -> float:
+    """Add up fills exactly as the venue wrote them, so "0.1" and "0.2" make 0.3.
+
+    Args:
+        fills: Validated fills of one order.
+
+    Returns:
+        The exact sum, or the float sum if a fill has no exact size.
+    """
+    exact = [Decimal(fill.size_decimal) for fill in fills if fill.size_decimal is not None]
+    if len(exact) == len(fills):
+        return float(sum(exact, Decimal(0)))
+    return math.fsum(fill.size for fill in fills)
 
 
 def _canonical_fill_decimal(value: Decimal) -> str:
@@ -2128,7 +2144,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             else self._ended_order(await self._read_recent_fills(), order_id, expected_amount)
         )
         if ended is None:
-            raise ValueError(f"Order {order_id} not found")
+            raise OrderNotFoundError(f"Order {order_id} not found")
         return ended
 
     async def _read_recent_fills(self) -> list[dict[str, Any]]:
@@ -2169,7 +2185,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         records = self._collect_order_fills(list(fills), order_id)
         if records is None:
             return None
-        filled = math.fsum(record.size for record in records)
+        filled = total_fill_size(records)
         first = next(fill for fill in fills if fill.get("order_id") == order_id)
         return replace(
             self._convert_sdk_order({**first, "status": "placed", "type": "mkt"}),
