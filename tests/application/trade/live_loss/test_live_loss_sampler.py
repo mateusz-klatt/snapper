@@ -2110,3 +2110,35 @@ async def test_permanent_busy_stall_exhausts_equity_and_ledger_budgets_cleanly(
     assert seen.fault is None
     assert seen.reading is not None
     assert seen.ledger is not None and not seen.ledger.complete
+
+
+async def test_ledger_exception_preserves_equity_reading(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep an already-completed equity reading when the ledger walk raises.
+
+    Given: A valid equity and mark read followed by a TimeoutError from ``LedgerWalker.advance``,
+    When: ``LiveLossSampler._observe()`` runs,
+    Then: It returns the observation with ``reading`` intact, ``ledger`` None, and ``fault`` None
+        rather than discarding the equity reading as ``account_unreadable``.
+    """
+    await _seal_at(halt_repo, "100", committed=0)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(ledger_through=datetime.now(UTC) - timedelta(seconds=60))
+        )
+        await session.commit()
+    client = KrakenAccount(balances={"ZEUR": "100"}).client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "read_eur_trade_balance",
+        AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
+    )
+    monkeypatch.setattr(
+        LedgerWalker, "advance", AsyncMock(side_effect=TimeoutError("ledger timed out"))
+    )
+    worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
+    seen = await worker._observe()
+    assert seen.fault is None
+    assert seen.reading is not None
+    assert seen.ledger is None
