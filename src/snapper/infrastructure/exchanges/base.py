@@ -1572,7 +1572,7 @@ class ExchangeClientBase(ABC):
         fee: float | None = None,
         fee_asset: str | None = None,
         status: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Persist an execution (fill) to the database.
 
         When resolved values are provided (from _build_execution_data),
@@ -1622,9 +1622,13 @@ class ExchangeClientBase(ABC):
             fee: Resolved fee amount. Falls back to fee_usd_equiv.
             fee_asset: Resolved fee currency. Falls back to "USD".
             status: Resolved fill status. Falls back to to_fill_status().
+
+        Returns:
+            True when the execution row persisted or was skipped as an empty
+            acknowledgement; False when persistence is unconfigured or failed.
         """
         if self.repository is None or self._tracker is None:
-            return
+            return False
         resolved_size = _resolved_execution_number(
             delta_size,
             execution.last_qty,
@@ -1641,7 +1645,7 @@ class ExchangeClientBase(ABC):
                 f"Skipped the execution row for order {order_public_id}: an empty "
                 "acknowledgement carries no fill size, no fee and no venue fill identity"
             )
-            return
+            return True
         resolved_fee_asset = fee_asset if fee_asset is not None else "USD"
         resolved_status = status if status is not None else to_fill_status(execution)
         liq_map = {"m": "maker", "t": "taker"}
@@ -1683,11 +1687,14 @@ class ExchangeClientBase(ABC):
                 counter_amount_decimal=counter_amount_decimal,
                 numeric_provenance=numeric_provenance,
             )
+            return True
         except ExecutionScopeResolutionError as e:
             logger.error(
                 f"Refused to persist execution for order {order_public_id}: "
                 f"scope resolution failed with reason '{e}' — fill remains "
                 "published but unpersisted"
             )
+            return False
         except SQLAlchemyError as e:
             logger.error(f"Failed to log execution to database: {e}")
+            return False

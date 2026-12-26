@@ -958,11 +958,12 @@ async def test_log_execution_to_db_returns_early_when_no_repository() -> None:
         last_price=50000.0,
         last_qty=1.0,
     )
-    await client._log_execution_to_db(
+    persisted = await client._log_execution_to_db(
         order_public_id="order-pub-1",
         wallet_public_id="",
         execution=execution,
     )
+    assert persisted is False
 
 
 @pytest.mark.asyncio
@@ -995,11 +996,12 @@ async def test_log_execution_to_db_logs_successfully() -> None:
         fee_usd_equiv_decimal="10.000000000000000005",
         counter_amount_decimal="50000.000000000000000005",
     )
-    await client._log_execution_to_db(
+    persisted = await client._log_execution_to_db(
         order_public_id="order-pub-1",
         wallet_public_id="",
         execution=execution,
     )
+    assert persisted is True
     mock_repo.insert_execution.assert_called_once()
     call_args = mock_repo.insert_execution.call_args[1]
     assert call_args["order_public_id"] == "order-pub-1"
@@ -1072,11 +1074,12 @@ async def test_log_execution_to_db_skips_an_empty_acknowledgement() -> None:
     client, insert_execution = _client_with_insert_spy()
     tracker = SequenceTracker()
     client.set_tracker(tracker)
-    await client._log_execution_to_db(
+    persisted = await client._log_execution_to_db(
         order_public_id="order-pub-1",
         wallet_public_id="",
         execution=_zero_size_execution(),
     )
+    assert persisted is True
     insert_execution.assert_not_called()
     assert tracker.next_sequence("executions") == 1
 
@@ -1447,11 +1450,12 @@ async def test_log_execution_to_db_handles_exception() -> None:
         last_qty=1.0,
     )
     with patch("snapper.infrastructure.exchanges.base.logger.error") as error_log:
-        await client._log_execution_to_db(
+        persisted = await client._log_execution_to_db(
             order_public_id="order-pub-4",
             wallet_public_id="",
             execution=execution,
         )
+    assert persisted is False
     mock_repo.insert_execution.assert_called_once()
     error_log.assert_called_once()
     assert "Database error" in error_log.call_args.args[0]
@@ -1488,11 +1492,12 @@ async def test_log_execution_to_db_swallows_scope_resolution_refusal() -> None:
         last_qty=1.0,
     )
     with patch("snapper.infrastructure.exchanges.base.logger.error") as error_log:
-        await client._log_execution_to_db(
+        persisted = await client._log_execution_to_db(
             order_public_id="order-pub-5",
             wallet_public_id="",
             execution=execution,
         )
+    assert persisted is False
     error_log.assert_called_once()
     assert "dangling_execution_order_lineage" in error_log.call_args.args[0]
 

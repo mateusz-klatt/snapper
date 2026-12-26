@@ -1,5 +1,6 @@
 """Tests for missing-orders-row recovery and checkpoint fill gating (#907)."""
 
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import Any
@@ -310,6 +311,11 @@ async def test_reconcile_tracked_orders_repairs_missing_row_and_backfills() -> N
     ex._ensure_order_row.assert_awaited_once_with(pending, "kraken", snapshot=snap)
     ex._backfill_missing_executions.assert_awaited_once_with(pending, "kraken")
 
+    ex._ensure_order_row = AsyncMock(return_value=False)
+    ex._backfill_missing_executions.reset_mock()
+    await ex._reconcile_tracked_orders("kraken", {"ex-1": snap})
+    ex._backfill_missing_executions.assert_not_awaited()
+
 
 @pytest.mark.asyncio
 async def test_recover_orders_missing_db_row_recovers_and_skips_tracked_or_adopted() -> None:
@@ -339,9 +345,14 @@ async def test_recover_orders_missing_db_row_recovers_and_skips_tracked_or_adopt
     ex.exchange_client.get_order = AsyncMock(return_value=None)
     ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=snap)
     ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
-        return_value=[_fill_event(exec_id="exec-r1")]
+        return_value=[_fill_event(exec_id="exec-r1", fill_size=1.0, cum_fill_size=1.0)]
     )
-    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex.repository.get_executions_for_order = AsyncMock(
+        side_effect=[
+            [],
+            [{"exec_id": "exec-zero", "size": 0.0}, {"exec_id": "exec-r1", "size": 1.0}],
+        ]
+    )
     ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=12)
 
     async def repair(_req: Any, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
@@ -627,3 +638,244 @@ async def test_book_fill_under_lock_stops_when_drain_clears_pending_order() -> N
     await ex._book_fill_under_lock(later, "ex-1", "cid-1", order, "kraken")
 
     ex._book_single_fill.assert_awaited_once_with(queued, "ex-1", order, "kraken")
+
+
+@pytest.mark.asyncio
+async def test_recover_one_missing_order_row_refuses_unaddressable_snapshot() -> None:
+    """Missing-row recovery refuses cross-symbol or invalid venue snapshots before writing.
+
+    Given: A missing-row command for BTC-USD whose venue lookup returns an ETH-USD snapshot.
+    When: _recover_one_missing_order_row runs.
+    Then: _ensure_order_row and _log_order_update_to_db are not called.
+    """
+    ex = _make_sweep_executor()
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-bad"), exchange_order_id="ex-bad")
+    wrong_symbol = replace(
+        _make_order_snapshot(
+            order_id="ex-bad",
+            client_order_id="cid-bad",
+            filled=1.0,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        ),
+        symbol="ETH-USD",
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=wrong_symbol)
+    ex._ensure_order_row = AsyncMock()
+
+    await ex._recover_one_missing_order_row(entry, "kraken")
+    ex._ensure_order_row.assert_not_awaited()
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recover_one_missing_order_row_adopts_when_durable_executions_do_not_cover_fill() -> (
+    None
+):
+    """Double-fault missing-row recovery adopts instead of marking CLOSED without fill rows.
+
+    Given: A terminal CLOSED venue snapshot with filled=1.0 whose initial orders write failed
+        and whose durable venue_events/executions do not yet cover snapshot.filled (or fail
+        to read, or omit filled_reported), plus a live OPEN snapshot case.
+    When: _recover_one_missing_order_row runs.
+    Then: The recreated orders row is never directly updated to CLOSED; instead, watermark
+        seeding and _adopt_found_order route the order through live tracking and fill-gap
+        reconciliation (or retry on the next cycle if watermark seeding defers).
+    """
+    ex = _make_sweep_executor()
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-uncovered"), exchange_order_id="ex-u")
+    closed_snap = _make_order_snapshot(
+        order_id="ex-u",
+        client_order_id="cid-uncovered",
+        filled=1.0,
+        status=ExchangeOrderStatusEnum.CLOSED,
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=closed_snap)
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex._adopt_found_order = AsyncMock(return_value=True)
+
+    async def repair(_req: object, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
+        """Assign durable IDs to the recreated open orders row."""
+        target.db_order_id = 21
+        target.order_public_id = "ord-pub-21"
+        return True
+
+    ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
+    ex._seed_adoption_watermarks = AsyncMock(return_value=False)
+
+    await ex._recover_one_missing_order_row(entry, "kraken")
+    assert "cid-uncovered" in ex._incomplete_missing_row_entries
+    assert "cid-uncovered" not in ex.pending_orders
+    ex._adopt_found_order.assert_not_awaited()
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+
+    ex._seed_adoption_watermarks = AsyncMock(return_value=True)
+    with patch.object(
+        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[])
+    ):
+        await ex._recover_orders_missing_db_row("kraken", set())
+
+    assert "cid-uncovered" not in ex._incomplete_missing_row_entries
+    assert "cid-uncovered" in ex.pending_orders
+    ex._adopt_found_order.assert_awaited_once()
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+
+    assert (
+        await ex._durable_executions_cover_snapshot(
+            "ord-pub-21",
+            replace(closed_snap, filled_reported=False),
+            "cid-uncovered",
+            "kraken",
+        )
+        is False
+    )
+    canceled_zero = _make_order_snapshot(
+        order_id="ex-c0",
+        client_order_id="cid-c0",
+        filled=0.0,
+        status=ExchangeOrderStatusEnum.CANCELED,
+    )
+    assert (
+        await ex._durable_executions_cover_snapshot("ord-pub-21", canceled_zero, "cid-c0", "kraken")
+        is True
+    )
+    ex.repository.get_executions_for_order = AsyncMock(side_effect=RuntimeError("exec read down"))
+    assert (
+        await ex._durable_executions_cover_snapshot(
+            "ord-pub-21", closed_snap, "cid-uncovered", "kraken"
+        )
+        is False
+    )
+
+
+@pytest.mark.asyncio
+async def test_backfill_and_finalize_failures_retry_until_completed_or_adopted() -> None:
+    """Swallowed execution-insert failures and status-update failures retry on later cycles.
+
+    Given: A missing-row command whose first execution insert returns False, whose second
+        cycle hits a transient status-update None return, whose third cycle succeeds, plus
+        a queued entry later adopted elsewhere.
+    When: _backfill_missing_executions and _recover_orders_missing_db_row run across cycles.
+    Then: Failed execution writes return False without terminalizing; queued incomplete
+        entries retry even when get_commands_missing_order_row returns empty; once status
+        persists or the cid enters adopted/pending_orders, the retry queue clears cleanly.
+    """
+    ex = _make_sweep_executor()
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-retry"), exchange_order_id="ex-rt")
+    snap = _make_order_snapshot(
+        order_id="ex-rt",
+        client_order_id="cid-retry",
+        filled=0.25,
+        status=ExchangeOrderStatusEnum.CLOSED,
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=snap)
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
+        return_value=[_fill_event(exec_id="exec-rt1", fill_size=0.25, cum_fill_size=0.25)]
+    )
+    ex.repository.get_executions_for_order = AsyncMock(
+        return_value=[{"exec_id": "exec-rt1", "size": 0.25}]
+    )
+
+    async def repair(_req: object, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
+        """Bind durable order IDs for retry cycles."""
+        target.db_order_id = 31
+        target.order_public_id = "ord-pub-31"
+        return True
+
+    ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=False)
+
+    with patch.object(
+        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[entry])
+    ):
+        await ex._recover_orders_missing_db_row("kraken", set())
+
+    assert "cid-retry" in ex._incomplete_missing_row_entries
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
+    ex.repository.get_executions_for_order = AsyncMock(
+        side_effect=[[], [{"exec_id": "exec-rt1", "size": 0.25}]]
+    )
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=None)
+    with patch.object(
+        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[])
+    ):
+        await ex._recover_orders_missing_db_row("kraken", set())
+
+    assert "cid-retry" in ex._incomplete_missing_row_entries
+
+    ex.repository.get_executions_for_order = AsyncMock(
+        return_value=[{"exec_id": "exec-rt1", "size": 0.25}]
+    )
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=32)
+    with patch.object(
+        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[])
+    ):
+        await ex._recover_orders_missing_db_row("kraken", set())
+
+    assert "cid-retry" not in ex._incomplete_missing_row_entries
+
+    stale_entry = MissingOrderCommand(
+        command=_make_cmd_row("cid-adopted-later"), exchange_order_id="ex-al"
+    )
+    ex._incomplete_missing_row_entries["cid-adopted-later"] = stale_entry
+    with patch.object(
+        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[])
+    ):
+        await ex._recover_orders_missing_db_row("kraken", {"cid-adopted-later"})
+    assert "cid-adopted-later" not in ex._incomplete_missing_row_entries
+
+
+@pytest.mark.asyncio
+async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() -> None:
+    """Tracked orders and correlated fills hold OPEN status while execution backfill is pending.
+
+    Given: A pending order whose durable execution insert returns False during
+        _persist_correlated_fill, followed by a tracked reconciliation pass.
+    When: _persist_correlated_fill and _reconcile_tracked_orders run.
+    Then: Failed execution persistence sets execution_backfill_pending=True and keeps the
+        orders row OPEN (returning False so tracking continues), and the next tracked
+        reconciliation pass retries _backfill_missing_executions and clears the flag.
+    """
+    ex = _make_sweep_executor()
+    order = make_order(client_order_id="cid-bf", instrument="BTC-USD", quantity=1.0)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="ex-bf",
+        db_order_id=41,
+        order_public_id="ord-pub-41",
+    )
+    ex.pending_orders["cid-bf"] = pending
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=False)
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=42)
+
+    terminal = await ex._persist_correlated_fill(
+        _execution_update(exec_id="exec-bf1", last_qty=1.0, cum_qty=1.0),
+        _fill_data(trade_id="exec-bf1", last_size=1.0, size=1.0),
+        "cid-bf",
+        "wallet-1",
+    )
+    assert terminal is False
+    assert pending.execution_backfill_pending is True
+    assert ex.exchange_client._log_order_update_to_db.await_args_list[0].kwargs["status"] == (
+        ExchangeOrderStatusEnum.OPEN
+    )
+
+    ex._backfill_missing_executions = AsyncMock(return_value=True)
+    snap = _make_order_snapshot(order_id="ex-bf", filled=1.0, status=ExchangeOrderStatusEnum.OPEN)
+    await ex._reconcile_tracked_orders("kraken", {"ex-bf": snap})
+    ex._backfill_missing_executions.assert_awaited_once_with(pending, "kraken")
+    assert pending.execution_backfill_pending is False
+
+    pending.execution_backfill_pending = True
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
+    terminal_after = await ex._persist_correlated_fill(
+        _execution_update(exec_id="exec-bf2", last_qty=1.0, cum_qty=1.0),
+        _fill_data(trade_id="exec-bf2", last_size=1.0, size=1.0),
+        "cid-bf",
+        "wallet-1",
+    )
+    assert terminal_after is True
+    assert pending.execution_backfill_pending is False

@@ -1089,6 +1089,10 @@ class PendingOrderState:
         accept_event_pending: True when the order was accepted by the
             venue but the durable order_accepted venue event failed to
             persist; the recon loop retries the write until it sticks.
+        execution_backfill_pending: True when ``_ensure_order_row`` repaired
+            missing ``orders`` IDs while ``_backfill_missing_executions``
+            could not persist every prior durable fill; retried before the
+            ``orders`` row can close.
         last_recorded_fee: DURABLE fee watermark PER CURRENCY: the fee
             attributed into venue_events rows so far, keyed by fee
             asset (scalar watermarks would subtract USD-equivalent
@@ -1214,6 +1218,7 @@ class PendingOrderState:
     unknown_published: bool = field(default=False)
     adoption_refused: bool = field(default=False)
     accept_event_pending: bool = field(default=False)
+    execution_backfill_pending: bool = field(default=False)
     breaker_open_pending: bool = field(default=False)
     interlock_blocked_pending: bool = field(default=False)
     interlock_blocked_reason: str = field(default=_INTERLOCK_REASON_MODE_UNAVAILABLE)
@@ -9339,11 +9344,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_oid = pending.exchange_order_id
             if not exchange_oid or pending.awaiting_terminal_review():
                 continue
-            if pending.db_order_id is None:
+            if pending.db_order_id is None or pending.execution_backfill_pending:
                 if await self._ensure_order_row(
                     pending, exchange_name, snapshot=exchange_by_id.get(exchange_oid)
                 ):
-                    await self._backfill_missing_executions(pending, exchange_name)
+                    pending.execution_backfill_pending = (
+                        not await self._backfill_missing_executions(pending, exchange_name)
+                    )
 
             if exchange_oid not in exchange_by_id:
                 if await self._reconcile_disappeared_order(exchange_name, exchange_oid, pending):
@@ -13297,6 +13304,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         existing_ids = {str(row["exec_id"]) for row in existing if row.get("exec_id")} | set(
             exclude_exec_ids
         )
+        all_persisted = True
         for event in TradeService.dedup_fill_events(raw_events):
             exec_id = event.get("exec_id")
             if skip_idless and not exec_id:
@@ -13308,7 +13316,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             if update is None:
                 continue
-            await self.exchange_client._log_execution_to_db(
+            persisted = await self.exchange_client._log_execution_to_db(
                 order_public_id=pending.order_public_id,
                 execution=update,
                 wallet_public_id=self.wallet_public_id,
@@ -13319,9 +13327,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 fee_asset=event["fee_asset"],
                 status=event["status"],
             )
+            if not persisted:
+                all_persisted = False
+                continue
             if exec_id:
                 existing_ids.add(exec_id)
-        return True
+        return all_persisted
+
+    @cached_property
+    def _incomplete_missing_row_entries(self) -> dict[str, MissingOrderCommand]:
+        """Missing-row commands whose recreated ``orders`` row still awaits backfill or close."""
+        return {}
 
     async def _recover_orders_missing_db_row(
         self, exchange_name: OrderExchange, adopted: set[str]
@@ -13339,9 +13355,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as exc:
             logger.warning(f"[{exchange_name}] Recon: missing-order-row query failed: {exc}")
             return
+        queued = dict(self._incomplete_missing_row_entries)
         for entry in missing:
-            cid = entry.command["client_order_id"]
+            queued[entry.command["client_order_id"]] = entry
+        for cid, entry in queued.items():
             if cid in self.pending_orders or cid in adopted:
+                self._incomplete_missing_row_entries.pop(cid, None)
                 continue
             await self._recover_one_missing_order_row(entry, exchange_name)
 
@@ -13372,10 +13391,84 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return None
 
+    async def _durable_executions_cover_snapshot(
+        self,
+        order_public_id: str,
+        snapshot: ExchangeOrderSnapshot,
+        cid: str,
+        exchange_name: OrderExchange,
+    ) -> bool:
+        """Return whether durable ``executions`` rows cover ``snapshot.filled``."""
+        if not getattr(snapshot, "filled_reported", True):
+            return False
+        if not is_positive_finite(snapshot.filled):
+            return True
+        assert isinstance(self.repository, SQLAlchemyRepository)
+        try:
+            execs = await self.repository.get_executions_for_order(
+                order_public_id, datetime.now(UTC), clock_free=True
+            )
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange_name}] Recon: executions coverage check failed for {cid}: {exc}"
+            )
+            return False
+        persisted_qty = math.fsum(
+            float(row["size"]) for row in execs if is_positive_finite(row.get("size"))
+        )
+        return covers_fill_quantity(persisted_qty, float(snapshot.filled))
+
+    async def _adopt_uncovered_missing_order_row(
+        self,
+        entry: MissingOrderCommand,
+        pending: PendingOrderState,
+        snapshot: ExchangeOrderSnapshot,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Route a recreated ``orders`` row with live state or uncovered fills into tracking."""
+        cid = pending.request.client_order_id
+        if not await self._seed_adoption_watermarks(pending, cid, exchange_order_id=snapshot.id):
+            self._incomplete_missing_row_entries[cid] = entry
+            return
+        self._incomplete_missing_row_entries.pop(cid, None)
+        self.pending_orders[cid] = pending
+        logger.warning(
+            f"[{exchange_name}] Recon: recreated orders row for {cid} "
+            f"(venue_id={snapshot.id}, status={snapshot.status}, filled={snapshot.filled}) "
+            "requires live tracking or fill-gap reconciliation; adopting"
+        )
+        await self._adopt_found_order(pending.request, pending, snapshot)
+
+    async def _finalize_recovered_missing_order_row(
+        self,
+        entry: MissingOrderCommand,
+        pending: PendingOrderState,
+        snapshot: ExchangeOrderSnapshot,
+        exchange_name: OrderExchange,
+    ) -> None:
+        """Project terminal status onto a recreated ``orders`` row whose fills are covered."""
+        assert pending.db_order_id is not None
+        cid = pending.request.client_order_id
+        status = _order_row_status_from_snapshot(snapshot)
+        updated_id = await self._require_exchange_client()._log_order_update_to_db(
+            db_order_id=pending.db_order_id,
+            status=status,
+            filled_size=snapshot.filled,
+            average_price=snapshot.average_price,
+        )
+        if updated_id is None:
+            self._incomplete_missing_row_entries[cid] = entry
+            return
+        self._incomplete_missing_row_entries.pop(cid, None)
+        logger.warning(
+            f"[{exchange_name}] Recon: recovered missing orders row for {cid} "
+            f"(venue_id={snapshot.id}, status={status}, filled={snapshot.filled})"
+        )
+
     async def _recover_one_missing_order_row(
         self, entry: MissingOrderCommand, exchange_name: OrderExchange
     ) -> None:
-        """Recreate one missing ``orders`` row and backfill its durable executions."""
+        """Recreate one missing ``orders`` row and backfill or reconcile its fills."""
         cid = entry.command["client_order_id"]
         order = self._reconstruct_dispatched_order(entry.command, cid, exchange_name)
         if order is None:
@@ -13383,29 +13476,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         snapshot = await self._fetch_missing_order_snapshot(entry, cid, exchange_name)
         if snapshot is None:
             return
+        if not self._can_address_snapshot(snapshot, cid, instrument=order.instrument):
+            return
         pending = PendingOrderState(request=order, exchange_order_id=snapshot.id)
         if not await self._ensure_order_row(pending, exchange_name, snapshot=snapshot):
             return
         backfilled = await self._backfill_missing_executions(pending, exchange_name)
-        if not backfilled and snapshot.filled > 0:
+        if not backfilled:
+            self._incomplete_missing_row_entries[cid] = entry
             logger.warning(
-                f"[{exchange_name}] Recon: skipped fill/terminal update for {cid} "
+                f"[{exchange_name}] Recon: deferred status projection for {cid} "
                 f"(venue_id={snapshot.id}, filled={snapshot.filled}) because execution "
-                "backfill failed; leaving row open until executions can be written"
+                "backfill failed; queued recreated open row for retry"
             )
             return
-        assert pending.db_order_id is not None
-        status = _order_row_status_from_snapshot(snapshot)
-        await self._require_exchange_client()._log_order_update_to_db(
-            db_order_id=pending.db_order_id,
-            status=status,
-            filled_size=snapshot.filled,
-            average_price=snapshot.average_price,
+        assert pending.order_public_id is not None
+        covered = await self._durable_executions_cover_snapshot(
+            pending.order_public_id, snapshot, cid, exchange_name
         )
-        logger.warning(
-            f"[{exchange_name}] Recon: recovered missing orders row for {cid} "
-            f"(venue_id={snapshot.id}, status={status}, filled={snapshot.filled})"
-        )
+        if _classify_recovery_snapshot(snapshot) != "terminal" or not covered:
+            await self._adopt_uncovered_missing_order_row(entry, pending, snapshot, exchange_name)
+            return
+        await self._finalize_recovered_missing_order_row(entry, pending, snapshot, exchange_name)
 
     async def _persist_correlated_fill(
         self,
@@ -13440,18 +13532,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if pending is None or self.exchange_client is None:
             return fill.status == FillStatusEnum.FILLED
         has_sql_repo = isinstance(self.repository, SQLAlchemyRepository)
-        if has_sql_repo and pending.db_order_id is None:
+        if has_sql_repo and (pending.db_order_id is None or pending.execution_backfill_pending):
             exchange_name = self._get_exchange_name()
             if await self._ensure_order_row(pending, exchange_name):
                 exclude = frozenset({execution.exec_id}) if execution.exec_id else frozenset()
-                await self._backfill_missing_executions(
+                pending.execution_backfill_pending = not await self._backfill_missing_executions(
                     pending,
                     exchange_name,
                     exclude_exec_ids=exclude,
                     skip_idless=execution.exec_id is None,
                 )
         if pending.order_public_id is not None:
-            await self.exchange_client._log_execution_to_db(
+            logged_current = await self.exchange_client._log_execution_to_db(
                 order_public_id=pending.order_public_id,
                 execution=execution,
                 wallet_public_id=wallet_public_id,
@@ -13462,13 +13554,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 fee_asset=fill.fee_asset,
                 status=fill.status,
             )
+            if has_sql_repo and not logged_current:
+                pending.execution_backfill_pending = True
         if pending.db_order_id is None:
             return False if has_sql_repo else fill.status == FillStatusEnum.FILLED
         expected_qty = abs(float(pending.request.quantity))
         persisted_cum = await self._resolve_persisted_cumulative(
             execution, fill, client_order_id, pending
         )
-        order_terminal = self._fill_terminalizes_order(fill, execution, persisted_cum, expected_qty)
+        order_terminal = not pending.execution_backfill_pending and self._fill_terminalizes_order(
+            fill, execution, persisted_cum, expected_qty
+        )
         db_status = (
             ExchangeOrderStatusEnum.CLOSED if order_terminal else ExchangeOrderStatusEnum.OPEN
         )

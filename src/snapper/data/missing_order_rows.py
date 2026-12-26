@@ -116,7 +116,8 @@ async def get_commands_missing_order_row(
     Targets create/submit commands in ``_MISSING_ORDER_COMMAND_STATUSES`` whose
     ``exchange_order_id`` is populated or whose lifetime has resolving venue
     evidence (``order_accepted`` or ``fill_observed``), yet no matching active
-    ``orders`` row exists in the same wallet, exchange, mode and market.
+    ``orders`` row exists (or a recreated ``open`` ``orders`` row still lags an
+    already ``FILLED`` command) in the same wallet, exchange, mode and market.
 
     Args:
         repo: SQLAlchemy repository backed by the trading database.
@@ -157,6 +158,10 @@ async def get_commands_missing_order_row(
             _scope_identity(Order.wallet_public_id.expression, dialect)
             == _scope_identity(TradeCommand.wallet_public_id.expression, dialect),
             instrument_matches,
+            or_(
+                TradeCommand.status != TradeCommandStatusEnum.FILLED,
+                Order.status != "open",
+            ),
         )
         .exists()
     )
