@@ -1267,9 +1267,9 @@ def _zod_string_type(prop: dict[str, Any]) -> str:
     min_length = prop.get("minLength")
     max_length = prop.get("maxLength")
     if min_length is not None:
-        result += f".min({min_length})"
+        result += f".refine(hasAtLeastUnicodeCodePoints({min_length}))"
     if max_length is not None:
-        result += f".max({max_length})"
+        result += f".refine(hasAtMostUnicodeCodePoints({max_length}))"
     return result
 
 
@@ -2080,6 +2080,30 @@ def _shared_zod_header() -> list[str]:
     ]
 
 
+def _with_unicode_length_import(lines: list[str], zod_import: str) -> list[str]:
+    """Insert a ``./unicodeLength`` import after ``zod_import`` when referenced.
+
+    Args:
+        lines: Rendered TypeScript source lines for one generated Zod module.
+        zod_import: Exact Zod import line after which the helper import belongs.
+
+    Returns:
+        Source lines with only the referenced unicode-length helpers imported,
+        or unchanged when no string-length refinement is present.
+    """
+    body = "\n".join(lines)
+    helpers = [
+        name
+        for name in ("hasAtLeastUnicodeCodePoints", "hasAtMostUnicodeCodePoints")
+        if f"{name}(" in body
+    ]
+    if not helpers:
+        return lines
+    import_line = f"import {{ {', '.join(helpers)} }} from './unicodeLength'"
+    insert_at = lines.index(zod_import) + 1
+    return [*lines[:insert_at], import_line, *lines[insert_at:]]
+
+
 def _render_factored_shared_module(schemas: dict[str, Any], names: list[str]) -> str:
     """Render shared components, declaring repeated field runs once.
 
@@ -2115,7 +2139,7 @@ def _render_factored_shared_module(schemas: dict[str, Any], names: list[str]) ->
         else:
             lines.append(generate_zod_schema_definition(name, schemas[name], schemas))
         lines.append("")
-    return "\n".join(lines)
+    return "\n".join(_with_unicode_length_import(lines, "import { z } from 'zod/v4'"))
 
 
 def _render_shared_zod_module(
@@ -2144,7 +2168,7 @@ def _render_shared_zod_module(
             generate_zod_schema_definition(name, _canonical_zod_object(schemas[name]), schemas)
         )
         lines.append("")
-    return "\n".join(lines)
+    return "\n".join(_with_unicode_length_import(lines, "import { z } from 'zod/v4'"))
 
 
 def _write_shared_zod_module(project_root: Path, schemas: dict[str, Any]) -> list[str]:
@@ -2438,6 +2462,7 @@ def generate_zod_ws(project_root: Path) -> None:
         *_shared_alias_lines(shared_names, cast_to_components=False),
         *_local_ws_schema_lines(sorted_names, definitions, frozenset(shared_names), shared_fields),
     ]
+    lines = _with_unicode_length_import(lines, "import { z } from 'zod/v4'")
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_text("\n".join(lines))
     print(f"Generated {output_file}")
@@ -2492,6 +2517,7 @@ def generate_zod_api(project_root: Path) -> None:
     ]
     for name in sorted_names:
         lines.append(f"export type {name} = Components['schemas']['{name}']")
+    lines = _with_unicode_length_import(lines, "import { z } from 'zod'")
     content = "\n".join(lines) + "\n"
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content)
