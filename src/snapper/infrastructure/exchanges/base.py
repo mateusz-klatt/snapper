@@ -64,6 +64,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
+from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.contracts import to_fill_status
@@ -1144,6 +1145,26 @@ class ExchangeClientBase(ABC):
         await asyncio.sleep(0)
         return None
 
+    supports_native_order_fills: bool = False
+    """Whether :meth:`get_native_order_fills` has an authoritative per-fill venue source."""
+
+    async def get_native_order_fills(
+        self, order_id: str, symbol: str | None = None
+    ) -> list[VenueOrderFill] | None:
+        """Return validated per-fill execution records with native IDs and per-asset fees.
+
+        Args:
+            order_id: Exchange order ID whose fills should be returned.
+            symbol: Optional native instrument symbol of the order.
+
+        Returns:
+            Chronologically ordered per-fill records, or ``None`` when
+            unsupported or not yet completely visible on the venue.
+        """
+        _ = (order_id, symbol)
+        await asyncio.sleep(0)
+        return None
+
     async def read_native_balance_observation(self) -> NativeBalanceObservation:
         """Return a single native read and its independently proven public route.
 
@@ -1572,7 +1593,7 @@ class ExchangeClientBase(ABC):
         fee: float | None = None,
         fee_asset: str | None = None,
         status: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Persist an execution (fill) to the database.
 
         When resolved values are provided (from _build_execution_data),
@@ -1622,9 +1643,13 @@ class ExchangeClientBase(ABC):
             fee: Resolved fee amount. Falls back to fee_usd_equiv.
             fee_asset: Resolved fee currency. Falls back to "USD".
             status: Resolved fill status. Falls back to to_fill_status().
+
+        Returns:
+            True when the execution row persisted or was skipped as an empty
+            acknowledgement; False when persistence is unconfigured or failed.
         """
         if self.repository is None or self._tracker is None:
-            return
+            return False
         resolved_size = _resolved_execution_number(
             delta_size,
             execution.last_qty,
@@ -1641,7 +1666,7 @@ class ExchangeClientBase(ABC):
                 f"Skipped the execution row for order {order_public_id}: an empty "
                 "acknowledgement carries no fill size, no fee and no venue fill identity"
             )
-            return
+            return True
         resolved_fee_asset = fee_asset if fee_asset is not None else "USD"
         resolved_status = status if status is not None else to_fill_status(execution)
         liq_map = {"m": "maker", "t": "taker"}
@@ -1683,11 +1708,14 @@ class ExchangeClientBase(ABC):
                 counter_amount_decimal=counter_amount_decimal,
                 numeric_provenance=numeric_provenance,
             )
+            return True
         except ExecutionScopeResolutionError as e:
             logger.error(
                 f"Refused to persist execution for order {order_public_id}: "
                 f"scope resolution failed with reason '{e}' — fill remains "
                 "published but unpersisted"
             )
+            return False
         except SQLAlchemyError as e:
             logger.error(f"Failed to log execution to database: {e}")
+            return False

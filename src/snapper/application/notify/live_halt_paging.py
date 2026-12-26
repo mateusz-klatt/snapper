@@ -49,6 +49,8 @@ _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 """Use the order's lifetime for evidence that can reappear after any latch."""
+_ALERT_BODY_MAX_CHARS: Final[int] = 500
+"""Match ``alert_events.body`` (``String(500)``), stricter than ``AlertEventData`` (512)."""
 
 type AlertRowEmitter = Callable[[AlertEventInsertRow, datetime], Awaitable[None]]
 
@@ -160,7 +162,7 @@ def build_revoked_kept_order_alert_row(
         priority="high",
         is_safety_critical=True,
         title="Kept live halt order cancelled",
-        body=(
+        body=_cap_alert_body(
             f"Previously kept reducing order {order.instrument} {order.order_type}{modifier} "
             f"({order_id}) was cancelled during the live halt ({order.reason})."
         ),
@@ -209,7 +211,7 @@ def build_contradicted_order_alert_row(
         priority="high",
         is_safety_critical=True,
         title="Live wallet exits held back",
-        body=(
+        body=_cap_alert_body(
             f"{report} It keeps its full claim, and exits "
             "of its asset larger than the rest wait until the record is reconciled."
         ),
@@ -258,43 +260,116 @@ def _protection_payload(
     return payload
 
 
+def _cap_alert_body(body: str, limit: int = _ALERT_BODY_MAX_CHARS) -> str:
+    """Truncate alert body text to fit ``alert_events.body`` and ``AlertEventData``."""
+    if len(body) <= limit:
+        return body
+    return f"{body[: limit - 1].rstrip()}…"
+
+
+def _format_capped_items(items: tuple[str, ...], limit: int) -> str:
+    """Join non-empty ``items`` within ``limit`` chars, appending a remainder count."""
+    kept: list[str] = []
+    used = 0
+    for idx, item in enumerate(items):
+        remaining = len(items) - idx - 1
+        suffix = f" (+{remaining} more)" if remaining else ""
+        added = (2 if kept else 0) + len(item)
+        if used + added + len(suffix) > limit:
+            prefix = f"{', '.join(kept)} " if kept else ""
+            return f"{prefix}(+{len(items) - idx} more)"
+        kept.append(item)
+        used += added
+    return ", ".join(kept)
+
+
+def _orders_clause(orders: str, state: str, *, has_orders: bool) -> str:
+    """Format the cancelled-orders clause for one protection update body."""
+    if not has_orders:
+        clause = "none confirmed" if state == "known" else state
+    elif state != "known":
+        clause = f"{orders} (other outcomes {state})"
+    else:
+        clause = orders
+    if state != "known":
+        clause += ". Venue inventory or final cancel outcomes remain unknown"
+    return clause
+
+
+def _render_protection_summary(
+    orders_clause: str,
+    positions: str,
+    kept: str | None,
+) -> str:
+    """Format the live halt protection summary string from pre-rendered sections."""
+    summary = f"Cancelled protective orders: {orders_clause}. Open positions: {positions}."
+    if kept is not None:
+        summary += f" Kept reducing orders: {kept}."
+    return summary
+
+
 def _protection_body(
     protection: HaltProtection,
     *,
     kept_orders: tuple[HaltKeptOrder, ...] | None = None,
 ) -> str:
     """Summarize confirmed cancels, kept reducing orders and projected positions."""
-    orders = ", ".join(
+    order_items = tuple(
         f"{order.instrument} {order.order_type}"
         f"{' reduce-only' if order.reduce_only else ''}"
         f" ({order.client_order_id or order.exchange_order_id})"
         for order in protection.cancelled_protective_orders or ()
     )
-    if not orders:
-        orders = (
-            "none confirmed"
-            if protection.protective_cancels_state == "known"
-            else protection.protective_cancels_state
-        )
-    elif protection.protective_cancels_state != "known":
-        orders += f" (other outcomes {protection.protective_cancels_state})"
-    if protection.protective_cancels_state != "known":
-        orders += ". Venue inventory or final cancel outcomes remain unknown"
-    positions = ", ".join(
+    position_items = tuple(
         f"{position.instrument} {position.side} {position.quantity:g}"
         for position in protection.open_positions or ()
     )
-    empty = "unknown" if protection.open_positions is None else "none"
-    summary = f"Cancelled protective orders: {orders}. Open positions: {positions or empty}."
-    if kept_orders:
-        kept = ", ".join(
-            f"{order.instrument} {order.side} {order.quantity:g} {order.order_type}"
-            f"{' reduce-only' if order.reduce_only else ''}"
-            f" ({order.client_order_id or order.exchange_order_id})"
-            for order in kept_orders
+    kept_items = tuple(
+        f"{order.instrument} {order.side} {order.quantity:g} {order.order_type}"
+        f"{' reduce-only' if order.reduce_only else ''}"
+        f" ({order.client_order_id or order.exchange_order_id})"
+        for order in kept_orders or ()
+    )
+    state = protection.protective_cancels_state
+    has_orders = bool(order_items)
+    empty_positions = "unknown" if protection.open_positions is None else "none"
+    kept_full = ", ".join(kept_items) if kept_items else None
+    full = _render_protection_summary(
+        _orders_clause(", ".join(order_items), state, has_orders=has_orders),
+        ", ".join(position_items) or empty_positions,
+        kept_full,
+    )
+    if len(full) <= _ALERT_BODY_MAX_CHARS:
+        return full
+    fixed = _render_protection_summary(
+        _orders_clause("", state, has_orders=has_orders),
+        "" if position_items else empty_positions,
+        "" if kept_items else None,
+    )
+    sections = [
+        (name, items)
+        for name, items in (
+            ("orders", order_items),
+            ("positions", position_items),
+            ("kept", kept_items),
         )
-        summary += f" Kept reducing orders: {kept}."
-    return summary
+        if items
+    ]
+    sections.sort(key=lambda pair: len(", ".join(pair[1])))
+    remaining = max(0, _ALERT_BODY_MAX_CHARS - len(fixed))
+    rendered: dict[str, str] = {}
+    for idx, (name, items) in enumerate(sections):
+        share = remaining // (len(sections) - idx)
+        text = _format_capped_items(items, share)
+        rendered[name] = text
+        remaining = max(0, remaining - len(text))
+    return _cap_alert_body(
+        _render_protection_summary(
+            _orders_clause(rendered.get("orders", ""), state, has_orders=has_orders),
+            rendered.get("positions", empty_positions),
+            rendered.get("kept"),
+        )
+    )
 
 
 def _protected_wallets(

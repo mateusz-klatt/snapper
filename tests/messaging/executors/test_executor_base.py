@@ -8687,6 +8687,82 @@ class TestAmbiguousVerification:
         assert ex.client_by_exchange == {}
 
     @pytest.mark.asyncio
+    async def test_transport_ambiguous_errors_omit_tunnel_details_from_durable_events(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep internal proxy/tunnel hosts and URLs out of order_rejected and order_submit_unknown.
+
+        Given: Transport failures (``venue_answered=False``) with and without
+            ``__cause__`` containing internal hostnames, IPs, ports, and URLs,
+            plus a synchronous venue refusal (``venue_answered=True``) carrying
+            both a refusal code and an embedded URL.
+        When: ``_ambiguous_rejection_reason`` and ``_handle_ambiguous_submit``
+            build durable venue event error strings.
+        Then: Transport failures record only the error class name without host,
+            IP, port, or URL details, while synchronous venue refusals keep the
+            refusal text with any embedded URL redacted.
+        """
+        caused = AmbiguousOrderSubmitError(
+            client_order_id="c-net",
+            instrument="BTC-EUR",
+            message=(
+                "Kraken Spot create_order network failure: "
+                "POST https://tunnel-internal.local:8443/0/private/AddOrder"
+            ),
+            venue_answered=False,
+        )
+        caused.__cause__ = ccxt.NetworkError(
+            "cannot reach https://tunnel-internal.local:8443/0/private/AddOrder"
+        )
+        uncaused = AmbiguousOrderSubmitError(
+            client_order_id="c-bare",
+            instrument="BTC-EUR",
+            message="connection reset at 10.20.30.40:9443",
+            venue_answered=False,
+        )
+        answered = AmbiguousOrderSubmitError(
+            client_order_id="c-ans",
+            instrument="BTC-EUR",
+            message=(
+                "EOrder:Insufficient margin via https://proxy.internal:8443/0/private/AddOrder"
+            ),
+            venue_answered=True,
+        )
+
+        assert (
+            ExchangeExecutorService._ambiguous_rejection_reason(caused)
+            == "ambiguous submit; venue verified order absent; originating failure: NetworkError"
+        )
+        assert (
+            ExchangeExecutorService._ambiguous_rejection_reason(uncaused)
+            == "ambiguous submit; venue verified order absent; "
+            "originating failure: AmbiguousOrderSubmitError"
+        )
+        answered_reason = ExchangeExecutorService._ambiguous_rejection_reason(answered)
+        assert "EOrder:Insufficient margin" in answered_reason
+        assert "[redacted-url]" in answered_reason
+        assert "proxy.internal" not in answered_reason
+        assert ExchangeExecutorService._ambiguous_rejection_reason(None) == (
+            "ambiguous submit; venue verified order absent"
+        )
+
+        ex = self._executor(monkeypatch)
+        ex.exchange_client.find_order_by_client_id = AsyncMock(
+            side_effect=ccxt.NetworkError("venue unreachable")
+        )
+        order = make_order(
+            client_order_id="c-net",
+            wallet_public_id=_INTENT_WALLET,
+            exchange="kraken",
+            mode="live",
+        )
+        await ex._handle_ambiguous_submit(order, caused)
+        unknown_event = ex._record_venue_event.await_args_list[-1].args[0]
+        assert unknown_event["event_type"] == "order_submit_unknown"
+        assert unknown_event["error"] == "NetworkError"
+        assert "tunnel-internal.local" not in unknown_event["error"]
+
+    @pytest.mark.asyncio
     async def test_single_not_found_after_error_does_not_reject(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

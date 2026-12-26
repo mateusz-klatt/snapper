@@ -754,6 +754,53 @@ class TestHeartbeatConsultLiveEntry:
         assert harness.consult.await_count == consults
 
     @pytest.mark.asyncio
+    async def test_late_bar_alerts_once_per_episode_until_on_time_bar_or_reset(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Emit one late-candle skip alert per contiguous late episode, resetting on fresh bars.
+
+        Given: An empty wallet receiving two consecutive late bars, then an on-time bar,
+            then another late bar, then a reset and one more late bar,
+        When: HeartbeatConsultLive.on_candle processes each completed window,
+        Then: Alerts fire on late bar #1, late bar #4 (new episode after on-time bar #3),
+            and late bar #5 (after reset), while duplicate late bar #2 stays quiet.
+        """
+        harness = _Harness(monkeypatch)
+        publish_skip = AsyncMock()
+        monkeypatch.setattr(harness.strategy, "_publish_late_candle_skip", publish_skip)
+        check_late = True
+
+        def _fake_age(_candle_obj: object, _arrived: object) -> tuple[bool, timedelta | None]:
+            return (True, timedelta(seconds=600)) if check_late else (False, timedelta(seconds=10))
+
+        monkeypatch.setattr(harness.strategy, "_check_entry_candle_age", _fake_age)
+        base = _OPEN_AT
+        late_1 = _candle(0).model_copy(update={"open_at": base - timedelta(minutes=10)})
+        late_2 = _candle(1).model_copy(update={"open_at": base - timedelta(minutes=9)})
+        fresh_3 = _candle(2).model_copy(update={"open_at": base})
+        late_4 = _candle(3).model_copy(update={"open_at": base + timedelta(minutes=10)})
+
+        assert await harness.strategy.on_candle(_INSTRUMENT, late_1) is None
+        assert await harness.strategy.on_candle(_INSTRUMENT, late_2) is None
+        assert publish_skip.await_count == 1
+
+        check_late = False
+        assert await harness.strategy.on_candle(_INSTRUMENT, fresh_3) is None
+        await _drain_round(harness.strategy)
+        assert harness.consult.await_count == 1
+        assert harness.strategy._late_entry_alerted is False
+
+        check_late = True
+        assert await harness.strategy.on_candle(_INSTRUMENT, late_4) is None
+        assert publish_skip.await_count == 2
+
+        await harness.strategy.reset()
+        assert harness.strategy._late_entry_alerted is False
+        monkeypatch.setattr(harness.strategy, "_window_open_at", None)
+        assert await harness.strategy.on_candle(_INSTRUMENT, late_4) is None
+        assert publish_skip.await_count == 3
+
+    @pytest.mark.asyncio
     async def test_late_bar_never_delays_an_exit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify the age limit applies to entries only.
 

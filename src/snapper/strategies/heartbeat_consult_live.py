@@ -350,6 +350,7 @@ class HeartbeatConsultLive(HeartbeatConsult):
         )
         self.consult_signal_strength = float(lot)
         self._window_open_at: datetime | None = None
+        self._late_entry_alerted: bool = False
         self._entry: TrackedEntry | None = None
         self._degraded: Degradation | None = None
         self._wallet_lock = asyncio.Lock()
@@ -449,13 +450,16 @@ class HeartbeatConsultLive(HeartbeatConsult):
             return None
         late, age = self._check_entry_candle_age(candle, arrived_at)
         if late:
-            await self._publish_late_candle_skip(
-                candle,
-                age,
-                (self.outputs[0],),
-                max_age=ENTRY_BAR_MAX_AGE,
-            )
+            if not self._late_entry_alerted:
+                self._late_entry_alerted = True
+                await self._publish_late_candle_skip(
+                    candle,
+                    age,
+                    (self.outputs[0],),
+                    max_age=ENTRY_BAR_MAX_AGE,
+                )
             return None
+        self._late_entry_alerted = False
         return await super().on_candle(instrument, candle)
 
     def _check_entry_candle_age(
@@ -903,4 +907,5 @@ class HeartbeatConsultLive(HeartbeatConsult):
         async with self._wallet_lock:
             self._entry = None
             self._window_open_at = None
+            self._late_entry_alerted = False
             self._degraded = None

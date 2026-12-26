@@ -576,6 +576,62 @@ async def test_dispatched_contradicting_row_refusal_reports_unknown_once() -> No
     )
 
 
+async def test_refused_ghost_and_dispatched_conflict_alert_after_generic_unknown() -> None:
+    """Emit ROW_CONFLICT once even after a generic dispatched UNKNOWN for the same cid.
+
+    Given: Two orders that already published a generic dispatched ``UNKNOWN``
+        (present in ``_dispatched_unknown_published``), where the first is
+        refused repeatedly by ``_adopt_ghost_orders`` and the second hits
+        ``pending.adoption_refused`` in ``_adopt_dispatched_snapshot``.
+    When: Reconciliation processes each order across consecutive cycles.
+    Then: Neither path is suppressed by ``_dispatched_unknown_published``; each
+        publishes ``ORDER_STATUS_REASON_ROW_CONFLICT`` exactly once.
+    """
+    ghost_exec = _make_sweep_executor()
+    ghost_cmd = _make_cmd_row()
+    ghost_cid = ghost_cmd["client_order_id"]
+    ghost_exec._dispatched_unknown_published.add(ghost_cid)
+    ghost_exec.repository.get_active_create_command_by_client_order_id = AsyncMock(
+        return_value=ghost_cmd
+    )
+    ghost_exec.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(5, "ord-pub-g", "ex-other", 0.0, "open", None)
+    )
+    ghost_exec._publish_order_status = AsyncMock(return_value=True)
+    snap = _make_order_snapshot()
+
+    counts = []
+    for _ in range(3):
+        await ghost_exec._adopt_ghost_orders([snap], set(), set())
+        counts.append(ghost_exec._publish_order_status.await_count)
+    assert counts == [0, 1, 1]
+    assert ghost_exec._publish_order_status.await_args.kwargs == {
+        "reason": ORDER_STATUS_REASON_ROW_CONFLICT
+    }
+
+    disp_exec = _make_sweep_executor()
+    cmd = _make_cmd_row(created_at=datetime.now(UTC))
+    order = make_order(client_order_id=cmd["client_order_id"], instrument=cmd["instrument"])
+    disp_exec._dispatched_unknown_published.add(order.client_order_id)
+    disp_exec.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(6, "ord-pub-d", "ex-other", 0.0, "open", None)
+    )
+    disp_exec._adopt_found_order = AsyncMock()
+    disp_exec._publish_order_status = AsyncMock(return_value=True)
+    disp_snap = _make_order_snapshot(status=ExchangeOrderStatusEnum.OPEN)
+
+    await disp_exec._adopt_dispatched_snapshot(
+        cmd, order, disp_snap, order.client_order_id, "kraken"
+    )
+    await disp_exec._adopt_dispatched_snapshot(
+        cmd, order, disp_snap, order.client_order_id, "kraken"
+    )
+    assert disp_exec._refused_ghosts[order.client_order_id] is True
+    disp_exec._publish_order_status.assert_awaited_once_with(
+        order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
+    )
+
+
 async def test_second_lookup_leaves_an_order_alone_that_the_first_one_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

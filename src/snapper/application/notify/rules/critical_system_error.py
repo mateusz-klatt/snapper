@@ -10,7 +10,10 @@ from typing import Final
 from loguru import logger
 
 from snapper.application.notify.rules.base import AlertRule
+from snapper.application.notify.rules.dedup import REFUSED_REDUCTION_WINDOW_SECONDS
+from snapper.application.notify.rules.dedup import STOP_WAITING_DEDUP_KEY_META_KEY
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.degraded_codes import DEGRADED_CANDLES_BEHIND
 from snapper.core.degraded_codes import DEGRADED_CODE_META_KEY
 from snapper.core.degraded_codes import DEGRADED_EXIT_UNSETTLED
@@ -399,6 +402,41 @@ class CriticalSystemErrorRule(AlertRule):
             self._settled.add(state_key)
         return rows
 
+    async def _suppressed_by_stop_waiting(
+        self,
+        repo: Repository,
+        admin_user_id: str,
+        meta: JsonObject | None,
+        code: str,
+        now: datetime,
+    ) -> bool:
+        """Skip ``exit_unsettled`` for an owner-admin already paged by ``stop_waiting``."""
+        if code != DEGRADED_EXIT_UNSETTLED:
+            return False
+        stop_waiting_key = (meta or {}).get(STOP_WAITING_DEDUP_KEY_META_KEY)
+        if not isinstance(stop_waiting_key, str) or not stop_waiting_key:
+            return False
+        return await check_dedup_window(
+            repo=repo,
+            user_public_id=admin_user_id,
+            dedup_key=stop_waiting_key,
+            window_seconds=REFUSED_REDUCTION_WINDOW_SECONDS,
+            now=now,
+        )
+
+    async def _should_skip_admin(
+        self,
+        repo: Repository,
+        admin_user_id: str,
+        state_key: EpisodeKey,
+        meta: JsonObject | None,
+        now: datetime,
+    ) -> bool:
+        """Return True when episode dedup or a recent ``stop_waiting`` page suppresses an admin."""
+        return await self._holds_back(
+            repo, admin_user_id, state_key, now
+        ) or await self._suppressed_by_stop_waiting(repo, admin_user_id, meta, state_key[2], now)
+
     async def evaluate(
         self,
         topic: str,
@@ -477,7 +515,7 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         rows: list[AlertEventInsertRow] = []
         for admin_user_id in admin_user_ids:
-            if await self._holds_back(repo, admin_user_id, state_key, now):
+            if await self._should_skip_admin(repo, admin_user_id, state_key, data.meta, now):
                 continue
             body_args: list[JsonValue] = [
                 component,

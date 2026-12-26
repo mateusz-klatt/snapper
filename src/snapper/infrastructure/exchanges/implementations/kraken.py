@@ -111,6 +111,7 @@ from snapper.infrastructure.exchanges.contracts import PrivateExecutionObservati
 from snapper.infrastructure.exchanges.contracts import TickerSnapshot
 from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
+from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
@@ -137,6 +138,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_perm
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
+from snapper.infrastructure.exchanges.kraken_ledger import read_kraken_order_fills
 from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
 from snapper.infrastructure.exchanges.kraken_rest_egress import KrakenRestOperationKind
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
@@ -3196,6 +3198,28 @@ class KrakenExchangeClient(ExchangeClientBase):
             return kraken_rest_to_native(pair)
         except ValueError:
             return None
+
+    supports_native_order_fills: bool = True
+
+    async def get_native_order_fills(
+        self, order_id: str, symbol: str | None = None
+    ) -> list[VenueOrderFill] | None:
+        """Read complete per-fill records and native ledger fees for ``order_id``.
+
+        Args:
+            order_id: Exact Kraken order identifier (``txid``).
+            symbol: Optional native instrument symbol (unused by ``QueryOrders``).
+
+        Returns:
+            Chronologically ordered :class:`VenueOrderFill` records, or ``None``
+            while Kraken's order, trade, or ledger books are incomplete.
+        """
+        _ = symbol
+        return await read_kraken_order_fills(
+            self._read_oneshot_private_result,
+            order_id,
+            self._oneshot_currency_code,
+        )
 
     async def verify_oneshot_quote_fees(
         self, exchange_order_id: str, instrument: str, quantity: Decimal

@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -460,3 +461,82 @@ async def test_get_commands_missing_order_row_filters_and_resolves_ids(
         "cid-direct",
         "cid-event",
     ]
+
+
+@pytest.mark.asyncio
+async def test_get_commands_missing_order_row_reselects_filled_command_with_open_order(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """A FILLED command whose active orders row is still open remains eligible for recovery.
+
+    Given: Three active commands with active orders rows — a FILLED command with an open
+        orders row, a FILLED command with a closed orders row, and an ACCEPTED command
+        with an open orders row.
+    When: get_commands_missing_order_row runs.
+    Then: Only the FILLED command whose orders row is still open is returned.
+    """
+    await _add_all(
+        repository,
+        [
+            _symbol(),
+            _instrument(),
+            _cmd(
+                "00000000-0000-7000-8000-000000000301",
+                "cid-filled-open",
+                status="filled",
+                exchange_order_id="OX-FILLED-OPEN",
+            ),
+            _cmd(
+                "00000000-0000-7000-8000-000000000302",
+                "cid-filled-closed",
+                status="filled",
+                exchange_order_id="OX-FILLED-CLOSED",
+            ),
+            _cmd(
+                "00000000-0000-7000-8000-000000000303",
+                "cid-accepted-open",
+                status="accepted",
+                exchange_order_id="OX-ACCEPTED-OPEN",
+            ),
+            _order(
+                "00000000-0000-7000-8000-000000000401",
+                "cid-filled-open",
+                status="open",
+                exchange_order_id="OX-FILLED-OPEN",
+            ),
+            _order(
+                "00000000-0000-7000-8000-000000000402",
+                "cid-filled-closed",
+                status="closed",
+                exchange_order_id="OX-FILLED-CLOSED",
+            ),
+            _order(
+                "00000000-0000-7000-8000-000000000403",
+                "cid-accepted-open",
+                status="open",
+                exchange_order_id="OX-ACCEPTED-OPEN",
+            ),
+        ],
+    )
+    rows = await get_commands_missing_order_row(repository, "kraken", WALLET, limit=10)
+    assert [(entry.command["client_order_id"], entry.exchange_order_id) for entry in rows] == [
+        ("cid-filled-open", "OX-FILLED-OPEN"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_missing_order_queries_fail_closed_without_session_factory() -> None:
+    """Mock SQL repositories without a session_factory return empty results cleanly.
+
+    Given: An AsyncMock repository spec lacking a concrete session_factory.
+    When: get_checkpoint_fill_watermark and get_commands_missing_order_row are called.
+    Then: Both return empty values without invoking unconfigured mock session coroutines.
+    """
+    mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+    assert await get_checkpoint_fill_watermark(
+        mock_repo,
+        wallet_public_id=WALLET,
+        exchange="kraken",
+        client_order_id="cid-mock",
+    ) == CheckpointFillWatermark(booked_exec_keys=frozenset())
+    assert await get_commands_missing_order_row(mock_repo, "kraken", WALLET) == []

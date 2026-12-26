@@ -50,7 +50,9 @@ from snapper.core.live_wallet_risk import ended_evidence
 from snapper.core.live_wallet_risk import wallet_decimal
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_wallet_inventory import OPERATOR_RELEASE_FACT
 from snapper.data.live_wallet_inventory import WalletInventory
+from snapper.data.live_wallet_inventory import is_operator_release_fact
 from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.models import Control
 from snapper.data.models import Instrument
@@ -675,8 +677,7 @@ async def _terminal_reports(
             or_(
                 later_report.fact == "terminal",
                 and_(
-                    later_report.fact == "closed",
-                    later_report.detail["basis"].as_string() == "operator",
+                    is_operator_release_fact(later_report),
                     later_report.detail["filled"].as_string().is_not(None),
                 ),
             ),
@@ -697,8 +698,7 @@ async def _terminal_reports(
             and_(
                 closed.wallet_id == fact.wallet_id,
                 closed.client_id == fact.client_id,
-                closed.fact == "closed",
-                closed.detail["basis"].as_string() == "operator",
+                is_operator_release_fact(closed),
             ),
         )
         .where(
@@ -709,7 +709,7 @@ async def _terminal_reports(
                     fact.detail["filled"].as_string().is_not(None),
                     or_(
                         fact.fact == "unusable_report",
-                        and_(fact.fact == "closed", fact.detail["basis"].as_string() == "operator"),
+                        is_operator_release_fact(fact),
                     ),
                 ),
             )
@@ -721,18 +721,22 @@ async def _terminal_reports(
         query = query.where(fact.wallet_id == wallet_id)
     if since is not None:
         any_closed = aliased(fact)
-        query = query.outerjoin(
-            any_closed,
-            and_(
-                any_closed.wallet_id == fact.wallet_id,
-                any_closed.client_id == fact.client_id,
-                any_closed.fact == "closed",
-            ),
-        ).where(
+        has_any_closed = exists().where(
+            any_closed.wallet_id == fact.wallet_id,
+            any_closed.client_id == fact.client_id,
+            any_closed.fact == "closed",
+        )
+        closed_recently = exists().where(
+            any_closed.wallet_id == fact.wallet_id,
+            any_closed.client_id == fact.client_id,
+            any_closed.fact.in_(("closed", OPERATOR_RELEASE_FACT)),
+            any_closed.recorded_at >= since,
+        )
+        query = query.where(
             or_(
                 fact.recorded_at >= since,
-                any_closed.client_id.is_(None),
-                any_closed.recorded_at >= since,
+                ~has_any_closed,
+                closed_recently,
                 _has_recent_contradiction_event(fact, since),
             )
         )

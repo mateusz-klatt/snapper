@@ -812,3 +812,133 @@ class TestLateCandleEntrySkippedRuleAndConsultLive:
         assert len(notices) == 1
         assert notices[0][1].instruments == ("BTC-EUR",)
         assert notices[0][1].max_age_seconds == ENTRY_BAR_MAX_AGE.total_seconds()
+
+    @pytest.mark.asyncio
+    async def test_post_flat_reentry_blocked_even_with_stale_known_position(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """After emitting a flat exit, non-flat signals on later late bars are blocked as re-entries.
+
+        Given: A live wallet whose DB position still shows +2.0 BTC-USD,
+        When: Late bar #1 emits a flat exit (setting standing target to 0.0), late bar #2 emits
+            a smaller BUY 1.0, and late bar #3 emits a same-size BUY 2.0,
+        Then: Both post-flat signals are dropped and alert as skipped entries rather than
+            passing as a reduction or staying silently suppressed.
+        """
+        fake_repo = MagicMock()
+        fake_repo.get_positions = AsyncMock(
+            return_value=[{"exchange": "kraken", "instrument": "BTC-USD", "quantity": 2.0}]
+        )
+        monkeypatch.setattr(base_module, "get_repository", lambda _url: fake_repo)
+
+        strategy = _ScriptedLiveStrategy(
+            _config(wallet_public_id="01975a8b-3c7d-7000-8000-000000000001"),
+            [
+                _flat(),
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.BUY, strength=2.0),
+            ],
+        )
+        notices = _attach_bus_capture(strategy)
+        late_open = datetime.now(UTC) - timedelta(minutes=8)
+
+        exit_signals = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open, seq=1).to_json()
+        )
+        await strategy._emit_signal_group(exit_signals)
+        assert len(exit_signals) == 1 and strategy._target["BTC-USD"].strength == 0.0
+
+        smaller_reentry = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open + timedelta(minutes=1), seq=2).to_json()
+        )
+        same_size_reentry = await strategy._handle_candle_data(
+            "BTC-USD", _candle(late_open + timedelta(minutes=2), seq=3).to_json()
+        )
+        assert smaller_reentry == []
+        assert same_size_reentry == []
+        assert len(notices) == 2
+
+    @pytest.mark.asyncio
+    async def test_unknown_position_allows_partial_exit_against_standing_target(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """When DB positions fail, a smaller same-side target passes as a partial exit.
+
+        Given: A strategy whose DB position read fails after establishing a BUY 2.0 target
+            (and later a SELL 2.0 target),
+        When: Late bars emit BUY 1.0 (smaller same-side), BUY 3.0 (larger same-side), and
+            then without any standing target after restart emit SELL 1.0,
+        Then: BUY 1.0 passes without an alert, BUY 3.0 is dropped with an alert, and the
+            no-standing-target bar fails closed with an alert.
+        """
+        fake_repo = MagicMock()
+        fake_repo.get_positions = AsyncMock(side_effect=RuntimeError("db offline"))
+        monkeypatch.setattr(base_module, "get_repository", lambda _url: fake_repo)
+
+        now = datetime.now(UTC)
+        strategy = _ScriptedLiveStrategy(
+            _config(wallet_public_id="01975a8b-3c7d-7000-8000-000000000001"),
+            [
+                _signal(side=TradeSideEnum.BUY, strength=2.0),
+                _signal(side=TradeSideEnum.BUY, strength=1.0),
+                _signal(side=TradeSideEnum.BUY, strength=3.0),
+                _signal(side=TradeSideEnum.SELL, strength=1.0),
+            ],
+        )
+        notices = _attach_bus_capture(strategy)
+
+        opened = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(seconds=70), seq=1).to_json()
+        )
+        await strategy._emit_signal_group(opened)
+
+        partial = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=8), seq=2).to_json()
+        )
+        assert len(partial) == 1 and partial[0].strength == 1.0
+        assert len(notices) == 0
+
+        larger = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=9), seq=3).to_json()
+        )
+        assert larger == []
+        assert len(notices) == 1
+
+        strategy._target.clear()
+        without_standing = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(minutes=10), seq=4).to_json()
+        )
+        assert without_standing == []
+        assert len(notices) == 2
+
+    @pytest.mark.asyncio
+    async def test_suppressed_non_flat_reassertion_logs_info(
+        self,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Dropping a non-flat re-assertion on a late live bar emits an INFO log line.
+
+        Given: A re-asserting live strategy holding a standing BUY 0.5 target,
+        When: A late live bar and an unknown-timeframe live bar trigger _emit_reassertions,
+        Then: Both bars suppress emission and log the close age and unverified-age details.
+        """
+        strategy = _ScriptedLiveStrategy(_config(), [_signal()], reassert=True)
+        monkeypatch.setattr(strategy, "emit_signal", AsyncMock())
+        now = datetime.now(UTC)
+
+        bar1 = await strategy._handle_candle_data(
+            "BTC-USD", _candle(now - timedelta(seconds=70), seq=1).to_json()
+        )
+        await strategy._emit_signal_group(bar1)
+
+        with caplog.at_level("INFO"):
+            await strategy._emit_reassertions(_candle(now - timedelta(minutes=8), seq=2), set())
+            await strategy._emit_reassertions(
+                _candle(now - timedelta(minutes=8), timeframe="2m", seq=3), set()
+            )
+
+        assert "suppressed non-flat re-assertion for BTC-USD" in caplog.text
+        assert "unverified close age" in caplog.text

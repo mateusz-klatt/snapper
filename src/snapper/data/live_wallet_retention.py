@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.dml import ReturningDelete
 
+from snapper.data.live_wallet_inventory import is_operator_release_fact
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -92,8 +93,7 @@ def _eligible(cutoff: datetime) -> tuple[Select[int], type[LiveWalletObservation
     releases = (
         select(fact.wallet_id, func.min(fact.recorded_at).label("closed_at"))
         .where(
-            fact.fact == "closed",
-            fact.detail["basis"].as_string() == "operator",
+            is_operator_release_fact(fact),
             fact.detail["venue"].as_string().is_distinct_from("account_unreachable"),
         )
         .group_by(fact.wallet_id)

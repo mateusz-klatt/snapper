@@ -9,10 +9,14 @@ from decimal import Decimal
 from decimal import InvalidOperation
 
 from loguru import logger
+from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import func
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
@@ -28,6 +32,20 @@ from snapper.data.models import LiveWalletReservationFact
 from snapper.data.repository_types import TradeCommandInsertRow
 
 _SNAPSHOT_MAX_AGE = timedelta(seconds=90)
+OPERATOR_RELEASE_FACT = "operator_release"
+
+
+def is_operator_release_fact(
+    fact: type[LiveWalletReservationFact],
+) -> ColumnElement[bool]:
+    """Match an operator release on either an open or never-accepted reservation."""
+    return or_(
+        and_(
+            fact.fact == "closed",
+            fact.detail["basis"].as_string() == "operator",
+        ),
+        fact.fact == OPERATOR_RELEASE_FACT,
+    )
 
 
 def wallet_limit_price(order_type: str, price: float | Decimal | None) -> Decimal | None:
@@ -144,20 +162,52 @@ class WalletInventory:
         Returns:
             Closed reservations without a terminal report, keyed by client order ID.
         """
+        released = aliased(LiveWalletReservationFact)
         closed = await self.session.scalars(
             select(LiveWalletReservationFact.client_id).where(
                 LiveWalletReservationFact.wallet_id == self.wallet_id,
                 LiveWalletReservationFact.fact == "closed",
                 LiveWalletReservationFact.recorded_at >= since,
                 LiveWalletReservationFact.detail["basis"].as_string() == "never_accepted",
+                ~exists().where(
+                    released.wallet_id == LiveWalletReservationFact.wallet_id,
+                    released.client_id == LiveWalletReservationFact.client_id,
+                    released.fact == OPERATOR_RELEASE_FACT,
+                ),
             )
         )
         reservations = await self.reservations_by_client(closed.all())
         return {
-            client_id: item
-            for client_id, item in reservations.items()
-            if item.terminal is None and item.unusable_report_at is None
+            client_id: item for client_id, item in reservations.items() if item.terminal is None
         }
+
+    async def releasable_late_unusable(self, client_id: str) -> WalletReservation | None:
+        """Load a never-accepted reservation whose late unusable report awaits operator release.
+
+        Returns:
+            The reservation only when it closed as ``never_accepted``, later
+            received an ``unusable_report``, and has neither a usable
+            ``terminal`` fact nor a prior ``operator_release`` fact.
+        """
+        facts = {
+            fact.fact: fact
+            for fact in await self.session.scalars(
+                select(LiveWalletReservationFact).where(
+                    LiveWalletReservationFact.wallet_id == self.wallet_id,
+                    LiveWalletReservationFact.client_id == client_id,
+                )
+            )
+        }
+        closed = facts.get("closed")
+        if (
+            closed is None
+            or (closed.detail or {}).get("basis") != "never_accepted"
+            or "unusable_report" not in facts
+            or "terminal" in facts
+            or OPERATOR_RELEASE_FACT in facts
+        ):
+            return None
+        return (await self.reservations_by_client([client_id])).get(client_id)
 
     async def _decode_reservations(
         self, rows: Sequence[LiveWalletReservation]
@@ -279,8 +329,7 @@ async def operator_releases(
         for fact in await session.scalars(
             select(LiveWalletReservationFact).where(
                 LiveWalletReservationFact.wallet_id == wallet_id,
-                LiveWalletReservationFact.fact == "closed",
-                LiveWalletReservationFact.detail["basis"].as_string() == "operator",
+                is_operator_release_fact(LiveWalletReservationFact),
             )
         )
     }
