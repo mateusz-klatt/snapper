@@ -13647,19 +13647,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         original_order: OrderRequestData,
         exchange_name: OrderExchange,
     ) -> None:
-        """Drain unpublished fills and book one correlated fill under the order's fill lock."""
+        """Drain unpublished fills and book one correlated fill under the order's fill lock.
+
+        When an incoming execution matches an already-recorded unpublished fill
+        ID (for example, a cross-channel WS/REST redelivery carrying a
+        differently rounded venue timestamp), replay the queued durable entry
+        instead of publishing the incoming frame so published ``executed_at``
+        and economics stay consistent with the durable ``fill_observed`` row.
+
+        Args:
+            execution: Correlated execution update to book.
+            exchange_order_id: Venue-assigned order identifier.
+            client_order_id: Client-assigned order identifier.
+            original_order: Tracked order request.
+            exchange_name: Exchange identifier for logging and topics.
+        """
         pending = self.pending_orders.get(client_order_id)
         record_only = False
         while pending is not None and pending.unpublished_fills:
             exec_id, entry = next(iter(pending.unpublished_fills.items()))
-            if execution.exec_id == exec_id:
-                break
-            if (execution.exec_id or "").startswith("recon-"):
+            if execution.exec_id != exec_id and (execution.exec_id or "").startswith("recon-"):
                 return
             retry = self._unpublished_fill_update(
                 entry, exchange_order_id, original_order, exchange_name
             )
             await self._book_single_fill(retry, exchange_order_id, original_order, exchange_name)
+            if execution.exec_id == exec_id:
+                return
             if self.pending_orders.get(client_order_id) is not pending:
                 return
             if exec_id in pending.unpublished_fills:
