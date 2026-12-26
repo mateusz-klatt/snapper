@@ -350,6 +350,46 @@ async def test_adopted_order_waits_for_the_second_read(venue: _Venue) -> None:
     assert not venue.executor.orphaned_executions
 
 
+async def test_adoption_books_the_part_although_the_next_read_fails(venue: _Venue) -> None:
+    """Keep the fill that the adoption has seen when Kraken's status then fails.
+
+    Given: An order that ended while its answer was lost, with 1.5 of 2.0 shown once.
+    When: Every later read of its status fails.
+    Then: The 1.5 is booked anyway, and the order closes at the end of the review.
+    """
+    venue.library.get_fills.return_value = _fills(1.5)
+    venue.library.get_orders_status.side_effect = [{"orders": []}, *[OSError("offline")] * 9]
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert (venue.booked, venue.tracked) == (1.5, True)
+    await venue.reconcile(361)
+    assert (venue.booked, venue.tracked) == (1.5, False)
+    assert set(venue.recorded) == {None}
+
+
+async def test_lower_reads_do_not_clear_a_higher_report(venue: _Venue) -> None:
+    """Hold the order while a fill that Kraken once showed is not booked.
+
+    Given: A booked 0.5, and a read with 1.5 whose larger fill couldn't be fetched.
+    When: Later reads show only the 0.5, also after the end of the review.
+    Then: The order stays tracked, and closes when the missing fill can be booked.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    venue.library.get_fills.side_effect = [_fills(0.5, 1.0), OSError("offline")]
+    await venue.reconcile(61)
+    venue.library.get_fills.side_effect = None
+    for _ in range(5):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
+    venue.library.get_fills.return_value = _fills(0.5, 1.0)
+    await venue.reconcile(61)
+    assert venue.booked == 1.5
+    await venue.reconcile(61)
+    assert not venue.tracked
+
+
 async def test_restored_review_reads_twice_as_well(venue: _Venue) -> None:
     """Go on with the review after a restart between the two reads.
 

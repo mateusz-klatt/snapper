@@ -7344,6 +7344,53 @@ async def test_late_terminal_route_keeps_owner_after_release(
     assert engine.booked_by_order["order-123"] == Decimal("0.50")
 
 
+@pytest.mark.asyncio
+async def test_fill_after_the_route_expired_still_reaches_its_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Book a fill that the executor could replay only after the route expired.
+
+    Given: A partitioned order whose cancel stated no quantity,
+    When: A slow read or a restart delays its fill beyond the seven minutes of the route,
+    Then: The owner books the fill once, and a repeated terminal does not hold the engine again.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    coord._ownership = ShardOwnership(
+        instance_id=ShardOwnership._hash(engine._shard_key) % 2, instance_count=2
+    )
+    coord._sync_fill_to_trade_service = AsyncMock()
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+    assert coord._mark_order_in_flight(engine, "order-123")
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="weak",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="order-123",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+    )
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    late = time.monotonic() + 480
+    monkeypatch.setattr(time, "monotonic", lambda: late)
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    fill = _make_fill(status="partial", last_size=0.25, size=0.25)
+    for _ in range(2):
+        await coord._dispatch_order_event(fill_topic, fill.publish_to(fill_topic))
+    assert engine.booked_by_order["order-123"] == Decimal("0.25")
+    stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
+    await coord._dispatch_order_event(topic, stronger.publish_to(topic))
+    assert not engine.order_in_flight
+
+
 @pytest.mark.parametrize("prebooked", [False, True])
 def test_review_blocks_sizing_until_first_deadline(
     monkeypatch: pytest.MonkeyPatch, prebooked: bool

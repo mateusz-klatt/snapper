@@ -1209,8 +1209,7 @@ class PendingOrderState:
         terminal_filled_quantity: Highest terminal fill already published, in venue units.
         terminal_review_at: Earliest reconciliation allowed to close a weak live terminal.
         review_unanswered: No venue read of a Futures review has settled it yet.
-        review_deadline: Fixed end of a Futures review. It lies before the end of
-            the trader's route, so every fill that is booked still has a consumer.
+        review_deadline: Fixed end of a Futures review.
         inferred_fill: Final fill that the last inferred venue read showed.
         inferred_fill_since: Monotonic time of the first read with that fill.
         recovery_failed: A failed registration must return queued frames to the orphan buffer.
@@ -10607,9 +10606,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Take an inferred final fill as reported, or as proven once all evidence agrees.
 
         It is proven only when an earlier read showed the same quantity, every
-        fill in the venue's list is booked under its own id, and nothing else
-        is booked. Otherwise the stream has seen a fill that the list lacks, or
-        the other way round, and the review goes on.
+        fill in the venue's list is booked under its own id, nothing else is
+        booked, and no earlier report was higher. Otherwise the stream has seen
+        a fill that the list lacks, or the other way round, and the review goes
+        on. The last two checks run under the lock, because a fill or a cancel
+        can arrive while the list is read.
 
         Args:
             pending: Tracked order whose ``fill_lock`` the caller doesn't hold.
@@ -10623,8 +10624,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             else False
         )
         async with pending.fill_lock:
-            proven = listed and self._native_fills_match_total(
-                [], filled, prior_booked=pending.last_seen_cum_qty
+            proven = (
+                listed
+                and covers_fill_quantity(filled, pending.cancel_unproven_filled)
+                and self._native_fills_match_total(
+                    [], filled, prior_booked=pending.last_seen_cum_qty
+                )
             )
             self._update_cancel_fill_floor(
                 pending, reported_filled=filled, proven_filled=filled if proven else None
@@ -10668,6 +10673,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not await self._may_review_end(pending, exchange_name):
             return False
         pending.start_native_review()
+        await self._note_inferred_end(pending, snapshot, exchange_name)
         async with pending.fill_lock:
             terminal = self._disappeared_terminal(exchange_oid, pending, snapshot)
             pending.remember_terminal(terminal, private_stream=False)
