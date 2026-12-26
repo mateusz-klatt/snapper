@@ -519,6 +519,12 @@ order whose fills cover its size is CLOSED. A partly filled one is CANCELED
 once its last fill is a minute old, if the list reaches back to the order. An
 order without fills isn't found, so it stays tracked.
 
+Kraken may show the last fill late, so such a part isn't final yet
+(`final_fill_inferred`). The executor books it at once, but closes the order
+only when a second read, at least a minute later, finds the same quantity. A
+larger quantity is booked and starts a new minute. If a read during this review
+fails, the executor asks again until seven minutes after the cancel.
+
 #### Ghost-order adoption and dispatched-command verification
 
 A `DISPATCHED` trade-command row is durable pre-send intent, so the

@@ -20432,8 +20432,7 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
 
     Given: A durable terminal without a quantity and an active order row,
     When: The executor restarts and the venue keeps refusing the order read,
-    Then: Spot retries until the fill timeout, Futures stops after the interval,
-        and both close the order as expired.
+    Then: Both retry until the fill timeout, and then close the order as expired.
     """
     ex = _retained_restart_executor(exchange, "unavailable")
     repo = cast(AsyncMock, ex.repository)
@@ -20448,7 +20447,7 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 161.0
         await _retry_terminals(ex, exchange)
-        assert ("c1" in ex.pending_orders) is (exchange == "kraken")
+        assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
     assert not ex.pending_orders and not ex.client_by_exchange

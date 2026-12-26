@@ -67,7 +67,8 @@ async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
     Given: An order for 2.0 that ended two minutes ago, with all or a part of it filled. No
         report of it arrived, and maybe the answer to the order got lost as well.
     When: The executor looks for the order and then for its end.
-    Then: The filled quantity is booked at the price that was paid, and the order is over.
+    Then: The filled quantity is booked at the price that was paid, and the order is over. A part
+        needs a second read that agrees.
     """
     executor, client, order, pending, ledger = _setup_native_futures_reconcile_executor()
     library = MagicMock()
@@ -83,7 +84,11 @@ async def test_executed_order_is_booked_although_kraken_no_longer_lists_it(
         await executor._handle_ambiguous_submit(order, _LOST)
     assert pending.exchange_order_id == "ex-1"
     assert executor.pending_orders == {"c1": pending}
-    assert await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
+    with patch.object(executor_base, "TERMINAL_REVIEW_SECONDS", 0.0):
+        while not await executor._reconcile_disappeared_order(
+            ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending
+        ):
+            assert "c1" in executor.pending_orders
     assert sum(fill.last_size for fill in ledger) == pytest.approx(sum(sizes))
     paid = sum(size * (99.0 + number) for number, size in enumerate(sizes))
     assert sum(fill.last_size * fill.last_price for fill in ledger) == pytest.approx(paid)

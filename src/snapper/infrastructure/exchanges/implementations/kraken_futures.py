@@ -2190,7 +2190,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         Fills for the whole amount end every order. An order can also end with a
         part, because Kraken cancels the rest of a market order when the price has
         moved too far. That part counts only if the list has all fills of the order
-        and the last one isn't new.
+        and the last one isn't new. Kraken may still show another fill late, so the
+        cancelled order is marked with ``final_fill_inferred``.
 
         Args:
             fills: Newest fills of the account.
@@ -2214,6 +2215,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 ended,
                 status=ExchangeOrderStatusEnum.CANCELED,
                 remaining=amount - order.filled,
+                final_fill_inferred=True,
             )
         return None
 
