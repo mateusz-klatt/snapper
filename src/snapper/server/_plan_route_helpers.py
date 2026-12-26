@@ -5,6 +5,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Final
 from typing import cast
 from uuid import uuid7
@@ -27,6 +29,7 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.candle_price import candle_mark
 from snapper.core.json_types import JsonObject
 from snapper.core.numeric import is_positive_finite
+from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ExecutionPlanStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.repository import Repository
@@ -504,6 +507,57 @@ def build_execution_plan_response(
         timestamp=route_context.bus_time,
         payload=plan_to_data(plan),
     )
+
+
+async def live_stop_cap_warning(
+    *,
+    repo: Repository,
+    principal: AuthPrincipal,
+    cycle: PositionCycleRow,
+    total_quantity: float,
+) -> str | None:
+    """Return a creation warning when the creator's live caps would refuse a stop close.
+
+    Does not block stop creation so the owner keeps a protective plan armed if
+    limits are raised later or the reduction exemption applies.
+
+    Args:
+        repo: Repository supplying per-user trading caps.
+        principal: Authenticated creator whose limits apply when the stop fires.
+        cycle: Open position cycle the stop protects.
+        total_quantity: Total base quantity the stop will attempt to close.
+
+    Returns:
+        Human-readable warning text, or ``None`` for paper stops or compatible caps.
+    """
+    if cycle["mode"] != ExecutionModeEnum.LIVE:
+        return None
+    user_public_id = principal.user_public_id or principal.username
+    caps = await repo.get_user_trading_caps(user_public_id)
+    if caps is None:
+        return (
+            "No live trading caps are configured for this user (live_caps_row_required); "
+            "this stop will stay waiting when triggered until caps are set."
+        )
+    raw_limit = caps.get("max_order_quantity_per_instrument")
+    limit_value: object = (
+        raw_limit.get(cycle["instrument_public_id"])
+        if isinstance(raw_limit, Mapping)
+        else raw_limit
+    )
+    if limit_value is None or isinstance(limit_value, bool):
+        return None
+    try:
+        limit = Decimal(str(limit_value))
+    except (InvalidOperation, ValueError):
+        return None
+    if Decimal(str(total_quantity)) > limit:
+        return (
+            f"Stop quantity {total_quantity} exceeds your "
+            f"max_order_quantity_per_instrument ({limit}); this stop will stay waiting "
+            "when triggered unless your limit is raised or the reduction exemption applies."
+        )
+    return None
 
 
 async def insert_execution_plan_or_raise(

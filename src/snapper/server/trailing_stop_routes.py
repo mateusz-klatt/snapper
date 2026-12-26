@@ -57,6 +57,7 @@ from snapper.server._plan_route_helpers import handle_cancel_command_insert_fail
 from snapper.server._plan_route_helpers import insert_execution_plan_decision
 from snapper.server._plan_route_helpers import insert_execution_plan_decision_best_effort
 from snapper.server._plan_route_helpers import insert_execution_plan_or_raise
+from snapper.server._plan_route_helpers import live_stop_cap_warning
 from snapper.server._plan_route_helpers import load_cycle_trading_context
 from snapper.server._plan_route_helpers import load_open_accessible_cycle
 from snapper.server._plan_route_helpers import load_readable_execution_plan
@@ -272,6 +273,7 @@ def _build_trailing_stop_created_decision(
     plan_public_id: str,
     route_context: PlanRouteContext,
     entry_price: float,
+    cap_warning: str | None = None,
 ) -> ExecutionPlanDecisionInsertRow:
     """Build the persisted decision row for trailing-stop creation."""
     evidence: JsonObject = {
@@ -285,6 +287,8 @@ def _build_trailing_stop_created_decision(
             "Trailing stop will not activate until price moves "
             f"{command.payload.min_lock_pct}% in your favor"
         )
+    if cap_warning is not None:
+        evidence["cap_warning"] = cap_warning
     return ExecutionPlanDecisionInsertRow(
         plan_public_id=plan_public_id,
         decision_type="trailing_stop_created",
@@ -407,6 +411,21 @@ async def create_trailing_stop(
         entry_price,
         current_price,
     )
+    cap_warning = await live_stop_cap_warning(
+        repo=repo,
+        principal=principal,
+        cycle=cycle_context.cycle,
+        total_quantity=cycle_context.total_quantity,
+    )
+    plan_params = _build_trailing_stop_plan_params(
+        command,
+        cycle_context.cycle,
+        cycle_context.native_instrument,
+        entry_price,
+        cycle_context.tick_route.source_exchange,
+    )
+    if cap_warning is not None:
+        plan_params["cap_warning"] = cap_warning
 
     plan_public_id = await insert_execution_plan_or_raise(
         repo=repo,
@@ -417,13 +436,7 @@ async def create_trailing_stop(
             cycle=cycle_context.cycle,
             side=cycle_context.side,
             total_quantity=cycle_context.total_quantity,
-            params=_build_trailing_stop_plan_params(
-                command,
-                cycle_context.cycle,
-                cycle_context.native_instrument,
-                entry_price,
-                cycle_context.tick_route.source_exchange,
-            ),
+            params=plan_params,
         ),
         duplicate_detail="Duplicate trailing stop for this position cycle or idempotency key",
         failure_detail="Failed to create trailing stop",
@@ -444,6 +457,7 @@ async def create_trailing_stop(
             plan_public_id=plan_public_id,
             route_context=route_context,
             entry_price=entry_price,
+            cap_warning=cap_warning,
         ),
         failure_log="Decision logging failed for trailing stop",
     )

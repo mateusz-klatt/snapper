@@ -49,6 +49,7 @@ from snapper.server._plan_route_helpers import handle_cancel_command_insert_fail
 from snapper.server._plan_route_helpers import insert_execution_plan_decision
 from snapper.server._plan_route_helpers import insert_execution_plan_decision_best_effort
 from snapper.server._plan_route_helpers import insert_execution_plan_or_raise
+from snapper.server._plan_route_helpers import live_stop_cap_warning
 from snapper.server._plan_route_helpers import load_cycle_trading_context
 from snapper.server._plan_route_helpers import load_open_accessible_cycle
 from snapper.server._plan_route_helpers import load_readable_execution_plan
@@ -284,18 +285,22 @@ def _build_bracket_created_decision(
     command: BracketCreateCommand,
     plan_public_id: str,
     route_context: PlanRouteContext,
+    cap_warning: str | None = None,
 ) -> ExecutionPlanDecisionInsertRow:
     """Build the persisted decision row for bracket creation."""
+    evidence: JsonObject = {
+        "sl_price": command.payload.sl_price,
+        "tp_price": command.payload.tp_price,
+        "position_cycle_public_id": command.payload.position_cycle_public_id,
+    }
+    if cap_warning is not None:
+        evidence["cap_warning"] = cap_warning
     return ExecutionPlanDecisionInsertRow(
         plan_public_id=plan_public_id,
         decision_type="bracket_created",
         decided_at=route_context.now,
         trigger_type="api",
-        evidence={
-            "sl_price": command.payload.sl_price,
-            "tp_price": command.payload.tp_price,
-            "position_cycle_public_id": command.payload.position_cycle_public_id,
-        },
+        evidence=evidence,
         emitted_command_public_id=None,
         new_status=ExecutionPlanStatusEnum.ARMED,
         reason="Bracket created via API",
@@ -402,6 +407,19 @@ async def create_bracket(
         average_price,
         current_price=current_price,
     )
+    cap_warning = await live_stop_cap_warning(
+        repo=repo,
+        principal=principal,
+        cycle=cycle_context.cycle,
+        total_quantity=cycle_context.total_quantity,
+    )
+    plan_params = _build_bracket_plan_params(
+        command,
+        cycle_context.native_instrument,
+        cycle_context.tick_route.source_exchange,
+    )
+    if cap_warning is not None:
+        plan_params["cap_warning"] = cap_warning
 
     plan_public_id = await insert_execution_plan_or_raise(
         repo=repo,
@@ -412,11 +430,7 @@ async def create_bracket(
             cycle=cycle_context.cycle,
             side=cycle_context.side,
             total_quantity=cycle_context.total_quantity,
-            params=_build_bracket_plan_params(
-                command,
-                cycle_context.native_instrument,
-                cycle_context.tick_route.source_exchange,
-            ),
+            params=plan_params,
         ),
         duplicate_detail="Duplicate bracket for this position cycle or idempotency key",
         failure_detail="Failed to create bracket",
@@ -436,6 +450,7 @@ async def create_bracket(
             command=command,
             plan_public_id=plan_public_id,
             route_context=route_context,
+            cap_warning=cap_warning,
         ),
         failure_log="Decision logging failed for bracket",
     )

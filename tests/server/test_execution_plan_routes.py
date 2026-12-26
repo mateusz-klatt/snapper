@@ -25,6 +25,7 @@ from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server._plan_route_helpers import _fresh_candle_close
 from snapper.server._plan_route_helpers import _fresh_position_mark
 from snapper.server._plan_route_helpers import _is_recent_evidence
+from snapper.server._plan_route_helpers import live_stop_cap_warning
 from snapper.server.app import create_app
 from snapper.server.app import get_repository_dependency
 from snapper.server.dependencies import get_caps_enforcer_dependency
@@ -243,6 +244,9 @@ class TestCreateBracket:
         Then: HTTP 200 arms the bracket on walutomat:BTC-USD without source_exchange.
         """
         repo = AsyncMock()
+        repo.get_user_trading_caps = AsyncMock(
+            return_value={"max_order_quantity_per_instrument": None}
+        )
         repo.get_position_cycle_by_public_id = AsyncMock(
             return_value=_make_cycle_row(exchange="walutomat", mode="live")
         )
@@ -1649,3 +1653,111 @@ class TestCreateBracketCurrentPriceValidation:
             )
             is None
         )
+
+    @pytest.mark.asyncio
+    async def test_live_stop_cap_warning_reports_missing_and_exceeded_caps(self) -> None:
+        """Upfront live-stop cap warnings flag missing caps and exceeded per-instrument or scalar limits.
+
+        Given: A paper cycle, plus live cycles with missing caps, exceeded dict cap,
+            exceeded scalar cap, compatible cap, boolean cap, and malformed cap,
+        When: live_stop_cap_warning evaluates each case,
+        Then: Paper, compatible, bool, and malformed caps return None, while missing
+            and exceeded live caps return clear warning strings.
+        """
+        principal = AuthPrincipal(
+            user_public_id="user-1",
+            username="alice",
+            role=UserRole.ADMIN,
+        )
+        paper_cycle = _make_cycle_row()
+        live_cycle = {**paper_cycle, "mode": "live"}
+        repo = AsyncMock()
+        assert (
+            await live_stop_cap_warning(
+                repo=repo, principal=principal, cycle=paper_cycle, total_quantity=10.0
+            )
+            is None
+        )
+        repo.get_user_trading_caps.assert_not_awaited()
+
+        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        missing = await live_stop_cap_warning(
+            repo=repo, principal=principal, cycle=live_cycle, total_quantity=1.0
+        )
+        assert missing is not None and "live_caps_row_required" in missing
+
+        repo.get_user_trading_caps = AsyncMock(
+            return_value={"max_order_quantity_per_instrument": {"inst-1": 0.5}}
+        )
+        exceeded = await live_stop_cap_warning(
+            repo=repo, principal=principal, cycle=live_cycle, total_quantity=1.0
+        )
+        assert exceeded is not None and "max_order_quantity_per_instrument" in exceeded
+
+        repo.get_user_trading_caps = AsyncMock(
+            return_value={"max_order_quantity_per_instrument": 0.5}
+        )
+        scalar_exceeded = await live_stop_cap_warning(
+            repo=repo, principal=principal, cycle=live_cycle, total_quantity=1.0
+        )
+        assert scalar_exceeded is not None and "0.5" in scalar_exceeded
+
+        for value in (2.0, None, True, "bad", {"other-inst": 0.1}):
+            repo.get_user_trading_caps = AsyncMock(
+                return_value={"max_order_quantity_per_instrument": value}
+            )
+            assert (
+                await live_stop_cap_warning(
+                    repo=repo, principal=principal, cycle=live_cycle, total_quantity=1.0
+                )
+                is None
+            )
+
+    def test_create_live_bracket_records_cap_warning_without_blocking(self) -> None:
+        """Creating a live bracket with missing caps still returns 200 and records cap_warning.
+
+        Given: A live cycle whose creator has no UserTradingCaps row,
+        When: POST /api/execution-plans creates a bracket,
+        Then: HTTP 200 is returned with cap_warning in both plan params and decision evidence.
+        """
+        repo = AsyncMock()
+        live_cycle = {**_make_cycle_row(), "mode": "live", "exchange": "kraken"}
+        repo.get_position_cycle_by_public_id = AsyncMock(return_value=live_cycle)
+        repo.get_instrument_tick_route = AsyncMock(
+            return_value=_paper_tick_route(
+                exchange="kraken",
+                source_exchange=None,
+                source_instrument_public_id=None,
+            )
+        )
+        repo.get_user_trading_caps = AsyncMock(return_value=None)
+        repo.get_positions = AsyncMock(
+            return_value=[
+                {
+                    "public_id": "pos-1",
+                    "exchange": "kraken",
+                    "instrument": "BTC-USD",
+                    "instrument_public_id": "inst-1",
+                    "mode": "live",
+                    "wallet_public_id": "wallet-1",
+                    "quantity": 1.0,
+                    "average_price": 50000.0,
+                    "position_cycle_public_id": "cycle-1",
+                }
+            ]
+        )
+        repo.insert_execution_plan = AsyncMock(return_value=(1, "bracket-live-1"))
+        repo.insert_execution_plan_decision = AsyncMock(return_value="dec-1")
+        repo.get_execution_plan = AsyncMock(
+            return_value={**_make_plan_row(), "mode": "live", "exchange": "kraken"}
+        )
+        client = _create_client(repo)
+        response = client.post(
+            "/api/execution-plans", json=_create_bracket_body(sl_price=49000.0, tp_price=None)
+        )
+        assert response.status_code == 200
+        assert "cap_warning" in repo.insert_execution_plan.await_args.args[0]["params"]
+        assert (
+            "cap_warning" in repo.insert_execution_plan_decision.call_args.kwargs["row"]["evidence"]
+        )
+        client.close()
