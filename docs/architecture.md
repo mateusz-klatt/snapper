@@ -2034,6 +2034,16 @@ sleeps 500 ms for ZMQ XPUB/XSUB slow-joiner stabilization before
 recovery to avoid losing terminal events triggered by stranded-cancel
 re-emits.
 
+**Late purchases:** a cash sale on a spot venue never opens a short. Snapper
+books only the part that closes recorded inventory, and remembers the rest with
+its price and venue time. If a cash purchase with an earlier venue time arrives
+later, for example after a lost private stream, it settles that rest first. A
+purchase made after the sale is new inventory. If a part of the late purchase
+stays open and its average entry price would depend on the order of the fills,
+the shard is held instead. The checkpoint doesn't store the remembered sales. A
+restart derives them from the venue events. The P&L timeline has its own fold
+and doesn't apply this rule.
+
 **Position cycles:** the `position_cycles` table represents one
 flat→non-flat→flat lifetime per shard via the standard
 `TemporalMixin` SCD2 envelope. A partial unique

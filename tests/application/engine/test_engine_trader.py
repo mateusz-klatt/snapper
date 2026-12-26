@@ -46,6 +46,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
 from snapper.data.repository_types import InstrumentSpecRow
 from snapper.data.repository_types import OrderRow
+from snapper.data.repository_types import VenueEventRow
 from snapper.messaging.infrastructure.gap_detector import GapDetector
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
@@ -7389,6 +7390,69 @@ async def test_fill_after_the_route_expired_still_reaches_its_owner(
     stronger = event.model_copy(update={"cumulative_filled_quantity": 0.5})
     await coord._dispatch_order_event(topic, stronger.publish_to(topic))
     assert not engine.order_in_flight
+
+
+@pytest.mark.asyncio
+async def test_purchase_after_the_route_expired_settles_the_earlier_sale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Settle a sale with its purchase, although the purchase comes eight minutes late.
+
+    Given: A Spot purchase whose cancel stated no quantity, and a booked sale of its coins,
+    When: The purchase arrives after its seven-minute route expired, and once more,
+    Then: The owner stays flat with the real result, and the second delivery changes nothing.
+    """
+    _configure_settings(monkeypatch)
+    coord = TraderCoordinator()
+    engine = TradingEngineService(
+        "BTC-USD", MagicMock(), exchange="kraken", wallet_public_id=WALLET
+    )
+    coord.engines["live-btc"] = engine
+    coord._sync_fill_to_trade_service = AsyncMock()
+    coord._project_paired_execution_leg_terminal = AsyncMock()
+
+    async def prove_cash(events: list[VenueEventRow]) -> None:
+        """Attach the cash financing that the durable orders would prove."""
+        for event in events:
+            event["spot_financing"] = "spot"
+
+    monkeypatch.setattr(coord, "_resolve_spot_fill_financing", prove_cash)
+    assert coord._mark_order_in_flight(engine, "order-123")
+    topic = "orders.events.kraken.BTC-USD.cancelled"
+    event = OrderEventData(
+        session_id="",
+        sequence_id=1,
+        public_id="weak",
+        timestamp=datetime.now(UTC),
+        event="cancelled",
+        client_order_id="order-123",
+        exchange_order_id="exec-456",
+        instrument="BTC-USD",
+        exchange="kraken",
+    )
+    await coord._dispatch_order_event(topic, event.publish_to(topic))
+    purchase = _make_fill(status="filled", last_size=0.25, size=0.25)
+    sale = purchase.model_copy(
+        update={
+            "side": "sell",
+            "client_order_id": "manual-sale",
+            "trade_id": "manual-sale-trade",
+            "last_price": purchase.last_price + 100.0,
+            "executed_at": purchase.executed_at + timedelta(minutes=3),
+        }
+    )
+    assert engine.apply_fill(sale, spot_financing="spot")
+    late = time.monotonic() + 480
+    monkeypatch.setattr(time, "monotonic", lambda: late)
+    fill_topic = "orders.events.kraken.BTC-USD.executed"
+    for _ in range(2):
+        await coord._dispatch_order_event(fill_topic, purchase.publish_to(fill_topic))
+    assert engine.booked_by_order["order-123"] == Decimal("0.25")
+    assert engine.position_qty == pytest.approx(0.0)
+    assert engine.uncovered_sales == ()
+    assert engine.portfolio.positions["BTC-USD"].realized_pnl == pytest.approx(
+        25.0 - purchase.fee - sale.fee
+    )
 
 
 @pytest.mark.parametrize("prebooked", [False, True])
