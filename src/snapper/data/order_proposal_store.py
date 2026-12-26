@@ -6,6 +6,7 @@ A decision changes the row only while it still waits. So of two decisions at onc
 second one finds nothing to change.
 """
 
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import asdict
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Final
 from unicodedata import category
 from uuid import UUID
@@ -324,19 +326,85 @@ async def claim_proposal(
     )
 
 
+def _same_optional_decimal(left: float | None, right: float | None) -> bool:
+    """Compare two optional persisted prices numerically without float formatting drift."""
+    if left is None or right is None:
+        return left is None and right is None
+    return Decimal(str(left)) == Decimal(str(right))
+
+
+def _matches_venue(
+    plan: ExecutionPlan,
+    command: TradeCommand,
+    params: Mapping[str, object],
+    claimed: OrderProposal,
+) -> bool:
+    """Match effective execution venue, honoring paper-mode ``source_exchange`` remapping."""
+    expected_exec = "paper" if claimed.mode == "paper" else claimed.exchange
+    if plan.exchange != expected_exec or command.exchange != expected_exec:
+        return False
+    source_exchange = params.get("source_exchange")
+    expected_source = claimed.exchange if expected_exec != claimed.exchange else None
+    return source_exchange == expected_source
+
+
+def _matches_price(
+    params: Mapping[str, object], command: TradeCommand, claimed: OrderProposal
+) -> bool:
+    """Match order price, accepting paper market reference prices stamped by create_order."""
+    if command.exchange == "paper" and claimed.order_type == "market" and claimed.price is None:
+        if command.price is None:
+            return True
+        ref_price = params.get("reference_price")
+        return (
+            command.price > 0
+            and "price" not in params
+            and isinstance(ref_price, (int, float))
+            and not isinstance(ref_price, bool)
+            and Decimal(str(ref_price)) == Decimal(str(command.price))
+        )
+    return _same_optional_decimal(command.price, claimed.price)
+
+
+def _matches_proposed_order(
+    plan: ExecutionPlan, command: TradeCommand, claimed: OrderProposal
+) -> bool:
+    """Return True when the persisted plan and create command match the claimed proposal."""
+    params: Mapping[str, object] = plan.params if isinstance(plan.params, Mapping) else {}
+    qty = Decimal(str(claimed.quantity))
+    return (
+        _matches_venue(plan, command, params, claimed)
+        and plan.mode == claimed.mode
+        and command.mode == claimed.mode
+        and plan.instrument_public_id == claimed.instrument_public_id
+        and command.instrument == claimed.instrument
+        and plan.side == claimed.side
+        and command.side == claimed.side
+        and command.order_type == claimed.order_type
+        and Decimal(str(command.quantity)) == qty
+        and Decimal(str(plan.total_quantity)) == qty
+        and _matches_price(params, command, claimed)
+        and _same_optional_decimal(command.stop_price, claimed.stop_price)
+        and command.leverage == claimed.leverage
+        and command.reduce_only == claimed.reduce_only
+        and command.post_only == claimed.post_only
+    )
+
+
 async def find_outcome(session: AsyncSession, claimed: OrderProposal) -> Outcome:
     """Look up whether the order of a proposal exists.
 
-    The plan carries the ID of its proposal as idempotency key. Only a command makes it an
-    order, because the plan is stored before the command.
+    The plan carries the ID of its proposal as idempotency key. Only a matching create
+    command makes it this proposal's order, because the plan is stored before the command
+    and a collided key may belong to a different order.
 
     Args:
         session: Transaction of the caller.
         claimed: The reserved proposal.
 
     Returns:
-        The plan when the owner's order exists. A refusal when the key is used up without
-        such an order. Nothing when there is no plan, so the owner can try again.
+        The plan when the owner's matching order exists. A refusal when the key is used up
+        without a matching order. Nothing when there is no plan, so the owner can try again.
     """
     plan = await session.scalar(
         select(ExecutionPlan).where(
@@ -347,16 +415,17 @@ async def find_outcome(session: AsyncSession, claimed: OrderProposal) -> Outcome
     if plan is None:
         return Outcome()
     command = await session.scalar(
-        select(TradeCommand.public_id)
+        select(TradeCommand)
         .where(
             TradeCommand.plan_public_id == plan.public_id,
             TradeCommand.command_type == "create",
             TradeCommand.user_public_id == claimed.owner_user_public_id,
             TradeCommand.wallet_public_id == claimed.wallet_public_id,
         )
+        .order_by(TradeCommand.id.asc())
         .limit(1)
     )
-    if command is None:
+    if command is None or not _matches_proposed_order(plan, command, claimed):
         return Outcome(refusal_code="order_not_made")
     return Outcome(plan_public_id=plan.public_id)
 

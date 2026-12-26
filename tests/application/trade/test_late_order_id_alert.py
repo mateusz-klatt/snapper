@@ -242,3 +242,75 @@ async def test_store_order_ids_acquires_orders_in_sorted_client_id_order(
         live_wallet_reconciliation._REMEMBER_RETRY_TIMEOUT_S,
     )
     assert recorded == ["cid-a", "cid-z"]
+
+
+async def test_poison_pending_order_id_does_not_block_healthy_sibling(
+    placements: _Placements, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One poison entry in pending_order_ids falls back cleanly so siblings commit.
+
+    Given: Two pending Kraken order IDs where batch persistence fails and one ID
+        persistently raises during per-order fallback while its sibling succeeds.
+    When: A refresh runs.
+    Then: The healthy sibling is persisted and cleared from pending_order_ids, while
+        only the poison ID remains pending and raises WalletSafetyIssue.
+    """
+    first, second = placements.case.request(0.1), await placements.case.other_buy(0.1)
+    healthy_cid, poison_cid = sorted([first.client_order_id, second.client_order_id])
+    kept = {
+        request.client_order_id: await placements.place(request, _BROKEN)
+        for request in (first, second)
+    }
+    placements.use(placements.writer)
+    real_store = KrakenWalletAdmission._store_order_ids
+
+    async def flaky_store(
+        gate: KrakenWalletAdmission, order_ids: dict[str, str], timeout_s: float
+    ) -> None:
+        """Fail any write containing the poison client_order_id."""
+        if poison_cid in order_ids:
+            raise RuntimeError("poison entry")
+        await real_store(gate, order_ids, timeout_s)
+
+    monkeypatch.setattr(KrakenWalletAdmission, "_store_order_ids", flaky_store)
+    await placements.gate.refresh()
+
+    assert await placements.case.venue_id(healthy_cid) == kept[healthy_cid]
+    assert await placements.case.venue_id(poison_cid) is None
+    assert placements.gate.pending_order_ids == {poison_cid: kept[poison_cid]}
+    assert placements.alerts.call_args_list == [((WalletSafetyIssue(poison_cid),),)]
+
+
+async def test_all_pending_order_ids_recover_individually_after_batch_failure(
+    placements: _Placements, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a batch write fails transiently and every per-order retry succeeds, clear all.
+
+    Given: Two pending Kraken order IDs where the batch call fails but each single-order
+        fallback succeeds.
+    When: A refresh runs.
+    Then: Both IDs persist, pending_order_ids is empty, and no WalletSafetyIssue fires.
+    """
+    first, second = placements.case.request(0.1), await placements.case.other_buy(0.1)
+    kept = {
+        request.client_order_id: await placements.place(request, _BROKEN)
+        for request in (first, second)
+    }
+    placements.use(placements.writer)
+    real_store = KrakenWalletAdmission._store_order_ids
+
+    async def fail_batch_only(
+        gate: KrakenWalletAdmission, order_ids: dict[str, str], timeout_s: float
+    ) -> None:
+        """Fail multi-order batches while allowing single-order fallback writes."""
+        if len(order_ids) > 1:
+            raise RuntimeError("transient batch failure")
+        await real_store(gate, order_ids, timeout_s)
+
+    monkeypatch.setattr(KrakenWalletAdmission, "_store_order_ids", fail_batch_only)
+    await placements.gate.refresh()
+
+    for client_id, exchange_id in kept.items():
+        assert await placements.case.venue_id(client_id) == exchange_id
+    assert placements.gate.pending_order_ids == {}
+    placements.alerts.assert_not_called()
