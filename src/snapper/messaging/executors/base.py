@@ -9426,13 +9426,17 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Start the review over for an order that the venue shows as open again.
 
         What the venue says is filled can't shrink, so it counts as reported.
-        It isn't final, because an open order can fill further.
+        It isn't final, because an open order can fill further. An order that
+        was closed during the read is left alone, so that a later report can
+        still reopen it.
 
         Args:
             pending: Tracked order whose ``fill_lock`` the caller doesn't hold.
             snapshot: Venue read that shows the order as open.
         """
         async with pending.fill_lock:
+            if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                return
             pending.forget_inferred_fill()
             if pending.terminal_review_at is not None:
                 pending.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
@@ -10956,7 +10960,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Hold a confirmed terminal until the fill that the venue reports is booked.
 
         Without this a repeated cancel reply or stream frame that states no
-        quantity could close the order before the deferred booking runs.
+        quantity could close the order before the deferred booking runs. An
+        order that was closed during the read is left alone, so that a later
+        report can still reopen it.
 
         Args:
             pending: Tracked order with a requested cancel or stream terminal.
@@ -10967,6 +10973,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return
         async with pending.fill_lock:
+            if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                return
             self._update_cancel_fill_floor(
                 pending,
                 reported_filled=snapshot.filled,

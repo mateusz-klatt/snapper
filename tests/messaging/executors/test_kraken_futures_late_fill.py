@@ -7,6 +7,7 @@ from datetime import datetime
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -637,3 +638,30 @@ async def test_journaled_order_is_left_to_its_journal(venue: _Venue) -> None:
     futures = ExchangeEnum.KRAKEN_FUTURES
     assert await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
     assert (venue.booked, venue.tracked, venue.recorded) == (1.5, False, [None])
+
+
+@pytest.mark.parametrize("status", ["ENTERED_BOOK", "CANCELLED"])
+async def test_late_status_of_a_closed_order_changes_nothing(venue: _Venue, status: str) -> None:
+    """Leave an order alone that was closed while its status was read.
+
+    Given: A cancelled order with 0.5 booked, whose status is being read.
+    When: The order is closed, and only then the status arrives with 1.5 filled.
+    Then: The status isn't noted, so the next report of 1.5 reopens the order.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    executor = venue.executor
+
+    def close_first(*_: object, **__: object) -> dict[str, list[dict[str, object]]]:
+        """Close the order before the answer is there."""
+        executor._retired_pending["c1"] = executor.pending_orders.pop("c1")
+        reply = _open_status()
+        reply["orders"][0]["status"] = status
+        cast(dict[str, object], reply["orders"][0]["order"])["filled"] = 1.5
+        return reply
+
+    venue.library.get_orders_status.side_effect = close_first
+    await venue.reconcile(61)
+    assert (venue.pending.cancel_reported_filled, venue.pending.cancel_proven_filled) == (0.5, None)
+    assert executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
