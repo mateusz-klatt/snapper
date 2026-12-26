@@ -1,6 +1,8 @@
 """Verify Kraken's authenticated evidence for one-shot spot cash orders."""
 
 import errno
+from datetime import UTC
+from datetime import datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -848,6 +850,30 @@ async def test_read_kraken_order_fills_normalizes_optional_trade_metadata(
                     "ordertxid": "O1",
                     "vol": "0.00002",
                     "price": "50000",
+                    "time": "253402300800",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1e1000000",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
                     "cost": "-1",
                     "time": "1700000001",
                     "ledgers": ["L1", "L2"],
@@ -965,3 +991,55 @@ async def test_read_kraken_order_fills_rejects_missing_posting_after_batch_looku
         new=AsyncMock(return_value={"L1": _posting("T1", "XXBT", "0.00002", "0")}),
     ):
         assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+@pytest.mark.parametrize(
+    ("raw_time", "expected_timestamp"),
+    [
+        ("1798286400.1235", datetime(2026, 12, 26, 12, 0, 0, 123500, tzinfo=UTC)),
+        ("1798286400.123456", datetime(2026, 12, 26, 12, 0, 0, 123456, tzinfo=UTC)),
+        ("1798286400.9999999", datetime(2026, 12, 26, 12, 0, 0, 999999, tzinfo=UTC)),
+        (
+            "1798286400.9999999999999999999",
+            datetime(2026, 12, 26, 12, 0, 0, 999999, tzinfo=UTC),
+        ),
+        (
+            "253402300799.9999999999999999999",
+            datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC),
+        ),
+        ("0.0000001", datetime(1970, 1, 1, 0, 0, 0, 0, tzinfo=UTC)),
+    ],
+)
+async def test_read_kraken_order_fills_converts_decimal_timestamps_without_float_drift(
+    raw_time: str, expected_timestamp: datetime
+) -> None:
+    """Convert QueryTrades Unix timestamps via exact Decimal microsecond flooring.
+
+    Given: A QueryTrades entry carrying a 4-decimal, 6-decimal, or sub-microsecond
+        Unix epoch timestamp string,
+    When: read_kraken_order_fills parses the trade timestamp,
+    Then: The resulting UTC datetime matches exact integer Decimal microsecond flooring
+        without binary64 float rounding drift across microsecond or second boundaries.
+    """
+    orders = {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}}
+    trades = {
+        "T1": {
+            "ordertxid": "O1",
+            "vol": "0.00002",
+            "price": "50000.0",
+            "cost": "1.0",
+            "time": raw_time,
+            "trade_id": 42,
+            "maker": False,
+            "ledgers": ["L1", "L2"],
+        }
+    }
+    ledgers = {
+        "L1": _posting("T1", "XXBT", "0.00002", "0"),
+        "L2": _posting("T1", "ZEUR", "-1", "0.01"),
+    }
+    read = AsyncMock(side_effect=[orders, trades, ledgers])
+    fills = await read_kraken_order_fills(read, "O1", _currency_code)
+    assert fills is not None
+    assert len(fills) == 1
+    assert fills[0].timestamp == expected_timestamp

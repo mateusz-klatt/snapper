@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import ROUND_FLOOR
 from decimal import Decimal
 from decimal import InvalidOperation
@@ -65,6 +66,11 @@ _TRADE_BALANCE_FIELDS: Final = ("eb", "tb", "m", "n", "c", "v")
 _TRADE_BALANCE_OPTIONAL_MARGIN_LEVEL: Final = "ml"
 _MALFORMED_LOOKUP: Final = "Kraken private lookup envelope is malformed"
 _LOOKUP_BATCH_SIZE: Final = 20
+_UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_UNIX_DELTA: Final = datetime.max.replace(tzinfo=UTC) - _UNIX_EPOCH
+_MAX_UNIX_TIMESTAMP_EXCLUSIVE: Final = Decimal(
+    _MAX_UNIX_DELTA.days * 86_400 + _MAX_UNIX_DELTA.seconds + 1
+)
 
 
 class KrakenLedgerPermissionMissingError(RuntimeError):
@@ -498,6 +504,22 @@ def _parse_maker_flag(raw: object) -> LiquidityIndicator | None:
     return None
 
 
+def _unix_decimal_to_utc(time_dec: Decimal) -> datetime | None:
+    """Convert a positive Unix epoch Decimal to UTC by exact microsecond truncation."""
+    if time_dec >= _MAX_UNIX_TIMESTAMP_EXCLUSIVE:
+        return None
+    _, digits, exponent = time_dec.as_tuple()
+    assert isinstance(exponent, int)
+    shift = exponent + 6
+    if shift >= 0:
+        total_microseconds = int("".join(map(str, digits))) * (10**shift)
+    else:
+        kept = digits[:shift]
+        total_microseconds = int("".join(map(str, kept))) if kept else 0
+    seconds, microseconds = divmod(total_microseconds, 1_000_000)
+    return _UNIX_EPOCH + timedelta(seconds=seconds, microseconds=microseconds)
+
+
 def _parse_kraken_order_trade(
     txid: str, raw: object, order_id: str
 ) -> _KrakenOrderTradeDetail | None:
@@ -514,6 +536,9 @@ def _parse_kraken_order_trade(
     time_dec = Decimal(time_text)
     if len(ledger_ids) < 2 or quantity <= 0 or price_dec <= 0 or time_dec <= 0:
         return None
+    timestamp = _unix_decimal_to_utc(time_dec)
+    if timestamp is None:
+        return None
     raw_cost = trade.get("cost")
     cost_text = _decimal_text(raw_cost, "cost") if raw_cost is not None else None
     if cost_text is not None and Decimal(cost_text) < 0:
@@ -524,7 +549,7 @@ def _parse_kraken_order_trade(
         price_text=price_text,
         size_text=size_text,
         cost_text=cost_text,
-        timestamp=datetime.fromtimestamp(float(time_dec), tz=UTC),
+        timestamp=timestamp,
         trade_number=_parse_optional_trade_number(trade.get("trade_id")),
         liquidity_ind=_parse_maker_flag(trade.get("maker")),
         ledger_ids=ledger_ids,
