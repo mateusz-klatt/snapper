@@ -5964,7 +5964,9 @@ class Repository(ABC):
         ...
 
     @abstractmethod
-    async def filter_missing_candles(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+    async def filter_missing_candles(
+        self, rows: list[CandleUpsertRow], *, allow_unknown_statistics: bool = False
+    ) -> list[CandleUpsertRow]:
         """Validate up to 720 native minutes and return copies of apparently absent keys.
 
         This read-only hint checks all knowledge versions without acquiring a
@@ -5975,7 +5977,11 @@ class Repository(ABC):
 
     @abstractmethod
     async def insert_missing_candles(
-        self, rows: list[CandleUpsertRow], session: AsyncSession | None = None
+        self,
+        rows: list[CandleUpsertRow],
+        session: AsyncSession | None = None,
+        *,
+        allow_unknown_statistics: bool = False,
     ) -> list[CandleUpsertRow]:
         """Insert closed native minutes only when their complete natural key has no history.
 
@@ -6017,6 +6023,29 @@ class Repository(ABC):
                 (instrument, timeframe, ``open_at``). A row whose current zero
                 differs in physical id, ``public_id`` or ``timestamp``, checked
                 again under the writer fence, is skipped.
+
+        Returns:
+            Correctable rows in dry-run, otherwise corrected rows after commit.
+        """
+        ...
+
+    @abstractmethod
+    async def correct_false_zero_candles_from_ohlcv(
+        self,
+        rows: list[CandleUpsertRow],
+        *,
+        dry_run: bool = False,
+    ) -> list[CandleUpsertRow]:
+        """Replace flat synthesized zero minutes disproved by positive native volume.
+
+        Used for venues whose historical OHLCV API omits trade count and VWAP
+        (such as Kraken Futures Charts). Accepts strictly ``1m`` native rows
+        whose ``vwap`` and ``trades`` may be ``None``; only rows with positive
+        volume (or positive trade count) disprove a synthesized zero bar.
+
+        Args:
+            rows: Complete closed native 1m minutes stamped at actual acquisition.
+            dry_run: Return the correctable rows without a writer fence or a write.
 
         Returns:
             Correctable rows in dry-run, otherwise corrected rows after commit.
@@ -15357,18 +15386,24 @@ class SQLAlchemyRepository(Repository):
             )
         return Candle.instrument_public_id.in_(instruments)
 
-    async def filter_missing_candles(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+    async def filter_missing_candles(
+        self, rows: list[CandleUpsertRow], *, allow_unknown_statistics: bool = False
+    ) -> list[CandleUpsertRow]:
         """Read all-version key presence without locking writers or allocating public IDs.
 
         Args:
             rows: At most 720 complete closed native one-minute candidates.
+            allow_unknown_statistics: Permit ``vwap=None`` and ``trades=None``
+                while keeping ``timeframe == "1m"`` strictly enforced.
 
         Returns:
             Copies of original absent candidates, retaining input order and provenance.
         """
         if not rows:
             return []
-        normalized = self._validate_missing_candle_batch(rows)
+        normalized = self._validate_missing_candle_batch(
+            rows, allow_unknown_statistics=allow_unknown_statistics
+        )
         async with self.session() as session:
             missing = await self._filter_missing_candle_rows(session, normalized)
         keys = {self._candle_natural_key(row) for row in missing}
@@ -15379,12 +15414,21 @@ class SQLAlchemyRepository(Repository):
         ]
 
     def _validate_missing_candle_batch(
-        self, rows: list[CandleUpsertRow], source: Literal["native", "calculated"] = "native"
+        self,
+        rows: list[CandleUpsertRow],
+        source: Literal["native", "calculated"] = "native",
+        *,
+        allow_unknown_statistics: bool = False,
     ) -> list[CandleUpsertRow]:
         """Validate the entire input before any read or write transaction is opened."""
         if len(rows) > 720:
             raise ValueError("missing candle insert batch exceeds 720 rows")
-        normalized = self._normalize_reconciled_candle_rows(rows, source)
+        normalized = self._normalize_reconciled_candle_rows(
+            rows,
+            source,
+            allow_unknown_statistics=allow_unknown_statistics,
+            venue_bars=False,
+        )
         if self.dialect_name not in {"sqlite", "postgresql"}:
             raise NotImplementedError(
                 "missing candle insertion supports only SQLite and PostgreSQL"
@@ -15468,7 +15512,11 @@ class SQLAlchemyRepository(Repository):
         return [row for row, key in zip(rows, keys, strict=True) if key not in present]
 
     async def insert_missing_candles(
-        self, rows: list[CandleUpsertRow], session: AsyncSession | None = None
+        self,
+        rows: list[CandleUpsertRow],
+        session: AsyncSession | None = None,
+        *,
+        allow_unknown_statistics: bool = False,
     ) -> list[CandleUpsertRow]:
         """Atomically insert at most 720 absent complete native one-minute candles.
 
@@ -15499,6 +15547,8 @@ class SQLAlchemyRepository(Repository):
                 and call this once per transaction: a second call for other
                 instruments would take its locks out of order and could
                 deadlock with a live writer.
+            allow_unknown_statistics: Permit ``vwap=None`` and ``trades=None``
+                while keeping ``timeframe == "1m"`` strictly enforced.
 
         Returns:
             Normalized copies inserted by this call. Without a supplied session,
@@ -15507,7 +15557,9 @@ class SQLAlchemyRepository(Repository):
         """
         if not rows:
             return []
-        normalized = self._validate_missing_candle_batch(rows)
+        normalized = self._validate_missing_candle_batch(
+            rows, allow_unknown_statistics=allow_unknown_statistics
+        )
         if session is not None:
             return await self._insert_missing_candles_in_session(
                 session, normalized, path="insert_missing_candles"
@@ -15554,9 +15606,56 @@ class SQLAlchemyRepository(Repository):
         if not rows:
             return []
         normalized = self._validate_missing_candle_batch(rows, source)
+        return await self._apply_false_zero_corrections(
+            normalized,
+            dry_run=dry_run,
+            expected_predecessors=expected_predecessors,
+            allow_unknown_statistics=False,
+        )
+
+    async def correct_false_zero_candles_from_ohlcv(
+        self,
+        rows: list[CandleUpsertRow],
+        *,
+        dry_run: bool = False,
+    ) -> list[CandleUpsertRow]:
+        """Recheck and replace false-zero minutes using OHLCV rows without trade counts.
+
+        Args:
+            rows: At most 720 complete closed native 1m rows with optional VWAP/trades.
+            dry_run: Return correctable rows without acquiring a writer fence.
+
+        Returns:
+            Normalized correctable rows in dry-run, otherwise the corrected rows
+            after commit acknowledgement.
+        """
+        if not rows:
+            return []
+        normalized = self._validate_missing_candle_batch(
+            rows, "native", allow_unknown_statistics=True
+        )
+        return await self._apply_false_zero_corrections(
+            normalized,
+            dry_run=dry_run,
+            expected_predecessors=None,
+            allow_unknown_statistics=True,
+        )
+
+    async def _apply_false_zero_corrections(
+        self,
+        normalized: list[CandleUpsertRow],
+        *,
+        dry_run: bool,
+        expected_predecessors: Mapping[tuple[str, str, datetime], CandlePredecessor] | None,
+        allow_unknown_statistics: bool,
+    ) -> list[CandleUpsertRow]:
+        """Run lock-free preflight and fenced replacement for false-zero candidates."""
         async with self.session() as preflight:
             targets = self._retain_expected_predecessors(
-                await self._false_zero_targets(preflight, normalized), expected_predecessors
+                await self._false_zero_targets(
+                    preflight, normalized, allow_unknown_statistics=allow_unknown_statistics
+                ),
+                expected_predecessors,
             )
         if dry_run or not targets:
             return [row for row, _ in targets]
@@ -15568,7 +15667,11 @@ class SQLAlchemyRepository(Repository):
                 instruments=(row["instrument_public_id"] for row, _ in targets),
             )
             targets = self._retain_expected_predecessors(
-                await self._false_zero_targets(owned, [row for row, _ in targets]),
+                await self._false_zero_targets(
+                    owned,
+                    [row for row, _ in targets],
+                    allow_unknown_statistics=allow_unknown_statistics,
+                ),
                 expected_predecessors,
             )
             for row, existing in targets:
@@ -15638,7 +15741,11 @@ class SQLAlchemyRepository(Repository):
         return versions
 
     async def _false_zero_targets(
-        self, session: AsyncSession, rows: list[CandleUpsertRow]
+        self,
+        session: AsyncSession,
+        rows: list[CandleUpsertRow],
+        *,
+        allow_unknown_statistics: bool = False,
     ) -> list[tuple[CandleUpsertRow, CandleVersionRow]]:
         """Pair each native row with the current flat zero it disproves.
 
@@ -15665,7 +15772,10 @@ class SQLAlchemyRepository(Repository):
         targets = [
             (row, zeros[key])
             for row, key in zip(rows, keys, strict=True)
-            if key in zeros and self._disproves_false_zero(zeros[key], row)
+            if key in zeros
+            and self._disproves_false_zero(
+                zeros[key], row, allow_unknown_statistics=allow_unknown_statistics
+            )
         ]
         if not targets:
             return []
@@ -15690,16 +15800,25 @@ class SQLAlchemyRepository(Repository):
         ]
 
     @staticmethod
-    def _disproves_false_zero(existing: CandleVersionRow, row: CandleUpsertRow) -> bool:
+    def _disproves_false_zero(
+        existing: CandleVersionRow,
+        row: CandleUpsertRow,
+        *,
+        allow_unknown_statistics: bool = False,
+    ) -> bool:
         """Accept only a flat empty synthesized bar learned before native trade evidence."""
+        has_trades = (
+            row["trades"] > 0
+            if row["trades"] is not None
+            else (allow_unknown_statistics and row["volume"] > 0)
+        )
         return (
             existing["source"] == "synthesized"
             and existing["volume"] == 0
             and existing["trades"] == 0
             and existing["open"] == existing["high"] == existing["low"] == existing["close"]
             and existing["timestamp"] < row["timestamp"]
-            and row["trades"] is not None
-            and row["trades"] > 0
+            and has_trades
         )
 
     async def insert_missing_native_candles(
@@ -15772,7 +15891,7 @@ class SQLAlchemyRepository(Repository):
         now = datetime.now(UTC)
         candidates = [row | {"timestamp": now} for row in rows]
         normalized = self._normalize_reconciled_candle_rows(
-            candidates, source, allow_unknown_statistics=True
+            candidates, source, allow_unknown_statistics=True, venue_bars=True
         )
         async with self.session() as session:
             if dry_run:
@@ -15799,14 +15918,19 @@ class SQLAlchemyRepository(Repository):
         source: _ReconciledCandleSource,
         *,
         allow_unknown_statistics: bool = False,
+        venue_bars: bool | None = None,
     ) -> list[CandleUpsertRow]:
         """Validate the full batch and copy caller data without choosing duplicate winners."""
         normalized: list[CandleUpsertRow] = []
         seen: set[_CandleNaturalKey] = set()
         acquired_before = datetime.now(UTC)
+        allow_venue_bars = allow_unknown_statistics if venue_bars is None else venue_bars
         for original in rows:
             row = cls._normalize_reconciled_candle_row(
-                original, acquired_before, source, allow_unknown_statistics
+                original,
+                acquired_before,
+                source,
+                (allow_unknown_statistics, allow_venue_bars),
             )
             key = cls._candle_natural_key(row)
             if key in seen:
@@ -15821,9 +15945,10 @@ class SQLAlchemyRepository(Repository):
         original: CandleUpsertRow,
         acquired_before: datetime,
         source: _ReconciledCandleSource,
-        allow_unknown_statistics: bool = False,
+        flags: tuple[bool, bool] = (False, False),
     ) -> CandleUpsertRow:
         """Require a coherent closed source-owned candle and preserve acquisition provenance."""
+        allow_unknown_statistics, allow_venue_bars = flags
         required = {
             "instrument_public_id",
             "open_at",
@@ -15847,7 +15972,7 @@ class SQLAlchemyRepository(Repository):
         ):
             raise ValueError("missing candle insert requires its complete typed fields")
         seconds = cls._reconciled_candle_seconds(
-            original["timeframe"], source, venue_bars=allow_unknown_statistics
+            original["timeframe"], source, venue_bars=allow_venue_bars
         )
         if original["source"] != source or original["complete"] is not True:
             raise ValueError("candle reconciliation requires its complete source-owned rows")

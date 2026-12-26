@@ -443,19 +443,22 @@ class TestKrakenFuturesMarketDataPublisher:
 
     @pytest.mark.asyncio
     async def test_attempt_liveness_recovery_disconnects_and_ensures(self) -> None:
-        """Futures liveness recovery rebuilds the websocket client.
+        """Futures liveness recovery rebuilds only the public websocket client.
 
         Given: A Futures publisher with an attached exchange client,
         When: Liveness recovery is attempted,
-        Then: The client disconnects and reconnects its websocket.
+        Then: The client resets partial trade-built state, closes its public
+            websocket without tearing down REST catchup, and reconnects.
         """
         publisher = KrakenFuturesMarketDataPublisher(symbols=["BTC-USD-PERP"])
         client = MagicMock()
-        client.disconnect = AsyncMock()
+        client.disconnect_websocket = AsyncMock()
         client._ensure_ws_connected = AsyncMock()
+        client.subscription_health_snapshot.return_value = {}
         publisher._exchange_client = client
         await publisher._attempt_liveness_recovery("stale")
-        client.disconnect.assert_awaited_once()
+        client.reset_trade_candle_epoch.assert_called_once()
+        client.disconnect_websocket.assert_awaited_once()
         client._ensure_ws_connected.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -471,8 +474,9 @@ class TestKrakenFuturesMarketDataPublisher:
         publisher = KrakenFuturesMarketDataPublisher(symbols=["BTC-USD-PERP"])
         publisher._trade_confirmed_products.add("PF_XBTUSD")
         client = MagicMock()
-        client.disconnect = AsyncMock()
+        client.disconnect_websocket = AsyncMock()
         client._ensure_ws_connected = AsyncMock()
+        client.subscription_health_snapshot.return_value = {}
         publisher._exchange_client = client
 
         await publisher._attempt_liveness_recovery("stale")

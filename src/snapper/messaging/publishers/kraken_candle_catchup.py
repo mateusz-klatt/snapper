@@ -8,23 +8,118 @@ from collections import deque
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from functools import lru_cache
 from time import monotonic
+from typing import Protocol
 
 from loguru import logger
 
 from snapper.data.repository import Repository
 from snapper.data.repository_types import CandleRow
 from snapper.data.repository_types import CandleUpsertRow
-from snapper.infrastructure.exchanges.contracts import CandleUpdate
-from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.publishers.native_candle_finalizer import is_complete_historical_minute
 from snapper.messaging.publishers.native_candle_finalizer import window_seconds
+
+
+class ClosedMinuteCandle(Protocol):
+    """Structural contract for one validated closed 1m venue candle."""
+
+    @property
+    def open(self) -> float:
+        """Return opening price.
+
+        Returns:
+            Minute opening price.
+        """
+        ...
+
+    @property
+    def high(self) -> float:
+        """Return high price.
+
+        Returns:
+            Minute high price.
+        """
+        ...
+
+    @property
+    def low(self) -> float:
+        """Return low price.
+
+        Returns:
+            Minute low price.
+        """
+        ...
+
+    @property
+    def close(self) -> float:
+        """Return closing price.
+
+        Returns:
+            Minute closing price.
+        """
+        ...
+
+    @property
+    def volume(self) -> float:
+        """Return traded volume.
+
+        Returns:
+            Minute traded volume.
+        """
+        ...
+
+    @property
+    def vwap(self) -> float | None:
+        """Return optional volume-weighted average price.
+
+        Returns:
+            Volume-weighted average price, or ``None`` when unavailable.
+        """
+        ...
+
+    @property
+    def trades(self) -> int | None:
+        """Return optional trade count.
+
+        Returns:
+            Executed trade count, or ``None`` when unavailable.
+        """
+        ...
+
+    @property
+    def interval_begin(self) -> datetime:
+        """Return UTC minute opening timestamp.
+
+        Returns:
+            Timezone-aware UTC minute start timestamp.
+        """
+        ...
+
+
+class ClosedCandleHistoryClient(Protocol):
+    """Structural contract for bounded closed-1m venue REST catchup."""
+
+    async def get_closed_1m_candles(
+        self, symbol: str, start: datetime, end: datetime
+    ) -> Sequence[ClosedMinuteCandle]:
+        """Fetch closed native 1m candles inside ``[start, end)``.
+
+        Args:
+            symbol: Native instrument symbol.
+            start: Inclusive UTC range start.
+            end: Exclusive UTC range end.
+
+        Returns:
+            Ordered sequence of validated closed 1m candles.
+        """
+        ...
 
 
 class CatchupDeferredError(RuntimeError):
@@ -71,6 +166,7 @@ class CatchupPolicy:
         "SOL-USD",
     )
     sweep_spacing_seconds: float = 3.0
+    allow_unknown_statistics: bool = False
 
     def __post_init__(self) -> None:
         """Reject policies that would remove a resource or pacing bound."""
@@ -187,7 +283,12 @@ def _catchup_window_minutes(begin: datetime, width: int) -> frozenset[datetime]:
 
 
 def complete_repair_windows(
-    rows: list[CandleRow], start: datetime, end: datetime, timeframes: list[str]
+    rows: list[CandleRow],
+    start: datetime,
+    end: datetime,
+    timeframes: list[str],
+    *,
+    allow_unknown_statistics: bool = False,
 ) -> list[CatchupRepairWindow]:
     """Prove contiguous full minute grids without filling any absent minute.
 
@@ -196,6 +297,8 @@ def complete_repair_windows(
         start: First minute reconciled by the native history pass.
         end: Exclusive closed-minute horizon of that pass.
         timeframes: Supported higher timeframes to reconcile.
+        allow_unknown_statistics: Permit ``vwap=None`` and ``trades=None`` on
+            venues whose native history omits those fields.
 
     Returns:
         Closed windows whose every canonical minute is present exactly once.
@@ -204,7 +307,9 @@ def complete_repair_windows(
     invalid: set[datetime] = set()
     for row in rows:
         stamp = row["open_at"]
-        if stamp in valid or not is_complete_historical_minute(row, end):
+        if stamp in valid or not is_complete_historical_minute(
+            row, end, allow_unknown_statistics=allow_unknown_statistics
+        ):
             invalid.add(stamp)
         valid.add(stamp)
     valid.difference_update(invalid)
@@ -246,7 +351,7 @@ class KrakenCandleCatchup:
     def __init__(
         self,
         repository: Repository,
-        client: KrakenExchangeClient,
+        client: ClosedCandleHistoryClient,
         callbacks: CatchupCallbacks,
         policy: CatchupPolicy = CatchupPolicy(),
     ) -> None:
@@ -257,12 +362,13 @@ class KrakenCandleCatchup:
                 corrects disproved synthesized zeros.
             client: Existing publisher client owning routed public REST transport.
             callbacks: Publisher identity, provenance and repair boundaries.
-            policy: Finite per-pass and scheduling budgets.
+            policy: Finite per-pass, provenance and scheduling budgets.
         """
         self._repository = repository
         self._client = client
         self._callbacks = callbacks
         self._policy = policy
+        self._allow_unknown_statistics = policy.allow_unknown_statistics
         self._priority_cursor = 0
         self._fair_cursor = 0
         self._priority_size = 0
@@ -650,8 +756,8 @@ class KrakenCandleCatchup:
         author = self._callbacks.clock()
         rows = [self._row(candle, instrument, author) for candle in candles]
         self._enter_phase("read")
-        missing = await self._repository.filter_missing_candles(rows)
-        zeros = await self._repository.correct_false_zero_candles(rows, dry_run=True)
+        missing = await self._filter_missing(rows)
+        zeros = await self._correct_false_zeros(rows, dry_run=True)
         inserts = {row["open_at"] for row in missing}
         corrections = {row["open_at"] for row in zeros}
         changes = inserts | corrections
@@ -672,6 +778,32 @@ class KrakenCandleCatchup:
         self._enter_phase("commit")
         await self._commit_chunks(symbol, start, end, chunks)
 
+    async def _filter_missing(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        """Delegate absent-minute preflight with the configured statistics policy."""
+        if self._allow_unknown_statistics:
+            return await self._repository.filter_missing_candles(
+                rows, allow_unknown_statistics=True
+            )
+        return await self._repository.filter_missing_candles(rows)
+
+    async def _insert_missing_default(self, rows: list[CandleUpsertRow]) -> list[CandleUpsertRow]:
+        """Insert missing 1m rows with the configured statistics policy."""
+        if self._allow_unknown_statistics:
+            return await self._repository.insert_missing_candles(
+                rows, allow_unknown_statistics=True
+            )
+        return await self._repository.insert_missing_candles(rows)
+
+    async def _correct_false_zeros(
+        self, rows: list[CandleUpsertRow], *, dry_run: bool = False
+    ) -> list[CandleUpsertRow]:
+        """Run false-zero preflight or correction under the configured statistics policy."""
+        if self._allow_unknown_statistics:
+            return await self._repository.correct_false_zero_candles_from_ohlcv(
+                rows, dry_run=dry_run
+            )
+        return await self._repository.correct_false_zero_candles(rows, dry_run=dry_run)
+
     async def _commit_chunks(
         self,
         symbol: str,
@@ -681,8 +813,8 @@ class KrakenCandleCatchup:
     ) -> None:
         """Notify repairs of acknowledged changes even if a later commit fails or defers."""
         changed: set[datetime] = set()
-        insert = self._callbacks.insert_missing or self._repository.insert_missing_candles
-        correct = self._callbacks.correct_zero or self._repository.correct_false_zero_candles
+        insert = self._callbacks.insert_missing or self._insert_missing_default
+        correct = self._callbacks.correct_zero or self._correct_false_zeros
         try:
             for missing, zeros in chunks:
                 if missing:
@@ -694,7 +826,9 @@ class KrakenCandleCatchup:
             if changed:
                 await self._callbacks.committed(symbol, start, end, frozenset(changed))
 
-    def _row(self, candle: CandleUpdate, instrument: str, author: datetime) -> CandleUpsertRow:
+    def _row(
+        self, candle: ClosedMinuteCandle, instrument: str, author: datetime
+    ) -> CandleUpsertRow:
         """Preserve venue fields with actual knowledge time and producer provenance.
 
         Args:

@@ -359,6 +359,7 @@ _ORIGINAL_GET_RECONNECT_WAIT: Any = getattr(
 )
 _ORIGINAL_RUN: Any = getattr(ConnectSpotWebsocketBase, "_ConnectSpotWebsocketBase__run")
 _ORIGINAL_INIT: Any = ConnectSpotWebsocketBase.__init__
+_ORIGINAL_FUTURES_INIT: Any = ConnectFuturesWebsocket.__init__
 
 
 def _parse_retry_after(headers: Any) -> float | None:
@@ -824,6 +825,16 @@ def _pool_reconnect_wait(pool: EgressPool, connector_id: int) -> float:
     return wait
 
 
+def _patched_futures_init(self: ConnectFuturesWebsocket, *args: Any, **kwargs: Any) -> None:
+    """Register a Futures connector with the publisher carried in ``_CURRENT_PUBLISHER``."""
+    _ORIGINAL_FUTURES_INIT(self, *args, **kwargs)
+    publisher = _CURRENT_PUBLISHER.get()
+    if publisher is not None:
+        connector_id = id(self)
+        _CONNECTOR_PUBLISHERS[connector_id] = publisher
+        weakref.finalize(self, _unregister_connector, connector_id)
+
+
 def _patched_init(self: ConnectSpotWebsocketBase, *args: Any, **kwargs: Any) -> None:
     """Register the connector with the publisher carried in ``_CURRENT_PUBLISHER``.
 
@@ -1095,6 +1106,7 @@ async def _patched_futures_reconnect(self: ConnectFuturesWebsocket) -> None:
             stock behaviour (bare raise).
     """
     public_pool = _public_reconnect_pool(id(self))
+    _notify_spot_feed_break(id(self))
     self.state = WSState.RECONNECTING
     _kraken_futures_ws.LOG.info("Websocket start connect/reconnect")
     if public_pool is None:
@@ -1362,6 +1374,7 @@ def apply_kraken_futures_pool_routing() -> None:
     if _FUTURES_PATCH_APPLIED[0]:
         return
     setattr(_kraken_futures_ws, "connect", _wrap_connect_factory(_ws_client.connect))
+    setattr(ConnectFuturesWebsocket, "__init__", _patched_futures_init)
     setattr(
         ConnectFuturesWebsocket,
         "_ConnectFuturesWebsocket__reconnect",

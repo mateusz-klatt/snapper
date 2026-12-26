@@ -17,9 +17,16 @@ The publisher uses public (anonymous) WebSocket connections.
 """
 
 import asyncio
+import math
+import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
+from functools import partial
+from itertools import islice
+from time import monotonic
 from typing import Any
 from typing import Final
 from uuid import uuid7
@@ -28,6 +35,7 @@ from loguru import logger
 
 from snapper.application.process_manager.process_parameters import PublisherSymbolsParameters
 from snapper.application.process_manager.registry import register_process
+from snapper.application.process_manager.run_recorder import list_running_strategy_inputs
 from snapper.config.settings import AppSettings
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
@@ -39,6 +47,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import upsert_scd2
+from snapper.data.repository_types import CandleRow
 from snapper.infrastructure.exchanges._subscription_health import _SymbolEntry
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
@@ -50,8 +59,20 @@ from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.infrastructure.symbols.functions import native_to_kraken_futures_ws
 from snapper.infrastructure.symbols.functions import resolve_symbol_public_id
 from snapper.messaging.publishers.base import MarketDataPublisherService
+from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
+from snapper.messaging.publishers.candle_aggregator import CandleAggregator
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
+from snapper.messaging.publishers.kraken_candle_catchup import CatchupRepairWindow
+from snapper.messaging.publishers.kraken_candle_catchup import KrakenCandleCatchup
+from snapper.messaging.publishers.kraken_candle_catchup import complete_repair_windows
+from snapper.messaging.publishers.kraken_candle_catchup import repair_read_start
 from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
+from snapper.messaging.publishers.minute_completion import live_from_minute
+from snapper.messaging.publishers.native_candle_finalizer import window_seconds
 from snapper.messaging.schemas.data import SymbolAliasUpdateData
+from snapper.messaging.topics.builders import parse_market_topic
 from snapper.messaging.topics.builders import system_topic
 
 apply_kraken_futures_pool_routing()
@@ -63,9 +84,41 @@ Lowered from the 300 s base default: the Futures trade feed aggregates the
 whole perpetuals universe, which trades effectively continuously, so a 60 s
 silence reliably indicates a dark feed rather than a quiet market, and a
 multi-minute outage is detected and recovered in ~1 minute rather than five."""
+_CATCHUP_REPAIR_SOURCE_ROW_LIMIT: Final[int] = 2880
+"""Bound a reconciliation expanded to complete enclosing UTC days."""
+_STRATEGY_SYMBOL_REFRESH_S: Final[float] = 60.0
+_STRATEGY_SYMBOL_FAILURE_RETRY_S: Final[float] = 10.0
+_STRATEGY_SYMBOL_READ_TIMEOUT_S: Final[float] = 5.0
+_STRATEGY_CATCHUP_PREFIX_LIMIT: Final[int] = 5
+_FUTURES_CATCHUP_PRIORITY_SYMBOLS: Final[tuple[str, ...]] = (
+    "BTC-USD-PERP",
+    "ETH-USD-PERP",
+    "SOL-USD-PERP",
+    "XRP-USD-PERP",
+)
 _RUNTIME_CHANNEL_SOURCE: Final[str] = "kraken_futures_publisher_runtime"
 _RUNTIME_CHANNEL_REASON: Final[str] = "Learned: trade not confirmed while ticker confirmed"
 _RUNTIME_TERMINAL_TRACKER_REASON: Final[str] = "runtime learned trade channel unavailable"
+
+
+@dataclass(frozen=True)
+class _KrakenFuturesStrategySymbols:
+    """Native Kraken Futures symbols covered by exact subscriptions or topic prefixes."""
+
+    symbols: frozenset[str] = frozenset()
+    prefixes: tuple[str, ...] = ()
+
+    def __contains__(self, symbol: object) -> bool:
+        """Match a native symbol on live and Futures-sourced paper candle topics."""
+        if not isinstance(symbol, str):
+            return False
+        return symbol in self.symbols or (
+            bool(self.prefixes)
+            and (
+                f"market.kraken_futures.{symbol}.candles.".startswith(self.prefixes)
+                or f"market.paper.kraken_futures.{symbol}.candles.".startswith(self.prefixes)
+            )
+        )
 
 
 @register_process(
@@ -97,13 +150,19 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
     """
 
     def __init__(self, symbols: list[str]) -> None:
-        """Initialize Kraken Futures publisher runtime-learning state.
+        """Initialize Kraken Futures publisher runtime-learning and catchup state.
 
         Args:
             symbols: Native symbols selected for this publisher process.
         """
         super().__init__(symbols)
         self._trade_confirmed_products: set[str] = set()
+        self._startup_liveness_armed = False
+        self._candle_catchup: KrakenCandleCatchup | None = None
+        self._strategy_symbols = _KrakenFuturesStrategySymbols()
+        self._strategy_symbol_refresh_at = -math.inf
+        self._strategy_symbol_refresh_task: asyncio.Task[None] | None = None
+        self._strategy_symbol_read_failed = False
 
     @staticmethod
     def get_default_parameters(settings: AppSettings) -> dict[str, Any]:
@@ -162,6 +221,46 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
         """
         return True
 
+    def _allow_unknown_catchup_statistics(self) -> bool:
+        """Kraken Futures Charts 1m history omits VWAP and trade counts."""
+        return True
+
+    def _configure_candle_grid(self, aggregator: CandleAggregator) -> None:
+        """Require a full minute grid for higher-TF bars once minute completion is on.
+
+        Kraken Futures has bounded Charts REST catchup for lost minutes, so any
+        window missing an interior minute fails closed instead of publishing a
+        truncated bar and is rebuilt once every minute commits to storage.
+
+        Args:
+            aggregator: The freshly built aggregator.
+        """
+        aggregator.require_full_grid(self._trade_minute_is_live, self._minute_grid_active)
+
+    def _minute_grid_active(self) -> bool:
+        """Return whether minute completion is active and producing flat bars."""
+        return self._minute_emitter is not None and self._minute_completion_active()
+
+    def _trade_minute_is_live(self, symbol: str, minute_ts: int) -> bool:
+        """Return whether a Futures symbol's trade stream was live for the whole minute.
+
+        Args:
+            symbol: Native Kraken Futures symbol.
+            minute_ts: UNIX start of the minute.
+
+        Returns:
+            True when the trade subscription entered its live stretch before ``minute_ts``.
+        """
+        client = self._exchange_client
+        if client is None:
+            return False
+        try:
+            product = native_to_kraken_futures_ws(symbol)
+        except ValueError:
+            return False
+        since = client.trade_live_since(product)
+        return since is not None and minute_ts >= live_from_minute(since)
+
     def _confirmed_trade_roster(self) -> dict[str, int]:
         """Return Futures symbols whose ``trade`` subscription is confirmed now.
 
@@ -196,6 +295,7 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
         leak across publisher restarts.
         """
         token = _CURRENT_PUBLISHER.set(self)
+        self._startup_liveness_armed = False
         try:
             await super().start()
         finally:
@@ -482,11 +582,342 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
         """
         return 0
 
-    async def _attempt_liveness_recovery(self, reason: str) -> None:
-        """Recover stale market data by rebuilding the public WS client.
+    def _feed_break_resume_at(self) -> datetime:
+        """Resume at the next whole minute because a break discards its partial minute."""
+        return super()._feed_break_resume_at() + timedelta(minutes=1)
 
-        Opens a minute-completion feed break around the rebuild so no minute
-        spanning the reconnect is asserted as observed.
+    def _suspend_candle_synthesis_across_break(self) -> None:
+        """Void interrupted higher-TF buckets, reset partial 1m state, and trigger catchup."""
+        super()._suspend_candle_synthesis_across_break()
+        client = self._exchange_client
+        if client is not None:
+            client.reset_trade_candle_epoch()
+            trade_products = [
+                product
+                for (channel, product) in client.subscription_health_snapshot()
+                if channel == "trade"
+            ]
+            if trade_products:
+                client.await_trade_replay(trade_products)
+        self._request_candle_catchup()
+
+    def _on_sdk_reconnect_wait(self) -> None:
+        """Fence candle synthesis and minute completion when the SDK starts reconnecting."""
+        self._suspend_candle_synthesis_across_break()
+        self._mark_minute_feed_break()
+
+    def _request_candle_catchup(self) -> None:
+        """Wake the bounded Futures catchup worker after a feed break or recovery."""
+        if self._candle_catchup is not None:
+            self._candle_catchup.request()
+
+    def _recover_voided_candle_windows(self, voided: list[_CandleRepairKey]) -> None:
+        """Queue voided higher-TF windows for repair once Charts catchup fills their minutes.
+
+        Args:
+            voided: Windows the live aggregator can no longer emit as complete.
+        """
+        policy = self._persist_policy
+        eligible: list[_CandleRepairKey] = []
+        for key in voided:
+            if not self._has_futures_history_identity(key.symbol):
+                continue
+            if policy is not None and not policy.should_persist(
+                ExchangeEnum.KRAKEN_FUTURES, "candles", key.symbol
+            ):
+                continue
+            eligible.append(key)
+        self._schedule_voided_candle_recoveries(eligible)
+
+    @staticmethod
+    def _has_futures_history_identity(symbol: str) -> bool:
+        """Return whether ``symbol`` maps to a valid Kraken Futures product identifier."""
+        try:
+            native_to_kraken_futures_ws(symbol)
+        except ValueError:
+            return False
+        return True
+
+    def _candle_repair_key_protected(self, key: _CandleRepairKey) -> bool:
+        """Protect strategy symbols and core Futures perpetuals from queue eviction."""
+        return (
+            key.symbol in self._strategy_symbols or key.symbol in _FUTURES_CATCHUP_PRIORITY_SYMBOLS
+        )
+
+    def _candle_repair_priority_symbols(self) -> _KrakenFuturesStrategySymbols | None:
+        """Expose cached Futures strategy subscriptions and refresh when repairs are pending."""
+        if self.running and (
+            self._strategy_symbol_read_failed
+            or not self._pending_candle_repairs.keys().isdisjoint(self._voided_candle_windows)
+        ):
+            retry_at = self._request_strategy_symbol_refresh()
+            if self._strategy_symbol_read_failed:
+                self._next_candle_repair_at = min(self._next_candle_repair_at, retry_at)
+        return self._strategy_symbols
+
+    def _request_strategy_symbol_refresh(self, *, force: bool = False) -> float:
+        """Schedule one bounded Futures strategy-input lookup at a time."""
+        now = monotonic()
+        task = self._strategy_symbol_refresh_task
+        if task is not None and not task.done():
+            return math.inf
+        if not force and now < self._strategy_symbol_refresh_at:
+            return self._strategy_symbol_refresh_at
+        self._strategy_symbol_refresh_at = now + _STRATEGY_SYMBOL_REFRESH_S
+        task = asyncio.create_task(self._refresh_strategy_symbols())
+        self._strategy_symbol_refresh_task = task
+        self._recovery_tasks.add(task)
+        task.add_done_callback(self._recovery_tasks.discard)
+        return math.inf
+
+    def _refresh_catchup_strategy_symbols(self) -> asyncio.Task[None] | None:
+        """Refresh Futures strategy symbols on reconnect catchup."""
+        if not self.running:
+            return None
+        self._request_strategy_symbol_refresh(force=True)
+        return self._strategy_symbol_refresh_task
+
+    async def _refresh_strategy_symbols(self) -> None:
+        """Reload running Futures strategy input symbols from the repository."""
+        try:
+            async with asyncio.timeout(_STRATEGY_SYMBOL_READ_TIMEOUT_S):
+                topics = await list_running_strategy_inputs(self._require_repository())
+            symbols = frozenset(
+                parsed.instrument
+                for topic in topics
+                if (parsed := parse_market_topic(topic)) is not None
+                and (parsed.source_exchange or parsed.exchange) == ExchangeEnum.KRAKEN_FUTURES
+            )
+            prefixes = tuple(sorted(topic for topic in topics if topic.endswith(".")))
+            refreshed = _KrakenFuturesStrategySymbols(symbols, prefixes)
+            if refreshed != self._strategy_symbols:
+                self._strategy_symbols = refreshed
+                self._reclassify_candle_repair_protection()
+            self._strategy_symbol_read_failed = False
+        except Exception as error:
+            self._strategy_symbol_refresh_at = monotonic() + _STRATEGY_SYMBOL_FAILURE_RETRY_S
+            if not self._strategy_symbol_read_failed:
+                logger.warning(
+                    "Kraken Futures candle recovery strategy lookup failed ({})",
+                    type(error).__name__,
+                )
+            self._strategy_symbol_read_failed = True
+            self._candle_repair_event.set()
+
+    def _catchup_strategy_priority(
+        self, symbols: list[str], configured: tuple[str, ...]
+    ) -> list[str]:
+        """Prioritize exact Futures strategy symbols plus bounded prefix matches."""
+        if self.running:
+            self._request_strategy_symbol_refresh()
+        cached = self._strategy_symbols
+        exact = [symbol for symbol in symbols if symbol in cached.symbols]
+        fair = [
+            symbol
+            for symbol in symbols
+            if symbol not in cached.symbols and symbol not in configured
+        ]
+        prefix_limit = min(_STRATEGY_CATCHUP_PREFIX_LIMIT, max(0, len(fair) - 1))
+        return [*exact, *islice((symbol for symbol in fair if symbol in cached), prefix_limit)]
+
+    def _catchup_symbols(self, subscribed: list[str]) -> list[str]:
+        """Resolve subscribed Futures symbols eligible for candle persistence and catchup."""
+        policy = self._persist_policy
+        if policy is None:
+            roster = get_available_kraken_futures_symbols() if "*" in subscribed else subscribed
+            return sorted(filter(self._has_futures_history_identity, set(roster)))
+        selected = {
+            symbol
+            for exchange, symbol in policy.iter_persisted_instruments("candles")
+            if exchange == ExchangeEnum.KRAKEN_FUTURES
+        }
+        if "*" in selected:
+            selected = set(get_available_kraken_futures_symbols())
+        return sorted(
+            symbol
+            for symbol in selected
+            if ("*" in subscribed or symbol in subscribed)
+            and policy.should_persist(ExchangeEnum.KRAKEN_FUTURES, "candles", symbol)
+            and self._has_futures_history_identity(symbol)
+        )
+
+    async def _reconcile_catchup_repairs(
+        self, symbol: str, start: datetime, end: datetime, changed: frozenset[datetime]
+    ) -> None:
+        """Schedule historical-only higher-TF repairs once full Futures minute grids commit."""
+        if self._candle_aggregator is None:
+            return
+        timeframes = [tf for tf in self.settings.timeframes if tf in SUPPORTED_SYNTHESIS_TIMEFRAMES]
+        if not timeframes:
+            return
+        now = datetime.now(UTC)
+        rows = await self._require_repository().get_candles(
+            symbol,
+            "1m",
+            repair_read_start(start, timeframes),
+            end - timedelta(microseconds=1),
+            ExchangeEnum.KRAKEN_FUTURES,
+            now,
+            limit=_CATCHUP_REPAIR_SOURCE_ROW_LIMIT,
+            order="asc",
+        )
+        windows = complete_repair_windows(
+            rows, start, end, timeframes, allow_unknown_statistics=True
+        )
+        revised_windows = [window for window in windows if not window.minutes.isdisjoint(changed)]
+        unchanged_windows = [window for window in windows if window.minutes.isdisjoint(changed)]
+        for window in revised_windows:
+            self._schedule_seeded_incomplete_candle_repair_key(
+                _CandleRepairKey(symbol, window.timeframe, window.begin),
+                window.minutes,
+                historical_only=True,
+                revised=True,
+            )
+        existing = await self._existing_higher_tf_windows(symbol, unchanged_windows, rows)
+        for window in unchanged_windows:
+            if (window.timeframe, window.begin) in existing:
+                continue
+            self._schedule_seeded_incomplete_candle_repair_key(
+                _CandleRepairKey(symbol, window.timeframe, window.begin),
+                window.minutes,
+                historical_only=True,
+                revised=False,
+            )
+
+    async def _existing_higher_tf_windows(
+        self,
+        symbol: str,
+        windows: list[CatchupRepairWindow],
+        source_rows: list[CandleRow],
+    ) -> set[tuple[str, datetime]]:
+        """Return unchanged higher-TF windows whose stored row already matches its 1m sources."""
+        if not windows:
+            return set()
+        by_timeframe: dict[str, dict[datetime, CatchupRepairWindow]] = {}
+        for window in windows:
+            by_timeframe.setdefault(window.timeframe, {})[window.begin] = window
+        source_by_minute = {row["open_at"]: row for row in source_rows if row["complete"]}
+        repository = self._require_repository()
+        existing: set[tuple[str, datetime]] = set()
+        for timeframe, window_by_begin in by_timeframe.items():
+            persisted = await repository.get_candles(
+                symbol,
+                timeframe,
+                min(window_by_begin),
+                max(window_by_begin),
+                ExchangeEnum.KRAKEN_FUTURES,
+                None,
+                complete=True,
+                order="asc",
+            )
+            for row in persisted:
+                matched = window_by_begin.get(row["open_at"])
+                if (
+                    matched is not None
+                    and row["timeframe"] == timeframe
+                    and row["complete"]
+                    and self._persisted_higher_tf_matches_sources(
+                        symbol, matched, row, source_by_minute
+                    )
+                ):
+                    existing.add((timeframe, row["open_at"]))
+        return existing
+
+    def _persisted_higher_tf_matches_sources(
+        self,
+        symbol: str,
+        window: CatchupRepairWindow,
+        persisted: CandleRow,
+        source_by_minute: dict[datetime, CandleRow],
+    ) -> bool:
+        """Compare a stored higher-TF row against the exact 1m grid including null provenance."""
+        if persisted["source"] != "synthesized":
+            return True
+        window_end = window.begin + timedelta(seconds=window_seconds(window.timeframe))
+        repair_aggregator = CandleAggregator(
+            [window.timeframe], live_epoch=window.begin, forward_fill=True
+        )
+        constituents = [source_by_minute[minute] for minute in sorted(window.minutes)]
+        for row in constituents:
+            repair_aggregator.fold(self._candle_update_from_row(row, symbol))
+        vwap_unknown = any(row["vwap"] is None and row["volume"] > 0 for row in constituents)
+        trades_unknown = any(row["trades"] is None for row in constituents)
+        persisted_values: tuple[object, ...] = (
+            persisted["open"],
+            persisted["high"],
+            persisted["low"],
+            persisted["close"],
+            persisted["volume"],
+            persisted["vwap"],
+            persisted["trades"],
+        )
+        return any(
+            timeframe == window.timeframe
+            and candidate.interval_begin == window.begin
+            and persisted_values
+            == (
+                candidate.open,
+                candidate.high,
+                candidate.low,
+                candidate.close,
+                candidate.volume,
+                None if vwap_unknown else candidate.vwap,
+                None if trades_unknown else candidate.trades,
+            )
+            for timeframe, candidate in repair_aggregator.flush(window_end)
+        )
+
+    async def _start_extra_background_tasks(
+        self, symbols_to_subscribe: list[str]
+    ) -> list[asyncio.Task[None]]:
+        """Start bounded Kraken Futures Charts 1m catchup alongside live ingestion."""
+        client = self._exchange_client
+        if client is None:
+            return []
+        self._candle_catchup = KrakenCandleCatchup(
+            self._require_repository(),
+            client,
+            CatchupCallbacks(
+                symbols=partial(self._catchup_symbols, symbols_to_subscribe),
+                resolve=self._ensure_instrument,
+                committed=self._reconcile_catchup_repairs,
+                active=lambda: self.running,
+                tracker=self._tracker,
+                strategy_priority=self._catchup_strategy_priority,
+                refresh_strategy=self._refresh_catchup_strategy_symbols,
+            ),
+            CatchupPolicy(
+                priority_symbols=_FUTURES_CATCHUP_PRIORITY_SYMBOLS,
+                allow_unknown_statistics=True,
+            ),
+        )
+        return [asyncio.create_task(self._candle_catchup.run())]
+
+    def _check_feed_liveness(self) -> None:
+        """Arm the Futures liveness guard only once live consumers exist.
+
+        Startup seeds higher timeframes from storage before live tick and trade
+        consumers are scheduled. Counting seed duration as feed silence triggered
+        a 60 s liveness recovery immediately after restart and purged every
+        seeded 1h/4h/1d bucket across all contracts (#1098).
+        """
+        if self._tick_consumer_task is None:
+            self._startup_liveness_armed = False
+            return
+        if not self._startup_liveness_armed:
+            now = time.monotonic()
+            self._last_message_at = now
+            self._last_candle_msg_at = now
+            self._startup_liveness_armed = True
+            return
+        super()._check_feed_liveness()
+
+    async def _attempt_liveness_recovery(self, reason: str) -> None:
+        """Recover stale market data by rebuilding only the public WS client.
+
+        Fences candle synthesis and minute completion, resets partial 1m state,
+        keeps the REST catchup pool alive via :meth:`disconnect_websocket`, and
+        triggers catchup once the socket rebuilds.
 
         Args:
             reason: Liveness trigger reason for log context.
@@ -495,10 +926,11 @@ class KrakenFuturesMarketDataPublisher(MarketDataPublisherService[KrakenFuturesE
             None.
         """
         logger.error("kraken_futures publisher: liveness recovery triggered ({})", reason)
+        self._suspend_candle_synthesis_across_break()
         self._mark_minute_feed_break()
         client = self._exchange_client
         if client is not None:
-            await client.disconnect()
+            await client.disconnect_websocket()
             await client._ensure_ws_connected()
 
     def _get_liveness_recovery_threshold_s(self) -> int:

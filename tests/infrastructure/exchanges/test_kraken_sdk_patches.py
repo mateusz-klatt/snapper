@@ -866,6 +866,35 @@ class TestPatchedReconnect:
 class TestPatchedFuturesReconnect:
     """Hardened Futures ``__reconnect``: same #143 teardown safety."""
 
+    def test_futures_connector_registers_with_current_publisher(self) -> None:
+        """Spec — ``ConnectFuturesWebsocket`` registers its owning publisher when constructed.
+
+        Given: The Kraken Futures teardown patch is applied.
+        When: Connectors are constructed outside and inside a ``_CURRENT_PUBLISHER`` scope
+            and the scoped connector is garbage-collected.
+        Then: Only the scoped connector registers in ``_CONNECTOR_PUBLISHERS`` and its entry
+            is pruned on collection.
+        """
+        apply_kraken_ws_teardown_hardening()
+        unscoped = ConnectFuturesWebsocket(
+            MagicMock(spec=FuturesWSClient), "example.com", AsyncMock()
+        )
+        assert get_registered_publisher(id(unscoped)) is None
+
+        publisher = MagicMock()
+        token = _CURRENT_PUBLISHER.set(publisher)
+        try:
+            scoped = ConnectFuturesWebsocket(
+                MagicMock(spec=FuturesWSClient), "example.com", AsyncMock()
+            )
+            scoped_id = id(scoped)
+            assert get_registered_publisher(scoped_id) is publisher
+        finally:
+            _CURRENT_PUBLISHER.reset(token)
+        del scoped
+        gc.collect()
+        assert get_registered_publisher(scoped_id) is None
+
     @pytest.mark.asyncio
     async def test_raises_max_reconnect_error_at_budget(self) -> None:
         """Spec — stock bare MaxReconnectError semantics are preserved.
@@ -4474,10 +4503,9 @@ async def test_sdk_public_vpn_refusals_reconnect_without_charging_restart_budget
     assert getattr(connector, counter) == 0
     if exchange == "kraken_futures":
         publisher._on_sdk_reconnect_attempt.assert_not_called()
-        publisher._on_sdk_reconnect_wait.assert_not_called()
     else:
         publisher._on_sdk_reconnect_attempt.assert_called_once_with()
-        assert publisher._on_sdk_reconnect_wait.call_count == wait_count
+    assert publisher._on_sdk_reconnect_wait.call_count == wait_count
 
 
 async def test_public_sdk_budget_exhaustion_after_a_vpn_is_reserved_propagates(
