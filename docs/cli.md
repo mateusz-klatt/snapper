@@ -2734,38 +2734,58 @@ snapper mcp-oauth list-clients
 Each line shows `client_id`, `name`, `active`, `auth_method`, `created`,
 `live_grants` (unrevoked grants) and `last_token_issued`. The last field shows
 the latest code exchange or refresh, or `never`. The command omits secrets,
-secret hashes and grant and user identifiers.
+secret hashes and grant and user identifiers. If the clients can't be read, it
+prints only the error class and SQLSTATE and exits with code `1`.
 
 ### `mcp-oauth deactivate-client`
 
 Turns off one registered client and revokes all its live grants and their
-refresh tokens in one transaction.
+refresh tokens in one transaction. Preview the change first, then pass the
+printed `plan_digest` when you deactivate the client.
 
 ```bash
 snapper mcp-oauth deactivate-client \
     --client-id <client-id> \
     --operator <name> \
     --dry-run
+
+snapper mcp-oauth deactivate-client \
+    --client-id <client-id> \
+    --operator <name> \
+    --expected-digest <plan-digest>
 ```
 
 | Option | Type | Default | Description |
 | ------ | ---- | ------- | ----------- |
 | `--client-id ID` | string | required | Exact identifier of the registered client |
 | `--operator NAME` | string | required | Operator name recorded on the audit row |
-| `--dry-run` | flag | off | Print the effect and commit nothing |
+| `--dry-run` | flag | off | Preview the effect and `plan_digest` without committing |
+| `--expected-digest SHA256` | string | none | `plan_digest` of the checked dry run. Required without `--dry-run`, ignored with it |
 
-Omit `--dry-run` to commit the change and record one `control` audit row
+The digest is a SHA-256 over the plan version, client identifier, operator,
+active flag and sorted live grant identifiers. The real command computes it
+again under the client lock before it writes anything. If the digest is missing
+or anything in the plan changed after the preview, such as a new grant, it
+refuses and changes nothing. Run the dry run again and check the new plan.
+
+The real command records one `control` audit row
 (`transport=cli`, `message_type=mcp-oauth-deactivate-client`) with the operator,
 the client and the revoked grant identifiers. The client's access tokens,
 refresh tokens, pending consents and unused codes stop working at once. Other
 clients are not affected.
 
-Running it again prints `action=none` and writes nothing. An unknown client
-or a blank operator causes exit code `1`. If a concurrent change to an owner
-or grant conflicts with the operation, the command rolls back and exits
-with code `1`. Verify the dry run again before retrying. The registration
-stays in the database, and no command turns it back on. To reconnect the
-assistant, provision a new client.
+Running it again prints `action=none` and writes nothing, with or without a
+digest. An unknown client or a blank operator causes exit code `1`. If a
+concurrent change to an owner or grant conflicts with the operation, the
+command rolls back and exits with code `1`. Verify the dry run again before
+retrying.
+
+Any other failure, such as a lost database connection, prints only the error
+class and SQLSTATE and exits with code `1`. The change may or may not have been
+committed. Run `list-clients` to read the current status before you retry.
+
+The registration remains in the audit history. To reconnect the assistant,
+provision a new client.
 
 ### `dev-mint-pat`
 

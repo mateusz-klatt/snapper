@@ -1,6 +1,7 @@
 """Integration tests for the MCP OAuth client provisioning CLI."""
 
 import asyncio
+import hashlib
 import json
 from datetime import UTC
 from datetime import datetime
@@ -13,6 +14,8 @@ from uuid import uuid7
 import bcrypt
 import pytest
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
 import snapper.cli.mcp_oauth as mcp_oauth_cli
@@ -559,6 +562,8 @@ def test_set_client_scopes_revokes_affected_grants_and_blocks_restore_reactivati
 _CREATED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 _TARGET_CLIENT = "client-target"
 _OTHER_CLIENT = "client-other"
+_MARKER = "marker-secret"
+_UNCONFIRMED = "The outcome is unknown. Run list-clients to check the current status."
 
 
 async def _seed_rows(database_url: str, *rows: Base) -> None:
@@ -655,6 +660,28 @@ def retirement_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
 def _deactivate_args(client_id: str, operator: str = " mateusz ") -> list[str]:
     """Build one ``deactivate-client`` command line."""
     return ["mcp-oauth", "deactivate-client", "--client-id", client_id, "--operator", operator]
+
+
+def _apply_args(runner: CliRunner, client_id: str) -> list[str]:
+    """Preview a deactivation and build the command line that applies that plan."""
+    preview = runner.invoke(app, [*_deactivate_args(client_id), "--dry-run"])
+    assert preview.exit_code == 0, preview.stderr
+    fields = dict(line.split("=", 1) for line in preview.stdout.splitlines() if "=" in line)
+    return [*_deactivate_args(client_id), "--expected-digest", fields["plan_digest"]]
+
+
+async def _revoke_grant(database_url: str, grant_id: str) -> None:
+    """Revoke one grant the way a concurrent OAuth request does."""
+    repository = SQLAlchemyRepository(database_url)
+    assert await MCPOAuthStore(repository).revoke_grant(grant_id, datetime.now(UTC))
+    await repository.engine.dispose()
+
+
+def _leaky_database_error() -> OperationalError:
+    """Build a database error whose statement, values, and cause carry a marker."""
+    return OperationalError(
+        f"SELECT {_MARKER}", {"token": _MARKER}, Exception(f"host {_MARKER} refused")
+    )
 
 
 def _load_deactivation_audit(database_url: str) -> list[Control]:
@@ -767,9 +794,11 @@ def test_deactivate_client_retires_only_its_target_once(
 
     Given: Two clients, each with a live grant, refresh token, and unused code; the target
         has a second grant.
-    When: The operator runs a dry run, the real command, and the real command again.
-    Then: The dry run changes nothing, the real run retires only the target with one audit
-        row, the repeat reports no action, and no output carries a secret or grant identifier.
+    When: The operator runs a dry run, the real command with its digest, and then repeats
+        the command with the used digest, without a digest, and as a dry run.
+    Then: The dry run changes nothing and prints a reproducible digest, the real run retires
+        only the target with one audit row, each repeat reports no action, and no output
+        carries a secret or grant identifier.
     """
     asyncio.run(
         _seed_rows(retirement_database, _client_row(_TARGET_CLIENT), _client_row(_OTHER_CLIENT))
@@ -784,17 +813,27 @@ def test_deactivate_client_retires_only_its_target_once(
         )
     )
     arguments = _deactivate_args(_TARGET_CLIENT)
+    grant_list = ",".join(f'"{grant}"' for grant in sorted(grant for grant, _ in targets))
+    plan = (
+        f'{{"client_id":"{_TARGET_CLIENT}","is_active":true,"live_grant_ids":[{grant_list}],'
+        '"operator":"mateusz","version":1}'
+    )
+    digest = hashlib.sha256(plan.encode()).hexdigest()
 
     dry = runner.invoke(app, [*arguments, "--dry-run"])
     assert dry.exit_code == 0, dry.stderr
-    assert f"client_id={_TARGET_CLIENT} action=dry-run\nrevoked_grants=2\n" in dry.stdout
+    assert dry.stdout.startswith(
+        f"client_id={_TARGET_CLIENT} action=dry-run\nrevoked_grants=2\nplan_digest={digest}\n"
+    )
+    applying = _apply_args(runner, _TARGET_CLIENT)
+    assert applying[-1] == digest
     assert asyncio.run(_load_client(retirement_database, _TARGET_CLIENT)) is not None
     for target in targets:
         state = asyncio.run(_load_grant_and_refresh_state(retirement_database, *target))
         assert state == (False, False)
     assert _load_deactivation_audit(retirement_database) == []
 
-    applied = runner.invoke(app, arguments)
+    applied = runner.invoke(app, applying)
     assert applied.exit_code == 0, applied.stderr
     assert f"client_id={_TARGET_CLIENT} action=deactivated\nrevoked_grants=2\n" in applied.stdout
     assert asyncio.run(_load_client(retirement_database, _TARGET_CLIENT)) is None
@@ -802,9 +841,10 @@ def test_deactivate_client_retires_only_its_target_once(
         state = asyncio.run(_load_grant_and_refresh_state(retirement_database, *target))
         assert state == (True, True)
 
-    repeated = runner.invoke(app, arguments)
-    repeated_dry = runner.invoke(app, [*arguments, "--dry-run"])
-    for repeat in (repeated, repeated_dry):
+    repeats = [
+        runner.invoke(app, args) for args in (applying, arguments, [*arguments, "--dry-run"])
+    ]
+    for repeat in repeats:
         assert repeat.exit_code == 0, repeat.stderr
         assert f"client_id={_TARGET_CLIENT} action=none\nrevoked_grants=0\n" in repeat.stdout
 
@@ -825,7 +865,7 @@ def test_deactivate_client_retires_only_its_target_once(
     assert not asyncio.run(_consume_code(retirement_database, "raw-target-code", _TARGET_CLIENT))
     assert asyncio.run(_consume_code(retirement_database, "raw-other-code", _OTHER_CLIENT))
 
-    output = "".join(run.stdout + run.stderr for run in (dry, applied, repeated, repeated_dry))
+    output = "".join(run.stdout + run.stderr for run in (dry, applied, *repeats))
     refresh_hashes = [hash_token(f"raw-{refresh}") for _, refresh in targets]
     private = [value for target in targets for value in target] + refresh_hashes
     assert not [value for value in ("secret-hash", "raw-", *private) if value in output]
@@ -877,6 +917,7 @@ def test_deactivate_client_rolls_back_on_concurrent_change(
     """
     asyncio.run(_seed_rows(retirement_database, _client_row(_TARGET_CLIENT)))
     targets = [_seed_connection(retirement_database, _TARGET_CLIENT) for _ in range(2)]
+    applying = _apply_args(runner, _TARGET_CLIENT)
     revoke_grant = OAuthTransaction.revoke_grant
     revoked: list[str] = []
 
@@ -890,7 +931,7 @@ def test_deactivate_client_rolls_back_on_concurrent_change(
 
     with monkeypatch.context() as patch:
         patch.setattr(OAuthTransaction, "revoke_grant", _conflict_on_second)
-        refused = runner.invoke(app, _deactivate_args(_TARGET_CLIENT))
+        refused = runner.invoke(app, applying)
 
     assert len(revoked) == 1
     assert refused.exit_code == 1
@@ -902,7 +943,7 @@ def test_deactivate_client_rolls_back_on_concurrent_change(
         assert state == (False, False)
     assert _load_deactivation_audit(retirement_database) == []
 
-    retried = runner.invoke(app, _deactivate_args(_TARGET_CLIENT))
+    retried = runner.invoke(app, applying)
     assert retried.exit_code == 0, retried.stderr
     assert "action=deactivated\nrevoked_grants=2\n" in retried.stdout
 
@@ -916,20 +957,146 @@ def test_deactivate_client_commits_nothing_without_its_audit_row(
 
     Given: A client with a live grant and an audit row that cannot be built.
     When: The operator deactivates the client.
-    Then: The command fails and the client, grant, and refresh token stay live.
+    Then: The command fails without the error text, and the client, grant, and refresh
+        token stay live.
     """
     asyncio.run(_seed_rows(retirement_database, _client_row(_TARGET_CLIENT)))
     target = _seed_connection(retirement_database, _TARGET_CLIENT)
+    applying = _apply_args(runner, _TARGET_CLIENT)
 
     def _broken_audit(_message_type: str, _payload: str, _now: datetime) -> NoReturn:
-        raise RuntimeError("audit unavailable")
+        raise RuntimeError(_MARKER)
 
     monkeypatch.setattr(mcp_oauth_cli, "_audit_row", _broken_audit)
-    result = runner.invoke(app, _deactivate_args(_TARGET_CLIENT))
+    result = runner.invoke(app, applying)
 
     assert result.exit_code == 1
-    assert isinstance(result.exception, RuntimeError)
+    assert result.stderr == f"Operation failed (RuntimeError). {_UNCONFIRMED}\n"
     assert asyncio.run(_load_client(retirement_database, _TARGET_CLIENT)) is not None
     state = asyncio.run(_load_grant_and_refresh_state(retirement_database, *target))
     assert state == (False, False)
     assert _load_deactivation_audit(retirement_database) == []
+
+
+@pytest.mark.parametrize("change", ["missing", "wrong", "operator", "new-grant", "replaced-grant"])
+def test_deactivate_client_refuses_a_plan_that_was_not_previewed(
+    retirement_database: str, runner: CliRunner, change: str
+) -> None:
+    """Only the exact previewed plan can be committed.
+
+    Given: A previewed client whose digest is then left out or altered, or whose operator or
+        live grants change before the real command.
+    When: The operator runs the real command, and then again with a fresh preview.
+    Then: The first run is refused before any write or audit row and reveals neither the
+        current digest nor a grant identifier, and the freshly previewed run succeeds.
+    """
+    asyncio.run(_seed_rows(retirement_database, _client_row(_TARGET_CLIENT)))
+    targets = [_seed_connection(retirement_database, _TARGET_CLIENT) for _ in range(2)]
+    applying = _apply_args(runner, _TARGET_CLIENT)
+    message = "--expected-digest does not match the current plan. Run --dry-run again"
+    if change == "missing":
+        applying = _deactivate_args(_TARGET_CLIENT)
+        message = "--expected-digest is required. Run --dry-run and pass its plan_digest"
+    elif change == "wrong":
+        applying = [*applying[:-1], "0" * 64]
+    elif change == "operator":
+        applying = [*_deactivate_args(_TARGET_CLIENT, "someone-else"), *applying[-2:]]
+    else:
+        if change == "replaced-grant":
+            asyncio.run(_revoke_grant(retirement_database, targets.pop()[0]))
+        targets.append(_seed_connection(retirement_database, _TARGET_CLIENT))
+
+    refused = runner.invoke(app, applying)
+
+    assert refused.exit_code == 1
+    assert refused.stdout == ""
+    assert refused.stderr == f"refused: {message}\n"
+    assert asyncio.run(_load_client(retirement_database, _TARGET_CLIENT)) is not None
+    for target in targets:
+        state = asyncio.run(_load_grant_and_refresh_state(retirement_database, *target))
+        assert state == (False, False)
+    assert _load_deactivation_audit(retirement_database) == []
+
+    applied = runner.invoke(app, _apply_args(runner, _TARGET_CLIENT))
+    assert applied.exit_code == 0, applied.stderr
+    assert f"action=deactivated\nrevoked_grants={len(targets)}\n" in applied.stdout
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["mcp-oauth", "list-clients"],
+        [*_deactivate_args(_TARGET_CLIENT), "--dry-run"],
+        [*_deactivate_args(_TARGET_CLIENT), "--expected-digest", "0" * 64],
+    ],
+    ids=["list", "preview", "apply"],
+)
+@pytest.mark.parametrize(
+    "error",
+    [_leaky_database_error(), ConnectionRefusedError(f"Connect call failed ('{_MARKER}', 5432)")],
+    ids=["sqlalchemy", "socket"],
+)
+def test_retirement_commands_hide_database_error_details(
+    retirement_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+    arguments: list[str],
+    error: Exception,
+) -> None:
+    """A database failure shows its class and never its text.
+
+    Given: A database error that carries SQL, bound values, and connection details, or a
+        raw socket error that names the host.
+    When: The operator runs either command.
+    Then: The command exits one, prints only the error class, and points to ``list-clients``.
+    """
+    assert retirement_database
+
+    async def _fail(_session: AsyncSession, *_args: object, **_kwargs: object) -> NoReturn:
+        raise error
+
+    monkeypatch.setattr(AsyncSession, "execute", _fail)
+    result = runner.invoke(app, arguments)
+
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    assert result.stdout == ""
+    assert result.stderr == f"Operation failed ({type(error).__name__}). {_UNCONFIRMED}\n"
+
+
+def test_deactivate_client_leaves_an_ambiguous_commit_open(
+    retirement_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+) -> None:
+    """A commit whose reply is lost is not reported as rolled back.
+
+    Given: A commit that reaches the database before the connection fails.
+    When: The operator deactivates the client, reads the status, and repeats the command.
+    Then: The failure leaves the outcome open without error details, the listing shows the
+        inactive client, and the repeat reports no action and adds no audit row.
+    """
+    asyncio.run(_seed_rows(retirement_database, _client_row(_TARGET_CLIENT)))
+    _seed_connection(retirement_database, _TARGET_CLIENT)
+    applying = _apply_args(runner, _TARGET_CLIENT)
+    commit = AsyncSession.commit
+
+    async def _commit_then_fail(session: AsyncSession) -> NoReturn:
+        await commit(session)
+        raise _leaky_database_error()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AsyncSession, "commit", _commit_then_fail)
+        failed = runner.invoke(app, applying)
+
+    assert failed.exit_code == 1
+    assert failed.stdout == ""
+    assert failed.stderr == f"Operation failed (OperationalError). {_UNCONFIRMED}\n"
+
+    listed = runner.invoke(app, ["mcp-oauth", "list-clients"])
+    assert " active=no " in listed.stdout
+    assert " live_grants=0 " in listed.stdout
+    repeated = runner.invoke(app, applying)
+    assert repeated.exit_code == 0, repeated.stderr
+    assert f"client_id={_TARGET_CLIENT} action=none\nrevoked_grants=0\n" in repeated.stdout
+    assert len(_load_deactivation_audit(retirement_database)) == 1

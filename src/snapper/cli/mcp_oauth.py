@@ -15,9 +15,15 @@ one client and revokes its grants and refresh tokens in one transaction, with on
 (``message_type=mcp-oauth-deactivate-client``). It takes the client row lock that consent,
 code exchange, and refresh also take, so an exchange that commits first has its tokens
 revoked and one that comes later finds no active client.
+
+``deactivate-client --dry-run`` prints a digest of its plan. The real command needs that
+digest and checks it under the lock before the first write, so a grant added after the
+preview refuses the command. Unexpected failures of both commands show only the error
+class and SQLSTATE, never the message, and leave the outcome open.
 """
 
 import asyncio
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC
@@ -34,6 +40,8 @@ from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.cli.operator_support import database_identity
+from snapper.cli.operator_support import failure_text
+from snapper.cli.operator_support import refuse
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
 from snapper.data.models import Control
@@ -63,6 +71,9 @@ SET_CLIENT_SCOPES_MESSAGE_TYPE = "mcp-oauth-set-client-scopes"
 
 DEACTIVATE_CLIENT_MESSAGE_TYPE = "mcp-oauth-deactivate-client"
 """``message_type`` of the audit row written by ``deactivate-client``."""
+
+DEACTIVATION_PLAN_VERSION = 1
+"""Version hashed into the plan digest; raise it when the plan fields change."""
 
 mcp_oauth_app = typer.Typer(
     add_completion=False,
@@ -100,6 +111,7 @@ class _ClientDeactivation:
 
     action: str
     revoked_grants: int
+    plan_digest: str | None = None
 
 
 def _configured_ceiling() -> frozenset[str]:
@@ -111,6 +123,14 @@ def _fatal(error: OAuthClientProvisioningError) -> NoReturn:
     """Render one safe provisioning refusal and exit nonzero."""
     typer.echo(f"refused: {error}", err=True)
     raise typer.Exit(code=1)
+
+
+def _unconfirmed(error: Exception) -> NoReturn:
+    """Report an unexpected failure without its text or a claim about the commit."""
+    refuse(
+        f"Operation failed ({failure_text(error)}). The outcome is unknown. "
+        "Run list-clients to check the current status."
+    )
 
 
 def _operator_name(operator: str) -> str:
@@ -395,8 +415,14 @@ def list_clients() -> None:
     """List registered clients with their status, live grants, and last issued token.
 
     Read-only: prints one line per client, never a secret, hash, or grant identifier.
+
+    Raises:
+        typer.Exit: When the clients cannot be read.
     """
-    clients = asyncio.run(_list_clients())
+    try:
+        clients = asyncio.run(_list_clients())
+    except Exception as error:
+        _unconfirmed(error)
     if not clients:
         typer.echo("no registered OAuth clients")
     for client in clients:
@@ -409,10 +435,40 @@ def list_clients() -> None:
         )
 
 
+def _deactivation_digest(client: OAuthClient, operator: str, grant_ids: list[str]) -> str:
+    """Hash the canonical plan that a preview shows and the real command must match."""
+    plan: JsonObject = {
+        "version": DEACTIVATION_PLAN_VERSION,
+        "client_id": client.client_id,
+        "is_active": client.is_active,
+        "live_grant_ids": [*sorted(grant_ids)],
+        "operator": operator,
+    }
+    canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _require_previewed_plan(digest: str, expected_digest: str | None) -> None:
+    """Refuse a change whose current plan is not the one the operator previewed."""
+    if expected_digest is None:
+        raise OAuthClientProvisioningError(
+            "--expected-digest is required. Run --dry-run and pass its plan_digest"
+        )
+    if expected_digest != digest:
+        raise OAuthClientProvisioningError(
+            "--expected-digest does not match the current plan. Run --dry-run again"
+        )
+
+
 async def _apply_client_deactivation(
-    repository: Repository, client_id: str, operator: str, *, dry_run: bool
+    repository: Repository,
+    client_id: str,
+    operator: str,
+    *,
+    dry_run: bool,
+    expected_digest: str | None,
 ) -> _ClientDeactivation:
-    """Lock one client, revoke its live grants, turn it off, and audit in one commit."""
+    """Lock one client, check the previewed plan, revoke, turn off, and audit in one commit."""
     async with MCPOAuthStore(repository).begin_write_transaction() as session:
         tx = OAuthTransaction(session)
         client = await tx.client(client_id, active_only=False)
@@ -422,9 +478,11 @@ async def _apply_client_deactivation(
             await session.rollback()
             return _ClientDeactivation(action="none", revoked_grants=0)
         grant_ids = [grant.public_id for grant in await _live_grants(session, client_id)]
+        digest = _deactivation_digest(client, operator, grant_ids)
         if dry_run:
             await session.rollback()
-            return _ClientDeactivation(action="dry-run", revoked_grants=len(grant_ids))
+            return _ClientDeactivation("dry-run", len(grant_ids), plan_digest=digest)
+        _require_previewed_plan(digest, expected_digest)
         now = datetime.now(UTC)
         for grant_id in grant_ids:
             if not await tx.revoke_grant(grant_id, now):
@@ -445,13 +503,17 @@ async def _apply_client_deactivation(
 
 
 async def _deactivate(
-    client_id: str, operator: str, *, dry_run: bool
+    client_id: str, operator: str, *, dry_run: bool, expected_digest: str | None
 ) -> tuple[_ClientDeactivation, str]:
     """Deactivate through the configured repository and name its database."""
     db_url = get_bootstrap_settings().db_url
     try:
         result = await _apply_client_deactivation(
-            get_repository(db_url), client_id, operator, dry_run=dry_run
+            get_repository(db_url),
+            client_id,
+            operator,
+            dry_run=dry_run,
+            expected_digest=expected_digest,
         )
         return result, database_identity(db_url)
     except OAuthTransactionConflictError as error:
@@ -474,8 +536,15 @@ def deactivate_client(
     ],
     dry_run: Annotated[
         bool,
-        typer.Option("--dry-run", help="Print the effect and commit nothing."),
+        typer.Option("--dry-run", help="Preview the effect and its digest without committing."),
     ] = False,
+    expected_digest: Annotated[
+        str | None,
+        typer.Option(
+            "--expected-digest",
+            help="plan_digest of the checked dry run. Required without --dry-run.",
+        ),
+    ] = None,
 ) -> None:
     """Turn off one client and revoke all its grants and refresh tokens.
 
@@ -485,18 +554,28 @@ def deactivate_client(
     Args:
         client_id: Exact identifier of the registered client.
         operator: Operator name recorded on the audit row.
-        dry_run: Print the effect and commit nothing.
+        dry_run: Preview the effect and its digest without committing.
+        expected_digest: Digest printed by the checked dry run.
 
     Raises:
-        typer.Exit: When the operator or client is refused, or an owner or grant
-            changed at the same time.
+        typer.Exit: When the operator, client, or digest is refused, an owner or grant
+            changed at the same time, or the outcome could not be confirmed.
     """
     try:
         result, database = asyncio.run(
-            _deactivate(client_id, _operator_name(operator), dry_run=dry_run)
+            _deactivate(
+                client_id,
+                _operator_name(operator),
+                dry_run=dry_run,
+                expected_digest=expected_digest,
+            )
         )
     except OAuthClientProvisioningError as error:
         _fatal(error)
+    except Exception as error:
+        _unconfirmed(error)
     typer.echo(f"client_id={client_id} action={result.action}")
     typer.echo(f"revoked_grants={result.revoked_grants}")
+    if result.plan_digest is not None:
+        typer.echo(f"plan_digest={result.plan_digest}")
     typer.echo(f"target database: {database}")

@@ -1442,8 +1442,12 @@ client, check the dry run and then deactivate that client.
 ```bash
 snapper mcp-oauth list-clients
 snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name> --dry-run
-snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name>
+snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name> \
+    --expected-digest <plan-digest>
 ```
+
+The dry run prints the `plan_digest` for the last command. If the client gets a
+new grant in the meantime, the command refuses and you check a new dry run.
 
 The list shows each client's live grants and when it last received a token,
 which helps to find the unused ones. Deactivation revokes all grants and
