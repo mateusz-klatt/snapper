@@ -101,6 +101,7 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
 from snapper.application.trade.fill_aliases import fill_aliases
+from snapper.application.trade.fill_aliases import require_agreeing_cash_fill_times
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.order_resolution import (
@@ -2623,6 +2624,10 @@ class TraderCoordinator(RegisterableProcess):
         whichever row happened to be recorded first. For live rows, a
         shared alias also requires the same client and native order.
         """
+        try:
+            require_agreeing_cash_fill_times(fill_events)
+        except AmbiguousSpotFinancingError:
+            return False
         payload_by_key: dict[str, tuple[float, float, str]] = {}
         live_owner_by_key: dict[str, tuple[str | None, str | None]] = {}
         for event in fill_events:

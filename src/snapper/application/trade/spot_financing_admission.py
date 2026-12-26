@@ -12,6 +12,7 @@ committed and again right before the venue send.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -668,13 +669,22 @@ def _witness_matches_scope(
 
 
 def _dedup_fills(fills: Sequence[VenueEvent]) -> list[VenueEvent]:
-    """Drop redelivered fill events using TradeService's identity key rules."""
+    """Drop redelivered fill events after checking their time witnesses."""
     seen: set[str] = set()
+    witnesses: dict[str, tuple[bool, datetime]] = {}
     booked: list[VenueEvent] = []
     for fill in fills:
         keys = tuple(key for key in (fill.exec_id, fill.trade_id) if key) or (
             f"fallback-{fill.client_order_id}-{fill.fill_size}-{fill.fill_price}",
         )
+        witness = fill_window(
+            fill.client_order_id,
+            (fill.exec_id, fill.trade_id),
+            fill.payload_json,
+            fill.venue_timestamp,
+        ).time_witness
+        if any(witnesses.setdefault(key, witness) != witness for key in keys):
+            raise AmbiguousSpotFinancingError("Cash fill observations disagree on execution time")
         if any(key in seen for key in keys):
             continue
         seen.update(keys)
@@ -693,7 +703,11 @@ def _replay_fills(
     log = CashFillLog()
     base_asset = native_base_asset(scope[2])
     quantity_unit = resolve_position_quantity_unit(ExchangeEnum.KRAKEN)
-    for fill in _dedup_fills(fills):
+    try:
+        booked = _dedup_fills(fills)
+    except AmbiguousSpotFinancingError:
+        return 0.0, "conflict"
+    for fill in booked:
         side = (fill.side or "").lower()
         size = fill.fill_size
         fee = 0.0 if fill.fee is None else fill.fee

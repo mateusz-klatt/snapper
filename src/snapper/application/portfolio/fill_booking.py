@@ -462,6 +462,18 @@ class FillWindow:
     earliest: datetime = _EARLIEST
     latest: datetime = _LATEST
 
+    @property
+    def time_witness(self) -> tuple[bool, datetime]:
+        """Describe the execution time evidence that must agree on redelivery.
+
+        A later observation may give the same execution a looser upper bound.
+        An exact time and a range instead make different claims about the fill.
+
+        Returns:
+            Whether the time is exact and the exact time or the range's lower bound.
+        """
+        return self.earliest == self.latest, self.earliest
+
     def overlaps(self, other: FillWindow) -> bool:
         """Check whether the order of two fills is unproven.
 
@@ -504,8 +516,12 @@ def _recorded_by(payload: str) -> datetime:
     try:
         entries = json.loads(payload)
         marks = [entry[EXECUTED_BY_KEY] for entry in entries if EXECUTED_BY_KEY in entry]
-        return datetime.fromisoformat(marks[0]).astimezone(UTC) + _CLOCK_MARGIN
-    except (IndexError, OverflowError, TypeError, ValueError):
+        (mark,) = marks
+        recorded_at = datetime.fromisoformat(mark)
+        if recorded_at.tzinfo is None:
+            return _LATEST
+        return recorded_at.astimezone(UTC) + _CLOCK_MARGIN
+    except (OverflowError, TypeError, ValueError):
         return _LATEST
 
 
@@ -536,7 +552,10 @@ def fill_window(
     if not (marked or corrective or reported_at is None or reported_at.tzinfo is None):
         return FillWindow(reported_at, reported_at)
     latest = _recorded_by(payload) if marked and payload is not None else _LATEST
-    return FillWindow(min(_order_creation_time(client_order_id), latest), latest)
+    earliest = _order_creation_time(client_order_id)
+    if earliest >= latest:
+        return FillWindow()
+    return FillWindow(earliest, latest)
 
 
 def spot_pool_before_fill(

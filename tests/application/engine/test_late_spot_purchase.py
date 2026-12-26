@@ -42,6 +42,7 @@ from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
+from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.spot_financing_admission import _FillWitness
 from snapper.application.trade.spot_financing_admission import _replay_fills
 from snapper.application.trade.trade_service import FillProjection
@@ -815,6 +816,14 @@ def test_only_an_aware_venue_time_dates_a_fill(missing: datetime | None) -> None
         ),
         pytest.param("ffffffff-ffff-7000-8000-000000000001", None, None, None, id="no-such-year"),
         pytest.param(None, '[{"executed_by": "soon"}]', None, None, id="unreadable-mark"),
+        pytest.param(None, '[{"executed_by": "2026-12-26T12:00:00"}]', None, None, id="naive-mark"),
+        pytest.param(
+            _Fill(0, "buy", 1.0, 1.0, created=2).order_id(1),
+            _Fill(0, "buy", 1.0, 1.0, recorded=1).payload,
+            None,
+            None,
+            id="inverted-window",
+        ),
         pytest.param(None, '{"executed_by": 1}', None, None, id="payload-is-no-list"),
         pytest.param(None, '["executed_by"]', None, None, id="mark-is-no-object"),
     ],
@@ -875,8 +884,11 @@ def test_admission_replay_agrees_with_the_position() -> None:
     Then: The pool is flat, holds the rest, and refuses new orders.
     """
 
-    def replay(fills: Sequence[_Fill]) -> tuple[float, str]:
-        """Replay fills with one cash order witness each."""
+    def replay(fills: Sequence[_Fill], duplicate: _Fill | None = None) -> tuple[float, str]:
+        """Replay fills with one cash order witness each and optional redelivery."""
+        numbered = list(enumerate(fills, start=1))
+        if duplicate is not None:
+            numbered.append((len(numbered), duplicate))
         rows = [
             VenueEvent(
                 exec_id=f"exec-{number}",
@@ -889,7 +901,7 @@ def test_admission_replay_agrees_with_the_position() -> None:
                 venue_timestamp=fill.at,
                 payload_json=fill.payload,
             )
-            for number, fill in enumerate(fills, start=1)
+            for number, fill in numbered
         ]
         witnesses = [
             _FillWitness(
@@ -911,6 +923,11 @@ def test_admission_replay_agrees_with_the_position() -> None:
     assert replay(late) == (0.0, "flat")
     assert replay(rest) == (0.5, "spot")
     assert replay(unproven) == (0.0, "conflict")
+    exact = _Fill(3, "buy", 1.0, 100.0, created=1)
+    ranged = exact._replace(recorded=4)
+    assert replay([exact], duplicate=ranged) == (0.0, "conflict")
+    assert replay([ranged], duplicate=exact) == (0.0, "conflict")
+    assert replay([ranged], duplicate=ranged._replace(recorded=5)) == (1.0, "spot")
 
 
 async def _seed(repo: SQLAlchemyRepository, fills: Sequence[_Fill]) -> list[VenueEventRow]:
@@ -1149,6 +1166,70 @@ async def test_checkpoint_with_a_phantom_position_is_not_trusted(tmp_path: Path)
         assert await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, [])
         assert not await coord._checkpoint_fill_evidence_certain(_SHARD, _WALLET, checkpoint)
         assert coord._recovery_certification_failed
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_mark", "second_mark", "agrees"),
+    [(None, 4, False), (4, None, False), (4, 5, True), (None, None, True)],
+)
+async def test_checkpoint_duplicate_fill_time_evidence(
+    tmp_path: Path, first_mark: int | None, second_mark: int | None, agrees: bool
+) -> None:
+    """A matching checkpoint still requires consistent fill times across redeliveries.
+
+    Given: Two durable observations of the same fill with a matching checkpoint,
+    When: Live alias resolution and restart compare their time evidence,
+    Then: Exact versus range refuses in either order, while agreeing witnesses pass.
+    """
+    fill = _Fill(3, "buy", 1.0, 100.0, created=1, recorded=first_mark)
+    repo = _repository(tmp_path / "duplicate-time.db")
+    try:
+        await _seed(repo, [fill])
+        async with repo.session() as session, session.begin():
+            duplicate = _event(1, fill._replace(recorded=second_mark))
+            session.add(
+                VenueEvent(
+                    timestamp=_START,
+                    session_id="s-1102",
+                    sequence_id=2,
+                    event_type="fill_observed",
+                    shard_key=_SHARD,
+                    wallet_public_id=_WALLET,
+                    exchange="kraken",
+                    instrument="BTC-EUR",
+                    mode="live",
+                    client_order_id=duplicate["client_order_id"],
+                    side=fill.side,
+                    status="filled",
+                    fill_price=fill.price,
+                    fill_size=fill.size,
+                    cum_fill_size=fill.size,
+                    fee=fill.fee,
+                    fee_asset=fill.fee_asset,
+                    exec_id=duplicate["exec_id"],
+                    trade_id=duplicate["trade_id"],
+                    payload_json=duplicate["payload_json"],
+                    venue_timestamp=fill.at,
+                    received_at=duplicate["received_at"],
+                )
+            )
+        events = await repo.get_venue_events_after(_SHARD, 0)
+        coord = _coordinator(repo)
+        checkpoint = _checkpoint([fill], events[0]["id"])
+        assert await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, [])
+        assert (
+            await coord._checkpoint_fill_evidence_certain(_SHARD, _WALLET, checkpoint)
+        ) is agrees
+        if agrees:
+            assert resolve_live_fill_event(events[0], events) == events[0]
+        else:
+            with pytest.raises(ValueError, match="ambiguous execution alias"):
+                resolve_live_fill_event(events[0], events)
+            with pytest.raises(AmbiguousSpotFinancingError, match="disagree on execution time"):
+                coord.trade_service.project_fill_state_from_events(events)
     finally:
         await repo.engine.dispose()
 

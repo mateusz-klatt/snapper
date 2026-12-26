@@ -50,6 +50,7 @@ from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.trade.fill_aliases import fill_aliases
+from snapper.application.trade.fill_aliases import require_agreeing_cash_fill_times
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -475,7 +476,11 @@ class TradeService:
 
         Returns:
             The fill-derived projection for overlay.
+
+        Raises:
+            AmbiguousSpotFinancingError: Cash observations disagree on execution time.
         """
+        require_agreeing_cash_fill_times(events)
         temp = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
         for event in self.dedup_fill_events(events):
             self._apply_event_to_shard(temp, event)

@@ -1,7 +1,11 @@
 """Prove execution alias equivalence using immutable durable fill witnesses."""
 
 from collections.abc import Collection
+from datetime import datetime
 
+from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import fill_window
+from snapper.core.types import ExchangeEnum
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository_types import VenueEventRow
 
@@ -56,11 +60,53 @@ def _fill_wallet_identity(event: VenueEventRow) -> str | None:
     return canonical_wallet(wallet) if wallet is not None else None
 
 
+def cash_fill_time_witness(event: VenueEventRow) -> tuple[bool, datetime] | None:
+    """Read the execution-time witness of a potentially cash Kraken Spot fill.
+
+    Args:
+        event: Durable observation, possibly before financing classification.
+
+    Returns:
+        Its normalized time witness, or None outside the cash fill path.
+    """
+    if event.get("exchange") != ExchangeEnum.KRAKEN or event.get("spot_financing") == "margin":
+        return None
+    return fill_window(
+        event.get("client_order_id"),
+        (event.get("exec_id"), event.get("trade_id")),
+        event.get("payload_json"),
+        event.get("venue_timestamp"),
+    ).time_witness
+
+
+def require_agreeing_cash_fill_times(events: list[VenueEventRow]) -> None:
+    """Refuse contradictory time evidence before a cash replay discards duplicates.
+
+    Args:
+        events: Full input sequence before fill deduplication.
+
+    Raises:
+        AmbiguousSpotFinancingError: Two observations disagree on a fill's time.
+    """
+    witnesses: dict[str, tuple[bool, datetime]] = {}
+    for event in events:
+        if event["event_type"] != "fill_observed":
+            continue
+        witness = cash_fill_time_witness(event)
+        if witness is not None and any(
+            witnesses.setdefault(alias, witness) != witness for alias in fill_aliases(event)
+        ):
+            raise AmbiguousSpotFinancingError("Cash fill observations disagree on execution time")
+
+
 def _fill_witness(event: VenueEventRow) -> tuple[object, ...]:
-    """Identify one fill by its native identifiers, scope, lineage and economics."""
-    return (event.get("exec_id"), event.get("trade_id"), _fill_wallet_identity(event)) + tuple(
-        event.get(field) for field in _FILL_FIELDS
-    )
+    """Identify one fill by its native identifiers, scope, economics and time evidence."""
+    return (
+        event.get("exec_id"),
+        event.get("trade_id"),
+        _fill_wallet_identity(event),
+        cash_fill_time_witness(event),
+    ) + tuple(event.get(field) for field in _FILL_FIELDS)
 
 
 def _alias_witnesses(events: list[VenueEventRow]) -> dict[str, VenueEventRow]:
