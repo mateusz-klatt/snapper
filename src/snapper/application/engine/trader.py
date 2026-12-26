@@ -67,10 +67,13 @@ from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import PAPER_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import REVERIFIED_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
+from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
@@ -307,6 +310,8 @@ def _projection_calc_version(exchange: str) -> int:
     """Return the checkpoint fold version for an execution venue."""
     if exchange == ExchangeEnum.KRAKEN_FUTURES:
         return FUTURES_PROJECTION_CALC_VERSION
+    if exchange == ExchangeEnum.PAPER:
+        return PAPER_PROJECTION_CALC_VERSION
     return PROJECTION_CALC_VERSION
 
 
@@ -1590,6 +1595,16 @@ class TraderCoordinator(RegisterableProcess):
                 f"current version {current_version}"
             )
             return False
+        if (
+            known_older
+            and version == REVERIFIED_PROJECTION_CALC_VERSION
+            and checkpoint["last_venue_event_id"] is not None
+        ):
+            logger.info(
+                f"ZMQTrader: checkpoint {context.shard_key} carries funding accruals; "
+                f"restoring it for a check against the whole fill history"
+            )
+            return True
         reason = (
             "cannot be rebuilt because it carries funding accruals"
             if known_older
@@ -1981,6 +1996,7 @@ class TraderCoordinator(RegisterableProcess):
         delta_events: list[VenueEventRow],
         *,
         pool_spot_financing: SpotPoolFinancing | None = None,
+        uncovered_sales: UncoveredSales = (),
     ) -> None:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
@@ -2008,6 +2024,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if pool_spot_financing is not None:
             self.trade_service._shards[shard_key].pool_spot_financing = pool_spot_financing
+        self.trade_service._shards[shard_key].uncovered_sales = uncovered_sales
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:
@@ -2448,6 +2465,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        shard.uncovered_sales = projection.get("uncovered_sales", ())
         self.trade_service.restore_fee_accounting(
             shard_key,
             fee_accounting_incomplete=bool(projection.get("fee_accounting_incomplete", False)),
@@ -3368,6 +3386,7 @@ class TraderCoordinator(RegisterableProcess):
         shard = self.trade_service._shards[shard_key]
         engine.position_qty = shard.position.position_qty
         engine.pool_spot_financing = shard.pool_spot_financing
+        engine.uncovered_sales = shard.uncovered_sales
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
@@ -6764,11 +6783,11 @@ class TraderCoordinator(RegisterableProcess):
         except UnusableFillAmountError:
             await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
             return None
-        except AmbiguousSpotFinancingError:
+        except AmbiguousSpotFinancingError as exc:
             await self._hold_fill_shard(engine, fill)
             logger.error(
                 f"ZMQTrader: holding {engine._shard_key} for reconciliation — "
-                f"spot fill {fill.client_order_id} lacks proven cash/margin financing"
+                f"spot fill {fill.client_order_id} can't be booked: {exc}"
             )
             return None
 
@@ -6797,6 +6816,34 @@ class TraderCoordinator(RegisterableProcess):
             )
         return financing
 
+    async def _checkpoint_uncovered_sales(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+        delta_events: list[VenueEventRow],
+    ) -> UncoveredSales:
+        """Derive the uncovered cash sales behind a checkpoint from its durable events.
+
+        The checkpoint row doesn't store them. They matter only when a purchase
+        follows in the delta, so other restores skip the read.
+        """
+        if context.exchange in (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.PAPER) or not any(
+            event["event_type"] == "fill_observed"
+            and (event["side"] or "").lower() == TradeSideEnum.BUY
+            for event in delta_events
+        ):
+            return ()
+        watermark = checkpoint["last_venue_event_id"] or 0
+        repository = cast(SQLAlchemyRepository, self.repository)
+        history = [
+            event
+            for event in await repository.get_venue_events_after(context.shard_key, 0)
+            if event["id"] <= watermark
+        ]
+        history = self._bookable_recovery_events(history)
+        await self._resolve_spot_fill_financing(history)
+        return self.trade_service.project_fill_state_from_events(history).get("uncovered_sales", ())
+
     async def _restore_checkpoint_trade_service(
         self,
         context: CheckpointRecoveryContext,
@@ -6814,6 +6861,9 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 delta_events,
                 pool_spot_financing=pool_spot_financing,
+                uncovered_sales=await self._checkpoint_uncovered_sales(
+                    context, checkpoint, delta_events
+                ),
             )
         except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             self.trade_service.reset_shard(context.shard_key)
