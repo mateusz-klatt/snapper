@@ -26,6 +26,7 @@ from sqlalchemy import func
 from sqlalchemy import literal_column
 from sqlalchemy import or_
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -39,6 +40,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_ORDER_DECISION_TYPE
 from snapper.core.live_halt_risk import LIVE_HALT_REFUSAL_CODES
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_RELEASED
 from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import OrderKeepDecision
 from snapper.core.live_halt_risk import PositionProduct
@@ -93,6 +95,12 @@ _ACTIVE_POSTGRESQL: Final[str] = "'9999-12-31T23:59:59+00:00'"
 
 _QUANTITY_TOLERANCE: Final[Decimal] = Decimal("1e-9")
 """Rounding slack between float fill rows and the projected position."""
+
+_READER_LOCK: Final[str] = "SELECT pg_advisory_xact_lock_shared(hashtext('snapper.live_halt'))"
+
+
+class LiveHaltStateError(RuntimeError):
+    """The durable latch is missing, ambiguous or holds an unknown state."""
 
 
 class LiveHaltEvidenceError(RuntimeError):
@@ -186,6 +194,30 @@ class LatchedEpisode:
     active: bool
 
 
+@dataclass(frozen=True, slots=True)
+class LiveHaltState:
+    """Current latch state.
+
+    Attributes:
+        latched: Whether exposure-increasing live orders are refused.
+        episode_id: Current latch episode, or the last one after a reset.
+            A reset must present it. None only before the first latch.
+        reason: Reason recorded with the current version.
+        actor_kind: Kind of actor that wrote that version.
+        actor: Actor that wrote that version.
+        latched_at: Start of the current latch episode, when latched.
+        changed_at: Time the current version was written.
+    """
+
+    latched: bool
+    episode_id: str | None
+    reason: str
+    actor_kind: str
+    actor: str
+    latched_at: datetime | None
+    changed_at: datetime
+
+
 async def open_latch_versions(session: AsyncSession) -> Sequence[LiveHaltLatch]:
     """Load every open-ended latch version.
 
@@ -201,6 +233,74 @@ async def open_latch_versions(session: AsyncSession) -> Sequence[LiveHaltLatch]:
         )
     )
     return rows.all()
+
+
+def latch_state_from_row(row: LiveHaltLatch) -> LiveHaltState:
+    """Project one latch version, refusing an unknown or incomplete state.
+
+    Args:
+        row: Open-ended latch version row.
+
+    Returns:
+        Projected current latch state.
+
+    Raises:
+        LiveHaltStateError: When the state is unknown or lacks episode fields.
+    """
+    if row.state not in (LIVE_HALT_STATE_LATCHED, LIVE_HALT_STATE_RELEASED):
+        raise LiveHaltStateError(f"Unknown live halt latch state {row.state!r}")
+    latched = row.state == LIVE_HALT_STATE_LATCHED
+    if latched and (row.episode_id is None or row.latched_at is None):
+        raise LiveHaltStateError("Latched version lacks its episode identity")
+    return LiveHaltState(
+        latched=latched,
+        episode_id=row.episode_id,
+        reason=row.reason,
+        actor_kind=row.actor_kind,
+        actor=row.actor,
+        latched_at=row.latched_at,
+        changed_at=row.timestamp,
+    )
+
+
+async def read_live_halt(session: AsyncSession) -> LiveHaltState:
+    """Read the single open latch version.
+
+    Args:
+        session: Caller-owned session.
+
+    Returns:
+        The current state.
+
+    Raises:
+        LiveHaltStateError: When there is not exactly one open version, or its
+            state is unknown. The migration seeds one released row, so a
+            missing row is a fault and never reads as released.
+    """
+    rows = await open_latch_versions(session)
+    if len(rows) != 1:
+        raise LiveHaltStateError(f"Expected one open live halt latch version, found {len(rows)}")
+    return latch_state_from_row(rows[0])
+
+
+async def read_fenced_live_halt(session: AsyncSession) -> LiveHaltState:
+    """Read the latch and hold it still until the caller's transaction ends.
+
+    An order claim that commits in the same transaction is then ordered
+    against every stop: either the claim commits first and the sweep sees it,
+    or the stop commits first and this read sees it. PostgreSQL takes a shared
+    advisory lock against the writer's exclusive one. SQLite callers already
+    hold the database's single write reservation.
+
+    Args:
+        session: Caller-owned write transaction.
+
+    Returns:
+        The current state.
+    """
+    if session.get_bind().dialect.name == "postgresql":
+        await session.execute(text(_READER_LOCK))
+    return await read_live_halt(session)
 
 
 async def latched_episodes(session: AsyncSession, since: datetime) -> list[LatchedEpisode]:
