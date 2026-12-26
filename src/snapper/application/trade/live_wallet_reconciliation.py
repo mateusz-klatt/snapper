@@ -646,7 +646,10 @@ class KrakenWalletAdmission:
             await self._store_order_ids(kept, _REMEMBER_RETRY_TIMEOUT_S)
         except Exception as exc:
             logger.warning("Cannot store the Kraken IDs of orders {}: {!r}", sorted(kept), exc)
-            stored = await self._stored_order_ids(kept)
+            stored = await self._store_order_ids_individually(kept) if len(kept) > 1 else set()
+            remaining = {cid: eid for cid, eid in kept.items() if cid not in stored}
+            if remaining:
+                stored |= await self._stored_order_ids(remaining)
         else:
             stored = set(kept)
         for client_id in kept:
@@ -654,6 +657,22 @@ class KrakenWalletAdmission:
                 self.pending_order_ids.pop(client_id, None)
             else:
                 self._signal(WalletSafetyIssue(client_id))
+
+    async def _store_order_ids_individually(self, order_ids: dict[str, str]) -> set[str]:
+        """Persist healthy entries one by one when a batch write hits a poison entry."""
+        stored: set[str] = set()
+        for client_id, exchange_id in sorted(order_ids.items()):
+            try:
+                await self._store_order_ids({client_id: exchange_id}, _REMEMBER_TIMEOUT_S)
+            except Exception as exc:
+                logger.warning(
+                    "Cannot store the Kraken ID of order {} during fallback: {!r}",
+                    client_id,
+                    exc,
+                )
+            else:
+                stored.add(client_id)
+        return stored
 
     async def _stored_order_ids(self, order_ids: dict[str, str]) -> set[str]:
         """Read without the fence which orders have nothing left to store.

@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from typing import Final
 from unicodedata import category
 from uuid import UUID
@@ -324,19 +325,46 @@ async def claim_proposal(
     )
 
 
+def _same_optional_decimal(left: float | None, right: float | None) -> bool:
+    """Compare two optional persisted prices numerically without float formatting drift."""
+    if left is None or right is None:
+        return left is None and right is None
+    return Decimal(str(left)) == Decimal(str(right))
+
+
+def _matches_proposed_order(
+    plan: ExecutionPlan, command: TradeCommand, claimed: OrderProposal
+) -> bool:
+    """Return True when the persisted plan and create command match the claimed proposal."""
+    return (
+        plan.exchange == claimed.exchange
+        and command.exchange == claimed.exchange
+        and plan.mode == claimed.mode
+        and command.mode == claimed.mode
+        and plan.instrument_public_id == claimed.instrument_public_id
+        and command.instrument == claimed.instrument
+        and command.side == claimed.side
+        and command.order_type == claimed.order_type
+        and Decimal(str(command.quantity)) == Decimal(str(claimed.quantity))
+        and _same_optional_decimal(command.price, claimed.price)
+        and _same_optional_decimal(command.stop_price, claimed.stop_price)
+    )
+
+
 async def find_outcome(session: AsyncSession, claimed: OrderProposal) -> Outcome:
     """Look up whether the order of a proposal exists.
 
-    The plan carries the ID of its proposal as idempotency key. Only a command makes it an
-    order, because the plan is stored before the command.
+    The plan carries the ID of its proposal as idempotency key. Only a matching create
+    command makes it this proposal's order, because the plan is stored before the command
+    and a collided key may belong to a different order.
 
     Args:
         session: Transaction of the caller.
         claimed: The reserved proposal.
 
     Returns:
-        The plan when the owner's order exists. A refusal when the key is used up without
-        such an order. Nothing when there is no plan, so the owner can try again.
+        The plan when the owner's matching order exists. A refusal when the key is used up
+        without a matching order. Nothing when there is no plan, so the owner can try again.
     """
     plan = await session.scalar(
         select(ExecutionPlan).where(
@@ -347,16 +375,17 @@ async def find_outcome(session: AsyncSession, claimed: OrderProposal) -> Outcome
     if plan is None:
         return Outcome()
     command = await session.scalar(
-        select(TradeCommand.public_id)
+        select(TradeCommand)
         .where(
             TradeCommand.plan_public_id == plan.public_id,
             TradeCommand.command_type == "create",
             TradeCommand.user_public_id == claimed.owner_user_public_id,
             TradeCommand.wallet_public_id == claimed.wallet_public_id,
         )
+        .order_by(TradeCommand.id.asc())
         .limit(1)
     )
-    if command is None:
+    if command is None or not _matches_proposed_order(plan, command, claimed):
         return Outcome(refusal_code="order_not_made")
     return Outcome(plan_public_id=plan.public_id)
 

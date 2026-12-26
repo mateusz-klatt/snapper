@@ -27,7 +27,13 @@ from snapper.core.order_proposal import NewProposal
 from snapper.core.order_proposal import ProposalRefusedError
 from snapper.core.order_proposal import ProposedOrder
 from snapper.core.order_proposal import Proposer
+from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import ExecutionPlan
 from snapper.data.models import OrderProposal
+from snapper.data.models import TradeCommand
+from snapper.data.order_proposal_store import Outcome
+from snapper.data.order_proposal_store import claim_proposal
+from snapper.data.order_proposal_store import find_outcome
 from snapper.data.order_proposal_store import list_proposals
 from snapper.data.order_proposal_store import reject_proposal
 from snapper.data.order_proposal_store import store_proposal
@@ -311,3 +317,104 @@ async def test_withdraw_non_uuid_identifier_returns_false(desk: _Desk) -> None:
     public_id = await desk.propose()
     assert not await desk.withdraw("not-a-uuid", desk.new.proposer)
     assert await desk.statuses() == {public_id: "waiting"}
+
+
+async def test_find_outcome_matches_terms_and_refuses_mismatched_key_collision(
+    desk: _Desk,
+) -> None:
+    """Reject collided idempotency keys when the persisted order terms differ.
+
+    Given: A claimed proposal and an ExecutionPlan carrying its public_id as idempotency_key
+        with a create TradeCommand for the same owner and wallet.
+    When: find_outcome runs with matching terms, then with mismatched mode, quantity, price
+        (float vs None and unequal float), and stop_price.
+    Then: Only the matching order returns plan_public_id; every mismatch returns
+        refusal_code='order_not_made'.
+    """
+    public_id = await desk.propose(
+        replace(desk.new, order=replace(desk.new.order, order_type="limit", price=50000.0))
+    )
+    now = datetime.now(UTC)
+    plan_pid = str(uuid7())
+    cmd_cid = str(uuid7())
+    async with desk.repository.session() as session:
+        claimed = await claim_proposal(session, public_id, desk.new.owner_user_public_id)
+        assert claimed is not None
+        session.add(
+            ExecutionPlan(
+                public_id=plan_pid,
+                session_id="s-prop",
+                sequence_id=1,
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                plan_type="manual_once",
+                created_by_user_id=claimed.owner_user_public_id,
+                created_via="api",
+                instrument_public_id=claimed.instrument_public_id,
+                exchange=claimed.exchange,
+                mode=claimed.mode,
+                shard_key="kraken:live",
+                wallet_public_id=claimed.wallet_public_id,
+                total_quantity=claimed.quantity,
+                side=claimed.side,
+                params={},
+                status="active",
+                created_at=now,
+                idempotency_key=claimed.public_id,
+            )
+        )
+        session.add(
+            TradeCommand(
+                command_type="create",
+                shard_key="kraken:live",
+                exchange=claimed.exchange,
+                instrument=claimed.instrument,
+                mode=claimed.mode,
+                strategy_id="manual",
+                client_order_id=cmd_cid,
+                venue_client_id=cmd_cid,
+                side=claimed.side,
+                order_type=claimed.order_type,
+                quantity=claimed.quantity,
+                price=claimed.price,
+                stop_price=claimed.stop_price,
+                reduce_only=False,
+                status="created",
+                created_at=now,
+                correlation_id=plan_pid,
+                session_id="s-prop",
+                sequence_id=2,
+                timestamp=now,
+                wallet_public_id=claimed.wallet_public_id,
+                user_public_id=claimed.owner_user_public_id,
+                plan_public_id=plan_pid,
+                source_surface="rest",
+            )
+        )
+        await session.commit()
+
+    async with desk.repository.session() as session:
+        row = await session.get(OrderProposal, public_id)
+        assert row is not None
+        assert await find_outcome(session, row) == Outcome(plan_public_id=plan_pid)
+
+    wrong_mode = "live" if claimed.mode == "paper" else "paper"
+    for col, bad_value in [
+        ("mode", wrong_mode),
+        ("quantity", 9.9),
+        ("price", None),
+        ("price", 51000.0),
+        ("stop_price", 49000.0),
+    ]:
+        async with desk.repository.session() as session:
+            await session.execute(
+                update(TradeCommand)
+                .where(TradeCommand.plan_public_id == plan_pid)
+                .values(**{col: bad_value})
+            )
+            row = await session.get(OrderProposal, public_id)
+            assert row is not None
+            assert await find_outcome(session, row) == Outcome(
+                refusal_code="order_not_made"
+            ), f"expected refusal for {col}={bad_value!r}"
+            await session.rollback()
