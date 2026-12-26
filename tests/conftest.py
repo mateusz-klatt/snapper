@@ -83,6 +83,7 @@ from snapper.application.process_manager import manager_sessions
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade import live_cap_exemption
 from snapper.application.trade import live_halt_admission
+from snapper.application.trade import live_halt_keep
 from snapper.application.trade import live_notional
 from snapper.application.trade import live_wallet_admission
 from snapper.auth.dependencies import CSRFManager
@@ -285,11 +286,18 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     if request.node.get_closest_marker("halt_read_bound") is None:
         for module, name in (
             (live_halt_admission, "_ADMISSION_TIMEOUT_SECONDS"),
+            (live_halt_keep, "KEEP_DECISION_TIMEOUT_SECONDS"),
             (live_notional, "_ADMISSION_TIMEOUT_SECONDS"),
             (live_wallet_admission, "_ADMISSION_TIMEOUT_SECONDS"),
             (live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS"),
         ):
             monkeypatch.setattr(module, name, HALT_READ_TEST_BOUND_SECONDS)
+        for fn in (
+            live_halt_keep.evaluate_halt_episode_orders,
+            live_halt_keep.decide_working_orders,
+        ):
+            assert fn.__kwdefaults__ is not None
+            monkeypatch.setitem(fn.__kwdefaults__, "timeout", HALT_READ_TEST_BOUND_SECONDS)
 
 
 @pytest.fixture(autouse=True)
