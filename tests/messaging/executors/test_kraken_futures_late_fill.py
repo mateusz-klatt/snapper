@@ -390,6 +390,21 @@ async def test_lower_reads_do_not_clear_a_higher_report(venue: _Venue) -> None:
     assert not venue.tracked
 
 
+async def test_order_closed_during_the_read_is_left_alone(venue: _Venue) -> None:
+    """Don't raise the reported quantity of an order that isn't tracked any more.
+
+    Given: An order that was closed while a read of its fills was on its way.
+    When: The read shows 1.5.
+    Then: Nothing is noted, so a later report of 1.5 can still reopen the order.
+    """
+    venue.library.get_fills.return_value = _fills(1.5)
+    snapshot = await venue.executor._get_order_for_expected_amount("ex-1", "BTC-USD-PERP", 2.0)
+    venue.executor.pending_orders.clear()
+    await venue.executor._note_inferred_end(venue.pending, snapshot, ExchangeEnum.KRAKEN_FUTURES)
+    assert venue.pending.cancel_reported_filled == 0.0
+    assert venue.executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
+
+
 async def test_restored_review_reads_twice_as_well(venue: _Venue) -> None:
     """Go on with the review after a restart between the two reads.
 

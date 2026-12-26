@@ -10610,7 +10610,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         booked, and no earlier report was higher. Otherwise the stream has seen
         a fill that the list lacks, or the other way round, and the review goes
         on. The last two checks run under the lock, because a fill or a cancel
-        can arrive while the list is read.
+        can arrive while the list is read. An order that was closed meanwhile is
+        left alone, so that a later higher report can still reopen it.
 
         Args:
             pending: Tracked order whose ``fill_lock`` the caller doesn't hold.
@@ -10624,6 +10625,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             else False
         )
         async with pending.fill_lock:
+            if self.pending_orders.get(pending.request.client_order_id) is not pending:
+                return
             proven = (
                 listed
                 and covers_fill_quantity(filled, pending.cancel_unproven_filled)
