@@ -43,7 +43,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
 from snapper.application.oneshot_roundtrip.evidence import _order_verdict
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
-from snapper.application.portfolio.fill_booking import proven_fill_time
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
@@ -11438,7 +11438,9 @@ async def test_recorded_fill_shows_whether_its_time_is_proven(corrective: bool) 
     row = recorded.await_args_list[0].args[0]
     assert row["fill_size"] == pytest.approx(1.0)
     assert row["venue_timestamp"] is not None
-    assert proven_fill_time((row["exec_id"],), row["payload_json"], row["venue_timestamp"]) is None
+    window = fill_window(None, (row["exec_id"],), row["payload_json"], row["venue_timestamp"])
+    assert window.earliest < row["venue_timestamp"]
+    assert datetime.now(UTC) < window.latest < datetime.now(UTC) + timedelta(minutes=1)
 
 
 @pytest.mark.asyncio

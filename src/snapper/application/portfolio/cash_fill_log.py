@@ -5,16 +5,23 @@ dropped. That makes the position depend on the order of the fills. A lost
 private stream can deliver them in another order than the venue executed them,
 and a fold in arrival order then shows a position the venue doesn't hold.
 
-:class:`CashFillLog` keeps the newest cash fills of a shard. A fill that is newer
-than all of them is booked the usual way. An older one is put at its place and
-the position is computed again in venue order. If the place isn't proven and
-matters, the fill is refused and the shard is held.
+:class:`CashFillLog` keeps the newest cash fills of a shard in venue order. Each
+one has the range of time in which it was executed, which is a single moment for
+a native execution. Two fills have a proven order when their ranges don't
+overlap. A purchase and a sale without a proven order are refused, because the
+quantity, the entry price or the result may depend on it. So are sales without a
+proven order when only some of them had inventory to sell.
 """
 
 import math
+from bisect import bisect_right
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
+from itertools import combinations
 from typing import Final
 
 from snapper.application.portfolio.average_cost import PoolFillOutcome
@@ -22,6 +29,7 @@ from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import FillWindow
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import clamp_signed_quantity
 from snapper.core.types import ExchangeEnum
@@ -43,14 +51,37 @@ class CashFillTerms:
         spot_financing: Durable financing classification of the fill.
         signed_quantity: Booked signed quantity before clamping at flat.
         price: Execution price in the quote currency.
-        executed_at: Proven venue time of the whole fill, or ``None``.
+        window: Time range in which the venue executed the whole fill.
+        order_id: Id of the order that the fill belongs to, if known.
     """
 
     exchange: str
     spot_financing: SpotFillFinancing | None
     signed_quantity: float
     price: float
-    executed_at: datetime | None
+    window: FillWindow
+    order_id: str | None = None
+
+    @property
+    def is_purchase(self) -> bool:
+        """Return whether the fill adds inventory.
+
+        Returns:
+            True for a purchase.
+        """
+        return self.signed_quantity > 0.0
+
+    @property
+    def venue_order(self) -> tuple[datetime, datetime, float]:
+        """Return the sort key that puts fills in venue order.
+
+        One order can fill at several prices at the same moment. A sale then
+        takes the highest bid first.
+
+        Returns:
+            Start and end of the window, then the falling price.
+        """
+        return self.window.earliest, self.window.latest, -self.price
 
 
 @dataclass(frozen=True)
@@ -61,15 +92,11 @@ class CashPosition:
         quantity: Held base quantity.
         entry_price: Average entry price, or ``None`` when flat.
         realized_pnl: Price result of the folded sales, without fees.
-        excess: True once a sale exceeded the inventory.
-        undated_excess: True once such a sale had no proven time.
     """
 
     quantity: float = 0.0
     entry_price: float | None = None
     realized_pnl: float = 0.0
-    excess: bool = False
-    undated_excess: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,29 +105,22 @@ class CashFillLog:
 
     Attributes:
         base: Position before the first kept fill.
-        fills: Kept fills. One without a proven time stays where it arrived.
-        since: Newest proven time that is already folded into the base.
+        fills: Kept fills in venue order.
+        closed: Latest time of what is already folded into the base, or ``None``
+            when that is nothing.
         position: Fold of the base and all kept fills, or ``None`` when the log
             doesn't know the position it belongs to.
     """
 
     base: CashPosition = field(default_factory=CashPosition)
     fills: tuple[CashFillTerms, ...] = ()
-    since: datetime | None = None
+    closed: datetime | None = None
     position: CashPosition | None = field(default_factory=CashPosition)
 
-    @property
-    def newest(self) -> datetime | None:
-        """Return the newest proven time in the log.
 
-        Returns:
-            The time of the newest dated fill, or ``since`` without one.
-        """
-        dated = [fill.executed_at for fill in self.fills if fill.executed_at is not None]
-        return dated[-1] if dated else self.since
-
-
-UNKNOWN_CASH_FILL_LOG: Final[CashFillLog] = CashFillLog(position=None)
+UNKNOWN_CASH_FILL_LOG: Final[CashFillLog] = CashFillLog(
+    closed=datetime.min.replace(tzinfo=UTC), position=None
+)
 """Log of a restored position whose fills haven't been read."""
 
 
@@ -120,27 +140,21 @@ class PlacedCashFill:
     realized_pnl: float = 0.0
 
 
-def _later(first: datetime | None, second: datetime | None) -> datetime | None:
-    """Return the later of two optional times."""
-    if first is None or second is None:
-        return first or second
-    return max(first, second)
-
-
 def _book(position: CashPosition, fill: CashFillTerms) -> CashPosition:
     """Fold one cash fill into a position."""
     effective = clamp_signed_quantity(position.quantity, fill.signed_quantity, allow_short=False)
     outcome = apply_fill(
         position.quantity, position.entry_price, effective, abs(effective), fill.price
     )
-    excess = effective - fill.signed_quantity >= FLAT_POSITION_TOLERANCE
     return CashPosition(
-        outcome.position_qty,
-        outcome.entry_price,
-        position.realized_pnl + outcome.realized_delta,
-        position.excess or excess,
-        position.undated_excess or (excess and fill.executed_at is None),
+        outcome.position_qty, outcome.entry_price, position.realized_pnl + outcome.realized_delta
     )
+
+
+def _closed_after(log: CashFillLog, *fills: CashFillTerms) -> datetime | None:
+    """Return the latest time of the base and the given fills."""
+    times = [fill.window.latest for fill in fills]
+    return max(times if log.closed is None else [log.closed, *times], default=None)
 
 
 def _bounded(log: CashFillLog) -> CashFillLog:
@@ -149,58 +163,66 @@ def _bounded(log: CashFillLog) -> CashFillLog:
         return log
     oldest = log.fills[0]
     return CashFillLog(
-        _book(log.base, oldest),
-        log.fills[1:],
-        _later(log.since, oldest.executed_at),
-        log.position,
+        _book(log.base, oldest), log.fills[1:], _closed_after(log, oldest), log.position
     )
 
 
-def _require_provable_order(log: CashFillLog, position: CashPosition, fill: CashFillTerms) -> None:
-    """Refuse a fill whose missing time, or that of a booked one, may change the result."""
-    purchased = fill.signed_quantity > 0.0 or log.base.quantity > 0.0
-    purchased = purchased or any(kept.signed_quantity > 0.0 for kept in log.fills)
-    if fill.executed_at is None and position.excess and purchased:
-        raise UnprovenFillOrderError(
-            "Cash fill without a proven time follows a sale that exceeded the inventory"
-        )
-    if fill.signed_quantity > 0.0 and position.undated_excess:
-        raise UnprovenFillOrderError(
-            "Cash purchase follows a sale without a proven time that exceeded the inventory"
-        )
-    if (
-        fill.executed_at is not None
-        and (position.excess or fill.executed_at != log.newest)
-        and any(
-            kept.executed_at == fill.executed_at
-            and (kept.signed_quantity > 0.0) != (fill.signed_quantity > 0.0)
-            for kept in log.fills
-        )
+def _require_proven_place(log: CashFillLog, fill: CashFillTerms) -> None:
+    """Refuse a fill that may be older than the base or trade places with another side."""
+    start = fill.window.earliest
+    continues = bool(log.fills) and log.fills[0].window.earliest == log.closed == start
+    if log.closed is not None and start <= log.closed and not continues:
+        raise UnprovenFillOrderError("Cash fill may be older than the fills that can be reordered")
+    if any(
+        kept.is_purchase != fill.is_purchase and kept.window.overlaps(fill.window)
+        for kept in log.fills
     ):
-        raise UnprovenFillOrderError("Cash purchase and sale have the same venue time")
+        raise UnprovenFillOrderError("Order of a cash purchase and a cash sale isn't proven")
 
 
-def _place_of_older_fill(log: CashFillLog, executed_at: datetime) -> int:
-    """Return the index of an older fill, refusing one that has no provable place."""
-    if log.since is not None and executed_at <= log.since:
-        raise UnprovenFillOrderError("Cash fill is older than the fills that can be reordered")
-    if any(kept.executed_at is None for kept in log.fills):
-        raise UnprovenFillOrderError("Older cash fill meets a booked fill without a proven time")
-    return sum(
-        kept.executed_at is not None and kept.executed_at <= executed_at for kept in log.fills
+def _result_depends_on_order(inventory: float, sales: Sequence[CashFillTerms]) -> bool:
+    """Return whether unordered sales compete for less inventory than they sold."""
+    sold = -math.fsum(sale.signed_quantity for sale in sales)
+    if inventory < FLAT_POSITION_TOLERANCE or sold - inventory < FLAT_POSITION_TOLERANCE:
+        return False
+    return any(
+        first.window.overlaps(second.window)
+        and not (
+            first.order_id is not None
+            and first.order_id == second.order_id
+            and first.window == second.window
+            and first.window.earliest == first.window.latest
+        )
+        for first, second in combinations(sales, 2)
     )
 
 
-def _start_log(
-    log: CashFillLog, held: CashPosition, fill: CashFillTerms, newest: datetime | None
-) -> PlacedCashFill:
+def _fold(base: CashPosition, fills: Sequence[CashFillTerms]) -> CashPosition:
+    """Fold fills in venue order, refusing a result that depends on an unproven one."""
+    position = base
+    inventory = base.quantity
+    sales: list[CashFillTerms] = []
+    for fill in fills:
+        if fill.is_purchase:
+            sales.clear()
+        position = _book(position, fill)
+        if fill.is_purchase:
+            inventory = position.quantity
+            continue
+        sales.append(fill)
+        if _result_depends_on_order(inventory, sales):
+            raise UnprovenFillOrderError("Order of cash sales above the inventory isn't proven")
+    return position
+
+
+def _start_log(log: CashFillLog, held: CashPosition, fill: CashFillTerms) -> PlacedCashFill:
     """Start again from the held position, because the log doesn't explain it."""
-    if fill.executed_at is not None and newest is not None and fill.executed_at < newest:
-        raise UnprovenFillOrderError("Older cash fill meets a position with unknown fills")
-    base = _book(held, fill)
-    return PlacedCashFill(
-        CashFillLog(base=base, since=_later(log.newest, fill.executed_at), position=base)
-    )
+    closed = _closed_after(log, *log.fills)
+    start = fill.window.earliest
+    if closed is not None and start <= closed:
+        raise UnprovenFillOrderError("Cash fill may be older than a position with unknown fills")
+    before = None if closed is None else max(closed, start - timedelta(microseconds=1))
+    return PlacedCashFill(CashFillLog(held, (fill,), before, _fold(held, (fill,))))
 
 
 def outcome_of_recomputed_position(old_qty: float, position: CashPosition) -> PoolFillOutcome:
@@ -247,25 +269,19 @@ def place_cash_fill(
     """
     if fill.exchange != ExchangeEnum.KRAKEN:
         return PlacedCashFill(log)
-    newest = log.newest
     if fill.spot_financing != "spot":
-        return PlacedCashFill(CashFillLog(since=_later(newest, fill.executed_at), position=None))
+        closed = _closed_after(log, *log.fills, fill)
+        return PlacedCashFill(CashFillLog(closed=closed, position=None))
     position = log.position
     if position is None or not math.isclose(
         position.quantity, quantity, rel_tol=1e-9, abs_tol=FLAT_POSITION_TOLERANCE
     ):
-        return _start_log(log, CashPosition(quantity, entry_price), fill, newest)
-    _require_provable_order(log, position, fill)
-    if fill.executed_at is None or newest is None or fill.executed_at >= newest:
-        booked = CashFillLog(log.base, (*log.fills, fill), log.since, _book(position, fill))
-        return PlacedCashFill(_bounded(booked))
-    index = _place_of_older_fill(log, fill.executed_at)
+        return _start_log(log, CashPosition(quantity, entry_price), fill)
+    _require_proven_place(log, fill)
+    index = bisect_right(log.fills, fill.venue_order, key=lambda kept: kept.venue_order)
     fills = (*log.fills[:index], fill, *log.fills[index:])
-    moved = log.base
-    for kept in fills:
-        moved = _book(moved, kept)
-    return PlacedCashFill(
-        _bounded(CashFillLog(log.base, fills, log.since, moved)),
-        moved,
-        moved.realized_pnl - position.realized_pnl,
-    )
+    moved = _fold(log.base, fills)
+    placed = _bounded(CashFillLog(log.base, fills, log.closed, moved))
+    if index == len(log.fills):
+        return PlacedCashFill(placed)
+    return PlacedCashFill(placed, moved, moved.realized_pnl - position.realized_pnl)

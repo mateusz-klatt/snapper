@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -101,6 +102,7 @@ async def _observe_fill(
 ) -> ExecutionData:
     """Commit the matching venue witness before simulating the executor publication."""
     trade_id = str(uuid7())
+    executed_at = NOW if side == "buy" else NOW + timedelta(minutes=1)
     await repo.insert_venue_event(
         {
             "event_type": "fill_observed",
@@ -121,7 +123,7 @@ async def _observe_fill(
             "fee": 0.0,
             "fee_asset": "USD",
             "timestamp": NOW,
-            "venue_timestamp": NOW,
+            "venue_timestamp": executed_at,
             "received_at": NOW,
             "session_id": SESSION,
             "sequence_id": 1,
@@ -145,7 +147,7 @@ async def _observe_fill(
         fee=0.0,
         fee_asset="USD",
         status="filled",
-        executed_at=NOW,
+        executed_at=executed_at,
         wallet_public_id=WALLET,
     )
 

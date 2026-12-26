@@ -31,9 +31,9 @@ from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingErr
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
-from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
@@ -715,9 +715,13 @@ def _replay_fills(
             fill_financing,
             raw_delta,
             fill.fill_price or 0.0,
-            proven_fill_time(
-                (fill.exec_id, fill.trade_id), fill.payload_json, fill.venue_timestamp
+            fill_window(
+                fill.client_order_id,
+                (fill.exec_id, fill.trade_id),
+                fill.payload_json,
+                fill.venue_timestamp,
             ),
+            fill.client_order_id,
         )
         try:
             qty, pool = spot_pool_before_fill(ExchangeEnum.KRAKEN, qty, pool, fill_financing)

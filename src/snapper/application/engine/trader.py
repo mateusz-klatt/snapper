@@ -70,6 +70,7 @@ from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import UNKNOWN_FILL_TIME_PAYLOAD
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
@@ -3891,6 +3892,7 @@ class TraderCoordinator(RegisterableProcess):
                 )
                 return None
             await self._resolve_spot_fill_financing(replay_events)
+            await self._restore_cash_fill_times(shard_key, replay_events)
             if (
                 await self._project_fills_or_quarantine(
                     shard_key,
@@ -3917,6 +3919,31 @@ class TraderCoordinator(RegisterableProcess):
             candidate_anchors=replay_anchors,
         )
         return None
+
+    async def _restore_cash_fill_times(
+        self, shard_key: str, replay_events: list[VenueEventRow]
+    ) -> None:
+        """Take the time of rebuilt cash fills from their durable venue events.
+
+        An execution row doesn't tell whether its time dates the whole fill, and
+        may hold the time it was stored. A fill without a durable event gets an
+        open time range, so the shard is held if the order matters.
+        """
+        repository = self.repository
+        cash = [event for event in replay_events if event.get("spot_financing") == "spot"]
+        if not cash or not isinstance(repository, SQLAlchemyRepository):
+            return
+        stored: dict[str, VenueEventRow] = {}
+        for row in await repository.get_venue_events_after(shard_key, 0):
+            if row["event_type"] == "fill_observed" and row["venue_timestamp"] is not None:
+                stored.update((alias, row) for alias in (row["exec_id"], row["trade_id"]) if alias)
+        for event in cash:
+            durable = stored.get(event["exec_id"] or event["trade_id"] or "")
+            if durable is None:
+                event["payload_json"] = UNKNOWN_FILL_TIME_PAYLOAD
+                continue
+            event["venue_timestamp"] = durable["venue_timestamp"]
+            event["payload_json"] = durable.get("payload_json")
 
     async def _advance_execution_replay_watermark(
         self,

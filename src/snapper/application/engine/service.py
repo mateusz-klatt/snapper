@@ -46,9 +46,9 @@ from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
-from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
@@ -796,7 +796,10 @@ class TradingEngineService:
                 spot_financing,
                 booking.signed_quantity,
                 fill.last_price,
-                proven_fill_time((fill.trade_id,), venue_payload, fill.executed_at),
+                fill_window(
+                    fill.client_order_id, (fill.trade_id,), venue_payload, fill.executed_at
+                ),
+                fill.client_order_id,
             ),
         )
         raw_delta = booking.signed_quantity if placed.position is None else 0.0

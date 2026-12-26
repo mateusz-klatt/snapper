@@ -51,8 +51,8 @@ from snapper.application.oneshot_roundtrip.venue import is_oneshot_client
 from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
-from snapper.application.portfolio.fill_booking import AGGREGATED_FILL_KEY
 from snapper.application.portfolio.fill_booking import CORRECTIVE_EXEC_ID_PREFIX
+from snapper.application.portfolio.fill_booking import EXECUTED_BY_KEY
 from snapper.application.portfolio.fill_booking import recorded_fee_entries
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
@@ -1566,19 +1566,26 @@ def _fee_breakdown_payload(execution: ExecutionUpdate, *booked_sizes: float) -> 
     Returns:
         A JSON list of asset and exact quantity. An empty list means the
         venue charged no fee. The scalar fee on the execution row is unchanged.
-        One more entry marks a fill that isn't exactly this execution, because
-        the venue time then doesn't date the whole quantity.
+        One more entry marks a corrective fill and one that isn't exactly this
+        execution. The venue time doesn't date their whole quantity, so the entry
+        holds the current time, by which all of it was executed.
     """
-    rows: list[dict[str, str | bool]] = []
+    rows: list[dict[str, str]] = []
     for item in execution.fees or []:
         quantity = item.quantity_decimal
         if not quantity:
             quantity = format(Decimal(str(item.quantity)), "f")
         rows.append({"asset": item.asset, "quantity": quantity})
-    if execution.last_qty is None or not all(
-        math.isclose(size, execution.last_qty, rel_tol=1e-6, abs_tol=1e-12) for size in booked_sizes
+    corrective = (execution.exec_id or "").startswith(CORRECTIVE_EXEC_ID_PREFIX)
+    if (
+        corrective
+        or execution.last_qty is None
+        or not all(
+            math.isclose(size, execution.last_qty, rel_tol=1e-6, abs_tol=1e-12)
+            for size in booked_sizes
+        )
     ):
-        rows.append({AGGREGATED_FILL_KEY: True})
+        rows.append({EXECUTED_BY_KEY: datetime.now(UTC).isoformat()})
     return json.dumps(rows, sort_keys=True)
 
 

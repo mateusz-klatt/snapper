@@ -35,9 +35,11 @@ from snapper.application.portfolio.cash_fill_log import UNKNOWN_CASH_FILL_LOG
 from snapper.application.portfolio.cash_fill_log import CashFillLog
 from snapper.application.portfolio.cash_fill_log import UnprovenFillOrderError
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import UNKNOWN_FILL_TIME_PAYLOAD
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
+from snapper.application.portfolio.fill_booking import FillWindow
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
-from snapper.application.portfolio.fill_booking import proven_fill_time
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.spot_financing_admission import _FillWitness
@@ -75,7 +77,11 @@ _CASH = 10_000.0
 
 
 class _Fill(NamedTuple):
-    """One synthetic fill. ``minute`` is its venue time, ``None`` when unknown."""
+    """One synthetic fill.
+
+    ``minute`` is the time stamped on it. For a corrective or aggregated fill the
+    order was created at ``created`` and Snapper recorded the fill at ``recorded``.
+    """
 
     minute: int | None
     side: str
@@ -85,12 +91,25 @@ class _Fill(NamedTuple):
     fee_asset: str = "EUR"
     financing: SpotFillFinancing | None = "spot"
     corrective: bool = False
-    aggregated: bool = False
+    created: int | None = None
+    recorded: int | None = None
+    order: str | None = None
 
     @property
     def payload(self) -> str:
-        """Return the stored payload, marked when the fill absorbed another one."""
-        return '[{"aggregated_fill": true}]' if self.aggregated else "[]"
+        """Return the stored payload, marked when the time doesn't date the fill."""
+        if self.recorded is None:
+            return "[]"
+        by = _START + timedelta(minutes=self.recorded)
+        return json.dumps([{"executed_by": by.isoformat()}])
+
+    def order_id(self, number: int) -> str:
+        """Return the order id, which holds the creation time when that is known."""
+        if self.created is None:
+            return self.order or f"cid-{number}"
+        moment = _START + timedelta(minutes=self.created)
+        digits = f"{int(moment.timestamp() * 1000):012x}"
+        return f"{digits[:8]}-{digits[8:]}-7000-8000-{number:012x}"
 
     def trade_id(self, number: int) -> str:
         """Return the native trade id, or the synthetic id of a corrective fill."""
@@ -129,7 +148,7 @@ def _event(
         "instrument": "BTC-EUR",
         "mode": "live",
         "exchange_order_id": f"order-{event_id}",
-        "client_order_id": f"cid-{event_id}",
+        "client_order_id": fill.order_id(event_id),
         "venue_client_id": None,
         "side": fill.side,
         "status": "filled",
@@ -175,7 +194,7 @@ def _apply_to_engine(engine: TradingEngineService, number: int, fill: _Fill) -> 
             sequence_id=number,
             trade_id=fill.trade_id(number),
             exchange_order_id=f"order-{number}",
-            client_order_id=f"cid-{number}",
+            client_order_id=fill.order_id(number),
             instrument="BTC-EUR",
             exchange=ExchangeEnum.KRAKEN,
             side="buy" if fill.side == "buy" else "sell",
@@ -414,6 +433,78 @@ def test_every_arrival_order_gives_the_book_of_the_venue_order() -> None:
             _assert_same_book(_engine_book(arrival), expected)
 
 
+def _naive_fold(order: Sequence[_Fill]) -> tuple[float, float, float]:
+    """Return quantity, cost and result of cash fills booked in the given order."""
+    quantity = cost = realized = 0.0
+    for fill in order:
+        if fill.side == "buy":
+            quantity, cost = quantity + fill.size, cost + fill.size * fill.price
+            continue
+        sold = min(quantity, fill.size)
+        average = cost / quantity if quantity > 1e-9 else 0.0
+        realized += sold * (fill.price - average)
+        quantity, cost = quantity - sold, cost - sold * average
+    return round(quantity, 6), round(cost, 6), round(realized, 6)
+
+
+def _possible_books(fills: Sequence[_Fill]) -> set[tuple[float, float, float]]:
+    """Fold every order that the known times allow."""
+    ranges = [
+        (
+            (fill.minute or 0, fill.minute or 0)
+            if fill.recorded is None
+            else (fill.created or 0, fill.recorded)
+        )
+        for fill in fills
+    ]
+    return {
+        _naive_fold([fills[index] for index in order])
+        for order in permutations(range(len(fills)))
+        if all(
+            ranges[later][1] >= ranges[earlier][0]
+            for place, earlier in enumerate(order)
+            for later in order[place + 1 :]
+        )
+    }
+
+
+def test_an_accepted_book_is_the_only_possible_one() -> None:
+    """Fills with unproven times are booked only when every possible order agrees.
+
+    Given: Reproducible sets of four fills, some with only a range of time,
+    When: Both planes fold them, in a random arrival order,
+    Then: They agree on what to refuse, and an accepted book is the only possible one.
+    """
+    source = random.Random(1104)
+    outcomes = {"refused": 0, "accepted": 0, "ambiguous": 0}
+    for _ in range(1500):
+        fills: list[_Fill] = []
+        for minute in source.sample(range(1, 12), 4):
+            side, size = source.choice(["buy", "sell"]), source.choice([0.5, 1.0, 1.5])
+            fill = _Fill(minute, side, size, source.choice([90.0, 100.0, 130.0]))
+            if source.random() < 0.4:
+                width = source.choice([1, 3])
+                fill = fill._replace(corrective=True, created=minute, recorded=minute + width)
+            fills.append(fill)
+        books = _possible_books(fills)
+        outcomes["ambiguous"] += len(books) > 1
+        try:
+            shadow = _shadow_book(fills)
+        except UnprovenFillOrderError:
+            outcomes["refused"] += 1
+            with pytest.raises(UnprovenFillOrderError):
+                _engine_book(fills)
+            continue
+        outcomes["accepted"] += 1
+        _assert_same_book(_engine_book(fills), shadow)
+        assert len(books) == 1
+        quantity, cost, realized = books.pop()
+        assert shadow.quantity == pytest.approx(quantity, abs=1e-6)
+        assert shadow.quantity * (shadow.entry or 0.0) == pytest.approx(cost, abs=1e-5)
+        assert shadow.realized == pytest.approx(realized, abs=1e-5)
+    assert min(outcomes.values()) > 100
+
+
 _BUSY = [_Fill(minute, "buy", 0.1, 100.0) for minute in range(2, CASH_FILL_LOG_LIMIT + 3)]
 _UNPROVEN = [
     pytest.param([_Fill(1, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0)], id="same-time"),
@@ -426,14 +517,14 @@ _UNPROVEN = [
         id="corrective-sale",
     ),
     pytest.param(
-        [_Fill(2, "sell", 1.0, 150.0), _Fill(3, "buy", 0.5, 100.0, aggregated=True)],
+        [_Fill(2, "sell", 1.0, 150.0), _Fill(3, "buy", 0.5, 100.0, created=1, recorded=3)],
         id="purchase-that-absorbed-a-missed-one",
     ),
     pytest.param(
         [
-            _Fill(1, "buy", 1.0, 100.0, corrective=True),
+            _Fill(1, "buy", 1.0, 100.0, corrective=True, created=0, recorded=4),
             _Fill(5, "sell", 1.0, 150.0),
-            _Fill(3, "buy", 0.5, 100.0),
+            _Fill(3, "sell", 0.5, 140.0),
         ],
         id="older-fill-meets-a-corrective-one",
     ),
@@ -452,6 +543,43 @@ _UNPROVEN = [
             _Fill(1, "sell", 0.5, 150.0),
         ],
         id="older-fill-with-the-time-of-another-side",
+    ),
+    pytest.param(
+        [_Fill(20, "buy", 1.0, 100.0, recorded=20), _Fill(10, "sell", 1.0, 110.0)],
+        id="sale-while-an-undated-purchase-may-have-filled",
+    ),
+    pytest.param(
+        [_Fill(1, "buy", 1.0, 100.0), _Fill(2, "buy", 1.0, 200.0), _Fill(2, "sell", 1.0, 250.0)],
+        id="same-time-without-excess",
+    ),
+    pytest.param(
+        [_Fill(1, "buy", 1.0, 100.0), _Fill(2, "sell", 1.0, 250.0), _Fill(2, "buy", 1.0, 200.0)],
+        id="same-time-with-the-sale-first",
+    ),
+    pytest.param(
+        [
+            _Fill(1, "buy", 1.0, 100.0),
+            _Fill(5, "sell", 1.0, 150.0),
+            _Fill(3, "sell", 1.0, 140.0, corrective=True, created=2, recorded=6),
+        ],
+        id="two-sales-compete-for-one-purchase",
+    ),
+    pytest.param(
+        [
+            _Fill(1, "buy", 1.0, 100.0),
+            _Fill(3, "sell", 0.5, 140.0, corrective=True, created=2, recorded=6),
+            _Fill(3, "sell", 0.5, 130.0, corrective=True, created=2, recorded=6),
+            _Fill(5, "sell", 0.5, 150.0),
+        ],
+        id="three-sales-compete-for-one-purchase",
+    ),
+    pytest.param(
+        [_Fill(1, "buy", 1.0, 100.0), _Fill(2, "sell", 1.0, 150.0), _Fill(2, "sell", 1.0, 250.0)],
+        id="two-orders-sell-one-purchase-at-the-same-time",
+    ),
+    pytest.param(
+        [_Fill(90, "buy", 0.1, 100.0, recorded=90), *_BUSY[:-1], _Fill(80, "sell", 0.1, 100.0)],
+        id="undated-purchase-left-the-kept-fills",
     ),
     pytest.param([*_BUSY, _Fill(1, "buy", 0.1, 100.0)], id="older-than-the-kept-fills"),
     pytest.param(
@@ -492,16 +620,44 @@ def test_fill_with_an_unproven_place_is_refused(arrival: list[_Fill]) -> None:
     "arrival",
     [
         pytest.param(
-            [_Fill(1, "buy", 1.0, 100.0), _Fill(1, "sell", 1.0, 150.0, corrective=True)],
+            [
+                _Fill(1, "buy", 1.0, 100.0),
+                _Fill(3, "sell", 1.0, 150.0, corrective=True, created=2, recorded=4),
+            ],
             id="corrective-sale",
         ),
         pytest.param(
-            [_Fill(1, "buy", 1.0, 100.0, corrective=True), _Fill(3, "sell", 1.0, 150.0)],
+            [
+                _Fill(1, "buy", 1.0, 100.0, corrective=True, created=0, recorded=2),
+                _Fill(3, "sell", 1.0, 150.0),
+            ],
             id="corrective-purchase",
         ),
         pytest.param(
-            [_Fill(3, "buy", 1.0, 100.0, aggregated=True), _Fill(4, "sell", 1.0, 150.0)],
+            [
+                _Fill(1, "buy", 1.0, 100.0, corrective=True, created=1, recorded=2),
+                _Fill(4, "sell", 1.0, 150.0, corrective=True, created=3, recorded=5),
+            ],
+            id="both-legs-corrective",
+        ),
+        pytest.param(
+            [
+                _Fill(4, "sell", 1.0, 150.0),
+                _Fill(1, "buy", 1.0, 100.0, corrective=True, created=1, recorded=2),
+            ],
+            id="corrective-purchase-arrives-last",
+        ),
+        pytest.param(
+            [_Fill(3, "buy", 1.0, 100.0, recorded=3), _Fill(4, "sell", 1.0, 150.0)],
             id="aggregated-purchase",
+        ),
+        pytest.param(
+            [
+                _Fill(1, "buy", 1.0, 100.0),
+                _Fill(3, "sell", 0.5, 160.0, corrective=True, created=2, recorded=4),
+                _Fill(3, "sell", 0.5, 140.0, corrective=True, created=2, recorded=4),
+            ],
+            id="two-corrective-parts-within-the-inventory",
         ),
         pytest.param(
             [
@@ -524,6 +680,33 @@ def test_ordinary_recovery_is_not_held(arrival: list[_Fill]) -> None:
     for book in (_shadow_book(arrival), _engine_book(arrival)):
         assert book.quantity == pytest.approx(0.0)
         assert book.realized == pytest.approx(50.0)
+
+
+def test_sale_at_several_prices_takes_the_highest_bid_first() -> None:
+    """Parts of one sale share a time, and external coins may be among them.
+
+    Given: A purchase of 1.0 and one sale of 1.5 that fills at two prices at once,
+    When: The parts arrive in either order,
+    Then: The part at the higher price is sold from the inventory first.
+    """
+    purchase = _Fill(1, "buy", 1.0, 100.0)
+    parts = [_Fill(2, "sell", 0.75, price, order="one-sale") for price in (150.0, 140.0)]
+    for arrival in ([purchase, *parts], [purchase, *reversed(parts)]):
+        for book in (_shadow_book(arrival), _engine_book(arrival)):
+            assert book.quantity == pytest.approx(0.0)
+            assert book.realized == pytest.approx(0.75 * 50.0 + 0.25 * 40.0)
+
+
+def test_one_order_with_more_fills_than_the_log_keeps() -> None:
+    """Many fills at one moment don't exhaust the log.
+
+    Given: One purchase that fills in more parts than the log keeps, all at once,
+    When: Both planes fold the parts,
+    Then: Every part is booked.
+    """
+    parts = [_Fill(1, "buy", 0.1, 100.0)] * (CASH_FILL_LOG_LIMIT + 6)
+    for book in (_shadow_book(parts), _engine_book(parts)):
+        assert book.quantity == pytest.approx(0.1 * len(parts))
 
 
 def test_undated_sales_of_external_coins_are_not_held() -> None:
@@ -598,11 +781,41 @@ def test_only_an_aware_venue_time_dates_a_fill(missing: datetime | None) -> None
     """A missing or naive time proves nothing.
 
     Given: A native execution id and no usable time,
-    When: The proven time of the fill is read,
-    Then: There is none, while an aware time of the same fill is kept.
+    When: The window of the fill is read,
+    Then: It is open, while an aware time of the same fill is exact.
     """
-    assert proven_fill_time(("exec-1", None), None, missing) is None
-    assert proven_fill_time(("exec-1", None), None, _START) == _START
+    assert fill_window(None, ("exec-1", None), None, missing) == FillWindow()
+    exact = fill_window(None, ("exec-1", None), None, _START)
+    assert exact == FillWindow(_START, _START)
+
+
+@pytest.mark.parametrize(
+    ("order_id", "payload", "earliest", "latest"),
+    [
+        pytest.param(
+            _Fill(0, "buy", 1.0, 1.0, created=0).order_id(1),
+            _Fill(0, "buy", 1.0, 1.0, recorded=1).payload,
+            _START - timedelta(seconds=5),
+            _START + timedelta(seconds=65),
+            id="both-bounds",
+        ),
+        pytest.param("ffffffff-ffff-7000-8000-000000000001", None, None, None, id="no-such-year"),
+        pytest.param(None, '[{"executed_by": "soon"}]', None, None, id="unreadable-mark"),
+        pytest.param(None, '{"executed_by": 1}', None, None, id="payload-is-no-list"),
+        pytest.param(None, '["executed_by"]', None, None, id="mark-is-no-object"),
+    ],
+)
+def test_window_of_a_corrective_fill(
+    order_id: str | None, payload: str | None, earliest: datetime | None, latest: datetime | None
+) -> None:
+    """A corrective fill was executed after its order and before its record.
+
+    Given: The order id and the stored payload of a corrective fill,
+    When: Its window is read,
+    Then: It has both bounds with a margin for the clocks, and is open where one is unknown.
+    """
+    window = fill_window(order_id, ("recon-1",), payload, _START)
+    assert window == FillWindow(earliest or FillWindow().earliest, latest or FillWindow().latest)
 
 
 def test_stored_fill_that_absorbed_another_is_marked() -> None:
@@ -623,14 +836,17 @@ def test_stored_fill_that_absorbed_another_is_marked() -> None:
         last_qty=0.4,
         fees=[ExecutionFeeBreakdown("EUR", 0.01, "0.010")],
     )
+    exact = FillWindow(_START, _START)
     payload = _fee_breakdown_payload(frame, 1.0)
-    assert proven_fill_time(("exec-1",), payload, _START) is None
-    assert proven_fill_time(("exec-1",), _fee_breakdown_payload(frame, 0.4), _START) == _START
+    assert fill_window(None, ("exec-1",), _fee_breakdown_payload(frame, 0.4), _START) == exact
     for unproven in (
+        payload,
         _fee_breakdown_payload(frame, 0.4, 1.0),
         _fee_breakdown_payload(replace(frame, last_qty=None), 0.4, 0.4),
+        _fee_breakdown_payload(replace(frame, exec_id="recon-1"), 0.4, 0.4),
     ):
-        assert proven_fill_time(("exec-1",), unproven, _START) is None
+        assert '"executed_by"' in unproven
+        assert fill_window(None, ("exec-1",), unproven, _START) != exact
     assert _fee_assets(payload) == ["EUR"]
     assert _parse_fee_breakdown_payload(payload) == [ExecutionFeeBreakdown("EUR", 0.01, "0.010")]
     assert len(json.loads(payload)) == 2
@@ -650,7 +866,7 @@ def test_admission_replay_agrees_with_the_position() -> None:
         rows = [
             VenueEvent(
                 exec_id=f"exec-{number}",
-                client_order_id=f"cid-{number}",
+                client_order_id=fill.order_id(number),
                 side=fill.side,
                 fill_size=fill.size,
                 fill_price=fill.price,
@@ -667,16 +883,16 @@ def test_admission_replay_agrees_with_the_position() -> None:
                 exchange="kraken",
                 instrument="BTC-EUR",
                 mode="live",
-                client_order_id=f"cid-{number}",
+                client_order_id=fill.order_id(number),
                 command_public_id=None,
                 leverage=None,
             )
-            for number in range(1, len(fills) + 1)
+            for number, fill in enumerate(fills, start=1)
         ]
         return _replay_fills(rows, witnesses, (_WALLET, "kraken", "BTC-EUR", "live"))
 
     late = [_Fill(3, "sell", 1.0, 150.0), _Fill(1, "buy", 1.0, 100.0)]
-    unproven = [_Fill(3, "sell", 1.0, 150.0), _Fill(1, "buy", 1.0, 100.0, aggregated=True)]
+    unproven = [_Fill(3, "sell", 1.0, 150.0), _Fill(1, "buy", 1.0, 100.0, recorded=3)]
     rest = [_Fill(3, "sell", 1.0, 150.0), _Fill(1, "buy", 1.5, 100.0)]
     assert replay(late) == (0.0, "flat")
     assert replay(rest) == (0.5, "spot")
@@ -854,7 +1070,7 @@ async def test_restart_holds_an_unproven_purchase(tmp_path: Path) -> None:
     When: The delta holds a purchase that absorbed a missed one, on two restarts in a row,
     Then: Each restart refuses the restore and holds the shard.
     """
-    fills = [_Fill(5, "sell", 1.0, 150.0), _Fill(6, "buy", 1.0, 130.0, aggregated=True)]
+    fills = [_Fill(5, "sell", 1.0, 150.0), _Fill(6, "buy", 1.0, 130.0, created=4, recorded=6)]
     repo = _repository(tmp_path / "unproven.db")
     try:
         events = await _seed(repo, fills)
@@ -921,6 +1137,43 @@ async def test_checkpoint_with_a_phantom_position_is_not_trusted(tmp_path: Path)
         assert coord._recovery_certification_failed
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rebuilt_fills_take_their_time_from_the_venue_events(tmp_path: Path) -> None:
+    """A rebuild from execution rows keeps what is known about the time of a fill.
+
+    Given: Rebuilt events of an exact fill, a corrective one, one without a durable
+        event and one that isn't cash, all with the time they were stored,
+    When: Their times are restored,
+    Then: The first two match the durable events, the third is open, and the last is untouched.
+    """
+    fills = [
+        _Fill(1, "buy", 1.0, 100.0),
+        _Fill(3, "sell", 1.0, 150.0, corrective=True, created=2, recorded=4),
+    ]
+    repo = _repository(tmp_path / "rebuilt.db")
+    try:
+        await _seed(repo, fills)
+        rebuilt = [
+            _event(number, fill._replace(minute=9, recorded=None))
+            for number, fill in enumerate([*fills, fills[0], fills[0]], start=1)
+        ]
+        rebuilt[3]["spot_financing"] = "margin"
+        coord = _coordinator(repo)
+        await coord._restore_cash_fill_times(_SHARD, rebuilt)
+    finally:
+        await repo.engine.dispose()
+    assert [event["payload_json"] for event in rebuilt] == [
+        fills[0].payload,
+        fills[1].payload,
+        UNKNOWN_FILL_TIME_PAYLOAD,
+        "[]",
+    ]
+    assert [event["venue_timestamp"] for event in rebuilt[:2]] == [fills[0].at, fills[1].at]
+    assert fill_window(None, ("exec-3",), rebuilt[2]["payload_json"], _START) == FillWindow()
+    with pytest.raises(UnprovenFillOrderError):
+        TradeService(_CASH).project_fill_state_from_events(rebuilt[1:3])
 
 
 @pytest.mark.asyncio
