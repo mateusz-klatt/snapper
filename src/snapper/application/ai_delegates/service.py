@@ -149,11 +149,13 @@ class OAuthDelegateIdentity:
         delegate: Public delegate projection.
         principal: Principal used to mint short-lived OAuth access tokens.
         grant_public_id: Stable public identity of the backing OAuth grant.
+        owner_can_read_account: Current owner's eligibility to delegate account reads.
     """
 
     delegate: DelegateRead
     principal: AuthPrincipal
     grant_public_id: str
+    owner_can_read_account: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -1363,7 +1365,17 @@ class DelegateService:
         if identity is None:
             await OAuthTransaction(session).revoke_grant(locked.public_id, datetime.now(UTC))
             return None
-        return OAuthDelegateIdentity(identity.delegate, identity.principal, locked.public_id)
+        return OAuthDelegateIdentity(
+            identity.delegate,
+            identity.principal,
+            locked.public_id,
+            owner_can_read_account=has_effective_permission(
+                current.role,
+                current.permissions,
+                current.permission_scope_version,
+                Permission.READ_ACCOUNT_STATE,
+            ),
+        )
 
 
 _uuid7 = uuid7

@@ -32,6 +32,7 @@ class MCPOAuthServiceConfig:
     request_ttl_seconds: int = 300
     refresh_token_ttl_days: int = 90
     scope_ceiling: frozenset[str] = INITIAL_OAUTH_SCOPE_CEILING
+    account_discovery_client_id: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         """Reject unusable identities and nonpositive lifetimes at construction."""
@@ -173,3 +174,4 @@ class OAuthVerifiedAccess:
     client_id: str
     scopes: tuple[str, ...]
     claims: MCPOAuthAccessTokenClaims = field(repr=False)
+    offer_account_tools: bool = False
