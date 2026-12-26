@@ -103,6 +103,8 @@ class _EndedStop:
 
 def _to_ended_stop(plan: ExecutionPlan) -> _EndedStop | None:
     """Convert a failed plan row when it has no emitted child order IDs."""
+    if not isinstance(plan.params, Mapping):
+        raise TypeError(f"ExecutionPlan.params must be a mapping, got {type(plan.params).__name__}")
     if extract_plan_child_ids(plan.params):
         return None
     instrument = str(plan.params.get("native_instrument") or plan.instrument_public_id)
@@ -141,7 +143,20 @@ async def _load_ended_stops(
     stmt = select(ExecutionPlan).where(*predicates).order_by(ended_at.asc(), ExecutionPlan.id.asc())
     async with repo.session() as session:
         rows = list(await session.scalars(stmt))
-    return [item for row in rows if (item := _to_ended_stop(row)) is not None]
+    items: list[_EndedStop] = []
+    for row in rows:
+        try:
+            item = _to_ended_stop(row)
+        except Exception as exc:
+            logger.error(
+                "stop_ended_paging: skipped malformed ended stop {}: {}",
+                row.public_id,
+                type(exc).__name__,
+            )
+            continue
+        if item is not None:
+            items.append(item)
+    return items
 
 
 class StopEndedPagingScanner:
@@ -209,22 +224,33 @@ class StopEndedPagingScanner:
         self._prune_caches(cutoff)
         stops = await _load_ended_stops(self._repo, cutoff, self._paged_plans.keys())
         for stop in stops:
-            recipients = await self._recipients(stop, reference)
-            if not recipients:
-                if stop.plan_public_id not in self._no_recipient_logged:
-                    logger.critical(
-                        "stop_ended_paging: nobody to page about ended plan {}",
-                        stop.plan_public_id,
-                    )
-                    self._no_recipient_logged[stop.plan_public_id] = stop.ended_at
-                continue
-            self._no_recipient_logged.pop(stop.plan_public_id, None)
-            results = [
-                await self._send(stop, stop.row(user, operator), reference)
-                for user, operator in sorted(recipients.items())
-            ]
-            if all(results):
-                self._paged_plans[stop.plan_public_id] = stop.ended_at
+            try:
+                await self._process_stop(stop, reference)
+            except Exception as exc:
+                logger.error(
+                    "stop_ended_paging: failed processing ended stop {}: {}",
+                    stop.plan_public_id,
+                    type(exc).__name__,
+                )
+
+    async def _process_stop(self, stop: _EndedStop, reference: datetime) -> None:
+        """Resolve recipients and emit alerts for one ended stop."""
+        recipients = await self._recipients(stop, reference)
+        if not recipients:
+            if stop.plan_public_id not in self._no_recipient_logged:
+                logger.critical(
+                    "stop_ended_paging: nobody to page about ended plan {}",
+                    stop.plan_public_id,
+                )
+                self._no_recipient_logged[stop.plan_public_id] = stop.ended_at
+            return
+        self._no_recipient_logged.pop(stop.plan_public_id, None)
+        results = [
+            await self._send(stop, stop.row(user, operator), reference)
+            for user, operator in sorted(recipients.items())
+        ]
+        if all(results):
+            self._paged_plans[stop.plan_public_id] = stop.ended_at
 
     async def _recipients(self, stop: _EndedStop, now: datetime) -> Mapping[str, str | None]:
         """Resolve wallet owners, falling back to active system observers."""

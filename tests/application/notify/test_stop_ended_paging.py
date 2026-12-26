@@ -23,6 +23,7 @@ from snapper.application.notify.rules.strategy_close_refused import StrategyClos
 from snapper.application.notify.stop_ended_paging import STOP_ENDED_KEY_PREFIX
 from snapper.application.notify.stop_ended_paging import STOP_ENDED_SCAN_INTERVAL_SECONDS
 from snapper.application.notify.stop_ended_paging import StopEndedPagingScanner
+from snapper.application.notify.stop_ended_paging import _EndedStop
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -470,3 +471,43 @@ async def test_concurrent_stop_ended_insert_is_deduplicated_atomically(
     await sidecar._persist_and_fanout_row(row, _NOW)
     await sidecar._persist_and_fanout_row(row, _NOW)
     assert len(await _alerts(repo)) == 1
+
+
+@pytest.mark.asyncio
+async def test_malformed_params_and_recipient_error_do_not_block_later_stops(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """One malformed plan row or recipient-lookup failure never aborts later stops.
+
+    Given: Three failed live protective plans — one whose params is not a mapping,
+        one whose recipient lookup raises, and one healthy later stop.
+    When: StopEndedPagingScanner scans once.
+    Then: Only the healthy stop pages the owner; the other two are logged and skipped.
+    """
+    sidecar, _ = _make_sidecar(repo)
+    sidecar._publisher = cast(MessagePublisher, _FakeMessagePublisher())
+    malformed_id = await _seed_plan(repo, _PlanSpec(completed_at=_NOW - timedelta(minutes=3)))
+    async with repo.session() as session:
+        await session.execute(
+            text("UPDATE execution_plans SET params = '[]' WHERE public_id = :pid"),
+            {"pid": malformed_id},
+        )
+        await session.commit()
+    failing_id = await _seed_plan(repo, _PlanSpec(completed_at=_NOW - timedelta(minutes=2)))
+    healthy_id = await _seed_plan(repo, _PlanSpec(completed_at=_NOW - timedelta(minutes=1)))
+    scanner = StopEndedPagingScanner(repo=repo, emit_alert_row=sidecar._persist_and_fanout_row)
+    real_recipients = scanner._recipients
+
+    async def flaky_recipients(stop: _EndedStop, now: datetime) -> object:
+        """Raise only for the failing stop plan."""
+        if stop.plan_public_id == failing_id:
+            raise RuntimeError("lookup down")
+        return await real_recipients(stop, now)
+
+    with patch.object(scanner, "_recipients", side_effect=flaky_recipients):
+        await scanner.run_once(_NOW)
+
+    alerts = await _alerts(repo)
+    assert len(alerts) == 1
+    assert alerts[0].payload is not None
+    assert alerts[0].payload["plan_public_id"] == healthy_id
