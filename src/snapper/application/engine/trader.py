@@ -5178,9 +5178,7 @@ class TraderCoordinator(RegisterableProcess):
             logger.debug(f"ZMQTrader: Ignoring orders.events message type={msg.type} on {topic}")
             return
         client_order_id = msg.client_order_id
-        retired = (
-            None if isinstance(msg, OrderData) else self._recent_terminal_route(client_order_id)
-        )
+        retired = None if isinstance(msg, OrderData) else self._retired_route(msg)
         owned_shard_key = self._order_shard_keys.get(client_order_id) or (
             retired.shard if retired else None
         )
@@ -5218,10 +5216,26 @@ class TraderCoordinator(RegisterableProcess):
     def _recent_terminal_route(self, client_id: str) -> _RetiredOrderRoute | None:
         """Look up a recently released terminal in the bounded retired-order index."""
         route = self._rearm_retired_cids.get(client_id)
-        if route is not None and time.monotonic() >= route.expires_at:
-            self._rearm_retired_cids[client_id] = None
+        if route is None or time.monotonic() >= route.expires_at:
             return None
         return route
+
+    def _retired_route(self, msg: ExecutionData | OrderEventData) -> _RetiredOrderRoute | None:
+        """Find who owned a retired order, for a fill also after the route expired.
+
+        The expiry keeps a repeated terminal from holding the engine again. A
+        fill is money that the executor has booked, so it reaches its owner as
+        long as the bounded index still knows the order.
+
+        Args:
+            msg: Fill or terminal of the order.
+
+        Returns:
+            The recorded route, or ``None`` when it is unknown or has expired.
+        """
+        if isinstance(msg, ExecutionData):
+            return self._rearm_retired_cids.get(msg.client_order_id)
+        return self._recent_terminal_route(msg.client_order_id)
 
     def _find_engine_for_fill(
         self, fill: ExecutionData | OrderEventData
@@ -5294,7 +5308,7 @@ class TraderCoordinator(RegisterableProcess):
             return exact_match
         if mapped_shard is not None:
             return self._find_engine_by_mapped_shard(fill, mapped_shard)
-        if retired := self._recent_terminal_route(fill.client_order_id):
+        if retired := self._retired_route(fill):
             return self._find_engine_by_mapped_shard(fill, retired.shard, retired.wallet)
         if isinstance(fill, OrderEventData):
             return None
