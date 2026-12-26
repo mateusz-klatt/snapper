@@ -1,14 +1,20 @@
-"""Operator CLI for pre-registering confidential MCP OAuth clients and updating their scopes.
+"""Operator CLI for registering, listing, re-scoping, and retiring MCP OAuth clients.
 
-Both commands read ``MCP_CHATGPT_READ_ONLY`` from the bootstrap settings. While it is
-true (the default) they accept only the read-only scopes. While it is false they accept
-the full closed 7-scope catalog, write scopes included.
+``provision-client`` and ``set-client-scopes`` read ``MCP_CHATGPT_READ_ONLY`` from the
+bootstrap settings. While it is true (the default) they accept only the read-only scopes.
+While it is false they accept the full closed 7-scope catalog, write scopes included.
 
 ``set-client-scopes`` replaces the allowed scopes of an existing client in place, keeping
 its identifier and secret. ``--dry-run`` prints the change and commits nothing. A real
 change also inserts one ``control`` audit row (``transport=cli``,
 ``message_type=mcp-oauth-set-client-scopes``) with the operator name, client, and old/new
 scopes in the same transaction.
+
+``list-clients`` only reads and never loads a secret hash. ``deactivate-client`` turns off
+one client and revokes its grants and refresh tokens in one transaction, with one audit row
+(``message_type=mcp-oauth-deactivate-client``). It takes the client row lock that consent,
+code exchange, and refresh also take, so an exchange that commits first has its tokens
+revoked and one that comes later finds no active client.
 """
 
 import asyncio
@@ -20,13 +26,21 @@ from typing import Annotated
 from typing import NoReturn
 
 import typer
+from sqlalchemy import case
+from sqlalchemy import func
 from sqlalchemy import select
+from sqlalchemy import union_all
+from sqlalchemy import update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.cli.operator_support import database_identity
 from snapper.config.settings import get_bootstrap_settings
 from snapper.core.json_types import JsonObject
 from snapper.data.models import Control
+from snapper.data.models import OAuthAuthorizationCode
+from snapper.data.models import OAuthClient
 from snapper.data.models import OAuthGrant
+from snapper.data.models import OAuthRefreshToken
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
 from snapper.data.repository import get_repository
@@ -41,15 +55,19 @@ from snapper.mcp.oauth.client_provisioning import validate_client_scopes
 from snapper.mcp.oauth.scopes import oauth_scope_ceiling
 from snapper.mcp.oauth.store import MCPOAuthStore
 from snapper.mcp.oauth.transaction import OAuthTransaction
+from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 SET_CLIENT_SCOPES_MESSAGE_TYPE = "mcp-oauth-set-client-scopes"
 """``message_type`` of the audit row written by ``set-client-scopes``."""
 
+DEACTIVATE_CLIENT_MESSAGE_TYPE = "mcp-oauth-deactivate-client"
+"""``message_type`` of the audit row written by ``deactivate-client``."""
+
 mcp_oauth_app = typer.Typer(
     add_completion=False,
     no_args_is_help=True,
-    help="Provision confidential clients and manage scopes for the MCP OAuth server.",
+    help="Provision, list, re-scope, and deactivate confidential MCP OAuth clients.",
 )
 
 
@@ -63,6 +81,27 @@ class _ScopeChangeRequest:
     dry_run: bool
 
 
+@dataclass(frozen=True, slots=True)
+class _ClientOverview:
+    """Credential-free listing row of one registered client."""
+
+    client_id: str
+    client_name: str
+    is_active: bool
+    auth_method: str
+    created_at: datetime
+    live_grants: int
+    last_token_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ClientDeactivation:
+    """Result of one ``deactivate-client`` invocation."""
+
+    action: str
+    revoked_grants: int
+
+
 def _configured_ceiling() -> frozenset[str]:
     """Return the scope ceiling selected by bootstrap ``MCP_CHATGPT_READ_ONLY``."""
     return oauth_scope_ceiling(read_only=get_bootstrap_settings().mcp_chatgpt_read_only)
@@ -72,6 +111,13 @@ def _fatal(error: OAuthClientProvisioningError) -> NoReturn:
     """Render one safe provisioning refusal and exit nonzero."""
     typer.echo(f"refused: {error}", err=True)
     raise typer.Exit(code=1)
+
+
+def _operator_name(operator: str) -> str:
+    """Return the trimmed operator name, refusing a blank one."""
+    if not operator.strip():
+        raise OAuthClientProvisioningError("--operator must not be empty")
+    return operator.strip()
 
 
 async def _provision(request: OAuthClientProvisioningRequest) -> ProvisionedOAuthClient:
@@ -169,11 +215,36 @@ def _scope_audit_payload(change: OAuthClientScopeChange, operator: str) -> str:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"))
 
 
+async def _live_grants(session: AsyncSession, client_id: str) -> list[OAuthGrant]:
+    """Load the unrevoked grants of one locked client in a stable owner lock order."""
+    rows = await session.scalars(
+        select(OAuthGrant).where(OAuthGrant.client_id == client_id, OAuthGrant.revoked_at.is_(None))
+    )
+    return sorted(rows.all(), key=lambda grant: (grant.owner_user_public_id, grant.public_id))
+
+
+def _audit_row(message_type: str, payload: str, now: datetime) -> Control:
+    """Build the control row that records one committed operator change."""
+    tracker = SequenceTracker()
+    return Control(
+        transport="cli",
+        direction="inbound",
+        message_type=message_type,
+        outcome="ok",
+        detail=None,
+        payload=payload,
+        client_session_id=None,
+        client_public_id=None,
+        session_id=tracker.session_id,
+        sequence_id=tracker.next_sequence("cli.control"),
+        timestamp=now,
+    )
+
+
 async def _apply_client_scope_change(
     repository: Repository, request: _ScopeChangeRequest
 ) -> OAuthClientScopeChange:
     """Lock the active client, retire grants losing scopes, update scopes, and audit."""
-    tracker = SequenceTracker()
     new_scope_set = set(request.scopes)
     now = datetime.now(UTC)
     async with MCPOAuthStore(repository).begin_write_transaction() as session:
@@ -181,23 +252,11 @@ async def _apply_client_scope_change(
         client = await tx.client(request.client_id)
         if client is None:
             raise OAuthClientNotFoundError(f"no active OAuth client: {request.client_id}")
-        active_grants = list(
-            (
-                await session.execute(
-                    select(OAuthGrant).where(
-                        OAuthGrant.client_id == client.client_id,
-                        OAuthGrant.revoked_at.is_(None),
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        revoked_ids = tuple(
+            grant.public_id
+            for grant in await _live_grants(session, client.client_id)
+            if not set(grant.scopes) <= new_scope_set
         )
-        affected = sorted(
-            (grant for grant in active_grants if not set(grant.scopes) <= new_scope_set),
-            key=lambda grant: (grant.owner_user_public_id, grant.public_id),
-        )
-        revoked_ids = tuple(grant.public_id for grant in affected)
         change = OAuthClientScopeChange(
             client_id=client.client_id,
             client_name=client.client_name,
@@ -212,18 +271,8 @@ async def _apply_client_scope_change(
             await tx.revoke_grant(grant_id, now)
         client.allowed_scopes = list(request.scopes)
         session.add(
-            Control(
-                transport="cli",
-                direction="inbound",
-                message_type=SET_CLIENT_SCOPES_MESSAGE_TYPE,
-                outcome="ok",
-                detail=None,
-                payload=_scope_audit_payload(change, request.operator),
-                client_session_id=None,
-                client_public_id=None,
-                session_id=tracker.session_id,
-                sequence_id=tracker.next_sequence("cli.control"),
-                timestamp=now,
+            _audit_row(
+                SET_CLIENT_SCOPES_MESSAGE_TYPE, _scope_audit_payload(change, request.operator), now
             )
         )
         await session.commit()
@@ -282,12 +331,11 @@ def set_client_scopes(
         typer.Exit: When the scopes, operator, or client are refused.
     """
     try:
-        if not operator.strip():
-            raise OAuthClientProvisioningError("--operator must not be empty")
+        operator_name = _operator_name(operator)
         request = _ScopeChangeRequest(
             client_id=client_id,
             scopes=validate_client_scopes(scopes, scope_ceiling=_configured_ceiling()),
-            operator=operator.strip(),
+            operator=operator_name,
             dry_run=dry_run,
         )
         change, database = asyncio.run(_change_scopes(request))
@@ -298,4 +346,157 @@ def set_client_scopes(
     typer.echo(f"old: {' '.join(change.old_scopes)}")
     typer.echo(f"new: {' '.join(change.new_scopes)}")
     typer.echo(f"revoked_grants={len(change.revoked_grant_ids)}")
+    typer.echo(f"target database: {database}")
+
+
+async def _client_overviews(repository: Repository) -> list[_ClientOverview]:
+    """Read every registration without selecting a secret hash or a grant identity.
+
+    Consuming a code and using a refresh token are the only events that issue tokens,
+    so the later of the two is the last issue time, access-only exchanges included.
+    """
+    issued = union_all(
+        select(
+            OAuthAuthorizationCode.grant_public_id,
+            OAuthAuthorizationCode.consumed_at.label("issued_at"),
+        ),
+        select(OAuthRefreshToken.grant_public_id, OAuthRefreshToken.used_at),
+    ).subquery()
+    live_grant = case((OAuthGrant.revoked_at.is_(None), OAuthGrant.public_id))
+    statement = (
+        select(
+            OAuthClient.client_id,
+            OAuthClient.client_name,
+            OAuthClient.is_active,
+            OAuthClient.token_endpoint_auth_method,
+            OAuthClient.created_at,
+            func.count(live_grant.distinct()),
+            func.max(issued.c.issued_at),
+        )
+        .outerjoin(OAuthGrant, OAuthGrant.client_id == OAuthClient.client_id)
+        .outerjoin(issued, issued.c.grant_public_id == OAuthGrant.public_id)
+        .group_by(OAuthClient.id)
+        .order_by(OAuthClient.created_at, OAuthClient.id)
+    )
+    async with repository.session() as session:
+        return [_ClientOverview(*row) for row in await session.execute(statement)]
+
+
+async def _list_clients() -> list[_ClientOverview]:
+    """Read the overview through the configured repository."""
+    try:
+        return await _client_overviews(get_repository(get_bootstrap_settings().db_url))
+    finally:
+        await dispose_repositories()
+
+
+@mcp_oauth_app.command(name="list-clients")
+def list_clients() -> None:
+    """List registered clients with their status, live grants, and last issued token.
+
+    Read-only: prints one line per client, never a secret, hash, or grant identifier.
+    """
+    clients = asyncio.run(_list_clients())
+    if not clients:
+        typer.echo("no registered OAuth clients")
+    for client in clients:
+        last_token = client.last_token_at.isoformat() if client.last_token_at else "never"
+        typer.echo(
+            f"client_id={client.client_id} name={json.dumps(client.client_name)} "
+            f"active={'yes' if client.is_active else 'no'} auth_method={client.auth_method} "
+            f"created={client.created_at.isoformat()} live_grants={client.live_grants} "
+            f"last_token_issued={last_token}"
+        )
+
+
+async def _apply_client_deactivation(
+    repository: Repository, client_id: str, operator: str, *, dry_run: bool
+) -> _ClientDeactivation:
+    """Lock one client, revoke its live grants, turn it off, and audit in one commit."""
+    async with MCPOAuthStore(repository).begin_write_transaction() as session:
+        tx = OAuthTransaction(session)
+        client = await tx.client(client_id, active_only=False)
+        if client is None:
+            raise OAuthClientNotFoundError("no registered OAuth client matches --client-id")
+        if not client.is_active:
+            await session.rollback()
+            return _ClientDeactivation(action="none", revoked_grants=0)
+        grant_ids = [grant.public_id for grant in await _live_grants(session, client_id)]
+        if dry_run:
+            await session.rollback()
+            return _ClientDeactivation(action="dry-run", revoked_grants=len(grant_ids))
+        now = datetime.now(UTC)
+        for grant_id in grant_ids:
+            if not await tx.revoke_grant(grant_id, now):
+                raise OAuthTransactionConflictError("a planned grant is no longer active")
+        payload: JsonObject = {
+            "client_id": client.client_id,
+            "client_name": client.client_name,
+            "operator": operator,
+            "revoked_grant_ids": list(grant_ids),
+        }
+        document = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        await session.execute(
+            update(OAuthClient).where(OAuthClient.client_id == client_id).values(is_active=False)
+        )
+        session.add(_audit_row(DEACTIVATE_CLIENT_MESSAGE_TYPE, document, now))
+        await session.commit()
+        return _ClientDeactivation(action="deactivated", revoked_grants=len(grant_ids))
+
+
+async def _deactivate(
+    client_id: str, operator: str, *, dry_run: bool
+) -> tuple[_ClientDeactivation, str]:
+    """Deactivate through the configured repository and name its database."""
+    db_url = get_bootstrap_settings().db_url
+    try:
+        result = await _apply_client_deactivation(
+            get_repository(db_url), client_id, operator, dry_run=dry_run
+        )
+        return result, database_identity(db_url)
+    except OAuthTransactionConflictError as error:
+        raise OAuthClientProvisioningError(
+            "an owner or grant changed concurrently; nothing was committed, run it again"
+        ) from error
+    finally:
+        await dispose_repositories()
+
+
+@mcp_oauth_app.command(name="deactivate-client")
+def deactivate_client(
+    client_id: Annotated[
+        str,
+        typer.Option("--client-id", help="Exact identifier of the registered client."),
+    ],
+    operator: Annotated[
+        str,
+        typer.Option("--operator", help="Operator name recorded on the audit row."),
+    ],
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Print the effect and commit nothing."),
+    ] = False,
+) -> None:
+    """Turn off one client and revoke all its grants and refresh tokens.
+
+    Its access tokens stop working at once. An already inactive client is left as it is
+    and reported as ``action=none``.
+
+    Args:
+        client_id: Exact identifier of the registered client.
+        operator: Operator name recorded on the audit row.
+        dry_run: Print the effect and commit nothing.
+
+    Raises:
+        typer.Exit: When the operator or client is refused, or an owner or grant
+            changed at the same time.
+    """
+    try:
+        result, database = asyncio.run(
+            _deactivate(client_id, _operator_name(operator), dry_run=dry_run)
+        )
+    except OAuthClientProvisioningError as error:
+        _fatal(error)
+    typer.echo(f"client_id={client_id} action={result.action}")
+    typer.echo(f"revoked_grants={result.revoked_grants}")
     typer.echo(f"target database: {database}")

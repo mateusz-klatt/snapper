@@ -2723,6 +2723,50 @@ but unexpired refresh token still revokes its own client's grant. Setting
 registration is not supported. For the HTTP and consent flow, see
 [MCP OAuth Authorization Server](api.md#mcp-oauth-authorization-server).
 
+### `mcp-oauth list-clients`
+
+Lists registered MCP OAuth clients, oldest first, without changing the database.
+
+```bash
+snapper mcp-oauth list-clients
+```
+
+Each line shows `client_id`, `name`, `active`, `auth_method`, `created`,
+`live_grants` (unrevoked grants) and `last_token_issued`. The last field shows
+the latest code exchange or refresh, or `never`. The command omits secrets,
+secret hashes and grant and user identifiers.
+
+### `mcp-oauth deactivate-client`
+
+Turns off one registered client and revokes all its live grants and their
+refresh tokens in one transaction.
+
+```bash
+snapper mcp-oauth deactivate-client \
+    --client-id <client-id> \
+    --operator <name> \
+    --dry-run
+```
+
+| Option | Type | Default | Description |
+| ------ | ---- | ------- | ----------- |
+| `--client-id ID` | string | required | Exact identifier of the registered client |
+| `--operator NAME` | string | required | Operator name recorded on the audit row |
+| `--dry-run` | flag | off | Print the effect and commit nothing |
+
+Omit `--dry-run` to commit the change and record one `control` audit row
+(`transport=cli`, `message_type=mcp-oauth-deactivate-client`) with the operator,
+the client and the revoked grant identifiers. The client's access tokens,
+refresh tokens, pending consents and unused codes stop working at once. Other
+clients are not affected.
+
+Running it again prints `action=none` and writes nothing. An unknown client
+or a blank operator causes exit code `1`. If a concurrent change to an owner
+or grant conflicts with the operation, the command rolls back and exits
+with code `1`. Verify the dry run again before retrying. The registration
+stays in the database, and no command turns it back on. To reconnect the
+assistant, provision a new client.
+
 ### `dev-mint-pat`
 
 Mints a long-lived AI delegate JWT into `data/dev-pat.json`
