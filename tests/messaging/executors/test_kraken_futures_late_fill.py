@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -12,6 +13,8 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.application.trade.futures_inventory_read import CurrentFuturesInventoryRead
+from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -51,6 +54,21 @@ def _fills(*sizes: float) -> _Fills:
             for number, size in enumerate(sizes)
         ]
     }
+
+
+def _open_status() -> dict[str, list[dict[str, object]]]:
+    """Return Kraken's status reply for the order while it is open, with 0.5 filled."""
+    order = {
+        "orderId": "ex-1",
+        "cliOrdId": "c1",
+        "symbol": "PF_XBTUSD",
+        "side": "buy",
+        "type": "limit",
+        "quantity": 2.0,
+        "filled": 0.5,
+        "limitPrice": 100.0,
+    }
+    return {"orders": [{"order": order, "status": "ENTERED_BOOK"}]}
 
 
 class _Venue:
@@ -544,6 +562,45 @@ async def test_fill_sizes_are_added_exactly(venue: _Venue) -> None:
     await venue.reconcile(61)
     assert not venue.tracked
     assert venue.recorded[-1] == 0.3
+
+
+@pytest.mark.parametrize("shown_by", ["status", "inventory"])
+async def test_order_that_opens_again_starts_the_inference_over(
+    venue: _Venue, shown_by: str
+) -> None:
+    """Don't confirm a fill with a read from before the order was open again.
+
+    Given: An inferred 0.5, after which Kraken shows the order as open again.
+    When: The order is gone once more, and one read shows 0.5.
+    Then: That read proves nothing. The late 1.0 is booked once, and the order closes.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    if shown_by == "status":
+        venue.library.get_orders_status.return_value = _open_status()
+        await venue.reconcile(61)
+        venue.library.get_orders_status.return_value = {"orders": []}
+    else:
+        listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
+        listed.orders = (
+            SimpleNamespace(venue_order_id="ex-1"),
+            SimpleNamespace(venue_order_id="other"),
+        )
+        venue.executor.repository = None
+        read = CurrentFuturesInventoryRead(listed, None, "available")
+        with patch.object(venue.executor, "_current_native_inventory", return_value=read):
+            await _FuturesWitnessExecutor._recover_native_inventory_orders(
+                venue.executor,
+                venue.executor._require_exchange_client(),
+                ExchangeEnum.KRAKEN_FUTURES,
+            )
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
+    venue.library.get_fills.return_value = _fills(0.5, 1.0)
+    for _ in range(3):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (1.5, False)
 
 
 async def test_restored_review_reads_twice_as_well(venue: _Venue) -> None:
