@@ -242,6 +242,11 @@ def build_oauth_service(repository: Repository, settings: AppSettings) -> MCPOAu
             request_ttl_seconds=settings.mcp_oauth_request_ttl_seconds,
             refresh_token_ttl_days=settings.mcp_oauth_refresh_token_ttl_days,
             scope_ceiling=oauth_scope_ceiling(read_only=settings.mcp_chatgpt_read_only),
+            account_discovery_client_id=(
+                ""
+                if settings.mcp_chatgpt_read_only
+                else settings.mcp_oauth_account_discovery_client_id
+            ),
         ),
         delegate_service=DelegateService(repository=repository, token_manager=manager),
     )

@@ -3269,8 +3269,12 @@ These routes publish the private ChatGPT connector's OAuth 2.1 flow. They are
 404, no metadata is published and the MCP Bearer challenge is unchanged. With
 the flag on, the challenge identifies the protected-resource metadata, and MCP
 accepts audience-bound OAuth access tokens after verifying the current grant,
-delegate and permissions. OAuth tool discovery and calls require both the
-tool's scopes and the corresponding Snapper permissions. Default clients remain
+delegate and permissions. OAuth calls and default tool discovery require both
+the tool's scopes and the corresponding Snapper permissions. The optional
+[account discovery pilot](ai-integration.md#account-tool-discovery-pilot)
+can show three additional descriptors in `tools/list` for one registration.
+Calling them without account consent returns an `insufficient_scope` challenge.
+Default clients remain
 read-only (`snapper.read`, `offline_access`), and `MCP_CHATGPT_READ_ONLY`
 defaults to `true`. With `MCP_CHATGPT_READ_ONLY=false`, an operator can
 explicitly provision or widen a client (such as the owner's ChatGPT connector)

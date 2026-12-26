@@ -87,6 +87,7 @@ class TestMCPOAuthBootstrap:
         """
         loader = BootstrapSettingsLoader(_env_file=None)
         assert loader.mcp_oauth_enabled is False
+        assert loader.mcp_oauth_account_discovery_client_id == ""
         assert loader.mcp_public_resource_url == "http://localhost:8000/api/mcp"
         assert loader.mcp_oauth_issuer == "http://localhost:8000/api/mcp"
         assert loader.mcp_oauth_access_token_ttl_seconds == 900

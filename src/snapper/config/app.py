@@ -281,6 +281,15 @@ class AppSettings:
         return self._bootstrap.mcp_chatgpt_read_only
 
     @property
+    def mcp_oauth_account_discovery_client_id(self) -> str:
+        """Return the single registration selected to preview account tool metadata.
+
+        Returns:
+            The configured OAuth client identifier or an empty string when disabled.
+        """
+        return self._bootstrap.mcp_oauth_account_discovery_client_id
+
+    @property
     def mcp_allowed_hosts(self) -> list[str]:
         """Return normalized Host values accepted by MCP transport security.
 

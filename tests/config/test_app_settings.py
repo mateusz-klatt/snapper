@@ -346,6 +346,7 @@ class TestAppSettingsAuthProperties:
             MCP_OAUTH_REQUEST_TTL_SECONDS=240,
             MCP_OAUTH_DCR_ENABLED=False,
             MCP_CHATGPT_READ_ONLY=True,
+            MCP_OAUTH_ACCOUNT_DISCOVERY_CLIENT_ID="selected-connector",
             MCP_ALLOWED_HOSTS="snapper.ch, api.snapper.ch",
         )
         settings = AppSettings(bootstrap, settings_service=MockSettingsService({}))
@@ -358,6 +359,7 @@ class TestAppSettingsAuthProperties:
         assert settings.mcp_oauth_request_ttl_seconds == 240
         assert settings.mcp_oauth_dcr_enabled is False
         assert settings.mcp_chatgpt_read_only is True
+        assert settings.mcp_oauth_account_discovery_client_id == "selected-connector"
         assert settings.mcp_allowed_hosts == ["snapper.ch", "api.snapper.ch"]
 
     def test_auth_access_token_expire_minutes_returns_value(self) -> None:
