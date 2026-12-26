@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock
 from uuid import UUID
 from uuid import uuid7
@@ -19,6 +20,7 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.services.settings import SettingsService
 from snapper.cli import futures_keeper
 from snapper.cli.app import app
+from snapper.core.json_types import JsonObject
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import User
 from snapper.data.repository import SQLAlchemyRepository
@@ -63,6 +65,13 @@ def database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     SettingsService.clear_instance()
 
 
+def _status() -> JsonObject:
+    """Read the status, showing why the command failed if it did (snapper#1109)."""
+    result = CliRunner().invoke(app, ["futures-keeper", "status"])
+    assert result.exit_code == 0, (result.stderr, result.exception)
+    return cast(JsonObject, json.loads(result.stdout))
+
+
 def test_status_prints_json_only_on_stdout() -> None:
     """Show the state of a platform without any setting.
 
@@ -88,10 +97,10 @@ def test_flat_stores_the_request() -> None:
     """
     result = CliRunner().invoke(app, [*_FLAT, "--operator", " admin "])
     assert (result.exit_code, result.stdout) == (0, "Nothing was open.\n")
-    stored = json.loads(CliRunner().invoke(app, ["futures-keeper", "status"]).stdout)
-    request = stored["last_request"]
+    request = _status()["last_request"]
+    assert isinstance(request, dict)
     assert (request["mode"], request["side"], request["size"]) == ("dry_run", None, None)
-    assert str(UUID(request["asked_by"])) == request["asked_by"]
+    assert str(UUID(str(request["asked_by"]))) == request["asked_by"]
 
 
 @pytest.mark.parametrize("operator", ["ai_delegate", "unknown", "nobody"])
@@ -105,8 +114,7 @@ def test_only_an_administrator_may_ask(operator: str) -> None:
     result = CliRunner().invoke(app, [*_FLAT, "--operator", operator])
     assert result.exit_code == 1
     assert "must be an active administrator" in result.stderr
-    status = json.loads(CliRunner().invoke(app, ["futures-keeper", "status"]).stdout)
-    assert status["last_request"] is None
+    assert _status()["last_request"] is None
 
 
 @pytest.mark.parametrize(("flags", "mode"), [([], "dry_run"), (["--confirm-real-money"], "live")])
