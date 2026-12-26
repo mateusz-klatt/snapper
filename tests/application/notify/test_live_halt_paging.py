@@ -817,7 +817,14 @@ def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
 
 
 def test_revoked_and_contradicted_alert_bodies_cap_at_500_chars() -> None:
-    """Cap variable-length revoked and contradicted alert bodies at 500 characters."""
+    """Cap variable-length revoked and contradicted alert bodies at 500 characters.
+
+    Given: A revoked kept order with a 600-character reason and a contradicted
+        order with a 520-character client order ID.
+    When: ``build_revoked_kept_order_alert_row`` and
+        ``build_contradicted_order_alert_row`` format each alert row.
+    Then: Both bodies are truncated to exactly 500 characters ending with ``…``.
+    """
     episode = LatchedEpisode(
         "ep-1", "test", "system", "watchdog", datetime(2026, 12, 26, tzinfo=UTC), True
     )
