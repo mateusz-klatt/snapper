@@ -1770,15 +1770,16 @@ async def test_unknown_journal_classification_holds_native_replay_without_scalar
 
 @pytest.mark.asyncio
 async def test_native_fill_replay_serializes_with_concurrent_ws_stream_under_fill_lock() -> None:
-    """Native fill selection and multi-fill replay hold fill_lock against concurrent WS fills.
+    """Native fill selection and multi-fill replay hold fill_lock and block cum-jump absorption.
 
-    Given: (1) A gap closed by a WS fill while get_native_order_fills awaits I/O;
-        (2) a 2-fill native replay where a concurrent WS frame for fill 2 arrives mid-fill-1
-        publish; and (3) an exception thrown while applying fill 1.
+    Given: (1) A cumulative-jump WS frame for trade 2 arriving while get_native_order_fills
+        is in flight on a journaled Spot order (plus a single-fill pre-closed gap check and a
+        delta-only frame check); (2) a 2-fill native replay where a competing WS frame for
+        trade 2 arrives mid-trade-1 publish; and (3) an exception thrown while applying trade 1.
     When: _reconcile_native_order_fills and _process_execution run concurrently.
-    Then: Pre-closed gaps return emitted without duplicate replay; concurrent WS fills wait on
-        fill_lock until both native fills book with their own prices and fees; exceptions log
-        and break immediately without advancing to fill 2.
+    Then: The cumulative-jump WS frame is held without advancing last_seen_cum_qty so native
+        recovery replays both trades with exact prices and EUR fees; concurrent WS frames wait
+        on fill_lock until both native fills book their exact EUR fees; exceptions break cleanly.
     """
     ex = _make_sweep_executor()
     ex.exchange_client.supports_native_order_fills = True
@@ -1788,7 +1789,11 @@ async def test_native_fill_replay_serializes_with_concurrent_ws_stream_under_fil
 
     order_a = make_order(client_order_id="cid-race-a", instrument="BTC-EUR", quantity=1.0)
     pending_a = PendingOrderState(
-        request=order_a, exchange_order_id="O-RACE-A", db_order_id=140, order_public_id="ord-ra"
+        request=order_a,
+        exchange_order_id="O-RACE-A",
+        db_order_id=140,
+        order_public_id="ord-ra",
+        oneshot=True,
     )
     ex.pending_orders["cid-race-a"] = pending_a
     ex.client_by_exchange["O-RACE-A"] = "cid-race-a"
@@ -1796,26 +1801,134 @@ async def test_native_fill_replay_serializes_with_concurrent_ws_stream_under_fil
         _make_order_snapshot(order_id="O-RACE-A", client_order_id="cid-race-a", filled=1.0),
         symbol="BTC-EUR",
     )
-    ex._publish_execution = AsyncMock(return_value=True)
+    assert (
+        ex._defers_unproven_native_cum_jump(
+            _execution_update(exec_id="recon-1", last_qty=0.5, cum_qty=None),
+            pending_a,
+            record_only=False,
+        )
+        is False
+    )
+    published_a: list[tuple[str | None, float, float, float | None, str | None]] = []
 
-    async def fills_after_ws(_oid: str, _inst: str) -> list[VenueOrderFill]:
-        """Simulate a WS fill closing the gap while REST native-fills I/O is in flight."""
-        pending_a.last_seen_cum_qty = 1.0
-        return [
-            VenueOrderFill(
-                exec_id="T-RA-1", order_id="O-RACE-A", price=100.0, size=1.0, timestamp=_NOW
-            )
-        ]
+    async def capture_a(_topic: str, fill: ExecutionData) -> bool:
+        """Record published execution details for O-RACE-A."""
+        published_a.append(
+            (fill.trade_id, fill.last_size, fill.last_price, fill.fee, fill.fee_asset)
+        )
+        return True
 
-    ex.exchange_client.get_native_order_fills = AsyncMock(side_effect=fills_after_ws)
+    ex._publish_execution = AsyncMock(side_effect=capture_a)
+    fills_a = [
+        VenueOrderFill(
+            exec_id="T-RA-1",
+            order_id="O-RACE-A",
+            price=100.0,
+            size=0.4,
+            timestamp=_NOW,
+            fees=(ExecutionFeeBreakdown(asset="EUR", quantity=0.01, quantity_decimal="0.0100"),),
+            price_decimal="100.0",
+            size_decimal="0.4",
+        ),
+        VenueOrderFill(
+            exec_id="T-RA-2",
+            order_id="O-RACE-A",
+            price=102.0,
+            size=0.6,
+            timestamp=_NOW,
+            fees=(ExecutionFeeBreakdown(asset="EUR", quantity=0.03, quantity_decimal="0.0300"),),
+            price_decimal="102.0",
+            size_decimal="0.6",
+        ),
+    ]
+
+    async def fills_during_cum_jump_ws(_oid: str, _inst: str) -> list[VenueOrderFill]:
+        """Deliver a real cumulative-jump WS frame for trade 2 during REST native-fills I/O."""
+        ws_jump = ExecutionUpdate(
+            order_id="O-RACE-A",
+            exec_type="trade",
+            symbol="BTC-EUR",
+            side=OrderSideEnum.BUY,
+            order_type=ExchangeOrderTypeEnum.LIMIT,
+            order_status=ExchangeOrderStatusEnum.CLOSED,
+            timestamp=_NOW,
+            cum_qty=1.0,
+            last_qty=0.6,
+            last_price=102.0,
+            exec_id="T-RA-2",
+            cl_ord_id="cid-race-a",
+            fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.03, quantity_decimal="0.0300")],
+        )
+        await ex._process_execution(ws_jump)
+        assert pending_a.last_seen_cum_qty == pytest.approx(0.0)
+        assert published_a == []
+        return fills_a
+
+    ex.exchange_client.get_native_order_fills = AsyncMock(side_effect=fills_during_cum_jump_ws)
     assert await ex._reconcile_native_order_fills("kraken", "O-RACE-A", pending_a, snap_a) == (
         "emitted"
     )
-    ex._publish_execution.assert_not_awaited()
+    assert published_a == [
+        ("T-RA-1", 0.4, 100.0, 0.01, "EUR"),
+        ("T-RA-2", 0.6, 102.0, 0.03, "EUR"),
+    ]
+
+    await _assert_between_fills_and_preclosed_lock_cases(ex, snap_a)
+
+
+async def _assert_between_fills_and_preclosed_lock_cases(
+    ex: Any, snap_a: ExchangeOrderSnapshot
+) -> None:
+    """Verify pre-closed gap exit, mid-replay WS serialization with EUR fees, and error break."""
+    pending_pre = PendingOrderState(
+        request=make_order(client_order_id="cid-race-pre", instrument="BTC-EUR", quantity=1.0),
+        exchange_order_id="O-RACE-PRE",
+        db_order_id=149,
+        order_public_id="ord-rp",
+        oneshot=True,
+    )
+    ex.pending_orders["cid-race-pre"] = pending_pre
+    ex.client_by_exchange["O-RACE-PRE"] = "cid-race-pre"
+    snap_pre = replace(snap_a, id="O-RACE-PRE", client_order_id="cid-race-pre")
+
+    async def single_ws_closes_gap(_oid: str, _inst: str) -> list[VenueOrderFill]:
+        """Deliver a non-jumping full WS fill during REST lookup."""
+        ws_full = ExecutionUpdate(
+            order_id="O-RACE-PRE",
+            exec_type="trade",
+            symbol="BTC-EUR",
+            side=OrderSideEnum.BUY,
+            order_type=ExchangeOrderTypeEnum.LIMIT,
+            order_status=ExchangeOrderStatusEnum.CLOSED,
+            timestamp=_NOW,
+            cum_qty=1.0,
+            last_qty=1.0,
+            last_price=100.0,
+            exec_id="T-RPRE-1",
+            cl_ord_id="cid-race-pre",
+            fees=[ExecutionFeeBreakdown(asset="EUR", quantity=0.04, quantity_decimal="0.0400")],
+        )
+        await ex._process_execution(ws_full)
+        return [
+            VenueOrderFill(
+                exec_id="T-RPRE-1", order_id="O-RACE-PRE", price=100.0, size=1.0, timestamp=_NOW
+            )
+        ]
+
+    ex._publish_execution = AsyncMock(return_value=True)
+    ex.exchange_client.get_native_order_fills = AsyncMock(side_effect=single_ws_closes_gap)
+    assert await ex._reconcile_native_order_fills(
+        "kraken", "O-RACE-PRE", pending_pre, snap_pre
+    ) == ("emitted")
+    assert ex._publish_execution.await_count == 1
 
     order_b = make_order(client_order_id="cid-race-b", instrument="BTC-EUR", quantity=1.0)
     pending_b = PendingOrderState(
-        request=order_b, exchange_order_id="O-RACE-B", db_order_id=142, order_public_id="ord-rb"
+        request=order_b,
+        exchange_order_id="O-RACE-B",
+        db_order_id=142,
+        order_public_id="ord-rb",
+        oneshot=True,
     )
     ex.pending_orders["cid-race-b"] = pending_b
     ex.client_by_exchange["O-RACE-B"] = "cid-race-b"
@@ -1843,12 +1956,14 @@ async def test_native_fill_replay_serializes_with_concurrent_ws_stream_under_fil
         ),
     ]
     ex.exchange_client.get_native_order_fills = AsyncMock(return_value=fills_b)
-    published: list[tuple[str | None, float, float]] = []
+    published_b: list[tuple[str | None, float, float, float | None, str | None]] = []
     ws_tasks: list[asyncio.Task[None]] = []
 
     async def publish_and_race(_topic: str, fill: ExecutionData) -> bool:
-        """Spawn a concurrent WS execution for T-RB-2 while T-RB-1 holds fill_lock."""
-        published.append((fill.trade_id, fill.last_size, fill.last_price))
+        """Spawn a competing WS execution for T-RB-2 (without EUR fee) while T-RB-1 holds lock."""
+        published_b.append(
+            (fill.trade_id, fill.last_size, fill.last_price, fill.fee, fill.fee_asset)
+        )
         if fill.trade_id == "T-RB-1":
             ws_frame = ExecutionUpdate(
                 order_id="O-RACE-B",
@@ -1873,7 +1988,10 @@ async def test_native_fill_replay_serializes_with_concurrent_ws_stream_under_fil
         "emitted"
     )
     await asyncio.gather(*ws_tasks)
-    assert published == [("T-RB-1", 0.4, 100.0), ("T-RB-2", 0.6, 102.0)]
+    assert published_b == [
+        ("T-RB-1", 0.4, 100.0, 0.01, "EUR"),
+        ("T-RB-2", 0.6, 102.0, 0.03, "EUR"),
+    ]
 
     order_c = make_order(client_order_id="cid-race-c", instrument="BTC-EUR", quantity=1.0)
     pending_c = PendingOrderState(
