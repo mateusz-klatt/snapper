@@ -110,6 +110,17 @@ def _post_with_factory(
         client.close()
 
 
+def _arm_idempotency_lookup(repo: AsyncMock, *, exists: bool) -> AsyncMock:
+    """Stub ``repo.session()`` so idempotency lookup reports whether a plan exists."""
+    session = AsyncMock()
+    session.scalar.return_value = 1 if exists else None
+    cm = AsyncMock()
+    cm.__aenter__.return_value = session
+    cm.__aexit__.return_value = None
+    repo.session = MagicMock(return_value=cm)
+    return session
+
+
 @pytest.mark.parametrize(("scope", "cause"), REFUSALS)
 def test_create_order_refused_immediately_with_matching_cause(
     coordinator: tuple[TraderCoordinator, MagicMock],
@@ -143,6 +154,7 @@ def test_create_order_refused_immediately_with_matching_cause(
     }
     repo.insert_execution_plan.assert_not_awaited()
     repo.insert_trade_command.assert_not_awaited()
+    repo.session.assert_not_called()
 
 
 @pytest.mark.parametrize(("scope", "cause"), REFUSALS[1:])
@@ -175,6 +187,60 @@ def test_create_order_paper_on_kraken_checks_resolved_paper_venue(
         "instrument": "BTC-USD",
         "reason": cause,
     }
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
+    repo.session.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("exists", "expected_status", "expected_detail"),
+    [
+        (
+            True,
+            409,
+            {
+                "error_code": "idempotency_key_reused",
+                "message": "Idempotency key already used",
+            },
+        ),
+        (
+            False,
+            422,
+            {
+                "error_code": "trader_refusing_orders",
+                "exchange": "kraken",
+                "instrument": "BTC-USD",
+                "reason": ALL_ORDERS,
+            },
+        ),
+    ],
+)
+def test_create_order_checks_idempotency_key_before_trader_refusal(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+    exists: bool,
+    expected_status: int,
+    expected_detail: dict[str, str],
+) -> None:
+    """Report reused idempotency keys before refusing orders from the local trader.
+
+    Given: A local trader refusing all new orders and a request carrying an
+        idempotency key that either matches a current execution plan or does not.
+    When: A caller posts the manual order to ``POST /api/orders``.
+    Then: An existing key returns HTTP 409 ``idempotency_key_reused`` while a
+        fresh key returns HTTP 422 ``trader_refusing_orders`` without writes.
+    """
+    coord, _publisher = coordinator
+    _arm_refusal(coord, "global")
+    repo = _create_order_repo()
+    session = _arm_idempotency_lookup(repo, exists=exists)
+    body = _create_order_body()
+    body["payload"]["idempotency_key"] = "retry-key-1"
+
+    response = _post_with_factory(repo, _launcher_with_trader(coord), "/api/orders", body)
+
+    assert response.status_code == expected_status
+    assert response.json()["detail"] == expected_detail
+    session.scalar.assert_awaited_once()
     repo.insert_execution_plan.assert_not_awaited()
     repo.insert_trade_command.assert_not_awaited()
 

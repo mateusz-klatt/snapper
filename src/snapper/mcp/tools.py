@@ -116,6 +116,7 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_resolution import resolve_wallet_or_default
+from snapper.data.execution_plan_conflicts import execution_plan_idempotency_key_exists
 from snapper.data.execution_plan_conflicts import idempotency_key_reused_detail
 from snapper.data.execution_plan_conflicts import is_execution_plan_idempotency_conflict
 from snapper.data.repository import Repository
@@ -705,11 +706,16 @@ def _trader_order_refusal_result(
     )
 
 
-def _reject_if_trader_refuses_prepared(
+async def _reject_if_trader_refuses_prepared(
     mcp_server: MCPServer,
     prepared: _PreparedManualOrder | CallToolResult,
 ) -> _PreparedManualOrder | CallToolResult:
     """Short-circuit a prepared manual order when the local trader refuses its shard.
+
+    When the local trader refuses new orders, first check whether the caller's
+    ``idempotency_key`` already produced a current execution plan so a retry
+    after a lost reply raises HTTP 409 ``idempotency_key_reused`` instead of
+    claiming that no plan was stored.
 
     Args:
         mcp_server: Server whose bound process-factory getter is consulted.
@@ -718,6 +724,11 @@ def _reject_if_trader_refuses_prepared(
     Returns:
         The existing refusal, a new ``trader_refusing_orders`` refusal, or
         the unchanged prepared manual order.
+
+    Raises:
+        HTTPException: 409 with ``error_code="idempotency_key_reused"`` when
+            the local trader refuses orders and a current execution plan
+            already carries ``idempotency_key``.
     """
     if isinstance(prepared, CallToolResult):
         return prepared
@@ -727,7 +738,14 @@ def _reject_if_trader_refuses_prepared(
         instrument=prepared.instrument,
         shard_key=prepared.shard_key,
     )
-    return refusal if refusal is not None else prepared
+    if refusal is None:
+        return prepared
+    if await execution_plan_idempotency_key_exists(
+        prepared.repo,
+        prepared.plan_row.get("idempotency_key"),
+    ):
+        raise HTTPException(status_code=409, detail=idempotency_key_reused_detail())
+    return refusal
 
 
 def _manual_order_wallet_resolution_result(
@@ -2870,7 +2888,7 @@ def register_mcp_tools(
             post_only=post_only,
             reduce_only=reduce_only,
         )
-        prepared = _reject_if_trader_refuses_prepared(
+        prepared = await _reject_if_trader_refuses_prepared(
             mcp_server,
             await _prepare_manual_order(
                 repository_getter=repository_getter,

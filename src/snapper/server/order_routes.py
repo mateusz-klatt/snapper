@@ -74,6 +74,7 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_resolution import resolve_wallet_or_default
+from snapper.data.execution_plan_conflicts import execution_plan_idempotency_key_exists
 from snapper.data.execution_plan_conflicts import idempotency_key_reused_detail
 from snapper.data.execution_plan_conflicts import is_execution_plan_idempotency_conflict
 from snapper.data.repository import Repository
@@ -592,40 +593,45 @@ def _build_create_order_plan_params(
     return plan_params
 
 
-def _resolve_admitted_order_shard_key(
+async def _resolve_admitted_order_shard_key(
     *,
     request: Request,
-    instrument: str,
+    repo: Repository,
+    body: CreateOrderBody,
     execution_exchange: str,
-    mode: str,
     wallet_public_id: str,
 ) -> str:
     """Compute the order shard key and reject immediately if the local trader refuses it.
 
     When the in-process :class:`ProcessLauncherService` hosts a running
     ``TraderCoordinator`` that owns this shard and refuses new orders until a
-    restart, raise HTTP 422 before creating any execution plan or trade command
-    so the caller receives the exact cause immediately instead of waiting for
-    outbox expiry.
+    restart, first check whether ``body.idempotency_key`` already produced a
+    current execution plan so a retry after a lost reply reports HTTP 409
+    ``idempotency_key_reused`` instead of falsely claiming no plan was stored.
+    Otherwise raise HTTP 422 before creating any execution plan or trade
+    command so the caller receives the exact cause immediately instead of
+    waiting for outbox expiry.
 
     Args:
         request: FastAPI request whose ``app.state`` may hold ``process_factory``.
-        instrument: Native instrument symbol of the order.
+        repo: Repository used to check for an existing plan on refusal.
+        body: Parsed order creation payload.
         execution_exchange: Resolved execution venue of the order.
-        mode: Execution mode of the order.
         wallet_public_id: Resolved wallet public ID.
 
     Returns:
         The computed shard key when no local refusal applies.
 
     Raises:
-        HTTPException: 422 with ``error_code="trader_refusing_orders"`` when
-            the local trader refuses new orders on this shard.
+        HTTPException: 409 with ``error_code="idempotency_key_reused"`` when the
+            local trader refuses orders and a current execution plan already
+            carries ``body.idempotency_key``; otherwise 422 with
+            ``error_code="trader_refusing_orders"``.
     """
     shard_key = compute_shard_key(
-        instrument=instrument,
+        instrument=body.instrument,
         exchange=cast(OrderExchange, execution_exchange),
-        mode=cast(ExecutionMode, mode),
+        mode=cast(ExecutionMode, body.mode),
         wallet_public_id=wallet_public_id,
         strategy_tag=None,
     )
@@ -633,16 +639,21 @@ def _resolve_admitted_order_shard_key(
     if isinstance(process_factory, ProcessLauncherService):
         reason = process_factory.get_trader_order_refusal(
             exchange=execution_exchange,
-            instrument=instrument,
+            instrument=body.instrument,
             shard_key=shard_key,
         )
         if reason is not None:
+            if await execution_plan_idempotency_key_exists(repo, body.idempotency_key):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=idempotency_key_reused_detail(),
+                )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail={
                     "error_code": "trader_refusing_orders",
                     "exchange": execution_exchange,
-                    "instrument": instrument,
+                    "instrument": body.instrument,
                     "reason": reason,
                 },
             )
@@ -767,11 +778,11 @@ async def create_order(
         resolved_instrument_public_id=resolved_instrument_public_id,
     )
 
-    shard_key = _resolve_admitted_order_shard_key(
+    shard_key = await _resolve_admitted_order_shard_key(
         request=request,
-        instrument=body.instrument,
+        repo=repo,
+        body=body,
         execution_exchange=execution_exchange,
-        mode=body.mode,
         wallet_public_id=wallet_public_id,
     )
     sid = tracker.session_id
