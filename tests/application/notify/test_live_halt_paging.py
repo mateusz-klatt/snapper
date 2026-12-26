@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock
@@ -23,9 +24,12 @@ from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
+from snapper.application.trade.live_halt_protection import HaltKeptOrder
 from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
+from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
+from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
@@ -753,3 +757,96 @@ async def test_contradiction_pager_skips_aged_closed_history_and_pages_late_fill
         str((call.args[0]["payload"] or {})["client_order_id"]) for call in emit.await_args_list
     }
     assert all_clients == {"old-unclosed", "old-closed-later-fill"}
+
+
+def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
+    """Keep long protection updates within ``alert_events.body`` (500 chars).
+
+    Given: Protection updates with many cancelled orders, open positions, and
+        kept reducing orders, plus one single oversized order identifier.
+    When: ``_protection_body`` formats each summary.
+    Then: Every summary stays at most 500 characters, retains its section
+        headers and remainder counts, and leaves short positions intact.
+    """
+    cancels = tuple(
+        HaltProtectiveCancel(
+            HALT_WALLET, "kraken", "BTC-EUR", f"c{i:032d}", None, "stop-loss", True
+        )
+        for i in range(12)
+    )
+    one_pos = (HaltOpenPosition(HALT_WALLET, "BTC-EUR", "short", 2.5),)
+    body = live_halt_paging._protection_body(HaltProtection("known", cancels, one_pos))
+    assert len(body) <= 500
+    assert "Open positions: BTC-EUR short 2.5." in body
+    assert "(+" in body and "more)" in body
+
+    many_pos = tuple(
+        HaltOpenPosition(HALT_WALLET, f"ASSET{i}-EUR", "long", float(i + 1)) for i in range(15)
+    )
+    kept = tuple(
+        HaltKeptOrder(
+            HALT_WALLET,
+            "kraken",
+            "BTC-EUR",
+            f"k{i:032d}",
+            None,
+            "limit",
+            "sell",
+            0.25,
+            True,
+            "reducing",
+        )
+        for i in range(12)
+    )
+    full_body = live_halt_paging._protection_body(
+        HaltProtection("pending", cancels, many_pos), kept_orders=kept
+    )
+    assert len(full_body) <= 500
+    assert "Cancelled protective orders:" in full_body
+    assert "Open positions:" in full_body
+    assert "Kept reducing orders:" in full_body
+    assert "remain unknown" in full_body
+
+    huge_cancel = (
+        HaltProtectiveCancel(HALT_WALLET, "kraken", "BTC-EUR", "x" * 520, None, "stop-loss", True),
+    )
+    huge_body = live_halt_paging._protection_body(HaltProtection("known", huge_cancel, ()))
+    assert len(huge_body) <= 500
+    assert "(+1 more)" in huge_body
+    assert "Open positions: none." in huge_body
+
+
+def test_revoked_and_contradicted_alert_bodies_cap_at_500_chars() -> None:
+    """Cap variable-length revoked and contradicted alert bodies at 500 characters."""
+    episode = LatchedEpisode(
+        "ep-1", "test", "system", "watchdog", datetime(2026, 12, 26, tzinfo=UTC), True
+    )
+    revoked = HaltRevokedKeptOrder(
+        "cmd-1",
+        HALT_WALLET,
+        "kraken",
+        "BTC-EUR",
+        "cid-1",
+        None,
+        "limit",
+        True,
+        "r" * 600,
+    )
+    revoked_row = live_halt_paging.build_revoked_kept_order_alert_row(
+        episode, revoked, "user-a", "operator-a"
+    )
+    assert len(revoked_row["body"]) == 500
+    assert revoked_row["body"].endswith("…")
+
+    contradicted = ContradictedOrder(
+        HALT_WALLET,
+        "c" * 520,
+        Decimal("1"),
+        Decimal("0"),
+        Decimal("0"),
+    )
+    contradicted_row = live_halt_paging.build_contradicted_order_alert_row(
+        contradicted, "user-a", "operator-a"
+    )
+    assert len(contradicted_row["body"]) == 500
+    assert contradicted_row["body"].endswith("…")
