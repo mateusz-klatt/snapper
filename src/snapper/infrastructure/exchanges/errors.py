@@ -24,6 +24,10 @@ class AmbiguousOrderCancelError(RuntimeError):
     """A cancel may have reached the venue and must be reconciled by order ID."""
 
 
+class OrderNotFoundError(ValueError):
+    """The venue answered, but it neither lists the order nor shows how it ended."""
+
+
 class OrderLimitPriceUnconfirmedError(ValueError):
     """The adapter could not preserve the checked limit price before send."""
 

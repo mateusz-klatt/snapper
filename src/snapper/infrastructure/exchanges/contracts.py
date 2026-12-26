@@ -431,6 +431,10 @@ class ExchangeOrderSnapshot:
     snapshots where a converter substituted ``0.0`` for an absent, blank, or
     invalid venue quantity field.
 
+    ``final_fill_inferred`` marks an end that the client only concludes from
+    the fills of an order the venue no longer lists. A later fill may still be
+    missing, so ``filled`` is what is known now and not a proven final total.
+
     ``average_price`` is the average over everything the venue has filled of the
     order so far. ``price`` is the limit if the order has one, and a limit order
     often fills at a better price. ``None`` on venues that do not report it.
@@ -459,6 +463,7 @@ class ExchangeOrderSnapshot:
     counter_filled_decimal: str | None = None
     amount_is_order_size: bool = True
     filled_reported: bool = True
+    final_fill_inferred: bool = False
     reduce_only: bool = False
     average_price: float | None = None
 
