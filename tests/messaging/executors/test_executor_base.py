@@ -90,6 +90,7 @@ from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
 from snapper.infrastructure.exchanges.implementations import kraken_futures as futures_module
@@ -19812,6 +19813,7 @@ def _retained_restart_executor(exchange: OrderExchange, scenario: str) -> Merged
     client = ex.exchange_client
     if exchange == "kraken_futures":
         client = MagicMock(spec=base_module.KrakenFuturesExchangeClient)
+        client.get_order_fills = AsyncMock(return_value=None)
         ex.exchange_client = client
         ex._current_native_inventory = AsyncMock(
             return_value=base_module.CurrentFuturesInventoryRead(None, None, "offline")
@@ -20433,8 +20435,8 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
 
     Given: A durable terminal without a quantity and an active order row,
     When: The executor restarts and the venue keeps refusing the order read,
-    Then: Spot retries until the fill timeout, Futures stops after the interval, because
-        its terminal was recorded long ago, and both close the order as expired.
+    Then: Spot retries until the fill timeout. Futures waits until Kraken has answered twice
+        that it doesn't know the end. Both then close the order as expired.
     """
     ex = _retained_restart_executor(exchange, "unavailable")
     repo = cast(AsyncMock, ex.repository)
@@ -20449,19 +20451,24 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 161.0
         await _retry_terminals(ex, exchange)
-        assert ("c1" in ex.pending_orders) is (exchange == "kraken")
+        assert "c1" in ex.pending_orders
         clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
+        assert ("c1" in ex.pending_orders) is (exchange == "kraken_futures")
+        cast(MagicMock, ex.exchange_client).get_order.side_effect = OrderNotFoundError("c1")
+        for later in (522.0, 582.0):
+            clock.monotonic.return_value = later
+            await _retry_terminals(ex, exchange)
     assert not ex.pending_orders and not ex.client_by_exchange
     assert repo.insert_order_terminal_once.await_args.args[0]["cum_fill_size"] is None
 
 
 @pytest.mark.asyncio
 async def test_restarted_futures_review_keeps_its_original_end() -> None:
-    """Count the time before the restart, because the trader's route counts it too.
+    """Count the time before the restart as part of the review.
 
     Given: A Futures terminal without a quantity, recorded 100 seconds before the restart,
-    When: Every venue read fails afterwards,
+    When: Kraken answers afterwards that it doesn't know the end of the order,
     Then: The order stays tracked until six minutes after the record, and then closes.
     """
     ex = _retained_restart_executor("kraken_futures", "unavailable")
@@ -20469,9 +20476,12 @@ async def test_restarted_futures_review_keeps_its_original_end() -> None:
     events = repo.get_order_lifecycle_events.return_value
     recorded_at = datetime.now(UTC) - timedelta(seconds=100)
     events[:] = [{**events[0], "cum_fill_size": None, "timestamp": recorded_at}]
+    cast(MagicMock, ex.exchange_client).get_order.side_effect = OrderNotFoundError("c1")
     with patch.object(base_module, "time", wraps=time_module) as clock:
         clock.monotonic.return_value = 1000.0
         await ex._recover_pending_orders("kraken_futures")
+        clock.monotonic.return_value = 1061.0
+        await ex._retry_native_confirmed_terminals("kraken_futures")
         clock.monotonic.return_value = 1250.0
         await ex._retry_native_confirmed_terminals("kraken_futures")
         assert "c1" in ex.pending_orders

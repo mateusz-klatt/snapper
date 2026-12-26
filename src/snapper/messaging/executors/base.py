@@ -1405,6 +1405,18 @@ class PendingOrderState:
         if self.terminal_review_at is None:
             self.terminal_review_at = now + TERMINAL_REVIEW_SECONDS
 
+    def note_venue_read(self) -> None:
+        """Count a venue answer, and leave time for another one after the first.
+
+        After an outage or a restart the first answer can be stale. It must not
+        close the order by itself because the end of the review has passed.
+        """
+        if self.review_unread and self.review_deadline is not None:
+            self.review_unread = False
+            self.review_deadline = max(
+                self.review_deadline, time.monotonic() + TERMINAL_REVIEW_SECONDS
+            )
+
     def review_continues(self) -> bool:
         """Say whether the review still keeps this order from being closed.
 
@@ -9197,7 +9209,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Attempt one corroborated status read-back when a held cancel lacks a proven fill.
 
-        If the status can't be read, the list of fills alone still says what to book.
+        If the status can't be read or doesn't show the end, the list of fills
+        alone still says what to book.
         """
         try:
             snapshot = await self._get_order_for_expected_amount(
@@ -9206,11 +9219,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 float(pending.request.quantity),
             )
         except OrderNotFoundError:
-            pending.review_unread = False
             logger.info(
                 f"[{exchange_name}] Native held-cancel read-back: {exchange_oid} is not listed "
                 f"and its end is not visible yet"
             )
+            pending.note_venue_read()
+            await self._note_listed_fills(pending, exchange_oid, exchange_name)
             return
         except Exception as exc:
             logger.warning(
@@ -9219,7 +9233,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             await self._note_listed_fills(pending, exchange_oid, exchange_name)
             return
-        pending.review_unread = False
+        pending.note_venue_read()
         if _is_inferred_end(snapshot):
             await self._note_inferred_end(pending, snapshot, exchange_name)
         elif snapshot.status in (
@@ -9235,14 +9249,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _note_listed_fills(
         self, pending: PendingOrderState, exchange_oid: str, exchange_name: OrderExchange
     ) -> None:
-        """Take the venue's list of fills as reported while the order's status is unavailable."""
+        """Take the venue's list of fills as reported while the order's status says nothing."""
         client = cast(KrakenFuturesExchangeClient, self.exchange_client)
         fills = await self._fetch_native_order_fills(client, exchange_oid, exchange_name)
         if not fills:
             return
         async with pending.fill_lock:
             if self.pending_orders.get(pending.request.client_order_id) is pending:
-                pending.review_unread = False
+                pending.note_venue_read()
                 self._update_cancel_fill_floor(
                     pending, reported_filled=total_fill_size(fills), proven_filled=None
                 )

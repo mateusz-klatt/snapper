@@ -232,7 +232,8 @@ async def test_order_without_a_visible_fill_closes_after_six_minutes(venue: _Ven
     Then: The order closes, and its record claims no final quantity.
     """
     await venue.cancel()
-    await venue.reconcile(359)
+    await venue.reconcile(61)
+    await venue.reconcile(298)
     assert venue.tracked
     await venue.reconcile(1)
     assert (venue.booked, venue.tracked) == (0, False)
@@ -244,7 +245,7 @@ async def test_outage_alone_never_closes_the_order(venue: _Venue) -> None:
 
     Given: A cancel without a quantity, and an outage that lasts longer than the review.
     When: Kraken answers again and shows 1.5.
-    Then: The order was still tracked, and the 1.5 is booked before it closes.
+    Then: The order was still tracked, the 1.5 is booked, and a second read closes it.
     """
     await venue.cancel()
     venue.library.get_fills.side_effect = OSError("offline")
@@ -253,20 +254,20 @@ async def test_outage_alone_never_closes_the_order(venue: _Venue) -> None:
     venue.library.get_fills.side_effect = None
     venue.library.get_fills.return_value = _fills(1.5)
     await venue.reconcile(60)
-    assert (venue.booked, venue.tracked) == (1.5, False)
+    assert (venue.booked, venue.tracked) == (1.5, True)
+    await venue.reconcile(60)
+    assert (venue.booked, venue.tracked, venue.recorded[-1]) == (1.5, False, 1.5)
 
 
 async def test_late_part_does_not_move_the_end_of_the_review(venue: _Venue) -> None:
-    """Keep the end of the review, because the trader stops routing fills after seven minutes.
+    """Keep the end of the review once Kraken could be read.
 
-    Given: Reads that failed until 350 seconds after the cancel.
+    Given: Reads that showed no fill until 350 seconds after the cancel.
     When: The first part appears then, and the next cycle comes at 370 seconds.
     Then: The part is booked at once, and the order closes without a claimed quantity.
     """
     await venue.cancel()
-    venue.library.get_fills.side_effect = OSError("offline")
     await venue.reconcile(300)
-    venue.library.get_fills.side_effect = None
     venue.library.get_fills.return_value = _fills(1.5)
     await venue.reconcile(50)
     assert (venue.booked, venue.tracked) == (1.5, True)
@@ -461,6 +462,21 @@ async def test_reported_part_is_booked_while_the_status_is_unavailable(venue: _V
     assert (venue.booked, venue.tracked, venue.pending.cancel_event_held) == (1.5, True, False)
 
 
+async def test_fresh_part_is_booked_before_its_end_is_visible(venue: _Venue) -> None:
+    """Book a part whose fills are too new to say how the order ended.
+
+    Given: A cancel without a quantity, and a fill of 1.5 that is only seconds old.
+    When: The review reads the order, which Kraken no longer lists.
+    Then: The 1.5 is booked, although nothing says yet that it is final.
+    """
+    await venue.cancel()
+    fills = _fills(1.5)
+    fills["fills"][0]["fillTime"] = datetime.now(UTC).isoformat()
+    venue.library.get_fills.return_value = fills
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (1.5, True, None)
+
+
 async def test_higher_report_stays_the_target_after_a_lower_read(venue: _Venue) -> None:
     """Fetch the missing fill also after a lower read and a failing status.
 
@@ -486,8 +502,9 @@ async def test_restart_finds_an_unbooked_report_again(venue: _Venue) -> None:
     """Read the fills again after a restart that forgot an unbooked report.
 
     Given: A restored review whose report of 1.5 was lost, with 0.5 booked.
-    When: The status fails for longer than the review, and later the list can be read.
-    Then: The order stays tracked until then, and the missing 1.0 is booked.
+    When: Kraken can't be read for longer than the review, then answers once with the old
+        0.5, and then with everything.
+    Then: Neither the outage nor the old answer closes the order, and the 1.0 is booked.
     """
     complete = _fills(0.5, 1.0)
     await venue.cancel()
@@ -501,10 +518,13 @@ async def test_restart_finds_an_unbooked_report_again(venue: _Venue) -> None:
     venue.library.get_fills.side_effect = OSError("offline")
     await venue.reconcile(400)
     assert venue.tracked
-    venue.library.get_fills.side_effect = None
-    venue.library.get_fills.return_value = complete
+    venue.library.get_orders_status.side_effect = venue.library.get_fills.side_effect = None
     await venue.reconcile(61)
-    assert (venue.booked, venue.tracked) == (1.5, False)
+    assert (venue.booked, venue.tracked) == (0.5, True)
+    venue.library.get_fills.return_value = complete
+    await venue.reconcile(50)
+    await venue.reconcile(11)
+    assert venue.booked == 1.5
 
 
 async def test_fill_sizes_are_added_exactly(venue: _Venue) -> None:
