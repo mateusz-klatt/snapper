@@ -1448,6 +1448,7 @@ snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name> \
 
 The dry run prints the `plan_digest` for the last command. If the client gets a
 new grant in the meantime, the command refuses and you check a new dry run.
+Run both commands against the same database.
 
 The list shows each client's live grants and when it last received a token,
 which helps to find the unused ones. Deactivation revokes all grants and

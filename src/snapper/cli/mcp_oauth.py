@@ -18,7 +18,8 @@ revoked and one that comes later finds no active client.
 
 ``deactivate-client --dry-run`` prints a digest of its plan. The real command needs that
 digest and checks it under the lock before the first write, so a grant added after the
-preview refuses the command. Unexpected failures of both commands show only the error
+preview refuses the command. The digest also names the database, so a copy of the database
+refuses it too. Unexpected failures of both commands show only the error
 class and SQLSTATE, never the message, and leave the outcome open.
 """
 
@@ -39,6 +40,8 @@ from sqlalchemy import union_all
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.plans.settlement import PlanSettlementConfigError
+from snapper.application.plans.settlement import settlement_database_endpoint
 from snapper.cli.operator_support import database_identity
 from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
@@ -72,7 +75,7 @@ SET_CLIENT_SCOPES_MESSAGE_TYPE = "mcp-oauth-set-client-scopes"
 DEACTIVATE_CLIENT_MESSAGE_TYPE = "mcp-oauth-deactivate-client"
 """``message_type`` of the audit row written by ``deactivate-client``."""
 
-DEACTIVATION_PLAN_VERSION = 1
+DEACTIVATION_PLAN_VERSION = 2
 """Version hashed into the plan digest; raise it when the plan fields change."""
 
 mcp_oauth_app = typer.Typer(
@@ -103,6 +106,16 @@ class _ClientOverview:
     created_at: datetime
     live_grants: int
     last_token_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class _DeactivationRequest:
+    """One validated ``deactivate-client`` invocation before opening the database."""
+
+    client_id: str
+    operator: str
+    dry_run: bool
+    expected_digest: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,7 +448,9 @@ def list_clients() -> None:
         )
 
 
-def _deactivation_digest(client: OAuthClient, operator: str, grant_ids: list[str]) -> str:
+def _deactivation_digest(
+    client: OAuthClient, operator: str, grant_ids: list[str], target_database: JsonObject
+) -> str:
     """Hash the canonical plan that a preview shows and the real command must match."""
     plan: JsonObject = {
         "version": DEACTIVATION_PLAN_VERSION,
@@ -443,6 +458,7 @@ def _deactivation_digest(client: OAuthClient, operator: str, grant_ids: list[str
         "is_active": client.is_active,
         "live_grant_ids": [*sorted(grant_ids)],
         "operator": operator,
+        "target_database": target_database,
     }
     canonical = json.dumps(plan, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -461,28 +477,23 @@ def _require_previewed_plan(digest: str, expected_digest: str | None) -> None:
 
 
 async def _apply_client_deactivation(
-    repository: Repository,
-    client_id: str,
-    operator: str,
-    *,
-    dry_run: bool,
-    expected_digest: str | None,
+    repository: Repository, request: _DeactivationRequest, target_database: JsonObject
 ) -> _ClientDeactivation:
     """Lock one client, check the previewed plan, revoke, turn off, and audit in one commit."""
     async with MCPOAuthStore(repository).begin_write_transaction() as session:
         tx = OAuthTransaction(session)
-        client = await tx.client(client_id, active_only=False)
+        client = await tx.client(request.client_id, active_only=False)
         if client is None:
             raise OAuthClientNotFoundError("no registered OAuth client matches --client-id")
         if not client.is_active:
             await session.rollback()
             return _ClientDeactivation(action="none", revoked_grants=0)
-        grant_ids = [grant.public_id for grant in await _live_grants(session, client_id)]
-        digest = _deactivation_digest(client, operator, grant_ids)
-        if dry_run:
+        grant_ids = [grant.public_id for grant in await _live_grants(session, client.client_id)]
+        digest = _deactivation_digest(client, request.operator, grant_ids, target_database)
+        if request.dry_run:
             await session.rollback()
             return _ClientDeactivation("dry-run", len(grant_ids), plan_digest=digest)
-        _require_previewed_plan(digest, expected_digest)
+        _require_previewed_plan(digest, request.expected_digest)
         now = datetime.now(UTC)
         for grant_id in grant_ids:
             if not await tx.revoke_grant(grant_id, now):
@@ -490,31 +501,29 @@ async def _apply_client_deactivation(
         payload: JsonObject = {
             "client_id": client.client_id,
             "client_name": client.client_name,
-            "operator": operator,
+            "operator": request.operator,
             "revoked_grant_ids": list(grant_ids),
         }
         document = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         await session.execute(
-            update(OAuthClient).where(OAuthClient.client_id == client_id).values(is_active=False)
+            update(OAuthClient)
+            .where(OAuthClient.client_id == request.client_id)
+            .values(is_active=False)
         )
         session.add(_audit_row(DEACTIVATE_CLIENT_MESSAGE_TYPE, document, now))
         await session.commit()
         return _ClientDeactivation(action="deactivated", revoked_grants=len(grant_ids))
 
 
-async def _deactivate(
-    client_id: str, operator: str, *, dry_run: bool, expected_digest: str | None
-) -> tuple[_ClientDeactivation, str]:
+async def _deactivate(request: _DeactivationRequest) -> tuple[_ClientDeactivation, str]:
     """Deactivate through the configured repository and name its database."""
     db_url = get_bootstrap_settings().db_url
     try:
-        result = await _apply_client_deactivation(
-            get_repository(db_url),
-            client_id,
-            operator,
-            dry_run=dry_run,
-            expected_digest=expected_digest,
-        )
+        target_database = settlement_database_endpoint(db_url)
+    except PlanSettlementConfigError as error:
+        raise OAuthClientProvisioningError(str(error)) from error
+    try:
+        result = await _apply_client_deactivation(get_repository(db_url), request, target_database)
         return result, database_identity(db_url)
     except OAuthTransactionConflictError as error:
         raise OAuthClientProvisioningError(
@@ -558,18 +567,17 @@ def deactivate_client(
         expected_digest: Digest printed by the checked dry run.
 
     Raises:
-        typer.Exit: When the operator, client, or digest is refused, an owner or grant
-            changed at the same time, or the outcome could not be confirmed.
+        typer.Exit: When the operator, client, digest, or database URL is refused, an owner
+            or grant changed at the same time, or the outcome could not be confirmed.
     """
     try:
-        result, database = asyncio.run(
-            _deactivate(
-                client_id,
-                _operator_name(operator),
-                dry_run=dry_run,
-                expected_digest=expected_digest,
-            )
+        request = _DeactivationRequest(
+            client_id=client_id,
+            operator=_operator_name(operator),
+            dry_run=dry_run,
+            expected_digest=expected_digest,
         )
+        result, database = asyncio.run(_deactivate(request))
     except OAuthClientProvisioningError as error:
         _fatal(error)
     except Exception as error:

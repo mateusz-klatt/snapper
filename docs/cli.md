@@ -2763,10 +2763,16 @@ snapper mcp-oauth deactivate-client \
 | `--expected-digest SHA256` | string | none | `plan_digest` of the checked dry run. Required without `--dry-run`, ignored with it |
 
 The digest is a SHA-256 over the plan version, client identifier, operator,
-active flag and sorted live grant identifiers. The real command computes it
-again under the client lock before it writes anything. If the digest is missing
-or anything in the plan changed after the preview, such as a new grant, it
-refuses and changes nothing. Run the dry run again and check the new plan.
+active flag, sorted live grant identifiers and the database endpoint without
+credentials. A digest from one database is refused on any other, even on an
+exact copy. The real command computes the digest again under the client lock
+before it writes anything. If the digest is missing or anything in the plan
+changed after the preview, such as a new grant, it refuses and changes nothing.
+Run the dry run again and check the new plan.
+
+`DB_URL` must name one exact database. PostgreSQL needs one host, an explicit
+port and a database name. SQLite needs a database file without query options.
+The command refuses any other URL before it connects.
 
 The real command records one `control` audit row
 (`transport=cli`, `message_type=mcp-oauth-deactivate-client`) with the operator,

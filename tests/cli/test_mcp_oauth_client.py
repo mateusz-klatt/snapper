@@ -3,6 +3,8 @@
 import asyncio
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -562,6 +564,7 @@ def test_set_client_scopes_revokes_affected_grants_and_blocks_restore_reactivati
 _CREATED_AT = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 _TARGET_CLIENT = "client-target"
 _OTHER_CLIENT = "client-other"
+_SQLITE_PREFIX = "sqlite+aiosqlite:///"
 _MARKER = "marker-secret"
 _UNCONFIRMED = "The outcome is unknown. Run list-clients to check the current status."
 
@@ -644,16 +647,21 @@ async def _consume_code(database_url: str, raw_code: str, client_id: str) -> boo
     return consumed is not None
 
 
-@pytest.fixture
-def retirement_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    """Provide an empty migrated database selected by the CLI bootstrap settings."""
-    database_url = f"sqlite+aiosqlite:///{tmp_path / 'oauth-retire-cli.db'}"
-    asyncio.run(_create_database(database_url))
+def _select_database(monkeypatch: pytest.MonkeyPatch, database_url: str) -> None:
+    """Point the CLI bootstrap settings at one database."""
     monkeypatch.setattr(
         mcp_oauth_cli,
         "get_bootstrap_settings",
         lambda: SimpleNamespace(db_url=database_url, mcp_chatgpt_read_only=True),
     )
+
+
+@pytest.fixture
+def retirement_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Provide an empty migrated database selected by the CLI bootstrap settings."""
+    database_url = f"{_SQLITE_PREFIX}{tmp_path / 'oauth-retire-cli.db'}"
+    asyncio.run(_create_database(database_url))
+    _select_database(monkeypatch, database_url)
     return database_url
 
 
@@ -814,9 +822,13 @@ def test_deactivate_client_retires_only_its_target_once(
     )
     arguments = _deactivate_args(_TARGET_CLIENT)
     grant_list = ",".join(f'"{grant}"' for grant in sorted(grant for grant, _ in targets))
+    database_path = json.dumps(
+        str(Path(retirement_database.removeprefix(_SQLITE_PREFIX)).resolve())
+    )
     plan = (
         f'{{"client_id":"{_TARGET_CLIENT}","is_active":true,"live_grant_ids":[{grant_list}],'
-        '"operator":"mateusz","version":1}'
+        f'"operator":"mateusz","target_database":{{"dialect":"sqlite","path":{database_path}}},'
+        '"version":2}'
     )
     digest = hashlib.sha256(plan.encode()).hexdigest()
 
@@ -1020,6 +1032,74 @@ def test_deactivate_client_refuses_a_plan_that_was_not_previewed(
     applied = runner.invoke(app, _apply_args(runner, _TARGET_CLIENT))
     assert applied.exit_code == 0, applied.stderr
     assert f"action=deactivated\nrevoked_grants={len(targets)}\n" in applied.stdout
+
+
+def test_deactivate_client_refuses_the_plan_of_a_database_copy(
+    tmp_path: Path,
+    retirement_database: str,
+    monkeypatch: pytest.MonkeyPatch,
+    runner: CliRunner,
+) -> None:
+    """A plan previewed on one database is not valid on an identical copy.
+
+    Given: A client with a live grant in one database and in an exact copy of it.
+    When: The operator previews each database and swaps the two digests.
+    Then: Each database refuses the other plan without a change and accepts its own.
+    """
+    asyncio.run(_seed_rows(retirement_database, _client_row(_TARGET_CLIENT)))
+    grant = _seed_connection(retirement_database, _TARGET_CLIENT)
+    copy_path = tmp_path / "oauth-retire-copy.db"
+    with (
+        closing(sqlite3.connect(retirement_database.removeprefix(_SQLITE_PREFIX))) as source,
+        closing(sqlite3.connect(copy_path)) as target,
+    ):
+        source.backup(target)
+    copy_database = f"{_SQLITE_PREFIX}{copy_path}"
+    original_plan = _apply_args(runner, _TARGET_CLIENT)
+    _select_database(monkeypatch, copy_database)
+    copy_plan = _apply_args(runner, _TARGET_CLIENT)
+
+    for database_url, own_plan, other_plan in (
+        (copy_database, copy_plan, original_plan),
+        (retirement_database, original_plan, copy_plan),
+    ):
+        _select_database(monkeypatch, database_url)
+        refused = runner.invoke(app, other_plan)
+        assert refused.exit_code == 1
+        assert refused.stdout == ""
+        assert "--expected-digest does not match the current plan" in refused.stderr
+        assert asyncio.run(_load_client(database_url, _TARGET_CLIENT)) is not None
+        assert asyncio.run(_load_grant_and_refresh_state(database_url, *grant)) == (False, False)
+        assert _load_deactivation_audit(database_url) == []
+
+        applied = runner.invoke(app, own_plan)
+        assert applied.exit_code == 0, applied.stderr
+        assert "action=deactivated\nrevoked_grants=1\n" in applied.stdout
+
+
+@pytest.mark.parametrize("mode", [["--dry-run"], ["--expected-digest", "0" * 64]])
+def test_deactivate_client_refuses_an_unsupported_database_url(
+    monkeypatch: pytest.MonkeyPatch, runner: CliRunner, mode: list[str]
+) -> None:
+    """A URL that does not name one exact database is refused before it is opened.
+
+    Given: A PostgreSQL URL with a password and no port.
+    When: The operator previews or applies a deactivation.
+    Then: The command explains what the URL needs, shows no part of it, and opens nothing.
+    """
+    opened: list[str] = []
+    _select_database(monkeypatch, f"postgresql+asyncpg://user:{_MARKER}@db.internal/snapper")
+    monkeypatch.setattr(mcp_oauth_cli, "get_repository", opened.append)
+
+    result = runner.invoke(app, [*_deactivate_args(_TARGET_CLIENT), *mode])
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == (
+        "refused: a PostgreSQL target URL must name one host, a port from 1 to 65535 "
+        "and its database\n"
+    )
+    assert opened == []
 
 
 @pytest.mark.parametrize(
