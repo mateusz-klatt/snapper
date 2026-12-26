@@ -20490,6 +20490,56 @@ async def test_restarted_futures_review_keeps_its_original_end() -> None:
     assert not ex.pending_orders
 
 
+def _inferred_end(filled: float) -> SimpleNamespace:
+    """Build a read of a cancelled Futures order whose end follows only from its fills."""
+    return SimpleNamespace(
+        id="ex-1",
+        status=ExchangeOrderStatusEnum.CANCELED,
+        filled=filled,
+        amount=2.0,
+        remaining=2.0 - filled,
+        final_fill_inferred=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("at_restore", [None, 0.5, 1.5])
+async def test_stale_answers_after_a_restart_do_not_close_the_order(
+    at_restore: float | None,
+) -> None:
+    """Ask Kraken again when the first answer comes after the end of the review.
+
+    Given: An order restored 400 seconds after its cancel, with 0.5 booked and a lost
+        report of 1.5. At the restore Kraken is offline, or shows 0.5 or 1.5,
+    When: The next read shows only the old 0.5, and the later ones 1.5,
+    Then: The old answer closes nothing, and the order is held for the missing 1.0.
+    """
+    ex = _retained_restart_executor("kraken_futures", "covered")
+    events = cast(AsyncMock, ex.repository).get_order_lifecycle_events.return_value
+    recorded_at = datetime.now(UTC) - timedelta(seconds=400)
+    events[:] = [{**events[0], "cum_fill_size": None, "timestamp": recorded_at}]
+    client = cast(MagicMock, ex.exchange_client)
+    if at_restore is not None:
+        client.get_order = AsyncMock(return_value=_inferred_end(at_restore))
+    with patch.object(base_module, "time", wraps=time_module) as clock:
+        clock.monotonic.return_value = 1000.0
+        await ex._recover_pending_orders("kraken_futures")
+        restored = ex.pending_orders["c1"]
+        assert restored.last_seen_cum_qty == 0.5
+        assert restored.cancel_reported_filled == (at_restore or 0.0)
+        client.get_order = AsyncMock(return_value=_inferred_end(0.5))
+        clock.monotonic.return_value = 1061.0
+        await ex._retry_native_confirmed_terminals("kraken_futures")
+        assert ex.pending_orders.get("c1") is restored
+        client.get_order.return_value = _inferred_end(1.5)
+        for later in (1120.0, 1183.0, 1800.0):
+            clock.monotonic.return_value = later
+            await ex._retry_native_confirmed_terminals("kraken_futures")
+            assert ex.pending_orders.get("c1") is restored
+    assert restored.cancel_reported_filled == 1.5
+    assert restored.cancel_proven_filled is None
+
+
 @pytest.mark.asyncio
 async def test_restart_inside_review_window_still_books_the_late_fill(tmp_path: Path) -> None:
     """Keep the review across a restart of the executor and the trader.

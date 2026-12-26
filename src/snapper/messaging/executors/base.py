@@ -2245,7 +2245,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Validate durable terminal status and cumulative fill before restoring.
 
         An unrecorded quantity stays unknown unless the venue reports a fill,
-        so a restart never turns it into a proven zero.
+        so a restart never turns it into a proven zero. A fill that the venue
+        client only inferred doesn't settle it either.
 
         Args:
             terminal: Highest scoped ``order_terminal`` / ``order_terminal_quantity`` row.
@@ -2272,7 +2273,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             else 0.0
         )
         if raw_cum is None:
-            return status_lower == "expired", snap_filled or None
+            inferred = snapshot is not None and _is_inferred_end(snapshot)
+            return status_lower == "expired", None if inferred else snap_filled or None
         return status_lower == "expired", max(float(raw_cum), snap_filled)
 
     async def _restore_confirmed_terminal(self, order: OrderRow, exchange: OrderExchange) -> bool:
@@ -2358,11 +2360,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     fills, venue_id, pending, exchange, lock_held=True
                 )
                 if self.pending_orders.get(client_id) is pending:
-                    if cum_qty is None and isinstance(
-                        self.exchange_client, KrakenFuturesExchangeClient
-                    ):
-                        recorded_for = datetime.now(UTC) - terminal["timestamp"]
-                        pending.start_native_review(recorded_for.total_seconds())
+                    if cum_qty is None:
+                        self._resume_native_review(pending, terminal, snapshot)
                     if cum_qty is None and await self._review_unproven_cancel(pending, exchange):
                         pending.remember_terminal(update, private_stream=False)
                     else:
@@ -2373,6 +2372,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 raise
         await self._flush_orphaned_inline(venue_id)
         return True
+
+    def _resume_native_review(
+        self,
+        pending: PendingOrderState,
+        terminal: VenueEventRow,
+        snapshot: ExchangeOrderSnapshot | None,
+    ) -> None:
+        """Go on with the review of a restored Futures order that has no final quantity.
+
+        Args:
+            pending: Restored order.
+            terminal: Recorded end of the order. The review counts from there.
+            snapshot: Venue read at the restore. An inferred fill counts as reported.
+        """
+        if not isinstance(self.exchange_client, KrakenFuturesExchangeClient):
+            return
+        recorded_for = datetime.now(UTC) - terminal["timestamp"]
+        pending.start_native_review(recorded_for.total_seconds())
+        if snapshot is not None and _is_inferred_end(snapshot):
+            self._update_cancel_fill_floor(
+                pending, reported_filled=snapshot.filled, proven_filled=None
+            )
 
     def _roll_back_restore(
         self, pending: PendingOrderState, venue_id: str, replayed: set[str]
