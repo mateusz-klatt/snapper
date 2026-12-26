@@ -44,6 +44,7 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
 from snapper.data.repository import ExecutionPlanCancelClaim
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionPlanRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.mcp.auth import WALLET_SCOPE_ERROR_CODE
@@ -1154,6 +1155,84 @@ async def test_fenced_halt_blocks_oauth_cancel_even_after_enforcer_precheck_pass
     assert rest_cancelled["status"] == "cancel_requested"
 
 
+async def _seed_linked_working_child_command(
+    repo: SQLAlchemyRepository,
+    plan_id: str,
+    child_cid: str,
+    now: datetime,
+) -> None:
+    """Persist an accepted create TradeCommand linked to ``plan_id``."""
+    plan = await repo.get_execution_plan(plan_id, as_of=now)
+    assert plan is not None
+    async with repo.session() as session:
+        session.add(
+            TradeCommand(
+                command_type="create",
+                shard_key="kraken:live",
+                exchange=ExchangeEnum.KRAKEN.value,
+                instrument="BTC-EUR",
+                mode="live",
+                strategy_id="manual",
+                client_order_id=child_cid,
+                venue_client_id=child_cid,
+                side="buy",
+                order_type="limit",
+                quantity=0.01,
+                price=None,
+                leverage=None,
+                reduce_only=False,
+                status="accepted",
+                created_at=now,
+                correlation_id=plan_id,
+                session_id=str(uuid7()),
+                sequence_id=90,
+                timestamp=now,
+                wallet_public_id=plan["wallet_public_id"],
+                operator_public_id=plan["operator_public_id"],
+                user_public_id=plan["created_by_user_id"],
+                plan_public_id=plan_id,
+                exchange_order_id="ox-mid-1",
+                source_surface="mcp",
+            )
+        )
+        await session.commit()
+
+
+async def _assert_recovery_respects_halt_fence(
+    repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    plan: ExecutionPlanRow,
+) -> None:
+    """Assert startup recovery calls ``insert_plan_cancel_command_if_absent`` fenced."""
+    real_insert = repo.insert_plan_cancel_command_if_absent
+    recovery_calls: list[tuple[bool, str | None]] = []
+
+    async def _spy_recovery_insert(
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+        require_live_halt_clear: bool = False,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        try:
+            res = await real_insert(
+                plan_public_id=plan_public_id,
+                row=row,
+                require_live_halt_clear=require_live_halt_clear,
+            )
+        except LiveHaltCancelBlockedError as exc:
+            recovery_calls.append((require_live_halt_clear, exc.reason))
+            raise
+        recovery_calls.append((require_live_halt_clear, None))
+        return res
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(plans_service_mod, "get_repository", lambda _url: repo)
+        scoped.setattr(repo, "insert_plan_cancel_command_if_absent", _spy_recovery_insert)
+        recovery_service = plans_service_mod.PlanExecutorService()
+        await recovery_service._reemit_stranded_cancel(plan)
+    assert recovery_calls == [(True, LIVE_HALT_LATCHED)]
+
+
 @pytest.mark.parametrize("is_protective", [False, True])
 async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     full_scope_case: HttpCase, monkeypatch: pytest.MonkeyPatch, is_protective: bool
@@ -1181,8 +1260,9 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     _wallet_id, _btc_inst_id, _eth_inst_id, (plan_id, _p2, _p3, _p4) = (
         await _seed_coverage_live_wallet_and_plans(repo, full_scope_case.owner, now)
     )
+    child_cid = "cid-prot-mid" if is_protective else "cid-child-mid"
     plan_params: dict[str, object] = {
-        "child_client_order_id": "cid-prot-mid" if is_protective else "cid-child-mid",
+        "child_client_order_id": child_cid,
         "native_instrument": "BTC-EUR",
     }
     if is_protective:
@@ -1202,6 +1282,7 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
             )
         )
         await session.commit()
+    await _seed_linked_working_child_command(repo, plan_id, child_cid, now)
 
     real_insert = repo.insert_plan_cancel_command_if_absent
 
@@ -1241,15 +1322,13 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     assert after is not None
     assert after["status"] == "cancel_requested"
     assert after["params"][OAUTH_LIVE_HALT_FENCE_PARAM] is True
+    cancel_query = select(TradeCommand).where(TradeCommand.command_type == "cancel")
     async with repo.session() as session:
-        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+        assert (await session.execute(cancel_query)).scalars().all() == []
 
-    with monkeypatch.context() as scoped:
-        scoped.setattr(plans_service_mod, "get_repository", lambda _url: repo)
-        recovery_service = plans_service_mod.PlanExecutorService()
-        await recovery_service._reemit_stranded_cancel(after)
+    await _assert_recovery_respects_halt_fence(repo, monkeypatch, after)
     async with repo.session() as session:
-        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+        assert (await session.execute(cancel_query)).scalars().all() == []
 
     with monkeypatch.context() as scoped:
         scoped.setattr(
@@ -1280,7 +1359,7 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
             )
     assert retry_exc.value.cap_type == LIVE_HALT_LATCHED
     async with repo.session() as session:
-        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+        assert (await session.execute(cancel_query)).scalars().all() == []
 
     rest_cancelled = await PlansCancelService.cancel_by_plan_public_id(
         plan_public_id=plan_id,
@@ -1293,7 +1372,7 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     )
     assert rest_cancelled["status"] == "cancel_requested"
     async with repo.session() as session:
-        assert len((await session.execute(select(TradeCommand))).scalars().all()) == 1
+        assert len((await session.execute(cancel_query)).scalars().all()) == 1
 
 
 async def test_unreadable_fenced_halt_and_mcp_wire_halt_and_out_of_instrument_cancel(
