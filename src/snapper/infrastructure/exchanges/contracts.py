@@ -613,6 +613,23 @@ class OrderFillSummary:
     fee_currency: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class VenueOrderFill:
+    """One venue-true fill record for an order with native identity and per-asset fees."""
+
+    exec_id: str
+    order_id: str
+    price: float
+    size: float
+    timestamp: datetime
+    trade_id: int | None = None
+    fees: tuple[ExecutionFeeBreakdown, ...] = ()
+    liquidity_ind: LiquidityIndicator | None = None
+    price_decimal: str | None = None
+    size_decimal: str | None = None
+    counter_amount_decimal: str | None = None
+
+
 @dataclass(frozen=True)
 class VenueAccountHistoryItem:
     """One faithful entry from a venue's account-history ledger (S4c-3 anchor).

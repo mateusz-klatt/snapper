@@ -15,6 +15,7 @@ from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
 from decimal import ROUND_FLOOR
 from decimal import Decimal
@@ -23,6 +24,10 @@ from itertools import batched
 from typing import Final
 from typing import Literal
 from typing import cast
+
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.contracts import LiquidityIndicator
+from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 
 KRAKEN_LEDGER_PASS_BUDGET_POINTS: Final = 6
 KRAKEN_LEDGER_CALL_COST: Final = 2
@@ -101,6 +106,21 @@ class KrakenTradeLedgerRefs:
 
     trade_id: str
     quantity: Decimal
+    ledger_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _KrakenOrderTradeDetail:
+    """Parsed Kraken QueryTrades entry with exact decimal fields and ledger references."""
+
+    txid: str
+    quantity: Decimal
+    price_text: str
+    size_text: str
+    cost_text: str | None
+    timestamp: datetime
+    trade_number: int | None
+    liquidity_ind: LiquidityIndicator | None
     ledger_ids: tuple[str, ...]
 
 
@@ -440,6 +460,185 @@ async def read_oneshot_quote_fee_evidence(
     if False in verdicts:
         return False
     return None if None in verdicts else True
+
+
+def _order_executed_trade_ids(
+    orders: Mapping[str, object], order_id: str
+) -> tuple[Decimal, tuple[str, ...]] | None:
+    """Read a positive executed quantity and unique trade IDs from QueryOrders."""
+    raw = orders.get(order_id)
+    if raw is None:
+        return None
+    order = _as_mapping(raw, "Kraken order details are malformed")
+    vol_exec = Decimal(_decimal_text(order.get("vol_exec"), "vol_exec"))
+    trade_ids = _lookup_ids(order.get("trades"))
+    if vol_exec <= 0 or not trade_ids:
+        return None
+    return vol_exec, trade_ids
+
+
+def _parse_optional_trade_number(raw: object) -> int | None:
+    """Parse Kraken's integer per-pair trade sequence number when present."""
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str) and raw.strip().isdigit():
+        parsed = int(raw.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_maker_flag(raw: object) -> LiquidityIndicator | None:
+    """Map Kraken's boolean maker flag onto the internal liquidity indicator."""
+    if raw is True:
+        return "m"
+    if raw is False:
+        return "t"
+    return None
+
+
+def _parse_kraken_order_trade(
+    txid: str, raw: object, order_id: str
+) -> _KrakenOrderTradeDetail | None:
+    """Validate one QueryTrades payload for ``order_id``."""
+    trade = _as_mapping(raw, "Kraken trade details are malformed")
+    if trade.get("ordertxid") != order_id:
+        return None
+    ledger_ids = _lookup_ids(trade.get("ledgers"))
+    size_text = _decimal_text(trade.get("vol"), "vol")
+    price_text = _decimal_text(trade.get("price"), "price")
+    time_text = _decimal_text(trade.get("time"), "time")
+    quantity = Decimal(size_text)
+    price_dec = Decimal(price_text)
+    time_dec = Decimal(time_text)
+    if len(ledger_ids) < 2 or quantity <= 0 or price_dec <= 0 or time_dec <= 0:
+        return None
+    raw_cost = trade.get("cost")
+    cost_text = _decimal_text(raw_cost, "cost") if raw_cost is not None else None
+    if cost_text is not None and Decimal(cost_text) < 0:
+        return None
+    return _KrakenOrderTradeDetail(
+        txid=txid,
+        quantity=quantity,
+        price_text=price_text,
+        size_text=size_text,
+        cost_text=cost_text,
+        timestamp=datetime.fromtimestamp(float(time_dec), tz=UTC),
+        trade_number=_parse_optional_trade_number(trade.get("trade_id")),
+        liquidity_ind=_parse_maker_flag(trade.get("maker")),
+        ledger_ids=ledger_ids,
+    )
+
+
+async def _read_kraken_order_trades(
+    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...]
+) -> list[_KrakenOrderTradeDetail]:
+    """Read and validate QueryTrades batches with ledger references for ``order_id``."""
+    details: list[_KrakenOrderTradeDetail] = []
+    for batch in batched(trade_ids, _LOOKUP_BATCH_SIZE, strict=False):
+        response = await read("QueryTrades", {"txid": ",".join(batch), "ledgers": True})
+        if set(response) != set(batch):
+            return []
+        for txid in batch:
+            parsed = _parse_kraken_order_trade(txid, response[txid], order_id)
+            if parsed is None:
+                return []
+            details.append(parsed)
+    return details
+
+
+def _resolve_trade_fee_breakdown(
+    ledgers: Mapping[str, object],
+    detail: _KrakenOrderTradeDetail,
+    canonical_asset: Callable[[str], str],
+) -> tuple[ExecutionFeeBreakdown, ...] | None:
+    """Resolve authoritative per-asset fee entries from a trade's linked ledger postings."""
+    seen_assets: set[str] = set()
+    fees: list[ExecutionFeeBreakdown] = []
+    for ledger_id in detail.ledger_ids:
+        raw = ledgers.get(ledger_id)
+        if raw is None:
+            return None
+        entry = _parse_ledger_entry(ledger_id, raw)
+        if entry.refid != detail.txid or entry.ledger_type != "trade":
+            return None
+        asset = canonical_asset(entry.asset).strip()
+        fee_dec = Decimal(entry.fee)
+        if not asset or asset in seen_assets or fee_dec < 0:
+            return None
+        seen_assets.add(asset)
+        if fee_dec > 0:
+            fees.append(
+                ExecutionFeeBreakdown(
+                    asset=asset,
+                    quantity=float(fee_dec),
+                    quantity_decimal=entry.fee,
+                )
+            )
+    return tuple(fees) if len(seen_assets) >= 2 else None
+
+
+async def read_kraken_order_fills(
+    read: KrakenPrivateLookup,
+    order_id: str,
+    canonical_asset: Callable[[str], str],
+) -> list[VenueOrderFill] | None:
+    """Read complete per-fill records and ledger-backed per-asset fees for ``order_id``.
+
+    Fails closed (returns ``None``) whenever Kraken's order, trade, or ledger
+    views have not yet materialized the complete executed volume and every
+    linked trade ledger posting.
+
+    Args:
+        read: Authenticated private Kraken REST lookup function.
+        order_id: Exchange order identifier (``txid``).
+        canonical_asset: Kraken currency code normalizer.
+
+    Returns:
+        Chronologically ordered :class:`VenueOrderFill` records, or ``None``
+        when complete native fill and fee evidence is unavailable.
+    """
+    orders = await read(
+        "QueryOrders", {"txid": order_id, "trades": True, "consolidate_taker": False}
+    )
+    executed = _order_executed_trade_ids(orders, order_id)
+    if executed is None:
+        return None
+    vol_exec, trade_ids = executed
+    details = await _read_kraken_order_trades(read, order_id, trade_ids)
+    if not details or sum((item.quantity for item in details), Decimal(0)) != vol_exec:
+        return None
+    refs = [KrakenTradeLedgerRefs(item.txid, item.quantity, item.ledger_ids) for item in details]
+    postings = await _read_oneshot_ledger_postings(read, refs)
+    if not postings:
+        return None
+    indexed_fills: list[tuple[datetime, int, VenueOrderFill]] = []
+    for idx, item in enumerate(details):
+        fees = _resolve_trade_fee_breakdown(postings, item, canonical_asset)
+        if fees is None:
+            return None
+        indexed_fills.append(
+            (
+                item.timestamp,
+                idx,
+                VenueOrderFill(
+                    exec_id=item.txid,
+                    order_id=order_id,
+                    price=float(Decimal(item.price_text)),
+                    size=float(item.quantity),
+                    timestamp=item.timestamp,
+                    trade_id=item.trade_number,
+                    fees=fees,
+                    liquidity_ind=item.liquidity_ind,
+                    price_decimal=item.price_text,
+                    size_decimal=item.size_text,
+                    counter_amount_decimal=item.cost_text,
+                ),
+            )
+        )
+    indexed_fills.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in indexed_fills]
 
 
 def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:

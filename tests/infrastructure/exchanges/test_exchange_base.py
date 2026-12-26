@@ -1993,3 +1993,16 @@ async def test_log_order_update_to_db_normalizes_blank_exchange_order_id_to_none
     )
     assert updated == 101
     assert mock_repo.update_order.await_args.kwargs["exchange_order_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_get_native_order_fills_defaults_to_none() -> None:
+    """Base exchange client advertises no native per-fill source and returns None.
+
+    Given: A concrete ExchangeClientBase implementation that does not override native fills,
+    When: supports_native_order_fills and get_native_order_fills are inspected,
+    Then: supports_native_order_fills is False and get_native_order_fills returns None.
+    """
+    client = DummyExchangeClient()
+    assert client.supports_native_order_fills is False
+    assert await client.get_native_order_fills("order-1", "BTC-USD") is None

@@ -64,6 +64,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
+from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import VenueOrderFillLegs
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.contracts import to_fill_status
@@ -1141,6 +1142,26 @@ class ExchangeClientBase(ABC):
                 the reconciliation caller treats any failure as
                 could-not-resolve and skips.
         """
+        await asyncio.sleep(0)
+        return None
+
+    supports_native_order_fills: bool = False
+    """Whether :meth:`get_native_order_fills` has an authoritative per-fill venue source."""
+
+    async def get_native_order_fills(
+        self, order_id: str, symbol: str | None = None
+    ) -> list[VenueOrderFill] | None:
+        """Return validated per-fill execution records with native IDs and per-asset fees.
+
+        Args:
+            order_id: Exchange order ID whose fills should be returned.
+            symbol: Optional native instrument symbol of the order.
+
+        Returns:
+            Chronologically ordered per-fill records, or ``None`` when
+            unsupported or not yet completely visible on the venue.
+        """
+        _ = (order_id, symbol)
         await asyncio.sleep(0)
         return None
 

@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -521,3 +522,21 @@ async def test_get_commands_missing_order_row_reselects_filled_command_with_open
     assert [(entry.command["client_order_id"], entry.exchange_order_id) for entry in rows] == [
         ("cid-filled-open", "OX-FILLED-OPEN"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_missing_order_queries_fail_closed_without_session_factory() -> None:
+    """Mock SQL repositories without a session_factory return empty results cleanly.
+
+    Given: An AsyncMock repository spec lacking a concrete session_factory.
+    When: get_checkpoint_fill_watermark and get_commands_missing_order_row are called.
+    Then: Both return empty values without invoking unconfigured mock session coroutines.
+    """
+    mock_repo = AsyncMock(spec=SQLAlchemyRepository)
+    assert await get_checkpoint_fill_watermark(
+        mock_repo,
+        wallet_public_id=WALLET,
+        exchange="kraken",
+        client_order_id="cid-mock",
+    ) == CheckpointFillWatermark(booked_exec_keys=frozenset())
+    assert await get_commands_missing_order_row(mock_repo, "kraken", WALLET) == []

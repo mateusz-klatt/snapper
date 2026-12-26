@@ -93,6 +93,8 @@ async def get_checkpoint_fill_watermark(
     Returns:
         Watermark containing the order's exact booked execution keys.
     """
+    if getattr(repo, "session_factory", None) is None:
+        return CheckpointFillWatermark(booked_exec_keys=frozenset())
     async with repo.session() as session:
         rows = await session.scalars(
             select(OrderBookedFill.exec_key).where(
@@ -128,6 +130,8 @@ async def get_commands_missing_order_row(
     Returns:
         Ordered list of missing-order commands with resolved venue order IDs.
     """
+    if getattr(repo, "session_factory", None) is None:
+        return []
     dialect = repo.dialect_name
     evidence_exists = (
         select(VenueEvent.id)

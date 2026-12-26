@@ -20,6 +20,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import oneshot_order_trade_i
 from snapper.infrastructure.exchanges.kraken_ledger import oneshot_trade_fee_is_quote
 from snapper.infrastructure.exchanges.kraken_ledger import oneshot_trade_ledger_refs
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
+from snapper.infrastructure.exchanges.kraken_ledger import read_kraken_order_fills
 from snapper.infrastructure.exchanges.kraken_ledger import read_oneshot_quote_fee_evidence
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
 
@@ -699,3 +700,268 @@ async def test_open_orders_warm_cache_miss_falls_back_to_mapper_and_altname_map(
         patch.object(kraken_module, "kraken_rest_to_native", return_value="SOL-USD"),
     ):
         assert await _listed_pairs(client) is None
+
+
+async def test_get_native_order_fills_returns_sorted_fills_with_ledger_fees() -> None:
+    """Recover chronologically sorted per-fill records and native ledger fees for an order.
+
+    Given: A Kraken order O1 split across two trades (T1 later, T2 earlier) with maker/taker
+        flags, integer/string trade numbers, and quote/zero ledger fees,
+    When: KrakenExchangeClient.get_native_order_fills runs,
+    Then: It returns both VenueOrderFill items ordered chronologically with exact decimal
+        fields, trade numbers, liquidity indicators, and per-asset ExecutionFeeBreakdown tuples.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    trades_payload: dict[str, object] = {
+        "T1": {
+            "ordertxid": "O1",
+            "vol": "0.00002",
+            "price": "50000.0",
+            "cost": "1.0000",
+            "time": "1700000010.5",
+            "trade_id": 101,
+            "maker": True,
+            "ledgers": ["L1", "L2"],
+        },
+        "T2": {
+            "ordertxid": "O1",
+            "vol": "0.00004",
+            "price": "50100.0",
+            "time": "1700000005.0",
+            "trade_id": "102",
+            "maker": False,
+            "ledgers": ["L3", "L4"],
+        },
+    }
+    ledgers_payload: dict[str, object] = {
+        "L1": _posting("T1", "XXBT", "0.00002", "0"),
+        "L2": _posting("T1", "ZEUR", "-1", "0.0100"),
+        "L3": _posting("T2", "XXBT", "0.00004", "0"),
+        "L4": _posting("T2", "ZEUR", "-2", "0"),
+    }
+    assert client.supports_native_order_fills is True
+    with (
+        patch.object(
+            client,
+            "_read_oneshot_private_result",
+            AsyncMock(side_effect=[_ORDERS, trades_payload, ledgers_payload]),
+        ),
+        patch.object(client, "_oneshot_currency_code", side_effect=_currency_code),
+    ):
+        fills = await client.get_native_order_fills("O1", "BTC-EUR")
+
+    assert fills is not None
+    assert [item.exec_id for item in fills] == ["T2", "T1"]
+    assert fills[0].trade_id == 102
+    assert fills[0].liquidity_ind == "t"
+    assert fills[0].counter_amount_decimal is None
+    assert fills[0].fees == ()
+    assert fills[1].trade_id == 101
+    assert fills[1].liquidity_ind == "m"
+    assert fills[1].counter_amount_decimal == "1.0000"
+    assert len(fills[1].fees) == 1
+    assert fills[1].fees[0].asset == "EUR"
+    assert fills[1].fees[0].quantity_decimal == "0.0100"
+
+
+@pytest.mark.parametrize(
+    ("trade_id_raw", "maker_raw", "expected_tid", "expected_liq"),
+    [
+        (True, None, None, None),
+        (0, "unknown", None, None),
+        ("bad", None, None, None),
+        ("0", None, None, None),
+    ],
+)
+async def test_read_kraken_order_fills_normalizes_optional_trade_metadata(
+    trade_id_raw: object,
+    maker_raw: object,
+    expected_tid: int | None,
+    expected_liq: str | None,
+) -> None:
+    """Optional trade_id and maker metadata normalize invalid sentinels to None.
+
+    Given: A single-fill Kraken order whose QueryTrades entry carries optional/edge
+        trade_id and maker values,
+    When: read_kraken_order_fills parses the response,
+    Then: Invalid or absent metadata normalizes to None while preserving the valid fill.
+    """
+    orders = {"O1": {"status": "open", "vol_exec": "0.00002", "trades": ["T1"]}}
+    trades = {
+        "T1": {
+            "ordertxid": "O1",
+            "vol": "0.00002",
+            "price": "50000.0",
+            "cost": "1.0",
+            "time": "1700000001.0",
+            "trade_id": trade_id_raw,
+            "maker": maker_raw,
+            "ledgers": ["L1", "L2"],
+        }
+    }
+    ledgers = {
+        "L1": _posting("T1", "XXBT", "0.00002", "0"),
+        "L2": _posting("T1", "ZEUR", "-1", "0.01"),
+    }
+    read = AsyncMock(side_effect=[orders, trades, ledgers])
+    fills = await read_kraken_order_fills(read, "O1", _currency_code)
+    assert fills is not None
+    assert fills[0].trade_id == expected_tid
+    assert fills[0].liquidity_ind == expected_liq
+
+
+@pytest.mark.parametrize(
+    "responses",
+    [
+        [{}],
+        [{"O1": {"status": "open", "vol_exec": "0", "trades": ["T1"]}}],
+        [{"O1": {"status": "closed", "vol_exec": "0.00002", "trades": []}}],
+        [{"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}}, {}],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O2",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "0",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "cost": "-1",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00006", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+            {},
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+            {
+                "L1": _posting("T2", "XXBT", "0.00002", "0"),
+                "L2": _posting("T1", "ZEUR", "-1", "0.01"),
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+            {
+                "L1": _posting("T1", "XXBT", "0.00002", "0"),
+                "L2": _posting("T1", "XXBT", "-1", "0.01"),
+            },
+        ],
+        [
+            {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}},
+            {
+                "T1": {
+                    "ordertxid": "O1",
+                    "vol": "0.00002",
+                    "price": "50000",
+                    "time": "1700000001",
+                    "ledgers": ["L1", "L2"],
+                }
+            },
+            {
+                "L1": _posting("T1", "XXBT", "0.00002", "0"),
+                "L2": _posting("T1", "ZEUR", "-1", "-0.01"),
+            },
+        ],
+    ],
+)
+async def test_read_kraken_order_fills_fails_closed_on_incomplete_or_bad_evidence(
+    responses: list[dict[str, object]],
+) -> None:
+    """Fail closed to None whenever order, trade, or ledger responses are incomplete or invalid.
+
+    Given: Incomplete or contradictory QueryOrders, QueryTrades, or QueryLedgers responses,
+    When: read_kraken_order_fills inspects them,
+    Then: None is returned so the caller defers rather than fabricating fill or fee data.
+    """
+    read = AsyncMock(side_effect=responses)
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+async def test_read_kraken_order_fills_rejects_missing_posting_after_batch_lookup() -> None:
+    """Fail closed when _resolve_trade_fee_breakdown encounters a missing posting key.
+
+    Given: A trade referencing a ledger key absent from the postings mapping,
+    When: _resolve_trade_fee_breakdown is exercised via patched postings,
+    Then: read_kraken_order_fills returns None.
+    """
+    orders = {"O1": {"status": "closed", "vol_exec": "0.00002", "trades": ["T1"]}}
+    trades = {
+        "T1": {
+            "ordertxid": "O1",
+            "vol": "0.00002",
+            "price": "50000",
+            "time": "1700000001",
+            "ledgers": ["L1", "L2"],
+        }
+    }
+    read = AsyncMock(side_effect=[orders, trades])
+    with patch(
+        "snapper.infrastructure.exchanges.kraken_ledger._read_oneshot_ledger_postings",
+        new=AsyncMock(return_value={"L1": _posting("T1", "XXBT", "0.00002", "0")}),
+    ):
+        assert await read_kraken_order_fills(read, "O1", _currency_code) is None

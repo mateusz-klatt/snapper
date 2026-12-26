@@ -1,28 +1,41 @@
 """Tests for missing-orders-row recovery and checkpoint fill gating (#907)."""
 
+import asyncio
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
 import pytest
 
+from snapper.application.oneshot_roundtrip.evidence import _order_verdict
+from snapper.application.oneshot_roundtrip.evidence import fills_are_exact
+from snapper.application.oneshot_roundtrip.evidence import native_fees_are_quote
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.data.missing_order_rows import CheckpointFillWatermark
 from snapper.data.missing_order_rows import MissingOrderCommand
+from snapper.data.models import Execution
+from snapper.data.models import Order
+from snapper.data.models import VenueEvent
 from snapper.data.repository import OrderIdentityScope
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import PendingOrderState
 from snapper.messaging.executors.base import _execution_update_from_venue_event
+from snapper.messaging.executors.base import _idless_execution_key
+from snapper.messaging.executors.base import _optional_trade_id_int
 from snapper.messaging.executors.base import _order_row_status_from_snapshot
+from snapper.messaging.executors.base import _parse_fee_breakdown_payload
 from snapper.messaging.executors.base import _synthetic_order_snapshot
 from snapper.messaging.schemas.data import ExecutionData
 from tests.messaging.executors.test_executor_base import make_order
@@ -252,9 +265,19 @@ async def test_persist_correlated_fill_repairs_row_and_backfills_prior_fills() -
         return True
 
     ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
-    terminal = await ex._persist_correlated_fill(
-        _execution_update(), _fill_data(), "cid-1", "wallet-1"
+    ex._register_seen_exec_id("exec-1")
+    ex.repository.session_factory = object()
+    booked = CheckpointFillWatermark(
+        booked_exec_keys=frozenset({"exec-1", "fallback-cid-1-0.1-100.0"})
     )
+    with patch.object(
+        base_module,
+        "get_checkpoint_fill_watermark",
+        new=AsyncMock(return_value=booked),
+    ):
+        terminal = await ex._persist_correlated_fill(
+            _execution_update(), _fill_data(), "cid-1", "wallet-1"
+        )
     assert terminal is True
     assert pending.db_order_id == 8
     logged_exec_ids = [
@@ -362,8 +385,18 @@ async def test_recover_orders_missing_db_row_recovers_and_skips_tracked_or_adopt
         return True
 
     ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
-    with patch.object(
-        base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=entries)
+    ex.repository.session_factory = object()
+    with (
+        patch.object(
+            base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=entries)
+        ),
+        patch.object(
+            base_module,
+            "get_checkpoint_fill_watermark",
+            new=AsyncMock(
+                return_value=CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-r1"}))
+            ),
+        ),
     ):
         await ex._recover_orders_missing_db_row("kraken", {"cid-adopted"})
 
@@ -483,6 +516,7 @@ async def test_ensure_and_backfill_edge_guards() -> None:
         ]
     )
     ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex._register_seen_exec_id("dup-1")
     assert await ex._backfill_missing_executions(backed, "kraken") is True
     assert ex.exchange_client._log_execution_to_db.await_count == 1
 
@@ -519,6 +553,7 @@ async def test_persist_correlated_fill_with_idless_exec_skips_idless_backfill() 
         return True
 
     ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
+    ex._register_seen_exec_id("exec-prior")
     terminal = await ex._persist_correlated_fill(
         _execution_update(exec_id=None), _fill_data(trade_id=None), "cid-1", "wallet-1"
     )
@@ -564,6 +599,16 @@ async def test_read_recovery_watermarks_consults_booked_fills_for_unpersisted_li
     )
     ex.repository.get_executions_for_order = AsyncMock(return_value=[])
     watermark = CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-booked"}))
+    assert (
+        await ex._load_checkpoint_watermark_safe(
+            ex.repository,
+            wallet_public_id="wallet-1",
+            exchange="kraken",
+            client_order_id="cid-1",
+        )
+        is None
+    )
+    ex.repository.session_factory = object()
 
     with patch.object(
         base_module,
@@ -785,6 +830,9 @@ async def test_backfill_and_finalize_failures_retry_until_completed_or_adopted()
     ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
     ex.repository.get_executions_for_order = AsyncMock(return_value=[])
     ex.exchange_client._log_execution_to_db = AsyncMock(return_value=False)
+    ex._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-rt1"}))
+    )
 
     with patch.object(
         base_module, "get_commands_missing_order_row", new=AsyncMock(return_value=[entry])
@@ -848,6 +896,7 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
         order_public_id="ord-pub-41",
     )
     ex.pending_orders["cid-bf"] = pending
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
     ex.exchange_client._log_execution_to_db = AsyncMock(return_value=False)
     ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=42)
 
@@ -859,17 +908,30 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
     )
     assert terminal is False
     assert pending.execution_backfill_pending is True
-    assert ex.exchange_client._log_order_update_to_db.await_args_list[0].kwargs["status"] == (
-        ExchangeOrderStatusEnum.OPEN
-    )
+    first_update = ex.exchange_client._log_order_update_to_db.await_args_list[0].kwargs
+    assert first_update["status"] == ExchangeOrderStatusEnum.OPEN
+    assert first_update["filled_size"] == pytest.approx(0.0)
 
+    open_row = Order(status="open", filled_size=first_update["filled_size"])
+    assert _order_verdict(open_row, Decimal("1.0")) == "waiting"
+
+    ex.repository.get_executions_for_order = AsyncMock(
+        return_value=[{"exec_id": "exec-bf1", "size": 1.0}]
+    )
     ex._backfill_missing_executions = AsyncMock(return_value=True)
     snap = _make_order_snapshot(order_id="ex-bf", filled=1.0, status=ExchangeOrderStatusEnum.OPEN)
     await ex._reconcile_tracked_orders("kraken", {"ex-bf": snap})
     ex._backfill_missing_executions.assert_awaited_once_with(pending, "kraken")
     assert pending.execution_backfill_pending is False
+    synced_update = ex.exchange_client._log_order_update_to_db.await_args_list[1].kwargs
+    assert synced_update["status"] == ExchangeOrderStatusEnum.OPEN
+    assert synced_update["filled_size"] == pytest.approx(1.0)
 
     pending.execution_backfill_pending = True
+    ex._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(frozenset())
+    )
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
     terminal_after = await ex._persist_correlated_fill(
         _execution_update(exec_id="exec-bf2", last_qty=1.0, cum_qty=1.0),
@@ -879,3 +941,699 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
     )
     assert terminal_after is True
     assert pending.execution_backfill_pending is False
+
+
+def test_fee_breakdown_and_idless_key_helpers_cover_edge_cases() -> None:
+    """Fee-breakdown JSON parser, trade-ID parser, and id-less key builder reject bad payloads.
+
+    Given: Null, blank, malformed JSON, non-list, bad-item, non-decimal, NaN, and valid inputs.
+    When: _parse_fee_breakdown_payload, _optional_trade_id_int, and _idless_execution_key run.
+    Then: Invalid inputs fail closed to None and valid inputs return typed values.
+    """
+    assert _optional_trade_id_int(None) is None
+    assert _optional_trade_id_int(True) is None
+    assert _optional_trade_id_int(42) == 42
+    assert _optional_trade_id_int(" 99 ") == 99
+    assert _optional_trade_id_int("not-an-int") is None
+
+    assert _parse_fee_breakdown_payload(None) is None
+    assert _parse_fee_breakdown_payload("   ") is None
+    assert _parse_fee_breakdown_payload("{bad") is None
+    assert _parse_fee_breakdown_payload('{"asset": "EUR"}') is None
+    assert _parse_fee_breakdown_payload('["not-a-dict"]') is None
+    assert _parse_fee_breakdown_payload('[{"asset": "", "quantity": "0.01"}]') is None
+    assert _parse_fee_breakdown_payload('[{"asset": "EUR", "quantity": "abc"}]') is None
+    assert _parse_fee_breakdown_payload('[{"asset": "EUR", "quantity": "NaN"}]') is None
+    parsed = _parse_fee_breakdown_payload('[{"asset": "EUR", "quantity": "0.0400"}]')
+    assert parsed == [ExecutionFeeBreakdown(asset="EUR", quantity=0.04, quantity_decimal="0.0400")]
+
+    assert _idless_execution_key(0.0, 100.0) is None
+    assert _idless_execution_key(0.5, None) is None
+    assert _idless_execution_key(0.5, 100.0) == (0.5, 100.0)
+
+
+@pytest.mark.asyncio
+async def test_unproven_zero_closed_snapshot_holds_terminal_on_recon_and_startup() -> None:
+    """An unproven zero (filled_reported=False) on CLOSED/FILLED never emits a terminal close.
+
+    Given: A tracked or startup-recovered order whose venue snapshot reports CLOSED with
+        filled=0.0 and filled_reported=False, or whose execution_backfill_pending is True.
+    When: _reconcile_disappeared_order and _finish_recovered_order run.
+    Then: No synthetic terminal is emitted and tracking remains active until proven.
+    """
+    ex = _make_sweep_executor()
+    order = make_order(client_order_id="cid-uz", instrument="BTC-USD", quantity=1.0)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="ex-uz",
+        db_order_id=50,
+        order_public_id="ord-uz",
+    )
+    ex.pending_orders["cid-uz"] = pending
+    unproven_closed = replace(
+        _make_order_snapshot(
+            order_id="ex-uz",
+            client_order_id="cid-uz",
+            filled=0.0,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        ),
+        filled_reported=False,
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=unproven_closed)
+    ex._emit_disappeared_terminal = AsyncMock()
+
+    assert await ex._reconcile_disappeared_order("kraken", "ex-uz", pending) is False
+    ex._emit_disappeared_terminal.assert_not_awaited()
+    assert "cid-uz" in ex.pending_orders
+
+    assert (
+        await ex._finish_recovered_order("cid-uz", "ex-uz", unproven_closed, "terminal", "kraken")
+        is True
+    )
+    ex._emit_disappeared_terminal.assert_not_awaited()
+
+    proven_closed = replace(unproven_closed, filled=0.0, filled_reported=True)
+    ex.exchange_client.get_order = AsyncMock(return_value=proven_closed)
+    pending.execution_backfill_pending = True
+    assert await ex._reconcile_disappeared_order("kraken", "ex-uz", pending) is False
+    assert (
+        await ex._finish_recovered_order("cid-uz", "ex-uz", proven_closed, "terminal", "kraken")
+        is True
+    )
+    ex._emit_disappeared_terminal.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_native_spot_fill_recovery_satisfies_oneshot_quote_fee_gate() -> None:
+    """Native Spot per-fill recovery preserves original IDs and quote fees for the sell gate.
+
+    Given: A Kraken Spot buy missing WS fills whose client supplies VenueOrderFill records
+        with native exec_id, trade_id, exact decimals, and EUR ExecutionFeeBreakdown.
+    When: _reconcile_fill_gap replays the native fills (and once with float-only sizes).
+    Then: The recorded VenueEvent and Execution pass both native_fees_are_quote and
+        fills_are_exact in oneshot_roundtrip.evidence.
+    """
+    ex = _make_sweep_executor()
+    ex.exchange_client.supports_native_order_fills = True
+    order = make_order(client_order_id="cid-spot", instrument="BTC-EUR", quantity=0.00006)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="O-SPOT-1",
+        db_order_id=61,
+        order_public_id="ord-spot-1",
+        oneshot=True,
+    )
+    ex.pending_orders["cid-spot"] = pending
+    ex.client_by_exchange["O-SPOT-1"] = "cid-spot"
+    ex._publish_execution = AsyncMock(return_value=True)
+    recorded_events: list[dict[str, object]] = []
+    ex._record_venue_event = AsyncMock(side_effect=lambda payload: recorded_events.append(payload))
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=62)
+
+    native_fills = [
+        VenueOrderFill(
+            exec_id="T-SPOT-1",
+            order_id="O-SPOT-1",
+            price=50000.0,
+            size=0.00002,
+            timestamp=_NOW,
+            trade_id=801,
+            fees=(ExecutionFeeBreakdown(asset="EUR", quantity=0.01, quantity_decimal="0.0100"),),
+            liquidity_ind="m",
+            price_decimal="50000.0",
+            size_decimal="0.00002000",
+            counter_amount_decimal="1.0000",
+        ),
+        VenueOrderFill(
+            exec_id="T-SPOT-2",
+            order_id="O-SPOT-1",
+            price=50000.0,
+            size=0.00004,
+            timestamp=_NOW,
+            trade_id=802,
+            fees=(ExecutionFeeBreakdown(asset="EUR", quantity=0.03, quantity_decimal="0.0300"),),
+            liquidity_ind="t",
+            price_decimal="50000.0",
+            size_decimal="0.00004000",
+            counter_amount_decimal="2.0000",
+        ),
+    ]
+    ex.exchange_client.get_native_order_fills = AsyncMock(return_value=native_fills)
+    snap = replace(
+        _make_order_snapshot(
+            order_id="O-SPOT-1",
+            client_order_id="cid-spot",
+            filled=0.00006,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        ),
+        symbol="BTC-EUR",
+    )
+
+    outcome = await ex._reconcile_fill_gap("kraken", "O-SPOT-1", pending, snap)
+    assert outcome == "emitted"
+    assert len(recorded_events) == 2
+
+    orm_events = [
+        VenueEvent(
+            client_order_id="cid-spot",
+            exchange_order_id="O-SPOT-1",
+            exec_id=str(item["exec_id"]),
+            trade_id=str(item["trade_id"]),
+            fill_size=float(str(item["fill_size"])),
+            fee=float(str(item["fee"])),
+            fee_asset=str(item["fee_asset"]),
+            payload_json=str(item["payload_json"]),
+        )
+        for item in recorded_events
+    ]
+    orm_execs = [
+        Execution(
+            side="buy",
+            exec_id="T-SPOT-1",
+            trade_id="801",
+            size=0.00002,
+            size_decimal=Decimal("0.00002000"),
+            fee=0.01,
+            fee_asset="EUR",
+        ),
+        Execution(
+            side="buy",
+            exec_id="T-SPOT-2",
+            trade_id="802",
+            size=0.00004,
+            size_decimal=Decimal("0.00004000"),
+            fee=0.03,
+            fee_asset="EUR",
+        ),
+    ]
+    assert native_fees_are_quote(orm_events, "BTC-EUR") == "ready"
+    assert fills_are_exact(orm_execs, Decimal("0.00006"), "EUR", "buy", orm_events) == "ready"
+
+
+@pytest.mark.asyncio
+async def test_native_fill_recovery_defers_journaled_and_handles_float_or_failed_publish() -> None:
+    """Native fill recovery defers journaled gaps, handles float-only sizes, and publish failures.
+
+    Given: A client supporting native order fills across lookup errors, partial coverage,
+        unmatched-sum mismatch, float-only sizes, and failed ZMQ publication.
+    When: _reconcile_native_order_fills runs for journaled and non-journaled orders.
+    Then: Journaled orders always defer instead of falling back to synthetic recon fills;
+        non-journaled orders defer up to the cap then return None; failed publishes defer.
+    """
+    ex = _make_sweep_executor()
+    ex.exchange_client.supports_native_order_fills = True
+    order = make_order(client_order_id="cid-nf", instrument="BTC-EUR", quantity=1.0)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="O-NF-1",
+        db_order_id=70,
+        order_public_id="ord-nf-1",
+        oneshot=True,
+    )
+    ex.pending_orders["cid-nf"] = pending
+    ex.client_by_exchange["O-NF-1"] = "cid-nf"
+    snap = replace(
+        _make_order_snapshot(
+            order_id="O-NF-1",
+            client_order_id="cid-nf",
+            filled=1.0,
+            status=ExchangeOrderStatusEnum.OPEN,
+        ),
+        symbol="BTC-EUR",
+    )
+
+    ex.exchange_client.get_native_order_fills = AsyncMock(side_effect=RuntimeError("books lag"))
+    assert await ex._reconcile_native_order_fills("kraken", "O-NF-1", pending, snap) == "deferred"
+
+    pending.oneshot = False
+    ex._gap_fee_deferrals["O-NF-1"] = base_module._GAP_FEE_DEFERRAL_MAX
+    ex.exchange_client.get_native_order_fills = AsyncMock(
+        return_value=[
+            VenueOrderFill(
+                exec_id="T-SHORT",
+                order_id="O-NF-1",
+                price=100.0,
+                size=0.4,
+                timestamp=_NOW,
+            )
+        ]
+    )
+    assert await ex._reconcile_native_order_fills("kraken", "O-NF-1", pending, snap) is None
+
+    ex._register_seen_exec_id("T-SEEN")
+    pending.last_seen_cum_qty = 0.2
+    ex.exchange_client.get_native_order_fills = AsyncMock(
+        return_value=[
+            VenueOrderFill(
+                exec_id="T-SEEN",
+                order_id="O-NF-1",
+                price=100.0,
+                size=0.5,
+                timestamp=_NOW,
+            ),
+            VenueOrderFill(
+                exec_id="T-REM",
+                order_id="O-NF-1",
+                price=100.0,
+                size=0.5,
+                timestamp=_NOW,
+            ),
+        ]
+    )
+    assert await ex._reconcile_native_order_fills("kraken", "O-NF-1", pending, snap) == "deferred"
+
+    pending.last_seen_cum_qty = 0.5
+    ex._publish_execution = AsyncMock(return_value=False)
+    ex._record_venue_event = AsyncMock()
+    assert await ex._reconcile_native_order_fills("kraken", "O-NF-1", pending, snap) == "deferred"
+
+
+@pytest.mark.asyncio
+async def test_unpublished_fill_is_skipped_by_backfill_and_replayed_with_fee_breakdown() -> None:
+    """Backfill skips unpublished fill_observed rows so adoption replays them normally.
+
+    Given: A missing-row order with one fill_observed row in venue_events that has no
+        publication witness (empty order_booked_fills and empty _seen_exec_ids), plus an
+        id-less duplicate check.
+    When: _recover_one_missing_order_row and _unpublished_fill_update run.
+    Then: _backfill_missing_executions inserts 0 rows into executions, coverage is False,
+        _adopt_uncovered_missing_order_row runs, and _unpublished_fill_update preserves
+        the row's payload_json fee breakdown and trade_id.
+    """
+    ex = _make_sweep_executor()
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-unpub"), exchange_order_id="ex-unpub")
+    snap = _make_order_snapshot(
+        order_id="ex-unpub",
+        client_order_id="cid-unpub",
+        filled=0.5,
+        status=ExchangeOrderStatusEnum.CLOSED,
+    )
+    unpub_row = _fill_event(
+        exec_id="exec-unpub",
+        trade_id="777",
+        fill_size=0.5,
+        cum_fill_size=0.5,
+        fee=0.05,
+        fee_asset="EUR",
+        payload_json='[{"asset": "EUR", "quantity": "0.0500"}]',
+    )
+    ex.exchange_client.get_order = AsyncMock(return_value=snap)
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[unpub_row])
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(booked_exec_keys=frozenset())
+    )
+    ex._adopt_uncovered_missing_order_row = AsyncMock()
+
+    async def repair(_req: object, _snap: ExchangeOrderSnapshot, target: PendingOrderState) -> bool:
+        """Assign durable IDs to the recreated orders row."""
+        target.db_order_id = 81
+        target.order_public_id = "ord-unpub-1"
+        return True
+
+    ex._repair_adopted_order_row = AsyncMock(side_effect=repair)
+    await ex._recover_one_missing_order_row(entry, "kraken")
+
+    ex.exchange_client._log_execution_to_db.assert_not_awaited()
+    ex._adopt_uncovered_missing_order_row.assert_awaited_once()
+
+    rebuilt = ex._unpublished_fill_update(
+        unpub_row, "ex-unpub", make_order(client_order_id="cid-unpub"), "kraken"
+    )
+    assert rebuilt.trade_id == 777
+    assert rebuilt.fees == [
+        ExecutionFeeBreakdown(asset="EUR", quantity=0.05, quantity_decimal="0.0500")
+    ]
+
+    conv = _execution_update_from_venue_event(
+        unpub_row, make_order(client_order_id="cid-unpub"), "ex-unpub"
+    )
+    assert conv is not None
+    assert conv.trade_id == 777
+    assert conv.fee_usd_equiv is None
+    assert conv.fees == [
+        ExecutionFeeBreakdown(asset="EUR", quantity=0.05, quantity_decimal="0.0500")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_backfill_idless_dedup_and_startup_recovery_backfill_unblock() -> None:
+    """Id-less backfill deduplicates by size/price and startup recovery unblocks booked fills.
+
+    Given: Existing executions containing an id-less row and a trade_id-bearing row, plus a
+        startup recovery order whose orders.filled_size=0.4 exceeds empty executions while
+        order_booked_fills proves exec-booked=0.4.
+    When: _backfill_missing_executions, _read_recovery_watermarks, and _recover_one_order run.
+    Then: Existing id-less and trade_id rows are not duplicated; startup recovery unblocks
+        published_total_record via proven_prefix, sets needs_execution_backfill=True, and
+        backfills executions before closing.
+    """
+    ex = _make_sweep_executor()
+    order = make_order(client_order_id="cid-idl", instrument="BTC-USD", quantity=0.4)
+    pending = PendingOrderState(
+        request=order,
+        exchange_order_id="ex-idl",
+        db_order_id=91,
+        order_public_id="ord-idl-1",
+    )
+    ex._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(
+            booked_exec_keys=frozenset(
+                {"fallback-cid-idl-0.15-100.0", "fallback-cid-idl-0.25-101.0", "901"}
+            )
+        )
+    )
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(
+        return_value=[
+            _fill_event(
+                event_id=1,
+                exec_id=None,
+                trade_id=None,
+                client_order_id="cid-idl",
+                fill_size=0.15,
+                fill_price=100.0,
+            ),
+            _fill_event(
+                event_id=2,
+                exec_id=None,
+                trade_id=None,
+                client_order_id="cid-idl",
+                fill_size=0.25,
+                fill_price=101.0,
+            ),
+            _fill_event(
+                event_id=3,
+                exec_id=None,
+                trade_id="901",
+                client_order_id="cid-idl",
+                fill_size=0.1,
+                fill_price=102.0,
+            ),
+            _fill_event(
+                event_id=4,
+                exec_id="exec-unbooked-2",
+                trade_id="902",
+                client_order_id="cid-idl",
+                fill_size=0.1,
+                fill_price=103.0,
+            ),
+        ]
+    )
+    ex.repository.get_executions_for_order = AsyncMock(
+        return_value=[
+            {"exec_id": None, "trade_id": None, "size": 0.15, "price": 100.0},
+            {"exec_id": None, "trade_id": "901", "size": 0.1, "price": 102.0},
+            {"exec_id": None, "trade_id": None, "size": 0.0, "price": 100.0},
+        ]
+    )
+    assert await ex._backfill_missing_executions(pending, "kraken") is True
+    assert ex.exchange_client._log_execution_to_db.await_count == 1
+    assert ex.exchange_client._log_execution_to_db.await_args.kwargs["delta_size"] == pytest.approx(
+        0.25
+    )
+
+    ex2 = _make_sweep_executor()
+    ex2.repository.get_fill_venue_events_for_order_identity = AsyncMock(
+        return_value=[
+            _fill_event(
+                event_id=10,
+                exec_id="exec-booked",
+                trade_id="555",
+                fill_size=0.4,
+                cum_fill_size=0.4,
+                fee=0.02,
+                fee_asset="USD",
+            )
+        ]
+    )
+    ex2.repository.get_executions_for_order = AsyncMock(
+        side_effect=[
+            [],
+            [],
+            [{"exec_id": "exec-booked", "size": 0.4}],
+        ]
+    )
+    ex2._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-booked"}))
+    )
+    seeds = await ex2._read_recovery_watermarks(
+        "cid-1", "ord-pub-1", _scope(), published_total_record=0.4
+    )
+    assert seeds is not None
+    assert seeds.blocked_reason is None
+    assert seeds.needs_execution_backfill is True
+
+    db_order: dict[str, Any] = {
+        "id": 95,
+        "public_id": "ord-pub-1",
+        "timestamp": _NOW,
+        "created_at": _NOW,
+        "session_id": "s1",
+        "sequence_id": 1,
+        "instrument_public_id": "inst-1",
+        "client_order_id": "cid-1",
+        "exchange_order_id": "ex-1",
+        "instrument": "BTC-USD",
+        "side": "buy",
+        "order_type": "limit",
+        "price": 100.0,
+        "size": 0.4,
+        "filled_size": 0.0,
+        "status": "open",
+        "mode": "live",
+        "wallet_public_id": "wallet-1",
+    }
+    ex2.repository.get_executions_for_order = AsyncMock(
+        side_effect=[
+            [],
+            [],
+            [{"exec_id": "exec-booked", "size": 0.4}],
+        ]
+    )
+    ex2.repository.get_venue_events_for_order_identity = AsyncMock(return_value=[])
+    ex2.exchange_client.get_order = AsyncMock(
+        return_value=_make_order_snapshot(
+            order_id="ex-1",
+            client_order_id="cid-1",
+            filled=0.4,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        )
+    )
+    ex2.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
+    ex2.exchange_client._log_order_update_to_db = AsyncMock(return_value=96)
+    ex2._emit_disappeared_terminal = AsyncMock()
+    await ex2._recover_single_order(db_order, {}, "kraken")
+    ex2.exchange_client._log_execution_to_db.assert_awaited_once()
+    ex2._emit_disappeared_terminal.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_snapshot_identity_and_persistence_helper_guards() -> None:
+    """Snapshot lookup verifies venue and client IDs and persistence helpers guard edge cases.
+
+    Given: Mismatched venue IDs on get_order/find_order_by_client_id, missing client_order_id
+        echoes, failing execution reads, and concurrent fill_lock contention.
+    When: _fetch_missing_order_snapshot, _persisted_executions_filled_size,
+        _sync_backfilled_order_filled_size, and _repair_tracked_order_persistence run.
+    Then: Mismatched snapshots fail closed to None and persistence guards exit cleanly.
+    """
+    ex = _make_sweep_executor()
+    entry = MissingOrderCommand(command=_make_cmd_row("cid-id"), exchange_order_id="ex-expected")
+
+    ex.exchange_client.get_order = AsyncMock(
+        return_value=_make_order_snapshot(order_id="ex-wrong", client_order_id="cid-id")
+    )
+    ex.exchange_client.find_order_by_client_id = AsyncMock()
+    assert await ex._fetch_missing_order_snapshot(entry, "cid-id", "kraken") is None
+    ex.exchange_client.find_order_by_client_id.assert_not_awaited()
+
+    ex.exchange_client.get_order = AsyncMock(return_value=None)
+    ex.exchange_client.find_order_by_client_id = AsyncMock(
+        return_value=_make_order_snapshot(order_id="ex-expected", client_order_id=None)
+    )
+    assert await ex._fetch_missing_order_snapshot(entry, "cid-id", "kraken") is None
+
+    ex.exchange_client.find_order_by_client_id = AsyncMock(
+        return_value=_make_order_snapshot(order_id="ex-other", client_order_id="cid-id")
+    )
+    assert await ex._fetch_missing_order_snapshot(entry, "cid-id", "kraken") is None
+
+    ex.exchange_client.find_order_by_client_id = AsyncMock(return_value=None)
+    assert await ex._fetch_missing_order_snapshot(entry, "cid-id", "kraken") is None
+
+    pending = PendingOrderState(request=make_order(client_order_id="cid-g"))
+    assert await ex._persisted_executions_filled_size(pending) is None
+    await ex._sync_backfilled_order_filled_size(pending)
+
+    pending.db_order_id = 101
+    pending.order_public_id = "ord-g"
+    ex.repository.get_executions_for_order = AsyncMock(side_effect=RuntimeError("db err"))
+    assert await ex._persisted_executions_filled_size(pending) is None
+    await ex._sync_backfilled_order_filled_size(pending)
+
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[{"size": 0.3}])
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=None)
+    await ex._sync_backfilled_order_filled_size(pending)
+
+    pending.execution_backfill_pending = True
+    async with pending.fill_lock:
+        scheduled = asyncio.create_task(
+            ex._repair_tracked_order_persistence(pending, "kraken", None)
+        )
+        await asyncio.sleep(0)
+        pending.execution_backfill_pending = False
+    await scheduled
+    assert pending.execution_backfill_pending is False
+    await ex._repair_tracked_order_persistence(pending, "kraken", None)
+
+
+@pytest.mark.asyncio
+async def test_remaining_recovery_and_fill_gap_precheck_branches() -> None:
+    """Exercise remaining recovery watermark, startup backfill, and fill-gap precheck branches.
+
+    Given: Orders hitting executions read errors, failed/unneeded startup backfills,
+        normal disappeared-terminal emission, blocked recovery prechecks, queued-fill
+        drains, and non-native fill-gap fallthrough.
+    When: _read_recovery_watermarks, _recover_single_order, _reconcile_disappeared_order,
+        and _reconcile_fill_gap run.
+    Then: Every fallback and precheck branch returns its expected fail-closed outcome.
+    """
+    ex = _make_sweep_executor()
+    ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
+    ex.repository.get_executions_for_order = AsyncMock(side_effect=RuntimeError("exec read err"))
+    err_seeds = await ex._read_recovery_watermarks("cid-e", "ord-e", _scope())
+    assert err_seeds is not None
+    assert err_seeds.blocked_reason is not None
+    assert err_seeds.needs_execution_backfill is False
+
+    db_order: dict[str, Any] = {
+        "id": 110,
+        "public_id": "ord-110",
+        "timestamp": _NOW,
+        "created_at": _NOW,
+        "session_id": "s1",
+        "sequence_id": 1,
+        "instrument_public_id": "inst-1",
+        "client_order_id": "cid-110",
+        "exchange_order_id": "ex-110",
+        "instrument": "BTC-USD",
+        "side": "buy",
+        "order_type": "limit",
+        "price": 100.0,
+        "size": 0.4,
+        "filled_size": 0.0,
+        "status": "open",
+        "mode": "live",
+        "wallet_public_id": "wallet-1",
+    }
+    ex.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex.repository.get_venue_events_for_order_identity = AsyncMock(return_value=[])
+    ex.exchange_client.get_order = AsyncMock(
+        return_value=_make_order_snapshot(
+            order_id="ex-110",
+            client_order_id="cid-110",
+            filled=0.0,
+            status=ExchangeOrderStatusEnum.CANCELED,
+        )
+    )
+    ex._emit_disappeared_terminal = AsyncMock()
+    await ex._recover_single_order(db_order, {}, "kraken")
+    ex._emit_disappeared_terminal.assert_awaited_once()
+
+    ex3 = _make_sweep_executor()
+    ex3.repository.get_fill_venue_events_for_order_identity = AsyncMock(
+        return_value=[_fill_event(exec_id="exec-b2", fill_size=0.4, cum_fill_size=0.4)]
+    )
+    ex3.repository.get_executions_for_order = AsyncMock(return_value=[])
+    ex3.repository.get_venue_events_for_order_identity = AsyncMock(return_value=[])
+    ex3._load_checkpoint_watermark_safe = AsyncMock(
+        return_value=CheckpointFillWatermark(booked_exec_keys=frozenset({"exec-b2"}))
+    )
+    ex3.exchange_client.get_order = AsyncMock(
+        return_value=_make_order_snapshot(
+            order_id="ex-110",
+            client_order_id="cid-110",
+            filled=0.4,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        )
+    )
+    ex3.exchange_client._log_execution_to_db = AsyncMock(return_value=False)
+    ex3._emit_disappeared_terminal = AsyncMock()
+    assert await ex3._recover_single_order(db_order, {}, "kraken") is True
+    ex3._emit_disappeared_terminal.assert_not_awaited()
+
+    tracked = PendingOrderState(
+        request=make_order(client_order_id="cid-norm", instrument="BTC-USD", quantity=1.0),
+        exchange_order_id="ex-norm",
+        last_seen_cum_qty=1.0,
+    )
+    ex3.pending_orders["cid-norm"] = tracked
+    ex3.exchange_client.get_order = AsyncMock(
+        return_value=_make_order_snapshot(
+            order_id="ex-norm",
+            client_order_id="cid-norm",
+            filled=1.0,
+            status=ExchangeOrderStatusEnum.CLOSED,
+        )
+    )
+    assert await ex3._reconcile_disappeared_order("kraken", "ex-norm", tracked) is True
+    ex3._emit_disappeared_terminal.assert_awaited_once()
+
+    gap_pending = PendingOrderState(
+        request=make_order(client_order_id="cid-gp", instrument="BTC-USD", quantity=1.0),
+        exchange_order_id="ex-gp",
+        recovery_blocked="unproven",
+    )
+    ex3.pending_orders["cid-gp"] = gap_pending
+    gap_snap = _make_order_snapshot(
+        order_id="ex-gp",
+        client_order_id="cid-gp",
+        filled=0.5,
+        status=ExchangeOrderStatusEnum.OPEN,
+    )
+    ex3._retry_blocked_recovery = AsyncMock(return_value=False)
+    assert await ex3._reconcile_fill_gap("kraken", "ex-gp", gap_pending, gap_snap) == "deferred"
+
+    gap_pending.recovery_blocked = None
+    ex3._drain_pending_fills_before_correction = AsyncMock(return_value="emitted")
+    assert await ex3._reconcile_fill_gap("kraken", "ex-gp", gap_pending, gap_snap) == "emitted"
+
+    ex3._drain_pending_fills_before_correction = AsyncMock(return_value=None)
+    ex3.exchange_client.supports_native_order_fills = False
+    ex3._process_execution = AsyncMock()
+    assert await ex3._reconcile_fill_gap("kraken", "ex-gp", gap_pending, gap_snap) == "deferred"
+
+
+@pytest.mark.asyncio
+async def test_repair_adopted_order_row_validates_tuple_returns() -> None:
+    """Order-row repair requires tuple identities from repository and exchange-client writes.
+
+    Given: An executor whose repository or exchange client returns non-tuple, None, or valid
+        tuple identities during _repair_adopted_order_row.
+    When: _repair_adopted_order_row runs across each return shape.
+    Then: Non-tuple existing values fail closed to False and only tuple writes bind IDs.
+    """
+    ex = _make_sweep_executor()
+    row_order = make_order(client_order_id="cid-row", instrument="BTC-USD", quantity=1.0)
+    row_pending = PendingOrderState(request=row_order, exchange_order_id="ex-row")
+    row_snap = _make_order_snapshot(order_id="ex-row", client_order_id="cid-row")
+
+    ex.repository.get_order_identity_for_client_order_id = AsyncMock(return_value=object())
+    assert await ex._repair_adopted_order_row(row_order, row_snap, row_pending) is False
+
+    ex.repository.get_order_identity_for_client_order_id = AsyncMock(
+        return_value=(120, "ord-120", "ex-row", 0.0, "open", None)
+    )
+    assert await ex._repair_adopted_order_row(row_order, row_snap, row_pending) is True
+    assert row_pending.db_order_id == 120
+
+    row_pending2 = PendingOrderState(request=row_order, exchange_order_id="ex-row")
+    ex.repository.get_order_identity_for_client_order_id = AsyncMock(return_value=None)
+    ex.exchange_client._log_order_to_db = AsyncMock(return_value=None)
+    assert await ex._repair_adopted_order_row(row_order, row_snap, row_pending2) is True
+    assert row_pending2.db_order_id is None
+
+    ex.exchange_client._log_order_to_db = AsyncMock(return_value=(121, "ord-121"))
+    assert await ex._repair_adopted_order_row(row_order, row_snap, row_pending2) is True
+    assert (row_pending2.db_order_id, row_pending2.order_public_id) == (121, "ord-121")
