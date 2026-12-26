@@ -244,6 +244,9 @@ class LiveLossSampler:
             if seen.ledger is not None:
                 logger.warning("Live loss funding price lookup failed: {}", type(exc).__name__)
                 return seen
+            if seen.reading is not None:
+                logger.warning("Live loss ledger read failed: {}", type(exc).__name__)
+                return seen
             logger.warning("Live loss account read failed: {}", type(exc).__name__)
             return replace(seen, fault="account_unreadable")
         return seen
