@@ -9,6 +9,7 @@ import base64
 import json
 import math
 import random
+import re
 import sys
 import time
 from abc import ABC
@@ -5222,27 +5223,46 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return _AMBIGUOUS_VERIFY_DELAYS_RESPONSE_LOST_S
 
     @staticmethod
+    def _ambiguous_error_summary(error: AmbiguousOrderSubmitError) -> str:
+        """Summarize an ambiguous submit error without leaking transport endpoints.
+
+        When the venue answered synchronously, preserve its refusal text with
+        any embedded URL redacted. When no usable venue answer arrived, store
+        only the exception class name (preferring ``__cause__``) so internal
+        proxy or tunnel hostnames, IPs, ports, and URLs never reach durable
+        tables, ``GET /api/orders``, or MCP responses. Full details remain in
+        server logs.
+
+        Args:
+            error: Ambiguous submit failure raised by a venue adapter.
+
+        Returns:
+            Safe durable summary string.
+        """
+        if error.venue_answered:
+            return re.sub(r"https?://[^\s,;'\")>]+", "[redacted-url]", str(error), flags=re.I)
+        cause = error.__cause__ or error
+        return type(cause).__name__
+
+    @staticmethod
     def _ambiguous_rejection_reason(error: AmbiguousOrderSubmitError | None) -> str:
         """Build the durable reason for a verified-absent ambiguous submit.
 
         The verified absence is what AUTHORIZES the rejection, so it
-        leads. The originating failure's message is appended because on
-        this path it is the only place the venue's own words are ever
-        written down: when verification resolves inline, no
-        ``order_submit_unknown`` row is produced, and for an unmapped
-        but genuine refusal (Kraken returns plenty ccxt 4.5.68 does not
-        classify — ``EOrder:Insufficient margin``, ``EOrder:Cannot open
-        position``, ``EOrder:Margin allowance exceeded``) the reason
-        would otherwise survive only in transient logs. An operator
-        reading a REJECTED row at 2 AM must not have to grep for why the
-        venue refused. The adapter's message already embeds its
-        ``__cause__`` text, so no chain walk is needed.
+        leads. When the venue answered synchronously, its refusal text
+        is appended (with URLs redacted) because on inline rejection no
+        ``order_submit_unknown`` row is produced, and ccxt leaves many
+        genuine Kraken refusals (``EOrder:Insufficient margin``,
+        ``EOrder:Cannot open position``, ``EOrder:Margin allowance
+        exceeded``) unclassified. When the venue did not answer, only
+        the error class name is appended so transport or tunnel details
+        never leak into durable tables, ``GET /api/orders``, or MCP
+        responses.
 
         Args:
             error: The failure that made the submit ambiguous, or None
-                when re-verifying an already-parked entry, whose venue
-                text is already durable in its ``order_submit_unknown``
-                row.
+                when re-verifying an already-parked entry, whose summary
+                is already durable in its ``order_submit_unknown`` row.
 
         Returns:
             Reason string for the ``order_rejected`` venue event,
@@ -5252,7 +5272,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         reason = "ambiguous submit; venue verified order absent"
         if error is not None:
-            reason = f"{reason}; originating failure: {error}"
+            summary = ExchangeExecutorService._ambiguous_error_summary(error)
+            reason = f"{reason}; originating failure: {summary}"
         return reason[:512]
 
     def _can_address_snapshot(
@@ -5524,7 +5545,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "instrument": order.instrument,
                     "client_order_id": order.client_order_id,
                     "side": order.side,
-                    "error": str(error),
+                    "error": self._ambiguous_error_summary(error),
                     "strategy_tag": order.strategy_tag,
                 }
             )
