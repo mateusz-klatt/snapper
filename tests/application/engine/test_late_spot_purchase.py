@@ -581,6 +581,14 @@ _UNPROVEN = [
         [_Fill(90, "buy", 0.1, 100.0, recorded=90), *_BUSY[:-1], _Fill(80, "sell", 0.1, 100.0)],
         id="undated-purchase-left-the-kept-fills",
     ),
+    pytest.param(
+        [
+            _Fill(1, "buy", 1.0, 100.0),
+            *[_Fill(2, "sell", 0.02, 110.0, order="one-sale")] * (CASH_FILL_LOG_LIMIT + 1),
+            _Fill(2, "sell", 1.0, 250.0, order="one-sale"),
+        ],
+        id="higher-bid-after-the-first-parts-left-the-kept-fills",
+    ),
     pytest.param([*_BUSY, _Fill(1, "buy", 0.1, 100.0)], id="older-than-the-kept-fills"),
     pytest.param(
         [_Fill(5, "buy", 1.0, 100.0, financing="margin"), _Fill(3, "sell", 1.0, 100.0)],
@@ -700,13 +708,19 @@ def test_sale_at_several_prices_takes_the_highest_bid_first() -> None:
 def test_one_order_with_more_fills_than_the_log_keeps() -> None:
     """Many fills at one moment don't exhaust the log.
 
-    Given: One purchase that fills in more parts than the log keeps, all at once,
+    Given: One purchase, then one sale, that each fill in more parts than the log
+        keeps, all at once,
     When: Both planes fold the parts,
     Then: Every part is booked.
     """
-    parts = [_Fill(1, "buy", 0.1, 100.0)] * (CASH_FILL_LOG_LIMIT + 6)
+    count = CASH_FILL_LOG_LIMIT + 6
+    parts = [_Fill(1, "buy", 0.1, 100.0)] * count
     for book in (_shadow_book(parts), _engine_book(parts)):
-        assert book.quantity == pytest.approx(0.1 * len(parts))
+        assert book.quantity == pytest.approx(0.1 * count)
+    parts += [_Fill(2, "sell", 0.1, 110.0, order="one-sale")] * count
+    for book in (_shadow_book(parts), _engine_book(parts)):
+        assert book.quantity == pytest.approx(0.0)
+        assert book.realized == pytest.approx(0.1 * count * 10.0)
 
 
 def test_undated_sales_of_external_coins_are_not_held() -> None:
@@ -1174,6 +1188,28 @@ async def test_rebuilt_fills_take_their_time_from_the_venue_events(tmp_path: Pat
     assert fill_window(None, ("exec-3",), rebuilt[2]["payload_json"], _START) == FillWindow()
     with pytest.raises(UnprovenFillOrderError):
         TradeService(_CASH).project_fill_state_from_events(rebuilt[1:3])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proven_first", [True, False])
+async def test_rebuilt_fill_with_conflicting_events_has_no_proven_time(proven_first: bool) -> None:
+    """Two durable events of one execution must agree on its time.
+
+    Given: Events of one execution where only one is marked, in either order, and
+        two equal events of another execution,
+    When: The times of the rebuilt fills are restored,
+    Then: The first fill gets an open range, and the second its exact time.
+    """
+    exact = _Fill(3, "sell", 1.0, 150.0)
+    pair = [_event(1, exact), _event(1, exact._replace(recorded=3))]
+    history = [*(pair if proven_first else reversed(pair)), _event(2, exact), _event(2, exact)]
+    history.append({**_event(9, exact), "event_type": "order_accepted"})
+    repo = MagicMock(spec=SQLAlchemyRepository)
+    repo.get_venue_events_after = AsyncMock(return_value=history)
+    rebuilt = [_event(number, exact._replace(minute=9)) for number in (1, 2)]
+    await _coordinator(repo)._restore_cash_fill_times(_SHARD, rebuilt)
+    assert rebuilt[0]["payload_json"] == UNKNOWN_FILL_TIME_PAYLOAD
+    assert (rebuilt[1]["payload_json"], rebuilt[1]["venue_timestamp"]) == ("[]", exact.at)
 
 
 @pytest.mark.asyncio

@@ -167,11 +167,31 @@ def _bounded(log: CashFillLog) -> CashFillLog:
     )
 
 
+def _continues_base(log: CashFillLog, fill: CashFillTerms) -> bool:
+    """Return whether a fill belongs behind the folded fills although it has their time.
+
+    An order can fill in more parts at one moment than the log keeps. Purchases
+    give the same position in any order. A sale must follow the kept parts of its
+    own order, because it may otherwise belong before one that is already folded.
+    """
+    first = log.fills[0]
+    moment = fill.window
+    if first.window != moment or not moment.earliest == moment.latest == log.closed:
+        return False
+    return fill.is_purchase or (
+        fill.order_id is not None
+        and fill.order_id == first.order_id
+        and fill.venue_order >= first.venue_order
+    )
+
+
 def _require_proven_place(log: CashFillLog, fill: CashFillTerms) -> None:
     """Refuse a fill that may be older than the base or trade places with another side."""
-    start = fill.window.earliest
-    continues = bool(log.fills) and log.fills[0].window.earliest == log.closed == start
-    if log.closed is not None and start <= log.closed and not continues:
+    if (
+        log.closed is not None
+        and fill.window.earliest <= log.closed
+        and not _continues_base(log, fill)
+    ):
         raise UnprovenFillOrderError("Cash fill may be older than the fills that can be reordered")
     if any(
         kept.is_purchase != fill.is_purchase and kept.window.overlaps(fill.window)

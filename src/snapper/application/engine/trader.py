@@ -73,11 +73,13 @@ from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import UNKNOWN_FILL_TIME_PAYLOAD
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
+from snapper.application.portfolio.fill_booking import FillWindow
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import fill_scalars_are_usable
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
@@ -3926,20 +3928,31 @@ class TraderCoordinator(RegisterableProcess):
         """Take the time of rebuilt cash fills from their durable venue events.
 
         An execution row doesn't tell whether its time dates the whole fill, and
-        may hold the time it was stored. A fill without a durable event gets an
-        open time range, so the shard is held if the order matters.
+        may hold the time it was stored. A fill whose durable events are missing
+        or disagree gets an open time range, so the shard is held if the order matters.
         """
         repository = self.repository
         cash = [event for event in replay_events if event.get("spot_financing") == "spot"]
         if not cash or not isinstance(repository, SQLAlchemyRepository):
             return
-        stored: dict[str, VenueEventRow] = {}
+        proofs: defaultdict[tuple[str | None, str], dict[FillWindow, VenueEventRow]] = defaultdict(
+            dict
+        )
         for row in await repository.get_venue_events_after(shard_key, 0):
-            if row["event_type"] == "fill_observed" and row["venue_timestamp"] is not None:
-                stored.update((alias, row) for alias in (row["exec_id"], row["trade_id"]) if alias)
+            if row["event_type"] != "fill_observed":
+                continue
+            ids = (row["exec_id"], row["trade_id"])
+            window = fill_window(
+                row["client_order_id"], ids, row.get("payload_json"), row["venue_timestamp"]
+            )
+            for alias in filter(None, ids):
+                proofs[row["client_order_id"], alias].setdefault(window, row)
         for event in cash:
-            durable = stored.get(event["exec_id"] or event["trade_id"] or "")
-            if durable is None:
+            found: dict[FillWindow, VenueEventRow] = {}
+            for alias in filter(None, (event["exec_id"], event["trade_id"])):
+                found.update(proofs.get((event["client_order_id"], alias), {}))
+            durable = next(iter(found.values())) if len(found) == 1 else None
+            if durable is None or durable["venue_timestamp"] is None:
                 event["payload_json"] = UNKNOWN_FILL_TIME_PAYLOAD
                 continue
             event["venue_timestamp"] = durable["venue_timestamp"]
