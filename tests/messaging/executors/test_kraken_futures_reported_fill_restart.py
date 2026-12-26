@@ -446,76 +446,90 @@ async def test_report_seen_only_at_the_restore_survives_the_next_restart(venue: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fails", [False, True])
-async def test_inventory_of_the_same_cycle_comes_before_the_close(
-    venue: _Venue, fails: bool
-) -> None:
-    """Read the open orders before two agreeing reads may close an order.
-
-    Given: A cancelled order, and one read that inferred 0.25.
-    When: In the cycle of the second read, the inventory lists the order as open, or fails.
-    Then: The order stays tracked if it is listed. A failure doesn't stop the review.
-    """
-    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
-    venue.library.get_fills.return_value = _fills(0.25)
-    await venue.reconcile()
-    listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
-    listed.orders = (SimpleNamespace(venue_order_id="ex-cancel"),)
-    venue.now += 61
-    with patch.object(
-        venue.executor,
-        "_current_native_inventory",
-        side_effect=OSError("broken") if fails else None,
-        return_value=CurrentFuturesInventoryRead(listed, None, "available"),
-    ):
-        if fails:
-            with pytest.raises(OSError, match="broken"):
-                await venue.executor._reconcile_with_exchange()
-        else:
-            assert await venue.executor._reconcile_with_exchange()
-    assert (venue.order is None) is fails
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("ended_by", ["cycle", "shutdown", "inventory"])
-async def test_hanging_inventory_and_the_review(venue: _Venue, ended_by: str) -> None:
-    """Review confirmed ends after a hanging inventory, but never after a cancellation.
+async def test_slow_inventory_does_not_keep_the_review_waiting(venue: _Venue) -> None:
+    """Review confirmed ends before the inventory, which can take up the whole cycle.
 
     Given: A cancelled order whose review is due, and an inventory read that hangs.
-    When: The whole cycle runs out of time, the task is cancelled, or only the
-        inventory's half of the cycle is over.
-    Then: The review runs only in the last case.
+    When: The cycle runs out of time.
+    Then: The visible fill is booked all the same.
     """
     await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
     venue.library.get_fills.return_value = _fills(0.25)
     venue.now += 61
     entered = asyncio.Event()
 
-    async def hang(*_: object) -> CurrentFuturesInventoryRead:
+    async def hang(*_: object) -> None:
         """Wait for an answer that never comes."""
         entered.set()
         await asyncio.Event().wait()
-        raise AssertionError("unreachable")
 
-    executor = venue.executor
-    with (
-        patch.object(executor, "_current_native_inventory", side_effect=hang),
-        patch.object(
-            executor_base, "_RECON_CYCLE_TIMEOUT_S", 0.02 if ended_by == "inventory" else 60.0
-        ),
-    ):
-        if ended_by == "cycle":
-            with pytest.raises(TimeoutError):
-                async with asyncio.timeout(0.05):
-                    await executor._reconcile_with_exchange_unlocked()
-        elif ended_by == "shutdown":
-            task = asyncio.create_task(executor._reconcile_with_exchange())
-            await entered.wait()
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-        else:
-            with pytest.raises(TimeoutError):
-                await executor._reconcile_with_exchange_unlocked()
-    assert venue.booked == ([("fill-0", 0.25)] if ended_by == "inventory" else [])
-    assert not executor._recon_lock.locked()
+    with patch.object(venue.executor, "_current_native_inventory", side_effect=hang):
+        cycle = asyncio.create_task(venue.executor._reconcile_with_exchange())
+        await entered.wait()
+        cycle.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cycle
+    assert venue.booked == [("fill-0", 0.25)]
+
+
+@pytest.mark.asyncio
+async def test_open_inventory_of_one_cycle_holds_the_order_in_the_next(venue: _Venue) -> None:
+    """Start the inference over in the cycle after the inventory listed the order.
+
+    Given: A cancelled order, one read that inferred 0.25, and an inventory of the same
+        cycle that lists the order as open.
+    When: The next cycle infers 0.25 again.
+    Then: The order isn't closed, because that read counts as the first one.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_fills.return_value = _fills(0.25)
+    listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
+    listed.orders = (SimpleNamespace(venue_order_id="ex-cancel"),)
+    read = CurrentFuturesInventoryRead(listed, None, "available")
+    with patch.object(venue.executor, "_current_native_inventory", return_value=read):
+        for _ in range(2):
+            venue.now += 61
+            assert await venue.executor._reconcile_with_exchange()
+    assert venue.order is not None
+    assert venue.order.cancel_proven_filled is None
+
+
+@pytest.mark.asyncio
+async def test_open_status_with_more_filled_counts_as_reported(venue: _Venue) -> None:
+    """Keep the filled quantity of an open order as reported.
+
+    Given: 0.25 is booked, and the status shows the order open with 0.75 filled.
+    When: Later reads show only the old 0.25.
+    Then: The order is held for the 0.75, which is stored for a restart.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_fills.return_value = _fills(0.25)
+    await venue.reconcile()
+    venue.library.get_orders_status.return_value = _status("ENTERED_BOOK", 0.75)
+    await venue.reconcile()
+    venue.library.get_orders_status.return_value = {"orders": []}
+    for _ in range(10):
+        await venue.reconcile()
+    assert venue.order is not None
+    assert await venue.stored() == [0.75]
+
+
+@pytest.mark.asyncio
+async def test_cancelled_status_without_quantity_goes_on_with_the_review(venue: _Venue) -> None:
+    """Look at the list of fills when the status proves the end, but not the quantity.
+
+    Given: A status that says "cancelled" without what is left, and a list with 0.25.
+    When: The next read shows the late 0.5 as well.
+    Then: Both are booked before the order closes.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_orders_status.return_value = _status("CANCELLED", 0.0)
+    venue.library.get_fills.return_value = _fills(0.25)
+    await venue.reconcile()
+    assert venue.order is not None
+    venue.library.get_orders_status.return_value = {"orders": []}
+    venue.library.get_fills.return_value = _fills(0.25, 0.5)
+    for _ in range(3):
+        await venue.reconcile()
+    assert venue.order is None
+    assert venue.booked == [("fill-0", 0.25), ("fill-1", 0.5)]

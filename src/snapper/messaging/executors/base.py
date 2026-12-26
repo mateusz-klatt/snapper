@@ -9259,7 +9259,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._enforce_live_halt_at_venue(self.exchange_client)
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
-            return await self._reconcile_native_orders(self.exchange_client, exchange_name)
+            await self._retry_native_confirmed_terminals(exchange_name)
+            return await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
 
         try:
             await self._reconcile_order_reads(self.exchange_client, exchange_name)
@@ -9270,37 +9271,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._refresh_kraken_wallet_exposure()
         await self._warn_on_balance_mismatches(exchange_name)
         return True
-
-    async def _reconcile_native_orders(
-        self, client: KrakenFuturesExchangeClient, exchange_name: OrderExchange
-    ) -> bool:
-        """Read the Futures inventory, and then go on with confirmed ends.
-
-        This order matters, because an order that is listed as open again must
-        not close in the same cycle. An order that this cycle restores waits for
-        the next one. The inventory gets half of the cycle, so that a hanging
-        read can't keep the ends waiting for ever. A cancellation from outside
-        starts nothing new.
-
-        Args:
-            client: Kraken Futures client.
-            exchange_name: Executor exchange.
-
-        Returns:
-            Whether the venue inventory was available.
-
-        Raises:
-            TimeoutError: When the inventory used up its half of the cycle.
-        """
-        tracked = tuple(self.pending_orders)
-        try:
-            async with asyncio.timeout(_RECON_CYCLE_TIMEOUT_S / 2):
-                available = await self._recover_native_inventory_orders(client, exchange_name)
-        except Exception:
-            await self._retry_native_confirmed_terminals(exchange_name, tracked)
-            raise
-        await self._retry_native_confirmed_terminals(exchange_name, tracked)
-        return available
 
     async def _reconcile_order_reads(
         self, client: ExchangeClientBase, exchange_name: OrderExchange
@@ -9321,9 +9291,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._verify_unresolved_dispatched(adopted_this_cycle)
         await self._recover_orders_missing_db_row(exchange_name, adopted_this_cycle)
 
-    async def _retry_native_confirmed_terminals(
-        self, exchange_name: OrderExchange, client_ids: tuple[str, ...] | None = None
-    ) -> None:
+    async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
         """Retry confirmed terminals before observing native Futures inventory.
 
         The native inventory cannot infer terminal status from absence. A saved
@@ -9336,12 +9304,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         once the cancel finishes; any fill that still cannot be proven or booked
         stays held and escalates once. A failed read during a review is repeated
         until the fixed end of the review, so it cannot close an order too early.
-
-        Args:
-            exchange_name: Executor exchange.
-            client_ids: Orders to look at, or None for every tracked order.
         """
-        for client_id in tuple(self.pending_orders) if client_ids is None else client_ids:
+        for client_id in tuple(self.pending_orders):
             pending = self.pending_orders.get(client_id)
             if pending is None or pending.terminal_row_projection == "blocked":
                 continue
@@ -9448,12 +9412,34 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ExchangeOrderStatusEnum.CANCELED,
             ExchangeOrderStatusEnum.EXPIRED,
         ):
-            pending.review_unanswered = False
             await self._hold_for_reported_fill(pending, snapshot)
+            if _proven_cancelled_fill(snapshot) is None:
+                await self._note_listed_fills(pending, exchange_oid, exchange_name)
+            else:
+                pending.review_unanswered = False
         else:
+            await self._note_open_order(pending, snapshot)
+
+    async def _note_open_order(
+        self, pending: PendingOrderState, snapshot: ExchangeOrderSnapshot
+    ) -> None:
+        """Start the review over for an order that the venue shows as open again.
+
+        What the venue says is filled can't shrink, so it counts as reported.
+        It isn't final, because an open order can fill further.
+
+        Args:
+            pending: Tracked order whose ``fill_lock`` the caller doesn't hold.
+            snapshot: Venue read that shows the order as open.
+        """
+        async with pending.fill_lock:
             pending.forget_inferred_fill()
             if pending.terminal_review_at is not None:
                 pending.terminal_review_at = time.monotonic() + TERMINAL_REVIEW_SECONDS
+            if getattr(snapshot, "filled_reported", True) and is_positive_finite(snapshot.filled):
+                self._update_cancel_fill_floor(
+                    pending, reported_filled=snapshot.filled, proven_filled=None
+                )
 
     async def _note_listed_fills(
         self, pending: PendingOrderState, exchange_oid: str, exchange_name: OrderExchange
