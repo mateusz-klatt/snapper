@@ -34,6 +34,7 @@ from snapper.core.live_wallet_risk import WalletSend
 from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.core.live_wallet_risk import ended_evidence
 from snapper.data.live_halt_store import ended_executions
+from snapper.data.live_wallet_inventory import OPERATOR_RELEASE_FACT
 from snapper.data.live_wallet_inventory import wallet_limit_price
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.live_wallet_store import WalletCredentialChangedError
@@ -292,9 +293,13 @@ class KrakenWalletAdmission:
             store = await self._open_current(session)
         except WalletCredentialChangedError as exc:
             raise WalletReleaseRefusedError(str(exc)) from exc
+        fact_name = "closed"
         reservation = (await store.reservations()).get(client_id)
         if reservation is None:
-            raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
+            reservation = await store.releasable_late_unusable(client_id)
+            if reservation is None:
+                raise WalletReleaseRefusedError("no such unreleased reservation in this wallet")
+            fact_name = OPERATOR_RELEASE_FACT
         async with asyncio.timeout(_VENUE_READ_TIMEOUT_S):
             account_id = await self.client.read_wallet_account_id()
             elsewhere = reservation.send is not None and reservation.send.account_id != account_id
@@ -310,7 +315,9 @@ class KrakenWalletAdmission:
             if not dry_run:
                 await session.commit()
             raise WalletReleaseRefusedError("the settlement delay of this order has not passed")
-        return await self._release_after_delay(store, reservation, report, elsewhere)
+        return await self._release_after_delay(
+            store, reservation, report, elsewhere, fact_name=fact_name
+        )
 
     @staticmethod
     async def _release_after_delay(
@@ -318,6 +325,8 @@ class KrakenWalletAdmission:
         reservation: WalletReservation,
         report: WalletOrderReport | None,
         elsewhere: bool,
+        *,
+        fact_name: str = "closed",
     ) -> JsonObject:
         """Close the reservation once its deadline and last report are old enough."""
         cutoff = datetime.now(UTC) - await store.settlement_delay()
@@ -335,7 +344,7 @@ class KrakenWalletAdmission:
         if report is not None:
             filled = None if report.filled is None else str(report.filled)
             evidence |= {"venue": "terminal", "exchange_id": report.exchange_id, "filled": filled}
-        store.record_fact(reservation.client_id, "closed", evidence)
+        store.record_fact(reservation.client_id, fact_name, evidence)
         return evidence
 
     async def _open_current(self, session: AsyncSession) -> LiveWalletStore:

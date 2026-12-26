@@ -105,6 +105,8 @@ from snapper.data import live_wallet_store
 from snapper.data.live_halt_store import contradicted_orders
 from snapper.data.live_halt_store import ended_executions
 from snapper.data.live_wallet_fills import stalled_wallet_fills
+from snapper.data.live_wallet_inventory import OPERATOR_RELEASE_FACT
+from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertEvent
@@ -2709,6 +2711,146 @@ async def test_operator_release_waits_after_a_fresh_report(wallet_case: WalletCa
         await session.commit()
     assert (evidence["exchange_id"], evidence["filled"]) == (txid, "0.2")
     assert "closed" in await wallet_case.facts(client_id)
+
+
+async def test_late_unusable_report_keeps_polling_until_usable_terminal_arrives(
+    wallet_case: WalletCase,
+) -> None:
+    """Keep checking a never-accepted order after a late unusable report until terminal arrives.
+
+    Given: An order closed as ``never_accepted`` that later appears closed on
+        Kraken with ``filled=None`` (recording ``accepted`` and ``unusable_report``).
+    When: ``refresh()`` runs once while the report is unusable and again after
+        Kraken supplies a usable executed quantity.
+    Then: ``never_accepted_since`` keeps returning the order until the usable
+        ``terminal`` fact lands, and stops returning it afterward.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    client_id = request.client_order_id
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = AmbiguousOrderSubmitError(
+        client_id, "BTC-EUR", "lost"
+    )
+    with pytest.raises(AmbiguousOrderSubmitError):
+        await wallet_case.gate().submit(request)
+    await wallet_case.refresh_after(95)
+    assert await wallet_case.facts(client_id) == {"started", "closed"}
+    assert await wallet_case.venue_id(client_id) is None
+
+    txid = wallet_case.venue.accept(wallet_case.venue.sent())
+    wallet_case.venue.finish(txid, None, record=False)
+    await wallet_case.refresh_after(1)
+    assert await wallet_case.venue_id(client_id) == txid
+    assert await wallet_case.facts(client_id) == {"started", "closed", "unusable_report"}
+    async with wallet_case.rival.session() as session:
+        inventory = LiveWalletStore(session, request.wallet_public_id)
+        pending_late = await inventory.never_accepted_since(datetime(2000, 1, 1, tzinfo=UTC))
+        assert client_id in pending_late
+
+    wallet_case.venue.closed[txid]["vol_exec"] = "0.2"
+    await wallet_case.refresh_after(1)
+    assert await wallet_case.facts(client_id) == {
+        "started",
+        "closed",
+        "unusable_report",
+        "terminal",
+    }
+    async with wallet_case.rival.session() as session:
+        inventory = LiveWalletStore(session, request.wallet_public_id)
+        assert await inventory.never_accepted_since(datetime(2000, 1, 1, tzinfo=UTC)) == {}
+
+
+@pytest.mark.parametrize("mode", ["ordinary", "account_lost"])
+async def test_operator_releases_late_unusable_report_without_pk_collision(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """Release a never-accepted order with a late unusable report via ``operator_release``.
+
+    Given: An order closed as ``never_accepted`` that later receives an
+        ``unusable_report`` (no ``terminal``), keeping its contradiction open.
+    When: An operator releases it after the settlement delay (ordinary or
+        ``account_lost`` on a replaced account), then tries a repeat release.
+    Then: ``operator_release`` persists beside ``closed(never_accepted)`` with no
+        PK collision, polling stops, repeat release is refused, and
+        contradictions clear via snapshot confirmation or ``account_lost``.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    client_id = request.client_order_id
+    wallet_id = request.wallet_public_id
+    await wallet_case.command(request)
+    wallet_case.venue.create_order.side_effect = AmbiguousOrderSubmitError(
+        client_id, "BTC-EUR", "lost"
+    )
+    with pytest.raises(AmbiguousOrderSubmitError):
+        await wallet_case.gate().submit(request)
+    await wallet_case.refresh_after(95)
+    assert await wallet_case.facts(client_id) == {"started", "closed"}
+
+    txid = wallet_case.venue.accept(wallet_case.venue.sent())
+    wallet_case.venue.finish(txid, None, record=False)
+    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(61)
+
+    if mode == "account_lost":
+        other = KrakenAccount(iban=ACCOUNT_B)
+        gate = replace(wallet_case.gate(), client=other.client(monkeypatch))
+        expected_venue = "account_unreachable"
+        account_lost = True
+    else:
+        gate = wallet_case.gate()
+        expected_venue = "terminal"
+        account_lost = False
+
+    async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
+        evidence = await gate.release(session, client_id, account_lost=account_lost)
+        await session.commit()
+    assert (evidence["basis"], evidence["venue"]) == ("operator", expected_venue)
+    assert await wallet_case.venue_id(client_id) == txid
+    assert await wallet_case.facts(client_id) == {
+        "started",
+        "closed",
+        "unusable_report",
+        OPERATOR_RELEASE_FACT,
+    }
+
+    async with wallet_case.primary.live_wallet_writer(wallet_id) as session:
+        with pytest.raises(WalletReleaseRefusedError, match="no such unreleased reservation"):
+            await gate.release(session, client_id, account_lost=account_lost)
+
+    async with wallet_case.rival.session() as session:
+        inventory = LiveWalletStore(session, wallet_id)
+        assert await inventory.never_accepted_since(datetime(2000, 1, 1, tzinfo=UTC)) == {}
+        releases = await operator_releases(session, wallet_id)
+        assert [(item.client_id, confirmed) for item, confirmed in releases] == [
+            (client_id, mode == "account_lost")
+        ]
+        if mode == "account_lost":
+            assert await contradicted_orders(session) == []
+        else:
+            future_since = datetime.now(UTC) - timedelta(seconds=10)
+            await session.execute(
+                update(LiveWalletReservationFact)
+                .where(
+                    LiveWalletReservationFact.wallet_id == wallet_id,
+                    LiveWalletReservationFact.client_id == client_id,
+                    LiveWalletReservationFact.fact.in_(("closed", "unusable_report")),
+                )
+                .values(recorded_at=datetime.now(UTC) - timedelta(days=5))
+            )
+            await session.commit()
+            assert [
+                conflict.client_order_id
+                for conflict in await contradicted_orders(session, since=future_since)
+            ] == [client_id]
+            await wallet_case.refresh_after(1)
+            await wallet_case.refresh_after(1)
+            async with wallet_case.rival.session() as check_session:
+                confirmed_releases = await operator_releases(check_session, wallet_id)
+                assert [(item.client_id, ok) for item, ok in confirmed_releases] == [
+                    (client_id, True)
+                ]
 
 
 async def test_reservation_is_required_at_the_send_boundary(wallet_case: WalletCase) -> None:
