@@ -87,9 +87,9 @@ class OrderUnknownRule(AlertRule):
         Returns ``None`` if the payload status/event contradicts the
         ``.unknown`` topic suffix, and while the executor still looks for
         the order at the venue. If it doesn't find out, a second event follows. Cancel unknowns use a dedicated
-        ``order_unknown.cancel.<order_ref>`` dedup key so an earlier
-        ambiguous-submit page within the 300s window cannot suppress a
-        later ambiguous cancel on the same order.
+        ``order_unknown.cancel.<order_ref>`` dedup key and row conflicts use
+        ``order_unknown.row_conflict.<client_order_id>`` so an earlier
+        ambiguous-submit page within the 300s window cannot suppress either.
         """
         if isinstance(data, OrderData):
             if (
@@ -152,7 +152,7 @@ class OrderUnknownRule(AlertRule):
     def _row_conflict_content(self, data: OrderData) -> _UnknownAlertContent:
         """Say that the exchange has an order that contradicts our own record."""
         return _UnknownAlertContent(
-            dedup_key=f"order_unknown.{data.client_order_id}",
+            dedup_key=f"order_unknown.row_conflict.{data.client_order_id}",
             thread_key=f"{self.thread_key_prefix}.{data.client_order_id}",
             title="Order needs a manual check",
             body=(

@@ -9759,6 +9759,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Refused open orders, and whether the owner was alerted about each."""
         return OrderedDict()
 
+    def _record_refused_ghost(self, cid: str, alerted: bool) -> None:
+        """Record a refused ghost's alert state with the LRU bound."""
+        self._refused_ghosts[cid] = alerted
+        while len(self._refused_ghosts) > _GHOST_FOREIGN_WARNED_MAX:
+            self._refused_ghosts.popitem(last=False)
+
     async def _report_refused_ghost(self, order: OrderRequestData) -> None:
         """Alert once that an open venue order contradicts our own row.
 
@@ -9770,13 +9776,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         cid = order.client_order_id
         seen = cid in self._refused_ghosts
-        if self._refused_ghosts.get(cid) or cid in self._dispatched_unknown_published:
+        if self._refused_ghosts.get(cid):
             return
-        self._refused_ghosts[cid] = seen and await self._publish_order_status(
+        alerted = seen and await self._publish_order_status(
             order, OrderEventEnum.UNKNOWN, reason=ORDER_STATUS_REASON_ROW_CONFLICT
         )
-        while len(self._refused_ghosts) > _GHOST_FOREIGN_WARNED_MAX:
-            self._refused_ghosts.popitem(last=False)
+        self._record_refused_ghost(cid, alerted)
 
     def _mark_foreign_order_warned(self, cid: str) -> None:
         """Record a warned foreign cid with an LRU bound on the set."""
@@ -10152,7 +10157,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         cid = order.client_order_id
         age_s = (datetime.now(UTC) - cmd["created_at"]).total_seconds()
-        if cid in self._dispatched_unknown_published or age_s >= _DISPATCHED_ALERT_MAX_AGE_S:
+        is_row_conflict = reason == ORDER_STATUS_REASON_ROW_CONFLICT
+        if age_s >= _DISPATCHED_ALERT_MAX_AGE_S:
+            return
+        if is_row_conflict:
+            if self._refused_ghosts.get(cid):
+                return
+        elif cid in self._dispatched_unknown_published:
             return
         published = (
             await self._publish_order_status(order, OrderEventEnum.UNKNOWN)
@@ -10160,7 +10171,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             else await self._publish_order_status(order, OrderEventEnum.UNKNOWN, reason=reason)
         )
         if published:
-            self._dispatched_unknown_published.add(cid)
+            if is_row_conflict:
+                self._record_refused_ghost(cid, True)
+            else:
+                self._dispatched_unknown_published.add(cid)
 
     async def _reject_absent_dispatched_command(
         self,

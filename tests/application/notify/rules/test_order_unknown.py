@@ -123,7 +123,54 @@ class TestOrderUnknownRule:
         assert row["payload"] is not None
         assert "body_loc_key" not in row["payload"]
         assert row["is_safety_critical"] is True
-        assert row["dedup_key"] == "order_unknown.coid-unk"
+        assert row["dedup_key"] == "order_unknown.row_conflict.coid-unk"
+
+    @pytest.mark.asyncio
+    async def test_row_conflict_dedup_key_is_independent_of_generic_unknown(self) -> None:
+        """Generic UNKNOWN and ROW_CONFLICT both fire within 300s without suppressing each other.
+
+        Given: An in-memory dedup store tracking emitted keys within the 300s window.
+        When: A generic ``UNKNOWN`` and a ``ROW_CONFLICT`` arrive in either order,
+            followed by a repeat of each.
+        Then: Both distinct alerts emit once and only same-kind repeats are suppressed.
+        """
+        rule = OrderUnknownRule()
+        repo = MagicMock()
+        seen: dict[str, list[dict[str, datetime]]] = {}
+        now = _now()
+
+        async def _fake_dedup(
+            *,
+            user_public_id: str,
+            dedup_key: str,
+            since: datetime,
+        ) -> list[dict[str, datetime]]:
+            assert user_public_id == "user-1"
+            assert since <= now
+            return list(seen.get(dedup_key, []))
+
+        repo.list_alert_events_with_dedup_key = AsyncMock(side_effect=_fake_dedup)
+        topic = "orders.events.kraken.BTC-USD.unknown"
+
+        for event in (_order(), _order(reason=ORDER_STATUS_REASON_ROW_CONFLICT)):
+            emitted = await rule.evaluate(topic, event, repo, now)
+            assert len(emitted) == 1
+            seen.setdefault(emitted[0]["dedup_key"], []).append({"created_at": now})
+
+        assert set(seen) == {"order_unknown.coid-unk", "order_unknown.row_conflict.coid-unk"}
+        assert await rule.evaluate(topic, _order(), repo, now) == []
+        assert (
+            await rule.evaluate(topic, _order(reason=ORDER_STATUS_REASON_ROW_CONFLICT), repo, now)
+            == []
+        )
+
+        seen.clear()
+        for event in (_order(reason=ORDER_STATUS_REASON_ROW_CONFLICT), _order()):
+            emitted = await rule.evaluate(topic, event, repo, now)
+            assert len(emitted) == 1
+            seen.setdefault(emitted[0]["dedup_key"], []).append({"created_at": now})
+
+        assert set(seen) == {"order_unknown.coid-unk", "order_unknown.row_conflict.coid-unk"}
 
     @pytest.mark.asyncio
     async def test_fires_on_unknown(self) -> None:
