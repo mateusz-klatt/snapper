@@ -901,8 +901,13 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
     ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=42)
 
     terminal = await ex._persist_correlated_fill(
-        _execution_update(exec_id="exec-bf1", last_qty=1.0, cum_qty=1.0),
-        _fill_data(trade_id="exec-bf1", last_size=1.0, size=1.0),
+        _execution_update(exec_id="exec-bf1", last_qty=0.4, cum_qty=0.4),
+        _fill_data(
+            trade_id="exec-bf1",
+            last_size=0.4,
+            size=0.4,
+            status=FillStatusEnum.PARTIAL,
+        ),
         "cid-bf",
         "wallet-1",
     )
@@ -911,21 +916,48 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
     first_update = ex.exchange_client._log_order_update_to_db.await_args_list[0].kwargs
     assert first_update["status"] == ExchangeOrderStatusEnum.OPEN
     assert first_update["filled_size"] == pytest.approx(0.0)
-
-    open_row = Order(status="open", filled_size=first_update["filled_size"])
-    assert _order_verdict(open_row, Decimal("1.0")) == "waiting"
+    assert (
+        _order_verdict(Order(status="open", filled_size=first_update["filled_size"]), Decimal("1"))
+        == "waiting"
+    )
 
     ex.repository.get_executions_for_order = AsyncMock(
-        return_value=[{"exec_id": "exec-bf1", "size": 1.0}]
+        return_value=[{"exec_id": "exec-bf1", "size": 0.4}]
     )
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=43)
     ex._backfill_missing_executions = AsyncMock(return_value=True)
-    snap = _make_order_snapshot(order_id="ex-bf", filled=1.0, status=ExchangeOrderStatusEnum.OPEN)
-    await ex._reconcile_tracked_orders("kraken", {"ex-bf": snap})
+    partial_snap = _make_order_snapshot(
+        order_id="ex-bf", filled=0.4, status=ExchangeOrderStatusEnum.OPEN
+    )
+    await ex._reconcile_tracked_orders("kraken", {"ex-bf": partial_snap})
     ex._backfill_missing_executions.assert_awaited_once_with(pending, "kraken")
     assert pending.execution_backfill_pending is False
-    synced_update = ex.exchange_client._log_order_update_to_db.await_args_list[1].kwargs
-    assert synced_update["status"] == ExchangeOrderStatusEnum.OPEN
-    assert synced_update["filled_size"] == pytest.approx(1.0)
+    partial_sync = ex.exchange_client._log_order_update_to_db.await_args.kwargs
+    assert partial_sync["status"] == ExchangeOrderStatusEnum.OPEN
+    assert partial_sync["filled_size"] == pytest.approx(0.4)
+    assert (
+        _order_verdict(Order(status="open", filled_size=partial_sync["filled_size"]), Decimal("1"))
+        == "waiting"
+    )
+
+    pending.execution_backfill_pending = True
+    ex.repository.get_executions_for_order = AsyncMock(
+        return_value=[
+            {"exec_id": "exec-bf1", "size": 0.4},
+            {"exec_id": "exec-bf2", "size": 0.6},
+        ]
+    )
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=44)
+    full_snap = _make_order_snapshot(
+        order_id="ex-bf", filled=1.0, status=ExchangeOrderStatusEnum.OPEN
+    )
+    await ex._reconcile_tracked_orders("kraken", {"ex-bf": full_snap})
+    assert pending.execution_backfill_pending is False
+    ex.exchange_client._log_order_update_to_db.assert_not_awaited()
+    assert (
+        _order_verdict(Order(status="open", filled_size=partial_sync["filled_size"]), Decimal("1"))
+        == "waiting"
+    )
 
     pending.execution_backfill_pending = True
     ex._load_checkpoint_watermark_safe = AsyncMock(
@@ -934,13 +966,22 @@ async def test_tracked_and_correlated_fill_retry_pending_execution_backfill() ->
     ex.repository.get_fill_venue_events_for_order_identity = AsyncMock(return_value=[])
     ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
     terminal_after = await ex._persist_correlated_fill(
-        _execution_update(exec_id="exec-bf2", last_qty=1.0, cum_qty=1.0),
-        _fill_data(trade_id="exec-bf2", last_size=1.0, size=1.0),
+        _execution_update(exec_id="exec-bf3", last_qty=0.6, cum_qty=1.0),
+        _fill_data(trade_id="exec-bf3", last_size=0.6, size=1.0),
         "cid-bf",
         "wallet-1",
     )
     assert terminal_after is True
     assert pending.execution_backfill_pending is False
+    closed_update = ex.exchange_client._log_order_update_to_db.await_args.kwargs
+    assert closed_update["status"] == ExchangeOrderStatusEnum.CLOSED
+    assert closed_update["filled_size"] == pytest.approx(1.0)
+    assert (
+        _order_verdict(
+            Order(status="closed", filled_size=closed_update["filled_size"]), Decimal("1")
+        )
+        == "ready"
+    )
 
 
 def test_fee_breakdown_and_idless_key_helpers_cover_edge_cases() -> None:
@@ -1207,6 +1248,43 @@ async def test_native_fill_recovery_defers_journaled_and_handles_float_or_failed
     ex._publish_execution = AsyncMock(return_value=False)
     ex._record_venue_event = AsyncMock()
     assert await ex._reconcile_native_order_fills("kraken", "O-NF-1", pending, snap) == "deferred"
+
+    pending2 = PendingOrderState(
+        request=make_order(client_order_id="cid-nf2", instrument="BTC-EUR", quantity=1.0),
+        exchange_order_id="O-NF-2",
+        db_order_id=71,
+        order_public_id="ord-nf-2",
+    )
+    ex.pending_orders["cid-nf2"] = pending2
+    ex.client_by_exchange["O-NF-2"] = "cid-nf2"
+    snap2 = replace(snap, id="O-NF-2", client_order_id="cid-nf2")
+    ex._publish_execution = AsyncMock(return_value=False)
+    recorded: list[dict[str, object]] = []
+    ex._record_venue_event = AsyncMock(side_effect=lambda payload: recorded.append(payload))
+    ex.exchange_client.get_native_order_fills = AsyncMock(
+        return_value=[
+            VenueOrderFill(
+                exec_id="T-FAIL-1",
+                order_id="O-NF-2",
+                price=100.0,
+                size=0.4,
+                timestamp=_NOW,
+                size_decimal="0.4",
+            ),
+            VenueOrderFill(
+                exec_id="T-SKIP-2",
+                order_id="O-NF-2",
+                price=100.0,
+                size=0.6,
+                timestamp=_NOW,
+                size_decimal="0.6",
+            ),
+        ]
+    )
+    assert await ex._reconcile_native_order_fills("kraken", "O-NF-2", pending2, snap2) == "deferred"
+    assert ex._publish_execution.await_count == 1
+    assert [row["exec_id"] for row in recorded] == ["T-FAIL-1"]
+    assert pending2.last_seen_cum_qty == pytest.approx(0.0)
 
 
 @pytest.mark.asyncio

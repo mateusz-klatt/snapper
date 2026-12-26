@@ -10959,6 +10959,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 exchange_name, exchange_oid, snapshot_has_fee=False, summary_unusable=True
             )
         self._gap_fee_deferrals.pop(exchange_oid, None)
+        await self._replay_unmatched_native_fills(
+            exchange_oid, pending, unmatched, exchange_order.average_price
+        )
+        if self.pending_orders.get(
+            pending.request.client_order_id
+        ) is not pending or self._gap_is_closed(exchange_oid, pending, exchange_order):
+            return "emitted"
+        return "deferred"
+
+    async def _replay_unmatched_native_fills(
+        self,
+        exchange_oid: str,
+        pending: PendingOrderState,
+        unmatched: list[VenueOrderFill],
+        average_price: float | None,
+    ) -> None:
+        """Emit unmatched native venue fills sequentially, stopping on any publish failure."""
         running_dec: Decimal | None = (
             Decimal(str(pending.last_seen_cum_qty))
             if all(fill.size_decimal is not None for fill in unmatched)
@@ -10979,14 +10996,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     exchange_oid,
                     pending,
                     fill,
-                    (cum_qty, cum_dec, exchange_order.average_price),
+                    (cum_qty, cum_dec, average_price),
                 )
             )
-        if self.pending_orders.get(
-            pending.request.client_order_id
-        ) is not pending or self._gap_is_closed(exchange_oid, pending, exchange_order):
-            return "emitted"
-        return "deferred"
+            if not self._has_published_exec_id(fill.exec_id, pending):
+                break
 
     async def _retry_blocked_recovery(
         self,
@@ -13742,11 +13756,19 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return None
         return math.fsum(float(row["size"]) for row in execs if is_positive_finite(row.get("size")))
 
+    async def _open_backfill_filled_size(self, pending: PendingOrderState) -> float | None:
+        """Return partial persisted fill quantity safe to project onto an ``OPEN`` order row."""
+        persisted_qty = await self._persisted_executions_filled_size(pending)
+        expected_qty = abs(float(pending.request.quantity))
+        if persisted_qty is None or covers_fill_quantity(persisted_qty, expected_qty):
+            return None
+        return persisted_qty
+
     async def _sync_backfilled_order_filled_size(self, pending: PendingOrderState) -> None:
-        """Align an open ``orders`` row's ``filled_size`` with newly backfilled executions."""
+        """Align an open ``orders`` row's ``filled_size`` with partial backfilled executions."""
         if self.exchange_client is None or pending.db_order_id is None:
             return
-        persisted_qty = await self._persisted_executions_filled_size(pending)
+        persisted_qty = await self._open_backfill_filled_size(pending)
         if persisted_qty is None:
             return
         new_id = await self.exchange_client._log_order_update_to_db(
@@ -14013,7 +14035,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             fill, execution, persisted_cum, expected_qty
         )
         order_filled_size = (
-            await self._persisted_executions_filled_size(pending)
+            await self._open_backfill_filled_size(pending)
             if pending.execution_backfill_pending
             else persisted_cum
         )
