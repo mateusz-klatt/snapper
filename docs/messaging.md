@@ -1804,7 +1804,11 @@ Executor:
     `order_terminal_quantity` observation. This preserves the original
     terminal time and lets recovery see the higher quantity. Replaying
     the observation advances the watermark without booking a fill or
-    closing a newer order. A confirmed cancel never turns into `REJECTED`.
+    closing a newer order. A Futures fill that Kraken reported but that isn't
+    booked yet is kept as `order_fill_reported` once the end of the order is
+    confirmed. Only a restart reads it, so the order stays open until that
+    fill is booked or a final quantity is known. Positions, commands and order guards ignore it.
+    A confirmed cancel never turns into `REJECTED`.
     If the write fails, the next reconciliation cycle retries it from a
     bounded queue.
 5.  Publishes `ExecutionData`, `OrderData`, or lightweight `OrderEventData`

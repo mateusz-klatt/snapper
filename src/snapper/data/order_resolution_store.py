@@ -64,6 +64,7 @@ from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.order_locks import begin_order_transaction
 from snapper.data.order_locks import canonical_wallet
+from snapper.data.repository_types import ORDER_FILL_REPORTED
 from snapper.data.repository_types import OrderResolutionGuardInsertRow
 from snapper.data.repository_types import OrderRow
 from snapper.data.repository_types import VenueEventRow
@@ -466,6 +467,8 @@ async def current_creates(session: AsyncSession, key: GuardKey) -> list[TradeCom
 async def scoped_events(session: AsyncSession, key: GuardKey) -> list[VenueEvent]:
     """Retain matching events and ambiguous legacy events for fail-closed checks.
 
+    A reported fill is provisional, so it is no evidence here.
+
     Args:
         session: Locked session.
         key: Guard identity.
@@ -479,6 +482,7 @@ async def scoped_events(session: AsyncSession, key: GuardKey) -> list[VenueEvent
             VenueEvent.client_order_id == key.client_order_id,
             VenueEvent.exchange == key.exchange,
             VenueEvent.mode == "live",
+            VenueEvent.event_type != ORDER_FILL_REPORTED,
         )
         .order_by(VenueEvent.id)
     )

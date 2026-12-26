@@ -2552,6 +2552,14 @@ class TradeProjectionCheckpointRow(TypedDict):
     operator_public_id: str | None
 
 
+ORDER_FILL_REPORTED: Final = "order_fill_reported"
+"""Venue event for a quantity that the venue reported and nobody booked yet.
+
+Only the restart of an executor reads it. It proves neither a fill nor a final
+quantity, so commands, guards and positions ignore it.
+"""
+
+
 class RecordVenueEventParams(TypedDict, total=False):
     """Caller-facing params for _record_venue_event.
 

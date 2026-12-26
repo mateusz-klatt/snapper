@@ -426,6 +426,7 @@ from snapper.data.pnl_correction_state import correction_watermarks
 from snapper.data.pnl_correction_state import start_correction_frontier
 from snapper.data.pnl_correction_state import validate_correction_manifest_digest
 from snapper.data.pnl_correction_state import validate_correction_minute
+from snapper.data.repository_types import ORDER_FILL_REPORTED
 from snapper.data.repository_types import PNL_SAMPLE_CALC_VERSION
 from snapper.data.repository_types import PNL_SAMPLE_DIAGNOSTIC_REQUIRED_KEYS
 from snapper.data.repository_types import PNL_SAMPLE_MAX_DIAGNOSTIC_RECORDS
@@ -35020,6 +35021,29 @@ class SQLAlchemyRepository(Repository):
                 rows.extend(self._venue_event_to_row(ve) for ve in result.scalars().all())
         rows.sort(key=lambda r: r["id"])
         return rows
+
+    async def get_reported_fill_events(self, client_order_id: str) -> list[VenueEventRow]:
+        """Return the reported but unbooked quantities that were kept for an order.
+
+        They are provisional. So they aren't part of the lifecycle events, from
+        which commands, guards and terminals are derived.
+
+        Args:
+            client_order_id: Order whose ``order_fill_reported`` rows are read.
+
+        Returns:
+            The rows of every wallet and venue, ordered by id. The caller scopes them.
+        """
+        async with self.session() as s:
+            result = await s.scalars(
+                select(VenueEvent)
+                .where(
+                    VenueEvent.client_order_id == client_order_id,
+                    VenueEvent.event_type == ORDER_FILL_REPORTED,
+                )
+                .order_by(VenueEvent.id)
+            )
+            return [self._venue_event_to_row(event) for event in result]
 
     async def upsert_checkpoint(
         self, row: CheckpointUpsertRow, *, booked_fills: Sequence[BookedFillInsertRow] = ()
