@@ -273,13 +273,55 @@ class KrakenCandleCatchup:
         self._strategy_replay_minute: datetime | None = None
         self._strategy_refresh: asyncio.Task[None] | None = None
         self._phase: tuple[str, float] = ("idle", time.monotonic())
+        self._unresolved_strategy: dict[str, None] = {}
 
     @staticmethod
     def _rotate(symbols: list[str], cursor: int, count: int) -> list[str]:
         """Select a bounded pool slice without advancing unattempted symbols."""
         return [symbols[(cursor + i) % len(symbols)] for i in range(count)]
 
-    def _select_symbols(self, symbols: list[str], strategy: list[str]) -> list[tuple[str, bool]]:
+    def _record_strategy_outcome(self, symbol: str, *, track: bool, retryable: bool) -> None:
+        """Keep failed strategy symbols ahead of routine rotation until one succeeds.
+
+        Args:
+            symbol: Canonical native symbol whose attempt just finished.
+            track: Whether the attempt served an active strategy symbol.
+            retryable: Whether the failure is transient and eligible for retry.
+        """
+        self._unresolved_strategy.pop(symbol, None)
+        if track and retryable:
+            self._unresolved_strategy[symbol] = None
+
+    def _select_priority_work(
+        self, priority: list[str], strategy: list[str], count: int
+    ) -> list[tuple[str, bool, bool]]:
+        """Place unresolved strategy symbols ahead of routine priority rotation.
+
+        Args:
+            priority: Permitted priority symbols in priority-pool order.
+            strategy: Active strategy symbols within the permitted roster.
+            count: Number of priority slots allocated to this pass.
+
+        Returns:
+            Selected ``(symbol, True, urgent)`` tuples for this pass.
+        """
+        active_strategy = set(strategy)
+        for symbol in list(self._unresolved_strategy):
+            if symbol not in active_strategy:
+                del self._unresolved_strategy[symbol]
+        urgent = list(self._unresolved_strategy)[:count]
+        urgent_set = set(urgent)
+        rotated = [
+            candidate
+            for offset in range(len(priority))
+            if (candidate := priority[(self._priority_cursor + offset) % len(priority)])
+            not in urgent_set
+        ][: count - len(urgent)]
+        return [(s, True, True) for s in urgent] + [(s, True, False) for s in rotated]
+
+    def _select_symbols(
+        self, symbols: list[str], strategy: list[str]
+    ) -> list[tuple[str, bool, bool]]:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
         priority = list(
@@ -294,10 +336,8 @@ class KrakenCandleCatchup:
             priority_count = min(len(priority), count - 1)
         fair_count = min(len(fair), count - priority_count)
         priority_count = min(len(priority), count - fair_count)
-        priority_work = [
-            (s, True) for s in self._rotate(priority, self._priority_cursor, priority_count)
-        ]
-        fair_work = [(s, False) for s in self._rotate(fair, self._fair_cursor, fair_count)]
+        priority_work = self._select_priority_work(priority, strategy, priority_count)
+        fair_work = [(s, False, False) for s in self._rotate(fair, self._fair_cursor, fair_count)]
         if self._initial:
             return priority_work + fair_work
         return fair_work[:1] + priority_work + fair_work[1:]
@@ -311,11 +351,18 @@ class KrakenCandleCatchup:
         callback = self._callbacks.strategy_priority
         return [] if callback is None else callback(symbols, self._valuation_priority())
 
-    def _record_attempt(self, priority: bool) -> None:
-        """Advance only the selected pool after a symbol actually starts work."""
+    def _record_attempt(self, priority: bool, *, urgent: bool = False) -> None:
+        """Advance only the selected pool after a symbol actually starts work.
+
+        Args:
+            priority: Whether the attempt uses a priority-pool slot.
+            urgent: Whether the attempt is retrying an unresolved strategy symbol
+                ahead of the routine priority cursor.
+        """
         self._initial = False
         if priority:
-            self._priority_cursor = (self._priority_cursor + 1) % self._priority_size
+            if not urgent:
+                self._priority_cursor = (self._priority_cursor + 1) % self._priority_size
         else:
             self._fair_cursor = (self._fair_cursor + 1) % self._fair_size
 
@@ -434,11 +481,15 @@ class KrakenCandleCatchup:
             logger.info("Kraken candle catchup sweep deferred: symbol={} reason={}", symbol, error)
         except Exception as error:
             retryable = not isinstance(error, ValueError)
+            phase, phase_s = self._phase
             logger.warning(
-                "Kraken candle catchup sweep unresolved: symbol={} error={}",
+                "Kraken candle catchup sweep unresolved: symbol={} error={} phase={} phase_s={:.3f}",
                 symbol,
                 _failure_label(error),
+                phase,
+                time.monotonic() - phase_s,
             )
+        self._record_strategy_outcome(symbol, track=priority, retryable=retryable)
         await asyncio.sleep(self._policy.sweep_spacing_seconds)
         return retryable
 
@@ -479,30 +530,40 @@ class KrakenCandleCatchup:
         if not symbols:
             return
         strategy = self._strategy_priority(symbols)
+        strategy_set = set(strategy)
         selected = self._select_symbols(symbols, strategy)
         end = _floor(self._callbacks.clock(), 60)
         retries: list[str] = []
         async with asyncio.timeout(self._policy.pass_seconds):
-            for symbol, priority in selected:
+            for symbol, priority, urgent in selected:
                 if not self._callbacks.active():
                     return
-                self._record_attempt(priority)
+                self._record_attempt(priority, urgent=urgent)
                 start = self._history_start(end, priority=priority)
-                if await self._pass_symbol(symbol, start, end) and symbol in strategy:
+                is_strategy = symbol in strategy_set
+                if (
+                    await self._pass_symbol(symbol, start, end, is_strategy=is_strategy)
+                    and is_strategy
+                ):
                     retries.append(symbol)
             for symbol in retries:
                 await asyncio.sleep(self._policy.sweep_spacing_seconds)
                 if not self._callbacks.active():
                     return
-                await self._pass_symbol(symbol, self._history_start(end, priority=True), end)
+                await self._pass_symbol(
+                    symbol, self._history_start(end, priority=True), end, is_strategy=True
+                )
 
-    async def _pass_symbol(self, symbol: str, start: datetime, end: datetime) -> bool:
+    async def _pass_symbol(
+        self, symbol: str, start: datetime, end: datetime, *, is_strategy: bool = False
+    ) -> bool:
         """Attempt one regular-pass request and report a timeout or deferral.
 
         Args:
             symbol: Canonical symbol selected by the pass.
             start: Inclusive history start.
             end: Exclusive closed-minute horizon.
+            is_strategy: Whether the symbol is currently served as strategy work.
 
         Returns:
             Whether the failure qualifies for a strategy retry.
@@ -511,9 +572,13 @@ class KrakenCandleCatchup:
             async with asyncio.timeout(self._policy.attempt_seconds):
                 await self._reconcile_symbol(symbol, start, end)
         except CatchupDeferredError as error:
+            self._record_strategy_outcome(symbol, track=is_strategy, retryable=True)
             logger.info("Kraken candle catchup deferred: symbol={} reason={}", symbol, error)
             return True
         except Exception as error:
+            self._record_strategy_outcome(
+                symbol, track=is_strategy, retryable=not isinstance(error, ValueError)
+            )
             phase, phase_s = self._phase
             logger.warning(
                 "Kraken candle catchup symbol unresolved: symbol={} error={} phase={} phase_s={:.3f}",
@@ -523,6 +588,7 @@ class KrakenCandleCatchup:
                 time.monotonic() - phase_s,
             )
             return isinstance(error, TimeoutError)
+        self._record_strategy_outcome(symbol, track=is_strategy, retryable=False)
         return False
 
     def _enter_phase(self, phase: str) -> None:

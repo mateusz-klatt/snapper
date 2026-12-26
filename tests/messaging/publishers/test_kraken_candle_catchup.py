@@ -6957,3 +6957,191 @@ def test_commit_unblocking_repair_with_inflight_output_waits_for_output_settle()
     assert not publisher._repair_round_strategy
     assert not publisher._repair_round_recent
     assert not publisher._repair_round_ordinary
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["fetch", "read"])
+async def test_sweep_timeout_names_the_phase_it_stalled_in(phase: str) -> None:
+    """A timed-out sweep attempt logs the reconciliation phase it stalled in.
+
+    Given: A sweep attempt that stalls either during REST fetch or DB read.
+    When: Its finite attempt deadline expires inside ``run_sweep``.
+    Then: The sweep unresolved warning names that phase and its elapsed duration.
+    """
+    fixture = _Fixture()
+
+    async def stall(*_args: object) -> list[CandleUpdate]:
+        await asyncio.Event().wait()
+        return []
+
+    if phase == "fetch":
+        fixture.client.get_closed_1m_candles.side_effect = stall
+    else:
+        fixture.client.get_closed_1m_candles.return_value = []
+        fixture.repository.filter_missing_candles = AsyncMock(side_effect=stall)
+    worker = fixture.worker(CatchupPolicy(attempt_seconds=0.001))
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        with (
+            patch.object(worker, "run_pass", new=AsyncMock()),
+            patch("asyncio.sleep", new=AsyncMock()),
+        ):
+            await worker.run_sweep()
+    finally:
+        logger.remove(sink)
+    unresolved = [m for m in messages if "catchup sweep unresolved" in m]
+    assert len(unresolved) == 1
+    assert f"error=TimeoutError phase={phase} phase_s=" in unresolved[0]
+
+
+@pytest.mark.asyncio
+async def test_disconnected_strategy_recovers_inside_sla_after_three_sweep_timeouts() -> None:
+    """An active strategy symbol recovers inside 120 s after repeated sweep timeouts.
+
+    Given: All twelve default priority pairs plus ordinary pairs, with BTC-EUR and
+        ETH-EUR active for a strategy when a disconnect interrupts minute 00:36Z.
+    When: BTC-EUR times out three consecutive times during the sweep and replay,
+        then succeeds on the fourth attempt.
+    Then: The next regular pass prioritizes BTC-EUR ahead of the remaining priority
+        rotation, persists the 00:36Z candle within 120 seconds of minute close,
+        and clears the unresolved strategy queue without skipping the priority cursor.
+    """
+    break_start = datetime(2026, 12, 26, 0, 36, 33, tzinfo=UTC)
+    interrupted_minute = datetime(2026, 12, 26, 0, 36, 0, tzinfo=UTC)
+    close_time = datetime(2026, 12, 26, 0, 37, 0, tzinfo=UTC)
+    fixture = _Fixture()
+    worker = fixture.worker()
+    configured = worker._policy.priority_symbols
+    strategy = ["BTC-EUR", "ETH-EUR"]
+    fixture.symbols = [*configured, *[f"ALT{i:02}-USD" for i in range(25)]]
+    elapsed = 0.0
+    btc_sweep_failures = 0
+    btc_recovered_at: datetime | None = None
+    in_initial_pass = True
+
+    def now() -> datetime:
+        return break_start + timedelta(seconds=elapsed)
+
+    async def pause(seconds: float) -> None:
+        nonlocal elapsed
+        elapsed += seconds
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        nonlocal elapsed, btc_sweep_failures, btc_recovered_at, in_initial_pass
+        if symbol != "BTC-EUR":
+            if symbol == configured[0]:
+                in_initial_pass = False
+            return []
+        if in_initial_pass:
+            return []
+        if btc_sweep_failures < 3:
+            btc_sweep_failures += 1
+            elapsed += worker._policy.attempt_seconds
+            raise TimeoutError("simulated 5s catchup timeout")
+        btc_recovered_at = now()
+        fixture.running = False
+        return [
+            CandleUpdate("BTC-EUR", 10.0, 12.0, 9.0, 11.0, 10.5, 7, 3.25, interrupted_minute, 60)
+        ]
+
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: strategy,
+        clock=now,
+    )
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    worker.request()
+    with (
+        patch("asyncio.sleep", side_effect=pause),
+        patch(
+            "snapper.messaging.publishers.kraken_candle_catchup.monotonic",
+            side_effect=lambda: elapsed,
+        ),
+    ):
+        await worker.run_sweep()
+    assert btc_sweep_failures == 3
+    assert btc_recovered_at is not None
+    assert (btc_recovered_at - close_time).total_seconds() < 120.0
+    assert not worker._unresolved_strategy
+    inserted = fixture.repository.insert_missing_candles.await_args_list
+    assert len(inserted) == 1
+    assert [row["open_at"] for row in inserted[0].args[0]] == [interrupted_minute]
+
+
+@pytest.mark.asyncio
+async def test_unresolved_strategy_prunes_inactive_and_rotates_multiple_failures() -> None:
+    """Unresolved strategy symbols rotate ahead of routine priority and prune cleanly.
+
+    Given: Twelve default priority pairs, ordinary pairs, and two active strategy
+        pairs whose first regular pass succeeds before both fail on the next pass.
+    When: Subsequent regular passes run while one strategy pair fails permanently
+        with ValueError and the second leaves the active strategy list.
+    Then: Failed strategy pairs jump ahead of routine priority rotation without
+        starving fair work, ValueError clears permanent failures, inactive strategy
+        pairs are pruned, and the routine priority cursor resumes without skipping.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker()
+    configured = worker._policy.priority_symbols
+    active_strategy = ["BTC-EUR", "ETH-EUR"]
+    fixture.symbols = [*configured, "ALT0-USD", "ALT1-USD", "ALT2-USD", "ALT3-USD"]
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: list(active_strategy),
+    )
+
+    fixture.client.get_closed_1m_candles.return_value = []
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await worker.run_pass()
+    cursor_after_init = worker._priority_cursor
+
+    worker._unresolved_strategy["BTC-EUR"] = None
+    worker._unresolved_strategy["ETH-EUR"] = None
+    seen_pass2: list[str] = []
+
+    async def fail_pass2(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        seen_pass2.append(symbol)
+        if symbol == "BTC-EUR":
+            raise ConnectionError("transient transport error")
+        if symbol == "ETH-EUR":
+            raise CatchupDeferredError("live writer busy")
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = fail_pass2
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await worker.run_pass()
+    assert seen_pass2 == ["ALT0-USD", "BTC-EUR", "ETH-EUR", "ETH-EUR"]
+    assert worker._priority_cursor == cursor_after_init
+    assert list(worker._unresolved_strategy) == ["BTC-EUR", "ETH-EUR"]
+
+    seen_pass3: list[str] = []
+
+    async def resolve_pass3(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        seen_pass3.append(symbol)
+        if symbol == "BTC-EUR":
+            raise ValueError("unmapped pair")
+        if symbol == "ETH-EUR":
+            raise TimeoutError("still stalling")
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = resolve_pass3
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await worker.run_pass()
+    assert seen_pass3 == ["ALT1-USD", "BTC-EUR", "ETH-EUR", "ETH-EUR"]
+    assert worker._priority_cursor == cursor_after_init
+    assert list(worker._unresolved_strategy) == ["ETH-EUR"]
+
+    active_strategy = ["BTC-EUR"]
+    seen_pass4: list[str] = []
+
+    async def succeed_pass4(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        seen_pass4.append(symbol)
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = succeed_pass4
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await worker.run_pass()
+    assert not worker._unresolved_strategy
+    assert seen_pass4[0] == "ALT2-USD"
+    assert worker._priority_cursor == (cursor_after_init + 2) % worker._priority_size
