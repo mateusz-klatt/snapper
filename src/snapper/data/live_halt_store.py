@@ -97,8 +97,16 @@ class LiveHaltEvidenceError(RuntimeError):
     """Durable evidence needed by the latch is missing or ambiguous."""
 
 
+OAUTH_LIVE_HALT_FENCE_PARAM: Final[str] = "oauth_live_halt_fence"
+
+
 class LiveHaltCancelBlockedError(RuntimeError):
     """Raised inside a fenced write transaction when a live halt blocks a cancel."""
+
+    def __init__(self, reason: str) -> None:
+        """Store the live-halt risk reason code carried into ``CapsViolationError``."""
+        super().__init__(reason)
+        self.reason = reason
 
 
 class PositionBehindFillsError(LiveHaltEvidenceError):

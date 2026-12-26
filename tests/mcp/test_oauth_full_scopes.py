@@ -11,6 +11,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.plans import service as plans_service_mod
 from snapper.application.plans.cancel_service import OAuthPlanCancelRequest
 from snapper.application.plans.cancel_service import PlansCancelService
 from snapper.application.plans.cancel_service import PlanScopeError
@@ -30,6 +31,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import ExchangeEnum
+from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
 from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.models import ExecutionPlan
 from snapper.data.models import Instrument
@@ -1238,6 +1240,14 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     after = await repo.get_execution_plan(plan_id, as_of=datetime.now(UTC))
     assert after is not None
     assert after["status"] == "cancel_requested"
+    assert after["params"][OAUTH_LIVE_HALT_FENCE_PARAM] is True
+    async with repo.session() as session:
+        assert (await session.execute(select(TradeCommand))).scalars().all() == []
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(plans_service_mod, "get_repository", lambda _url: repo)
+        recovery_service = plans_service_mod.PlanExecutorService()
+        await recovery_service._reemit_stranded_cancel(after)
     async with repo.session() as session:
         assert (await session.execute(select(TradeCommand))).scalars().all() == []
 
@@ -1274,7 +1284,7 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
 
     rest_cancelled = await PlansCancelService.cancel_by_plan_public_id(
         plan_public_id=plan_id,
-        idempotency_key=f"mid-halt-{is_protective}",
+        idempotency_key=None,
         principal=verified.principal,
         repo=repo,
         tracker=SequenceTracker(),
@@ -1284,3 +1294,122 @@ async def test_fenced_halt_between_claim_and_command_insert_blocks_both_paths(
     assert rest_cancelled["status"] == "cancel_requested"
     async with repo.session() as session:
         assert len((await session.execute(select(TradeCommand))).scalars().all()) == 1
+
+
+async def test_unreadable_fenced_halt_and_mcp_wire_halt_and_out_of_instrument_cancel(
+    full_scope_case: HttpCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover unreadable 2nd halt check plus MCP wire halt and instrument-scope refusals.
+
+    Given: Live BTC-EUR and ETH-EUR plans where the OAuth delegate has only BTC-EUR grant
+        and live caps configured.
+    When: (a) ``read_fenced_live_halt`` raises during the post-claim command insert,
+        (b) ``cancel_order`` runs over MCP wire against the ETH-EUR plan, and
+        (c) ``cancel_order`` runs over MCP wire against a BTC-EUR plan while halt is latched.
+    Then: (a) ``LIVE_HALT_STATE_UNAVAILABLE`` is raised with the plan left ``cancel_requested``
+        (never terminal ``failed``), (b) wire cancel refuses with anti-enumeration
+        ``order_not_found`` leaving the plan ``active``, and (c) wire cancel refuses with
+        ``LIVE_HALT_LATCHED``.
+    """
+    token = str(_grant_all_scopes(full_scope_case)["access_token"])
+    repo = full_scope_case.harness.repository
+    full_service = MCPOAuthService(
+        repository=repo,
+        token_manager=full_scope_case.harness.service.token_manager,
+        config=MCPOAuthServiceConfig(
+            issuer=_ISSUER, resource=_RESOURCE, scope_ceiling=VALID_OAUTH_SCOPES
+        ),
+        delegate_service=full_scope_case.harness.service.delegate_service,
+    )
+    verified = await full_service.verify_access_token(token)
+    now = datetime.now(UTC)
+    (
+        _wallet_id,
+        _btc_inst_id,
+        eth_inst_id,
+        (unreadable_plan_id, oos_plan_id, halted_plan_id, _p4),
+    ) = await _seed_coverage_live_wallet_and_plans(repo, full_scope_case.owner, now)
+    async with repo.session() as session:
+        await session.execute(
+            update(UserTradingCaps)
+            .where(UserTradingCaps.user_public_id == verified.principal.user_public_id)
+            .values(max_open_orders=1)
+        )
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == unreadable_plan_id)
+            .values(
+                params={"child_client_order_id": "cid-unreadable", "native_instrument": "BTC-EUR"}
+            )
+        )
+        await session.execute(
+            update(ExecutionPlan)
+            .where(ExecutionPlan.public_id == oos_plan_id)
+            .values(instrument_public_id=eth_inst_id)
+        )
+        await session.commit()
+
+    wire_oos = _call_tool(
+        full_scope_case,
+        "cancel_order",
+        {"plan_public_id": oos_plan_id, "idempotency_key": f"wire-oos-{uuid7()}"},
+        token,
+    )
+    assert wire_oos["isError"] is True
+    assert "order_not_found" in str(wire_oos.get("content"))
+    oos_after = await repo.get_execution_plan(oos_plan_id, as_of=datetime.now(UTC))
+    assert oos_after is not None
+    assert oos_after["status"] == "active"
+
+    real_insert = repo.insert_plan_cancel_command_if_absent
+
+    async def _fail_halt_then_insert(
+        *,
+        plan_public_id: str,
+        row: TradeCommandInsertRow,
+        require_live_halt_clear: bool = False,
+    ) -> tuple[bool, ExecutionPlanRow | None]:
+        from snapper.application.trade import live_halt as live_halt_mod
+
+        with monkeypatch.context() as inner:
+            inner.setattr(
+                live_halt_mod,
+                "read_fenced_live_halt",
+                AsyncMock(side_effect=RuntimeError("fenced halt db down")),
+            )
+            return await real_insert(
+                plan_public_id=plan_public_id,
+                row=row,
+                require_live_halt_clear=require_live_halt_clear,
+            )
+
+    enforcer = TradingCapsEnforcer(repo, AsyncMock())
+    with monkeypatch.context() as scoped:
+        scoped.setattr(repo, "insert_plan_cancel_command_if_absent", _fail_halt_then_insert)
+        with pytest.raises(CapsViolationError) as unavailable_exc:
+            await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=unreadable_plan_id,
+                    idempotency_key="unreadable-2nd-check",
+                    principal=verified.principal,
+                    repo=repo,
+                    tracker=SequenceTracker(),
+                    caps_enforcer=enforcer,
+                )
+            )
+    assert unavailable_exc.value.cap_type == LIVE_HALT_STATE_UNAVAILABLE
+    after = await repo.get_execution_plan(unreadable_plan_id, as_of=datetime.now(UTC))
+    assert after is not None
+    assert after["status"] == "cancel_requested"
+
+    async with repo.session() as session:
+        await latch_live_halt(session, "wire halt", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    wire_halted = _call_tool(
+        full_scope_case,
+        "cancel_order",
+        {"plan_public_id": halted_plan_id, "idempotency_key": f"wire-halt-{uuid7()}"},
+        token,
+    )
+    assert wire_halted["isError"] is True
+    assert LIVE_HALT_LATCHED in str(wire_halted.get("content"))

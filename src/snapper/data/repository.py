@@ -5380,12 +5380,16 @@ class ExecutionPlanCancelClaim:
 
 
 async def _require_fenced_cancel_halt_clear(session: AsyncSession) -> None:
-    """Refuse a live cancel inside a write transaction if the halt latch is set."""
+    """Refuse a live cancel inside a write transaction if halt is latched or unreadable."""
     from snapper.application.trade.live_halt import read_fenced_live_halt
     from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+    from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
     from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 
-    state = await read_fenced_live_halt(session)
+    try:
+        state = await read_fenced_live_halt(session)
+    except Exception as exc:
+        raise LiveHaltCancelBlockedError(LIVE_HALT_STATE_UNAVAILABLE) from exc
     if state.latched:
         raise LiveHaltCancelBlockedError(LIVE_HALT_LATCHED)
 
@@ -40504,8 +40508,12 @@ class SQLAlchemyRepository(Repository):
             precondition = self._classify_cancel_claim_precondition(existing, claim.idempotency_key)
             if precondition is not None:
                 return precondition
+            claimed_params = existing.params
             if claim.require_live_halt_clear and existing.mode == "live":
+                from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
+
                 await _require_fenced_cancel_halt_clear(s)
+                claimed_params = {**(existing.params or {}), OAUTH_LIVE_HALT_FENCE_PARAM: True}
             protective_child_unsent = False
             if wallet_id is not None:
                 bus_time = max(bus_time, datetime.now(UTC), existing.timestamp)
@@ -40536,7 +40544,7 @@ class SQLAlchemyRepository(Repository):
                 side=existing.side,
                 parent_plan_public_id=existing.parent_plan_public_id,
                 position_cycle_public_id=existing.position_cycle_public_id,
-                params=existing.params,
+                params=claimed_params,
                 status="cancelled" if protective_child_unsent else "cancel_requested",
                 created_at=existing.created_at,
                 started_at=existing.started_at,

@@ -91,6 +91,7 @@ from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.database_outage import cause_chain
 from snapper.data.database_outage import reports_outage
+from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
 from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
@@ -1055,9 +1056,13 @@ class PlanExecutorService(RegisterableProcess):
     ) -> bool:
         """Insert a stranded cancel under the plan row lock when supported by the repository."""
         if isinstance(self.repository, SQLAlchemyRepository):
+            require_live_halt_clear = bool(
+                (plan.get("params") or {}).get(OAUTH_LIVE_HALT_FENCE_PARAM)
+            )
             await self.repository.insert_plan_cancel_command_if_absent(
                 plan_public_id=plan["public_id"],
                 row=row,
+                require_live_halt_clear=require_live_halt_clear,
             )
             return True
         return False

@@ -54,7 +54,6 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.json_types import JsonObject
-from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
@@ -654,7 +653,7 @@ class PlansCancelService:
                 raise PlanCancelInProgressError(plan["public_id"])
             return await PlansCancelService._execute_cancel(request)
         except LiveHaltCancelBlockedError as exc:
-            raise CapsViolationError(LIVE_HALT_LATCHED) from exc
+            raise CapsViolationError(exc.reason) from exc
 
     @staticmethod
     async def _reemit_missing_cancel_if_stranded(
