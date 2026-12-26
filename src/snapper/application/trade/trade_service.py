@@ -19,6 +19,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import NamedTuple
 from typing import NotRequired
 from typing import TypedDict
 
@@ -30,12 +31,18 @@ from snapper.application.portfolio.average_cost import apply_fill
 from snapper.application.portfolio.average_cost import classify_transition
 from snapper.application.portfolio.average_cost import fill_notional
 from snapper.application.portfolio.average_cost import scaled_realized_close_pnl
+from snapper.application.portfolio.cash_fill_log import UNKNOWN_CASH_FILL_LOG
+from snapper.application.portfolio.cash_fill_log import CashFillLog
+from snapper.application.portfolio.cash_fill_log import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import outcome_of_recomputed_position
+from snapper.application.portfolio.cash_fill_log import place_cash_fill
 from snapper.application.portfolio.fill_booking import FillBooking
 from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -43,6 +50,7 @@ from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
 from snapper.application.portfolio.fill_booking import validate_spot_pool_financing
 from snapper.application.trade.fill_aliases import fill_aliases
+from snapper.application.trade.fill_aliases import require_agreeing_cash_fill_times
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import FillStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
@@ -130,6 +138,18 @@ class ShardState:
     active_cycle_public_id: str | None = None
     active_cycle_max_qty: float = 0.0
     pool_spot_financing: SpotPoolFinancing | None = None
+    cash_fill_log: CashFillLog = field(default_factory=CashFillLog)
+
+
+class _StagedFill(NamedTuple):
+    """Validated state after one sided fill, computed before anything is changed."""
+
+    booking: FillBooking
+    outcome: PoolFillOutcome
+    realized_pnl: float
+    cash: float
+    reset_dust: bool
+    cash_fill_log: CashFillLog
 
 
 class FillProjection(TypedDict):
@@ -152,6 +172,7 @@ class FillProjection(TypedDict):
     fee_accounting_incomplete: NotRequired[bool]
     unpriced_fees: NotRequired[dict[str, float]]
     pool_spot_financing: NotRequired[SpotPoolFinancing | None]
+    cash_fill_log: NotRequired[CashFillLog]
 
 
 class TradeService:
@@ -455,7 +476,11 @@ class TradeService:
 
         Returns:
             The fill-derived projection for overlay.
+
+        Raises:
+            AmbiguousSpotFinancingError: Cash observations disagree on execution time.
         """
+        require_agreeing_cash_fill_times(events)
         temp = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
         for event in self.dedup_fill_events(events):
             self._apply_event_to_shard(temp, event)
@@ -471,6 +496,7 @@ class TradeService:
             "fee_accounting_incomplete": temp.position.fee_accounting_incomplete,
             "unpriced_fees": dict(temp.position.unpriced_fees),
             "pool_spot_financing": temp.pool_spot_financing,
+            "cash_fill_log": temp.cash_fill_log,
         }
 
     def overlay_fill_state(self, shard_key: str, projection: FillProjection) -> None:
@@ -503,6 +529,7 @@ class TradeService:
             unpriced_fees=projection.get("unpriced_fees", {}),
         )
         shard.pool_spot_financing = projection.get("pool_spot_financing")
+        shard.cash_fill_log = projection.get("cash_fill_log", UNKNOWN_CASH_FILL_LOG)
 
     def _apply_order_accepted(self, shard: ShardState, event: VenueEventRow) -> None:
         """Update command state on venue acceptance."""
@@ -571,7 +598,7 @@ class TradeService:
         event: VenueEventRow,
         multiplier: Decimal | None,
         notional: float,
-    ) -> tuple[FillBooking, PoolFillOutcome, float, float, bool]:
+    ) -> _StagedFill:
         """Validate and compute post-fill state for a BUY/SELL event without mutation."""
         fill_size = float(event["fill_size"] or 0.0)
         fill_price = float(event["fill_price"] or 0.0)
@@ -606,6 +633,24 @@ class TradeService:
             None if reset_dust else start_financing,
             event.get("spot_financing"),
         )
+        placed = place_cash_fill(
+            shard.cash_fill_log,
+            base_qty,
+            base_entry,
+            CashFillTerms(
+                event["exchange"],
+                event.get("spot_financing"),
+                booking.signed_quantity,
+                fill_price,
+                fill_window(
+                    event.get("client_order_id"),
+                    (event.get("exec_id"), event.get("trade_id")),
+                    event.get("payload_json"),
+                    event.get("venue_timestamp"),
+                ),
+                event.get("client_order_id"),
+            ),
+        )
         effective_qty = resolve_effective_signed_quantity(
             event["exchange"],
             base_qty,
@@ -616,6 +661,9 @@ class TradeService:
         realized_delta = scaled_realized_close_pnl(
             base_qty, base_entry, outcome.closed_qty, fill_price, multiplier
         )
+        if placed.position is not None:
+            outcome = outcome_of_recomputed_position(base_qty, placed.position)
+            realized_delta = placed.realized_pnl
         new_realized = shard.position.realized_pnl + realized_delta - booking.realized_fee
         new_cash = (
             shard.cash - (notional + booking.cash_fee)
@@ -640,7 +688,14 @@ class TradeService:
             raise UnusableFillAmountError(
                 f"unusable post-fill state for {event.get('client_order_id') or event['shard_key']}"
             )
-        return booking, outcome, new_realized, new_cash, reset_dust
+        return _StagedFill(
+            booking,
+            outcome,
+            new_realized,
+            new_cash,
+            reset_dust,
+            placed.log,
+        )
 
     def can_apply_venue_event(self, event: VenueEventRow) -> bool:
         """Return True when applying a venue event keeps shard state finite.
@@ -675,7 +730,7 @@ class TradeService:
 
     def _prepare_fill(
         self, shard: ShardState, event: VenueEventRow
-    ) -> tuple[float, tuple[FillBooking, PoolFillOutcome, float, float, bool] | None] | None:
+    ) -> tuple[float, _StagedFill | None] | None:
         """Validate and stage a fill against shard state without mutating it."""
         multiplier = self._fill_multiplier(event)
         if self._is_duplicate_fill(shard, event):
@@ -706,7 +761,7 @@ class TradeService:
                 f"unusable post-fill turnover for {event.get('client_order_id') or event['shard_key']}"
             )
         side_lower = (event.get("side") or "").lower()
-        staged: tuple[FillBooking, PoolFillOutcome, float, float, bool] | None = None
+        staged: _StagedFill | None = None
         if side_lower in (TradeSideEnum.BUY, TradeSideEnum.SELL):
             staged = self._stage_sided_fill(shard, event, multiplier, notional)
         return new_turnover, staged
@@ -720,7 +775,8 @@ class TradeService:
         event_time = event.get("venue_timestamp") or event["received_at"]
         self._record_seen_fill(shard, event)
         if staged is not None:
-            booking, outcome, new_realized, new_cash, reset_dust = staged
+            booking, outcome, new_realized, new_cash, reset_dust, cash_fill_log = staged
+            shard.cash_fill_log = cash_fill_log
             if reset_dust:
                 self._close_superseded_spot_dust(shard, event)
             shard.position.position_qty = outcome.position_qty
@@ -885,6 +941,7 @@ class TradeService:
         shard.last_venue_event_id = last_venue_event_id
         shard.seen_exec_ids = seen_exec_ids
         shard.pool_spot_financing = None
+        shard.cash_fill_log = UNKNOWN_CASH_FILL_LOG
         if open_command_ids:
             shard.command.in_flight = True
             shard.command.command_public_id = open_command_ids[-1]

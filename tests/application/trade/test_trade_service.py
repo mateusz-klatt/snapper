@@ -2491,6 +2491,8 @@ def test_project_fill_state_dedups_duplicate_beyond_window() -> None:
             event_id=2, exec_id="X", trade_id="X", side="buy", fill_size=0.5, fill_price=100.0
         ),
     ]
+    events[1]["venue_timestamp"] = events[0]["venue_timestamp"]
+    events.append(_make_venue_event(event_id=3, event_type="order_terminal"))
     projection = svc.project_fill_state_from_events(events)
     assert projection["position_qty"] == pytest.approx(0.5)
 

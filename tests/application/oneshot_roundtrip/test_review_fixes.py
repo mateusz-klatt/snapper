@@ -1199,7 +1199,7 @@ def test_fee_breakdown_keeps_each_asset() -> None:
     Then: The empty list and both asset quantities are preserved.
     """
     empty = _orphan_trade("order-1", "exec-1", cum_qty=1.0, last_qty=1.0, price=100.0)
-    assert _fee_breakdown_payload(empty) == "[]"
+    assert _fee_breakdown_payload(empty, 1.0) == "[]"
     charged = replace(
         empty,
         fees=[
@@ -1208,7 +1208,7 @@ def test_fee_breakdown_keeps_each_asset() -> None:
             ExecutionFeeBreakdown("USD", 0.0, ""),
         ],
     )
-    payload = json.loads(_fee_breakdown_payload(charged))
+    payload = json.loads(_fee_breakdown_payload(charged, 1.0))
     assert payload[0] == {"asset": "EUR", "quantity": "0.010"}
     assert payload[1]["asset"] == "BTC"
     assert payload[1]["quantity"] == format(Decimal(str(0.00001)), "f")

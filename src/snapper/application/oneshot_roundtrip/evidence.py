@@ -28,6 +28,7 @@ from snapper.application.oneshot_roundtrip.constants import TERMINAL_VENUE_STATU
 from snapper.application.oneshot_roundtrip.constants import fresh_venue_time
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
 from snapper.application.oneshot_roundtrip.records import RoundtripRequest
+from snapper.application.portfolio.fill_booking import recorded_fee_entries
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Execution
@@ -688,7 +689,7 @@ def _fee_assets(payload: str | None) -> list[str] | None:
     if not isinstance(parsed, list):
         return None
     assets: list[str] = []
-    for item in parsed:
+    for item in recorded_fee_entries(parsed):
         if not isinstance(item, dict):
             return None
         asset = item.get("asset")

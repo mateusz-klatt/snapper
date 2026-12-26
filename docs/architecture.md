@@ -2034,6 +2034,20 @@ sleeps 500 ms for ZMQ XPUB/XSUB slow-joiner stabilization before
 recovery to avoid losing terminal events triggered by stranded-cancel
 re-emits.
 
+**Cash fills out of order:** a Kraken Spot cash sale never opens a short, so
+Snapper drops the part that exceeds the recorded inventory. The position then
+depends on the order of the fills, and a lost private stream can deliver them in
+another order than Kraken executed them. Each shard therefore keeps its newest 64
+cash fills. A fill older than a booked one is put at its place by venue time, and
+the quantity, entry price and result are computed again. A native execution has an
+exact time. A corrective fill, or one that absorbed a missed execution, has only a
+range: from the creation of its order, which the UUID7 order id holds, to the time
+Snapper recorded it, with five seconds of margin for the clocks. The shard is held
+when a purchase and a sale have the same time or overlapping ranges, when
+overlapping sales together exceed the inventory, or when a fill may be older than
+the kept ones. The checkpoint doesn't store the fills. A restart reads them from
+the venue events. The P&L timeline has its own fold and doesn't apply this rule.
+
 **Position cycles:** the `position_cycles` table represents one
 flat→non-flat→flat lifetime per shard via the standard
 `TemporalMixin` SCD2 envelope. A partial unique

@@ -11,6 +11,7 @@ PnlTimeline surfaces.
 import json
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -171,7 +172,7 @@ def _make_fill(
         fee=0.0,
         fee_asset="EUR",
         status=FillStatusEnum.FILLED,
-        executed_at=_T0,
+        executed_at=_T0 if side == "buy" else _T0 + timedelta(minutes=1),
         wallet_public_id=_WALLET_ID,
     )
 

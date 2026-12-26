@@ -817,6 +817,8 @@ async def test_command_derived_fill_witness_and_dedup_and_lagging_projection(
         leveraged order is admitted.
     """
     buy_cmd_id = str(uuid7())
+    sell_time = datetime.now(UTC)
+    buy_time = sell_time - timedelta(seconds=1)
     await add_rows(
         harness.repository,
         _trade_command(
@@ -834,6 +836,7 @@ async def test_command_derived_fill_witness_and_dedup_and_lagging_projection(
             fill_size=0.1,
             exec_id="exec-cd-1",
             command_public_id=buy_cmd_id,
+            venue_timestamp=buy_time,
         ),
         _fill_event(
             harness.wallet_id,
@@ -842,9 +845,14 @@ async def test_command_derived_fill_witness_and_dedup_and_lagging_projection(
             fill_size=0.1,
             exec_id="exec-cd-1",
             command_public_id=buy_cmd_id,
+            venue_timestamp=buy_time,
         ),
-        _fill_event(harness.wallet_id, "idless-sell", side="sell", fill_size=0.1),
-        _fill_event(harness.wallet_id, "idless-sell", side="sell", fill_size=0.1),
+        _fill_event(
+            harness.wallet_id, "idless-sell", side="sell", fill_size=0.1, venue_timestamp=sell_time
+        ),
+        _fill_event(
+            harness.wallet_id, "idless-sell", side="sell", fill_size=0.1, venue_timestamp=sell_time
+        ),
     )
     async with harness.repository.session() as session:
         first_id = int(

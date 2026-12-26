@@ -37,12 +37,16 @@ from snapper.application.oneshot_roundtrip.records import CommandIdentity
 from snapper.application.oneshot_roundtrip.records import RoundtripStoreError
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.portfolio.average_cost import weighted_average_price
+from snapper.application.portfolio.cash_fill_log import CashFillLog
+from snapper.application.portfolio.cash_fill_log import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import place_cash_fill
 from snapper.application.portfolio.fill_booking import FillBookingInput
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -450,6 +454,7 @@ class TradingEngineService:
         self.risk = risk or RiskEvaluator(RiskConfigModel())
         self.position_qty = 0.0
         self.pool_spot_financing: SpotPoolFinancing | None = None
+        self.cash_fill_log = CashFillLog()
         self.peak_equity = self.cfg.initial_cash
         self.entry_price: float | None = None
         self.instrument_specs = instrument_specs or {}
@@ -716,6 +721,7 @@ class TradingEngineService:
         contract_size: Decimal | None = None,
         spot_financing: SpotFillFinancing | None = None,
         leverage: int | None = None,
+        venue_payload: str | None = None,
     ) -> bool:
         """Apply a confirmed execution fill to engine state.
 
@@ -731,6 +737,8 @@ class TradingEngineService:
                 the coordinator (``"spot"``, ``"margin"``, or ``"unknown"``).
             leverage: Direct in-memory order margin leverage when ``spot_financing``
                 is omitted.
+            venue_payload: Payload of the durable fill event, which tells whether
+                the fill's time covers its whole quantity.
 
         Returns:
             True if fill was applied, False if duplicate.
@@ -769,7 +777,6 @@ class TradingEngineService:
             fee_asset=fill.fee_asset,
         )
         booking = resolve_fill_booking(fill_input)
-        raw_delta = booking.signed_quantity
         start_qty, start_financing = spot_pool_before_fill(
             self.exchange, self.position_qty, self.pool_spot_financing, spot_financing
         )
@@ -780,6 +787,22 @@ class TradingEngineService:
             None if reset_dust else start_financing,
             spot_financing,
         )
+        placed = place_cash_fill(
+            self.cash_fill_log,
+            0.0 if reset_dust else self.position_qty,
+            None if reset_dust else self.entry_price,
+            CashFillTerms(
+                self.exchange,
+                spot_financing,
+                booking.signed_quantity,
+                fill.last_price,
+                fill_window(
+                    fill.client_order_id, (fill.trade_id,), venue_payload, fill.executed_at
+                ),
+                fill.client_order_id,
+            ),
+        )
+        raw_delta = booking.signed_quantity if placed.position is None else 0.0
         position_delta = resolve_effective_signed_quantity(
             self.exchange,
             0.0 if reset_dust else self.position_qty,
@@ -804,7 +827,13 @@ class TradingEngineService:
             position_delta,
             fill.last_price,
         )
-        portfolio_booking = replace(booking, signed_quantity=portfolio_delta)
+        if placed.position is not None:
+            new_qty, new_entry = placed.position.quantity, placed.position.entry_price
+        portfolio_booking = replace(
+            booking,
+            signed_quantity=portfolio_delta,
+            realized_fee=booking.realized_fee - placed.realized_pnl,
+        )
         if not (
             isfinite(position_delta)
             and isfinite(new_qty)
@@ -834,6 +863,11 @@ class TradingEngineService:
         )
         self.position_qty = new_qty
         self.entry_price = new_entry
+        if placed.position is not None:
+            held = self.portfolio.positions[self.instrument]
+            held.quantity = new_qty
+            held.average_price = new_entry or 0.0
+        self.cash_fill_log = placed.log
         self.pool_spot_financing = next_spot_pool_financing(
             self.exchange,
             self.position_qty,
