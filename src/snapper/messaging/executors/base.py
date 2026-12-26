@@ -13291,10 +13291,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution, durable_holder, record_only=record_only
         ):
             assert durable_holder is not None
+            anchor = (
+                durable_holder.last_recorded_cum_qty
+                if record_only
+                else durable_holder.last_seen_cum_qty
+            )
             logger.warning(
                 f"[{exchange_name}] Holding cumulative-jump execution {execution.exec_id} "
                 f"for {client_order_id} (cum_qty={execution.cum_qty}, "
-                f"last_qty={execution.last_qty}, committed={durable_holder.last_seen_cum_qty}, "
+                f"last_qty={execution.last_qty}, anchor={anchor}, record_only={record_only}, "
                 f"oneshot={durable_holder.oneshot}) until native order-fill recovery replays "
                 "the missing prefix"
             )
@@ -13335,21 +13340,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> bool:
         """Return True when a cumulative stream jump must wait for native per-fill recovery."""
         if (
-            record_only
-            or holder is None
+            holder is None
             or holder.oneshot is False
             or not self._native_order_fill_source_is_implemented()
         ):
             return False
-        if (
-            execution.cum_qty is None
-            or execution.last_qty is None
-            or (execution.exec_id is not None and execution.exec_id.startswith("recon-"))
+        if execution.cum_qty is None or (
+            execution.exec_id is not None and execution.exec_id.startswith("recon-")
         ):
             return False
-        cum_gap = _fill_delta(execution.cum_qty, holder.last_seen_cum_qty, True)
-        tolerance = max(1e-12, abs(execution.last_qty) * 1e-6)
-        return cum_gap - execution.last_qty > tolerance
+        anchor_cum = holder.last_recorded_cum_qty if record_only else holder.last_seen_cum_qty
+        expected_last = 0.0 if execution.last_qty is None else execution.last_qty
+        cum_gap = _fill_delta(execution.cum_qty, anchor_cum, True)
+        tolerance = max(1e-12, abs(expected_last) * 1e-6)
+        return cum_gap - expected_last > tolerance
 
     async def _recovered_oneshot(
         self, client_order_id: str, exchange: OrderExchange

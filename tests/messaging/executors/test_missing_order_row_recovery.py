@@ -2011,3 +2011,100 @@ async def _assert_between_fills_and_preclosed_lock_cases(
         "deferred"
     )
     assert ex._publish_execution.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_native_cum_jump_holds_advancing_status_and_jumping_record_only_frames() -> None:
+    """Advancing last_qty=None status frames and jumping record_only fills defer safely.
+
+    Given: A journaled Kraken Spot order receiving (1) an advancing non-trade CLOSED
+        status frame with last_qty=None and cum_qty=1.0 (plus a zero-delta echo once
+        cum_qty==anchor), and (2) an order with an unpublished fill T0 (0.1) in
+        unpublished_fills receiving a consecutive T1 (cum=0.4, last=0.3) vs a jumping
+        T2 (cum=1.0, last=0.6) while publication fails (record_only=True).
+    When: _process_execution and _defers_unproven_native_cum_jump run.
+    Then: Advancing last_qty=None frames and jumping record_only frames defer without
+        corrupting watermarks or durable rows, whereas zero-delta echoes and consecutive
+        record_only frames pass cleanly.
+    """
+    ex = _make_sweep_executor()
+    ex.exchange_client.supports_native_order_fills = True
+    recorded: list[dict[str, object]] = []
+    ex._record_venue_event = AsyncMock(side_effect=lambda payload: recorded.append(payload))
+    ex._publish_execution = AsyncMock(return_value=True)
+    ex.exchange_client._log_execution_to_db = AsyncMock(return_value=True)
+    ex.exchange_client._log_order_update_to_db = AsyncMock(return_value=160)
+
+    order_s = make_order(client_order_id="cid-st-jump", instrument="BTC-EUR", quantity=1.0)
+    pending_s = PendingOrderState(
+        request=order_s,
+        exchange_order_id="O-ST-JUMP",
+        db_order_id=159,
+        order_public_id="ord-st",
+        oneshot=True,
+    )
+    ex.pending_orders["cid-st-jump"] = pending_s
+    ex.client_by_exchange["O-ST-JUMP"] = "cid-st-jump"
+    advancing_status = ExecutionUpdate(
+        order_id="O-ST-JUMP",
+        exec_type="status",
+        symbol="BTC-EUR",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.CLOSED,
+        timestamp=_NOW,
+        cum_qty=1.0,
+        last_qty=None,
+        average_price=101.2,
+        exec_id="ST-1",
+        cl_ord_id="cid-st-jump",
+    )
+    await ex._process_execution(advancing_status)
+    assert pending_s.last_seen_cum_qty == pytest.approx(0.0)
+    assert recorded == []
+    ex._publish_execution.assert_not_awaited()
+
+    pending_s.last_seen_cum_qty = 1.0
+    assert (
+        ex._defers_unproven_native_cum_jump(advancing_status, pending_s, record_only=False) is False
+    )
+
+    order_r = make_order(client_order_id="cid-ro-jump", instrument="BTC-EUR", quantity=1.0)
+    pending_r = PendingOrderState(
+        request=order_r,
+        exchange_order_id="O-RO-JUMP",
+        db_order_id=161,
+        order_public_id="ord-ro",
+        oneshot=True,
+    )
+    ex.pending_orders["cid-ro-jump"] = pending_r
+    ex.client_by_exchange["O-RO-JUMP"] = "cid-ro-jump"
+    ex._publish_execution = AsyncMock(return_value=False)
+
+    t0 = ExecutionUpdate(
+        order_id="O-RO-JUMP",
+        exec_type="trade",
+        symbol="BTC-EUR",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.OPEN,
+        timestamp=_NOW,
+        cum_qty=0.1,
+        last_qty=0.1,
+        last_price=100.0,
+        exec_id="T-RO-0",
+        cl_ord_id="cid-ro-jump",
+    )
+    await ex._process_execution(t0)
+    assert pending_r.last_recorded_cum_qty == pytest.approx(0.1)
+    assert list(pending_r.unpublished_fills) == ["T-RO-0"]
+
+    t2_jump = replace(t0, exec_id="T-RO-2", cum_qty=1.0, last_qty=0.6, last_price=102.0)
+    await ex._process_execution(t2_jump)
+    assert pending_r.last_recorded_cum_qty == pytest.approx(0.1)
+    assert list(pending_r.unpublished_fills) == ["T-RO-0"]
+
+    t1_consec = replace(t0, exec_id="T-RO-1", cum_qty=0.4, last_qty=0.3, last_price=101.0)
+    await ex._process_execution(t1_consec)
+    assert pending_r.last_recorded_cum_qty == pytest.approx(0.4)
+    assert list(pending_r.unpublished_fills) == ["T-RO-0", "T-RO-1"]
