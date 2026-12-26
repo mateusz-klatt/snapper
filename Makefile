@@ -134,7 +134,7 @@ help:
 	$(info )
 	$(info Docker:)
 	$(info docker-build-dev              Build Docker image [caller UID])
-	$(info docker-build-prod             Build Docker image [UID 888])
+	$(info docker-build-prod             Build Docker image [UID 888, --pull])
 	$(info docker-migrate-dev            Run migrations + seed dev data in Docker)
 	$(info docker-migrate-prod           Run migrations + seed prod data in Docker)
 	$(info docker-push                   Push Docker image)
@@ -756,7 +756,7 @@ docker-build-dev:
 	docker image prune -f
 
 docker-build-prod:
-	docker build --build-arg UID=$(DOCKER_PROD_UID) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) .
+	docker build --pull --build-arg UID=$(DOCKER_PROD_UID) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) .
 	docker image prune -f
 
 docker-migrate-dev:
