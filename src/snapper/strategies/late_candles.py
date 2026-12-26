@@ -6,14 +6,16 @@ on-time bar appear late. On a late live bar (including bars with unrecognized
 timeframe widths or naive ``open_at`` timestamps, which fail closed):
 
 - Flat (``strength=0.0``) closing targets always pass through unchanged.
-- When the present position is known, targets that strictly reduce exposure pass
-  through unchanged, repeats of the already-held position are suppressed
-  silently without false alerts, position increases are dropped, and opposite-
-  side flips are cut to flat so the old position closes while the new entry is
-  suppressed.
+- When the present position is known and the standing target is not already
+  flat, targets that strictly reduce exposure pass through unchanged, repeats
+  of the already-held position are suppressed silently without false alerts,
+  position increases are dropped, and opposite-side flips are cut to flat so
+  the old position closes while the new entry is suppressed. Once the standing
+  target is flat, every non-flat signal is treated as a re-entry and blocked.
 - When the present position is unknown, a signal opposite the last standing
-  target is cut to flat, repeats of the exact standing target are suppressed
-  silently, and other non-flat targets are dropped.
+  target is cut to flat, a smaller same-side target passes through as a partial
+  exit, repeats of the exact standing target are suppressed silently, and other
+  non-flat targets are dropped (including when no standing target exists).
 
 Paper mode and replay/backtest candles remain completely untouched.
 """
@@ -169,9 +171,10 @@ def _decide_with_known_position(
     signal: StrategySignal,
     target: float,
     position: float,
+    standing: StrategySignal | None,
 ) -> tuple[StrategySignal | None, bool]:
     """Classify a non-flat ``signal`` against a known signed ``position``."""
-    if abs(position) <= _EPSILON:
+    if abs(position) <= _EPSILON or (standing is not None and is_flat_signal(standing)):
         return None, True
     if position * target < 0.0:
         return _flatten_flip_signal(signal), True
@@ -193,6 +196,8 @@ def _decide_with_unknown_position(
         return _flatten_flip_signal(signal), True
     if abs(previous) > _EPSILON and math.isclose(target, previous, abs_tol=_EPSILON):
         return None, False
+    if previous * target > 0.0 and abs(target) < abs(previous) - _EPSILON:
+        return signal, False
     return None, True
 
 
@@ -306,14 +311,11 @@ class LateCandleEntryGuard:
                 continue
             target = signed_signal_target(signal)
             position = context.present_positions.get(signal.instrument)
+            standing = context.standing_targets.get(signal.instrument)
             if position is not None:
-                emitted, skipped = _decide_with_known_position(signal, target, position)
+                emitted, skipped = _decide_with_known_position(signal, target, position, standing)
             else:
-                emitted, skipped = _decide_with_unknown_position(
-                    signal,
-                    target,
-                    context.standing_targets.get(signal.instrument),
-                )
+                emitted, skipped = _decide_with_unknown_position(signal, target, standing)
             if emitted is not None:
                 kept.append(emitted)
             if skipped:

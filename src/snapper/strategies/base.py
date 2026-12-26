@@ -1175,12 +1175,23 @@ class BaseStrategy(ABC):
             for leg in repriced:
                 await self._emit_signal_group([leg], is_reassertion=True)
             return
-        late, _ = self._late_candles.is_late_live_candle(
+        late, age = self._late_candles.is_late_live_candle(
             is_live_mode=self._is_live_candle_entry_mode(),
             candle=candle,
             now=arrived_at,
         )
         if late:
+            age_text = (
+                f"closed {age.total_seconds():.0f} s ago"
+                if age is not None
+                else "unverified close age"
+            )
+            instruments = ", ".join(dict.fromkeys(sig.instrument for sig in repriced))
+            logger.info(
+                f"Strategy {self.name}: suppressed non-flat re-assertion for {instruments} "
+                f"on {candle.instrument} {candle.timeframe} bar {candle.open_at.isoformat()} "
+                f"({age_text}, limit {self._late_candles.max_age.total_seconds():.0f} s)"
+            )
             return
         await self._emit_signal_group(repriced, is_reassertion=True)
 
