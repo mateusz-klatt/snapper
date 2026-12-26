@@ -7,9 +7,9 @@ from snapper.auth.domain.permissions import Permission
 SNAPPER_READ = "snapper.read"
 SNAPPER_ACCOUNT_READ = "snapper.account.read"
 SNAPPER_PROPOSE = "snapper.propose"
-"""Propose orders for the owner to confirm. No login can get it yet: it stays outside the
-ceiling below until the owner can confirm a proposal and the consent page names the scope."""
+"""Propose orders for the owner to confirm in the web app."""
 SNAPPER_TRADE = "snapper.trade"
+"""Place and cancel orders directly through MCP without web confirmation."""
 SNAPPER_REVIEW_WRITE = "snapper.review.write"
 SNAPPER_RESEARCH_WRITE = "snapper.research.write"
 OFFLINE_ACCESS = "offline_access"
@@ -31,6 +31,17 @@ VALID_OAUTH_SCOPES = frozenset(
         OFFLINE_ACCESS,
     }
 )
+
+SUPPORTED_SCOPE_ORDER: tuple[str, ...] = (
+    SNAPPER_READ,
+    SNAPPER_ACCOUNT_READ,
+    SNAPPER_PROPOSE,
+    SNAPPER_TRADE,
+    SNAPPER_REVIEW_WRITE,
+    SNAPPER_RESEARCH_WRITE,
+    OFFLINE_ACCESS,
+)
+"""Canonical order for advertising the full OAuth scope catalog."""
 
 READING_OAUTH_SCOPES = frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ})
 """A tool that needs nothing else changes nothing."""
@@ -106,6 +117,71 @@ def permissions_for_oauth_scopes(scopes: Iterable[str]) -> frozenset[Permission]
             raise ValueError(f"Unknown MCP OAuth scope: {scope}")
         permissions.update(mapped)
     return frozenset(permissions)
+
+
+def oauth_scope_ceiling(*, read_only: bool) -> frozenset[str]:
+    """Return the OAuth scope ceiling selected by ``MCP_CHATGPT_READ_ONLY``.
+
+    With ``read_only=True`` (the default), the ceiling is
+    :data:`INITIAL_OAUTH_SCOPE_CEILING`. With ``read_only=False``, the ceiling
+    opens to :data:`VALID_OAUTH_SCOPES` so explicitly opted-in clients can
+    propose, place and cancel orders (including live orders within caps), and
+    submit AI review decisions and market views.
+
+    Args:
+        read_only: Value of ``MCP_CHATGPT_READ_ONLY``.
+
+    Returns:
+        Scopes that any OAuth request, grant, or token may carry.
+    """
+    return INITIAL_OAUTH_SCOPE_CEILING if read_only else VALID_OAUTH_SCOPES
+
+
+def validate_oauth_scopes(
+    scopes: Iterable[str],
+    *,
+    scope_ceiling: frozenset[str],
+    allowed_client_scopes: Iterable[str] | None = None,
+    narrow_to_client: bool = False,
+) -> tuple[str, ...]:
+    """Validate OAuth scopes against the configured ceiling and optional client ceiling.
+
+    ``scope_ceiling`` has no default so every caller names the ceiling built by
+    :func:`oauth_scope_ceiling`. Turning ``MCP_CHATGPT_READ_ONLY`` back to
+    ``true`` immediately refuses write-scoped requests, grants, and tokens.
+
+    Args:
+        scopes: Exact case-sensitive requested scope names.
+        scope_ceiling: Ceiling from :func:`oauth_scope_ceiling`.
+        allowed_client_scopes: Optional registered client's scope ceiling.
+        narrow_to_client: When True, apply RFC 6749 §3.3 narrowing by dropping
+            otherwise-valid in-ceiling scopes outside ``allowed_client_scopes``
+            instead of raising. Used only at ``/authorize`` so read-only clients
+            asking for all advertised scopes still receive their registered ceiling.
+
+    Returns:
+        Valid scope names with first-occurrence order and no duplicates.
+
+    Raises:
+        ValueError: If a scope is unknown, outside ``scope_ceiling``,
+            resource-less, or client-disallowed when ``narrow_to_client`` is False.
+    """
+    normalized = tuple(dict.fromkeys(scopes))
+    requested = frozenset(normalized)
+    if not requested <= VALID_OAUTH_SCOPES:
+        raise ValueError("Unknown MCP OAuth scope requested")
+    if not requested <= scope_ceiling & VALID_OAUTH_SCOPES:
+        raise ValueError("MCP OAuth scopes exceed the configured scope ceiling")
+    if allowed_client_scopes is not None:
+        client_ceiling = frozenset(allowed_client_scopes)
+        if narrow_to_client:
+            normalized = tuple(scope for scope in normalized if scope in client_ceiling)
+            requested = frozenset(normalized)
+        elif not requested <= client_ceiling:
+            raise ValueError("MCP OAuth scopes exceed the registered client ceiling")
+    if not requested & INITIAL_OAUTH_RESOURCE_SCOPES:
+        raise ValueError("MCP OAuth requires a protected-resource scope")
+    return normalized
 
 
 def validate_initial_oauth_scopes(

@@ -58,7 +58,9 @@ from snapper.core.types import TERMINAL_EXECUTION_PLAN_STATUSES
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
+from snapper.data.repository import ExecutionPlanCancelClaim
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CancelClaimResult
@@ -216,6 +218,7 @@ def _build_cancel_submission(
     principal: AuthPrincipal,
     *,
     source_surface: str,
+    enforce_live_cancel_caps: bool = False,
 ) -> TradeCommandSubmission:
     """Build the caps-enforcer submission for the cancel action.
 
@@ -225,6 +228,8 @@ def _build_cancel_submission(
         source_surface: Origin transport (``"mcp"`` or ``"rest"``)
             stamped on the submission so caps audit can attribute the
             attempt distinctly.
+        enforce_live_cancel_caps: When True, enforce live submit caps and
+            halt-latch clearance at admission (used for MCP OAuth cancels).
     """
     order_type = core_order_type_from_plan_params(plan["params"])
     return TradeCommandSubmission(
@@ -239,6 +244,10 @@ def _build_cancel_submission(
         price=None,
         source_surface=source_surface,
         idempotency_key=None,
+        execution_exchange=plan["exchange"],
+        enforce_live_cancel_caps=(
+            enforce_live_cancel_caps and plan["mode"] == ExecutionModeEnum.LIVE
+        ),
     )
 
 
@@ -307,6 +316,18 @@ def _build_cancel_trade_command(
 
 
 @dataclass(frozen=True, slots=True)
+class OAuthPlanCancelRequest:
+    """Inputs for one MCP OAuth plan cancel with instrument scope and live halt/caps guards."""
+
+    plan_public_id: str
+    idempotency_key: str | None
+    principal: AuthPrincipal
+    repo: Repository
+    tracker: SequenceTracker
+    caps_enforcer: TradingCapsEnforcer
+
+
+@dataclass(frozen=True, slots=True)
 class _CancelRequest:
     """Request and provenance for cancelling a plan or re-emitting a stranded cancel."""
 
@@ -318,6 +339,7 @@ class _CancelRequest:
     caps_enforcer: TradingCapsEnforcer
     now: datetime
     source_surface: str
+    enforce_live_cancel_caps: bool = False
 
 
 def _is_live_kraken_protective_plan(plan: ExecutionPlanRow) -> bool:
@@ -399,12 +421,15 @@ async def _persist_cancel_command(
     repo: Repository,
     plan: ExecutionPlanRow,
     command: TradeCommandInsertRow,
+    *,
+    require_live_halt_clear: bool = False,
 ) -> tuple[bool, ExecutionPlanRow | None]:
     """Atomically persist ``command`` under the plan row lock when absent."""
     if isinstance(repo, SQLAlchemyRepository):
         return await repo.insert_plan_cancel_command_if_absent(
             plan_public_id=plan["public_id"],
             row=command,
+            require_live_halt_clear=require_live_halt_clear,
         )
     await repo.insert_trade_command(command, ownership=None)
     return (True, plan)
@@ -415,8 +440,9 @@ async def _enforce_scope(
     repo: Repository,
     principal: AuthPrincipal,
     plan: ExecutionPlanRow,
+    enforce_instrument_scope: bool = False,
 ) -> None:
-    """Raise :class:`PlanScopeError` when the caller cannot reach the plan's wallet."""
+    """Raise :class:`PlanScopeError` when the caller cannot reach the plan's target."""
     if has_effective_permission(
         principal.role,
         principal.permissions,
@@ -429,6 +455,15 @@ async def _enforce_scope(
     )
     if plan["wallet_public_id"] not in {row["public_id"] for row in accessible}:
         raise PlanScopeError(plan["public_id"])
+    if not enforce_instrument_scope:
+        return
+    for operator_public_id in principal.operator_public_ids:
+        covered = await repo.list_grant_covered_instrument_public_ids(
+            operator_public_id, plan["wallet_public_id"], as_of=None
+        )
+        if plan["instrument_public_id"] in covered:
+            return
+    raise PlanScopeError(plan["public_id"])
 
 
 def _check_idempotency_replay(
@@ -469,6 +504,29 @@ def _enforce_idempotency_key_consistency(
 
 class PlansCancelService:
     """Domain-level cancel facade for plan-based cancellation."""
+
+    @staticmethod
+    async def cancel_oauth_plan(request: OAuthPlanCancelRequest) -> ExecutionPlanRow:
+        """Cancel a plan for an MCP OAuth delegate with instrument scope and live guards.
+
+        Args:
+            request: Target plan, idempotency key, caller principal, and dependencies.
+
+        Returns:
+            Updated :class:`ExecutionPlanRow` after the cancel claim or replay.
+        """
+        return await PlansCancelService._cancel_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=request.plan_public_id,
+                idempotency_key=request.idempotency_key,
+                principal=request.principal,
+                repo=request.repo,
+                tracker=request.tracker,
+                caps_enforcer=request.caps_enforcer,
+            ),
+            source_surface="mcp",
+            enforce_oauth_guards=True,
+        )
 
     @staticmethod
     async def cancel_by_plan_public_id(
@@ -527,11 +585,45 @@ class PlansCancelService:
             CapsViolationError: caps rejected the emit.
             PlanCancelEmitError: child cancel command insert failed.
         """
+        return await PlansCancelService._cancel_plan(
+            OAuthPlanCancelRequest(
+                plan_public_id=plan_public_id,
+                idempotency_key=idempotency_key,
+                principal=principal,
+                repo=repo,
+                tracker=tracker,
+                caps_enforcer=caps_enforcer,
+            ),
+            source_surface=source_surface,
+            enforce_oauth_guards=False,
+        )
+
+    @staticmethod
+    async def _cancel_plan(
+        entry: OAuthPlanCancelRequest,
+        *,
+        source_surface: str,
+        enforce_oauth_guards: bool,
+    ) -> ExecutionPlanRow:
+        """Shared implementation for REST/PAT cancels and guarded MCP OAuth cancels."""
+        plan_public_id = entry.plan_public_id
+        idempotency_key = entry.idempotency_key
+        principal = entry.principal
+        repo = entry.repo
+        tracker = entry.tracker
+        caps_enforcer = entry.caps_enforcer
+        enforce_instrument_scope = enforce_oauth_guards
+        enforce_live_cancel_caps = enforce_oauth_guards
         now = datetime.now(UTC)
         plan = await repo.get_execution_plan(plan_public_id, as_of=now)
         if plan is None:
             raise PlanNotFoundError(plan_public_id)
-        await _enforce_scope(repo=repo, principal=principal, plan=plan)
+        await _enforce_scope(
+            repo=repo,
+            principal=principal,
+            plan=plan,
+            enforce_instrument_scope=enforce_instrument_scope,
+        )
         request = _CancelRequest(
             plan=plan,
             idempotency_key=idempotency_key,
@@ -541,32 +633,27 @@ class PlansCancelService:
             caps_enforcer=caps_enforcer,
             now=now,
             source_surface=source_surface,
+            enforce_live_cancel_caps=enforce_live_cancel_caps,
         )
-        if _check_idempotency_replay(plan=plan, idempotency_key=idempotency_key):
-            repaired = await PlansCancelService._reemit_missing_cancel_if_stranded(
-                request, is_replay=True
-            )
-            return repaired if repaired is not None else plan
-        _enforce_idempotency_key_consistency(plan=plan, idempotency_key=idempotency_key)
-        if plan["status"] in _TERMINAL_STATUSES:
-            raise PlanAlreadyTerminalError(plan["public_id"], plan["status"])
-        if plan["status"] == _CANCEL_REQUESTED_STATUS:
-            repaired = await PlansCancelService._reemit_missing_cancel_if_stranded(
-                request, is_replay=False
-            )
-            if repaired is not None:
-                return repaired
-            raise PlanCancelInProgressError(plan["public_id"])
-        return await PlansCancelService._execute_cancel(
-            plan=plan,
-            idempotency_key=idempotency_key,
-            principal=principal,
-            repo=repo,
-            tracker=tracker,
-            caps_enforcer=caps_enforcer,
-            now=now,
-            source_surface=source_surface,
-        )
+        try:
+            if _check_idempotency_replay(plan=plan, idempotency_key=idempotency_key):
+                repaired = await PlansCancelService._reemit_missing_cancel_if_stranded(
+                    request, is_replay=True
+                )
+                return repaired if repaired is not None else plan
+            _enforce_idempotency_key_consistency(plan=plan, idempotency_key=idempotency_key)
+            if plan["status"] in _TERMINAL_STATUSES:
+                raise PlanAlreadyTerminalError(plan["public_id"], plan["status"])
+            if plan["status"] == _CANCEL_REQUESTED_STATUS:
+                repaired = await PlansCancelService._reemit_missing_cancel_if_stranded(
+                    request, is_replay=False
+                )
+                if repaired is not None:
+                    return repaired
+                raise PlanCancelInProgressError(plan["public_id"])
+            return await PlansCancelService._execute_cancel(request)
+        except LiveHaltCancelBlockedError as exc:
+            raise CapsViolationError(exc.cap_type) from exc
 
     @staticmethod
     async def _reemit_missing_cancel_if_stranded(
@@ -603,7 +690,10 @@ class PlansCancelService:
         if await _stranded_cancel_target_ended(request.repo, plan, target[0]):
             return None
         submission = _build_cancel_submission(
-            plan, request.principal, source_surface=request.source_surface
+            plan,
+            request.principal,
+            source_surface=request.source_surface,
+            enforce_live_cancel_caps=request.enforce_live_cancel_caps,
         )
         async with request.caps_enforcer.guard(submission):
             return await PlansCancelService._emit_stranded_under_guard(request, is_replay=is_replay)
@@ -638,6 +728,7 @@ class PlansCancelService:
             caps_enforcer=request.caps_enforcer,
             now=recheck_at,
             source_surface=request.source_surface,
+            enforce_live_cancel_caps=request.enforce_live_cancel_caps,
         )
         if _is_live_kraken_protective_plan(latest):
             inserted, locked_plan = await PlansCancelService._emit_protective_cancel(
@@ -712,36 +803,31 @@ class PlansCancelService:
                 sequence_id=request.tracker.next_sequence(_CANCEL_STREAM),
                 source_surface=request.source_surface,
             )
-            return await _persist_cancel_command(request.repo, plan, cancel_cmd)
+            return await _persist_cancel_command(
+                request.repo,
+                plan,
+                cancel_cmd,
+                require_live_halt_clear=request.enforce_live_cancel_caps,
+            )
+        except LiveHaltCancelBlockedError:
+            raise
         except Exception as exc:
             raise PlanCancelEmitError(plan["public_id"], exc) from exc
 
     @staticmethod
-    async def _execute_cancel(
-        *,
-        plan: ExecutionPlanRow,
-        idempotency_key: str | None,
-        principal: AuthPrincipal,
-        repo: Repository,
-        tracker: SequenceTracker,
-        caps_enforcer: TradingCapsEnforcer,
-        now: datetime,
-        source_surface: str,
-    ) -> ExecutionPlanRow:
+    async def _execute_cancel(request: _CancelRequest) -> ExecutionPlanRow:
         """Run the SCD2 transition + (conditional) cancel command emit."""
+        plan = request.plan
+        idempotency_key = request.idempotency_key
+        principal = request.principal
+        repo = request.repo
+        tracker = request.tracker
+        caps_enforcer = request.caps_enforcer
+        now = request.now
+        source_surface = request.source_surface
+        enforce_live_cancel_caps = request.enforce_live_cancel_caps
         if _is_live_kraken_protective_plan(plan):
-            return await PlansCancelService._execute_protective_cancel(
-                _CancelRequest(
-                    plan=plan,
-                    idempotency_key=idempotency_key,
-                    principal=principal,
-                    repo=repo,
-                    tracker=tracker,
-                    caps_enforcer=caps_enforcer,
-                    now=now,
-                    source_surface=source_surface,
-                )
-            )
+            return await PlansCancelService._execute_protective_cancel(request)
         params = plan["params"]
         child_client_order_id = _json_str_param(params, "child_client_order_id")
         native_instrument = _json_str_param(params, "native_instrument")
@@ -754,17 +840,14 @@ class PlansCancelService:
             )
             try:
                 submission = _build_cancel_submission(
-                    plan, principal, source_surface=source_surface
+                    plan,
+                    principal,
+                    source_surface=source_surface,
+                    enforce_live_cancel_caps=enforce_live_cancel_caps,
                 )
                 async with caps_enforcer.guard(submission):
-                    claim = await PlansCancelService._claim_cancel_transition(
-                        repo=repo,
-                        plan_public_id=plan_public_id,
-                        bus_time=bus_time,
-                        session_id=session_id,
-                        tracker=tracker,
-                        cancel_requested_at=now,
-                        idempotency_key=idempotency_key,
+                    claim = await PlansCancelService._claim_cancel_transition_for_request(
+                        request, bus_time
                     )
                     if claim["outcome"] == "replay":
                         assert claim["plan"] is not None
@@ -782,7 +865,14 @@ class PlansCancelService:
                         source_surface=source_surface,
                     )
                     try:
-                        await _persist_cancel_command(repo, plan, cancel_cmd)
+                        await _persist_cancel_command(
+                            repo,
+                            plan,
+                            cancel_cmd,
+                            require_live_halt_clear=enforce_live_cancel_caps,
+                        )
+                    except LiveHaltCancelBlockedError:
+                        raise
                     except Exception as exc:
                         await PlansCancelService._compensate_failed_cancel(
                             repo=repo,
@@ -803,40 +893,65 @@ class PlansCancelService:
                     return replay_on_caps
                 raise
         else:
-            claim = await PlansCancelService._claim_cancel_transition(
-                repo=repo,
-                plan_public_id=plan_public_id,
-                bus_time=bus_time,
-                session_id=session_id,
-                tracker=tracker,
-                cancel_requested_at=now,
-                idempotency_key=idempotency_key,
-            )
-            if claim["outcome"] == "replay":
-                assert claim["plan"] is not None
-                return claim["plan"]
+            claimed = await PlansCancelService._claim_cancel_without_child(request, bus_time)
+            if claimed is not None:
+                return claimed
         updated = await repo.get_execution_plan(plan_public_id, as_of=bus_time)
         if updated is None:
             raise PlanPostCancelReloadError(plan_public_id)
         return updated
 
     @staticmethod
+    async def _claim_cancel_without_child(
+        request: _CancelRequest, bus_time: datetime
+    ) -> ExecutionPlanRow | None:
+        """Claim a cancel for a plan without a child order, guarding OAuth live plans."""
+        plan_public_id = request.plan["public_id"]
+
+        async def _claim() -> ExecutionPlanRow | None:
+            claim = await PlansCancelService._claim_cancel_transition_for_request(request, bus_time)
+            if claim["outcome"] == "replay":
+                assert claim["plan"] is not None
+                return claim["plan"]
+            return None
+
+        if not (
+            request.enforce_live_cancel_caps and request.plan["mode"] == ExecutionModeEnum.LIVE
+        ):
+            return await _claim()
+        try:
+            submission = _build_cancel_submission(
+                request.plan,
+                request.principal,
+                source_surface=request.source_surface,
+                enforce_live_cancel_caps=True,
+            )
+            async with request.caps_enforcer.guard(submission):
+                return await _claim()
+        except CapsViolationError:
+            replay = await PlansCancelService._reclassify_post_caps_rejection(
+                repo=request.repo,
+                plan_public_id=plan_public_id,
+                idempotency_key=request.idempotency_key,
+            )
+            if replay is not None:
+                return replay
+            raise
+
+    @staticmethod
     async def _execute_protective_cancel(request: _CancelRequest) -> ExecutionPlanRow:
         """Claim and cancel the child carried by the winning protective plan revision."""
         plan_id = request.plan["public_id"]
         submission = _build_cancel_submission(
-            request.plan, request.principal, source_surface=request.source_surface
+            request.plan,
+            request.principal,
+            source_surface=request.source_surface,
+            enforce_live_cancel_caps=request.enforce_live_cancel_caps,
         )
         try:
             async with request.caps_enforcer.guard(submission):
-                claim = await PlansCancelService._claim_cancel_transition(
-                    repo=request.repo,
-                    plan_public_id=plan_id,
-                    bus_time=dt.datetime.now(dt.UTC),
-                    session_id=request.tracker.session_id,
-                    tracker=request.tracker,
-                    cancel_requested_at=request.now,
-                    idempotency_key=request.idempotency_key,
+                claim = await PlansCancelService._claim_cancel_transition_for_request(
+                    request, dt.datetime.now(dt.UTC)
                 )
                 claimed_plan = claim["plan"]
                 assert claimed_plan is not None
@@ -879,64 +994,67 @@ class PlansCancelService:
             )
             if not exchange_order_id:
                 command["status"] = TradeCommandStatusEnum.AWAITING_TARGET
-            return await _persist_cancel_command(request.repo, plan, command)
+            return await _persist_cancel_command(
+                request.repo,
+                plan,
+                command,
+                require_live_halt_clear=request.enforce_live_cancel_caps,
+            )
+        except LiveHaltCancelBlockedError:
+            raise
         except Exception as exc:
             raise PlanCancelEmitError(plan["public_id"], exc) from exc
 
     @staticmethod
-    async def _claim_cancel_transition(
-        *,
-        repo: Repository,
-        plan_public_id: str,
-        bus_time: datetime,
-        session_id: str,
-        tracker: SequenceTracker,
-        cancel_requested_at: datetime,
-        idempotency_key: str | None,
+    async def _claim_cancel_transition_for_request(
+        request: _CancelRequest, bus_time: datetime
     ) -> CancelClaimResult:
-        """Run the CAS-style cancel claim and translate outcomes.
+        """Claim a cancel transition, fencing against the live halt latch for OAuth.
 
-        Delegates to :meth:`Repository.claim_execution_plan_cancel`
-        which holds a row-level lock for the duration of the
-        precondition check + SCD2 close-and-insert. This closes the
-        same-plan-different-key race that a blind
-        :meth:`Repository.update_execution_plan_status` (used by REST)
-        cannot prevent — caller B's transition cannot overwrite caller
-        A's just-claimed row because B's pre-condition check sees A's
-        key already persisted under the FOR UPDATE lock.
+        Delegates to :meth:`SQLAlchemyRepository.claim_execution_plan_cancel_fenced`
+        for OAuth live plans and :meth:`Repository.claim_execution_plan_cancel`
+        otherwise, holding a row-level lock for the duration of the precondition
+        check and SCD2 close-and-insert.
 
         Returns the winning claim or idempotent replay with the exact plan row.
 
-        Maps CAS outcomes to domain exceptions where appropriate:
-
-        - ``not_found`` → :class:`PlanConcurrentChangeError` (the
-          active row disappeared between :meth:`get_execution_plan`
-          and the CAS — extremely rare; retry is the right answer).
-        - ``key_mismatch`` → :class:`PlanCancelIdempotencyKeyMismatchError`.
-        - ``terminal`` → :class:`PlanAlreadyTerminalError`.
-        - ``in_progress`` → :class:`PlanCancelInProgressError`.
-
-        Cross-plan key reuse on ``(operator_public_id, cancel_idempotency_key)``
-        still surfaces as :class:`IntegrityError` from the partial-unique
-        index — caught here, classified via
-        :meth:`_reclassify_race_loser` so the caller still receives
-        :class:`PlanCancelIdempotencyKeyMismatchError` rather than a
-        raw exception.
+        Maps CAS outcomes and cross-plan unique-index races via
+        :meth:`_reclassify_race_loser` and :meth:`_dispatch_cancel_claim`.
         """
+        repo = request.repo
+        plan_public_id = request.plan["public_id"]
+        sequence_id = request.tracker.next_sequence(_CANCEL_STREAM)
         try:
-            result = await repo.claim_execution_plan_cancel(
-                public_id=plan_public_id,
-                idempotency_key=idempotency_key,
-                bus_time=bus_time,
-                session_id=session_id,
-                sequence_id=tracker.next_sequence(_CANCEL_STREAM),
-                cancel_requested_at=cancel_requested_at,
-            )
+            if (
+                request.enforce_live_cancel_caps
+                and isinstance(repo, SQLAlchemyRepository)
+                and request.plan["mode"] == ExecutionModeEnum.LIVE
+            ):
+                result = await repo.claim_execution_plan_cancel_fenced(
+                    ExecutionPlanCancelClaim(
+                        public_id=plan_public_id,
+                        idempotency_key=request.idempotency_key,
+                        bus_time=bus_time,
+                        session_id=request.tracker.session_id,
+                        sequence_id=sequence_id,
+                        cancel_requested_at=request.now,
+                        require_live_halt_clear=True,
+                    )
+                )
+            else:
+                result = await repo.claim_execution_plan_cancel(
+                    public_id=plan_public_id,
+                    idempotency_key=request.idempotency_key,
+                    bus_time=bus_time,
+                    session_id=request.tracker.session_id,
+                    sequence_id=sequence_id,
+                    cancel_requested_at=request.now,
+                )
         except IntegrityError as exc:
             replay = await PlansCancelService._reclassify_race_loser(
                 repo=repo,
                 plan_public_id=plan_public_id,
-                idempotency_key=idempotency_key,
+                idempotency_key=request.idempotency_key,
                 cause=exc,
             )
             if replay is not None:

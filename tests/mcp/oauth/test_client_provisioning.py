@@ -12,13 +12,16 @@ from snapper.data.models import OAuthClient
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.mcp.oauth.client_provisioning import OAuthClientAlreadyExistsError
 from snapper.mcp.oauth.client_provisioning import OAuthClientProvisioningError
+from snapper.mcp.oauth.client_provisioning import build_oauth_client_provisioning_request
 from snapper.mcp.oauth.client_provisioning import provision_oauth_client
+from snapper.mcp.oauth.client_provisioning import provision_oauth_client_request
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import SNAPPER_RESEARCH_WRITE
 from snapper.mcp.oauth.scopes import SNAPPER_REVIEW_WRITE
 from snapper.mcp.oauth.scopes import SNAPPER_TRADE
+from snapper.mcp.oauth.scopes import VALID_OAUTH_SCOPES
 from snapper.mcp.oauth.store import MCPOAuthStore
 
 _REDIRECT_URI = "https://chatgpt.com/connector/oauth/callback?tenant=private"
@@ -393,21 +396,65 @@ async def test_unknown_scope_and_auth_method_are_refused_before_persistence() ->
         SNAPPER_RESEARCH_WRITE,
     ),
 )
-async def test_deferred_catalog_scopes_are_refused_before_persistence(scope: str) -> None:
-    """Verify the dormant first connector cannot pre-register future authority.
+async def test_opt_in_write_scopes_can_be_provisioned_when_named(scope: str) -> None:
+    """Verify write scopes can be registered explicitly while never becoming defaults.
 
-    Given: One valid catalog scope deferred beyond the initial read-only release.
-    When: An operator attempts to include it in a new client's scope ceiling.
-    Then: Provisioning refuses before persisting any client row.
+    Given: One opt-in write scope from the closed catalog.
+    When: An operator explicitly names snapper.read and that scope during provisioning.
+    Then: The client persists with those exact scopes, while a default client stays read-only.
     """
     store = _RecordingStore()
-
-    with pytest.raises(OAuthClientProvisioningError, match="initial read-only connector"):
+    with pytest.raises(OAuthClientProvisioningError, match="MCP_CHATGPT_READ_ONLY=false"):
         await provision_oauth_client(
             store,
             client_name="Private ChatGPT",
             redirect_uris=[_REDIRECT_URI],
             allowed_scopes=[SNAPPER_READ, scope],
+        )
+    assert store.clients == []
+
+    named = await provision_oauth_client_request(
+        store,
+        build_oauth_client_provisioning_request(
+            client_name="Private ChatGPT",
+            redirect_uris=[_REDIRECT_URI],
+            allowed_scopes=[SNAPPER_READ, scope],
+            scope_ceiling=VALID_OAUTH_SCOPES,
+        ),
+    )
+    default = await provision_oauth_client_request(
+        _RecordingStore(),
+        build_oauth_client_provisioning_request(
+            client_name="Private Claude",
+            redirect_uris=[_REDIRECT_URI],
+            scope_ceiling=VALID_OAUTH_SCOPES,
+        ),
+    )
+
+    assert named.allowed_scopes == (SNAPPER_READ, scope)
+    assert scope not in default.allowed_scopes
+    assert len(store.clients) == 1
+
+
+@pytest.mark.asyncio
+async def test_provisioning_requires_snapper_read_when_naming_write_scopes() -> None:
+    """Verify explicit scope ceilings must still include snapper.read.
+
+    Given: Only a write scope without snapper.read under the full ceiling.
+    When: An operator attempts to provision a client.
+    Then: Provisioning refuses before persisting any client row.
+    """
+    store = _RecordingStore()
+
+    with pytest.raises(OAuthClientProvisioningError, match="snapper.read is required"):
+        await provision_oauth_client_request(
+            store,
+            build_oauth_client_provisioning_request(
+                client_name="Private ChatGPT",
+                redirect_uris=[_REDIRECT_URI],
+                allowed_scopes=[SNAPPER_TRADE],
+                scope_ceiling=VALID_OAUTH_SCOPES,
+            ),
         )
 
     assert store.clients == []

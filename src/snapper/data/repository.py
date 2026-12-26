@@ -5366,6 +5366,34 @@ class _ExecutionPlanStatusGuard(TypedDict, total=False):
     expected_child_client_order_id: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class ExecutionPlanCancelClaim:
+    """Validated inputs for one fenced execution-plan cancel claim."""
+
+    public_id: str
+    idempotency_key: str | None
+    bus_time: datetime
+    session_id: str
+    sequence_id: int
+    cancel_requested_at: datetime
+    require_live_halt_clear: bool = False
+
+
+async def _require_fenced_cancel_halt_clear(session: AsyncSession) -> None:
+    """Refuse a live cancel inside a write transaction if halt is latched or unreadable."""
+    from snapper.application.trade.live_halt import read_fenced_live_halt
+    from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+    from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
+    from snapper.data.live_halt_store import LiveHaltCancelBlockedError
+
+    try:
+        state = await read_fenced_live_halt(session)
+    except Exception as exc:
+        raise LiveHaltCancelBlockedError(LIVE_HALT_STATE_UNAVAILABLE) from exc
+    if state.latched:
+        raise LiveHaltCancelBlockedError(LIVE_HALT_LATCHED)
+
+
 class Repository(ABC):
     """Abstract base class defining the repository interface.
 
@@ -9819,6 +9847,7 @@ class Repository(ABC):
         *,
         plan_public_id: str,
         row: TradeCommandInsertRow,
+        require_live_halt_clear: bool = False,
     ) -> tuple[bool, ExecutionPlanRow | None]:
         """Atomically insert a cancel command under the active plan row lock.
 
@@ -9826,12 +9855,15 @@ class Repository(ABC):
         (plus the wallet execution fence for live Kraken protective plans),
         verifies the plan is still ``cancel_requested`` and that no current
         non-terminal cancel ``TradeCommand`` exists for
-        ``row["client_order_id"]``, and inserts ``row`` in the same
+        ``row["client_order_id"]``, optionally verifies the live halt latch
+        is clear under the fenced lock, and inserts ``row`` in the same
         transaction.
 
         Args:
             plan_public_id: Plan whose active row serializes cancel emission.
             row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+            require_live_halt_clear: When True on a live command, check
+                ``read_fenced_live_halt`` inside the write transaction.
 
         Returns:
             ``(inserted, plan_row)`` where ``inserted`` is True only when this
@@ -29908,6 +29940,7 @@ class SQLAlchemyRepository(Repository):
         *,
         plan_public_id: str,
         row: TradeCommandInsertRow,
+        require_live_halt_clear: bool = False,
     ) -> tuple[bool, ExecutionPlanRow | None]:
         """Atomically check and insert a cancel command under the plan row lock.
 
@@ -29916,12 +29949,15 @@ class SQLAlchemyRepository(Repository):
         for other plans, locks the current active ``execution_plans`` row
         ``FOR UPDATE``, checks that the plan is still ``cancel_requested`` and
         that no current non-terminal cancel ``TradeCommand`` exists for
-        ``row["client_order_id"]``, and inserts ``row`` in the same
+        ``row["client_order_id"]``, optionally verifies the live halt latch
+        is clear under the fenced lock, and inserts ``row`` in the same
         transaction.
 
         Args:
             plan_public_id: Plan whose active row serializes cancel emission.
             row: Cancel ``TradeCommandInsertRow`` to insert when absent.
+            require_live_halt_clear: When True on a live command, check
+                ``read_fenced_live_halt`` inside the write transaction.
 
         Returns:
             ``(inserted, plan_row)`` where ``inserted`` is True only when this
@@ -29966,6 +30002,8 @@ class SQLAlchemyRepository(Repository):
             )
             if pending is not None:
                 return (False, plan_row)
+            if require_live_halt_clear and row["mode"] == "live":
+                await _require_fenced_cancel_halt_clear(s)
             await admit_live_create(s, row)
             cmd = TradeCommand(**row)
             s.add(cmd)
@@ -40419,26 +40457,63 @@ class SQLAlchemyRepository(Repository):
         cancel_requested_at: datetime,
     ) -> CancelClaimResult:
         """Atomically claim the cancel transition under FOR UPDATE lock."""
-        wallet_id = await self._live_protective_cancel_wallet(public_id)
+        return await self.claim_execution_plan_cancel_fenced(
+            ExecutionPlanCancelClaim(
+                public_id=public_id,
+                idempotency_key=idempotency_key,
+                bus_time=bus_time,
+                session_id=session_id,
+                sequence_id=sequence_id,
+                cancel_requested_at=cancel_requested_at,
+            )
+        )
+
+    @staticmethod
+    def _classify_cancel_claim_precondition(
+        existing: ExecutionPlan, idempotency_key: str | None
+    ) -> CancelClaimResult | None:
+        """Return an immediate non-claim outcome when the locked row forbids claiming."""
+        existing_key = existing.cancel_idempotency_key
+        existing_dict = SQLAlchemyRepository._plan_row_to_dict(existing)
+        if (
+            idempotency_key is not None
+            and existing_key is not None
+            and existing_key == idempotency_key
+        ):
+            return CancelClaimResult(outcome="replay", plan=existing_dict)
+        if existing_key is not None and existing_key != idempotency_key:
+            return CancelClaimResult(outcome="key_mismatch", plan=existing_dict)
+        if existing.status in SQLAlchemyRepository._CANCEL_TERMINAL_STATUSES:
+            return CancelClaimResult(outcome="terminal", plan=existing_dict)
+        if existing.status == "cancel_requested":
+            return CancelClaimResult(outcome="in_progress", plan=existing_dict)
+        return None
+
+    async def claim_execution_plan_cancel_fenced(
+        self,
+        claim: ExecutionPlanCancelClaim,
+    ) -> CancelClaimResult:
+        """Atomically claim a cancel, optionally fencing against the live halt latch."""
+        wallet_id = await self._live_protective_cancel_wallet(claim.public_id)
         writer = self.live_wallet_writer(wallet_id) if wallet_id is not None else self.session()
+        bus_time = claim.bus_time
         async with writer as s:
-            existing, replacement = await self._lock_cancel_plan(s, public_id, wallet_id, bus_time)
+            if claim.require_live_halt_clear and wallet_id is None:
+                await self._begin_execution_insert_transaction(s)
+            existing, replacement = await self._lock_cancel_plan(
+                s, claim.public_id, wallet_id, bus_time
+            )
             if existing is None:
                 return CancelClaimResult(outcome="not_found", plan=None)
-            existing_key = existing.cancel_idempotency_key
-            existing_dict = self._plan_row_to_dict(existing)
-            if (
-                idempotency_key is not None
-                and existing_key is not None
-                and existing_key == idempotency_key
-            ):
-                return CancelClaimResult(outcome="replay", plan=existing_dict)
-            if existing_key is not None and existing_key != idempotency_key:
-                return CancelClaimResult(outcome="key_mismatch", plan=existing_dict)
-            if existing.status in self._CANCEL_TERMINAL_STATUSES:
-                return CancelClaimResult(outcome="terminal", plan=existing_dict)
-            if existing.status == "cancel_requested":
-                return CancelClaimResult(outcome="in_progress", plan=existing_dict)
+            precondition = self._classify_cancel_claim_precondition(existing, claim.idempotency_key)
+            if precondition is not None:
+                return precondition
+            claimed_params = existing.params
+            if claim.require_live_halt_clear and existing.mode == "live":
+                from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
+
+                await _require_fenced_cancel_halt_clear(s)
+                claimed_params = {**(existing.params or {}), OAUTH_LIVE_HALT_FENCE_PARAM: True}
             protective_child_unsent = False
             if wallet_id is not None:
                 bus_time = max(bus_time, datetime.now(UTC), existing.timestamp)
@@ -40469,19 +40544,19 @@ class SQLAlchemyRepository(Repository):
                 side=existing.side,
                 parent_plan_public_id=existing.parent_plan_public_id,
                 position_cycle_public_id=existing.position_cycle_public_id,
-                params=existing.params,
+                params=claimed_params,
                 status="cancelled" if protective_child_unsent else "cancel_requested",
                 created_at=existing.created_at,
                 started_at=existing.started_at,
                 completed_at=bus_time if protective_child_unsent else existing.completed_at,
                 expires_at=existing.expires_at,
-                cancel_requested_at=cancel_requested_at,
+                cancel_requested_at=claim.cancel_requested_at,
                 last_evaluated_at=existing.last_evaluated_at,
                 last_error=existing.last_error,
                 idempotency_key=existing.idempotency_key,
-                cancel_idempotency_key=idempotency_key,
-                session_id=session_id,
-                sequence_id=sequence_id,
+                cancel_idempotency_key=claim.idempotency_key,
+                session_id=claim.session_id,
+                sequence_id=claim.sequence_id,
                 timestamp=bus_time,
             )
             s.add(new_plan)

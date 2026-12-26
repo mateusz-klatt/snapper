@@ -7,6 +7,8 @@ from datetime import UTC
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
+from urllib.parse import parse_qs
+from urllib.parse import urlsplit
 from uuid import uuid7
 
 import pytest
@@ -280,19 +282,27 @@ async def test_account_scope_opens_the_account_tools_and_nothing_to_write(
         assert "insufficient_scope" in _challenge(order)
 
 
-def test_client_without_the_account_scope_cannot_ask_for_it(wire_case: HttpCase) -> None:
-    """The existing connectors stay without account data.
+def test_client_without_the_account_scope_narrows_to_its_ceiling(wire_case: HttpCase) -> None:
+    """Existing read-only connectors narrow under RFC 6749 §3.3 and stay without account data.
 
     Given: A client that was registered with the default scopes.
-    When: It asks for the account scope, and calls an account tool with its normal token.
-    Then: The first ends as ``invalid_scope``, and the second is refused.
+    When: It asks for the account scope at authorize, and calls an account tool with its token.
+    Then: Authorize proceeds to consent with only the client's registered read scopes, and the
+        account tool call is refused with ``insufficient_scope``.
     """
     response = wire_case.client.get(
         "/api/mcp/authorize", params=_authorize_params(scope=" ".join(_ACCOUNT_SCOPES))
     )
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("/oauth/authorize#request=")
+    raw_request = parse_qs(urlsplit(response.headers["location"]).fragment)["request"][0]
+    consent = wire_case.client.get(
+        "/api/mcp-oauth/consent", headers={"X-MCP-OAuth-Request": raw_request}
+    )
+    assert consent.status_code == 200
+    assert consent.json()["payload"]["scopes"] == ["snapper.read", "offline_access"]
     refused = _call_tool(wire_case, "list_venue_account_states", {}, _access_token(wire_case))
 
-    assert "error=invalid_scope" in response.headers["location"]
     assert refused["isError"] is True
     assert "insufficient_scope" in _challenge(refused)
 

@@ -6,6 +6,7 @@ from dataclasses import field
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
+from snapper.mcp.oauth.scopes import INITIAL_OAUTH_SCOPE_CEILING
 
 
 class MCPOAuthError(ValueError):
@@ -18,7 +19,11 @@ class OAuthRefreshReuseDetectedError(MCPOAuthError):
 
 @dataclass(frozen=True, slots=True)
 class MCPOAuthServiceConfig:
-    """Exact issuer/resource identities and positive protocol artifact lifetimes."""
+    """Exact issuer/resource identities, positive lifetimes, and scope ceiling.
+
+    ``scope_ceiling`` defaults to :data:`INITIAL_OAUTH_SCOPE_CEILING` so omitted
+    configuration fails closed to read-only.
+    """
 
     issuer: str
     resource: str
@@ -26,6 +31,7 @@ class MCPOAuthServiceConfig:
     code_ttl_seconds: int = 120
     request_ttl_seconds: int = 300
     refresh_token_ttl_days: int = 90
+    scope_ceiling: frozenset[str] = INITIAL_OAUTH_SCOPE_CEILING
 
     def __post_init__(self) -> None:
         """Reject unusable identities and nonpositive lifetimes at construction."""

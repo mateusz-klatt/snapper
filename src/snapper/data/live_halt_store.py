@@ -97,6 +97,18 @@ class LiveHaltEvidenceError(RuntimeError):
     """Durable evidence needed by the latch is missing or ambiguous."""
 
 
+OAUTH_LIVE_HALT_FENCE_PARAM: Final[str] = "oauth_live_halt_fence"
+
+
+class LiveHaltCancelBlockedError(RuntimeError):
+    """Raised inside a fenced write transaction when a live halt blocks a cancel."""
+
+    def __init__(self, cap_type: str) -> None:
+        """Store the live-halt risk code carried into ``CapsViolationError``."""
+        super().__init__(cap_type)
+        self.cap_type = cap_type
+
+
 class PositionBehindFillsError(LiveHaltEvidenceError):
     """The live position projection has not yet consumed all durable fills."""
 

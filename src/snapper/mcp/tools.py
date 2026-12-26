@@ -65,6 +65,7 @@ from snapper.application.ai_review.service import ERROR_NOT_AUTHORIZED
 from snapper.application.ai_review.service import ERROR_REVIEW_NOT_FOUND
 from snapper.application.ai_review.service import get_ai_review_service
 from snapper.application.engine.service import compute_shard_key
+from snapper.application.plans.cancel_service import OAuthPlanCancelRequest
 from snapper.application.plans.cancel_service import PlanAlreadyTerminalError
 from snapper.application.plans.cancel_service import PlanCancelEmitError
 from snapper.application.plans.cancel_service import PlanCancelIdempotencyKeyMismatchError
@@ -96,6 +97,7 @@ from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.domain.permissions import is_ai_review_decision_capable
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.auth.scope_grant_service import get_scope_grant_service
 from snapper.core.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
@@ -130,6 +132,7 @@ from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.infrastructure.symbols.functions import is_tradeable
 from snapper.mcp._tool_arguments import install_argument_reading
 from snapper.mcp.auth import ensure_operator_in_claims
+from snapper.mcp.auth import validate_user_instrument_scope
 from snapper.mcp.auth import validate_user_wallet_scope
 from snapper.mcp.error_envelope import to_call_tool_result
 from snapper.mcp.history_tools import register_history_tools
@@ -986,6 +989,10 @@ async def _check_manual_order(
         or order.instrument_public_id != resolved_instrument_public_id
     ):
         return _manual_order_instrument_identity_result(order, resolved_instrument_public_id)
+    if isinstance(claims, MCPOAuthAccessTokenClaims):
+        await validate_user_instrument_scope(
+            claims, wallet_public_id, resolved_instrument_public_id, repo, as_of=created_at
+        )
     if not is_tradeable(order.instrument, order.exchange):
         return _manual_order_market_data_only_result(order)
     refusal = await manual_order_execution_refusal(
@@ -2094,14 +2101,26 @@ async def _cancel_order_tool(
         )
     tracker = tracker_getter() or SequenceTracker()
     try:
-        updated = await PlansCancelService.cancel_by_plan_public_id(
-            plan_public_id=plan_public_id,
-            idempotency_key=idempotency_key,
-            principal=_build_cancel_principal(access.claims),
-            repo=access.repo,
-            tracker=tracker,
-            caps_enforcer=enforcer,
-        )
+        if isinstance(access.claims, MCPOAuthAccessTokenClaims):
+            updated = await PlansCancelService.cancel_oauth_plan(
+                OAuthPlanCancelRequest(
+                    plan_public_id=plan_public_id,
+                    idempotency_key=idempotency_key,
+                    principal=_build_cancel_principal(access.claims),
+                    repo=access.repo,
+                    tracker=tracker,
+                    caps_enforcer=enforcer,
+                )
+            )
+        else:
+            updated = await PlansCancelService.cancel_by_plan_public_id(
+                plan_public_id=plan_public_id,
+                idempotency_key=idempotency_key,
+                principal=_build_cancel_principal(access.claims),
+                repo=access.repo,
+                tracker=tracker,
+                caps_enforcer=enforcer,
+            )
     except (
         PlanAlreadyTerminalError,
         PlanCancelEmitError,
@@ -2725,7 +2744,14 @@ def register_mcp_tools(
             exchange=exchange,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     @_anticipated
     async def submit_manual_order(
         exchange: str,
@@ -2891,7 +2917,14 @@ def register_mcp_tools(
         )
         return sanitized
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     @_anticipated
     async def submit_ai_review_decision(
         review_id: str,
@@ -2943,7 +2976,14 @@ def register_mcp_tools(
             rationale=rationale,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=False,
+            idempotent_hint=False,
+            open_world_hint=False,
+        )
+    )
     @_anticipated
     async def submit_market_view(
         research_round_public_id: str,
@@ -3215,7 +3255,14 @@ def register_mcp_tools(
             review_public_id=review_public_id,
         )
 
-    @mcp_server.tool()
+    @mcp_server.tool(
+        annotations=ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=True,
+            idempotent_hint=True,
+            open_world_hint=True,
+        )
+    )
     @_anticipated
     async def cancel_order(
         plan_public_id: str,

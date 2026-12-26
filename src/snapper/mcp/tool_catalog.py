@@ -8,6 +8,7 @@ from mcp.types import Tool as MCPTool
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.permissions import is_ai_review_decision_capable
+from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
 
 type ToolVisibilityPredicate = Callable[[TokenClaims], bool]
@@ -41,8 +42,9 @@ def _is_history_visible(claims: TokenClaims, permission: Permission) -> bool:
         claims.permissions,
         claims.permission_scope_version,
     )
+    is_owner_oauth = isinstance(claims, MCPOAuthAccessTokenClaims)
     is_agent = Permission.SUBMIT_MARKET_VIEW in granted or _is_ai_review_decision_visible(claims)
-    return permission in granted and not is_agent
+    return permission in granted and (is_owner_oauth or not is_agent)
 
 
 MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {

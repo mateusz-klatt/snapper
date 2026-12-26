@@ -3270,8 +3270,15 @@ These routes publish the private ChatGPT connector's OAuth 2.1 flow. They are
 the flag on, the challenge identifies the protected-resource metadata, and MCP
 accepts audience-bound OAuth access tokens after verifying the current grant,
 delegate and permissions. OAuth tool discovery and calls require both the
-tool's scopes and the corresponding Snapper permissions. The private connector
-receives read-only tools. Existing delegate PATs still use their normal
+tool's scopes and the corresponding Snapper permissions. Default clients remain
+read-only (`snapper.read`, `offline_access`), and `MCP_CHATGPT_READ_ONLY`
+defaults to `true`. With `MCP_CHATGPT_READ_ONLY=false`, an operator can
+explicitly provision or widen a client (such as the owner's ChatGPT connector)
+with opt-in scopes from the full 7-scope catalog (`snapper.account.read`,
+`snapper.propose`, `snapper.trade`, `snapper.review.write`,
+`snapper.research.write`). Flipping `MCP_CHATGPT_READ_ONLY` back to `true`
+immediately refuses write-scoped requests, grants, and tokens. Existing
+delegate PATs still use their normal
 authentication path. If the database `ai_integration_enabled` flag is off,
 metadata stays stable, authorization, consent and token issuance are refused,
 and revocation keeps working.
@@ -3285,10 +3292,17 @@ and `/api/mcp/.well-known/openid-configuration`. Setting
 
 - `GET /.well-known/oauth-protected-resource/api/mcp` and
   `GET /api/mcp/.well-known/oauth-protected-resource` return the same RFC 9728
-  document: the exact resource, its authorization server, and the scopes
-  `snapper.read` and `offline_access`. The optional scope
-  `snapper.account.read` is accepted but not listed, because assistants often
-  ask for every listed scope, and a client without it would be refused.
+  document: the exact resource, its authorization server, and
+  `scopes_supported`. While `MCP_CHATGPT_READ_ONLY=true` (default), discovery
+  lists only `snapper.read` and `offline_access`. With
+  `MCP_CHATGPT_READ_ONLY=false`, discovery lists all 7 supported scopes
+  (`snapper.read`, `snapper.account.read`, `snapper.propose`, `snapper.trade`,
+  `snapper.review.write`, `snapper.research.write`, `offline_access`).
+  `/authorize` narrows valid in-ceiling requested scopes to the client's
+  registered `allowed_scopes` (RFC 6749 §3.3), so existing read-only clients
+  keep only their registered grant while token exchange, refresh and
+  verification stay strictly bounded by `scope_ceiling`, `allowed_scopes`, and
+  `grant.scopes`.
 - `GET /.well-known/oauth-authorization-server/api/mcp` and
   `GET /api/mcp/.well-known/oauth-authorization-server` return the same RFC 8414
   document: authorize, token and revocation endpoints, `S256` only,
@@ -3301,7 +3315,8 @@ Validates the client and its exact registered redirect URI first. An unknown
 client or an unregistered callback is answered directly with 400 and no
 redirect. Otherwise every refusal returns to the registered callback with
 `error`, `state` and `iss`: `unsupported_response_type`, `invalid_scope` for an
-omitted, empty, offline-only or widened scope (scope is never defaulted),
+omitted, empty, unknown, out-of-ceiling, or offline-only scope (or when narrowing
+to the client's `allowed_scopes` drops `snapper.read`; scope is never defaulted),
 `invalid_request` for anything but S256 PKCE, `invalid_target` for a resource
 that is not exact, and `temporarily_unavailable` while the integration is
 disabled. A valid request is stored as a short-lived pending request and the

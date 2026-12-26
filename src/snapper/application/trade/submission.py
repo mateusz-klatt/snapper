@@ -68,6 +68,13 @@ class TradeCommandSubmission:
     """Resolved execution venue supplied by all order producers."""
     round_to_lot: bool = False
     """Manual and plan producers delegate live lot sizing to admission."""
+    enforce_live_cancel_caps: bool = False
+    """When True on a live cancel, require active live submit caps and a clear halt latch.
+
+    Set for MCP OAuth cancellations so an uncapped or halted OAuth delegate cannot
+    cancel live plans (including protective plans), while leaving the dedicated
+    emergency/REST cancellation path intact.
+    """
     leverage: int | None = None
     """Margin leverage of the order, or ``None`` for a cash or futures order."""
     reduce_only: bool = False

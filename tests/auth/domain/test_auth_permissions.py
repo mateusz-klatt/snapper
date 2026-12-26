@@ -2253,7 +2253,9 @@ class TestCapabilityPermissionSets:
         version_two = [p.value for p in self._v2_role_permissions(UserRole.AI_DELEGATE)]
 
         assert {
-            UserRole.AI_DELEGATE: frozenset({account, Permission.PROPOSE_ORDERS})
+            UserRole.AI_DELEGATE: frozenset(
+                {account, Permission.PROPOSE_ORDERS, Permission.SUBMIT_MARKET_VIEW}
+            )
         } == OAUTH_ONLY_PERMISSIONS
         assert account not in get_effective_permissions(UserRole.AI_DELEGATE)
         assert account not in get_effective_permissions(UserRole.AI_DELEGATE, version_two, 2)
