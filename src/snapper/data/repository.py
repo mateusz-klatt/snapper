@@ -238,6 +238,8 @@ from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.command_material import TradeCommandMaterialUnavailableError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.market_snapshot_freshness import MAX_REFRESH_TARGETS
 from snapper.core.paired_execution import compute_paired_group_key
@@ -298,6 +300,9 @@ from snapper.data.instrument_spec_observation_spans import record_instrument_spe
 from snapper.data.instrument_spec_observation_spans import (
     record_instrument_spec_observation_span_sync,
 )
+from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
+from snapper.data.live_halt_store import LiveHaltCancelBlockedError
+from snapper.data.live_halt_store import read_fenced_live_halt
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
 from snapper.data.models import AiDelegate
@@ -5381,11 +5386,6 @@ class ExecutionPlanCancelClaim:
 
 async def _require_fenced_cancel_halt_clear(session: AsyncSession) -> None:
     """Refuse a live cancel inside a write transaction if halt is latched or unreadable."""
-    from snapper.application.trade.live_halt import read_fenced_live_halt
-    from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
-    from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
-    from snapper.data.live_halt_store import LiveHaltCancelBlockedError
-
     try:
         state = await read_fenced_live_halt(session)
     except Exception as exc:
@@ -40510,8 +40510,6 @@ class SQLAlchemyRepository(Repository):
                 return precondition
             claimed_params = existing.params
             if claim.require_live_halt_clear and existing.mode == "live":
-                from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
-
                 await _require_fenced_cancel_halt_clear(s)
                 claimed_params = {**(existing.params or {}), OAUTH_LIVE_HALT_FENCE_PARAM: True}
             protective_child_unsent = False

@@ -24,6 +24,7 @@ from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
+from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
@@ -31,6 +32,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_order_risk import LIVE_CAPS_ROW_REQUIRED
 from snapper.core.types import AssetTypeEnum
 from snapper.core.types import ExchangeEnum
+from snapper.data import repository as repository_mod
 from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
 from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.models import ExecutionPlan
@@ -720,9 +722,6 @@ async def _seed_coverage_live_wallet_and_plans(
     now: datetime,
 ) -> tuple[str, str, str, tuple[str, str, str, str]]:
     """Seed BTC/ETH symbols, live wallet, BTC grant, and four child-less live plans."""
-    from snapper.auth.schemas.principal import AuthPrincipal
-    from snapper.data.repository import SQLAlchemyRepository
-
     assert isinstance(repo, SQLAlchemyRepository)
     assert isinstance(owner, AuthPrincipal)
     sid = str(uuid7())
@@ -1448,11 +1447,9 @@ async def test_unreadable_fenced_halt_and_mcp_wire_halt_and_out_of_instrument_ca
         row: TradeCommandInsertRow,
         require_live_halt_clear: bool = False,
     ) -> tuple[bool, ExecutionPlanRow | None]:
-        from snapper.application.trade import live_halt as live_halt_mod
-
         with monkeypatch.context() as inner:
             inner.setattr(
-                live_halt_mod,
+                repository_mod,
                 "read_fenced_live_halt",
                 AsyncMock(side_effect=RuntimeError("fenced halt db down")),
             )
