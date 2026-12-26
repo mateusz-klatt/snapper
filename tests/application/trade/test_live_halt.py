@@ -1,6 +1,9 @@
 """Exercise the durable stop, the owner reset and their REST surface."""
 
 import json
+import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC
@@ -20,7 +23,6 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from snapper.application.trade import live_halt
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltLatchResult
 from snapper.application.trade.live_halt import LiveHaltRequestError
@@ -29,7 +31,6 @@ from snapper.application.trade.live_halt import LiveHaltStateError
 from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import iso_time
 from snapper.application.trade.live_halt import latch_live_halt
-from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt import reset_live_halt
@@ -39,6 +40,8 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_halt_risk import LiveHaltActorKind
+from snapper.data import live_halt_store
+from snapper.data.live_halt_store import read_fenced_live_halt
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
@@ -217,7 +220,7 @@ async def test_ambiguous_or_invalid_rows_are_unreadable(monkeypatch: pytest.Monk
     invalid = LiveHaltLatch(state="invalid")
     incomplete = LiveHaltLatch(state="latched", latched_at=datetime.now(UTC))
     read = AsyncMock(side_effect=[[invalid, invalid], [invalid], [incomplete]])
-    monkeypatch.setattr(live_halt, "open_latch_versions", read)
+    monkeypatch.setattr(live_halt_store, "open_latch_versions", read)
     async with AsyncSession() as session:
         for message in ("found 2", "Unknown live halt", "episode identity"):
             with pytest.raises(LiveHaltStateError, match=message):
@@ -257,7 +260,7 @@ async def test_postgres_claims_and_stops_exclude_each_other(
     session = AsyncMock(spec=AsyncSession, info={"scd2_write_reserved": True})
     session.get_bind = MagicMock()
     session.get_bind.return_value.dialect.name = "postgresql"
-    monkeypatch.setattr(live_halt, "read_live_halt", AsyncMock())
+    monkeypatch.setattr(live_halt_store, "read_live_halt", AsyncMock())
     await reserve_live_halt_write(session)
     await read_fenced_live_halt(session)
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
@@ -265,6 +268,32 @@ async def test_postgres_claims_and_stops_exclude_each_other(
         "SELECT pg_advisory_xact_lock(hashtext('snapper.live_halt'))",
         "SELECT pg_advisory_xact_lock_shared(hashtext('snapper.live_halt'))",
     ]
+
+
+@pytest.mark.parametrize(
+    "import_order",
+    [
+        "import snapper.data.repository, snapper.application.trade.live_halt",
+        "import snapper.application.trade.live_halt, snapper.data.repository",
+    ],
+)
+def test_repository_and_live_halt_import_orders_are_cycle_free(import_order: str) -> None:
+    """Allow importing ``repository`` and ``live_halt`` in either order without cycles.
+
+    Given: Top-level imports in both ``snapper.data.repository`` and
+        ``snapper.application.trade.live_halt``.
+    When: A fresh Python interpreter imports the two modules in either order.
+    Then: Both import sequences complete cleanly with exit status 0.
+    """
+    src_root = str(Path(__file__).resolve().parents[3] / "src")
+    proc = subprocess.run(
+        [sys.executable, "-c", import_order],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={**os.environ, "PYTHONPATH": src_root},
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 def _client(
@@ -431,7 +460,7 @@ async def test_rest_reports_unavailable_latch(
     Then: Every route answers 503 with the stable code.
     """
     broken = AsyncMock(side_effect=SQLAlchemyError("internal"))
-    monkeypatch.setattr(live_halt, "open_latch_versions", broken)
+    monkeypatch.setattr(live_halt_store, "open_latch_versions", broken)
     reset = {"reason": "x", "episode_id": "00000000-0000-7000-8000-000000000001"}
     async with _client(halt_repo, _OWNER) as client:
         for response in (
