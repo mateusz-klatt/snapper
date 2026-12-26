@@ -21637,6 +21637,7 @@ async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
     Given: A due Futures review after a cancel without a quantity,
     When: The venue shows the order open, or finished with more filled than is booked,
     Then: The review is postponed, or the terminal is held until the fill is booked.
+        What an open order has filled counts as reported too.
     """
     ex, _repo = _cancel_executor(tracked=True, exchange="kraken_futures", live=True)
     await ex._process_cancel(_cancel_request(exchange="kraken_futures"))
@@ -21655,8 +21656,9 @@ async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
     ex.exchange_client = client
     await ex._retry_native_confirmed_terminals("kraken_futures")
     assert ex.pending_orders[_CANCEL_CID] is holder
-    assert holder.awaiting_terminal_review() is (answer == "open")
-    assert holder.cancel_reported_filled == {"open": 0.0, "unproven": 0.5, "filled": 1.0}[answer]
+    assert (holder.terminal_review_at > time_module.monotonic()) is (answer == "open")
+    assert holder.cancel_reported_filled == {"open": 0.5, "unproven": 0.5, "filled": 1.0}[answer]
+    assert holder.cancel_proven_filled == (1.0 if answer == "filled" else None)
 
 
 def _blank_recovery_db_order(wallet_public_id: str, exchange: str = "kraken") -> OrderRow:
