@@ -5764,6 +5764,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             holder.oneshot = await self._recovered_oneshot(holder.request.client_order_id, exchange)
         return holder.oneshot is True
 
+    async def _confirmed_non_journaled(
+        self, holder: PendingOrderState, exchange: OrderExchange
+    ) -> bool:
+        """Return True only when the one-shot journal affirmatively does not own ``holder``."""
+        if holder.oneshot is None:
+            holder.oneshot = await self._recovered_oneshot(holder.request.client_order_id, exchange)
+        return holder.oneshot is False
+
     async def _review_unproven_cancel(
         self, holder: PendingOrderState, exchange_name: OrderExchange
     ) -> bool:
@@ -10930,52 +10938,68 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Replay native per-fill venue records with per-asset fees before scalar fallback."""
         if not self._native_order_fill_source_is_implemented():
             return None
+        venue_fills = await self._fetch_native_order_fills_safe(
+            exchange_name, exchange_oid, pending.request.instrument
+        )
+        order_exchange = cast(OrderExchange, exchange_name)
+        cid = pending.request.client_order_id
+        async with pending.fill_lock:
+            if self.pending_orders.get(cid) is not pending or self._gap_is_closed(
+                exchange_oid, pending, exchange_order
+            ):
+                return "emitted"
+            unmatched = (
+                self._select_unmatched_venue_fills(
+                    exchange_oid, pending, venue_fills, exchange_order.filled
+                )
+                if venue_fills is not None
+                else None
+            )
+            if unmatched is not None:
+                self._gap_fee_deferrals.pop(exchange_oid, None)
+                await self._replay_unmatched_native_fills_locked(
+                    exchange_oid, pending, unmatched, exchange_order.average_price
+                )
+                if self.pending_orders.get(cid) is not pending or self._gap_is_closed(
+                    exchange_oid, pending, exchange_order
+                ):
+                    return "emitted"
+                return "deferred"
+        if not await self._confirmed_non_journaled(pending, order_exchange):
+            logger.warning(
+                f"[{exchange_name}] Recon: holding order {exchange_oid} "
+                f"(oneshot={pending.oneshot}) until complete native fill and ledger fee "
+                "evidence is visible"
+            )
+            return "deferred"
+        return self._maybe_defer_fee_source(
+            exchange_name, exchange_oid, snapshot_has_fee=False, summary_unusable=True
+        )
+
+    async def _fetch_native_order_fills_safe(
+        self, exchange_name: str, exchange_oid: str, instrument: str
+    ) -> list[VenueOrderFill] | None:
+        """Fetch native per-fill records outside ``fill_lock``, returning None on failure."""
         client = self._require_exchange_client()
         try:
-            venue_fills = await client.get_native_order_fills(
-                exchange_oid, pending.request.instrument
-            )
+            return await client.get_native_order_fills(exchange_oid, instrument)
         except Exception as exc:
             logger.warning(
                 f"[{exchange_name}] Recon: native order-fills lookup failed for "
                 f"{exchange_oid}: {exc}"
             )
-            venue_fills = None
-        unmatched = (
-            self._select_unmatched_venue_fills(
-                exchange_oid, pending, venue_fills, exchange_order.filled
-            )
-            if venue_fills is not None
-            else None
-        )
-        if unmatched is None:
-            if await self._is_journaled(pending, cast(OrderExchange, exchange_name)):
-                logger.warning(
-                    f"[{exchange_name}] Recon: holding journaled order {exchange_oid} until "
-                    "complete native fill and ledger fee evidence is visible"
-                )
-                return "deferred"
-            return self._maybe_defer_fee_source(
-                exchange_name, exchange_oid, snapshot_has_fee=False, summary_unusable=True
-            )
-        self._gap_fee_deferrals.pop(exchange_oid, None)
-        await self._replay_unmatched_native_fills(
-            exchange_oid, pending, unmatched, exchange_order.average_price
-        )
-        if self.pending_orders.get(
-            pending.request.client_order_id
-        ) is not pending or self._gap_is_closed(exchange_oid, pending, exchange_order):
-            return "emitted"
-        return "deferred"
+            return None
 
-    async def _replay_unmatched_native_fills(
+    async def _replay_unmatched_native_fills_locked(
         self,
         exchange_oid: str,
         pending: PendingOrderState,
         unmatched: list[VenueOrderFill],
         average_price: float | None,
     ) -> None:
-        """Emit unmatched native venue fills sequentially, stopping on any publish failure."""
+        """Emit unmatched native fills while holding ``pending.fill_lock``, breaking on failure."""
+        exchange_name = self._get_exchange_name()
+        cid = pending.request.client_order_id
         running_dec: Decimal | None = (
             Decimal(str(pending.last_seen_cum_qty))
             if all(fill.size_decimal is not None for fill in unmatched)
@@ -10991,14 +11015,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 running_float += fill.size
                 cum_qty = running_float
                 cum_dec = None
-            await self._process_execution(
-                self._build_venue_recovered_fill_update(
-                    exchange_oid,
-                    pending,
-                    fill,
-                    (cum_qty, cum_dec, average_price),
-                )
+            update = self._build_venue_recovered_fill_update(
+                exchange_oid,
+                pending,
+                fill,
+                (cum_qty, cum_dec, average_price),
             )
+            try:
+                await self._apply_correlated_execution(
+                    update, exchange_oid, cid, pending.request, exchange_name
+                )
+            except Exception as exc:
+                logger.error(
+                    f"[{exchange_name}] Error processing native fill {fill.exec_id}: {exc}"
+                )
             if not self._has_published_exec_id(fill.exec_id, pending):
                 break
 
