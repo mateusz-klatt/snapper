@@ -7145,3 +7145,114 @@ async def test_unresolved_strategy_prunes_inactive_and_rotates_multiple_failures
     assert not worker._unresolved_strategy
     assert seen_pass4[0] == "ALT2-USD"
     assert worker._priority_cursor == (cursor_after_init + 2) % worker._priority_size
+
+
+@pytest.mark.asyncio
+async def test_urgent_strategy_skipping_cursor_advances_routine_cursor_past_attempted_pair() -> (
+    None
+):
+    """Skipping an urgent pair at the cursor advances routine rotation past the pair actually run.
+
+    Given: Priority pairs A, B, C, D with the routine priority cursor pointing at A
+        while A is queued as an unresolved strategy pair and two priority slots are available.
+    When: One pass visits [fair, urgent A, routine B] and A succeeds, followed by another pass.
+    Then: The routine cursor advances past B to C so the next pass starts at C without repeating B.
+    """
+    fixture = _Fixture()
+    policy = CatchupPolicy(
+        priority_symbols=("A-USD", "B-USD", "C-USD", "D-USD"), symbols_per_pass=3
+    )
+    worker = fixture.worker(policy)
+    fixture.symbols = ["A-USD", "B-USD", "C-USD", "D-USD", "FAIR0-USD", "FAIR1-USD"]
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: ["A-USD"],
+    )
+    worker._initial = False
+    worker._priority_cursor = 0
+    worker._unresolved_strategy["A-USD"] = None
+    visited: list[str] = []
+
+    async def acquire(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        visited.append(symbol)
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = acquire
+    with patch("asyncio.sleep", new=AsyncMock()):
+        await worker.run_pass()
+        assert visited == ["FAIR0-USD", "A-USD", "B-USD"]
+        assert not worker._unresolved_strategy
+        assert worker._priority_cursor == 2
+        visited.clear()
+        await worker.run_pass()
+    assert visited == ["FAIR1-USD", "C-USD", "D-USD"]
+    assert worker._priority_cursor == 0
+
+
+@pytest.mark.asyncio
+async def test_pass_deadline_timeout_tracks_inflight_strategy_symbol() -> None:
+    """An outer pass deadline timeout queues the interrupted strategy pair for the next pass.
+
+    Given: An active strategy pair whose fetch stalls longer than pass_seconds while
+        attempt_seconds exceeds pass_seconds.
+    When: run_pass hits its outer pass_seconds deadline mid-request.
+    Then: TimeoutError propagates and the interrupted strategy pair is retained in the
+        unresolved strategy queue so the next pass prioritizes it first.
+    """
+    fixture = _Fixture()
+    policy = CatchupPolicy(
+        priority_symbols=("BTC-EUR", "ETH-EUR", "XRP-EUR", "EUR-USD"),
+        attempt_seconds=5.0,
+        pass_seconds=0.01,
+        symbols_per_pass=3,
+    )
+    worker = fixture.worker(policy)
+    fixture.symbols = ["BTC-EUR", "ETH-EUR", "XRP-EUR", "EUR-USD", "ALT0-USD"]
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: ["BTC-EUR"],
+    )
+    worker._initial = False
+    worker._priority_cursor = 0
+
+    async def stall_btc(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        if symbol == "BTC-EUR":
+            await asyncio.Event().wait()
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = stall_btc
+    with pytest.raises(TimeoutError):
+        await worker.run_pass()
+    assert list(worker._unresolved_strategy) == ["BTC-EUR"]
+
+
+@pytest.mark.asyncio
+async def test_external_cancel_during_pass_does_not_pollute_unresolved_strategy() -> None:
+    """External task cancellation propagates without queueing the cancelled strategy pair.
+
+    Given: An active strategy pair mid-request inside run_pass when the worker is cancelled.
+    When: An external cancellation interrupts the in-flight strategy fetch.
+    Then: CancelledError propagates cleanly and the unresolved strategy queue stays empty.
+    """
+    fixture = _Fixture()
+    worker = fixture.worker()
+    fixture.symbols = ["BTC-EUR", "ETH-EUR", "ALT0-USD"]
+    worker._callbacks = replace(
+        worker._callbacks,
+        strategy_priority=lambda _symbols, _configured: ["BTC-EUR"],
+    )
+    entered = asyncio.Event()
+
+    async def stall_btc(symbol: str, start: datetime, end: datetime) -> list[CandleUpdate]:
+        if symbol == "BTC-EUR":
+            entered.set()
+            await asyncio.Event().wait()
+        return []
+
+    fixture.client.get_closed_1m_candles.side_effect = stall_btc
+    task = asyncio.create_task(worker.run_pass())
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not worker._unresolved_strategy

@@ -294,7 +294,7 @@ class KrakenCandleCatchup:
 
     def _select_priority_work(
         self, priority: list[str], strategy: list[str], count: int
-    ) -> list[tuple[str, bool, bool]]:
+    ) -> list[tuple[str, bool, int | None]]:
         """Place unresolved strategy symbols ahead of routine priority rotation.
 
         Args:
@@ -303,7 +303,9 @@ class KrakenCandleCatchup:
             count: Number of priority slots allocated to this pass.
 
         Returns:
-            Selected ``(symbol, True, urgent)`` tuples for this pass.
+            Selected ``(symbol, True, next_cursor)`` tuples for this pass, where
+            ``next_cursor`` is ``None`` for urgent retries so the routine cursor
+            stays unchanged.
         """
         active_strategy = set(strategy)
         for symbol in list(self._unresolved_strategy):
@@ -311,17 +313,20 @@ class KrakenCandleCatchup:
                 del self._unresolved_strategy[symbol]
         urgent = list(self._unresolved_strategy)[:count]
         urgent_set = set(urgent)
+        size = len(priority)
         rotated = [
-            candidate
-            for offset in range(len(priority))
-            if (candidate := priority[(self._priority_cursor + offset) % len(priority)])
+            (candidate, (idx + 1) % size)
+            for offset in range(size)
+            if (candidate := priority[idx := (self._priority_cursor + offset) % size])
             not in urgent_set
         ][: count - len(urgent)]
-        return [(s, True, True) for s in urgent] + [(s, True, False) for s in rotated]
+        return [(s, True, None) for s in urgent] + [
+            (s, True, next_cursor) for s, next_cursor in rotated
+        ]
 
     def _select_symbols(
         self, symbols: list[str], strategy: list[str]
-    ) -> list[tuple[str, bool, bool]]:
+    ) -> list[tuple[str, bool, int | None]]:
         """Reserve fair work without increasing the fixed request budget."""
         allowed = set(symbols)
         priority = list(
@@ -337,7 +342,7 @@ class KrakenCandleCatchup:
         fair_count = min(len(fair), count - priority_count)
         priority_count = min(len(priority), count - fair_count)
         priority_work = self._select_priority_work(priority, strategy, priority_count)
-        fair_work = [(s, False, False) for s in self._rotate(fair, self._fair_cursor, fair_count)]
+        fair_work = [(s, False, None) for s in self._rotate(fair, self._fair_cursor, fair_count)]
         if self._initial:
             return priority_work + fair_work
         return fair_work[:1] + priority_work + fair_work[1:]
@@ -351,18 +356,18 @@ class KrakenCandleCatchup:
         callback = self._callbacks.strategy_priority
         return [] if callback is None else callback(symbols, self._valuation_priority())
 
-    def _record_attempt(self, priority: bool, *, urgent: bool = False) -> None:
+    def _record_attempt(self, priority: bool, *, next_cursor: int | None = None) -> None:
         """Advance only the selected pool after a symbol actually starts work.
 
         Args:
             priority: Whether the attempt uses a priority-pool slot.
-            urgent: Whether the attempt is retrying an unresolved strategy symbol
-                ahead of the routine priority cursor.
+            next_cursor: Next priority-pool cursor index for routine priority work,
+                or ``None`` when an urgent strategy retry leaves the cursor alone.
         """
         self._initial = False
         if priority:
-            if not urgent:
-                self._priority_cursor = (self._priority_cursor + 1) % self._priority_size
+            if next_cursor is not None:
+                self._priority_cursor = next_cursor
         else:
             self._fair_cursor = (self._fair_cursor + 1) % self._fair_size
 
@@ -534,25 +539,33 @@ class KrakenCandleCatchup:
         selected = self._select_symbols(symbols, strategy)
         end = _floor(self._callbacks.clock(), 60)
         retries: list[str] = []
-        async with asyncio.timeout(self._policy.pass_seconds):
-            for symbol, priority, urgent in selected:
-                if not self._callbacks.active():
-                    return
-                self._record_attempt(priority, urgent=urgent)
-                start = self._history_start(end, priority=priority)
-                is_strategy = symbol in strategy_set
-                if (
-                    await self._pass_symbol(symbol, start, end, is_strategy=is_strategy)
-                    and is_strategy
-                ):
-                    retries.append(symbol)
-            for symbol in retries:
-                await asyncio.sleep(self._policy.sweep_spacing_seconds)
-                if not self._callbacks.active():
-                    return
-                await self._pass_symbol(
-                    symbol, self._history_start(end, priority=True), end, is_strategy=True
-                )
+        active_strategy_symbol: str | None = None
+        try:
+            async with asyncio.timeout(self._policy.pass_seconds):
+                for symbol, priority, next_cursor in selected:
+                    if not self._callbacks.active():
+                        return
+                    self._record_attempt(priority, next_cursor=next_cursor)
+                    start = self._history_start(end, priority=priority)
+                    is_strategy = symbol in strategy_set
+                    active_strategy_symbol = symbol if is_strategy else None
+                    retry_due = await self._pass_symbol(symbol, start, end, is_strategy=is_strategy)
+                    active_strategy_symbol = None
+                    if retry_due and is_strategy:
+                        retries.append(symbol)
+                for symbol in retries:
+                    await asyncio.sleep(self._policy.sweep_spacing_seconds)
+                    if not self._callbacks.active():
+                        return
+                    active_strategy_symbol = symbol
+                    await self._pass_symbol(
+                        symbol, self._history_start(end, priority=True), end, is_strategy=True
+                    )
+                    active_strategy_symbol = None
+        except TimeoutError:
+            if active_strategy_symbol is not None:
+                self._record_strategy_outcome(active_strategy_symbol, track=True, retryable=True)
+            raise
 
     async def _pass_symbol(
         self, symbol: str, start: datetime, end: datetime, *, is_strategy: bool = False
