@@ -67,7 +67,10 @@ _TRADE_BALANCE_OPTIONAL_MARGIN_LEVEL: Final = "ml"
 _MALFORMED_LOOKUP: Final = "Kraken private lookup envelope is malformed"
 _LOOKUP_BATCH_SIZE: Final = 20
 _UNIX_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
-_MICROSECONDS_PER_SECOND: Final = Decimal(1_000_000)
+_MAX_UNIX_DELTA: Final = datetime.max.replace(tzinfo=UTC) - _UNIX_EPOCH
+_MAX_UNIX_TIMESTAMP_EXCLUSIVE: Final = Decimal(
+    _MAX_UNIX_DELTA.days * 86_400 + _MAX_UNIX_DELTA.seconds + 1
+)
 
 
 class KrakenLedgerPermissionMissingError(RuntimeError):
@@ -502,15 +505,19 @@ def _parse_maker_flag(raw: object) -> LiquidityIndicator | None:
 
 
 def _unix_decimal_to_utc(time_dec: Decimal) -> datetime | None:
-    """Convert a positive Unix epoch Decimal to UTC at exact microsecond precision."""
-    total_microseconds = int(
-        (time_dec * _MICROSECONDS_PER_SECOND).to_integral_value(rounding=ROUND_FLOOR)
-    )
-    seconds, microseconds = divmod(total_microseconds, 1_000_000)
-    try:
-        return _UNIX_EPOCH + timedelta(seconds=seconds, microseconds=microseconds)
-    except OverflowError:
+    """Convert a positive Unix epoch Decimal to UTC by exact microsecond truncation."""
+    if time_dec >= _MAX_UNIX_TIMESTAMP_EXCLUSIVE:
         return None
+    _, digits, exponent = time_dec.as_tuple()
+    assert isinstance(exponent, int)
+    shift = exponent + 6
+    if shift >= 0:
+        total_microseconds = int("".join(map(str, digits))) * (10**shift)
+    else:
+        kept = digits[:shift]
+        total_microseconds = int("".join(map(str, kept))) if kept else 0
+    seconds, microseconds = divmod(total_microseconds, 1_000_000)
+    return _UNIX_EPOCH + timedelta(seconds=seconds, microseconds=microseconds)
 
 
 def _parse_kraken_order_trade(
