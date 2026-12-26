@@ -653,7 +653,7 @@ class PlansCancelService:
                 raise PlanCancelInProgressError(plan["public_id"])
             return await PlansCancelService._execute_cancel(request)
         except LiveHaltCancelBlockedError as exc:
-            raise CapsViolationError(exc.reason) from exc
+            raise CapsViolationError(exc.cap_type) from exc
 
     @staticmethod
     async def _reemit_missing_cancel_if_stranded(

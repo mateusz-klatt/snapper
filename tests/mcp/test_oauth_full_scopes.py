@@ -1220,7 +1220,7 @@ async def _assert_recovery_respects_halt_fence(
                 require_live_halt_clear=require_live_halt_clear,
             )
         except LiveHaltCancelBlockedError as exc:
-            recovery_calls.append((require_live_halt_clear, exc.reason))
+            recovery_calls.append((require_live_halt_clear, exc.cap_type))
             raise
         recovery_calls.append((require_live_halt_clear, None))
         return res
