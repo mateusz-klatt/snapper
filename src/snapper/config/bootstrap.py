@@ -264,6 +264,9 @@ class BootstrapSettingsLoader(BaseSettings):
     )
     mcp_oauth_dcr_enabled: bool = Field(default=False, alias="MCP_OAUTH_DCR_ENABLED")
     mcp_chatgpt_read_only: bool = Field(default=True, alias="MCP_CHATGPT_READ_ONLY")
+    mcp_oauth_account_discovery_client_id: str = Field(
+        default="", alias="MCP_OAUTH_ACCOUNT_DISCOVERY_CLIENT_ID", repr=False
+    )
     mcp_allowed_hosts: str = Field(default="localhost,127.0.0.1", alias="MCP_ALLOWED_HOSTS")
     zmq_broker_xsub: str = Field(default="tcp://127.0.0.1:7500", alias="ZMQ_BROKER_XSUB")
     zmq_broker_xpub: str = Field(default="tcp://127.0.0.1:7501", alias="ZMQ_BROKER_XPUB")

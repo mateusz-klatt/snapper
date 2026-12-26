@@ -85,7 +85,7 @@ class PermissionAwareMCPServer(MCPServer[None]):
         """Return tools visible to the current authenticated principal.
 
         Returns:
-            Tools admitted by the current permissions and OAuth scopes.
+            Authorized descriptors and any opted-in account read prompts.
         """
         claims = TOKEN_CLAIMS_CTX.get()
         if claims is None:
@@ -93,7 +93,7 @@ class PermissionAwareMCPServer(MCPServer[None]):
         tools = await super().list_tools()
         access = get_access_token()
         if access is not None:
-            tools = oauth_tool_list(tools, access)
+            return oauth_tool_list(tools, access, claims)
         return filter_mcp_tools(tools, claims)
 
     async def call_tool(

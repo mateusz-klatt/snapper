@@ -1280,7 +1280,7 @@ exact read-only grant. Flipping `MCP_CHATGPT_READ_ONLY` back to `true` and
 restarting/reloading serving processes (bootstrap settings are cached at app
 construction) immediately rejects write-scoped requests, grants, and
 already-minted tokens.
-Every `/api/mcp` request intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES`
+Every OAuth tool call intersects the granted OAuth scopes (`TOOL_OAUTH_SCOPES`
 in `src/snapper/mcp/oauth/scopes.py`) with the bound `ai_delegate`'s effective
 Snapper permissions (`MCP_TOOL_VISIBILITY_POLICY` in
 `src/snapper/mcp/tool_catalog.py`).
@@ -1312,8 +1312,8 @@ live wallets stay blocked while `halted` or without a `user_trading_caps` row),
 `snapper.review.write` (`submit_ai_review_decision`, `list_pending_ai_reviews`),
 and `snapper.research.write` (`submit_market_view`,
 `list_pending_research_rounds`). `list_venue_account_states`,
-`get_wallet_overview` and `preview_order` appear only in a login with
-`snapper.account.read`. See [Available tools](#available-tools) for argument
+`get_wallet_overview` and `preview_order` require
+`snapper.account.read` to run. See [Available tools](#available-tools) for argument
 contracts and response envelopes.
 
 ### Account data for a web assistant
@@ -1340,14 +1340,41 @@ only after all three of these steps:
 3. **Approve it on the consent page.** Your own login needs
     `read:account_state` too.
 
-To widen an existing client such as ChatGPT without changing its identifier or
-secret, set `MCP_CHATGPT_READ_ONLY=false`, run
-`snapper mcp-oauth set-client-scopes` (see [CLI reference](cli.md)), reconnect
-the account in ChatGPT, and click "Odśwież narzędzia".
+To widen an existing client, update its allowlist with
+`snapper mcp-oauth set-client-scopes` (see [CLI reference](cli.md)).
+Only write scopes require turning off `MCP_CHATGPT_READ_ONLY` for this change.
+Check which scopes the assistant requests on the Snapper consent page.
+Approve only the intended scopes and then refresh the tool list. An existing
+ChatGPT registration may still request only `snapper.read offline_access`
+after reconnecting and refreshing tools. Ordinary reads continue to work.
+Account access requires a new grant that includes `snapper.account.read`.
 
 Personal access tokens and sessions of `ai_delegate`, and the agents for
 reviews and research, don't get it. The scope gives no right to trade. Revoke
 the grant to take it back.
+
+### Account tool discovery pilot
+
+The pilot is off by default. On an isolated server with
+`MCP_CHATGPT_READ_ONLY=false`, set `MCP_OAUTH_ACCOUNT_DISCOVERY_CLIENT_ID`
+to the exact identifier of one test registration and restart the API.
+Keep that client's allowlist limited to `snapper.read`, `offline_access` and
+`snapper.account.read`. Start with a grant for ordinary reads and offline access.
+Leave the setting empty on other deployments. Never use a client secret here.
+
+When the owner and delegate are eligible and the token has all ordinary read
+permissions, `tools/list` can show three more descriptions for this client.
+They cover `get_wallet_overview`, `list_venue_account_states` and `preview_order`.
+Both `securitySchemes` and `_meta.securitySchemes` specify the required scopes.
+A call without account scope returns `insufficient_scope` with a
+`_meta["mcp/www_authenticate"]` challenge before accessing account data.
+
+Check whether the assistant offers a new consent prompt. It may keep its old
+request even after a refresh. Declining leaves the old grant usable. Confirm
+the new scope on the consent page and verify the resulting grant before
+relying on account access. No write tool is included in this pilot.
+Clear the setting and restart the API to stop the preview. Revoke an approved
+grant separately to withdraw access.
 
 ### Who sees the history
 

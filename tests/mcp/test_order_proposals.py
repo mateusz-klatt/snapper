@@ -290,10 +290,14 @@ def test_the_catalog_says_that_proposing_changes_something() -> None:
     writes = ToolAnnotations(read_only_hint=False)
     tools = [
         Tool(name=name, input_schema={"type": "object"}, annotations=writes)
-        for name in ("propose_order", "list_orders")
+        for name in ("propose_order", "unmapped_tool", "list_orders")
     ]
     scopes = sorted(TOOL_OAUTH_SCOPES["propose_order"])
-    listed = oauth_tool_list(tools, AccessToken(token="t", client_id=_CLIENT, scopes=scopes))
+    named = [Permission.READ_ORDERS.value, Permission.PROPOSE_ORDERS.value]
+    claims = _make_claims(permissions=named).model_copy(update={"permission_scope_version": 4})
+    listed = oauth_tool_list(
+        tools, AccessToken(token="t", client_id=_CLIENT, scopes=scopes), claims
+    )
 
     assert [tool.annotations and tool.annotations.read_only_hint for tool in listed] == [
         False,
