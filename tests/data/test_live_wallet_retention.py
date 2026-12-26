@@ -435,6 +435,67 @@ async def test_wallet_cleanup_keeps_reads_that_confirm_an_operator_release(
         await reader.engine.dispose()
 
 
+async def test_wallet_cleanup_keeps_reads_that_confirm_late_operator_release(
+    wallet_retention_repo: DatabaseRepository,
+) -> None:
+    """Keep confirming snapshots after an ``operator_release`` fact on a never-accepted order.
+
+    Given: A reservation closed as ``never_accepted`` with a late
+        ``unusable_report`` and released via ``operator_release`` at ``_OLD``.
+    When: Retention purges observations older than ``_CUTOFF``.
+    Then: Only the observation preceding ``operator_release`` is deleted.
+    """
+    repo = wallet_retention_repo
+    with repo.get_session() as session, session.begin():
+        session.add(
+            LiveWalletReservation(
+                wallet_id=HALT_WALLET,
+                client_id=HALT_WALLET,
+                intent=_SALE.document(),
+                upper_eur="50",
+            )
+        )
+        session.flush()
+        session.add_all(
+            (
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=HALT_WALLET,
+                    fact="started",
+                    recorded_at=_OLD - timedelta(days=2),
+                    detail={"account_id": "A", "deadline": _OLD.isoformat(), "quantity": "0.6"},
+                ),
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=HALT_WALLET,
+                    fact="closed",
+                    recorded_at=_OLD - timedelta(days=1),
+                    detail={"basis": "never_accepted"},
+                ),
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=HALT_WALLET,
+                    fact="unusable_report",
+                    recorded_at=_OLD - timedelta(hours=12),
+                    detail=None,
+                ),
+                LiveWalletReservationFact(
+                    wallet_id=HALT_WALLET,
+                    client_id=HALT_WALLET,
+                    fact="operator_release",
+                    recorded_at=_OLD - timedelta(hours=1),
+                    detail={"basis": "operator", "venue": "terminal", "filled": None},
+                ),
+                _observation(1, HALT_WALLET, "A", _OLD - timedelta(days=2)),
+                _observation(2, HALT_WALLET, "A"),
+                _observation(3, HALT_WALLET, "A", _OLD + timedelta(seconds=1)),
+                _observation(4, HALT_WALLET, "A", _CUTOFF + timedelta(days=1)),
+            )
+        )
+    purged = purge_wallet_observations(repo, _CUTOFF)
+    assert (purged, _remaining(repo)) == (1, [2, 3, 4])
+
+
 @pytest.mark.parametrize("release", [_OPERATOR_RELEASE, {"basis": "operator"}])
 async def test_wallet_cleanup_preserves_a_failed_read_after_clock_rollback(
     wallet_retention_repo: DatabaseRepository, release: JsonObject
