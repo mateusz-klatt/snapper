@@ -43,6 +43,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.notify.rules.order_unknown import OrderUnknownRule
 from snapper.application.oneshot_roundtrip.evidence import _order_verdict
 from snapper.application.oneshot_roundtrip.records import OneshotCredentialRotationError
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
@@ -11416,6 +11417,30 @@ async def test_kraken_unpublished_restart_tail_stops_at_failed_row(route: str) -
     ]
     assert pending.unpublished_fees == {}
     recorded.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("corrective", [False, True])
+async def test_recorded_fill_shows_whether_its_time_is_proven(corrective: bool) -> None:
+    """A stored fill tells the books when its time doesn't date the whole quantity.
+
+    Given: An order of 1.0 with nothing booked, whose first execution was missed,
+    When: Its newest execution of 0.4 arrives, or a corrective for the whole gap,
+    Then: The durable row covers 1.0, and its time isn't taken as proven.
+    """
+    order = make_order(exchange="kraken", instrument="BTC-EUR", mode="live", side="buy")
+    executor, pending, _, recorded = _kraken_fee_executor(order)
+    execution = replace(_kraken_fee_stream(order), last_qty=0.4, cum_qty=1.0)
+    if corrective:
+        snapshot = _kraken_fee_snapshot(order)
+        execution = executor._build_corrective_fill("ex-1", pending, snapshot, 1.0, 100.0, None)
+    await executor._process_execution(execution)
+    row = recorded.await_args_list[0].args[0]
+    assert row["fill_size"] == pytest.approx(1.0)
+    assert row["venue_timestamp"] is not None
+    window = fill_window(None, (row["exec_id"],), row["payload_json"], row["venue_timestamp"])
+    assert window.earliest < row["venue_timestamp"]
+    assert datetime.now(UTC) < window.latest < datetime.now(UTC) + timedelta(minutes=1)
 
 
 @pytest.mark.asyncio

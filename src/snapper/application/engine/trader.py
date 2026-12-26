@@ -64,17 +64,22 @@ from snapper.application.notify.rules.strategy_close_refused import STRATEGY_CLO
 from snapper.application.notify.rules.strategy_close_refused import StrategyCloseRefusedPage
 from snapper.application.oneshot_roundtrip.records import SignalRefusal
 from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
+from snapper.application.portfolio.cash_fill_log import UNKNOWN_CASH_FILL_LOG
+from snapper.application.portfolio.cash_fill_log import CashFillLog
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import UNKNOWN_FILL_TIME_PAYLOAD
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
+from snapper.application.portfolio.fill_booking import FillWindow
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import fill_scalars_are_usable
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import optional_cumulative_fill_size_is_usable
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
@@ -96,6 +101,7 @@ from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.command_request import parse_shard_key
 from snapper.application.trade.fill_aliases import aliases_cover_same_fills
 from snapper.application.trade.fill_aliases import fill_aliases
+from snapper.application.trade.fill_aliases import require_agreeing_cash_fill_times
 from snapper.application.trade.fill_aliases import resolve_live_fill_event
 from snapper.application.trade.live_halt_sweep import LiveHaltSweeper
 from snapper.application.trade.order_resolution import (
@@ -1981,6 +1987,7 @@ class TraderCoordinator(RegisterableProcess):
         delta_events: list[VenueEventRow],
         *,
         pool_spot_financing: SpotPoolFinancing | None = None,
+        cash_fill_log: CashFillLog = UNKNOWN_CASH_FILL_LOG,
     ) -> None:
         """Restore TradeService state from one checkpoint plus delta venue events."""
         seen_exec_ids_raw: list[object] = json.loads(checkpoint["seen_exec_ids"] or "[]")
@@ -2008,6 +2015,7 @@ class TraderCoordinator(RegisterableProcess):
         )
         if pool_spot_financing is not None:
             self.trade_service._shards[shard_key].pool_spot_financing = pool_spot_financing
+        self.trade_service._shards[shard_key].cash_fill_log = cash_fill_log
         for event in delta_events:
             self.trade_service.apply_venue_event(event)
         if delta_events:
@@ -2448,6 +2456,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        shard.cash_fill_log = projection.get("cash_fill_log", UNKNOWN_CASH_FILL_LOG)
         self.trade_service.restore_fee_accounting(
             shard_key,
             fee_accounting_incomplete=bool(projection.get("fee_accounting_incomplete", False)),
@@ -2615,6 +2624,10 @@ class TraderCoordinator(RegisterableProcess):
         whichever row happened to be recorded first. For live rows, a
         shared alias also requires the same client and native order.
         """
+        try:
+            require_agreeing_cash_fill_times(fill_events)
+        except AmbiguousSpotFinancingError:
+            return False
         payload_by_key: dict[str, tuple[float, float, str]] = {}
         live_owner_by_key: dict[str, tuple[str | None, str | None]] = {}
         for event in fill_events:
@@ -3368,6 +3381,7 @@ class TraderCoordinator(RegisterableProcess):
         shard = self.trade_service._shards[shard_key]
         engine.position_qty = shard.position.position_qty
         engine.pool_spot_financing = shard.pool_spot_financing
+        engine.cash_fill_log = shard.cash_fill_log
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
@@ -3885,6 +3899,7 @@ class TraderCoordinator(RegisterableProcess):
                 )
                 return None
             await self._resolve_spot_fill_financing(replay_events)
+            await self._restore_cash_fill_times(shard_key, replay_events)
             if (
                 await self._project_fills_or_quarantine(
                     shard_key,
@@ -3911,6 +3926,42 @@ class TraderCoordinator(RegisterableProcess):
             candidate_anchors=replay_anchors,
         )
         return None
+
+    async def _restore_cash_fill_times(
+        self, shard_key: str, replay_events: list[VenueEventRow]
+    ) -> None:
+        """Take the time of rebuilt cash fills from their durable venue events.
+
+        An execution row doesn't tell whether its time dates the whole fill, and
+        may hold the time it was stored. A fill whose durable events are missing
+        or disagree gets an open time range, so the shard is held if the order matters.
+        """
+        repository = self.repository
+        cash = [event for event in replay_events if event.get("spot_financing") == "spot"]
+        if not cash or not isinstance(repository, SQLAlchemyRepository):
+            return
+        proofs: defaultdict[tuple[str | None, str], dict[FillWindow, VenueEventRow]] = defaultdict(
+            dict
+        )
+        for row in await repository.get_venue_events_after(shard_key, 0):
+            if row["event_type"] != "fill_observed":
+                continue
+            ids = (row["exec_id"], row["trade_id"])
+            window = fill_window(
+                row["client_order_id"], ids, row.get("payload_json"), row["venue_timestamp"]
+            )
+            for alias in filter(None, ids):
+                proofs[row["client_order_id"], alias].setdefault(window, row)
+        for event in cash:
+            found: dict[FillWindow, VenueEventRow] = {}
+            for alias in filter(None, (event["exec_id"], event["trade_id"])):
+                found.update(proofs.get((event["client_order_id"], alias), {}))
+            durable = next(iter(found.values())) if len(found) == 1 else None
+            if durable is None or durable["venue_timestamp"] is None:
+                event["payload_json"] = UNKNOWN_FILL_TIME_PAYLOAD
+                continue
+            event["venue_timestamp"] = durable["venue_timestamp"]
+            event["payload_json"] = durable.get("payload_json")
 
     async def _advance_execution_replay_watermark(
         self,
@@ -6760,15 +6811,16 @@ class TraderCoordinator(RegisterableProcess):
                 engine_fill,
                 contract_size=venue_event.get("linear_contract_size"),
                 spot_financing=venue_event.get("spot_financing"),
+                venue_payload=venue_event.get("payload_json"),
             )
         except UnusableFillAmountError:
             await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
             return None
-        except AmbiguousSpotFinancingError:
+        except AmbiguousSpotFinancingError as exc:
             await self._hold_fill_shard(engine, fill)
             logger.error(
                 f"ZMQTrader: holding {engine._shard_key} for reconciliation — "
-                f"spot fill {fill.client_order_id} lacks proven cash/margin financing"
+                f"spot fill {fill.client_order_id} can't be booked: {exc}"
             )
             return None
 
@@ -6797,6 +6849,36 @@ class TraderCoordinator(RegisterableProcess):
             )
         return financing
 
+    async def _checkpoint_cash_fill_log(
+        self,
+        context: CheckpointRecoveryContext,
+        checkpoint: TradeProjectionCheckpointRow,
+        delta_events: list[VenueEventRow],
+    ) -> CashFillLog:
+        """Derive the cash fills behind a checkpoint from its durable events.
+
+        The checkpoint row doesn't store them. They matter only when a fill
+        follows in the delta, so other restores skip the read.
+        """
+        repository = self.repository
+        if (
+            context.exchange != ExchangeEnum.KRAKEN
+            or not isinstance(repository, SQLAlchemyRepository)
+            or not any(event["event_type"] == "fill_observed" for event in delta_events)
+        ):
+            return UNKNOWN_CASH_FILL_LOG
+        watermark = checkpoint["last_venue_event_id"] or 0
+        history = [
+            event
+            for event in await repository.get_venue_events_after(context.shard_key, 0)
+            if event["id"] <= watermark
+        ]
+        history = self._bookable_recovery_events(history)
+        await self._resolve_spot_fill_financing(history)
+        return self.trade_service.project_fill_state_from_events(history).get(
+            "cash_fill_log", UNKNOWN_CASH_FILL_LOG
+        )
+
     async def _restore_checkpoint_trade_service(
         self,
         context: CheckpointRecoveryContext,
@@ -6814,6 +6896,9 @@ class TraderCoordinator(RegisterableProcess):
                 context.shard_key,
                 delta_events,
                 pool_spot_financing=pool_spot_financing,
+                cash_fill_log=await self._checkpoint_cash_fill_log(
+                    context, checkpoint, delta_events
+                ),
             )
         except (AmbiguousSpotFinancingError, UnusableFillAmountError) as exc:
             self.trade_service.reset_shard(context.shard_key)
@@ -6997,6 +7082,7 @@ class TraderCoordinator(RegisterableProcess):
             event["public_id"] = durable.get("public_id") or ""
             event["exec_id"] = durable["exec_id"]
             event["trade_id"] = durable["trade_id"]
+            event["payload_json"] = durable.get("payload_json")
         return event["exec_id"] or event["trade_id"]
 
     def _paired_leg_fill_context(

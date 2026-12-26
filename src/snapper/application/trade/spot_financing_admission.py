@@ -12,6 +12,7 @@ committed and again right before the venue send.
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -23,11 +24,15 @@ from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.cash_fill_log import CashFillLog
+from snapper.application.portfolio.cash_fill_log import CashFillTerms
+from snapper.application.portfolio.cash_fill_log import place_cash_fill
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
+from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -664,13 +669,22 @@ def _witness_matches_scope(
 
 
 def _dedup_fills(fills: Sequence[VenueEvent]) -> list[VenueEvent]:
-    """Drop redelivered fill events using TradeService's identity key rules."""
+    """Drop redelivered fill events after checking their time witnesses."""
     seen: set[str] = set()
+    witnesses: dict[str, tuple[bool, datetime]] = {}
     booked: list[VenueEvent] = []
     for fill in fills:
         keys = tuple(key for key in (fill.exec_id, fill.trade_id) if key) or (
             f"fallback-{fill.client_order_id}-{fill.fill_size}-{fill.fill_price}",
         )
+        witness = fill_window(
+            fill.client_order_id,
+            (fill.exec_id, fill.trade_id),
+            fill.payload_json,
+            fill.venue_timestamp,
+        ).time_witness
+        if any(witnesses.setdefault(key, witness) != witness for key in keys):
+            raise AmbiguousSpotFinancingError("Cash fill observations disagree on execution time")
         if any(key in seen for key in keys):
             continue
         seen.update(keys)
@@ -686,9 +700,14 @@ def _replay_fills(
     """Fold deduplicated Kraken Spot fills into net quantity and active pool financing."""
     qty = 0.0
     pool: SpotPoolFinancing | None = None
+    log = CashFillLog()
     base_asset = native_base_asset(scope[2])
     quantity_unit = resolve_position_quantity_unit(ExchangeEnum.KRAKEN)
-    for fill in _dedup_fills(fills):
+    try:
+        booked = _dedup_fills(fills)
+    except AmbiguousSpotFinancingError:
+        return 0.0, "conflict"
+    for fill in booked:
         side = (fill.side or "").lower()
         size = fill.fill_size
         fee = 0.0 if fill.fee is None else fill.fee
@@ -705,9 +724,23 @@ def _replay_fills(
         raw_delta = booked_signed_quantity(
             side, size, fee, fill.fee_asset, base_asset, quantity_unit
         )
+        terms = CashFillTerms(
+            ExchangeEnum.KRAKEN,
+            fill_financing,
+            raw_delta,
+            fill.fill_price or 0.0,
+            fill_window(
+                fill.client_order_id,
+                (fill.exec_id, fill.trade_id),
+                fill.payload_json,
+                fill.venue_timestamp,
+            ),
+            fill.client_order_id,
+        )
         try:
             qty, pool = spot_pool_before_fill(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
             validate_spot_pool_financing(ExchangeEnum.KRAKEN, qty, pool, fill_financing)
+            placed = place_cash_fill(log, qty, None, terms)
             effective = resolve_effective_signed_quantity(
                 ExchangeEnum.KRAKEN,
                 qty,
@@ -716,7 +749,8 @@ def _replay_fills(
             )
         except AmbiguousSpotFinancingError:
             return 0.0, "conflict"
-        new_qty = qty + effective
+        log = placed.log
+        new_qty = qty + effective if placed.position is None else placed.position.quantity
         if abs(new_qty) < FLAT_POSITION_TOLERANCE:
             new_qty = 0.0
         pool = next_spot_pool_financing(ExchangeEnum.KRAKEN, new_qty, pool, fill_financing)

@@ -187,6 +187,7 @@ async def seed_filled_order(
                 fill_size=abs(signed_quantity),
                 fee=0.0,
                 exec_id=f"exec-{cid}",
+                venue_timestamp=datetime.now(UTC),
                 received_at=NOW,
                 **stamp,
             ),

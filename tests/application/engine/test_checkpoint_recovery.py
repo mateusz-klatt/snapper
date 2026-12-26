@@ -4341,7 +4341,9 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         coord = _make_coord(monkeypatch)
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         _set_sqlalchemy_repo(coord, mock_repo)
-        mock_repo.get_venue_events_after = AsyncMock(side_effect=[delta_events, all_events])
+        mock_repo.get_venue_events_after = AsyncMock(
+            side_effect=[delta_events, *([all_events] * (2 if delta_events else 1))]
+        )
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-btc-eur")
         mock_repo.shard_has_fill_gap = AsyncMock(return_value=False)
         mock_repo.shard_has_any_accruals = AsyncMock(return_value=False)

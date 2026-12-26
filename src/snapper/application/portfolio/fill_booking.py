@@ -7,8 +7,13 @@ That makes older persisted state rebuildable instead of allowing it to pass
 as output from the current rules.
 """
 
+import json
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -16,6 +21,8 @@ from typing import TypeGuard
 
 from loguru import logger
 
+from snapper.core.ids import is_uuid7
+from snapper.core.json_types import JsonValue
 from snapper.core.numeric import is_positive_finite
 from snapper.core.strategy_order_cap import parse_positive_decimal
 from snapper.core.types import ExchangeEnum
@@ -423,6 +430,132 @@ def resolve_effective_signed_quantity(
         leverage=leverage,
     )
     return clamp_signed_quantity(position_qty, signed_qty, allow_short=allow_short)
+
+
+CORRECTIVE_EXEC_ID_PREFIX: Final[str] = "recon-"
+"""Prefix of the synthetic execution id that a corrective fill carries."""
+
+EXECUTED_BY_KEY: Final[str] = "executed_by"
+"""Payload key of a stored fill whose time doesn't date the whole quantity.
+
+Its value is the time by which Snapper knew about the quantity."""
+
+UNKNOWN_FILL_TIME_PAYLOAD: Final[str] = f'[{{"{EXECUTED_BY_KEY}": null}}]'
+"""Payload of a rebuilt fill whose durable event is missing, so its time isn't proven."""
+
+_CLOCK_MARGIN: Final[timedelta] = timedelta(seconds=5)
+"""Largest expected difference between the clocks of Snapper and the venue."""
+
+_EARLIEST: Final[datetime] = datetime.min.replace(tzinfo=UTC)
+_LATEST: Final[datetime] = datetime.max.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class FillWindow:
+    """Time range in which the venue executed the whole quantity of a fill.
+
+    Attributes:
+        earliest: No part was executed before this time.
+        latest: No part was executed after this time.
+    """
+
+    earliest: datetime = _EARLIEST
+    latest: datetime = _LATEST
+
+    @property
+    def time_witness(self) -> tuple[bool, datetime]:
+        """Describe the execution time evidence that must agree on redelivery.
+
+        A later observation may give the same execution a looser upper bound.
+        An exact time and a range instead make different claims about the fill.
+
+        Returns:
+            Whether the time is exact and the exact time or the range's lower bound.
+        """
+        return self.earliest == self.latest, self.earliest
+
+    def overlaps(self, other: FillWindow) -> bool:
+        """Check whether the order of two fills is unproven.
+
+        Args:
+            other: Window of the other fill.
+
+        Returns:
+            True unless one window ends before the other one starts.
+        """
+        return self.earliest <= other.latest and other.earliest <= self.latest
+
+
+def recorded_fee_entries(entries: Iterable[JsonValue]) -> list[JsonValue]:
+    """Return the fee entries of a stored fill payload without the time mark.
+
+    Args:
+        entries: Parsed items of the payload.
+
+    Returns:
+        The items that state a fee.
+    """
+    return [
+        entry for entry in entries if not (isinstance(entry, dict) and EXECUTED_BY_KEY in entry)
+    ]
+
+
+def _order_creation_time(client_order_id: str | None) -> datetime:
+    """Return the time in a UUID7 order id, less the clock margin."""
+    if client_order_id is None or not is_uuid7(client_order_id):
+        return _EARLIEST
+    milliseconds = int(client_order_id.replace("-", "")[:12], 16)
+    try:
+        return datetime.fromtimestamp(milliseconds / 1000, tz=UTC) - _CLOCK_MARGIN
+    except (OverflowError, OSError, ValueError):
+        return _EARLIEST
+
+
+def _recorded_by(payload: str) -> datetime:
+    """Return the time in the mark of a stored payload, plus the clock margin."""
+    try:
+        entries = json.loads(payload)
+        marks = [entry[EXECUTED_BY_KEY] for entry in entries if EXECUTED_BY_KEY in entry]
+        (mark,) = marks
+        recorded_at = datetime.fromisoformat(mark)
+        if recorded_at.tzinfo is None:
+            return _LATEST
+        return recorded_at.astimezone(UTC) + _CLOCK_MARGIN
+    except (OverflowError, TypeError, ValueError):
+        return _LATEST
+
+
+def fill_window(
+    client_order_id: str | None,
+    fill_ids: Iterable[str | None],
+    payload: str | None,
+    reported_at: datetime | None,
+) -> FillWindow:
+    """Return when the venue can have executed a fill.
+
+    One venue execution has an exact time. A corrective fill carries the opening
+    time of its order or the local clock, and a fill that absorbed a missed
+    execution carries only the time of the newest one. Those were executed after
+    their order was created and before Snapper recorded them.
+
+    Args:
+        client_order_id: Id of the order, whose UUID7 holds its creation time.
+        fill_ids: Execution and trade ids of the fill.
+        payload: Stored payload of the durable fill event.
+        reported_at: Time stamped on the fill.
+
+    Returns:
+        The exact time, or the range that is known. A missing bound stays open.
+    """
+    marked = payload is not None and f'"{EXECUTED_BY_KEY}"' in payload
+    corrective = any((fill_id or "").startswith(CORRECTIVE_EXEC_ID_PREFIX) for fill_id in fill_ids)
+    if not (marked or corrective or reported_at is None or reported_at.tzinfo is None):
+        return FillWindow(reported_at, reported_at)
+    latest = _recorded_by(payload) if marked and payload is not None else _LATEST
+    earliest = _order_creation_time(client_order_id)
+    if earliest >= latest:
+        return FillWindow()
+    return FillWindow(earliest, latest)
 
 
 def spot_pool_before_fill(

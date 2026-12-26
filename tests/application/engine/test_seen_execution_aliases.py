@@ -138,7 +138,7 @@ async def test_shared_alias_between_same_economics_fills_refuses(
     second["trade_id"] = first["trade_id"]
     events = [first, second]
     coord = _coord_with_events(monkeypatch, events)
-    checkpoint = _checkpoint_for_events(coord, events, legacy_aliases)
+    checkpoint = _checkpoint_for_events(coord, [first], legacy_aliases)
     coord._restore_trade_service_from_checkpoint(checkpoint, _SHARD, [])
     aliases = coord.trade_service._shards[_SHARD].seen_exec_ids
 
@@ -258,7 +258,7 @@ async def test_same_aliases_with_conflicting_fill_witness_refuse(
         duplicate["cum_fill_size"] = 0.2
     events = [first, duplicate]
     coord = _coord_with_events(monkeypatch, events)
-    checkpoint = _checkpoint_for_events(coord, events, ["E-1"])
+    checkpoint = _checkpoint_for_events(coord, [first], ["E-1"])
     coord._restore_trade_service_from_checkpoint(checkpoint, _SHARD, [])
     aliases = coord.trade_service._shards[_SHARD].seen_exec_ids
 
