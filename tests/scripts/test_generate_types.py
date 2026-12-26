@@ -22,6 +22,7 @@ from scripts.generate_types import _register_openapi_schema
 from scripts.generate_types import _request_schema_names_from_openapi
 from scripts.generate_types import _strip_jsdoc_blocks
 from scripts.generate_types import _widen_optional_nullable_to_undefined
+from scripts.generate_types import _with_unicode_length_import
 from scripts.generate_types import camel_to_lower
 from scripts.generate_types import derive_entity_name
 from scripts.generate_types import discover_ws_schemas
@@ -1839,25 +1840,95 @@ class TestJsonTypeToZod:
         assert result == "z.enum(['a', 'b'])"
 
     def test_handles_string_with_length(self) -> None:
-        """Handles string with min/max length."""
+        """Validate string minLength and maxLength in Unicode code points.
+
+        Given: A JSON Schema string property with both ``minLength`` and
+            ``maxLength``.
+        When: ``json_type_to_zod`` renders the schema expression.
+        Then: It emits ``hasAtLeastUnicodeCodePoints`` and
+            ``hasAtMostUnicodeCodePoints`` refinements instead of ``.min()``
+            or ``.max()``.
+        """
         prop = {"type": "string", "minLength": 1, "maxLength": 10}
         result = json_type_to_zod(prop, True, {})
-        assert ".min(1)" in result
-        assert ".max(10)" in result
+        assert ".refine(hasAtLeastUnicodeCodePoints(1))" in result
+        assert ".refine(hasAtMostUnicodeCodePoints(10))" in result
+        assert ".min(" not in result
+        assert ".max(" not in result
 
     def test_handles_string_with_only_min(self) -> None:
-        """Handles string with only minLength."""
+        """Validate string minLength in Unicode code points when maxLength is absent.
+
+        Given: A JSON Schema string property with only ``minLength``.
+        When: ``json_type_to_zod`` renders the schema expression.
+        Then: It emits only ``hasAtLeastUnicodeCodePoints`` and omits
+            ``hasAtMostUnicodeCodePoints`` and ``.min()``.
+        """
         prop = {"type": "string", "minLength": 1}
         result = json_type_to_zod(prop, True, {})
-        assert ".min(1)" in result
+        assert ".refine(hasAtLeastUnicodeCodePoints(1))" in result
+        assert "hasAtMostUnicodeCodePoints" not in result
+        assert ".min(" not in result
         assert ".max(" not in result
 
     def test_handles_string_with_only_max(self) -> None:
-        """Handles string with only maxLength."""
+        """Validate string maxLength in Unicode code points when minLength is absent.
+
+        Given: A JSON Schema string property with only ``maxLength``.
+        When: ``json_type_to_zod`` renders the schema expression.
+        Then: It emits only ``hasAtMostUnicodeCodePoints`` and omits
+            ``hasAtLeastUnicodeCodePoints`` and ``.max()``.
+        """
         prop = {"type": "string", "maxLength": 10}
         result = json_type_to_zod(prop, True, {})
+        assert ".refine(hasAtMostUnicodeCodePoints(10))" in result
+        assert "hasAtLeastUnicodeCodePoints" not in result
         assert ".min(" not in result
-        assert ".max(10)" in result
+        assert ".max(" not in result
+
+    def test_imports_only_referenced_unicode_length_helpers(self) -> None:
+        """Import ``./unicodeLength`` helpers only when emitted schemas reference them.
+
+        Given: Rendered Zod module lines with no bounds, only minimum, only
+            maximum, and both bounds.
+        When: ``_with_unicode_length_import`` post-processes each line list.
+        Then: Unused modules stay untouched and used modules import only the
+            helpers actually referenced right after the Zod import line.
+        """
+        zod_import = "import { z } from 'zod/v4'"
+        plain = [zod_import, "", "export const A = z.string()"]
+        assert _with_unicode_length_import(plain, zod_import) == plain
+
+        min_only = [
+            zod_import,
+            "",
+            "export const B = z.string().refine(hasAtLeastUnicodeCodePoints(1))",
+        ]
+        assert _with_unicode_length_import(min_only, zod_import)[1] == (
+            "import { hasAtLeastUnicodeCodePoints } from './unicodeLength'"
+        )
+
+        max_only = [
+            zod_import,
+            "",
+            "export const C = z.string().refine(hasAtMostUnicodeCodePoints(10))",
+        ]
+        assert _with_unicode_length_import(max_only, zod_import)[1] == (
+            "import { hasAtMostUnicodeCodePoints } from './unicodeLength'"
+        )
+
+        both = [
+            zod_import,
+            "",
+            (
+                "export const D = z.string().refine(hasAtLeastUnicodeCodePoints(1))"
+                ".refine(hasAtMostUnicodeCodePoints(10))"
+            ),
+        ]
+        assert _with_unicode_length_import(both, zod_import)[1] == (
+            "import { hasAtLeastUnicodeCodePoints, hasAtMostUnicodeCodePoints } "
+            "from './unicodeLength'"
+        )
 
     def test_handles_integer(self) -> None:
         """Handles integer type."""
