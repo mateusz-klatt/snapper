@@ -458,6 +458,14 @@ _UNPROVEN = [
         [_Fill(5, "buy", 1.0, 100.0, financing="margin"), _Fill(3, "sell", 1.0, 100.0)],
         id="other-financing",
     ),
+    pytest.param(
+        [
+            _Fill(4, "buy", 1.0, 100.0, financing="margin"),
+            _Fill(5, "sell", 1.0, 110.0, financing="margin"),
+            _Fill(3, "buy", 1.0, 100.0),
+        ],
+        id="older-than-a-closed-margin-position",
+    ),
 ]
 
 
