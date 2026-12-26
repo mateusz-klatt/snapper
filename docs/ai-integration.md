@@ -1434,6 +1434,29 @@ secret is shown once and stored only as a bcrypt hash. See
 `--auth-method` (`client_secret_basic` default, or `client_secret_post`)
 and `--scope` flags.
 
+### Retiring a client
+
+To retire an assistant or respond to a suspected credential leak, identify the
+client, check the dry run and then deactivate that client.
+
+```bash
+snapper mcp-oauth list-clients
+snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name> --dry-run
+snapper mcp-oauth deactivate-client --client-id <client-id> --operator <name> \
+    --expected-digest <plan-digest>
+```
+
+The dry run prints the `plan_digest` for the last command. If the client gets a
+new grant in the meantime, the command refuses and you check a new dry run.
+Run both commands against the same database.
+
+The list shows each client's live grants and when it last received a token,
+which helps to find the unused ones. Deactivation revokes all grants and
+refresh tokens of that client, and its access tokens stop working at once.
+Other assistants stay connected. To reconnect the retired assistant, provision
+a new client. See
+[`mcp-oauth deactivate-client`](cli.md#mcp-oauth-deactivate-client).
+
 ### Connecting Claude.ai and ChatGPT
 
 Exact buttons, fields and step order vary by assistant, plan, locale and
