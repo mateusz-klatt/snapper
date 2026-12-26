@@ -10,6 +10,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -18,6 +19,8 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import select
 
+from snapper.application.trade.futures_inventory_read import CurrentFuturesInventoryRead
+from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import TradeSideEnum
@@ -64,6 +67,22 @@ def _fills(*sizes: float) -> _Fills:
             for number, size in enumerate(sizes)
         ]
     }
+
+
+def _status(status: str, filled: float) -> dict[str, list[dict[str, object]]]:
+    """Return Kraken's status reply for the order. Only an open one says how large it is."""
+    order: dict[str, object] = {
+        "orderId": "ex-cancel",
+        "cliOrdId": _CANCEL_CID,
+        "symbol": "PF_XBTUSD",
+        "side": "buy",
+        "type": "limit",
+        "filled": filled,
+        "limitPrice": 100.0,
+    }
+    if status == "ENTERED_BOOK":
+        order["quantity"] = 1.0
+    return {"orders": [{"order": order, "status": status}]}
 
 
 class _Venue:
@@ -169,6 +188,15 @@ class _Venue:
                 .order_by(VenueEvent.id)
             )
             return list(rows)
+
+    async def ends(self) -> list[tuple[str | None, float | None]]:
+        """Status and quantity of the recorded ends of the order."""
+        events = await self.repository.get_order_lifecycle_events([_CANCEL_CID])
+        return [
+            (event["status"], event["cum_fill_size"])
+            for event in events
+            if event["event_type"].startswith("order_terminal")
+        ]
 
     async def report_unbooked(self) -> None:
         """Cancel, book 0.25, and see 0.75 once while the new fill can't be fetched."""
@@ -345,14 +373,103 @@ async def test_guards_and_commands_do_not_see_a_report(venue: _Venue) -> None:
 
 
 @pytest.mark.asyncio
-async def test_direct_cancel_with_an_unbooked_fill_is_stored(venue: _Venue) -> None:
-    """Store the report also when the answer to the cancel itself brings it.
+async def test_direct_cancel_with_an_unbooked_fill_survives_a_restart(venue: _Venue) -> None:
+    """Restore the order also when the answer to the cancel itself brings the report.
 
     Given: A cancel that Kraken answers with "not found", and fills of 0.75 in the read-back.
-    When: The cancel is processed.
-    Then: The report is stored before anything is booked.
+    When: The executor restarts before it booked anything, and Kraken shows an old list first.
+    Then: The order is held for the 0.75, which is booked later, once. Then it closes, and
+        claims no final quantity, because the time for a second look is over.
     """
     venue.library.cancel_order.return_value = {"cancelStatus": {"status": "notFound"}}
     venue.library.get_fills.return_value = _fills(0.25, 0.5)
     await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
     assert (venue.booked, await venue.stored()) == ([], [0.75])
+    venue.library.get_fills.return_value = _fills(0.25)
+    await venue.restart()
+    for _ in range(10):
+        await venue.reconcile()
+    assert venue.order is not None
+    assert venue.booked == []
+    assert await venue.ends() == []
+    venue.library.get_fills.return_value = _fills(0.25, 0.5)
+    for _ in range(3):
+        await venue.reconcile()
+    assert venue.order is None
+    assert venue.booked == [("fill-0", 0.25), ("fill-1", 0.5)]
+    assert await venue.ends() == [("canceled", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ENTERED_BOOK", "CANCELLED"])
+async def test_unsettled_status_at_the_restore_keeps_the_report(venue: _Venue, status: str) -> None:
+    """Don't take a status that settles nothing as the final quantity.
+
+    Given: 0.25 is booked and 0.75 was reported before the restart.
+    When: At the restore, Kraken shows 0.25 for an order that is open, or cancelled
+        without saying what is left of it.
+    Then: The order is held for the 0.75, and later closes with it.
+    """
+    await venue.report_unbooked()
+    venue.library.get_orders_status.return_value = _status(status, 0.25)
+    await venue.restart()
+    held = venue.executor.pending_orders[_CANCEL_CID]
+    assert (held.cancel_reported_filled, held.cancel_proven_filled) == (0.75, None)
+    venue.library.get_orders_status.return_value = {"orders": []}
+    venue.library.get_fills.return_value = _fills(0.25, 0.5)
+    for _ in range(3):
+        await venue.reconcile()
+    assert venue.order is None
+    assert venue.booked == [("fill-0", 0.25), ("fill-1", 0.5)]
+
+
+@pytest.mark.asyncio
+async def test_report_seen_only_at_the_restore_survives_the_next_restart(venue: _Venue) -> None:
+    """Store a report at once when the restore itself is the only read that shows it.
+
+    Given: A cancelled order with 0.25 booked and nothing else reported.
+    When: Only the read of the restore shows 0.75, and the executor restarts again.
+    Then: The 0.75 is stored, and the order stays tracked for it.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_fills.return_value = _fills(0.25)
+    await venue.reconcile()
+    venue.library.get_orders_status.return_value = _status("ENTERED_BOOK", 0.75)
+    await venue.restart()
+    assert await venue.stored() == [0.75]
+    venue.library.get_orders_status.return_value = {"orders": []}
+    await venue.restart()
+    for _ in range(10):
+        await venue.reconcile()
+    assert venue.order is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fails", [False, True])
+async def test_inventory_of_the_same_cycle_comes_before_the_close(
+    venue: _Venue, fails: bool
+) -> None:
+    """Read the open orders before two agreeing reads may close an order.
+
+    Given: A cancelled order, and one read that inferred 0.25.
+    When: In the cycle of the second read, the inventory lists the order as open, or fails.
+    Then: The order stays tracked if it is listed. A failure doesn't stop the review.
+    """
+    await venue.executor._process_cancel(_cancel_request(exchange="kraken_futures"))
+    venue.library.get_fills.return_value = _fills(0.25)
+    await venue.reconcile()
+    listed = MagicMock(spec=FuturesOpenOrdersSnapshot)
+    listed.orders = (SimpleNamespace(venue_order_id="ex-cancel"),)
+    venue.now += 61
+    with patch.object(
+        venue.executor,
+        "_current_native_inventory",
+        side_effect=OSError("broken") if fails else None,
+        return_value=CurrentFuturesInventoryRead(listed, None, "available"),
+    ):
+        if fails:
+            with pytest.raises(OSError, match="broken"):
+                await venue.executor._reconcile_with_exchange()
+        else:
+            assert await venue.executor._reconcile_with_exchange()
+    assert (venue.order is None) is fails

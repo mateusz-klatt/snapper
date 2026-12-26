@@ -2267,8 +2267,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Validate durable terminal status and cumulative fill before restoring.
 
         An unrecorded quantity stays unknown unless the venue reports a fill,
-        so a restart never turns it into a proven zero. A fill that the venue
-        client only inferred doesn't settle it either.
+        so a restart never turns it into a proven zero.
 
         Args:
             terminal: Highest scoped ``order_terminal`` / ``order_terminal_quantity`` row.
@@ -2295,9 +2294,34 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             else 0.0
         )
         if raw_cum is None:
-            inferred = snapshot is not None and _is_inferred_end(snapshot)
-            return status_lower == "expired", None if inferred else snap_filled or None
+            return status_lower == "expired", snap_filled or None
         return status_lower == "expired", max(float(raw_cum), snap_filled)
+
+    def _snapshot_of_final_fill(
+        self, terminal: VenueEventRow, snapshot: ExchangeOrderSnapshot | None
+    ) -> ExchangeOrderSnapshot | None:
+        """Drop a Futures read that can't settle a final quantity that nobody recorded.
+
+        Args:
+            terminal: Recorded end of the order.
+            snapshot: Venue read at the restore.
+
+        Returns:
+            The read, or None if it shows the order as open, only infers its end,
+            or doesn't account for the whole order.
+        """
+        if (
+            snapshot is None
+            or terminal["cum_fill_size"] is not None
+            or not isinstance(self.exchange_client, KrakenFuturesExchangeClient)
+        ):
+            return snapshot
+        ended = snapshot.status in (
+            ExchangeOrderStatusEnum.CLOSED,
+            ExchangeOrderStatusEnum.CANCELED,
+            ExchangeOrderStatusEnum.EXPIRED,
+        )
+        return snapshot if ended and _proven_cancelled_fill(snapshot) is not None else None
 
     async def _restore_confirmed_terminal(self, order: OrderRow, exchange: OrderExchange) -> bool:
         """Restore a confirmed cancel or expiry even if venue reads regress or fail.
@@ -2332,6 +2356,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         events = await self.repository.get_order_lifecycle_events([client_id])
         terminal = highest_terminal(scoped_order_events(order, events, shard, wallet))
+        terminal, reported = await self._read_reported_end(order, terminal, shard, wallet)
         if terminal is None:
             return False
         snapshot, _ = await self._resolve_recovery_snapshot(venue_id, order, {}, exchange)
@@ -2349,14 +2374,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             ),
             order.get("filled_size"),
         )
-        reported = await self._read_reported_fill(order, terminal, shard, wallet)
         if client_id in self.pending_orders:
             return True
         if seeds is None:
             raise RuntimeError("Cannot restore confirmed terminal without durable fill history")
         order, wire_type = _terminal_recovery_types(order)
         side = OrderSideEnum(order["side"])
-        expired, cum_qty = self._validated_terminal_restore_fields(terminal, snapshot)
+        expired, cum_qty = self._validated_terminal_restore_fields(
+            terminal, self._snapshot_of_final_fill(terminal, snapshot)
+        )
         update = _SyntheticTerminal(
             order_id=venue_id,
             exec_type="expired" if expired else "canceled",
@@ -2384,7 +2410,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 )
                 if self.pending_orders.get(client_id) is pending:
                     if cum_qty is None:
-                        self._resume_native_review(pending, terminal, snapshot, reported)
+                        await self._resume_native_review(pending, terminal, snapshot, reported)
                     if cum_qty is None and await self._review_unproven_cancel(pending, exchange):
                         pending.remember_terminal(update, private_stream=False)
                     else:
@@ -2396,7 +2422,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._flush_orphaned_inline(venue_id)
         return True
 
-    def _resume_native_review(
+    async def _resume_native_review(
         self,
         pending: PendingOrderState,
         terminal: VenueEventRow,
@@ -2406,9 +2432,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Go on with the review of a restored Futures order that has no final quantity.
 
         Args:
-            pending: Restored order.
+            pending: Restored order whose ``fill_lock`` the caller holds.
             terminal: Recorded end of the order. The review counts from there.
-            snapshot: Venue read at the restore. An inferred fill counts as reported.
+            snapshot: Venue read at the restore. Its fill counts as reported.
             reported: Highest unbooked quantity that was stored before the restart.
         """
         if not isinstance(self.exchange_client, KrakenFuturesExchangeClient):
@@ -2416,14 +2442,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         recorded_for = datetime.now(UTC) - terminal["timestamp"]
         pending.start_native_review(recorded_for.total_seconds())
         pending.kept_reported_fill = reported
-        if snapshot is not None and _is_inferred_end(snapshot):
+        if snapshot is not None and is_positive_finite(snapshot.filled):
             reported = max(reported, snapshot.filled)
         self._update_cancel_fill_floor(pending, reported_filled=reported, proven_filled=None)
+        await self._keep_reported_fill(
+            pending, cast(str, pending.exchange_order_id), ExchangeEnum.KRAKEN_FUTURES
+        )
 
-    async def _read_reported_fill(
-        self, order: OrderRow, terminal: VenueEventRow, shard: str, wallet: str
-    ) -> float:
-        """Read the highest quantity that the venue reported before a restart.
+    async def _read_reported_end(
+        self, order: OrderRow, terminal: VenueEventRow | None, shard: str, wallet: str
+    ) -> tuple[VenueEventRow | None, float]:
+        """Read what a Futures order was held for before a restart.
+
+        A report is stored only once the end of the order is confirmed. If that
+        end was withheld until the fill is booked, the report stands in for it,
+        without a quantity.
 
         Args:
             order: Active order row under recovery.
@@ -2432,30 +2465,33 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             wallet: Full wallet identity.
 
         Returns:
-            The stored quantity, or zero for an order without one.
+            The end of the order, if known, and its highest stored report or zero.
         """
-        if terminal["cum_fill_size"] is not None or not isinstance(
+        if (terminal is not None and terminal["cum_fill_size"] is not None) or not isinstance(
             self.exchange_client, KrakenFuturesExchangeClient
         ):
-            return 0.0
+            return terminal, 0.0
         repository = cast(SQLAlchemyRepository, self.repository)
         events = await repository.get_reported_fill_events(order["client_order_id"])
-        return max(
-            (
-                quantity
-                for event in scoped_order_events(order, events, shard, wallet)
-                if is_positive_finite(quantity := event["cum_fill_size"])
-            ),
-            default=0.0,
-        )
+        reports = [
+            event
+            for event in scoped_order_events(order, events, shard, wallet)
+            if is_positive_finite(event["cum_fill_size"])
+        ]
+        if not reports:
+            return terminal, 0.0
+        first = reports[0].copy()
+        first["cum_fill_size"] = None
+        return terminal or first, max(event["cum_fill_size"] or 0.0 for event in reports)
 
     async def _keep_reported_fill(
         self, pending: PendingOrderState, exchange_oid: str, exchange_name: OrderExchange
     ) -> None:
         """Store a reported fill that isn't booked yet, so that a restart still knows it.
 
-        The row is provisional. It says neither that the quantity is final nor
-        that it is booked. A failed write is tried again in the next cycle.
+        The row is provisional. It says that the order ended, but neither that
+        the quantity is final nor that it is booked. A failed write is tried
+        again in the next cycle.
 
         Args:
             pending: Tracked order whose ``fill_lock`` the caller holds.
@@ -2470,6 +2506,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         ):
             return
         client_id = pending.request.client_order_id
+        ended = pending.stream_terminal_pending
         try:
             instrument, strategy_tag = await self._order_terminal_metadata(
                 client_id, pending, exchange_name, pending.request.instrument
@@ -2482,6 +2519,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     "strategy_tag": strategy_tag,
                     "exchange_order_id": exchange_oid,
                     "client_order_id": client_id,
+                    "status": ended.exec_type if ended is not None else "canceled",
                     "cum_fill_size": reported,
                 }
             )
@@ -9203,7 +9241,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         it sticks — the 60s loop is the steady-state resolver for
         everything the inline paths could not settle. Confirmed cancel
         terminals that could not be recorded inline are retried first, so
-        the Kraken Futures early return cannot skip them.
+        the Kraken Futures early return cannot skip them. Futures reads its
+        inventory before it closes confirmed ends, because an order that is
+        listed as open again must not close in the same cycle. An order that
+        this cycle restores waits for the next one.
 
         Returns:
             True when the venue answered. False without a client, or when the
@@ -9217,8 +9258,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._enforce_live_halt_at_venue(self.exchange_client)
 
         if isinstance(self.exchange_client, KrakenFuturesExchangeClient):
-            await self._retry_native_confirmed_terminals(exchange_name)
-            return await self._recover_native_inventory_orders(self.exchange_client, exchange_name)
+            tracked = tuple(self.pending_orders)
+            try:
+                return await self._recover_native_inventory_orders(
+                    self.exchange_client, exchange_name
+                )
+            finally:
+                await self._retry_native_confirmed_terminals(exchange_name, tracked)
 
         try:
             await self._reconcile_order_reads(self.exchange_client, exchange_name)
@@ -9249,7 +9295,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._verify_unresolved_dispatched(adopted_this_cycle)
         await self._recover_orders_missing_db_row(exchange_name, adopted_this_cycle)
 
-    async def _retry_native_confirmed_terminals(self, exchange_name: OrderExchange) -> None:
+    async def _retry_native_confirmed_terminals(
+        self, exchange_name: OrderExchange, client_ids: tuple[str, ...] | None = None
+    ) -> None:
         """Retry confirmed terminals before observing native Futures inventory.
 
         The native inventory cannot infer terminal status from absence. A saved
@@ -9262,8 +9310,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         once the cancel finishes; any fill that still cannot be proven or booked
         stays held and escalates once. A failed read during a review is repeated
         until the fixed end of the review, so it cannot close an order too early.
+
+        Args:
+            exchange_name: Executor exchange.
+            client_ids: Orders to look at, or None for every tracked order.
         """
-        for client_id in tuple(self.pending_orders):
+        for client_id in tuple(self.pending_orders) if client_ids is None else client_ids:
             pending = self.pending_orders.get(client_id)
             if pending is None or pending.terminal_row_projection == "blocked":
                 continue
