@@ -40,6 +40,7 @@ from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.portfolio.fill_booking import record_unpriced_fee
 from snapper.application.portfolio.fill_booking import remember_uncovered_sale
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
@@ -629,7 +630,11 @@ class TradeService:
             event["exchange"],
             event.get("spot_financing"),
             fill_price,
-            event.get("venue_timestamp"),
+            proven_fill_time(
+                (event.get("exec_id"), event.get("trade_id")),
+                event.get("payload_json"),
+                event.get("venue_timestamp"),
+            ),
         )
         late = settle_late_purchase(terms, booking.signed_quantity, shard.uncovered_sales)
         effective_qty = resolve_effective_signed_quantity(

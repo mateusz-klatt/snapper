@@ -67,9 +67,7 @@ from snapper.application.oneshot_roundtrip.workflow import refuse_oneshot_signal
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.fill_booking import FLAT_POSITION_TOLERANCE
 from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
-from snapper.application.portfolio.fill_booking import PAPER_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
-from snapper.application.portfolio.fill_booking import REVERIFIED_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import AmbiguousSpotFinancingError
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
@@ -310,8 +308,6 @@ def _projection_calc_version(exchange: str) -> int:
     """Return the checkpoint fold version for an execution venue."""
     if exchange == ExchangeEnum.KRAKEN_FUTURES:
         return FUTURES_PROJECTION_CALC_VERSION
-    if exchange == ExchangeEnum.PAPER:
-        return PAPER_PROJECTION_CALC_VERSION
     return PROJECTION_CALC_VERSION
 
 
@@ -1595,16 +1591,6 @@ class TraderCoordinator(RegisterableProcess):
                 f"current version {current_version}"
             )
             return False
-        if (
-            known_older
-            and version == REVERIFIED_PROJECTION_CALC_VERSION
-            and checkpoint["last_venue_event_id"] is not None
-        ):
-            logger.info(
-                f"ZMQTrader: checkpoint {context.shard_key} carries funding accruals; "
-                f"restoring it for a check against the whole fill history"
-            )
-            return True
         reason = (
             "cannot be rebuilt because it carries funding accruals"
             if known_older
@@ -6779,6 +6765,7 @@ class TraderCoordinator(RegisterableProcess):
                 engine_fill,
                 contract_size=venue_event.get("linear_contract_size"),
                 spot_financing=venue_event.get("spot_financing"),
+                venue_payload=venue_event.get("payload_json"),
             )
         except UnusableFillAmountError:
             await self._hold_unusable_fill(engine, fill, venue_event=venue_event)
@@ -6824,17 +6811,17 @@ class TraderCoordinator(RegisterableProcess):
     ) -> UncoveredSales:
         """Derive the uncovered cash sales behind a checkpoint from its durable events.
 
-        The checkpoint row doesn't store them. They matter only when a purchase
+        The checkpoint row doesn't store them. They matter only when a fill
         follows in the delta, so other restores skip the read.
         """
-        if context.exchange in (ExchangeEnum.KRAKEN_FUTURES, ExchangeEnum.PAPER) or not any(
-            event["event_type"] == "fill_observed"
-            and (event["side"] or "").lower() == TradeSideEnum.BUY
-            for event in delta_events
+        repository = self.repository
+        if (
+            context.exchange != ExchangeEnum.KRAKEN
+            or not isinstance(repository, SQLAlchemyRepository)
+            or not any(event["event_type"] == "fill_observed" for event in delta_events)
         ):
             return ()
         watermark = checkpoint["last_venue_event_id"] or 0
-        repository = cast(SQLAlchemyRepository, self.repository)
         history = [
             event
             for event in await repository.get_venue_events_after(context.shard_key, 0)
@@ -7047,6 +7034,7 @@ class TraderCoordinator(RegisterableProcess):
             event["public_id"] = durable.get("public_id") or ""
             event["exec_id"] = durable["exec_id"]
             event["trade_id"] = durable["trade_id"]
+            event["payload_json"] = durable.get("payload_json")
         return event["exec_id"] or event["trade_id"]
 
     def _paired_leg_fill_context(

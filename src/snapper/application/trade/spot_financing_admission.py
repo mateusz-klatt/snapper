@@ -32,6 +32,7 @@ from snapper.application.portfolio.fill_booking import UncoveredSales
 from snapper.application.portfolio.fill_booking import booked_signed_quantity
 from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.portfolio.fill_booking import remember_uncovered_sale
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_position_quantity_unit
@@ -711,7 +712,12 @@ def _replay_fills(
             side, size, fee, fill.fee_asset, base_asset, quantity_unit
         )
         terms = CashFillTerms(
-            ExchangeEnum.KRAKEN, fill_financing, fill.fill_price or 0.0, fill.venue_timestamp
+            ExchangeEnum.KRAKEN,
+            fill_financing,
+            fill.fill_price or 0.0,
+            proven_fill_time(
+                (fill.exec_id, fill.trade_id), fill.payload_json, fill.venue_timestamp
+            ),
         )
         try:
             late = settle_late_purchase(terms, raw_delta, sales)

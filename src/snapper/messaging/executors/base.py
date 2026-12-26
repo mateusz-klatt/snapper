@@ -51,6 +51,9 @@ from snapper.application.oneshot_roundtrip.venue import is_oneshot_client
 from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
 from snapper.application.portfolio.account_view import build_portfolio_account_state
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
+from snapper.application.portfolio.fill_booking import AGGREGATED_FILL_KEY
+from snapper.application.portfolio.fill_booking import CORRECTIVE_EXEC_ID_PREFIX
+from snapper.application.portfolio.fill_booking import recorded_fee_entries
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
@@ -410,7 +413,7 @@ def _parse_fee_breakdown_payload(payload: str | None) -> list[ExecutionFeeBreakd
     if not isinstance(parsed, list):
         return None
     items: list[ExecutionFeeBreakdown] = []
-    for entry in parsed:
+    for entry in recorded_fee_entries(parsed):
         if not isinstance(entry, dict):
             return None
         asset = entry.get("asset")
@@ -1537,22 +1540,29 @@ def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     return None
 
 
-def _fee_breakdown_payload(execution: ExecutionUpdate) -> str:
+def _fee_breakdown_payload(execution: ExecutionUpdate, stored_size: float) -> str:
     """Preserve the venue's per-asset fee list without collapsing it.
 
     Args:
         execution: Execution update from the venue.
+        stored_size: Quantity of the durable fill row.
 
     Returns:
         A JSON list of asset and exact quantity. An empty list means the
         venue charged no fee. The scalar fee on the execution row is unchanged.
+        One more entry marks a row that covers more than this execution, because
+        the venue time then doesn't date the whole quantity.
     """
-    rows: list[dict[str, str]] = []
+    rows: list[dict[str, str | bool]] = []
     for item in execution.fees or []:
         quantity = item.quantity_decimal
         if not quantity:
             quantity = format(Decimal(str(item.quantity)), "f")
         rows.append({"asset": item.asset, "quantity": quantity})
+    if execution.last_qty is not None and not math.isclose(
+        stored_size, execution.last_qty, rel_tol=1e-6, abs_tol=1e-12
+    ):
+        rows.append({AGGREGATED_FILL_KEY: True})
     return json.dumps(rows, sort_keys=True)
 
 
@@ -11150,7 +11160,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             cum_qty=exchange_order.filled,
             last_qty=gap,
             last_price=fill_price,
-            exec_id=f"recon-{exchange_oid}-c{exchange_order.filled!r}",
+            exec_id=f"{CORRECTIVE_EXEC_ID_PREFIX}{exchange_oid}-c{exchange_order.filled!r}",
             cum_fee=cum_fee,
             cum_fee_currency=cum_fee_currency,
         )
@@ -13851,7 +13861,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "fee_asset": fill.fee_asset,
                 "exec_id": getattr(execution, "exec_id", None),
                 "trade_id": str(raw_tid) if raw_tid else None,
-                "payload_json": _fee_breakdown_payload(execution),
+                "payload_json": _fee_breakdown_payload(execution, accounting.durable_size),
                 "venue_timestamp": getattr(execution, "timestamp", None),
                 "strategy_tag": original_order.strategy_tag,
                 "liquidity_role": fill.liquidity_role,

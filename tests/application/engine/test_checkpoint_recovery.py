@@ -16,9 +16,7 @@ import pytest
 
 import snapper.application.engine.trader as trader_module
 from snapper.application.engine.trader import TraderCoordinator
-from snapper.application.portfolio.fill_booking import PAPER_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
-from snapper.application.portfolio.fill_booking import REVERIFIED_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.models import PositionStateModel
 from snapper.application.trade.trade_service import FillProjection
 from snapper.application.trade.trade_service import TradeService
@@ -49,11 +47,7 @@ def _make_checkpoint(
     return {
         "public_id": "cp-1",
         "shard_key": shard_key,
-        "projection_calc_version": (
-            PAPER_PROJECTION_CALC_VERSION
-            if shard_key.startswith("paper.")
-            else PROJECTION_CALC_VERSION
-        ),
+        "projection_calc_version": PROJECTION_CALC_VERSION,
         "position_qty": position_qty,
         "entry_price": entry_price,
         "position_opened_at": position_opened_at,
@@ -258,7 +252,7 @@ class TestCheckpointRecovery:
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-pid")
         mock_repo.shard_has_any_accruals = AsyncMock(return_value=True)
         checkpoint = _make_checkpoint()
-        checkpoint["projection_calc_version"] = REVERIFIED_PROJECTION_CALC_VERSION - 1
+        checkpoint["projection_calc_version"] = PROJECTION_CALC_VERSION - 1
         checkpoint["wallet_public_id"] = "w-1"
         recovered = await coord._recover_checkpoint_row(checkpoint, datetime.now(UTC))
         assert recovered is None
@@ -4347,7 +4341,9 @@ class TestUnpricedFeeAndFlatRestartRecovery:
         coord = _make_coord(monkeypatch)
         mock_repo = AsyncMock(spec=SQLAlchemyRepository)
         _set_sqlalchemy_repo(coord, mock_repo)
-        mock_repo.get_venue_events_after = AsyncMock(side_effect=[delta_events, all_events])
+        mock_repo.get_venue_events_after = AsyncMock(
+            side_effect=[delta_events, *([all_events] * (2 if delta_events else 1))]
+        )
         mock_repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst-btc-eur")
         mock_repo.shard_has_fill_gap = AsyncMock(return_value=False)
         mock_repo.shard_has_any_accruals = AsyncMock(return_value=False)

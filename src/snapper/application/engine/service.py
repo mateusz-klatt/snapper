@@ -47,6 +47,7 @@ from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.portfolio.fill_booking import remember_uncovered_sale
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
@@ -721,6 +722,7 @@ class TradingEngineService:
         contract_size: Decimal | None = None,
         spot_financing: SpotFillFinancing | None = None,
         leverage: int | None = None,
+        venue_payload: str | None = None,
     ) -> bool:
         """Apply a confirmed execution fill to engine state.
 
@@ -736,6 +738,8 @@ class TradingEngineService:
                 the coordinator (``"spot"``, ``"margin"``, or ``"unknown"``).
             leverage: Direct in-memory order margin leverage when ``spot_financing``
                 is omitted.
+            venue_payload: Payload of the durable fill event, which tells whether
+                the fill's time covers its whole quantity.
 
         Returns:
             True if fill was applied, False if duplicate.
@@ -774,7 +778,12 @@ class TradingEngineService:
             fee_asset=fill.fee_asset,
         )
         booking = resolve_fill_booking(fill_input)
-        terms = CashFillTerms(self.exchange, spot_financing, fill.last_price, fill.executed_at)
+        terms = CashFillTerms(
+            self.exchange,
+            spot_financing,
+            fill.last_price,
+            proven_fill_time((fill.trade_id,), venue_payload, fill.executed_at),
+        )
         late = settle_late_purchase(terms, booking.signed_quantity, self.uncovered_sales)
         raw_delta = late.signed_quantity
         start_qty, start_financing = spot_pool_before_fill(

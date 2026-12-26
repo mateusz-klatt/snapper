@@ -6,6 +6,7 @@ venue, or the shard must be held. Sales of coins that Snapper never bought
 (snapper#670) keep their treatment.
 """
 
+import json
 import math
 from collections.abc import Sequence
 from datetime import UTC
@@ -25,13 +26,11 @@ from snapper.application.engine.service import TradingEngineService
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.engine.trader import CheckpointRecoveryContext
 from snapper.application.engine.trader import TraderCoordinator
-from snapper.application.engine.trader import _projection_calc_version
-from snapper.application.portfolio.fill_booking import FUTURES_PROJECTION_CALC_VERSION
-from snapper.application.portfolio.fill_booking import PAPER_PROJECTION_CALC_VERSION
+from snapper.application.oneshot_roundtrip.evidence import _fee_assets
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
-from snapper.application.portfolio.fill_booking import REVERIFIED_PROJECTION_CALC_VERSION
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import UnresolvedLatePurchaseError
+from snapper.application.portfolio.fill_booking import proven_fill_time
 from snapper.application.risk.models import RiskConfigModel
 from snapper.application.risk.models import RiskEvaluator
 from snapper.application.trade.spot_financing_admission import _FillWitness
@@ -47,6 +46,13 @@ from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeProjectionCheckpointRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
+from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
+from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.messaging.executors.base import _fee_breakdown_payload
+from snapper.messaging.executors.base import _parse_fee_breakdown_payload
 from snapper.messaging.schemas.data import ExecutionData
 
 _WALLET = "019d0000-0000-7000-8000-000000001102"
@@ -71,6 +77,17 @@ class _Fill(NamedTuple):
     fee: float = 0.0
     fee_asset: str = "EUR"
     financing: SpotFillFinancing | None = "spot"
+    corrective: bool = False
+    aggregated: bool = False
+
+    @property
+    def payload(self) -> str:
+        """Return the stored payload, marked when the fill absorbed another one."""
+        return '[{"aggregated_fill": true}]' if self.aggregated else "[]"
+
+    def trade_id(self, number: int) -> str:
+        """Return the native trade id, or the synthetic id of a corrective fill."""
+        return f"recon-{number}" if self.corrective else f"trade-{number}"
 
     @property
     def at(self) -> datetime | None:
@@ -115,7 +132,8 @@ def _event(
         "fee": fill.fee,
         "fee_asset": fill.fee_asset,
         "exec_id": f"exec-{event_id}",
-        "trade_id": f"trade-{event_id}",
+        "trade_id": fill.trade_id(event_id),
+        "payload_json": fill.payload,
         "error": None,
         "venue_timestamp": fill.at,
         "received_at": _START + timedelta(hours=1, minutes=event_id),
@@ -148,7 +166,7 @@ def _apply_to_engine(engine: TradingEngineService, number: int, fill: _Fill) -> 
             timestamp=_START,
             session_id="s-1102",
             sequence_id=number,
-            trade_id=f"trade-{number}",
+            trade_id=fill.trade_id(number),
             exchange_order_id=f"order-{number}",
             client_order_id=f"cid-{number}",
             instrument="BTC-EUR",
@@ -165,6 +183,7 @@ def _apply_to_engine(engine: TradingEngineService, number: int, fill: _Fill) -> 
             wallet_public_id=_WALLET,
         ),
         spot_financing=fill.financing,
+        venue_payload=fill.payload,
     )
 
 
@@ -284,19 +303,6 @@ def test_late_purchase_gives_the_same_book_as_the_venue_order(arrival: list[_Fil
             [_Fill(1, "sell", 1.0, 150.0), _Fill(2, "buy", 0.5, 100.0)], 0.5, id="later-purchase"
         ),
         pytest.param(
-            [_Fill(1, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0)], 0.5, id="same-time"
-        ),
-        pytest.param(
-            [_Fill(2, "sell", 1.0, 150.0), _Fill(None, "buy", 0.5, 100.0)],
-            0.5,
-            id="purchase-without-time",
-        ),
-        pytest.param(
-            [_Fill(None, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0)],
-            0.5,
-            id="sale-without-time",
-        ),
-        pytest.param(
             [_Fill(2, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0, financing="margin")],
             0.5,
             id="margin-purchase",
@@ -312,14 +318,10 @@ def test_sale_of_external_coins_keeps_its_treatment(arrival: list[_Fill], quanti
     """A purchase that isn't proven to precede the sale is new inventory.
 
     Given: A cash sale of coins that Snapper never bought,
-    When: A later, simultaneous, untimed or differently financed purchase follows,
-    Then: The whole purchase opens a position at its own price, as before. A
-        live fill always has a venue time, so only stored events can lack one.
+    When: A later or differently financed purchase follows,
+    Then: The whole purchase opens a position at its own price, as before.
     """
-    books = [_shadow_book(arrival)]
-    if all(fill.at for fill in arrival):
-        books.append(_engine_book(arrival))
-    for book in books:
+    for book in (_shadow_book(arrival), _engine_book(arrival)):
         assert book.quantity == pytest.approx(quantity)
         assert book.entry == pytest.approx(100.0)
         assert book.realized == pytest.approx(0.0)
@@ -342,15 +344,44 @@ _MIXED_LOTS = [
         [_Fill(5, "sell", 1.0, 150.0), _Fill(6, "buy", 1.0, 140.0), _Fill(2, "buy", 2.0, 130.0)],
         id="booked-since-the-sale",
     ),
+    pytest.param(
+        [_Fill(5, "sell", 1.0, 250.0), _Fill(2, "buy", 1.0, 200.0), _Fill(1, "buy", 1.0, 100.0)],
+        id="older-purchase-after-the-sale-was-settled",
+    ),
+    pytest.param(
+        [_Fill(5, "sell", 1.0, 350.0), _Fill(1, "buy", 1.0, 200.0), _Fill(3, "sell", 1.0, 250.0)],
+        id="older-sale-after-a-newer-one-was-settled",
+    ),
+    pytest.param([_Fill(1, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0)], id="same-time"),
+    pytest.param(
+        [_Fill(2, "sell", 1.0, 150.0), _Fill(1, "buy", 0.5, 100.0, corrective=True)],
+        id="corrective-purchase",
+    ),
+    pytest.param(
+        [_Fill(2, "sell", 1.0, 150.0, corrective=True), _Fill(1, "buy", 0.5, 100.0)],
+        id="corrective-sale",
+    ),
+    pytest.param(
+        [_Fill(2, "sell", 1.0, 150.0), _Fill(3, "buy", 0.5, 100.0, aggregated=True)],
+        id="purchase-that-absorbed-a-missed-one",
+    ),
+    pytest.param(
+        [
+            _Fill(2, "sell", 1.0, 150.0),
+            _Fill(1, "buy", 1.0, 100.0),
+            _Fill(3, "sell", 0.5, 150.0, corrective=True),
+        ],
+        id="corrective-sale-after-a-settled-one",
+    ),
 ]
 
 
 @pytest.mark.parametrize("arrival", _MIXED_LOTS)
-def test_rest_with_an_unproven_entry_price_is_refused(arrival: list[_Fill]) -> None:
-    """A rest whose average price depends on the order is held, not guessed.
+def test_fill_with_an_unproven_result_is_refused(arrival: list[_Fill]) -> None:
+    """A result that depends on an unproven order of fills is held, not guessed.
 
-    Given: Several lots, and a late purchase larger than the sale it settles,
-    When: The engine and the shadow projection see the late purchase,
+    Given: Fills whose last one has no provable entry price, result or order,
+    When: The engine and the shadow projection see that last fill,
     Then: Both refuse it and nothing changes.
     """
     with pytest.raises(UnresolvedLatePurchaseError):
@@ -386,20 +417,59 @@ def test_repeated_delivery_changes_nothing() -> None:
     assert engine.portfolio.cash == pytest.approx(_CASH + 50.0)
 
 
-def test_other_venues_follow_their_own_rules() -> None:
-    """Cash venues settle a late purchase, and venues with shorts net it anyway.
+def test_other_venues_keep_their_rules() -> None:
+    """The rule needs Kraken's proof of a cash fill, so other venues don't get it.
 
     Given: A sale and an earlier purchase that arrives after it,
-    When: A cash-only venue and the paper venue fold them,
-    Then: Both end flat, and only the cash venue needed an uncovered sale.
+    When: The polled cash venue and the paper venue fold them,
+    Then: Neither remembers the sale. Paper nets both fills, and the cash venue
+        books the purchase as new inventory, as before.
     """
     fills = [
         _Fill(3, "sell", 1.0, 150.0, financing=None),
         _Fill(1, "buy", 1.0, 100.0, financing=None),
     ]
-    for exchange, uncovered in ((ExchangeEnum.WALUTOMAT, 1), (ExchangeEnum.PAPER, 0)):
-        assert len(_project(fills[:1], exchange).get("uncovered_sales", ())) == uncovered
-        assert _shadow_book(fills, exchange).quantity == pytest.approx(0.0)
+    for exchange, quantity in ((ExchangeEnum.WALUTOMAT, 1.0), (ExchangeEnum.PAPER, 0.0)):
+        assert _project(fills[:1], exchange).get("uncovered_sales") == ()
+        assert _shadow_book(fills, exchange).quantity == pytest.approx(quantity)
+
+
+@pytest.mark.parametrize("missing", [None, datetime(2026, 12, 26)])
+def test_only_an_aware_venue_time_dates_a_fill(missing: datetime | None) -> None:
+    """A missing or naive time proves nothing.
+
+    Given: A native execution id and no usable time,
+    When: The proven time of the fill is read,
+    Then: There is none, while an aware time of the same fill is kept.
+    """
+    assert proven_fill_time(("exec-1", None), None, missing) is None
+    assert proven_fill_time(("exec-1", None), None, _START) == _START
+
+
+def test_stored_fill_that_absorbed_another_is_marked() -> None:
+    """The mark on an aggregated row changes neither reader of its fees.
+
+    Given: A frame for 0.4 that is stored as 1.0, because 0.6 was missed,
+    When: Its payload is written and both fee readers parse it,
+    Then: The row is marked, dates nothing and still states its fee.
+    """
+    frame = ExecutionUpdate(
+        order_id="order-1",
+        exec_type="trade",
+        symbol="BTC-EUR",
+        side=OrderSideEnum.BUY,
+        order_type=ExchangeOrderTypeEnum.LIMIT,
+        order_status=ExchangeOrderStatusEnum.OPEN,
+        timestamp=_START,
+        last_qty=0.4,
+        fees=[ExecutionFeeBreakdown("EUR", 0.01, "0.010")],
+    )
+    payload = _fee_breakdown_payload(frame, 1.0)
+    assert proven_fill_time(("exec-1",), payload, _START) is None
+    assert proven_fill_time(("exec-1",), _fee_breakdown_payload(frame, 0.4), _START) == _START
+    assert _fee_assets(payload) == ["EUR"]
+    assert _parse_fee_breakdown_payload(payload) == [ExecutionFeeBreakdown("EUR", 0.01, "0.010")]
+    assert len(json.loads(payload)) == 2
 
 
 def test_admission_replay_agrees_with_the_position() -> None:
@@ -422,6 +492,7 @@ def test_admission_replay_agrees_with_the_position() -> None:
                 fee=fill.fee,
                 fee_asset=fill.fee_asset,
                 venue_timestamp=fill.at,
+                payload_json=fill.payload,
             )
             for number, fill in enumerate(fills, start=1)
         ]
@@ -496,6 +567,7 @@ async def _seed(repo: SQLAlchemyRepository, fills: Sequence[_Fill]) -> list[Venu
                     fee_asset=fill.fee_asset,
                     exec_id=event["exec_id"],
                     trade_id=event["trade_id"],
+                    payload_json=fill.payload,
                     venue_timestamp=fill.at,
                     received_at=event["received_at"],
                 )
@@ -637,47 +709,86 @@ async def test_restart_holds_mixed_lots(tmp_path: Path) -> None:
         await repo.engine.dispose()
 
 
-def test_only_cash_and_margin_spot_get_a_new_fold_version() -> None:
-    """Paper and Futures checkpoints stay valid.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fills",
+    [
+        pytest.param(
+            [
+                _Fill(5, "sell", 1.0, 250.0),
+                _Fill(2, "buy", 1.0, 200.0),
+                _Fill(1, "buy", 1.0, 100.0),
+            ],
+            id="older-purchase",
+        ),
+        pytest.param(
+            [
+                _Fill(5, "sell", 1.0, 350.0),
+                _Fill(1, "buy", 1.0, 200.0),
+                _Fill(3, "sell", 1.0, 250.0),
+            ],
+            id="older-sale",
+        ),
+    ],
+)
+async def test_restart_remembers_a_settled_sale(tmp_path: Path, fills: list[_Fill]) -> None:
+    """A restart after the settlement still refuses a fill that would change it.
 
-    Given: The fold changed for venues that sell cash inventory,
-    When: The checkpoint version of each venue is read,
-    Then: Paper and Futures keep theirs.
+    Given: A checkpoint after a sale and the late purchase that settled it,
+    When: The delta holds a fill older than that sale, on two restarts in a row,
+    Then: Each restart refuses the restore and holds the shard.
     """
-    assert _projection_calc_version(ExchangeEnum.KRAKEN) == PROJECTION_CALC_VERSION
-    assert _projection_calc_version(ExchangeEnum.WALUTOMAT) == PROJECTION_CALC_VERSION
-    assert _projection_calc_version(ExchangeEnum.PAPER) == PAPER_PROJECTION_CALC_VERSION == 5
-    assert _projection_calc_version(ExchangeEnum.KRAKEN_FUTURES) == FUTURES_PROJECTION_CALC_VERSION
+    repo = _repository(tmp_path / "settled.db")
+    try:
+        events = await _seed(repo, fills)
+        checkpoint = _checkpoint(fills[:2], events[1]["id"])
+        for _ in range(2):
+            coord = _coordinator(repo)
+            delta = [event.copy() for event in events[2:]]
+            await coord._resolve_spot_fill_financing(delta)
+            assert not await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, delta)
+            assert coord._refuse_failed_recovery_shard(_SHARD)
+    finally:
+        await repo.engine.dispose()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("version", "accruals", "watermark", "restored", "held"),
-    [
-        pytest.param(REVERIFIED_PROJECTION_CALC_VERSION, False, 1, False, False, id="rebuilt"),
-        pytest.param(REVERIFIED_PROJECTION_CALC_VERSION, True, 1, True, False, id="reverified"),
-        pytest.param(REVERIFIED_PROJECTION_CALC_VERSION, True, None, False, True, id="no-mark"),
-        pytest.param(REVERIFIED_PROJECTION_CALC_VERSION - 1, True, 1, False, True, id="older"),
-    ],
-)
-async def test_checkpoint_of_the_previous_fold_after_the_upgrade(
-    version: int, accruals: bool, watermark: int | None, restored: bool, held: bool
-) -> None:
-    """An upgrade neither drops accruals nor holds a healthy margin shard.
+async def test_checkpoint_with_a_phantom_position_is_not_trusted(tmp_path: Path) -> None:
+    """A checkpoint from before this rule can't bring back a position that isn't there.
 
-    Given: A Kraken checkpoint of an earlier fold, with or without accruals,
-    When: The version gate runs after the upgrade,
-    Then: Without accruals the shard is rebuilt from its events. With accruals
-        the previous fold is restored for the check against the whole history,
-        and anything older or without a watermark is held.
+    Given: The books of an earlier release, which kept the late purchase open,
+    When: The coordinator compares them with the whole fill history,
+    Then: The check fails and the node doesn't certify its positions.
+    """
+    fills = [_Fill(3, "sell", 1.0, 150.0), _Fill(1, "buy", 1.0, 100.0)]
+    repo = _repository(tmp_path / "phantom.db")
+    try:
+        events = await _seed(repo, fills)
+        coord = _coordinator(repo)
+        checkpoint = _checkpoint(fills, events[1]["id"])
+        checkpoint["position_qty"] = 1.0
+        checkpoint["entry_price"] = 100.0
+        checkpoint["realized_pnl"] = 0.0
+        assert await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, [])
+        assert not await coord._checkpoint_fill_evidence_certain(_SHARD, _WALLET, checkpoint)
+        assert coord._recovery_certification_failed
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_repository_without_history_has_no_uncovered_sales() -> None:
+    """Only the SQL repository can replay the history behind a checkpoint.
+
+    Given: A coordinator with another repository and a fill in the delta,
+    When: The uncovered sales are derived,
+    Then: There are none and nothing is read.
     """
     coord = TraderCoordinator()
-    repo = AsyncMock(spec=SQLAlchemyRepository)
-    repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="inst")
-    repo.shard_has_any_accruals = AsyncMock(return_value=accruals)
-    coord.repository = repo
-    checkpoint = _checkpoint([_Fill(1, "buy", 1.0, 100.0, financing="margin")], 1)
-    checkpoint["projection_calc_version"] = version
-    checkpoint["last_venue_event_id"] = watermark
-    assert await coord._checkpoint_version_allows_restore(_CONTEXT, checkpoint) is restored
-    assert (_SHARD in coord._checkpoint_recovered_shard_keys) is held
+    coord.repository = AsyncMock()
+    fill = _Fill(1, "buy", 1.0, 100.0)
+    sales = await coord._checkpoint_uncovered_sales(
+        _CONTEXT, _checkpoint([fill], 1), [_event(2, fill)]
+    )
+    assert sales == ()
+    coord.repository.get_venue_events_after.assert_not_awaited()

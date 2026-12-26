@@ -3277,7 +3277,9 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
+        engine.apply_fill.assert_called_once_with(
+            fill, contract_size=None, spot_financing=None, venue_payload=None
+        )
 
     async def test_partial_fill_does_not_retire_rearm_cid(
         self, monkeypatch: pytest.MonkeyPatch
@@ -3291,7 +3293,9 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch)
         fill = _make_fill(client_order_id="order-123", status="partial")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
+        engine.apply_fill.assert_called_once_with(
+            fill, contract_size=None, spot_financing=None, venue_payload=None
+        )
         assert "order-123" not in coord._rearm_retired_cids
 
     async def test_fill_matched_by_instrument_exchange_fallback(
@@ -3306,7 +3310,9 @@ class TestFillApplication:
         coord, engine = _make_engine_with_inflight(monkeypatch, client_order_id="new-order-456")
         fill = _make_fill(client_order_id="old-order-123")
         await coord._handle_execution_fill("orders.events.kraken.BTC-USD.executed", fill)
-        engine.apply_fill.assert_called_once_with(fill, contract_size=None, spot_financing=None)
+        engine.apply_fill.assert_called_once_with(
+            fill, contract_size=None, spot_financing=None, venue_payload=None
+        )
 
     async def test_fill_no_matching_engine(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify fill for unknown instrument is logged and dropped.
@@ -7449,7 +7455,7 @@ async def test_purchase_after_the_route_expired_settles_the_earlier_sale(
         await coord._dispatch_order_event(fill_topic, purchase.publish_to(fill_topic))
     assert engine.booked_by_order["order-123"] == Decimal("0.25")
     assert engine.position_qty == pytest.approx(0.0)
-    assert engine.uncovered_sales == ()
+    assert [(sale.quantity, sale.settled) for sale in engine.uncovered_sales] == [(0.0, True)]
     assert engine.portfolio.positions["BTC-USD"].realized_pnl == pytest.approx(
         25.0 - purchase.fee - sale.fee
     )
