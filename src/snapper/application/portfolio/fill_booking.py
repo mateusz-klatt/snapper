@@ -9,6 +9,8 @@ as output from the current rules.
 
 import math
 from dataclasses import dataclass
+from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -208,7 +210,15 @@ binary rounding without admitting a two-step remainder.
 
 _BASE_ASSET_QUANTITY_UNIT = "base_asset"
 _CONTRACT_QUANTITY_UNIT = "contract_count"
-PROJECTION_CALC_VERSION = 5
+PROJECTION_CALC_VERSION = 6
+PAPER_PROJECTION_CALC_VERSION = 5
+REVERIFIED_PROJECTION_CALC_VERSION = 5
+"""Older cash and margin fold that differs only when a purchase arrives late.
+
+A checkpoint from it that can't be rebuilt may still be restored, because the
+restore compares it with the whole history under the current fold and refuses
+every difference.
+"""
 FUTURES_PROJECTION_CALC_VERSION = 4
 
 
@@ -423,6 +433,153 @@ def resolve_effective_signed_quantity(
         leverage=leverage,
     )
     return clamp_signed_quantity(position_qty, signed_qty, allow_short=allow_short)
+
+
+@dataclass(frozen=True)
+class UncoveredSale:
+    """Part of a cash sale that exceeded the recorded inventory.
+
+    Attributes:
+        quantity: Sold base quantity that closed no recorded inventory.
+        price: Sale price in the quote currency.
+        sold_at: Venue time of the sale.
+        alone: True while the sale met a flat position and nothing was booked
+            since. Only then does a larger late purchase leave a rest whose
+            entry price is known.
+    """
+
+    quantity: float
+    price: float
+    sold_at: datetime
+    alone: bool
+
+
+type UncoveredSales = tuple[UncoveredSale, ...]
+"""Uncovered cash sales of one shard, oldest first."""
+
+
+@dataclass(frozen=True)
+class CashFillTerms:
+    """What decides whether a fill can belong to an uncovered cash sale.
+
+    Attributes:
+        exchange: Immutable execution venue identity.
+        spot_financing: Durable financing classification of the fill.
+        price: Execution price in the quote currency.
+        executed_at: Venue time of the fill, when the venue reported one.
+    """
+
+    exchange: str
+    spot_financing: SpotFillFinancing | None
+    price: float
+    executed_at: datetime | None
+
+
+@dataclass(frozen=True)
+class LatePurchase:
+    """Result of matching one fill with earlier booked, uncovered sales.
+
+    Attributes:
+        signed_quantity: Signed quantity that is still to be booked.
+        realized_pnl: Result of the matched quantity before fees.
+        uncovered_sales: Uncovered sales that remain.
+    """
+
+    signed_quantity: float
+    realized_pnl: float
+    uncovered_sales: UncoveredSales
+
+
+class UnresolvedLatePurchaseError(AmbiguousSpotFinancingError):
+    """Raised when a late purchase would leave a position with an unknown entry price."""
+
+
+def _cash_fill_time(terms: CashFillTerms) -> datetime | None:
+    """Return the venue time of a proven cash fill, or ``None`` when it can't be matched."""
+    if terms.executed_at is None or terms.executed_at.tzinfo is None:
+        return None
+    if terms.exchange == ExchangeEnum.KRAKEN:
+        return terms.executed_at if terms.spot_financing == "spot" else None
+    return None if fill_allows_short(terms.exchange) else terms.executed_at
+
+
+def settle_late_purchase(
+    terms: CashFillTerms, signed_qty: float, sales: UncoveredSales
+) -> LatePurchase:
+    """Match a purchase that arrives after the sale it paid for.
+
+    A lost private stream can deliver a purchase after the sale of the same
+    coins. The sale was then booked against a flat position and clamped, so
+    booking the purchase in full would leave a position the venue doesn't hold.
+    A cash purchase with an earlier venue time than an uncovered sale therefore
+    settles that sale first. Only the rest changes the position.
+
+    A purchase made after the sale is new inventory and matches nothing. The
+    same holds for margin fills, unproven financing and fills without a venue
+    time.
+
+    A purchase that the sales use up closes every lot, so its result doesn't
+    depend on the order. If a rest stays open, its average entry price does. It
+    is known only for a single sale that met a flat position with nothing booked
+    since. Every other rest is refused, so the shard is held instead of showing
+    a wrong entry price and result.
+
+    Args:
+        terms: Venue, financing, price and time of the fill.
+        signed_qty: Booked signed quantity of the fill.
+        sales: Uncovered sales of the shard, oldest first.
+
+    Returns:
+        The quantity left to book, the realized result and the remaining sales.
+
+    Raises:
+        UnresolvedLatePurchaseError: If the rest has no provable entry price.
+    """
+    bought_at = _cash_fill_time(terms)
+    if not sales or bought_at is None or not signed_qty > 0.0:
+        return LatePurchase(signed_qty, 0.0, sales)
+    left = signed_qty
+    realized = 0.0
+    remaining: list[UncoveredSale] = []
+    for sale in sales:
+        matched = min(left, sale.quantity) if bought_at < sale.sold_at else 0.0
+        left -= matched
+        realized += matched * (sale.price - terms.price)
+        if sale.quantity - matched >= FLAT_POSITION_TOLERANCE:
+            remaining.append(replace(sale, quantity=sale.quantity - matched))
+    if left < FLAT_POSITION_TOLERANCE:
+        left = 0.0
+    if 0.0 < left < signed_qty and not (len(sales) == 1 and sales[0].alone):
+        raise UnresolvedLatePurchaseError(
+            "Late cash purchase exceeds the sales it settles and its entry price is unproven"
+        )
+    return LatePurchase(left, realized, tuple(remaining))
+
+
+def remember_uncovered_sale(
+    terms: CashFillTerms, signed_qty: float, effective_qty: float, sales: UncoveredSales
+) -> UncoveredSales:
+    """Keep the part of a cash sale that the clamp at flat left out.
+
+    Args:
+        terms: Venue, financing, price and time of the fill.
+        signed_qty: Booked signed quantity before clamping.
+        effective_qty: Signed quantity that was applied to the position.
+        sales: Uncovered sales known before this fill.
+
+    Returns:
+        The sales in time order, with this one added when it is a proven cash
+        sale that exceeds the position. Sales from before this fill are no
+        longer alone.
+    """
+    known = tuple(replace(sale, alone=False) for sale in sales)
+    sold_at = _cash_fill_time(terms)
+    excess = effective_qty - signed_qty
+    if sold_at is None or signed_qty >= 0.0 or not excess >= FLAT_POSITION_TOLERANCE:
+        return known
+    alone = not sales and effective_qty >= 0.0
+    sale = UncoveredSale(excess, terms.price, sold_at, alone)
+    return tuple(sorted((*known, sale), key=lambda item: item.sold_at))
 
 
 def spot_pool_before_fill(
