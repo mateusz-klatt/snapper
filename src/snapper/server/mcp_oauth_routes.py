@@ -103,7 +103,7 @@ _READ_ONLY_SUPPORTED_SCOPES = (SNAPPER_READ, OFFLINE_ACCESS)
 """Scopes named in discovery documents while ``MCP_CHATGPT_READ_ONLY`` is true.
 
 ``snapper.account.read`` is omitted while read-only; when
-``MCP_CHATGPT_READ_ONLY`` is false, all seven catalog scopes are advertised and
+``MCP_CHATGPT_READ_ONLY`` is false, all eight catalog scopes are advertised and
 ``/authorize`` narrows valid requests to each client's registered
 ``allowed_scopes`` (RFC 6749 §3.3), so existing read-only clients keep their
 exact read-only grant.

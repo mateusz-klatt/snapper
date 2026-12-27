@@ -23,6 +23,7 @@ from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TEST_DURATION
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRound
@@ -46,6 +47,10 @@ class KeeperRequestError(Exception):
 
     The text names no amount and no secret, so it can be shown.
     """
+
+
+class KeeperRequestUnknownError(KeeperRequestError):
+    """The database gave no answer, so nobody knows whether the request is stored."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +198,14 @@ def _waiting_request(state: KeeperState, now: datetime) -> KeeperRequest | None:
     return None
 
 
+def _unknown(error: Exception) -> KeeperRequestUnknownError:
+    """Say that a write has no answer."""
+    return KeeperRequestUnknownError(
+        f"Nobody knows whether the request is stored ({type(error).__name__}). "
+        "Look at status before you ask again"
+    )
+
+
 def _name(request: KeeperRequest) -> str:
     """Name a request for an operator."""
     what = "request to close" if request.side is None else "test of"
@@ -239,10 +252,7 @@ class KeeperDesk:
         try:
             await self.tables.save_request(stamped)
         except Exception as error:
-            raise KeeperRequestError(
-                f"Nobody knows whether the request is stored ({type(error).__name__}). "
-                "Look at status before you ask again"
-            ) from error
+            raise _unknown(error) from error
         return stamped
 
     async def _look(self, request: KeeperRequest) -> tuple[KeeperRound, ...] | None:
@@ -326,6 +336,70 @@ class KeeperDesk:
             "health of the futures executor"
         )
 
+    async def hand_in_test(self, request: KeeperRequest) -> KeeperRequest:
+        """Ask for a test without waiting for it, and only if it disturbs nobody.
+
+        Args:
+            request: The test, with a side and a size.
+
+        Returns:
+            The request as it is stored.
+
+        Raises:
+            KeeperRequestError: Nothing was asked for, or nobody knows
+                (:class:`KeeperRequestUnknownError`).
+        """
+        request = request.model_copy(update={"asked_at": self.clock()})
+        state = await self.read()
+        obstacle = self._find_obstacle(state, request) or _find_strategy_time(state, request)
+        return await self._hand_in(request, state, obstacle)
+
+    async def hand_in_end(self, request: KeeperRequest) -> KeeperRequest:
+        """Ask for the end of a test without waiting for it. It never ends a strategy's round.
+
+        The request carries the time before the look at the records. So the loop leaves alone
+        whatever the strategy opens after that look.
+
+        Args:
+            request: The request, without a side and a size.
+
+        Returns:
+            The request as it is stored.
+
+        Raises:
+            KeeperRequestError: Nothing was asked for, or nobody knows
+                (:class:`KeeperRequestUnknownError`).
+        """
+        request = request.model_copy(update={"asked_at": self.clock()})
+        state = await self.read()
+        return await self._hand_in(request, state, self._find_end_obstacle(state, request))
+
+    async def _hand_in(
+        self, request: KeeperRequest, state: KeeperState, obstacle: str | None
+    ) -> KeeperRequest:
+        """Store a request unless something speaks against it or somebody was faster."""
+        if obstacle is not None:
+            raise KeeperRequestError(f"Nothing was asked for: {obstacle}")
+        try:
+            is_stored = await self.tables.replace_request(request, state.instructions.request)
+        except Exception as error:
+            raise _unknown(error) from error
+        if not is_stored:
+            raise KeeperRequestError("Nothing was asked for: another request arrived first")
+        return request
+
+    def _find_end_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
+        """Return why there is no test that the request could end."""
+        waiting = _waiting_request(state, self.clock())
+        if waiting is not None:
+            return f"the loop still has the {_name(waiting)}"
+        rounds = [item for item in state.of(request.mode, request.instrument) if not item.is_over]
+        if not rounds:
+            return "nothing is open"
+        if any(item.first.round_number == 0 for item in rounds):
+            return "the position belongs to the strategy"
+        return None
+
     def _find_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
         """Return why the loop would not begin a test now, as far as the database knows."""
         instructions, mode = state.instructions, request.mode
@@ -339,6 +413,23 @@ class KeeperDesk:
         if any(not item.is_over for item in state.of(mode, request.instrument)):
             return "the loop already has a position in this contract"
         return instructions.obstacle_for(mode) or _obstacle_of(target, state.result_usd(mode))
+
+
+def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | None:
+    """Return why a test could keep the strategy from opening, or None.
+
+    The strategy isn't heard while a test is open.
+    """
+    scope = _settings_scope(request.mode, request.instrument)
+    target = read_target(state.instructions.targets, scope)
+    assert target is not None
+    plan, now = target.plan, request.asked_at
+    today = now.astimezone(plan.zone).date()
+    for day in (today, today + timedelta(days=1)):
+        starts_at, ends_at = plan.moment(day, plan.open_from), plan.moment(day, plan.open_until)
+        if starts_at - TEST_PATIENCE - TEST_DURATION < now < ends_at:
+            return "the strategy may open a position before the test is over"
+    return None
 
 
 def _obstacle_of(target: KeeperTarget | None, result_usd: Decimal) -> str | None:

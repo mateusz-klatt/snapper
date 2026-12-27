@@ -169,6 +169,14 @@ class FakeTables(KeeperTables):
         document = request.model_dump(mode="json")
         self.instructions = replace(self.instructions, request=document)
 
+    async def replace_request(self, request: KeeperRequest, expected: JsonValue) -> bool:
+        """Store a request unless another one arrived since it was read."""
+        self.answer("replace_request")
+        if self.instructions.request != expected:
+            return False
+        await self.save_request(request)
+        return True
+
     async def turn_off(self) -> None:
         """Remember that the switch was turned off."""
         self.answer("turn_off")

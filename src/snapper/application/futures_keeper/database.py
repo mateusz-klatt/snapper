@@ -23,6 +23,7 @@ from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -135,6 +136,21 @@ class KeeperTables:
                 FUTURES_KEEPER_REQUEST,
                 request.model_dump(mode="json"),
                 updated_by=request.asked_by,
+            )
+
+    async def replace_request(self, request: KeeperRequest, expected: JsonValue) -> bool:
+        """Store what somebody asks for, unless another request arrived in the meantime.
+
+        Args:
+            request: The new request.
+            expected: The request that the caller has seen, as it is stored, or None.
+
+        Returns:
+            False if the stored request is another one. Then nothing changes.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await self._settings.replace_futures_keeper_request(
+                request.model_dump(mode="json"), expected, updated_by=request.asked_by
             )
 
     async def turn_off(self) -> None:

@@ -10,6 +10,8 @@ SNAPPER_PROPOSE = "snapper.propose"
 """Propose orders for the owner to confirm in the web app."""
 SNAPPER_TRADE = "snapper.trade"
 """Place and cancel orders directly through MCP without web confirmation."""
+SNAPPER_FUTURES = "snapper.futures"
+"""Ask the futures target keeper for played tests. It trades nothing."""
 SNAPPER_REVIEW_WRITE = "snapper.review.write"
 SNAPPER_RESEARCH_WRITE = "snapper.research.write"
 OFFLINE_ACCESS = "offline_access"
@@ -26,6 +28,7 @@ VALID_OAUTH_SCOPES = frozenset(
         SNAPPER_ACCOUNT_READ,
         SNAPPER_PROPOSE,
         SNAPPER_TRADE,
+        SNAPPER_FUTURES,
         SNAPPER_REVIEW_WRITE,
         SNAPPER_RESEARCH_WRITE,
         OFFLINE_ACCESS,
@@ -37,6 +40,7 @@ SUPPORTED_SCOPE_ORDER: tuple[str, ...] = (
     SNAPPER_ACCOUNT_READ,
     SNAPPER_PROPOSE,
     SNAPPER_TRADE,
+    SNAPPER_FUTURES,
     SNAPPER_REVIEW_WRITE,
     SNAPPER_RESEARCH_WRITE,
     OFFLINE_ACCESS,
@@ -47,6 +51,7 @@ READING_OAUTH_SCOPES = frozenset({SNAPPER_READ, SNAPPER_ACCOUNT_READ})
 """A tool that needs nothing else changes nothing."""
 
 _PROPOSING_SCOPES = READING_OAUTH_SCOPES | {SNAPPER_PROPOSE}
+_FUTURES_SCOPES = frozenset({SNAPPER_READ, SNAPPER_FUTURES})
 
 TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "list_instruments": frozenset({SNAPPER_READ}),
@@ -72,6 +77,9 @@ TOOL_OAUTH_SCOPES: dict[str, frozenset[str]] = {
     "market_data_health": frozenset({SNAPPER_READ}),
     "submit_manual_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
     "cancel_order": frozenset({SNAPPER_READ, SNAPPER_TRADE}),
+    "get_futures_keeper": _FUTURES_SCOPES,
+    "start_futures_test": _FUTURES_SCOPES,
+    "end_futures_test": _FUTURES_SCOPES,
     "submit_ai_review_decision": frozenset({SNAPPER_READ, SNAPPER_REVIEW_WRITE}),
     "list_pending_ai_reviews": frozenset({SNAPPER_READ, SNAPPER_REVIEW_WRITE}),
     "submit_market_view": frozenset({SNAPPER_READ, SNAPPER_RESEARCH_WRITE}),
@@ -92,6 +100,7 @@ _SCOPE_PERMISSIONS: dict[str, frozenset[Permission]] = {
     SNAPPER_ACCOUNT_READ: frozenset({Permission.READ_ACCOUNT_STATE}),
     SNAPPER_PROPOSE: frozenset({Permission.PROPOSE_ORDERS}),
     SNAPPER_TRADE: frozenset({Permission.CREATE_ORDERS, Permission.CANCEL_ORDERS}),
+    SNAPPER_FUTURES: frozenset(),
     SNAPPER_REVIEW_WRITE: frozenset({Permission.SUBMIT_AI_REVIEW_DECISION}),
     SNAPPER_RESEARCH_WRITE: frozenset({Permission.SUBMIT_MARKET_VIEW}),
     OFFLINE_ACCESS: frozenset(),
@@ -125,8 +134,8 @@ def oauth_scope_ceiling(*, read_only: bool) -> frozenset[str]:
     With ``read_only=True`` (the default), the ceiling is
     :data:`INITIAL_OAUTH_SCOPE_CEILING`. With ``read_only=False``, the ceiling
     opens to :data:`VALID_OAUTH_SCOPES` so explicitly opted-in clients can
-    propose, place and cancel orders (including live orders within caps), and
-    submit AI review decisions and market views.
+    propose, place and cancel orders (including live orders within caps), play
+    tests of the futures keeper, and submit AI review decisions and market views.
 
     Args:
         read_only: Value of ``MCP_CHATGPT_READ_ONLY``.

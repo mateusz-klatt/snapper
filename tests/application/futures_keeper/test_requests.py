@@ -13,6 +13,7 @@ import pytest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
+from snapper.application.futures_keeper.requests import KeeperRequestUnknownError
 from snapper.application.futures_keeper.requests import describe
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -23,6 +24,7 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
@@ -439,3 +441,131 @@ async def test_status_describes_settings_and_records(office: Office) -> None:
     ]
     office.tables.instructions = replace(office.tables.instructions, targets=None)
     assert describe(await office.desk.read(), office.clock())["targets"] == {BTC: None, ETH: None}
+
+
+def _rehearse(office: Office, clock: str = "12:00") -> None:
+    """Set the switch to rehearsals and the time to one without the strategy."""
+    office.clock.move_to(clock)
+    office.tables.instructions = replace(office.tables.instructions, switch="dry_run")
+
+
+async def test_handed_in_requests_do_not_wait_for_the_loop(office: Office) -> None:
+    """Hand in a test and its end, and let the loop do both later.
+
+    Given: A switch for rehearsals and the strategy's hours over.
+    When: Somebody hands in a test, the loop runs, and then the end of the test.
+    Then: Nothing is printed or waited for, the loop plays both, and Kraken hears nothing.
+    """
+    _rehearse(office)
+    stored = await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.request == stored.model_dump(mode="json")
+    assert not office.tables.records
+    await office.wait(5)
+    (played,) = (await office.desk.read()).of("dry_run", ETH)
+    assert (played.first.round_number, played.is_over) == (stored.round_number, False)
+    await office.desk.hand_in_end(office.request(None, mode="dry_run"))
+    for _ in range(10):
+        await office.wait(5)
+    (played,) = (await office.desk.read()).of("dry_run", ETH)
+    assert played.is_over
+    assert not office.kraken.sent
+    assert not office.lines
+
+
+@pytest.mark.parametrize(
+    ("clock", "is_refused"),
+    [("07:54", False), ("07:56", True), ("09:59", True), ("10:00", False), ("23:30", False)],
+)
+async def test_handed_in_test_leaves_the_strategy_its_hours(
+    office: Office, clock: str, is_refused: bool
+) -> None:
+    """Refuse a test that could still be open when the strategy wants to open.
+
+    Given: A strategy that opens between nine and ten, and a test of an hour that may begin
+        five minutes late.
+    When: Somebody hands in a test at different times.
+    Then: It is refused from 65 minutes before nine until ten.
+    """
+    _rehearse(office, clock)
+    if is_refused:
+        with pytest.raises(KeeperRequestError, match="the strategy may open a position"):
+            await office.desk.hand_in_test(office.request(mode="dry_run"))
+    else:
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert (office.tables.instructions.request is None) is is_refused
+
+
+async def test_handed_in_test_needs_what_every_test_needs(office: Office) -> None:
+    """Keep the checks of the command.
+
+    Given: A switch that is off.
+    When: Somebody hands in a test.
+    Then: It is refused and nothing is stored.
+    """
+    _rehearse(office)
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    with pytest.raises(KeeperRequestError, match="Nothing was asked for: the switch is off"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.request is None
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("nothing", "nothing is open"),
+        ("strategy", "the position belongs to the strategy"),
+        ("waiting", "the loop still has the"),
+    ],
+)
+async def test_handed_in_end_is_only_for_tests(office: Office, case: str, message: str) -> None:
+    """Never end what isn't a test, and never replace a request that waits.
+
+    Given: No position, one of the strategy, or a request that the loop hasn't seen.
+    When: Somebody hands in the end of a test.
+    Then: It is refused and the stored request stays.
+    """
+    if case == "strategy":
+        office.book("09:10")
+    if case == "waiting":
+        await office.tables.save_request(office.request(instrument=BTC))
+    stored = office.tables.instructions.request
+    with pytest.raises(KeeperRequestError, match=f"Nothing was asked for: {message}"):
+        await office.desk.hand_in_end(office.request(None))
+    assert office.tables.instructions.request == stored
+
+
+async def test_handed_in_request_never_replaces_a_faster_one(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lose against an operator who asks at the same moment.
+
+    Given: An operator whose request arrives after the look at the settings.
+    When: Somebody hands in a test.
+    Then: It is refused, and the operator's request stays.
+    """
+    _rehearse(office)
+    faster = office.request(None, instrument=BTC)
+    replace_request = office.tables.replace_request
+
+    async def arrive_late(request: KeeperRequest, expected: JsonValue) -> bool:
+        """Let the operator be faster."""
+        await office.tables.save_request(faster)
+        return await replace_request(request, expected)
+
+    monkeypatch.setattr(office.tables, "replace_request", arrive_late)
+    with pytest.raises(KeeperRequestError, match="another request arrived first"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.request == faster.model_dump(mode="json")
+
+
+async def test_handed_in_request_without_an_answer_is_unknown(office: Office) -> None:
+    """Don't call a request refused that may be stored.
+
+    Given: A database that doesn't answer the write.
+    When: Somebody hands in a test.
+    Then: The error says that nobody knows.
+    """
+    _rehearse(office)
+    office.tables.failures.add("replace_request")
+    with pytest.raises(KeeperRequestUnknownError, match="Nobody knows whether"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))

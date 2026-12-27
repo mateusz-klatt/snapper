@@ -2659,7 +2659,7 @@ Copy the exact redirect URI shown in the ChatGPT connector's OAuth settings.
 | `--name NAME` | string | required | Exact client name for the future consent screen |
 | `--redirect-uri URI` | string, repeatable | required | Exact registered callback URI |
 | `--auth-method METHOD` | string | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
-| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.review.write`, `snapper.research.write` |
+| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.futures`, `snapper.review.write`, `snapper.research.write` |
 
 Redirect URIs are stored without normalization because the authorization flow
 must compare them exactly. The command accepts HTTPS URIs and HTTP only for the
@@ -2674,6 +2674,7 @@ operators may opt a specific client in to `snapper.propose` (paper order
 proposals confirmed in the web app), `snapper.trade` (direct
 `submit_manual_order` and `cancel_order` without web confirmation — live
 wallets remain gated by `halted` and `live_caps_row_required`),
+`snapper.futures` (tests of the futures target keeper, only played),
 `snapper.review.write`, and `snapper.research.write`. `snapper.read` is always
 required.
 
