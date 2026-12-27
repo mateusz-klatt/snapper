@@ -8,6 +8,7 @@ from typing import cast
 
 import pytest
 
+from snapper.application.portfolio import pnl_timeline_service
 from snapper.application.portfolio.pnl_timeline import PnlTimelineWorkBudgetError
 from snapper.application.portfolio.pnl_timeline import published_minutes
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
@@ -32,6 +33,12 @@ from tests.application.portfolio.test_pnl_timeline_service import _ref
 
 _SPAN = 1500
 _CARRY = PnlSeriesReadPolicy(carry_valuation=True)
+
+
+@pytest.fixture
+def _sparse_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read published minutes alone, as a request over the dense limit does."""
+    monkeypatch.setattr(pnl_timeline_service, "PNL_TIMELINE_DENSE_WORK_UNITS", 0)
 
 
 class _BoundedRepo(FakeRepo):
@@ -61,6 +68,17 @@ class _BoundedRepo(FakeRepo):
             for row in await super().get_pnl_timeline_candles(refs, as_of, as_of, as_of)
             if any(lower <= row["open_at"] <= upper for lower, upper in open_intervals)
         ]
+        self.mark_rows += len(rows)
+        return rows
+
+    async def get_pnl_latest_timeline_candles(
+        self,
+        ref: InstrumentSymbolRefRow,
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Count the rows a gap search returns, not those the database skips."""
+        rows = await super().get_pnl_latest_timeline_candles(ref, open_intervals, as_of)
         self.mark_rows += len(rows)
         return rows
 
@@ -122,7 +140,7 @@ async def _series(
     )
 
 
-@pytest.mark.parametrize("carry_valuation", [True, False], ids=["carried", "exact"])
+@pytest.mark.usefixtures("_sparse_reads")
 @pytest.mark.parametrize("granularity", ["5m", "1h", "1d"])
 @pytest.mark.parametrize(
     ("mark_density", "rate_density", "rate_step"),
@@ -131,7 +149,6 @@ async def _series(
 )
 async def test_coarse_points_equal_the_minute_series_at_their_endpoints(
     granularity: str,
-    carry_valuation: bool,
     mark_density: float,
     rate_density: float,
     rate_step: int,
@@ -143,11 +160,10 @@ async def test_coarse_points_equal_the_minute_series_at_their_endpoints(
     When: The same window is built per minute and at a coarse granularity.
     Then: Every published point equals the minute point, carried inputs included.
     """
-    policy = PnlSeriesReadPolicy(carry_valuation=carry_valuation)
     for seed in range(3):
         rates = _rates(random.Random(seed), rate_density, rate_step)
-        minute = await _series(_wallet(seed, mark_density, rates), "1m", policy=policy)
-        coarse = await _series(_wallet(seed, mark_density, rates), granularity, policy=policy)
+        minute = await _series(_wallet(seed, mark_density, rates), "1m")
+        coarse = await _series(_wallet(seed, mark_density, rates), granularity)
         by_minute = {point.point_time: point for point in minute.points}
         assert [point.point_time for point in coarse.points] == list(
             published_minutes(_T0, _m(_SPAN), granularity)
@@ -156,11 +172,18 @@ async def test_coarse_points_equal_the_minute_series_at_their_endpoints(
 
 
 def test_gap_search_reaches_the_bar_that_closes_at_the_carry_limit() -> None:
-    """The oldest bar searched closes exactly one carry bound before the gap ends."""
+    """The gap search starts at the oldest bar a carried value may use.
+
+    Given: Two read minutes further apart than the carry bound, the later one
+        without a bar.
+    When: The interval to search is planned.
+    Then: Its oldest bar closes exactly one carry bound before the gap ends.
+    """
     bound = timedelta(minutes=30)
     assert _coarse_gap_intervals([_m(100)], [_m(0), _m(100)], set(), bound) == [(_m(69), _m(98))]
 
 
+@pytest.mark.usefixtures("_sparse_reads")
 async def test_rate_at_the_exact_carry_limit_serves_a_coarse_series() -> None:
     """A rate exactly 96 hours old counts when nothing was read in between.
 
@@ -202,8 +225,14 @@ async def test_rate_at_the_exact_carry_limit_serves_a_coarse_series() -> None:
     assert results[1].points[-1].fee_pnl == pytest.approx(-0.1 * (1.1 + 1.1 + 1.2 + 1.3))
 
 
+@pytest.mark.usefixtures("_sparse_reads")
 async def test_coarse_series_loads_only_the_marks_it_publishes() -> None:
-    """With a bar in every minute, one bar per instrument and point is enough."""
+    """Complete history costs one bar per instrument and point.
+
+    Given: Two held instruments with a bar in every minute.
+    When: The hourly series is built from its published minutes alone.
+    Then: It loads one bar per instrument and point.
+    """
     rates = _rates(random.Random(0), 1.0)
     repo = _wallet(0, 1.0, rates)
     repo._candles = [
@@ -216,8 +245,85 @@ async def test_coarse_series_loads_only_the_marks_it_publishes() -> None:
     assert repo.mark_rows == 2 * 26
 
 
+@pytest.mark.usefixtures("_sparse_reads")
+async def test_a_gap_adds_one_bar_however_long_it_is() -> None:
+    """Endpoints without a bar cost one bar each, not every bar between them.
+
+    Given: Two held instruments with a bar in every minute except the hourly ones
+        that are published.
+    When: The hourly series is built from its published minutes alone.
+    Then: It loads at most one bar per instrument and point, besides the hour
+        searched before the first point.
+    """
+    repo = _wallet(0, 1.0, _rates(random.Random(0), 1.0))
+    endpoints = set(published_minutes(_T0, _m(_SPAN), "1h"))
+    repo._candles = [
+        _candle(_m(minute - 1), 100.0, instrument)
+        for minute in range(-30, _SPAN + 1)
+        for instrument in (_I1, _I2)
+        if _m(minute) not in endpoints
+    ]
+    coarse = await _series(repo, "1h")
+    assert {point.valuation_status for point in coarse.points} == {"complete"}
+    assert 0 < repo.mark_rows <= 2 * (len(endpoints) + 60)
+
+
+async def test_request_within_the_limit_elects_its_venue_with_every_minute() -> None:
+    """A coarse series that fits the dense limit publishes the minute series' money.
+
+    Given: A held position and a fee in EUR. One venue prices nearly every minute
+        at 1.10, the other prices only the published five-minute endpoints at 1.20.
+    When: The window is built per minute and per five minutes.
+    Then: Both elect the venue that covers most minutes and agree on every point.
+    """
+    span = 19
+    endpoints = {4, 9, 14, 19}
+    rates = [
+        _fx_row("EUR", "USD", minute, 1.1) for minute in range(span + 1) if minute not in endpoints
+    ] + [_fx_row("EUR", "USD", minute, 1.2, exchange="walutomat") for minute in (0, *endpoints)]
+    results = [
+        await _series(
+            _BoundedRepo(
+                executions=[_exec_row(_I1, 1, 0, "buy", 1.0, 100.0, 1.0, "EUR")],
+                refs=[_ref(_I1, "BTC-EUR", "EUR")],
+                candles=[_candle(_m(minute), 110.0) for minute in range(-1, span)],
+                fx_rows=rates,
+            ),
+            granularity,
+            span=span,
+        )
+        for granularity in ("1m", "5m")
+    ]
+    by_minute = {point.point_time: point for point in results[0].points}
+    assert [by_minute[point.point_time] for point in results[1].points] == list(results[1].points)
+    assert results[1].points[-1].fee_pnl == pytest.approx(-1.1)
+
+
+async def test_exact_valuation_is_never_read_sparsely() -> None:
+    """Without carried valuation a request over the dense limit is refused.
+
+    Given: Ninety days of two instruments and a policy without carried valuation,
+        where a second price anchor depends on rates anywhere in the window.
+    When: The daily series is requested.
+    Then: It is refused, as its published minutes alone can't decide the anchor.
+    """
+    repo = _BoundedRepo(
+        executions=[
+            _exec_row(_I1, 1, 3, "buy", 2.0, 100.0, 0.0, "USD"),
+            _exec_row(_I2, 2, 5, "buy", 1.0, 100.0, 0.0, "USD"),
+        ]
+    )
+    with pytest.raises(PnlTimelineWorkBudgetError):
+        await _series(repo, "1d", policy=PnlSeriesReadPolicy(), span=90 * 24 * 60)
+
+
 async def test_long_window_loads_at_a_coarse_granularity_only() -> None:
-    """Ninety days of two instruments are refused per minute and served per hour."""
+    """A long window of several instruments works at a coarse granularity.
+
+    Given: Ninety days of two held instruments.
+    When: The window is requested per minute and per hour.
+    Then: The minute series is refused and the hourly one is complete.
+    """
     span = 90 * 24 * 60
     executions = [
         _exec_row(_I1, 1, 3, "buy", 2.0, 100.0, 0.0, "USD"),
@@ -238,7 +344,12 @@ async def test_long_window_loads_at_a_coarse_granularity_only() -> None:
 
 
 async def test_raw_span_stays_bounded_at_every_granularity() -> None:
-    """A year is refused even with one point a day, before any read."""
+    """Few published points don't lift the limit on the window itself.
+
+    Given: An empty wallet.
+    When: A year is requested with one point a day.
+    Then: It is refused.
+    """
     with pytest.raises(PnlTimelineWorkBudgetError):
         await _series(_BoundedRepo(), "1d", span=365 * 24 * 60)
 
@@ -248,11 +359,21 @@ async def test_raw_span_stays_bounded_at_every_granularity() -> None:
     [("1m", range(8)), ("5m", [4, 7]), ("1h", [7])],
 )
 def test_published_minutes_are_bucket_endpoints(granularity: str, offsets: Sequence[int]) -> None:
-    """The last minute of each bucket is published, the final bucket possibly partial."""
+    """The last minute of each bucket is published.
+
+    Given: A window of eight minutes that starts within a minute.
+    When: Its published minutes are listed at one granularity.
+    Then: They are the bucket ends, the final bucket possibly partial.
+    """
     start = _T0 + timedelta(seconds=30)
     assert published_minutes(start, _m(7), granularity) == tuple(_m(offset) for offset in offsets)
 
 
 def test_published_minutes_of_an_inverted_window_are_empty() -> None:
-    """A window that ends before it starts publishes nothing."""
+    """A window that ends before it starts publishes nothing.
+
+    Given: An end four minutes before the start.
+    When: The published minutes are listed.
+    Then: There are none.
+    """
     assert published_minutes(_m(5), _m(1), "5m") == ()

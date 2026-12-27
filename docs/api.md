@@ -1875,15 +1875,21 @@ minutes are valued. The equity overlay reads stored samples at the published
 minutes only, so `equity_coverage` and its consistency checks describe the samples
 the response shows, not the minutes between them.
 
-Candles are read the same way: at the published minutes, plus the earlier minutes a
-carried value needs. When several venues can price one currency pair, the venue is
-chosen by its coverage of the minutes a request values, so a coarse series and a
-minute series can choose different venues if both have gaps.
+The work limit is 131,040 units, and the window itself may not exceed 131,040 minutes
+(91 days) at any granularity. A request over either limit is refused with a 400. Work
+is counted in two steps:
 
-The work limit is 131,040 units, counted as valued points multiplied by instruments,
-and the window itself may not exceed 131,040 minutes (91 days) at any granularity. A
-90-day `1h` request therefore fits, while a 90-day `1m` request fits one instrument
-only. A request over either limit is refused with a 400.
+- If all minutes of the window multiplied by its instruments fit the limit, every
+    minute is read. A coarse series then shows exactly the values a `1m` series has at
+    the same minutes.
+- Otherwise a coarse series with carried valuation reads only its published minutes,
+    plus the latest earlier close where one of them has none, and its published points
+    multiplied by instruments must fit the limit. A 90-day `1h` request therefore works
+    for many instruments, while a 90-day `1m` request works for one.
+
+When several venues can price one currency pair, the venue is chosen by its coverage of
+the minutes a request reads. A request of the second kind votes with its published
+minutes only, so its venue can differ from that of a shorter request over the same time.
 
 **Carried valuation.** Both routes value a minute that has no exact evidence from
 the latest earlier close of the same series: an instrument's own one-minute close

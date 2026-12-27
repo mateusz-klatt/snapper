@@ -66,7 +66,6 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
-from itertools import batched
 from itertools import islice
 from types import MappingProxyType
 from typing import Final
@@ -313,9 +312,6 @@ exact mark leaves every candidate plane at zero coverage, so none is pinned.
 _FX_SPARSE_EVENT_INTERVAL_LIMIT: Final[int] = 16
 """Maximum sparse event intervals before retaining the original range read."""
 
-_FX_COARSE_INTERVAL_BATCH: Final[int] = 100
-"""Carry-window intervals one coarse FX read selects."""
-
 PNL_TIMELINE_MAX_WORK_UNITS: Final[int] = 131_040
 """Maximum point-instrument work for one reconstruction.
 
@@ -323,6 +319,15 @@ The budget preserves the former 91-day allowance for one instrument while
 making multi-instrument requests pay for the points they value: every minute of
 a minute series, only the published minutes of a coarser one. The raw minute span
 is bounded by the same number, because events replay through every minute.
+"""
+
+PNL_TIMELINE_DENSE_WORK_UNITS: Final[int] = PNL_TIMELINE_MAX_WORK_UNITS
+"""Minute-instrument work up to which a coarse series still reads every minute.
+
+Shared FX venues are elected by how many valued minutes they cover, so a series
+that reads fewer minutes can elect another venue and publish other money. A coarse
+request that fits this limit therefore reads and votes with every minute. Only a
+request too large for that reads its published minutes alone.
 """
 
 PNL_TIMELINE_MARKER_LIMIT: Final[int] = 2_000
@@ -2765,9 +2770,9 @@ def _enforce_total_work_budget(point_count: int, distinct_instrument_count: int)
 class _SeriesGrid:
     """The minutes one series values, and how its marks are read.
 
-    ``coarse_minutes`` is ``None`` for a minute series, which reads its whole
-    window. Otherwise it lists the published bucket endpoints, and marks are read
-    at those minutes plus the bars a held endpoint without its own bar needs.
+    ``coarse_minutes`` is ``None`` for a series that reads its whole window.
+    Otherwise it lists the published bucket endpoints, and marks are read at those
+    minutes plus the bars a held endpoint without its own bar needs.
     """
 
     from_time: datetime
@@ -2785,20 +2790,42 @@ class _SeriesGrid:
         """Return how many grid minutes this series values."""
         return self.raw_minutes if self.coarse_minutes is None else len(self.coarse_minutes)
 
+    def for_work(self, participants: int) -> _SeriesGrid:
+        """Read every minute when that fits the dense limit, and bound the work.
 
-def _series_grid(from_time: datetime, to_time: datetime, granularity: str) -> _SeriesGrid:
+        Args:
+            participants: Distinct pools and instruments the series values.
+
+        Returns:
+            The window without its published minutes when all minutes are read.
+
+        Raises:
+            PnlTimelineWorkBudgetError: When the points to value exceed the maximum.
+        """
+        dense = self.raw_minutes * max(1, participants) <= PNL_TIMELINE_DENSE_WORK_UNITS
+        grid = replace(self, coarse_minutes=None) if dense else self
+        _enforce_total_work_budget(grid.valued_points, participants)
+        return grid
+
+
+def _series_grid(
+    from_time: datetime, to_time: datetime, granularity: str, policy: PnlSeriesReadPolicy
+) -> _SeriesGrid:
     """Plan the valued minutes of one window after bounding its raw span.
 
     Events replay through every minute whatever the granularity, so the span
-    itself stays bounded even when few points are published.
+    itself stays bounded even when few points are published. A series without
+    carried valuation always reads every minute: whether it may use a second
+    price anchor depends on rates anywhere in the window.
 
     Args:
         from_time: Requested series start; its minute floor anchors the grid.
         to_time: Inclusive series end.
         granularity: Requested point granularity.
+        policy: Whether earlier closes may value a minute.
 
     Returns:
-        The window with its published minutes when coarser than one minute.
+        The window, with its published minutes when they may be read alone.
 
     Raises:
         PnlTimelineWorkBudgetError: When the raw span alone exceeds the maximum.
@@ -2807,7 +2834,9 @@ def _series_grid(from_time: datetime, to_time: datetime, granularity: str) -> _S
     grid = _SeriesGrid(from_time, to_time)
     _enforce_total_work_budget(grid.raw_minutes, 0)
     minutes = published_minutes(from_time, to_time, granularity)
-    return grid if granularity == "1m" else replace(grid, coarse_minutes=minutes)
+    if granularity == "1m" or not policy.carry_valuation:
+        return grid
+    return replace(grid, coarse_minutes=minutes)
 
 
 async def _load_series_mark_candles(
@@ -4668,10 +4697,11 @@ async def _load_coarse_mark_gaps(
     demand: Mapping[str, Sequence[datetime]],
     refs_by_instrument: Mapping[str, InstrumentSymbolRefRow],
 ) -> list[PnlTimelineCandleRow]:
-    """Read the bars a coarse series skipped where a held endpoint has none.
+    """Read the latest bar a coarse series skipped where a held endpoint has none.
 
-    A minute series already holds these bars. Reading them here lets a coarse
-    endpoint carry the same latest close, not the previous endpoint's older one.
+    A minute series already holds it. Reading it here lets a coarse endpoint carry
+    the same latest close, not the previous endpoint's older one. Each gap adds one
+    minute at most, so the points bound this read as they bound the first one.
 
     Args:
         repo: Repository providing the interval candle read.
@@ -4680,7 +4710,7 @@ async def _load_coarse_mark_gaps(
         refs_by_instrument: Trusted reference of every demanded instrument.
 
     Returns:
-        Bars inside the gaps, empty for a minute series.
+        The latest usable bar of each gap, empty for a minute series.
     """
     if request.coarse_minutes is None:
         return []
@@ -4694,8 +4724,8 @@ async def _load_coarse_mark_gaps(
             MARK_CARRY_BOUND,
         )
         rows.extend(
-            await repo.get_pnl_timeline_candles_in(
-                [refs_by_instrument[instrument_public_id]], intervals, request.as_of
+            await repo.get_pnl_latest_timeline_candles(
+                refs_by_instrument[instrument_public_id], intervals, request.as_of
             )
         )
     return rows
@@ -5019,34 +5049,6 @@ def _carry_window_intervals(minutes: Iterable[datetime]) -> Iterator[tuple[datet
         yield current
 
 
-async def _load_fx_rows_in(
-    repo: Repository,
-    planes: Collection[PnlFxRatePlane],
-    intervals: Iterable[tuple[datetime, datetime]],
-    as_of: datetime,
-) -> list[PnlFxRateRow]:
-    """Load FX rows inside many disjoint intervals, a bounded number per read.
-
-    Args:
-        repo: Repository providing bounded FX candle reads.
-        planes: Oriented venue planes to load.
-        intervals: Ascending disjoint inclusive candle-open intervals.
-        as_of: Knowledge horizon threading the reads.
-
-    Returns:
-        Rows of every interval in the repository's stable per-minute order.
-    """
-    rows: list[PnlFxRateRow] = []
-    if planes:
-        for batch in batched(intervals, _FX_COARSE_INTERVAL_BATCH, strict=False):
-            rows.extend(
-                await repo.get_pnl_fx_rate_candles(
-                    sorted(planes), batch[0][0], batch[-1][1], as_of, open_intervals=batch
-                )
-            )
-    return rows
-
-
 async def _load_mark_fx_rows(
     repo: Repository,
     request: _FxRequest,
@@ -5056,9 +5058,9 @@ async def _load_mark_fx_rows(
     """Load the mark window's FX rows, skipping what a coarse series cannot use.
 
     Plane election counts a minute as covered when the plane published within the
-    carry window before it, so a coarse read of exactly those windows elects as a
-    read of every minute would. An active shadow context keeps the full range,
-    because it records candidate provenance.
+    carry window before it, so those windows hold all the evidence for the published
+    minutes. An active shadow context keeps the full range, because it records
+    candidate provenance.
 
     Args:
         repo: Repository providing exact venue-filtered forex candles.
@@ -5073,7 +5075,12 @@ async def _load_mark_fx_rows(
         return await _load_fx_candidate_rows(repo, requirements, candidate_planes, request.as_of)
     planes = {plane for pair in requirements for plane in candidate_planes.get(pair, set())}
     minutes = sorted({minute for pair in requirements.values() for minute in pair})
-    return await _load_fx_rows_in(repo, planes, _carry_window_intervals(minutes), request.as_of)
+    if not planes:
+        return []
+    intervals = tuple(_carry_window_intervals(minutes))
+    return await repo.get_pnl_fx_rate_candles(
+        sorted(planes), intervals[0][0], intervals[-1][1], request.as_of, open_intervals=intervals
+    )
 
 
 def _event_fx_open_intervals(
@@ -6385,8 +6392,8 @@ async def _load_coarse_fx_gaps(
 
     A minute series already holds every rate of its window, so a pair with one
     rate a day carries without a search. A coarse series read only the short carry
-    windows. This adds the rates between two minutes it read, events included, for
-    the elected planes and for every candidate of a pair that has no plane yet.
+    windows. This adds the latest rate between two minutes it read, events included,
+    for the elected planes and for every candidate of a pair that has no plane yet.
 
     Args:
         repo: Repository providing bounded FX candle reads.
@@ -6394,7 +6401,7 @@ async def _load_coarse_fx_gaps(
         request: Published minutes and knowledge horizon.
 
     Returns:
-        Rates inside the gaps, empty for a minute series.
+        The latest usable rate of each gap, empty for a minute series.
     """
     if request.coarse_minutes is None:
         return []
@@ -6412,7 +6419,7 @@ async def _load_coarse_fx_gaps(
         )
         demand = minutes - served - blocked.get(plane, set())
         intervals = _coarse_gap_intervals(demand, sorted(minutes), served, FX_CARRY_BOUND)
-        rows.extend(await _load_fx_rows_in(repo, {plane}, intervals, request.as_of))
+        rows.extend(await repo.get_pnl_latest_fx_rate_candles(plane, intervals, request.as_of))
     return rows
 
 
@@ -8530,8 +8537,8 @@ def _series_instrument_ids(
     anchor: _ResolvedPnlAnchor,
     replay: _SeriesReplayInputs,
     grid: _SeriesGrid,
-) -> tuple[list[str], list[str]]:
-    """Derive opening and combined instrument identities and enforce the work budget.
+) -> tuple[list[str], list[str], _SeriesGrid]:
+    """Derive opening and combined instrument identities and settle the grid.
 
     Args:
         anchor: Parsed activation anchor with its opening pools.
@@ -8539,7 +8546,8 @@ def _series_instrument_ids(
         grid: Window and valued minutes of the series.
 
     Returns:
-        Opening instrument identities and the combined ordered identities.
+        Opening instrument identities, the combined ordered identities, and the
+        grid with the minutes this amount of work allows.
     """
     replayed_execution_rows = replay.replayed_execution_rows
     accrual_rows = replay.accrual_rows
@@ -8566,11 +8574,8 @@ def _series_instrument_ids(
     accrual_only_instruments = (
         set(replay.carried_seen_instruments) | {row["instrument_public_id"] for row in accrual_rows}
     ) - pool_instruments
-    _enforce_total_work_budget(
-        grid.valued_points,
-        len(pool_keys) + len(accrual_only_instruments),
-    )
-    return opening_instrument_ids, instrument_ids
+    settled = grid.for_work(len(pool_keys) + len(accrual_only_instruments))
+    return opening_instrument_ids, instrument_ids, settled
 
 
 def _with_conversion_fx_minutes(
@@ -9175,7 +9180,7 @@ async def build_wallet_pnl_series(
         engine_options = _series_engine_options(options)
         capture_request = _activate_checkpoint_capture(options, policy, to_time)
         wallet_public_id = normalize_portfolio_pnl_wallet_public_id(wallet_public_id)
-        grid = _series_grid(from_time, to_time, granularity)
+        grid = _series_grid(from_time, to_time, granularity, policy)
         anchor_load = await _load_or_create_anchor(
             repo,
             _AnchorLoadRequest(
@@ -9221,7 +9226,9 @@ async def build_wallet_pnl_series(
                     replay_metadata,
                     replay.applied_annulments,
                 )
-            opening_instrument_ids, instrument_ids = _series_instrument_ids(anchor, replay, grid)
+            opening_instrument_ids, instrument_ids, grid = _series_instrument_ids(
+                anchor, replay, grid
+            )
         with pnl_read_phase("series_market_data"):
             await _capture_symbol_refs_before_replay(
                 repo,
