@@ -141,6 +141,9 @@ async def test_pending_limit_wire_contract(
     assert schema["maximum"] == maximum
     assert tool.annotations is not None
     assert tool.annotations.read_only_hint is True
+    assert tool.annotations.destructive_hint is False
+    assert tool.annotations.idempotent_hint is True
+    assert tool.annotations.open_world_hint is False
 
     for rejected in (0, -1, maximum + 1, 1.5, True, "1"):
         with pytest.raises(ToolError, match="limit"):
