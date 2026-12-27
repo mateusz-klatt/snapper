@@ -631,7 +631,7 @@ to alert title/body templates and application-owned argument labels across
 45 languages, one JSON file per language. It is generated with `make gen-backend-i18n-catalog`
 and checked by `scripts/check_type_drift.py`.
 
-Known side, health-status and fallback-reason values are localized at render
+Known side, health-status, halt-summary and fallback-reason values are localized at render
 time; persisted arguments remain stable so iOS can re-render after a language
 change. Instrument, venue and instance identifiers and arbitrary external
 diagnostics retain their original text. APNs receives server-rendered strings.

@@ -43,6 +43,7 @@ from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.i18n.catalog import resolve_alert_strings
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
@@ -235,6 +236,21 @@ async def test_paging_survives_restart(
     assert deposit["dedup_key"].endswith(funding.ledger_id)
     assert deposit["is_safety_critical"] and outage["priority"] == "high"
     assert known.await_args_list[-1].kwargs["since"] == funding.detected_at
+    for row in (outage, deposit):
+        assert resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title != row["title"]
+        assert pl_body != row["body"]
 
 
 async def test_alerts_pass_the_alert_service(

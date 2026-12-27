@@ -79,6 +79,11 @@ async def build_wallet_safety_alert_rows(
         body = f"Restart the Kraken executor for wallet {wallet} before it can trade or settle."
         dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}credential.{wallet}.{notice.revision}"
         alert_type: AlertType = "critical_system_error"
+        payload |= {
+            "title_loc_key": "alerts.title.live_wallet_credential_changed",
+            "body_loc_key": "alerts.body.live_wallet_credential_changed",
+            "body_loc_args": [wallet],
+        }
     elif notice.unsent:
         title = "Unsent Kraken order still blocks wallet room"
         body = (
@@ -89,7 +94,13 @@ async def build_wallet_safety_alert_rows(
         )
         dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}unsent.{client_id}"
         alert_type = "order_unknown"
-        payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+        payload |= {
+            "client_order_id": client_id,
+            "deep_link_path": f"/orders/{client_id}",
+            "title_loc_key": "alerts.title.live_wallet_unsent_order",
+            "body_loc_key": "alerts.body.live_wallet_unsent_order",
+            "body_loc_args": [client_id],
+        }
     else:
         title = "Kraken order ID could not be stored"
         body = (
@@ -97,7 +108,13 @@ async def build_wallet_safety_alert_rows(
         )
         dedup_key = f"{LIVE_WALLET_PAGE_PREFIX}order_id.{client_id}"
         alert_type = "order_unknown"
-        payload |= {"client_order_id": client_id, "deep_link_path": f"/orders/{client_id}"}
+        payload |= {
+            "client_order_id": client_id,
+            "deep_link_path": f"/orders/{client_id}",
+            "title_loc_key": "alerts.title.live_wallet_order_id_unstored",
+            "body_loc_key": "alerts.body.live_wallet_order_id_unstored",
+            "body_loc_args": [client_id],
+        }
     resetters = set(await repo.list_users_with_permission(Permission.RESET_LIVE_HALT.value))
     owners = await resolve_portfolio_drift_recipient_operators(
         repo=repo, wallet_public_id=wallet, now=datetime.now(UTC)
@@ -170,6 +187,9 @@ def _stalled_fill_alert(fill: StalledWalletFill, user: str) -> AlertEventInsertR
             "live_wallet_public_id": fill.wallet_id,
             "reported_at": fill.reported_at.isoformat(),
             "body_suppressed": False,
+            "title_loc_key": "alerts.title.live_wallet_order_not_settled",
+            "body_loc_key": "alerts.body.live_wallet_order_not_settled",
+            "body_loc_args": [fill.instrument, fill.client_id],
         },
         dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}fill.{fill.client_id}",
         thread_key=f"snapper.order.{fill.client_id}",

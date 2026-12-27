@@ -49,6 +49,12 @@ _REASON_KEYS: Final[dict[str, str]] = {
     "unknown reason": "alerts.argument.reason.unknown",
     "ambiguous venue response": "alerts.argument.reason.ambiguous",
 }
+_HALT_SUMMARY_KEYS: Final[dict[str, str]] = {
+    "none": "alerts.argument.halt.none",
+    "none confirmed": "alerts.argument.halt.none_confirmed",
+    "pending": "alerts.argument.halt.pending",
+    "unknown": "alerts.argument.halt.unknown",
+}
 _ARGUMENT_KEYS: Final[dict[str, dict[int, dict[str, str]]]] = {
     "alerts.body.order_fill_full": {0: _SIDE_KEYS},
     "alerts.body.order_fill_full_quoted": {0: _SIDE_KEYS},
@@ -56,6 +62,32 @@ _ARGUMENT_KEYS: Final[dict[str, dict[int, dict[str, str]]]] = {
     "alerts.body.margin_warning": {0: _SIDE_KEYS, 3: _REASON_KEYS},
     "alerts.body.order_unknown": {0: _SIDE_KEYS, 3: _REASON_KEYS},
     "alerts.body.order_unknown_unresolved": {0: _SIDE_KEYS, 3: _REASON_KEYS},
+    "alerts.body.order_cancel_unknown": {2: _REASON_KEYS},
+    "alerts.body.order_manual_check": {0: _SIDE_KEYS},
+    "alerts.body.live_halt_protection_known": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_known_kept": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_incomplete": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_incomplete_kept": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_partial": {
+        1: _HALT_SUMMARY_KEYS,
+        2: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_partial_kept": {
+        1: _HALT_SUMMARY_KEYS,
+        2: _HALT_SUMMARY_KEYS,
+    },
     "alerts.body.critical_system_error": {
         2: {
             "healthy": "alerts.argument.status.healthy",

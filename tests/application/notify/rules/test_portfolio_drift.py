@@ -12,6 +12,7 @@ import pytest
 from snapper.application.notify.rules.portfolio_drift import PortfolioDriftRule
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.repository_types import ScopeGrantRow
+from snapper.i18n.catalog import resolve_alert_strings
 from snapper.messaging.schemas.data import PortfolioDriftEpisodeEventData
 from snapper.messaging.schemas.data import TickData
 
@@ -131,7 +132,24 @@ class TestPortfolioDriftRule:
             "closed_at": None,
             "resolution_reason": None,
             "body_suppressed": False,
+            "title_loc_key": "alerts.title.portfolio_drift_detected",
+            "body_loc_key": "alerts.body.portfolio_drift_detected",
+            "body_loc_args": ["kraken", _WALLET_PUBLIC_ID, "3"],
         }
+        assert resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title == "Wykryto odchylenie portfela"
+        assert _WALLET_PUBLIC_ID in pl_body
         repo.list_active_scope_grants_for_wallet.assert_awaited_once_with(
             _WALLET_PUBLIC_ID,
             _now(),
@@ -169,6 +187,57 @@ class TestPortfolioDriftRule:
         assert payload["mismatch_count"] == 5
         assert payload["closed_at"] == (_now() + timedelta(minutes=10)).isoformat()
         assert payload["resolution_reason"] == "matched"
+        assert payload["title_loc_key"] == "alerts.title.portfolio_drift_resolved"
+        assert payload["body_loc_key"] == "alerts.body.portfolio_drift_resolved_reason"
+        assert payload["body_loc_args"] == ["kraken", _WALLET_PUBLIC_ID, "matched"]
+
+    @pytest.mark.asyncio
+    async def test_resolution_without_custom_reason_uses_default_matched_key(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A resolved episode without resolution_reason uses the localized default key."""
+        constructed = PortfolioDriftEpisodeEventData.model_construct(
+            type="portfolio_drift_episode",
+            session_id="session-drift",
+            sequence_id=2,
+            public_id=_EVENT_PUBLIC_ID,
+            timestamp=_now(),
+            wallet_public_id=_WALLET_PUBLIC_ID,
+            exchange="kraken",
+            mode="live",
+            episode_public_id=_EPISODE_PUBLIC_ID,
+            lifecycle="resolved",
+            opened_at=_now(),
+            closed_at=_now() + timedelta(minutes=5),
+            mismatch_count=3,
+            resolution_reason=None,
+        )
+        monkeypatch.setattr(
+            "snapper.application.notify.rules.portfolio_drift.parse_message",
+            lambda _raw: constructed,
+        )
+        rows = await PortfolioDriftRule().evaluate(_TOPIC, b"{}", _repo(), _now())
+        assert len(rows) == 1
+        row = rows[0]
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["body_loc_key"] == "alerts.body.portfolio_drift_resolved"
+        assert payload["body_loc_args"] == ["kraken", _WALLET_PUBLIC_ID]
+        assert resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title == "Odchylenie portfela ustąpiło"
+        assert "uzgodnienie zgodne" in pl_body
 
     @pytest.mark.parametrize(
         ("lifecycle", "expected_key"),

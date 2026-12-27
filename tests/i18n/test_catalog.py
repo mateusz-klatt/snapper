@@ -457,3 +457,77 @@ class TestResolveAlertStrings:
         )
         assert title == "EN title"
         assert body == "EN body"
+
+
+def test_cancel_unknown_and_manual_check_arguments_localize_without_mutation() -> None:
+    """Cancel-unknown reason and manual-check side tokens localize without mutating args.
+
+    Given: Raw cancel-unknown reason and manual-check side argument lists.
+    When: Both alert templates are rendered in Polish.
+    Then: Owned tokens translate while instrument, venue, order IDs, and input lists stay intact.
+    """
+    cancel_args = ["EUR-PLN", "ex-1", "ambiguous venue response"]
+    rendered_cancel = render("alerts.body.order_cancel_unknown", "pl", *cancel_args)
+    assert localized("alerts.argument.reason.ambiguous", "pl") in rendered_cancel
+    assert "EUR-PLN" in rendered_cancel
+    assert "ex-1" in rendered_cancel
+    assert cancel_args == ["EUR-PLN", "ex-1", "ambiguous venue response"]
+
+    manual_args = ["SELL", "0.5", "BTC-USD", "kraken"]
+    rendered_manual = render("alerts.body.order_manual_check", "pl", *manual_args)
+    assert localized("alerts.argument.side.sell", "pl") in rendered_manual
+    assert "0.5 BTC-USD" in rendered_manual
+    assert manual_args == ["SELL", "0.5", "BTC-USD", "kraken"]
+
+
+@pytest.mark.parametrize(
+    ("key", "args", "expected_tokens"),
+    [
+        (
+            "alerts.body.live_halt_protection_known",
+            ["none confirmed", "none"],
+            ["alerts.argument.halt.none_confirmed", "alerts.argument.halt.none"],
+        ),
+        (
+            "alerts.body.live_halt_protection_known_kept",
+            ["none confirmed", "none", "BTC-USD sell 1 limit (k1)"],
+            ["alerts.argument.halt.none_confirmed", "alerts.argument.halt.none"],
+        ),
+        (
+            "alerts.body.live_halt_protection_incomplete",
+            ["pending", "unknown"],
+            ["alerts.argument.halt.pending", "alerts.argument.halt.unknown"],
+        ),
+        (
+            "alerts.body.live_halt_protection_incomplete_kept",
+            ["unknown", "none", "BTC-USD sell 1 limit (k1)"],
+            ["alerts.argument.halt.unknown", "alerts.argument.halt.none"],
+        ),
+        (
+            "alerts.body.live_halt_protection_partial",
+            ["BTC-USD stop-loss (c1)", "pending", "unknown"],
+            ["alerts.argument.halt.pending", "alerts.argument.halt.unknown"],
+        ),
+        (
+            "alerts.body.live_halt_protection_partial_kept",
+            ["BTC-USD stop-loss (c1)", "unknown", "none", "BTC-USD sell 1 limit (k1)"],
+            ["alerts.argument.halt.unknown", "alerts.argument.halt.none"],
+        ),
+    ],
+)
+def test_halt_protection_summary_tokens_localize_in_polish(
+    key: str,
+    args: list[str],
+    expected_tokens: list[str],
+) -> None:
+    """Halt summary tokens translate in Polish while order and position lists stay verbatim.
+
+    Given: A live halt protection template and positional summary arguments.
+    When: The template is rendered in Polish.
+    Then: Each owned halt status token translates without mutating the input list.
+    """
+    snapshot = list(args)
+    rendered = render(key, "pl", *args)
+    for token_key in expected_tokens:
+        assert localized(token_key, "pl") in rendered
+    assert args == snapshot

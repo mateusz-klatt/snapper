@@ -14,6 +14,7 @@ from snapper.application.notify.portfolio_drift_paging import (
 )
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.dedup import check_dedup_since
+from snapper.core.json_types import JsonValue
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.messaging.schemas.data import PortfolioDriftEpisodeEventData
@@ -97,6 +98,16 @@ class PortfolioDriftRule(AlertRule):
         thread_key = f"{self.thread_key_prefix}.{data.episode_public_id}"
         title = "Portfolio drift resolved"
         body = self._body(data)
+        body_loc_key = (
+            "alerts.body.portfolio_drift_resolved_reason"
+            if data.resolution_reason
+            else "alerts.body.portfolio_drift_resolved"
+        )
+        body_loc_args: list[JsonValue] = (
+            [data.exchange, data.wallet_public_id, data.resolution_reason]
+            if data.resolution_reason
+            else [data.exchange, data.wallet_public_id]
+        )
         rows: list[AlertEventInsertRow] = []
         for user_public_id in sorted(recipient_operators):
             if await check_dedup_since(
@@ -129,6 +140,9 @@ class PortfolioDriftRule(AlertRule):
                         ),
                         "resolution_reason": data.resolution_reason,
                         "body_suppressed": False,
+                        "title_loc_key": "alerts.title.portfolio_drift_resolved",
+                        "body_loc_key": body_loc_key,
+                        "body_loc_args": list(body_loc_args),
                     },
                     dedup_key=dedup_key,
                     thread_key=thread_key,
