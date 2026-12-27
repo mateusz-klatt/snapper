@@ -19,6 +19,7 @@ import jwt
 import pytest
 import pytest_asyncio
 from freezegun import freeze_time
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy import update
 
@@ -28,10 +29,14 @@ from snapper.data.models import OAuthGrant
 from snapper.data.models import OAuthRefreshToken
 from snapper.mcp.oauth.contracts import MCPOAuthError
 from snapper.mcp.oauth.contracts import OAuthConsentApprovalCommand
+from snapper.mcp.oauth.contracts import OAuthRefreshExchangeCommand
 from snapper.mcp.oauth.contracts import OAuthRefreshReuseDetectedError
 from snapper.mcp.oauth.contracts import OAuthRevocationCommand
+from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
+from snapper.mcp.oauth.service import MCPOAuthService
+from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
 from tests.mcp.test_oauth_service import _CLIENT_ID
 from tests.mcp.test_oauth_service import _CLIENT_SECRET
 from tests.mcp.test_oauth_service import _OTHER_CLIENT_ID
@@ -122,6 +127,75 @@ async def test_replay_after_terminal_access_only_exchange_revokes_the_grant(
     assert all(row.revoked_at is not None for row in await _refresh_rows(oauth_case))
     with pytest.raises(MCPOAuthError):
         await oauth_case.harness.service.verify_access_token(narrowed.access_token)
+
+
+@pytest.mark.asyncio
+async def test_a_reused_refresh_token_is_logged_without_any_token(oauth_case: OAuthCase) -> None:
+    """The log tells why a connection ended, so nobody has to guess.
+
+    Given a rotated refresh token.
+    When it is presented again.
+    Then the grant is revoked at once and one warning names the app and the grant, but no token.
+    """
+    service = oauth_case.harness.service
+    tokens = await _tokens(oauth_case)
+    assert tokens.refresh_token is not None
+    rotated = await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    assert rotated.refresh_token is not None
+    async with oauth_case.harness.repository.session() as session:
+        client = (
+            await session.execute(select(OAuthClient).where(OAuthClient.client_id == _CLIENT_ID))
+        ).scalar_one()
+        grant = (await session.execute(select(OAuthGrant))).scalar_one()
+    lines: list[str] = []
+    sink = logger.add(lines.append, format="{level} {message}")
+    try:
+        with pytest.raises(OAuthRefreshReuseDetectedError):
+            await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    finally:
+        logger.remove(sink)
+
+    warnings = [line for line in lines if "MCP OAuth" in line]
+    assert len(warnings) == 1 and warnings[0].startswith("WARNING")
+    assert client.client_name in warnings[0] and grant.public_id in warnings[0]
+    assert tokens.refresh_token not in warnings[0] and rotated.refresh_token not in warnings[0]
+    assert await _grant_revoked(oauth_case)
+
+
+@pytest.mark.asyncio
+async def test_a_retry_after_a_conflict_still_revokes_a_token_used_meanwhile(
+    oauth_case: OAuthCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The second attempt reads what is committed and decides about reuse again.
+
+    Given a refresh that loses a conflict because another request used the same token first.
+    When the exchange starts over.
+    Then it finds the token used, revokes the grant and the winner's tokens stop working.
+    """
+    service = oauth_case.harness.service
+    tokens = await _tokens(oauth_case)
+    assert tokens.refresh_token is not None
+    exchange = MCPOAuthService._exchange_refresh_once
+    winners: list[OAuthTokenExchangeResult] = []
+
+    async def lose_to_another_request(
+        self: MCPOAuthService, command: OAuthRefreshExchangeCommand
+    ) -> OAuthTokenExchangeResult | MCPOAuthError:
+        """Commit the winner's rotation first, then report the conflict once."""
+        result = await exchange(self, command)
+        if isinstance(result, OAuthTokenExchangeResult):
+            winners.append(result)
+            raise OAuthTransactionConflictError("another request was first")
+        return result
+
+    monkeypatch.setattr(MCPOAuthService, "_exchange_refresh_once", lose_to_another_request)
+    with pytest.raises(OAuthRefreshReuseDetectedError):
+        await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+
+    assert len(winners) == 1
+    assert await _grant_revoked(oauth_case)
+    with pytest.raises(MCPOAuthError):
+        await service.verify_access_token(winners[0].access_token)
 
 
 @pytest.mark.asyncio
