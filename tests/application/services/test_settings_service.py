@@ -2183,3 +2183,57 @@ async def test_initialize_names_database_outage_without_wrapping_zmq() -> None:
     ):
         await service.initialize()
     assert not isinstance(raised.value, DatabaseUnavailableError)
+
+
+@pytest.mark.asyncio
+async def test_load_all_settings_keeps_decryption_permission_error_outside_outage_boundary() -> (
+    None
+):
+    """Decryption PermissionError escapes unchanged while DB read failures become outages.
+
+    Given: A settings service whose DB read returns an encrypted row successfully.
+    When: decrypt_if_encrypted raises PermissionError, and separately session.execute fails
+        with ConnectionRefusedError.
+    Then: PermissionError escapes unchanged without updating cache; only the DB read failure
+        becomes DatabaseUnavailableError.
+    """
+    service = SettingsService(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+    )
+    service._cache = {"sentinel": "kept"}
+    setting = MagicMock()
+    setting.key = "api_secret"
+    setting.value = "enc:secret"
+    setting.is_encrypted = True
+    scalars = MagicMock()
+    scalars.all.return_value = [setting]
+    result = MagicMock()
+    result.scalars.return_value = scalars
+    session = AsyncMock()
+    session.execute = AsyncMock(return_value=result)
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    mock_repo = MagicMock()
+    mock_repo.wait_until_ready = AsyncMock()
+    mock_repo.session = MagicMock(return_value=session)
+
+    with (
+        patch("snapper.application.services.settings.get_repository", return_value=mock_repo),
+        patch(
+            "snapper.application.services.settings.decrypt_if_encrypted",
+            side_effect=PermissionError("dotenv unreadable"),
+        ),
+        pytest.raises(PermissionError, match="dotenv unreadable") as raised,
+    ):
+        await service.initialize()
+    assert not isinstance(raised.value, DatabaseUnavailableError)
+    assert service._cache == {"sentinel": "kept"}
+    assert service._loaded is False
+
+    session.execute = AsyncMock(side_effect=ConnectionRefusedError("db dropped"))
+    with (
+        patch("snapper.application.services.settings.get_repository", return_value=mock_repo),
+        pytest.raises(DatabaseUnavailableError, match="ConnectionRefusedError"),
+    ):
+        await service.initialize()

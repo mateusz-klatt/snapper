@@ -222,7 +222,7 @@ class SettingsService:
                 return
             with database_outage_boundary():
                 await get_repository(self.db_url).wait_until_ready()
-                await self._load_all_settings()
+            await self._load_all_settings()
             self._setup_zmq_publisher()
             self._loaded = True
 
@@ -249,16 +249,23 @@ class SettingsService:
         Exclude that row before populating the shared process cache.
         """
         repository = get_repository(self.db_url)
-        async with repository.session() as session:
-            result = await session.execute(
-                select(Setting).where(Setting.key != CREDENTIALS_KEY, *where_active_now(Setting))
-            )
-            settings = result.scalars().all()
-            self._cache = {}
-            for setting in settings:
-                raw_value = decrypt_if_encrypted(setting.value, setting.is_encrypted)
-                self._cache[setting.key] = self._parse_value(raw_value)
-            logger.info(f"Loaded {len(settings)} settings from database")
+        with database_outage_boundary():
+            async with repository.session() as session:
+                result = await session.execute(
+                    select(Setting).where(
+                        Setting.key != CREDENTIALS_KEY, *where_active_now(Setting)
+                    )
+                )
+                rows = [
+                    (setting.key, setting.value, setting.is_encrypted)
+                    for setting in result.scalars().all()
+                ]
+        cache: dict[str, JsonValue] = {}
+        for key, value, is_encrypted in rows:
+            raw_value = decrypt_if_encrypted(value, is_encrypted)
+            cache[key] = self._parse_value(raw_value)
+        self._cache = cache
+        logger.info(f"Loaded {len(rows)} settings from database")
 
     def _parse_value(self, value: str) -> JsonValue:
         """Parse string value to appropriate Python type.
