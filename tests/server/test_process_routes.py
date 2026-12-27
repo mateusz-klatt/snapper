@@ -59,6 +59,7 @@ from snapper.data.repository_types import WalletRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ProcessSummaryItem
 from snapper.server.app import create_app
+from snapper.server.process_routes import LiveStrategyGuard
 from snapper.server.process_routes import _classify_persisted_process_for_start
 from snapper.server.process_routes import _enforce_strategy_outputs_covered
 from snapper.server.process_routes import _enforce_strategy_scope
@@ -1756,6 +1757,7 @@ class TestStopProcess:
             factory=mock_factory,
             user=_operator_principal(),
             _csrf=None,
+            guard=LiveStrategyGuard(MagicMock(), False),
         )
         assert result.payload.status == "success"
         assert result.payload.name == "zmq_broker"
@@ -2082,6 +2084,7 @@ class TestProcessLifecyclePermissionSubsets:
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
             _csrf=None,
+            guard=LiveStrategyGuard(MagicMock(), False),
         )
         factory.get_process_configs.assert_not_awaited()
         factory.stop_process_by_name.assert_awaited_once()
@@ -2096,6 +2099,7 @@ class TestProcessLifecyclePermissionSubsets:
                 factory=factory,
                 user=error_user,
                 _csrf=None,
+                guard=LiveStrategyGuard(MagicMock(), False),
             )
         assert exc_info.value.status_code == 403
         factory.stop_process_by_name.assert_not_awaited()
@@ -2116,6 +2120,7 @@ class TestProcessLifecyclePermissionSubsets:
             factory=factory,
             user=_scoped_operator(Permission.STOP_STRATEGIES),
             _csrf=None,
+            guard=LiveStrategyGuard(MagicMock(), False),
         )
         factory.stop_process_by_name.assert_awaited_once()
 
@@ -2137,6 +2142,7 @@ class TestProcessLifecyclePermissionSubsets:
                 factory=factory,
                 user=error_user,
                 _csrf=None,
+                guard=LiveStrategyGuard(MagicMock(), False),
             )
         assert exc_info.value.status_code == 403
         factory.stop_process_by_name.assert_not_awaited()
@@ -2147,6 +2153,7 @@ class TestProcessLifecyclePermissionSubsets:
             factory=factory,
             user=_scoped_operator(Permission.MANAGE_PROCESSES),
             _csrf=None,
+            guard=LiveStrategyGuard(MagicMock(), False),
         )
         assert result.payload.status == "not_running"
         factory.stop_process_by_name.assert_awaited_once()
@@ -4599,9 +4606,9 @@ class TestSetProcessDesiredState:
             factory=factory,
             cache=cache,
             registry=registry,
-            repo=repo or MagicMock(),
             principal=principal or _operator_principal(),
             _csrf=None,
+            guard=LiveStrategyGuard(repo or MagicMock(), False),
             body=body,
         )
 
