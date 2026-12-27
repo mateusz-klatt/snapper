@@ -25,6 +25,7 @@ from snapper.core.partitioning import ShardOwnership
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandRow
 from snapper.messaging.schemas.data import SignalData
+from tests.application.engine import coordinator_watchdog
 
 
 @pytest.fixture(autouse=True)
@@ -108,11 +109,12 @@ class _Harness:
     def start(self) -> asyncio.Task[None]:
         """Retain the real start task for pre-cleanup outcome assertions."""
         self.owner = asyncio.create_task(self.coordinator.start())
+        coordinator_watchdog.register_task_lifetime(self.owner, self.coordinator._lifetime)
         return self.owner
 
     async def ready(self) -> None:
         """Bound the initial rendezvous independently from behavior assertions."""
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
             await self.listener_entered.wait()
             await self.health.entered.wait()
             await self.funding.entered.wait()
@@ -128,7 +130,7 @@ class _Harness:
         for task in tasks:
             if not task.done():
                 task.cancel()
-        async with asyncio.timeout(2):
+        async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
             await asyncio.gather(*tasks, return_exceptions=True)
         assert all(task.done() for task in tasks)
 
@@ -195,8 +197,12 @@ async def lifecycle(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Harness]:
 
 async def _outcome(owner: asyncio.Task[None]) -> BaseException | None:
     """Observe owner completion without making the watchdog cancel production work."""
-    done, _ = await asyncio.wait({owner}, timeout=1)
-    assert owner in done, "coordinator remained pending after its required child completed"
+    done, _ = await asyncio.wait({owner}, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S)
+    assert owner in done, (
+        f"coordinator remained pending after its required child completed "
+        f"(watchdog={coordinator_watchdog.WATCHDOG_TIMEOUT_S:g}s):\n"
+        f"{coordinator_watchdog.format_pending_task(cast(asyncio.Task[object], owner))}"
+    )
     try:
         await owner
     except BaseException as exc:
@@ -229,7 +235,7 @@ async def test_healthy_listener_processes_marker_and_cancellation_joins_workers(
     lifecycle.stream.release.set()
     owner = lifecycle.start()
     await lifecycle.ready()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await lifecycle.stream.marker.wait()
     assert not owner.done()
     owner.cancel()
@@ -297,7 +303,7 @@ async def test_actual_schema_failure_keeps_coordinator_running(
     owner = lifecycle.start()
     await lifecycle.ready()
     lifecycle.stream.release.set()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await lifecycle.stream.marker.wait()
     assert not owner.done()
     assert not lifecycle.listener_finished.is_set()
@@ -340,7 +346,7 @@ async def test_optional_worker_normal_return_keeps_listener_running(
     )
     owner = lifecycle.start()
     await lifecycle.ready()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await outbox.entered.wait()
         outbox.release.set()
         await outbox.finalized.wait()
@@ -370,13 +376,16 @@ async def test_failure_cancels_all_children_before_waiting_for_finalizers(
     monkeypatch.setattr(lifecycle.coordinator, "outbox", outbox)
     owner = lifecycle.start()
     await lifecycle.ready()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await outbox.entered.wait()
     lifecycle.health.release.set()
     reached = asyncio.create_task(outbox.finalizing.wait())
     lifecycle.observed_tasks.append(cast(asyncio.Task[object], reached))
-    done, _ = await asyncio.wait({reached}, timeout=1)
-    assert reached in done, "later sibling was not cancelled while earlier finalizer waited"
+    done, _ = await asyncio.wait({reached}, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S)
+    assert reached in done, (
+        "later sibling was not cancelled while earlier finalizer waited:\n"
+        f"{coordinator_watchdog.format_pending_task(cast(asyncio.Task[object], reached))}"
+    )
     assert lifecycle.funding.finalizing.is_set()
     assert not owner.done()
     lifecycle.funding.finish.set()
@@ -523,7 +532,7 @@ async def test_real_factories_create_and_join_all_healthy_workers(
     monkeypatch.setattr(trader_module, "ReconciliationLoop", reconciliation_factory)
     owner = lifecycle.start()
     await lifecycle.ready()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         for worker in lifecycle.extra_workers:
             await worker.entered.wait()
     scanner_factory.assert_called_once()
@@ -627,16 +636,18 @@ async def test_async_finalizer_failure_keeps_primary_and_joins_other_children(
     monkeypatch.setattr(lifecycle.coordinator, "outbox", outbox)
     owner = lifecycle.start()
     await lifecycle.ready()
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await outbox.entered.wait()
     lifecycle.health.release.set()
     funding_task = lifecycle.funding.task
     assert funding_task is not None
-    done, _ = await asyncio.wait({funding_task}, timeout=1)
-    assert funding_task in done, "funding never completed its throwing finalizer"
+    done, _ = await asyncio.wait({funding_task}, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S)
+    assert (
+        funding_task in done
+    ), f"funding never completed its throwing finalizer:\n{coordinator_watchdog.format_pending_task(funding_task)}"
     assert funding_task.exception() is cleanup_error
     assert not owner.done(), "cleanup failure ended the owner before joining the gated sibling"
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(coordinator_watchdog.WATCHDOG_TIMEOUT_S):
         await outbox.finalizing.wait()
     assert not outbox.finalized.is_set()
     outbox.finish.set()
