@@ -1875,6 +1875,24 @@ minutes are valued. The equity overlay reads stored samples at the published
 minutes only, so `equity_coverage` and its consistency checks describe the samples
 the response shows, not the minutes between them.
 
+The work limit is 131,040 units, and the window itself may not exceed 131,040 minutes
+(91 days) at any granularity. A request over either limit is refused with a 400. Work
+is counted in two steps:
+
+- If all minutes of the window multiplied by its instruments fit the limit, every
+    minute is read. A coarse series then shows exactly the values a `1m` series has at
+    the same minutes.
+- Otherwise a coarse series with carried valuation reads only its published minutes,
+    plus the latest earlier close where one of them has none, and its published points
+    multiplied by instruments must fit the limit. A 90-day `1h` request therefore works
+    for many instruments, while a 90-day `1m` request works for one.
+
+When several venues can price one currency pair, the venue is chosen by its coverage of
+the minutes a request reads. A request of the second kind votes with its fees, fills and
+other events and with the daily points of its window. All granularities share those, so
+the choice of `5m`, `1h` or `1d` doesn't change a fee or a shared point. A request over
+another window can still choose another venue.
+
 **Carried valuation.** Both routes value a minute that has no exact evidence from
 the latest earlier close of the same series: an instrument's own one-minute close
 up to 24 hours old, or an FX close on the elected plane up to 96 hours old.
@@ -2722,6 +2740,26 @@ the generated `executor_<exchange>_w<wallet_short>` instance instead.
 Stop a running process. A strategy target requires `stop:strategies`; a
 non-strategy target requires `manage:processes`.
 
+#### Live strategies that still have something open
+
+A live strategy watches its own stop loss, so `stop` and the `disable` action
+below are refused with 409 while it holds a position or has a working order.
+`detail.error_code` is `live_strategy_exposed`, or
+`live_strategy_exposure_unavailable` when Snapper can't read what is open.
+`detail.reason` says what was found. A config edit applies at the next
+launch, so the wallet and markets of a running launch are checked as well.
+That's why a live strategy doesn't start until its run record is stored. The
+process manager retries the start as after a database outage. The API server
+starts its own processes only once, so there the strategy has to be started again
+by hand. A live strategy that an older version started without a run record isn't
+covered until it is restarted, so restart every process manager in the upgrade.
+
+Close the position and cancel the orders first. To go ahead anyway, repeat the
+request with `?override_live_guard=true`. That stores a `live-strategy-override`
+control record with the user name and what was open. It doesn't sell anything.
+A restart isn't refused. The check can't rule out a fill that lands right
+after it, or one that Snapper hasn't booked yet.
+
 **Request:**
 
 ```http
@@ -2822,7 +2860,8 @@ exclusive ownership of each wallet, exchange, and instrument combination.
 **Errors** include 404 for an executor instance or unknown process, 422 for a
 bare executor template or missing restart nonce, and 403 or 400 for invalid
 strategy scope. A 409 indicates a restart of a disabled process, a missing
-live cap, or an overlap with another enabled live strategy.
+live cap, an overlap with another enabled live strategy, or disabling a live
+strategy that still has something open.
 
 ### PATCH /api/processes/{name}/config
 
@@ -3284,8 +3323,8 @@ Default clients remain
 read-only (`snapper.read`, `offline_access`), and `MCP_CHATGPT_READ_ONLY`
 defaults to `true`. With `MCP_CHATGPT_READ_ONLY=false`, an operator can
 explicitly provision or widen a client (such as the owner's ChatGPT connector)
-with opt-in scopes from the full 7-scope catalog (`snapper.account.read`,
-`snapper.propose`, `snapper.trade`, `snapper.review.write`,
+with opt-in scopes from the full 8-scope catalog (`snapper.account.read`,
+`snapper.propose`, `snapper.trade`, `snapper.futures`, `snapper.review.write`,
 `snapper.research.write`). Flipping `MCP_CHATGPT_READ_ONLY` back to `true`
 immediately refuses write-scoped requests, grants, and tokens. Existing
 delegate PATs still use their normal
@@ -3305,9 +3344,9 @@ and `/api/mcp/.well-known/openid-configuration`. Setting
   document: the exact resource, its authorization server, and
   `scopes_supported`. While `MCP_CHATGPT_READ_ONLY=true` (default), discovery
   lists only `snapper.read` and `offline_access`. With
-  `MCP_CHATGPT_READ_ONLY=false`, discovery lists all 7 supported scopes
+  `MCP_CHATGPT_READ_ONLY=false`, discovery lists all 8 supported scopes
   (`snapper.read`, `snapper.account.read`, `snapper.propose`, `snapper.trade`,
-  `snapper.review.write`, `snapper.research.write`, `offline_access`).
+  `snapper.futures`, `snapper.review.write`, `snapper.research.write`, `offline_access`).
   `/authorize` narrows valid in-ceiling requested scopes to the client's
   registered `allowed_scopes` (RFC 6749 §3.3), so existing read-only clients
   keep only their registered grant while token exchange, refresh and
@@ -5166,7 +5205,7 @@ workflow is documented in
 | Route | Description |
 | ----- | ----------- |
 | `GET /api/live-halt/status` | Latch state, episode, and the latest cancel of every working live order (`stop:live_trading`) |
-| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for all working live orders (`stop:live_trading`, CSRF) |
+| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for the working live orders that aren't [proven to only reduce a position](operations.md#orders-the-stop-keeps) (`stop:live_trading`, CSRF) |
 | `POST /api/live-halt/reset` | Release the stop with a `reason` and the reviewed `episode_id` (`reset:live_halt`, CSRF; 409 when the episode differs, no stop is set, `live_trading_mode` is not `halted`, or stop targets remain unresolved) |
 
 For unresolved orders, reset returns HTTP 409 with `live_halt_unresolved_orders`.

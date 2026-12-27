@@ -142,6 +142,10 @@ class CatchupPolicy:
     The priority symbols are the pairs that value wallets and convert currencies.
     A minute of P&L stays incomplete while one of them has no recent candle.
     They are a minimum: the publisher adds the pairs that value what is held.
+
+    ``priority_history_minutes`` is the longest window of one native response.
+    Priority symbols use it in every pass, and a sweep uses it for every symbol.
+    ``history_minutes`` limits the other symbols of a regular pass.
     """
 
     history_minutes: int = 120
@@ -518,13 +522,17 @@ class KrakenCandleCatchup:
         paced attempt. Advance the roster once between replays, even when the
         next replay carries over to another sweep. A break in a later minute
         during the final wait leaves the replay to the follow-up sweep.
+
+        A symbol whose attempt fails for a passing reason gets one more visit
+        after the roster, because no regular pass reaches a large roster before
+        the lost minutes are too old to request.
         """
         next_pass = await self._sweep_pass()
         symbols = sorted(set(self._callbacks.symbols()))
         if not symbols:
             self._strategy_replay_minute = None
             return
-        remaining = dict.fromkeys(symbols)
+        remaining = dict.fromkeys(symbols, True)
         replay: deque[tuple[str, bool]] = deque()
         roster_step_due = True
         while (
@@ -552,9 +560,7 @@ class KrakenCandleCatchup:
                 if retryable and can_retry:
                     replay.append((symbol, False))
             elif remaining:
-                symbol = next((s for s in strategy if s in remaining), next(iter(remaining)))
-                del remaining[symbol]
-                await self._sweep_symbol(symbol, priority=symbol in strategy)
+                await self._sweep_roster_step(remaining, strategy)
                 roster_step_due = False
             elif replay_due:
                 self._strategy_replay_minute = None
@@ -562,6 +568,22 @@ class KrakenCandleCatchup:
             else:
                 await asyncio.sleep(self._policy.sweep_spacing_seconds)
                 roster_step_due = self._strategy_replay_minute != minute
+
+    async def _sweep_roster_step(self, remaining: dict[str, bool], strategy: list[str]) -> None:
+        """Visit the next roster symbol and queue its only retry behind the others.
+
+        Strategy symbols come first among the first visits. Retries wait until
+        every symbol had its first visit.
+
+        Args:
+            remaining: Symbols still to visit in this sweep, each with whether
+                a passing failure earns it one more visit. Updated in place.
+            strategy: Active strategy symbols within the permitted roster.
+        """
+        symbol = next((s for s in strategy if remaining.get(s)), next(iter(remaining)))
+        can_retry = remaining.pop(symbol)
+        if await self._sweep_symbol(symbol, priority=symbol in strategy) and can_retry:
+            remaining[symbol] = False
 
     def _strategy_replay_due(self) -> bool:
         """Check that the interrupted minute is closed and the refresh has finished."""
@@ -576,6 +598,10 @@ class KrakenCandleCatchup:
     async def _sweep_symbol(self, symbol: str, *, priority: bool) -> bool:
         """Run and pace a single sweep attempt regardless of its outcome.
 
+        Every symbol is asked for the longest window of one native response. A
+        sweep of a large roster takes hours, so a shorter window that ends at
+        the visit would no longer hold the minutes lost before the sweep.
+
         Args:
             symbol: Next permitted symbol to reconcile.
             priority: Whether the symbol is being served as strategy work.
@@ -584,7 +610,7 @@ class KrakenCandleCatchup:
             Whether the failed attempt is eligible for a retry.
         """
         end = _floor(self._callbacks.clock(), 60)
-        start = self._history_start(end, priority=priority or symbol in self._valuation_priority())
+        start = self._history_start(end, priority=True)
         retryable = False
         try:
             async with asyncio.timeout(self._policy.attempt_seconds):

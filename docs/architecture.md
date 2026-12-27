@@ -525,10 +525,17 @@ only when a second read, at least a minute later, finds the same quantity and
 every listed fill is booked under its own id. Until then the order stays
 tracked, also if a read fails or the cancel is repeated. The review ends at the
 first read later than six minutes after its start, but never before Kraken
-could be read, and not at the first answer after an outage or a restart. A restart treats an
-inferred end the same way. If only
-the status fails, the list of fills still says what to book. Without proof the order then closes
-with no final quantity. A reported fill that isn't booked still holds it.
+could be read, and not at the first answer after an outage or a restart. A
+restart treats an inferred end the same way. If only the status fails, the list
+of fills still says what to book. Without proof the order then closes with no
+final quantity. A reported fill that isn't booked still holds it.
+
+An order that Kraken calls cancelled goes through the same review if its filled
+quantity is missing or contradicts the size of the order. Such a status counts
+as a read only if the list of fills can be read as well. An empty list counts, a
+failed or unusable one doesn't. A list with a row that names no order may lack a
+fill: its known fills are booked, but it never ends a review. A contradictory
+quantity that is higher than what is booked holds the order like a reported fill.
 
 #### Ghost-order adoption and dispatched-command verification
 
@@ -1535,8 +1542,10 @@ order, then the remaining repairs in queue order. Kraken's native OHLC catchup
 supplies the missing minutes and uses the same running-strategy cache alongside
 the five configured priority symbols. Exact strategy subscriptions go ahead
 of up to five additional prefix matches, with room for fair work. Catchup
-requests stay serial and paced. During a sweep, newly known strategy symbols
-move ahead of the remaining roster. A reconnect queues a paced replay whose
+requests stay serial and paced. Every request of a sweep covers the longest
+window of one native response, 719 minutes, so the minutes lost in a restart are
+still requested for the last symbol of a sweep that takes hours. During a sweep,
+newly known strategy symbols move ahead of the remaining roster. A reconnect queues a paced replay whose
 requests cover the interrupted minute once it closes. Each pending replay
 can trigger one background cache refresh before the usual one-minute
 deadline. The sweep keeps moving while the minute is open, the refresh is in
@@ -1560,7 +1569,8 @@ usual backoff paces a stream that stays dark, and a stream waiting for its
 re-subscribe is not re-sent. In native candle mode the strategy roster is not
 refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after
-the first attempts. A regular pass gives deferred or timed-out strategy
+the first attempts, and such a roster request gets one more visit after the
+whole roster. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same
 pass deadline. Reconnects during a replay coalesce, and the sweep advances
 the roster before another replay. One follow-up full sweep revisits symbols
@@ -1825,7 +1835,7 @@ claim, so only the winner reaches web and provider fanout. The same pass pages
 10 minutes after Kraken reported it. The scanner never writes
 episode, reconciliation, position, order, rebase, or trading state. Its
 `apns_*` settings are read from the database. Optional Android sender configuration
-comes from an explicit runtime JSON; it is disabled by default and does not change
+comes from one encrypted `android_push_credentials` setting. It defaults to off and preserves
 APNs payloads or registration semantics. See [Android push](android-push.md).
 
 `NotifySidecar.start` supervises separate receive and retry workers. A retry

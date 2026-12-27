@@ -82,6 +82,24 @@ class AlertRule(ABC):
         """
         ...
 
+    def on_alert_persist_exhausted(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+    ) -> None:
+        """Revert transient post-evaluate suppression when persistence exhausts retries.
+
+        Called by the sidecar only when inserting ``alert_row`` fails after
+        outage retries (never on confirmed commit, ambiguous-commit
+        confirmation, or durable dedup hit). The default implementation is a
+        no-op for stateless rules.
+
+        Args:
+            alert_row: Row returned by :meth:`evaluate` whose insert failed.
+            now: Entry-boundary timestamp passed to :meth:`evaluate`.
+        """
+        return
+
 
 @dataclass
 class RuleRegistry:

@@ -125,6 +125,7 @@ factory and only affect PostgreSQL engines.
 | -------- | ------- | ----------- |
 | `DB_POOL_SIZE` | SQLAlchemy default | Per-process pool size. |
 | `DB_MAX_OVERFLOW` | SQLAlchemy default | Per-process overflow connections. |
+| `DB_CONNECT_TIMEOUT_S` | asyncpg default | Optional PostgreSQL connection-establishment timeout in seconds (does not cancel running queries or commits). |
 
 Set them on the dedicated feed container when publisher subprocesses
 would otherwise multiply the default pool toward PostgreSQL
@@ -304,13 +305,13 @@ of missing keys rather than producing cryptic APNs errors at
 first-send time. They are seeded under category `apns` via the
 proprietary seed profile (`proprietary/data/seed/{dev,prod}.toml`).
 
-Optional Android delivery uses `SNAPPER_ANDROID_PUSH_CONFIG_FILE`, an explicit
-runtime JSON file separate from the APNs settings. Empty means Android is disabled
-for that process; it does not retire a shared configuration. Set `apns_enabled:false`
-in the runtime file for FCM-only startup without APNs credentials. Credential-file
-paths resolve relative to the runtime JSON, and metadata exposes only public
-Firebase options. The shared push-beta gate still applies.
+Android delivery reads one encrypted JSON setting, `android_push_credentials`
+in category `fcm`. The API and notification service read the same active row
+on startup. The general settings API and process cache exclude the sender key.
+An absent setting leaves APNs enabled and Android delivery off. Use an explicit
+`apns_enabled: false` for FCM-only startup. The shared push-beta gate still applies.
 
+Use `snapper android-push-apply` for changes after the initial seed.
 Use `snapper android-push-state` to read the opaque configuration revision before
 activation or explicit global disable. Runtime `expected_configuration_revision`
 compares that durable active/disabled head; initial null cannot become valid again
@@ -1006,14 +1007,15 @@ not listed below off as well; Snapper needs none of them.
 
 The executor of a Kraken Futures wallet runs a small loop, the futures target
 keeper. It holds what a paper strategy decided, with at most one position in
-`BTC-USD-PERP` and one in `ETH-USD-PERP`. Three database settings steer it. The
+`BTC-USD-PERP` and one in `ETH-USD-PERP`. Four database settings steer it. The
 loop reads them in every pass, so a change needs no restart.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
-| `futures_keeper_request` | not set | The last request of an operator as JSON: a test by hand, or no position. |
+| `futures_keeper_request` | not set | The last request of an operator with real money as JSON: a test by hand, or no position. |
+| `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed
     at its end.
@@ -1058,7 +1060,7 @@ An example for `futures_keeper_targets`:
 | `equity_floor_usd` | Value of the futures account that an opening order needs, at least twice `value_usd`. |
 | `loss_limit_usd` | Own loss after which nothing is opened any more. |
 
-An example for `futures_keeper_request`:
+An example for `futures_keeper_rehearsal`:
 
 ```json
 {
@@ -1072,10 +1074,12 @@ An example for `futures_keeper_request`:
 ```
 
 With `null` for both `side` and `size` the loop closes what it holds in this
-contract, and what the strategy wanted until then doesn't count any more. A test by hand starts within five minutes or not at all, and it ends
+contract, and what the strategy wanted until then doesn't count any more. With the
+number of a test in `ends_round` it closes only that test, and the strategy counts as
+before. A test by hand starts within five minutes or not at all, and it ends
 after an hour. It doesn't start either if the strategy opens a position first.
 The commands [`futures-keeper flat` and `futures-keeper test-target`](cli.md#futures-target-keeper)
-write this setting and say what became of the request.
+write the setting for their mode and say what became of the request.
 
 What the loop reports is described in
 [Futures target keeper](operations.md#futures-target-keeper).
@@ -1119,8 +1123,9 @@ pairs and receive candles for the converter to price them.
 
 In Kraken Spot `trade_built` mode, a supervised history worker starts alongside
 the live consumers and reconciles recent closed minutes for persisted, subscribed
-instruments: the last 719 minutes for priority symbols and the last 120 minutes
-for every other symbol. A publisher running as its own process receives no
+instruments. A regular pass covers the last 719 minutes of a priority symbol and
+the last 120 minutes of any other symbol. A sweep of the whole roster covers the
+last 719 minutes of every symbol. A publisher running as its own process receives no
 injected persistence policy; its live writes then persist every row, and the
 worker covers the whole subscribed roster to match. Each pass visits at most
 three symbols, with a five-second attempt bound and a twenty-second pass bound.
@@ -1145,7 +1150,7 @@ actually begins work. Regular passes are spaced sixty seconds apart; reconnect
 notifications coalesce and retain at least five seconds of spacing. These are
 finite source policy bounds, not additional database settings.
 
-The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
+The 719-minute lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
@@ -1163,11 +1168,15 @@ The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
 history window. The worker therefore starts with a sweep, and runs another after
 every reconnect notification. A sweep visits every persisted, subscribed
-symbol once, in name order, pausing three seconds
-(`CatchupPolicy.sweep_spacing_seconds`) after each attempt. Each symbol uses
-its own window ending at the latest closed minute. With 1,853 spot symbols a
-sweep takes about 95 minutes. It attempts to recover missing minutes across the
-whole roster while those minutes remain within each symbol's window. A sweep runs a
+symbol, strategy symbols first and the others in name order, pausing three seconds
+(`CatchupPolicy.sweep_spacing_seconds`) after each attempt. A symbol whose attempt
+times out, is deferred or fails for another passing reason gets one more visit
+after the roster; a refused one does not. Each symbol uses its own window of 719
+minutes ending at the latest closed minute. The window has to be this long
+because a sweep can take longer than 120 minutes: after a restart on 2026-12-27
+it needed 65 minutes for 45% of about 1,400 Spot pairs. The minutes lost in a
+restart or a reconnect stay within the window of the last symbol, even when their
+sweep has to wait for one that is still running. A sweep runs a
 regular pass before its first request and again whenever the sixty-second pass
 interval has elapsed, so the priority symbols, and a retry of a failed priority
 attempt, do not wait for the sweep to finish. All requests stay serial. Each
@@ -1308,6 +1317,8 @@ ZMQ_BROKER_XPUB=tcp://127.0.0.1:7501
 # PostgreSQL pool clamps for multi-process feed deployments
 # DB_POOL_SIZE=2
 # DB_MAX_OVERFLOW=3
+# Optional PostgreSQL connection-establishment timeout (seconds)
+# DB_CONNECT_TIMEOUT_S=10
 
 # Coordinator sharding (multi-instance trade-zmq / multi-worker uvicorn)
 SNAPPER_COORDINATOR_INSTANCE_ID=0

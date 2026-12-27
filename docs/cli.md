@@ -2254,7 +2254,7 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
-    the targets, the last request, and open positions and results per contract.
+    the targets, the last request of each mode, and open positions and results per contract.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
@@ -2272,8 +2272,8 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
     says whether the test holds something, or why not, also if the strategy opened a
     position first.
 
-The loop knows only the last request. So finish one before you ask for the next. Any
-other request after `flat`, also one for the other contract or the other mode, lets
+The loop knows only the last request of each mode. So finish one before you ask for the
+next. Any other request after `flat` in the same mode, also one for the other contract, lets
 the strategy's older decision count again. To keep it out, set the switch to `off`.
 `flat` says so when it replaces a request that isn't done yet.
 
@@ -2605,8 +2605,9 @@ that recovery every `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` (default
 60), restoring any `drift.<episode_public_id>` page whose real-time bus
 event was lost. The same pass pages filled live wallet orders that have not
 settled for 10 minutes. APNs configuration comes from the `apns_*` settings provisioned
-through the seed profile. Android is disabled unless an explicit
-`SNAPPER_ANDROID_PUSH_CONFIG_FILE` configures its sender; `apns_enabled:false`
+through the seed profile. Android also reads its encrypted
+`android_push_credentials` setting at startup. Android delivery defaults to off.
+An explicit `apns_enabled: false`
 permits FCM-only startup without APNs credentials. See [Android push](android-push.md).
 
 ```bash
@@ -2629,10 +2630,23 @@ sender credentials or changing state:
 snapper android-push-state
 ```
 
-The JSON contains `revision` and `active_configuration_id`. Copy the opaque revision
-into runtime `expected_configuration_revision` before a new activation or explicit
-disable. Both fields are null only before any decision; a disabled head retains its
-revision. This command neither enables delivery nor contacts Google. See
+The JSON contains the configuration `revision`, `active_configuration_id` and
+the open credential row's `setting_id`. An unseeded database has no setting ID.
+Copy the opaque revision into `expected_configuration_revision` before a new
+activation or explicit disable. A disabled head retains its revision.
+
+### `android-push-apply`
+
+Replace an existing Android push setting from the deployment seed profile.
+Read the current ID with `android-push-state` and substitute it for 123 below.
+
+```sh
+snapper android-push-apply --profile prod --expected-setting-id 123
+```
+
+The command accepts `prod` or `dev`, checks both versions and writes a new
+encrypted settings row. Restart the API and notification service together to
+apply the decision. For the initial insert use `db-seed`. See
 [configuration decisions](android-push.md#runtime-configuration).
 
 ## AI Integration
@@ -2659,7 +2673,7 @@ Copy the exact redirect URI shown in the ChatGPT connector's OAuth settings.
 | `--name NAME` | string | required | Exact client name for the future consent screen |
 | `--redirect-uri URI` | string, repeatable | required | Exact registered callback URI |
 | `--auth-method METHOD` | string | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
-| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.review.write`, `snapper.research.write` |
+| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.futures`, `snapper.review.write`, `snapper.research.write` |
 
 Redirect URIs are stored without normalization because the authorization flow
 must compare them exactly. The command accepts HTTPS URIs and HTTP only for the
@@ -2674,6 +2688,7 @@ operators may opt a specific client in to `snapper.propose` (paper order
 proposals confirmed in the web app), `snapper.trade` (direct
 `submit_manual_order` and `cancel_order` without web confirmation — live
 wallets remain gated by `halted` and `live_caps_row_required`),
+`snapper.futures` (tests of the futures target keeper, only played),
 `snapper.review.write`, and `snapper.research.write`. `snapper.read` is always
 required.
 
@@ -2708,7 +2723,9 @@ authorization, token exchange, and revocation when `MCP_OAUTH_ENABLED=true`.
 
 Authorization-code exchange and refresh rotation validate the exact resource,
 client and current delegate binding inside one transaction. Reuse of a consumed
-refresh token revokes its grant and every refresh family on that grant.
+refresh token revokes its grant and every refresh family on that grant. Only a
+repeat within 30 seconds of a rotation, while the new token is still unused, is
+refused without revoking anything.
 Issuing a refresh token requires `offline_access`. A valid refresh that
 narrows the scope set to `snapper.read` consumes its predecessor and returns
 an access token alone. A later reuse of that predecessor is treated as replay.

@@ -103,7 +103,7 @@ _READ_ONLY_SUPPORTED_SCOPES = (SNAPPER_READ, OFFLINE_ACCESS)
 """Scopes named in discovery documents while ``MCP_CHATGPT_READ_ONLY`` is true.
 
 ``snapper.account.read`` is omitted while read-only; when
-``MCP_CHATGPT_READ_ONLY`` is false, all seven catalog scopes are advertised and
+``MCP_CHATGPT_READ_ONLY`` is false, all eight catalog scopes are advertised and
 ``/authorize`` narrows valid requests to each client's registered
 ``allowed_scopes`` (RFC 6749 §3.3), so existing read-only clients keep their
 exact read-only grant.
@@ -497,6 +497,8 @@ def _protocol_error(code: str, method: str | None) -> OAuthProtocolError:
     """Map a service refusal onto an RFC 6749 token-endpoint error."""
     if code == "unsupported_grant_type":
         return OAuthProtocolError(code)
+    if code == "temporarily_unavailable":
+        return OAuthProtocolError(code, status.HTTP_503_SERVICE_UNAVAILABLE, {"Retry-After": "1"})
     error = _TOKEN_ERRORS.get(code, "invalid_grant")
     if error != "invalid_client":
         return OAuthProtocolError(error)
@@ -622,12 +624,6 @@ async def revoke(
             )
         )
     except MCPOAuthError as error:
-        if str(error) == "temporarily_unavailable":
-            raise OAuthProtocolError(
-                "temporarily_unavailable",
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                {"Retry-After": "1"},
-            ) from error
         raise _protocol_error(str(error), method) from error
     return RevocationResponse()
 

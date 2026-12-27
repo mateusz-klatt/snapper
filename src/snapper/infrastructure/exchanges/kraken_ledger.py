@@ -3,9 +3,12 @@
 Ledgers calls cost 2 Kraken API-counter points. TradeBalance costs 1. One
 account-observer pass may spend at most ``KRAKEN_LEDGER_PASS_BUDGET_POINTS``.
 Paging keeps ``end`` fixed and reconciles unique ledger ids with Kraken's
-``count``. A budget-stopped walk can resume at its persisted offset. The cursor
-is the newest second in a reconciled window plus the ids at that second, so the
-next pass overlaps that second.
+``count``. Full pages may carry Kraken's ``KRAKEN_LEDGER_PLACEHOLDER_COUNT``
+instead of an exact total, so the exact count is recorded only from a
+non-placeholder page and a placeholder on a short terminal page fails closed.
+A budget-stopped walk can resume at its persisted offset. The cursor is the
+newest second in a reconciled window plus the ids at that second, so the next
+pass overlaps that second.
 """
 
 import json
@@ -34,6 +37,7 @@ KRAKEN_LEDGER_PASS_BUDGET_POINTS: Final = 6
 KRAKEN_LEDGER_CALL_COST: Final = 2
 KRAKEN_TRADE_BALANCE_CALL_COST: Final = 1
 KRAKEN_LEDGER_PAGE_SIZE: Final = 50
+KRAKEN_LEDGER_PLACEHOLDER_COUNT: Final = 250_000
 
 type LedgerPassStatus = Literal[
     "ok",
@@ -104,6 +108,14 @@ class KrakenLedgerPage:
 
     entries: tuple[KrakenLedgerEntry, ...]
     count: int
+
+
+@dataclass(frozen=True)
+class KrakenLedgerCursorPage:
+    """One native cursor page. Only the next token determines whether to continue."""
+
+    entries: tuple[KrakenLedgerEntry, ...]
+    next_cursor: str | None
 
 
 @dataclass(frozen=True)
@@ -269,12 +281,59 @@ def parse_ledgers_payload(payload: object) -> KrakenLedgerPage:
         KrakenLedgerPermissionMissingError: When the envelope denies ledger reads.
         ValueError: When the envelope or a row is malformed.
     """
+    result, entries = _parse_ledgers_result(payload)
+    return KrakenLedgerPage(entries=entries, count=_parse_count(result.get("count")))
+
+
+def parse_ledger_cursor_token(value: object) -> str | None:
+    """Accept an absent token or preserve a non-blank opaque token exactly.
+
+    Args:
+        value: Continuation token supplied by Kraken or passed back to it.
+
+    Returns:
+        The original token, or None without a continuation.
+
+    Raises:
+        ValueError: When a token is present but is not a non-blank string.
+    """
+    return None if value is None else _text_field(value, "cursor", allow_empty=False)
+
+
+def parse_ledgers_cursor_payload(payload: object) -> KrakenLedgerCursorPage:
+    """Parse a native Kraken Ledgers cursor page with its required null count.
+
+    Args:
+        payload: JSON object returned by Ledgers with cursor pagination enabled.
+
+    Returns:
+        Parsed entries in response order and the optional continuation token.
+
+    Raises:
+        KrakenLedgerPermissionMissingError: When the envelope denies ledger reads.
+        ValueError: When the envelope, count, a row, or the cursor is malformed.
+    """
+    result, entries = _parse_ledgers_result(payload)
+    if "count" not in result or result["count"] is not None:
+        raise ValueError("Kraken ledger cursor response must contain a null count")
+    raw_cursor = result.get("cursor")
+    next_cursor = None
+    if raw_cursor is not None:
+        cursor = _as_mapping(raw_cursor, "Kraken ledger cursor is malformed")
+        next_cursor = parse_ledger_cursor_token(cursor.get("next"))
+    return KrakenLedgerCursorPage(entries=entries, next_cursor=next_cursor)
+
+
+def _parse_ledgers_result(
+    payload: object,
+) -> tuple[dict[str, object], tuple[KrakenLedgerEntry, ...]]:
+    """Read the common Ledgers envelope and its ordered postings."""
     body = _as_mapping(payload, _MALFORMED_ENVELOPE)
     _raise_for_kraken_errors(body, _MALFORMED_ENVELOPE)
     result = _as_mapping(body.get("result"), _MALFORMED_ENVELOPE)
     ledger = _as_mapping(result.get("ledger"), _MALFORMED_ENVELOPE)
     entries = tuple(_parse_ledger_entry(ledger_id, raw) for ledger_id, raw in _ledger_items(ledger))
-    return KrakenLedgerPage(entries=entries, count=_parse_count(result.get("count")))
+    return result, entries
 
 
 def parse_kraken_private_result(payload: object) -> dict[str, object]:
@@ -742,12 +801,15 @@ def classify_ledger_window(
 
     Returns:
         ``ok`` when a finished faithful walk collected at least ``count`` unique ids,
-        ``ledger_backlog`` when the budget stops before a short page without unfaithful
-        rows, otherwise ``ledger_cursor_gap``.
+        ``ledger_backlog`` when no unfaithful row was seen and either no exact count
+        was reported yet or the budget stopped the walk before a short page,
+        otherwise ``ledger_cursor_gap``.
     """
-    if reported is None or (exhausted and not unfaithful):
+    if unfaithful:
+        return "ledger_cursor_gap"
+    if reported is None or exhausted:
         return "ledger_backlog"
-    if unfaithful or seen < reported:
+    if seen < reported:
         return "ledger_cursor_gap"
     return "ok"
 
@@ -780,9 +842,27 @@ async def collect_ledger_window(
 
     Matches the Spot ``LedgerWalker`` contract for full pages: paging never stops
     early when a full page merely meets ``count``, so an undercounted full page
-    still reads to the short or empty page. If ``count`` changes between pages
-    or resumed passes, the walk returns ``ledger_cursor_gap`` so the caller
-    restarts at offset zero instead of skipping a shifted entry.
+    still reads to the short or empty page. Kraken's
+    ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on a full page is treated as non-exact
+    (including when carried in ``request.expected_count`` from an older cursor)
+    and is never stored as ``reported_count`` or ``expected_count``. Because
+    this collector does not retain entry ids across separate passes, resuming
+    at a positive offset without a prior exact count fails closed as
+    ``ledger_cursor_gap`` (restarting at offset zero), a resumed pass that sees
+    ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on any page also fails closed as
+    ``ledger_cursor_gap`` (even when carrying an earlier exact count, closing
+    mixed-generation duplicate swaps), and a budget-stopped pass that saw only
+    placeholder counts (even if another page in that pass returned an exact
+    count) resets its resume offset, received count, and cursor candidate to
+    zero/None so a late older-timestamp posting or tied-timestamp swap cannot
+    hide behind a cross-pass duplicate. With the
+    Margin observer's ``KRAKEN_LEDGER_PASS_BUDGET_POINTS`` (6) minus
+    ``KRAKEN_TRADE_BALANCE_CALL_COST`` (1), two Ledgers calls fit per pass, so
+    stable placeholder windows up to 99 entries drain in one pass while windows
+    of 100 or more entries (including exact 100 needing an empty tail page)
+    stay ``ledger_backlog`` until cross-pass distinct-id proof is wired.
+    A placeholder on a short or empty terminal page, or two differing exact
+    counts between pages or resumed passes, also returns ``ledger_cursor_gap``.
 
     Args:
         request: Frozen window and remaining API-counter points.
@@ -796,22 +876,32 @@ async def collect_ledger_window(
     """
     if request.call_cost <= 0:
         raise ValueError("ledger call cost must be positive")
+    initial_reported = (
+        None
+        if request.expected_count == KRAKEN_LEDGER_PLACEHOLDER_COUNT
+        else request.expected_count
+    )
     state = _Collect(
-        reported=request.expected_count,
+        reported=initial_reported,
         offset=request.offset,
     )
+    if request.offset > 0 and state.reported is None:
+        return _outcome(state, request, forced="ledger_cursor_gap")
+    resumed = request.offset > 0
+    saw_placeholder = False
     while state.points + request.call_cost <= request.budget_points:
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
-            return _outcome(state, request)
-        if state.reported is not None and page.count != state.reported:
+            return _outcome(state, request, single_pass_only=saw_placeholder)
+        if not _record_page_count(state, page, request.page_size, resumed=resumed):
             return _outcome(state, request, forced="ledger_cursor_gap")
-        state.reported = page.count
+        if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
+            saw_placeholder = True
         _absorb_page(state.absorb, page, request)
         if len(page.entries) < request.page_size:
-            return _outcome(state, request)
+            return _outcome(state, request, single_pass_only=saw_placeholder)
     state.exhausted = True
-    return _outcome(state, request)
+    return _outcome(state, request, single_pass_only=saw_placeholder)
 
 
 def entry_in_window(entry: KrakenLedgerEntry, start: int, end: int) -> bool:
@@ -932,6 +1022,31 @@ def _floor_second(ledger_time: str) -> int:
     return int(Decimal(ledger_time).to_integral_value(rounding=ROUND_FLOOR))
 
 
+def _record_page_count(
+    state: _Collect,
+    page: KrakenLedgerPage,
+    page_size: int,
+    *,
+    resumed: bool,
+) -> bool:
+    """Record an exact page count and return whether paging may proceed.
+
+    Kraken returns ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on full Ledgers pages and
+    may also emit it on a short page if its count times out. A placeholder on a
+    full page is ignored only on a fresh pass starting at offset zero (where all
+    ids stay in memory for deduplication); any placeholder on a resumed pass, on
+    a short or empty terminal page, or a mismatch between exact counts fails
+    closed.
+    """
+    is_short = len(page.entries) < page_size
+    if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
+        return not is_short and not resumed
+    if state.reported is not None and page.count != state.reported:
+        return False
+    state.reported = page.count
+    return True
+
+
 def _absorb_page(absorb: _Absorb, page: KrakenLedgerPage, request: LedgerCollectRequest) -> None:
     """Keep unique in-window rows and flag contradictory or outside rows."""
     for entry in page.entries:
@@ -1002,6 +1117,7 @@ def _outcome(
     request: LedgerCollectRequest,
     *,
     forced: LedgerPassStatus | None = None,
+    single_pass_only: bool = False,
 ) -> LedgerWindowOutcome:
     """Project walk state into paging progress and a possible success cursor."""
     received = _received_count(state, request)
@@ -1012,7 +1128,10 @@ def _outcome(
     expected_count = state.reported
     cursor_second: int | None = None
     cursor_ids: tuple[str, ...] = ()
-    if status == "ledger_cursor_gap":
+    reset_progress = status == "ledger_cursor_gap" or (
+        status == "ledger_backlog" and (state.reported is None or single_pass_only)
+    )
+    if reset_progress:
         next_ofs = 0
         expected_count = None
         received = 0

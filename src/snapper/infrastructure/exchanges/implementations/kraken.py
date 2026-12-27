@@ -92,6 +92,7 @@ from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_ticker
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_trade_list
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
+from snapper.infrastructure.exchanges.ccxt_json import with_stdlib_ccxt_json
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -130,12 +131,15 @@ from snapper.infrastructure.exchanges.execution_wire_receipts import is_executio
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledger_cursor_token
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_cursor_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
 from snapper.infrastructure.exchanges.kraken_ledger import read_kraken_order_fills
@@ -1057,14 +1061,16 @@ class KrakenExchangeClient(ExchangeClientBase):
         self.api_key = api_key
         self.api_secret = api_secret
         self.sandbox = sandbox
-        self._ccxt_kwargs: dict[str, object] = {
-            "apiKey": api_key,
-            "secret": api_secret,
-            "sandbox": sandbox,
-            "enableRateLimit": enable_rate_limit,
-            "timeout": 30000,
-            "rateLimit": 1000,
-        }
+        self._ccxt_kwargs = with_stdlib_ccxt_json(
+            {
+                "apiKey": api_key,
+                "secret": api_secret,
+                "sandbox": sandbox,
+                "enableRateLimit": enable_rate_limit,
+                "timeout": 30000,
+                "rateLimit": 1000,
+            }
+        )
         self._ccxt_client = cast(Any, ccxt.kraken)(dict(self._ccxt_kwargs))
         self._ledger_ccxt_client: ccxt.kraken | None = None
         self._wallet_account_id: str | None = None
@@ -2368,12 +2374,20 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"Failed to cancel order {order_id}: {e}")
             raise
 
-    async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+    async def get_order(
+        self,
+        order_id: str,
+        symbol: str | None = None,
+        *,
+        retry_rate_limit_errors: bool = True,
+    ) -> ExchangeOrderSnapshot:
         """Fetch details of a specific order.
 
         Args:
             order_id: Exchange order ID.
             symbol: Trading pair (optional).
+            retry_rate_limit_errors: Whether rate-limit errors should back off
+                and retry inside ``_with_retry``.
 
         Returns:
             Order snapshot with current status.
@@ -2390,12 +2404,17 @@ class KrakenExchangeClient(ExchangeClientBase):
                 try:
                     ccxt_symbol = native_to_ccxt(symbol)
                 except ValueError:
-                    return await self._get_order_native(order_id, symbol)
+                    return await self._get_order_native(
+                        order_id,
+                        symbol,
+                        retry_rate_limit_errors=retry_rate_limit_errors,
+                    )
             order_data = await self._with_retry(
                 self._ccxt_client.fetch_order,
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
+                retry_rate_limit_errors=retry_rate_limit_errors,
                 egress_kind="private_idempotent_read",
                 egress_operation="fetch_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
@@ -2405,7 +2424,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"Failed to get order {order_id}: {e}")
             raise
 
-    async def _get_order_native(self, order_id: str, symbol: str) -> ExchangeOrderSnapshot:
+    async def _get_order_native(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        retry_rate_limit_errors: bool = True,
+    ) -> ExchangeOrderSnapshot:
         """Fetch one order via the native User REST API.
 
         Fallback for CCXT-unmapped (native-only) symbols so an order
@@ -2417,6 +2442,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         Args:
             order_id: Venue order id (txid).
             symbol: Native symbol expected on the order.
+            retry_rate_limit_errors: Whether rate-limit errors should back off
+                and retry inside ``_with_retry``.
 
         Returns:
             The converted order snapshot.
@@ -2430,6 +2457,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             user_client.get_orders_info,
             order_id,
             retry_network_errors=False,
+            retry_rate_limit_errors=retry_rate_limit_errors,
             egress_kind="private_idempotent_read",
             egress_operation="native_get_orders_info",
             egress_target=spot_sdk_proxy_target(user_client),
@@ -2643,15 +2671,14 @@ class KrakenExchangeClient(ExchangeClientBase):
             None.
 
         Raises:
-            RuntimeError: If the closed-order response may be paged or count-less.
+            RuntimeError: If the closed-order count is invalid or disagrees with the rows.
         """
         count = response.get("count")
-        if not isinstance(count, int) or count > len(orders):
+        if type(count) is not int or count != len(orders):
             raise RuntimeError(
                 f"Kraken closed-orders answer for {client_order_id} is not "
                 f"provably exhaustive (count={count!r}, rows={len(orders)}): "
-                f"a paged or count-less answer that may hide the order "
-                f"cannot prove absence"
+                "expected an integer count equal to the number of returned orders"
             )
 
     async def _fetch_orders_from_exchange(
@@ -2882,6 +2909,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             {"start": start, "end": end, "ofs": offset},
             "privatePostLedgers",
             parse_ledgers_payload,
+        )
+
+    async def read_venue_ledger_cursor_page(
+        self, start: int, end: int, cursor: str | None = None
+    ) -> KrakenLedgerCursorPage:
+        """Read one cursor page through the same budgeted private Ledgers client.
+
+        CCXT's private Kraken path uses nested form encoding, so pass the lowercase
+        boolean wire literal explicitly.
+
+        Args:
+            start: Exclusive Unix second at the start of the original request window.
+            end: Inclusive Unix second at the end of the original request window.
+            cursor: Previous page's opaque token, or None for the initial page.
+
+        Returns:
+            The page entries and an optional next token for the same bounds.
+
+        Raises:
+            RuntimeError: When API credentials are missing.
+            KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            ValueError: When the request token or response envelope is malformed.
+        """
+        params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
+        token = parse_ledger_cursor_token(cursor)
+        if token is not None:
+            params["cursor"] = token
+        return await self._read_private_ledger_payload(
+            self._get_ledger_ccxt_client().privatePostLedgers,
+            params,
+            "privatePostLedgers",
+            parse_ledgers_cursor_payload,
         )
 
     async def read_wallet_account_id(self) -> str:

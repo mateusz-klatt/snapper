@@ -402,28 +402,57 @@ def _is_ours(execution: _Part, record: KeeperRecord) -> bool:
     return is_same_contract and side in (None, str(record.side))
 
 
+def _order_events(status: _Part, client_id: str) -> list[_Part]:
+    """Return events only if all supplied order IDs agree with the request and each other.
+
+    The request fixes the client ID. Kraken assigns the venue ID, so even without an
+    outer order_id the events must agree on one value. Execution IDs identify fills,
+    not orders. A market order from the keeper cannot be a trigger order.
+    """
+    events = status.rows("orderEvents") if status.fields.get("orderEvents") is not None else []
+    venue_ids: set[str] = set()
+    if status.fields.get("order_id") is not None:
+        venue_ids.add(status.text("order_id"))
+    for event in events:
+        if event.fields.get("orderTrigger") is not None:
+            raise status.error("the reply describes a trigger order")
+        if event.fields.get("uid") is not None:
+            venue_ids.add(event.text("uid"))
+        for field in ("orderPriorExecution", "orderPriorEdit", "order"):
+            if event.fields.get(field) is None:
+                continue
+            order = event.part(field)
+            if order.fields.get("cliOrdId") not in (None, client_id):
+                raise status.error("an event belongs to another client order")
+            if order.fields.get("orderId") is not None:
+                venue_ids.add(order.text("orderId"))
+    if len(venue_ids) > 1:
+        raise status.error("the reply names more than one venue order")
+    return events
+
+
 def _judge(record: KeeperRecord, reply: _Part, now: datetime) -> KeeperAnswer:
     """Say what Kraken did with an order, or raise if the reply leaves a doubt."""
     status = reply.part("sendStatus")
     if status.fields.get("cliOrdId") not in (None, record.order.client_order_id):
         raise status.error("the reply belongs to another order")
+    events = _order_events(status, record.order.client_order_id)
     word = status.text("status")
     if word == _ID_KNOWN:
         return KeeperAnswer(None, ID_IN_USE)
     if word in _EXECUTING:
-        return _add_up(record, status, now)
+        return _add_up(record, status, events, now)
     event = _NOT_EXECUTED.get(word)
     if event is None:
         raise status.error(f"the status {_quote(word)} doesn't rule out an execution")
-    events = status.rows("orderEvents") if status.fields.get("orderEvents") is not None else []
     if not all(_is_harmless(item) for item in events):
         raise status.error(f"the events don't fit the status {_quote(word)}")
     return KeeperAnswer(KeeperRecord(record.order, event, record.side, _NOTHING, now, reason=word))
 
 
-def _add_up(record: KeeperRecord, status: _Part, now: datetime) -> KeeperAnswer:
+def _add_up(record: KeeperRecord, status: _Part, rows: list[_Part], now: datetime) -> KeeperAnswer:
     """Add up what Kraken executed of an order, or raise if that isn't certain."""
-    events = [(event.text("type"), event) for event in status.rows("orderEvents")]
+    events = [(event.text("type"), event) for event in rows]
     executions = [event for kind, event in events if kind == _EXECUTION]
     if not executions:
         raise status.error("Kraken took the order, but shows no execution")

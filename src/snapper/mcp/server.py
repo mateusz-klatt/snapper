@@ -48,6 +48,7 @@ from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import get_token_manager
 from snapper.data.repository import Repository
 from snapper.mcp.error_envelope import to_call_tool_result
+from snapper.mcp.futures_keeper_tools import register_futures_keeper_tools
 from snapper.mcp.oauth.transport import MCPOAuthTransport
 from snapper.mcp.oauth.transport import oauth_tool_list
 from snapper.mcp.oauth.transport import oauth_tool_refusal
@@ -524,6 +525,12 @@ def build_mcp_app(
         repository_getter=repository_getter or (lambda: None),
         caps_enforcer_getter=caps_enforcer_getter or (lambda: None),
         tracker_getter=tracker_getter or (lambda: None),
+        claims_getter=get_current_claims,
+    )
+    register_futures_keeper_tools(
+        mcp_server,
+        repository_getter=repository_getter or (lambda: None),
+        settings_getter=settings_service_getter,
         claims_getter=get_current_claims,
     )
     downstream = mcp_server.streamable_http_app(

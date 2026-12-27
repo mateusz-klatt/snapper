@@ -45,6 +45,7 @@ from snapper.data.repository_types import OrderInsertRow
 from snapper.data.repository_types import TradeCommandInsertRow
 from snapper.data.repository_types import VenueEventInsertRow
 from snapper.data.repository_types import VenueEventRow
+from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderData
 from snapper.messaging.schemas.data import SignalData
@@ -5381,6 +5382,7 @@ class TestStrandedCancelNeverPlacedTarget:
             )
             publisher = AsyncMock()
             coordinator = TraderCoordinator.__new__(TraderCoordinator)
+            coordinator._tracker = SequenceTracker()
             coordinator.repository = repo
             coordinator.msg_publisher = publisher
 

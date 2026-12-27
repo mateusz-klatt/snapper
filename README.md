@@ -320,8 +320,8 @@ the reconciliation loop to rerun.
 
 The [wallet-wide live halt](docs/operations.md#wallet-wide-live-halt) gives
 the owner one stop for every live wallet and venue. The stop commits first, then
-cancels working orders, including resting stop-loss and take-profit orders. It
-never closes a position. While latched, the live order gates admit only proven
+requests cancels for working orders. It keeps only those proven to reduce a position, such as
+a stop-loss that the wallet covers. It never closes a position. While latched, the live order gates admit only proven
 reductions, subject to the live mode interlock and existing caps.
 
 Kraken spot exposure increases also require a [sealed loss anchor](docs/operations.md#automatic-live-loss-halt)
@@ -766,8 +766,8 @@ behind the `delegate` profile and is not part of the default stack.
   evaluates the alert rules,
   records `alert_events`, republishes `alerts.{user}.{type}` for the
   WebSocket bridge, and fans deliveries out to APNs using the
-  `apns_*` settings, plus optional backend-owned FCM FID delivery configured through
-  `SNAPPER_ANDROID_PUSH_CONFIG_FILE`. FCM-only startup can disable APNs without
+  `apns_*` settings, plus optional FCM FID delivery from the encrypted
+  `android_push_credentials` database setting. FCM-only startup can disable APNs without
   requiring APNs credentials. Without this container the ENTIRE alert chain is
   dark — no alert rows, no UI alerts, no push. The process supervises its
   receive and retry workers, awaits their cleanup on shutdown, and propagates

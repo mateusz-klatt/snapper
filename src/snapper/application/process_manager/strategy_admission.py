@@ -39,7 +39,7 @@ from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.data.strategy_inventory import load_open_owned_quantity
 from snapper.messaging.schemas.data import SignalData
 
-_OWNED_INVENTORY_DUST: Final[Decimal] = Decimal("0.00000001")
+OWNED_INVENTORY_DUST: Final[Decimal] = Decimal("0.00000001")
 _ONESHOT_ROUNDTRIP_REGISTRY: Final[str] = "oneshot_roundtrip"
 _LABEL_PREFIX: Final[str] = "label:"
 
@@ -197,13 +197,23 @@ def _strategy_inventory_identity(params: Mapping[str, object]) -> tuple[str | No
     return None, None
 
 
-async def _live_inventory_scopes(
+async def live_inventory_scopes(
     repository: Repository,
     name: str,
     config: JsonObject,
     now: datetime,
 ) -> set[StrategyInventoryScope]:
-    """Build live strategy inventory ownership scopes for one process configuration."""
+    """Build live strategy inventory ownership scopes for one process configuration.
+
+    Args:
+        repository: Repository used to resolve a wallet label.
+        name: Persisted process name.
+        config: Stored process configuration.
+        now: Read horizon for the wallet list.
+
+    Returns:
+        One scope per output, empty for paper, core and unresolvable configurations.
+    """
     classification = classify_process_config(name, config)
     params = classification.parameters
     if params is None or params.get("exchange", ExchangeEnum.PAPER) == ExchangeEnum.PAPER:
@@ -240,10 +250,10 @@ async def _refuse_orphaning_owned_inventory(
     if previous is None:
         return
     now = datetime.now(UTC)
-    previous_scopes = await _live_inventory_scopes(repository, name, previous, now)
+    previous_scopes = await live_inventory_scopes(repository, name, previous, now)
     if not previous_scopes:
         return
-    candidate_scopes = await _live_inventory_scopes(repository, name, candidate, now)
+    candidate_scopes = await live_inventory_scopes(repository, name, candidate, now)
     orphaned = sorted(
         previous_scopes - candidate_scopes,
         key=lambda scope: (scope.exchange, scope.instrument, scope.wallet_public_id),
@@ -253,7 +263,7 @@ async def _refuse_orphaning_owned_inventory(
             owned = await load_open_owned_quantity(session, scope, now)
         except NoResultFound:
             continue
-        if owned > _OWNED_INVENTORY_DUST:
+        if owned > OWNED_INVENTORY_DUST:
             identity = scope.strategy_name or scope.strategy_public_id
             raise StrategyScopeError(
                 f"Cannot rename or retarget live strategy '{identity}' "

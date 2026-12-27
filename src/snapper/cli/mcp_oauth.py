@@ -2,7 +2,7 @@
 
 ``provision-client`` and ``set-client-scopes`` read ``MCP_CHATGPT_READ_ONLY`` from the
 bootstrap settings. While it is true (the default) they accept only the read-only scopes.
-While it is false they accept the full closed 7-scope catalog, write scopes included.
+While it is false they accept the full closed 8-scope catalog, write scopes included.
 
 ``set-client-scopes`` replaces the allowed scopes of an existing client in place, keeping
 its identifier and secret. ``--dry-run`` prints the change and commits nothing. A real
@@ -203,7 +203,8 @@ def provision_client(
                 "Scope: snapper.read, offline_access, or snapper.account.read; with "
                 "MCP_CHATGPT_READ_ONLY=false also snapper.propose, snapper.trade "
                 "(places/cancels orders directly without web confirmation), "
-                "snapper.review.write, or snapper.research.write. Repeat as needed; "
+                "snapper.futures (played futures tests), snapper.review.write, or "
+                "snapper.research.write. Repeat as needed; "
                 "defaults to snapper.read and offline_access."
             ),
         ),

@@ -5,7 +5,9 @@ forex-only venue discovery, exact pinned-plane filtering, both orientations,
 the finalized/timeframe/window filters, and as-of denomination proof.
 """
 
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -811,6 +813,94 @@ class TestGetPnlFxRateCandlesAt:
         assert opens == sorted(opens)
 
 
+class TestFxReadsShareOneSnapshot:
+    """A correction committed between two statements is seen by all of them or none."""
+
+    @pytest.mark.parametrize("read", ["exact", "intervals", "latest"])
+    async def test_correction_between_batches_is_not_mixed_in(
+        self,
+        repository: SQLAlchemyRepository,
+        monkeypatch: pytest.MonkeyPatch,
+        read: str,
+    ) -> None:
+        """Every statement of one FX read answers for the same instant.
+
+        Given: Two stored rates and batch sizes that need one statement for each.
+        When: Another connection doubles both right after the first statement.
+        Then: The running read keeps both old rates, the next read has both new.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_EXACT_MINUTE_BATCH", 1)
+        monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", 1)
+        plane = ("EUR", "USD", "kraken")
+        opens = [_M - timedelta(minutes=1), _M]
+        horizon = _NOW + timedelta(days=1)
+        path = repository.engine.url.database
+        assert path is not None
+        reads: list[str] = []
+
+        async def _read() -> list[float]:
+            """Return both closes through the parametrized read."""
+            gaps = [(open_at, open_at) for open_at in opens]
+            if read == "exact":
+                rows = await repository.get_pnl_fx_rate_candles_at([plane], opens, horizon)
+            elif read == "intervals":
+                rows = await repository.get_pnl_fx_rate_candles(
+                    [plane], opens[0], opens[1], horizon, open_intervals=gaps
+                )
+            else:
+                rows = await repository.get_pnl_latest_fx_rate_candles(plane, gaps, horizon)
+            return [row["close"] for row in rows]
+
+        def _correct_after_first_read(
+            connection: object,
+            cursor: object,
+            statement: str,
+            *details: object,
+        ) -> None:
+            """Double every close from a second connection after the first statement."""
+            if not statement.startswith(("SELECT", "WITH")):
+                return
+            if not reads:
+                with closing(sqlite3.connect(path)) as other, other:
+                    other.execute("UPDATE candles SET close = close * 2")
+            reads.append(statement)
+
+        engine = repository.engine.sync_engine
+        event.listen(engine, "after_cursor_execute", _correct_after_first_read)
+        try:
+            during = await _read()
+        finally:
+            event.remove(engine, "after_cursor_execute", _correct_after_first_read)
+        assert len(reads) >= 2
+        assert during == [1.20, 1.25]
+        assert await _read() == [2.40, 2.50]
+
+
+class TestGetPnlLatestFxRateCandles:
+    """Cover the search for the latest usable rate of each gap."""
+
+    async def test_returns_the_latest_usable_rate_with_its_identity(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """A gap yields one minute on its own plane, an empty gap yields nothing.
+
+        Given: Rates on two consecutive minutes and other venues at the same time.
+        When: One gap covers both minutes and another covers none.
+        Then: Only the later rate returns, exactly as the range read shows it.
+        """
+        plane = ("EUR", "USD", "kraken")
+        horizon = _NOW + timedelta(days=1)
+        gaps = [
+            (_M - timedelta(hours=2), _M - timedelta(hours=1)),
+            (_M - timedelta(minutes=30), _M + timedelta(minutes=30)),
+        ]
+        rows = await repository.get_pnl_latest_fx_rate_candles(plane, gaps, horizon)
+        assert [row["close"] for row in rows] == [1.25]
+        assert rows == await repository.get_pnl_fx_rate_candles([plane], _M, _M, horizon)
+        assert await repository.get_pnl_latest_fx_rate_candles(plane, gaps[:1], horizon) == []
+        assert await repository.get_pnl_latest_fx_rate_candles(plane, [], horizon) == []
+
+
 class TestGetPnlFxRateCandles:
     """Cover the pinned FX rate candle read."""
 
@@ -860,6 +950,29 @@ class TestGetPnlFxRateCandles:
             (_M, "EUR", "USD", "walutomat", 1.30),
             (_M, "USD", "EUR", "kraken", 0.8),
         ]
+
+    async def test_unsorted_overlapping_intervals_return_each_rate_once(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The order and overlap of the intervals don't change what is read.
+
+        Given: Rates on two consecutive minutes.
+        When: They are requested by unsorted overlapping intervals, in one
+            statement and in several.
+        Then: Both ways return each rate once, in time order.
+        """
+        first, last = _M - timedelta(minutes=1), _M
+        intervals = [(last, last), (first, last), (first, first)]
+        for size in (100, 1):
+            monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", size)
+            rows = await repository.get_pnl_fx_rate_candles(
+                [("EUR", "USD", "kraken")],
+                first,
+                last,
+                _NOW + timedelta(days=1),
+                open_intervals=intervals,
+            )
+            assert [row["close"] for row in rows] == [1.20, 1.25]
 
     async def test_matches_exact_currency_legs_and_exchange(
         self, repository: SQLAlchemyRepository

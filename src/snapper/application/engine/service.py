@@ -66,7 +66,7 @@ from snapper.application.trade.caps_enforcer import pending_cap_exemption
 from snapper.application.trade.execution_modifiers import venue_supports_reduce_only
 from snapper.application.trade.execution_products import product_execution_refusal
 from snapper.application.trade.live_cap_exemption import PendingCapExemption
-from snapper.application.trade.live_cap_exemption import commit_exemption
+from snapper.application.trade.live_cap_exemption import prove_reduction_exemption
 from snapper.application.trade.live_cap_exemption import read_reduction_cap_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
@@ -216,6 +216,31 @@ class _OrderOptions(TypedDict, total=False):
     grouped_correlation_id: str | None
     provenance: _StrategyOrderProvenance | None
     policy: LiveStrategyOrderPolicy | None
+    cap_exemption: PendingCapExemption | None
+
+
+@dataclass(frozen=True, slots=True)
+class _StrategyAdmissionContext:
+    """Wallet admission modifiers carried into a strategy command insert."""
+
+    close_inventory_owner: CloseInventoryOwner | None = None
+    cap_exemption: PendingCapExemption | None = None
+
+
+def _merge_cap_exemptions(
+    first: PendingCapExemption | None, second: PendingCapExemption | None
+) -> PendingCapExemption | None:
+    """Combine deferred strategy and guard cap exemptions into one audit record."""
+    if first is None:
+        return second
+    if second is None:
+        return first
+    return second.merged(
+        first.caps,
+        client_order_id=first.order.client_order_id,
+        user_public_id=first.user_public_id,
+        plan_public_id=first.plan_public_id,
+    )
 
 
 class StrategySignalOrderOptions(TypedDict, total=False):
@@ -1109,7 +1134,7 @@ class TradingEngineService:
         *,
         ai_review_public_id: str | None,
         ai_review_dispatch_version: int | None,
-        close_inventory_owner: CloseInventoryOwner | None = None,
+        admission: _StrategyAdmissionContext | None = None,
     ) -> str:
         """Route the strategy emit through the appropriate caps gate.
 
@@ -1142,11 +1167,14 @@ class TradingEngineService:
                 :meth:`execute_desired_units` → :meth:`_send_order`.
             ai_review_dispatch_version: Companion to the citation
                 (transport-only).
-            close_inventory_owner: Inventory owner resolved for a capped strategy close.
+            admission: Inventory owner and deferred cap exemption carried into
+                the command's write transaction.
         """
         repository = self._repository
         if repository is None:
             raise RuntimeError("TradingEngineService repository not initialized")
+        close_inventory_owner = admission.close_inventory_owner if admission is not None else None
+        strategy_exemption = admission.cap_exemption if admission is not None else None
         if self._caps_enforcer is not None and ai_review_public_id is not None:
             async with self._caps_enforcer.guard_with_ai_review_attribution(
                 submission,
@@ -1159,7 +1187,9 @@ class TradingEngineService:
                     repository,
                     insert_row,
                     close_inventory_owner,
-                    cap_exemption=pending_cap_exemption(guard),
+                    cap_exemption=_merge_cap_exemptions(
+                        strategy_exemption, pending_cap_exemption(guard)
+                    ),
                 )
                 mark_cap_exemption_audited(guard)
             return command_public_id
@@ -1170,7 +1200,9 @@ class TradingEngineService:
                     repository,
                     insert_row,
                     close_inventory_owner,
-                    cap_exemption=pending_cap_exemption(guard),
+                    cap_exemption=_merge_cap_exemptions(
+                        strategy_exemption, pending_cap_exemption(guard)
+                    ),
                 )
                 mark_cap_exemption_audited(guard)
             return command_public_id
@@ -1539,36 +1571,38 @@ class TradingEngineService:
         except ShardOwnershipError, RoundtripStoreError:
             return False
 
-    async def _over_cap_close_is_exempt(
+    async def _prove_over_cap_close_exemption(
         self, side: TradeSide, size: float | Decimal | _LiveQuantity, options: _OrderOptions
-    ) -> bool:
-        """Let a pure close above the strategy cap pass only with a durable reduction proof.
+    ) -> tuple[bool, PendingCapExemption | None]:
+        """Prove a pure close above the strategy cap without writing an orphan audit row.
 
         Sizing cannot read the database, so it marks such a close and this
-        check decides right before the command is written.
+        check verifies the reduction proof before returning a deferred
+        :class:`PendingCapExemption` to stage inside the order's write transaction.
         """
         if not isinstance(size, _LiveQuantity) or not size.over_cap:
-            return True
+            return True, None
         assert self._repository is not None, "Live sizing requires a repository"
+        order = LiveHaltOrder(
+            exchange=str(self.exchange),
+            wallet_public_id=self.wallet_public_id,
+            side=side,
+            quantity=size.serialized,
+            native_instrument=self.instrument,
+            leverage=options.get("leverage"),
+            reduce_only=options.get("reduce_only", False),
+        )
         try:
-            await commit_exemption(
+            await prove_reduction_exemption(
                 self._repository,
-                LiveHaltOrder(
-                    exchange=str(self.exchange),
-                    wallet_public_id=self.wallet_public_id,
-                    side=side,
-                    quantity=size.serialized,
-                    native_instrument=self.instrument,
-                    leverage=options.get("leverage"),
-                    reduce_only=options.get("reduce_only", False),
-                ),
+                order,
                 LiveSubmitRefusalError(_OVER_STRATEGY_CAP),
             )
         except LiveSubmitRefusalError as refusal:
             self.last_sizing_refusal_reason = refusal.refusal_reason
             self._log_live_refusal(options.get("policy"), size.base_amount, refusal.refusal_reason)
-            return False
-        return True
+            return False, None
+        return True, PendingCapExemption(order=order, caps=(_OVER_STRATEGY_CAP,))
 
     async def _send_order(
         self,
@@ -1582,13 +1616,20 @@ class TradingEngineService:
         """Admit and dispatch a market order, returning no ids on refusal."""
         policy = options.get("policy")
         quantity = self._send_quantity(size, policy)
-        if quantity is None or not await self._over_cap_close_is_exempt(side, size, options):
+        allowed, cap_exemption = (
+            (False, None)
+            if quantity is None
+            else await self._prove_over_cap_close_exemption(side, size, options)
+        )
+        if quantity is None or not allowed:
             provenance = options.get("provenance")
             signal_id = provenance.signal_public_id if provenance is not None else None
             await self.refuse_claimed_oneshot_signal(
                 policy, signal_id, self.last_sizing_refusal_reason or "live-quantity"
             )
             return None
+        if cap_exemption is not None:
+            options = {**options, "cap_exemption": cap_exemption}
         if policy is not None and policy.registry_name == "oneshot_roundtrip":
             return await self._dispatch_oneshot_order(side, quantity, price, options)
         instrument_public_id = self.instrument_specs.get(self.instrument, {}).get("public_id")
@@ -1800,6 +1841,11 @@ class TradingEngineService:
             submitted_notional_usd=notional,
             ownership=self._ownership,
             identity_factory=self._oneshot_command_identity,
+            exempted_caps=(
+                cap_exemption.caps
+                if (cap_exemption := options.get("cap_exemption")) is not None
+                else ()
+            ),
         )
         try:
             return await workflow.admit_oneshot(self._repository, request)
@@ -1859,7 +1905,10 @@ class TradingEngineService:
             self._build_strategy_insert_row(intent, identity),
             ai_review_public_id=ai_review_public_id,
             ai_review_dispatch_version=ai_review_dispatch_version,
-            close_inventory_owner=policy.close_inventory_owner if policy else None,
+            admission=_StrategyAdmissionContext(
+                close_inventory_owner=policy.close_inventory_owner if policy else None,
+                cap_exemption=intent.options.get("cap_exemption"),
+            ),
         )
 
     async def _publish_paper_order(

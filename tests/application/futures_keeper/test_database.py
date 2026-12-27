@@ -10,6 +10,7 @@ import pytest
 
 from snapper.application.futures_keeper import database
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
@@ -289,12 +290,17 @@ async def test_request_can_be_read_again(tables: KeeperTables, settings: FakeSet
 
     Given: No request.
     When: An operator's test is stored.
-    Then: The instructions have the same request, and the setting names the operator.
+    Then: The instructions have the same request, and the setting names the operator. A
+        request with real money gets a setting of its own.
     """
     await tables.save_request(_request())
-    stored = (await tables.read_instructions()).request
+    stored = (await tables.read_instructions()).rehearsal
     assert read_request(stored, scope_of(mode="dry_run")) == _request()
-    assert settings.writers == {FUTURES_KEEPER_REQUEST: "desk"}
+    assert settings.writers == {FUTURES_KEEPER_REHEARSAL: "desk"}
+    real = _request().model_copy(update={"mode": "live"})
+    await tables.save_request(real)
+    assert read_request((await tables.read_instructions()).request, scope_of()) == real
+    assert (await tables.read_instructions()).rehearsal == stored
 
 
 @pytest.mark.parametrize(

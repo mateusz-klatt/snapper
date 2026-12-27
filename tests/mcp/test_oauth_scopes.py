@@ -9,6 +9,7 @@ import snapper.mcp.oauth.scopes as oauth_scopes
 from snapper.auth.domain.permissions import Permission
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
+from snapper.mcp.oauth.scopes import SNAPPER_FUTURES
 from snapper.mcp.oauth.scopes import SNAPPER_PROPOSE
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import SNAPPER_RESEARCH_WRITE
@@ -114,6 +115,7 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
                 SNAPPER_ACCOUNT_READ,
                 SNAPPER_PROPOSE,
                 SNAPPER_TRADE,
+                SNAPPER_FUTURES,
                 SNAPPER_REVIEW_WRITE,
                 SNAPPER_RESEARCH_WRITE,
                 OFFLINE_ACCESS,
@@ -138,6 +140,7 @@ def test_initial_oauth_ceiling_preserves_global_catalog() -> None:
         (SNAPPER_ACCOUNT_READ,),
         (SNAPPER_ACCOUNT_READ, OFFLINE_ACCESS),
         (SNAPPER_READ, SNAPPER_TRADE),
+        (SNAPPER_READ, SNAPPER_FUTURES),
         (SNAPPER_READ, SNAPPER_REVIEW_WRITE),
         (SNAPPER_READ, SNAPPER_RESEARCH_WRITE),
     ],
@@ -181,7 +184,7 @@ def test_oauth_scope_ceiling_switches_between_read_only_and_full_catalog() -> No
 
     Given: Both values of ``read_only``.
     When: ``oauth_scope_ceiling`` runs.
-    Then: True yields the read-only ceiling and False yields the full 7-scope catalog.
+    Then: True yields the read-only ceiling and False yields the full 8-scope catalog.
     """
     assert oauth_scopes.oauth_scope_ceiling(read_only=True) == (
         oauth_scopes.INITIAL_OAUTH_SCOPE_CEILING

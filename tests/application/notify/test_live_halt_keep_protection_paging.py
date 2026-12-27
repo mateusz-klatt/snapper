@@ -363,6 +363,80 @@ async def test_paging_reports_kept_orders_scoped_by_wallet_and_pages_revoked_kep
     assert "Kept reducing orders: BTC-USD sell 0.5 limit (venue-1)." in none_kept_alert["body"]
 
 
+@pytest.mark.parametrize(
+    ("target_status", "cancel_status"),
+    [
+        pytest.param("accepted", "dispatched", id="venue-has-not-answered"),
+        pytest.param("accepted", "rejected", id="venue-refused"),
+        pytest.param("cancelled", "accepted", id="venue-confirmed"),
+    ],
+)
+async def test_revoked_kept_order_page_reports_the_decision_not_a_venue_cancellation(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    target_status: str,
+    cancel_status: str,
+) -> None:
+    """The page claims only the decision, whatever the venue answered.
+
+    Given: A kept order whose decision changed to ``cancel``, with a cancel command
+        that is unanswered, refused or confirmed, and an unrelated wallet owner.
+    When: The scanner runs twice, and once more after a restart.
+    Then: The order's owner and the resetter each get one page that states the
+        decision and asks for a check at the venue. The unrelated owner gets none.
+    """
+    kept = halt_order("kept-sl", status=target_status)
+    kept.order_type = "stop-loss"
+    kept.reduce_only = True
+    cancel = halt_order("cancel-kept-sl", status=cancel_status)
+    cancel.command_type = "cancel"
+    cancel.supersedes_command_id = kept.public_id
+    await add_rows(halt_repo, kept)
+    report = await stop(halt_repo)
+    episode_id = report.state.episode_id
+    assert episode_id is not None
+    await add_rows(halt_repo, cancel)
+    target = (kept.public_id, "kept-sl")
+    await _record_decision(halt_repo, episode_id, target, "keep", "position_cover_proven")
+    await _record_decision(halt_repo, episode_id, target, "cancel", "venue_attribute_mismatch")
+
+    owner, resetter, other_owner = (str(uuid7()) for _ in range(3))
+    emitted: list[AlertEventInsertRow] = []
+
+    async def persist(row: AlertEventInsertRow, now: datetime) -> None:
+        stored = AlertEventInsertRow(**row, session_id=str(uuid7()), sequence_id=1, timestamp=now)
+        if await halt_repo.insert_alert_event_if_dedup_absent(stored):
+            emitted.append(row)
+
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_live_halt_recipients",
+        AsyncMock(return_value={owner: "operator-a", resetter: None, other_owner: "operator-b"}),
+    )
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={owner: "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=[resetter]))
+    scanner = LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist)
+    await scanner.run_once()
+    await scanner.run_once()
+    await LiveHaltPagingScanner(repo=halt_repo, emit_alert_row=persist).run_once()
+
+    dedup_key = f"live_halt.kept_cancelled.{episode_id}.{kept.public_id}"
+    pages = [row for row in emitted if row["dedup_key"] == dedup_key]
+    assert sorted(row["user_public_id"] for row in pages) == sorted([owner, resetter])
+    for row in pages:
+        assert row["title"] == "Live halt no longer keeps an order"
+        assert row["body"] == (
+            "The live halt decided to cancel the previously kept reducing order "
+            "BTC-USD stop-loss reduce-only (kept-sl): venue_attribute_mismatch. "
+            "This does not confirm the cancellation. "
+            "Check the order at the venue before replacing protection."
+        )
+
+
 async def test_scope_revalidation_guards_kept_orders_wallet_payload(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

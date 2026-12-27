@@ -97,6 +97,8 @@ from snapper.api.schemas.health import GapStats
 from snapper.api.schemas.health import HealthCheckData
 from snapper.api.schemas.health import HealthCheckResponse
 from snapper.api.schemas.health import HealthTopics
+from snapper.api.schemas.health import LivenessData
+from snapper.api.schemas.health import LivenessResponse
 from snapper.api.schemas.health import RestRateData
 from snapper.api.schemas.health import RestRateExchangeStats
 from snapper.api.schemas.health import RestRateResponse
@@ -3169,6 +3171,39 @@ def _collect_gap_detection_stats(
     )
 
 
+def _create_liveness_router() -> APIRouter:
+    """Create dependency-free HTTP liveness router excluded from OpenAPI.
+
+    Returns:
+        APIRouter exposing ``GET /livez``.
+    """
+    router = APIRouter()
+
+    @router.get("/livez", include_in_schema=False)
+    async def liveness_check(request: Request) -> LivenessResponse:
+        """Report HTTP process liveness without touching the database or launcher."""
+        tracker: SequenceTracker = request.app.state.rest_tracker
+        sid = tracker.session_id
+        seq = tracker.next_sequence(_REST_HEALTH_STREAM)
+        ts = dt.datetime.now(dt.UTC)
+        pid = str(uuid7())
+        return LivenessResponse(
+            session_id=sid,
+            sequence_id=seq,
+            public_id=pid,
+            timestamp=ts,
+            payload=LivenessData(
+                session_id=sid,
+                sequence_id=seq,
+                public_id=str(uuid7()),
+                timestamp=ts,
+                status="alive",
+            ),
+        )
+
+    return router
+
+
 def _create_monitoring_endpoints_router(
     manager: WebSocketConnectionManager,
 ) -> APIRouter:
@@ -4161,6 +4196,7 @@ def create_api_router(
     router.include_router(_create_underlying_router())
     router.include_router(_create_orders_executions_router())
     router.include_router(_create_capabilities_router())
+    router.include_router(_create_liveness_router())
     router.include_router(_create_monitoring_endpoints_router(manager))
     router.include_router(live_halt_router)
     router.include_router(live_loss_router)
