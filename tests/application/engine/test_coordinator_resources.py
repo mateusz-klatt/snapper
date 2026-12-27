@@ -15,6 +15,7 @@ from snapper.application.engine.trader import TraderCoordinator
 from snapper.config.app import AppSettings
 from snapper.messaging.infrastructure.validated_socket import ValidatedPublisher
 from snapper.messaging.infrastructure.validated_socket import ValidatedSubscriber
+from tests.application.engine import coordinator_watchdog
 
 
 class ResourceSocket:
@@ -320,6 +321,7 @@ class ResourceHarness:
             Recorded task for bounded teardown.
         """
         task = asyncio.create_task(coroutine)
+        coordinator_watchdog.register_task_lifetime(task, self.owner._lifetime)
         self.tasks.append(task)
         return task
 
@@ -330,11 +332,11 @@ class ResourceHarness:
             Still-running owner after intake readiness is established.
         """
         task = self.spawn(self.owner.start())
-        await asyncio.wait_for(self.listening.wait(), 1)
+        await asyncio.wait_for(self.listening.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         for worker in self.workers:
-            await asyncio.wait_for(worker.entered.wait(), 1)
+            await asyncio.wait_for(worker.entered.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         await self.frames.put([b"system.settings", b"{}"])
-        await asyncio.wait_for(self.marker.wait(), 1)
+        await asyncio.wait_for(self.marker.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         assert not task.done()
         return task
 
@@ -377,12 +379,18 @@ class ResourceHarness:
             if not task.done():
                 task.cancel()
         if tasks:
-            _, pending = await asyncio.wait(tasks, timeout=1)
+            _, pending = await asyncio.wait(tasks, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S)
             for task in pending:
                 task.cancel()
             if pending:
-                _, pending = await asyncio.wait(pending, timeout=1)
-            assert not pending, "emergency cleanup could not join harness tasks"
+                _, pending = await asyncio.wait(
+                    pending, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S
+                )
+            assert (
+                not pending
+            ), "emergency cleanup could not join harness tasks:\n" + "\n---\n".join(
+                coordinator_watchdog.format_pending_task(task) for task in pending
+            )
             await asyncio.gather(*tasks, return_exceptions=True)
         self.close_failure = self.destroy_failure = None
         for context in self.contexts:
@@ -404,8 +412,11 @@ async def outcome(task: asyncio.Task[None]) -> BaseException | None:
     Returns:
         The exact observed task exception, or None for normal completion.
     """
-    done, _ = await asyncio.wait({task}, timeout=1)
-    assert done, "coordinator did not complete within the test watchdog"
+    done, _ = await asyncio.wait({task}, timeout=coordinator_watchdog.WATCHDOG_TIMEOUT_S)
+    assert done, (
+        f"coordinator did not complete within the {coordinator_watchdog.WATCHDOG_TIMEOUT_S:g}s test watchdog:\n"
+        f"{coordinator_watchdog.format_pending_task(cast(asyncio.Task[object], task))}"
+    )
     try:
         task.result()
     except BaseException as error:
@@ -542,9 +553,9 @@ async def test_external_stop_during_recovery_waits_for_owner(
     monkeypatch.setattr(resources.owner, "_recover_engine_state_with_retry", recovery)
     try:
         owner = resources.spawn(resources.owner.start())
-        await asyncio.wait_for(entered.wait(), 1)
+        await asyncio.wait_for(entered.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         stopping = resources.spawn(resources.owner.stop())
-        await asyncio.wait_for(finalizing.wait(), 1)
+        await asyncio.wait_for(finalizing.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         assert not stopping.done()
         assert not any(
             socket.closed for context in resources.contexts for socket in context.sockets
@@ -571,7 +582,7 @@ async def test_concurrent_stop_does_not_recancel_joining_owner(resources: Resour
     try:
         owner = await resources.running()
         stops = [resources.spawn(resources.owner.stop())]
-        await asyncio.wait_for(worker.finalizing.wait(), 1)
+        await asyncio.wait_for(worker.finalizing.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         stops.extend(resources.spawn(resources.owner.stop()) for _ in range(2))
         await rendezvous()
         assert not worker.interrupted
@@ -607,7 +618,7 @@ async def test_joined_cleanup_preserves_primary_through_three_cancels(
             await resources.frames.put(resources.primary)
         else:
             owner.cancel("first cancellation")
-        await asyncio.wait_for(worker.finalizing.wait(), 1)
+        await asyncio.wait_for(worker.finalizing.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         for index in range(3 if primary_failure else 2):
             owner.cancel(f"later cancellation {index}")
             await rendezvous()
@@ -926,7 +937,7 @@ async def test_cancelled_stop_caller_waits_and_keeps_first_cancellation(
     try:
         owner = await resources.running()
         stopping = resources.spawn(resources.owner.stop())
-        await asyncio.wait_for(worker.finalizing.wait(), 1)
+        await asyncio.wait_for(worker.finalizing.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         for message in (
             "first stop cancellation",
             "second stop cancellation",
@@ -998,7 +1009,7 @@ async def test_duplicate_start_rejected_without_replacing_lifetime(
             assert not owner.done()
             resources.marker.clear()
             await resources.frames.put([b"system.settings", b"{}"])
-            await asyncio.wait_for(resources.marker.wait(), 1)
+            await asyncio.wait_for(resources.marker.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
             owner.cancel("finish first lifetime")
             assert isinstance(await outcome(owner), asyncio.CancelledError)
         resources.assert_released()
@@ -1135,13 +1146,13 @@ async def test_handled_earlier_cancellation_does_not_disable_external_stop(
 
     try:
         owner = resources.spawn(continued_owner())
-        await asyncio.wait_for(prior_work_entered.wait(), 1)
+        await asyncio.wait_for(prior_work_entered.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         owner.cancel("handled cancellation from prior work")
-        await asyncio.wait_for(resources.listening.wait(), 1)
+        await asyncio.wait_for(resources.listening.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         for worker in resources.workers:
-            await asyncio.wait_for(worker.entered.wait(), 1)
+            await asyncio.wait_for(worker.entered.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         await resources.frames.put([b"system.settings", b"{}"])
-        await asyncio.wait_for(resources.marker.wait(), 1)
+        await asyncio.wait_for(resources.marker.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         assert owner.cancelling() == 1
         stopping = resources.spawn(resources.owner.stop())
         assert await outcome(stopping) is None
@@ -1203,7 +1214,7 @@ async def test_external_stop_during_entry_after_handled_cancellation_skips_setup
 
     try:
         owner = resources.spawn(continued_owner())
-        await asyncio.wait_for(prior_work_entered.wait(), 1)
+        await asyncio.wait_for(prior_work_entered.wait(), coordinator_watchdog.WATCHDOG_TIMEOUT_S)
         owner.cancel("handled before entry-time stop")
         stopping = resources.spawn(resources.owner.stop())
         assert await outcome(stopping) is None
@@ -1213,3 +1224,46 @@ async def test_external_stop_during_entry_after_handled_cancellation_skips_setup
         assert not resources.listening.is_set()
     finally:
         await resources.cleanup()
+
+
+async def test_watchdog_timeout_reports_pending_stack_without_cancelling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Include live coroutine stack details when the bounded watchdog expires.
+
+    Given: A gated coroutine task that stays suspended past a shortened test watchdog,
+    When: outcome observes the task until watchdog expiry,
+    Then: An AssertionError reports the task state and suspended frame without cancelling it.
+    """
+    gate = asyncio.Event()
+
+    async def stalled_coroutine() -> None:
+        """Remain pending on a controlled gate until the test releases it."""
+        await gate.wait()
+
+    monkeypatch.setattr(coordinator_watchdog, "WATCHDOG_TIMEOUT_S", 0.01)
+    task = asyncio.create_task(stalled_coroutine(), name="stalled-watchdog-probe")
+    worker = asyncio.create_task(stalled_coroutine(), name="stalled-worker-probe")
+    lifetime = trader_module.CoordinatorLifetime()
+    lifetime.started = True
+    lifetime.joining_workers = True
+    lifetime.workers = [worker]
+    coordinator_watchdog.register_task_lifetime(task, lifetime)
+    try:
+        await rendezvous()
+        with pytest.raises(AssertionError, match="stalled-watchdog-probe") as exc_info:
+            await outcome(task)
+        message = str(exc_info.value)
+        assert "stalled_coroutine" in message
+        assert "done=False" in message
+        assert "joining_workers=True" in message
+        assert "cleanup_task=none" in message
+        assert "stalled-worker-probe" in message
+        assert not task.done()
+        assert not task.cancelled()
+    finally:
+        gate.set()
+        await asyncio.gather(task, worker)
+    done_summary = coordinator_watchdog.format_pending_task(cast(asyncio.Task[object], task))
+    assert "done=True" in done_summary
+    assert "<no active stack frames>" in done_summary
