@@ -2601,8 +2601,8 @@ venue order. Check the wallet, venue, instrument and order identifiers if a
 cancel stays pending. Conflicting evidence needs reconciliation. An inventory
 scan cannot authorize a new venue-only cancel after its episode ends.
 
-**The stop never closes a position, and it cancels every protective order that
-it can't prove to only reduce one.**
+**The stop never closes a position, and it requests a cancel for every
+protective order that it can't prove to only reduce one.**
 
 The stop and status responses return `protection` with confirmed protective
 cancels and the available live position projection by wallet, instrument, side
@@ -2646,23 +2646,28 @@ again every five seconds:
 
 | Order | Decision |
 | ----- | -------- |
-| The venue enforces reduce-only for it and the order carries the flag | kept |
-| Unlevered Kraken sell that fits into the position | kept |
-| The position can't be read, or it is behind its fills | waits at most two minutes, then cancelled |
-| Anything else, also every sell of the EUR settlement balance | cancelled |
+| The venue enforces reduce-only for it and the order carries the flag | keep |
+| Unlevered Kraken sell that fits into the position | keep |
+| The position can't be read, or it is behind its fills | wait for at most two minutes, then cancel |
+| Anything else, also every sell of the EUR settlement balance | cancel |
 
 Competing Kraken sells of one asset are kept in a fixed order until the
 position is used up: stop orders first, then take-profits, then the rest,
 oldest first. The other open sells of that asset count against the position
 too. Only the quantity that hasn't been filled counts.
 
-Once the stop has decided to cancel an order, it never keeps it again. The
-executor also compares a kept order with the venue. It cancels the order there
-if the side differs, the quantity is larger or the reduce-only flag is missing.
+**A decision to cancel is not a confirmed cancellation.** The sweep requests the
+cancel, and the venue can answer later or refuse it.
 
-The follow-up alert lists the kept orders. If one of them is cancelled later,
-wallet owners and users with `reset:live_halt` get another alert. The decisions
-are stored as `live-halt-order-decision` control records.
+Once the stop has decided to cancel an order, it never keeps it again. The
+executor also compares a kept order with the venue. The decision changes to
+cancel if the side differs, the quantity is larger, or the reduce-only flag is
+missing on a product where the venue enforces it.
+
+The follow-up alert lists the kept orders. If the decision changes from keep to
+cancel, the owners of that wallet and users with `reset:live_halt` get a
+separate alert. Confirm the outcome at the venue before replacing protection.
+The decisions are stored as `live-halt-order-decision` control records.
 
 ### Orders while the latch is set
 
