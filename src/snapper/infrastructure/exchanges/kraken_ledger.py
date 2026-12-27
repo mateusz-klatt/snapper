@@ -173,6 +173,14 @@ class LedgerCollectRequest:
 
 
 @dataclass(frozen=True)
+class LedgerPageRead:
+    """A parsed Kraken response and the offset that requested it."""
+
+    offset: int
+    page: KrakenLedgerPage
+
+
+@dataclass(frozen=True)
 class LedgerWindowOutcome:
     """Paging result. ``cursor_second`` is set only when ``status`` is ``ok``."""
 
@@ -188,6 +196,7 @@ class LedgerWindowOutcome:
     received_count: int
     window_cursor_second: int | None
     window_cursor_ids: tuple[str, ...]
+    pages: tuple[LedgerPageRead, ...]
 
 
 @dataclass
@@ -203,6 +212,7 @@ class _Collect:
     """Mutable walk state for one frozen Ledgers window."""
 
     absorb: _Absorb = field(default_factory=_Absorb)
+    pages: list[LedgerPageRead] = field(default_factory=list)
     reported: int | None = None
     points: int = 0
     calls: int = 0
@@ -968,6 +978,7 @@ async def _fetch_page(
     state.points += request.call_cost
     state.calls += 1
     if page is not None:
+        state.pages.append(LedgerPageRead(query.offset, page))
         state.offset += len(page.entries)
     return page
 
@@ -1034,6 +1045,7 @@ def _outcome(
         received_count=received,
         window_cursor_second=window_second,
         window_cursor_ids=window_ids,
+        pages=tuple(state.pages),
     )
 
 

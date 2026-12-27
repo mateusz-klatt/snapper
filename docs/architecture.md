@@ -1330,6 +1330,17 @@ Entries permission records `ledger_permission_missing` and disables automatic
 ledger retries until an owner resets that account's cursor evidence after
 granting permission. Rate-limit and network errors also receive no hidden
 retries inside a pass; normal executor reads retain their existing retry policy.
+The same transaction also appends a receipt to `venue_ledger_window_observations`.
+It retains the original bounds, resume offsets, the previous receipt ID on a
+resume, the collector's status and counts,
+and each parsed response's offset, count and postings before collector filtering.
+This keeps empty responses distinct from attempts without a parsed response and
+preserves repeated ledger IDs and their contents across pages and passes. A receipt
+records a read attempt. A missing predecessor, including one from before migration
+0090, leaves a gap in the proof. A separate account cut and independent
+completeness proof are required for reconciliation. The observer retains about
+360 receipts per day for a wallet that runs every cycle, including retried
+pages. There is no automatic expiration.
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
 refusal. Dispatch of `margin_ledger_replay` stays `error` /
