@@ -264,6 +264,25 @@ class CriticalSystemErrorRule(AlertRule):
             if state_key[:2] == instance and not self._episode_closed(state_key):
                 self._episode_closed_at[state_key] = now
 
+    def _record_warning(
+        self,
+        instance: InstanceKey,
+        status: HealthStatusEnum,
+        code: str,
+        now: datetime,
+    ) -> list[tuple[datetime, str]]:
+        """Clear healthy state and append one warning observation per unique heartbeat."""
+        self._healthy_streak.pop(instance, None)
+        self._last_healthy_at.pop(instance, None)
+        window = self._rolling_window.setdefault(instance, [])
+        cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
+        window[:] = [(t, s) for t, s in window if t >= cutoff]
+        warning_key = (now, status, code)
+        if self._last_warning_seen.get(instance) != warning_key:
+            window.append((now, status))
+            self._last_warning_seen[instance] = warning_key
+        return window
+
     def _episode_since(self, state_key: EpisodeKey, now: datetime) -> datetime:
         """Return the lower bound for the per-user episode dedup lookup.
 
@@ -494,15 +513,7 @@ class CriticalSystemErrorRule(AlertRule):
         code = _reported_code(data.meta, DEGRADED_CODE_META_KEY)
         state_key = (component, name, code)
         self._settled.discard(state_key)
-        self._healthy_streak.pop((component, name), None)
-        self._last_healthy_at.pop((component, name), None)
-        window = self._rolling_window.setdefault((component, name), [])
-        cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
-        window[:] = [(t, s) for t, s in window if t >= cutoff]
-        warning_key = (now, data.status, code)
-        if self._last_warning_seen.get((component, name)) != warning_key:
-            window.append((now, data.status))
-            self._last_warning_seen[(component, name)] = warning_key
+        window = self._record_warning((component, name), data.status, code, now)
         if len(window) < _CONSECUTIVE_WARNING_THRESHOLD:
             return []
         recent = window[-_CONSECUTIVE_WARNING_THRESHOLD:]
