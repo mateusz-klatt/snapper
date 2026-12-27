@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiReview
@@ -19,6 +20,7 @@ from snapper.data.models import Order
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.strategy_inventory import AssetFill
 from snapper.data.strategy_inventory import StrategyInventoryScope
@@ -71,10 +73,10 @@ def test_fold_never_exceeds_what_the_strategy_opened(fills: list[AssetFill], exp
 class _Ledger:
     """Seed reviewed and manual live fills into a fresh repository."""
 
-    def __init__(self, repo: SQLAlchemyRepository) -> None:
+    def __init__(self, repo: SQLAlchemyRepository, exchange: str = "kraken") -> None:
         """Bind a repository and fix the identities of the scope under test."""
         self.repo = repo
-        self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), "kraken", "BTC-EUR")
+        self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), exchange, "BTC-EUR")
         self.sequence = 0
 
     def stamp(self) -> dict[str, str | int | datetime]:
@@ -84,7 +86,7 @@ class _Ledger:
     async def instrument(
         self, native_symbol: str, *, previous_base: str | None = None, retired: bool = False
     ) -> str:
-        """Insert a Kraken pair with optional historical versions and retirement."""
+        """Insert a venue pair with optional historical versions and retirement."""
         symbol_id, instrument_id = str(uuid7()), str(uuid7())
         base, quote = native_symbol.split("-")
         version_at = _AT - timedelta(days=1)
@@ -105,7 +107,7 @@ class _Ledger:
                     Instrument(
                         public_id=instrument_id,
                         symbol_public_id=symbol_id,
-                        exchange="kraken",
+                        exchange=self.scope.exchange,
                         known_to=_AT,
                         **(self.stamp() | {"timestamp": version_at}),
                     )
@@ -125,7 +127,7 @@ class _Ledger:
                 Instrument(
                     public_id=instrument_id,
                     symbol_public_id=symbol_id,
-                    exchange="kraken",
+                    exchange=self.scope.exchange,
                     **self.stamp(),
                 )
             )
@@ -181,9 +183,9 @@ class _Ledger:
                     TradeCommand(
                         public_id=str(uuid7()),
                         command_type="create",
-                        shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
+                        shard_key=f"{self.scope.exchange}.BTC-EUR.live.{wallet[-12:]}",
                         wallet_public_id=wallet,
-                        exchange="kraken",
+                        exchange=self.scope.exchange,
                         instrument="BTC-EUR",
                         mode="live",
                         strategy_id="signal",
@@ -205,6 +207,7 @@ class _Ledger:
                     wallet_public_id=wallet,
                     mode="live",
                     client_order_id=client_order_id,
+                    exchange_order_id=f"venue-{client_order_id}",
                     created_at=_AT,
                     side=side,
                     order_type="market",
@@ -219,7 +222,7 @@ class _Ledger:
                     public_id=execution_id,
                     order_public_id=order_id,
                     wallet_public_id=wallet,
-                    exchange="kraken",
+                    exchange=self.scope.exchange,
                     mode="live",
                     scope_sequence=self.sequence,
                     exec_id=f"exec-{self.sequence}",
@@ -237,6 +240,45 @@ class _Ledger:
             await session.commit()
         return execution_id
 
+    async def witness(
+        self, execution_id: str, venue_time: datetime, **changes: str | float | datetime | None
+    ) -> None:
+        """Store a durable observation of an already booked execution."""
+        async with self.repo.session() as session:
+            execution, order = (
+                await session.execute(
+                    select(Execution, Order)
+                    .join(Order, Order.public_id == Execution.order_public_id)
+                    .where(Execution.public_id == execution_id)
+                )
+            ).one()
+            fields = {
+                "wallet_public_id": execution.wallet_public_id,
+                "exchange": execution.exchange,
+                "instrument": "BTC-EUR",
+                "mode": execution.mode,
+                "exchange_order_id": order.exchange_order_id,
+                "client_order_id": order.client_order_id,
+                "side": execution.side,
+                "fill_size": execution.size,
+                "fill_price": execution.price,
+                "fee": execution.fee,
+                "fee_asset": execution.fee_asset,
+                "exec_id": execution.exec_id,
+                "trade_id": execution.trade_id,
+                "venue_timestamp": venue_time,
+                "received_at": _AT + timedelta(minutes=5),
+            }
+            session.add(
+                VenueEvent(
+                    public_id=str(uuid7()),
+                    event_type="fill_observed",
+                    shard_key=f"{execution.exchange}.BTC-EUR.live.{execution.wallet_public_id[-12:]}",
+                    **(fields | changes | self.stamp()),
+                )
+            )
+            await session.commit()
+
     async def annul(self, execution_id: str) -> None:
         """Repudiate one fill."""
         async with self.repo.session() as session:
@@ -246,7 +288,7 @@ class _Ledger:
                     target_execution_public_id=execution_id,
                     target_execution_digest="b" * 64,
                     wallet_public_id=self.scope.wallet_public_id,
-                    exchange="kraken",
+                    exchange=self.scope.exchange,
                     mode="live",
                     scope_sequence=self.sequence,
                     annulled_by_user_public_id=str(uuid7()),
@@ -270,7 +312,8 @@ async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
 
     Given: Manual, foreign-strategy, other-instrument, annulled and own fills,
     When: The owned quantity is read as each one lands,
-    Then: Only the strategy's own buys count, and any later sell reduces them.
+    Then: Only the strategy's own buys count, and any later sell reduces them. A
+        review without an entry signal doesn't qualify for a capped close.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'owned.db'}")
     await repo.create_all()
@@ -286,12 +329,110 @@ async def test_only_reviewed_unsold_fills_count(tmp_path: Path) -> None:
         assert await ledger.owned() == 0
         phantom = await ledger.fill(btc, strategy=own)
         assert await ledger.owned() == _LOT
+        scope = ledger.scope
+        ledger.scope = replace(scope, require_reviewed_entry=True)
+        assert await ledger.owned() == 0
+        ledger.scope = scope
         await ledger.annul(phantom)
         assert await ledger.owned() == 0
         await ledger.fill(btc, strategy=own, size_decimal=None)
         assert await ledger.owned() == _LOT
         await ledger.fill(btc, "sell")
         assert await ledger.owned() == 0
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("booked_buy_first", "exchange", "expected"),
+    [(False, "kraken", Decimal(0)), (True, "kraken", _LOT), (False, "walutomat", _LOT)],
+)
+async def test_exact_witnesses_reorder_only_kraken_live_inventory(
+    tmp_path: Path, booked_buy_first: bool, exchange: str, expected: Decimal
+) -> None:
+    """Prove that a durable witness can reverse either direction of booking.
+
+    Given: One strategy buy and one manual sell booked in reverse venue order,
+    When: Both fills have matching exact venue observations,
+    Then: On Kraken the later sale consumes the strategy's buy, while the earlier sale
+        doesn't. The other venue's order stays unchanged.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'owned.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo, exchange=exchange)
+        btc = await ledger.instrument("BTC-EUR")
+        own = ledger.scope.strategy_public_id
+        if booked_buy_first:
+            buy = await ledger.fill(btc, strategy=own)
+            sell = await ledger.fill(btc, "sell")
+        else:
+            sell = await ledger.fill(btc, "sell")
+            buy = await ledger.fill(btc, strategy=own)
+        await ledger.fill(btc)
+        await ledger.witness(buy, _AT + timedelta(seconds=int(booked_buy_first)))
+        await ledger.witness(buy, _AT + timedelta(seconds=int(booked_buy_first)))
+        await ledger.witness(sell, _AT + timedelta(seconds=int(not booked_buy_first)))
+        assert await ledger.owned() == expected
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "missing",
+        "tied",
+        "contradictory",
+        "wrong_order",
+        "wrong_amount",
+        "wrong_wallet",
+        "conflicting_alias",
+        "ranged",
+        "future",
+    ],
+)
+async def test_unproven_kraken_chronology_keeps_booking_order(
+    tmp_path: Path, evidence: str
+) -> None:
+    """Keep the original inventory proof when native ordering isn't established.
+
+    Given: A sale books before a delayed owned buy,
+    When: Timing is missing, tied, contradictory, imprecise, or out of scope,
+    Then: The buy remains owned in booking order.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'owned.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        btc = await ledger.instrument("BTC-EUR")
+        sell = await ledger.fill(btc, "sell")
+        buy = await ledger.fill(btc, strategy=ledger.scope.strategy_public_id)
+        await ledger.witness(buy, _AT)
+        await ledger.witness(buy, _AT)
+        next_second = _AT + timedelta(seconds=1)
+        if evidence == "tied":
+            await ledger.witness(sell, _AT)
+        elif evidence == "contradictory":
+            await ledger.witness(sell, next_second)
+            await ledger.witness(sell, _AT - timedelta(seconds=1))
+        elif evidence == "wrong_order":
+            await ledger.witness(sell, next_second, exchange_order_id="other-order")
+        elif evidence == "wrong_amount":
+            await ledger.witness(sell, next_second, fill_size=0.0001)
+        elif evidence == "wrong_wallet":
+            await ledger.witness(sell, next_second, wallet_public_id=str(uuid7()))
+        elif evidence == "conflicting_alias":
+            await ledger.witness(sell, next_second, trade_id="different-fill")
+        elif evidence == "ranged":
+            await ledger.witness(sell, next_second, payload_json='[{"executed_by": null}]')
+        elif evidence == "future":
+            await ledger.witness(
+                sell, next_second, received_at=datetime.now(UTC) + timedelta(days=1)
+            )
+        assert await ledger.owned() == _LOT
     finally:
         await repo.engine.dispose()
 
