@@ -90,6 +90,8 @@ from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.notify.unmatched_fill_paging import build_unmatched_fill_alert_rows
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.json_types import JsonObject
+from snapper.data.database_outage import DatabaseUnavailableError
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertDeliveryAttemptCancelWrite
@@ -1797,8 +1799,16 @@ class NotifySidecar(RegisterableProcess):
             if self._stop_event.is_set():
                 return
             tick_now = self._clock()
-            rows = await self._repo.list_deliveries_ready_for_retry(tick_now)
-            caches = await self._prefetch_caches_for_rows(rows)
+            try:
+                with database_outage_boundary():
+                    rows = await self._repo.list_deliveries_ready_for_retry(tick_now)
+                    caches = await self._prefetch_caches_for_rows(rows)
+            except DatabaseUnavailableError as exc:
+                logger.warning(
+                    "Notify sidecar retry poll deferred during database outage: {}",
+                    exc,
+                )
+                continue
             for row in rows:
                 await self._safe_attempt_on_queued_row(row, self._clock(), caches=caches)
 

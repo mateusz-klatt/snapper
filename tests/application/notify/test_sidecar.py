@@ -1614,6 +1614,59 @@ class TestRetryLoopLifecycle:
         await sidecar.stop()
         await asyncio.wait_for(task, timeout=2.0)
 
+    @pytest.mark.asyncio
+    async def test_transient_database_outage_retries_on_next_tick(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep the retry loop alive across a transient PostgreSQL restart.
+
+        Given: The first ``list_deliveries_ready_for_retry`` poll fails with
+            ``ConnectionRefusedError`` and the second succeeds.
+        When: ``_process_retry_queue_loop`` runs across two ticks.
+        Then: The loop survives the outage, polls again, and stops cleanly once
+            the stop event is set.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr("snapper.application.notify.sidecar._RETRY_LOOP_INTERVAL_S", 0.01)
+        recovered = asyncio.Event()
+        calls = 0
+
+        async def _flaky_list(_now: datetime) -> list[AlertDeliveryRow]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionRefusedError("postgres restarting")
+            recovered.set()
+            return []
+
+        monkeypatch.setattr(repo, "list_deliveries_ready_for_retry", _flaky_list)
+        task = asyncio.create_task(sidecar._process_retry_queue_loop())
+        await asyncio.wait_for(recovered.wait(), timeout=2.0)
+        await sidecar.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert calls >= 2
+
+    @pytest.mark.asyncio
+    async def test_non_outage_error_still_propagates_from_retry_loop(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Do not swallow non-outage programming errors inside the retry loop.
+
+        Given: ``list_deliveries_ready_for_retry`` raises a non-outage
+            ``RuntimeError``.
+        When: ``_process_retry_queue_loop`` runs one tick.
+        Then: The error propagates instead of being deferred as a database outage.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr("snapper.application.notify.sidecar._RETRY_LOOP_INTERVAL_S", 0.01)
+        monkeypatch.setattr(
+            repo,
+            "list_deliveries_ready_for_retry",
+            AsyncMock(side_effect=RuntimeError("unexpected defect")),
+        )
+        with pytest.raises(RuntimeError, match="unexpected defect"):
+            await asyncio.wait_for(sidecar._process_retry_queue_loop(), timeout=2.0)
+
 
 class TestSidecarStart:
     """``start`` subscribes every registry prefix + drains outbox + spawns retry loop."""
