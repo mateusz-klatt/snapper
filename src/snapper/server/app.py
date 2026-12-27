@@ -97,6 +97,8 @@ from snapper.api.schemas.health import GapStats
 from snapper.api.schemas.health import HealthCheckData
 from snapper.api.schemas.health import HealthCheckResponse
 from snapper.api.schemas.health import HealthTopics
+from snapper.api.schemas.health import LivenessData
+from snapper.api.schemas.health import LivenessResponse
 from snapper.api.schemas.health import RestRateData
 from snapper.api.schemas.health import RestRateExchangeStats
 from snapper.api.schemas.health import RestRateResponse
@@ -3182,6 +3184,28 @@ def _create_monitoring_endpoints_router(
     """
     router = APIRouter()
     zmq_bridge = manager.zmq_bridge
+
+    @router.get("/livez")
+    async def liveness_check(request: Request) -> LivenessResponse:
+        """Report HTTP process liveness without touching the database or launcher."""
+        tracker: SequenceTracker = request.app.state.rest_tracker
+        sid = tracker.session_id
+        seq = tracker.next_sequence(_REST_HEALTH_STREAM)
+        ts = dt.datetime.now(dt.UTC)
+        pid = str(uuid7())
+        return LivenessResponse(
+            session_id=sid,
+            sequence_id=seq,
+            public_id=pid,
+            timestamp=ts,
+            payload=LivenessData(
+                session_id=sid,
+                sequence_id=seq,
+                public_id=str(uuid7()),
+                timestamp=ts,
+                status="alive",
+            ),
+        )
 
     @router.get("/health")
     async def health_check(request: Request) -> HealthCheckResponse:
