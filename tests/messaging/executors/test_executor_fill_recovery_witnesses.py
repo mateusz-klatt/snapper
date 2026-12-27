@@ -2203,8 +2203,8 @@ async def test_kraken_futures_incomplete_fill_leaves_terminal_total_none(
         absent, null, blank, boolean, non-finite, or negative fill field,
     When: Normalized via real KrakenFuturesExchangeClient.cancel_order or get_order and routed
         into executor REST cancel finalization or disappeared-order reconciliation,
-    Then: filled_reported is False, _proven_cancelled_fill returns None, and order_terminal
-        records cum_fill_size=None.
+    Then: filled_reported is False, _proven_cancelled_fill returns None, order_terminal
+        records cum_fill_size=None, and the order stays tracked for the review of its fills.
     """
     executor, order, pending, _, _ = _setup_durable_futures_witness_executor()
     futures_client = KrakenFuturesExchangeClient(api_key="k", api_secret="s")
@@ -2287,7 +2287,8 @@ async def test_kraken_futures_incomplete_fill_leaves_terminal_total_none(
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
     retained = executor.pending_orders.get(order.client_order_id)
-    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
+    assert retained is pending
+    assert pending.awaiting_terminal_review()
 
 
 @pytest.mark.asyncio
@@ -2477,15 +2478,16 @@ async def test_kraken_futures_conflicting_positive_fill_stays_held_for_readback(
         )
         await executor._handle_cancel_result(cancel, snapshot, ExchangeEnum.KRAKEN_FUTURES)
         assert pending.cancel_event_held is True
-        assert pending.cancel_reported_filled == pytest.approx(expected_observed)
-        assert pending.cancel_proven_filled is None
         assert publish_cancel.await_count == 0
     else:
         assert executor.exchange_client is not None
         executor.exchange_client.get_order = AsyncMock(return_value=snapshot)
         await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
 
-    assert record_terminal.await_count == 0
+    recorded = [call.args[1]["cum_fill_size"] for call in record_terminal.await_args_list]
+    assert recorded == ([] if path == "cancel-event" else [None])
+    assert pending.cancel_reported_filled == pytest.approx(expected_observed)
+    assert pending.cancel_proven_filled is None
     assert ledger == []
     assert order.client_order_id in executor.pending_orders
 
@@ -3072,7 +3074,8 @@ async def test_kraken_futures_conflicting_remaining_and_quantity_never_proves_ze
     Given: A cancelled Futures payload carrying size=2, unfilledSize=2, quantity=1, filledSize=0,
     When: Normalized via KrakenFuturesExchangeClient and processed by a real KRAKEN_FUTURES
         executor,
-    Then: filled_reported is False and order_terminal records cum_fill_size=None.
+    Then: filled_reported is False, order_terminal records cum_fill_size=None, and the order
+        stays tracked for the review of its fills.
     """
     executor, order, pending, _, _ = _setup_durable_futures_witness_executor()
     futures_client = KrakenFuturesExchangeClient(api_key="k", api_secret="s")
@@ -3136,7 +3139,8 @@ async def test_kraken_futures_conflicting_remaining_and_quantity_never_proves_ze
     assert record_terminal.await_args is not None
     assert record_terminal.await_args.args[1]["cum_fill_size"] is None
     retained = executor.pending_orders.get(order.client_order_id)
-    assert (retained is pending and pending.awaiting_terminal_review()) == path.startswith("cancel")
+    assert retained is pending
+    assert pending.awaiting_terminal_review()
 
 
 @pytest.mark.asyncio
