@@ -64,6 +64,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.candle_price import candle_evidence_timestamp
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import RecoveryOrderTerms
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import AllExchange
 from snapper.core.types import ExchangeEnum
@@ -641,6 +642,15 @@ async def _resolve_admitted_order_shard_key(
             exchange=execution_exchange,
             instrument=body.instrument,
             shard_key=shard_key,
+            order=RecoveryOrderTerms(
+                exchange=execution_exchange,
+                mode=body.mode,
+                instrument=body.instrument,
+                side=body.side,
+                leverage=body.leverage,
+                reduce_only=body.reduce_only,
+                wallet_public_id=wallet_public_id,
+            ),
         )
         if reason is not None:
             if await execution_plan_idempotency_key_exists(repo, body.idempotency_key):

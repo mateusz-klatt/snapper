@@ -379,3 +379,84 @@ def test_build_mcp_app_wires_process_factory_getter_lazily(
     assert refused_preview["message"] == ALL_ORDERS
     assert [name for name in _written(repo) if name not in _IDEMPOTENCY_READ_CALLS] == []
     repo.session.assert_called_once()
+
+
+async def test_mcp_submit_allows_live_cash_spot_sell_and_refuses_controls(
+    monkeypatch: pytest.MonkeyPatch,
+    coordinator: tuple[TraderCoordinator, MagicMock],
+) -> None:
+    """Allow a live Kraken Spot cash sell through MCP while refusing non-qualifying orders.
+
+    Given: An MCP server whose local trader has global recovery certification failed,
+        wired to an active live Kraken wallet.
+    When: A caller invokes ``submit_manual_order`` for a ``BTC-USD`` cash sell and for
+        refused controls (``EUR-USD`` cash sell, ``BTC-USD`` buy, and margin sell).
+    Then: The ``BTC-USD`` cash sell proceeds past trader refusal, while every control
+        returns ``trader_refusing_orders`` without writing an execution plan or command.
+    """
+    monkeypatch.setattr(mcp_tools, "is_tradeable", lambda _symbol, _exchange: True)
+    monkeypatch.setattr(product_policy, "native_to_kraken_asset_class", lambda _: "currency")
+    live_repo = _accounting_repository("kraken")
+    live_repo.get_user_trading_caps.return_value = _NO_LIMITS
+    live_repo.count_user_open_commands.return_value = 3
+    live_repo.get_user_recent_submits.return_value = []
+    live_repo.insert_execution_plan.return_value = (1, "plan-live-sell")
+    live_repo.insert_trade_command.return_value = (1, "command-live-sell")
+    _arm_idempotency_lookup(live_repo, exists=False)
+
+    coord, _publisher = coordinator
+    coord._lifetime.workers = [MagicMock()]
+    coord._recovery_certification_failed = True
+    guard_cm = AsyncMock()
+    guard_cm.__aenter__.return_value = MagicMock()
+    guard_cm.__aexit__.return_value = None
+    enforcer = MagicMock(spec=TradingCapsEnforcer)
+    enforcer.guard.return_value = guard_cm
+    server = _build_server(live_repo, enforcer, _make_claims(role=UserRole.OPERATOR))
+    bind_mcp_process_factory_getter(server, lambda: _launcher(coord))
+
+    base_live: JsonObject = {
+        "exchange": "kraken",
+        "instrument": "BTC-USD",
+        "instrument_public_id": "inst-1",
+        "side": "sell",
+        "order_type": "limit",
+        "quantity": 0.5,
+        "price": 50000.0,
+        "wallet_public_id": "wallet-1",
+    }
+
+    for idx, control in enumerate(
+        [
+            {**base_live, "instrument": "EUR-USD"},
+            {**base_live, "side": "buy"},
+            {**base_live, "leverage": 2, "reduce_only": True},
+        ]
+    ):
+        refused = _decode_envelope(
+            await call_raw_tool(
+                server,
+                "submit_manual_order",
+                {**control, "idempotency_key": f"live-refused-{idx}"},
+            )
+        )
+        assert refused["success"] is False
+        assert refused["error_code"] == "trader_refusing_orders"
+        assert refused["message"] == ALL_ORDERS
+
+    enforcer.guard.assert_not_called()
+    live_repo.insert_execution_plan.assert_not_awaited()
+    live_repo.insert_trade_command.assert_not_awaited()
+
+    admitted = cast(
+        JsonObject,
+        await call_raw_tool(
+            server,
+            "submit_manual_order",
+            {**base_live, "idempotency_key": "live-cash-sell-ok"},
+        ),
+    )
+    assert admitted["plan_public_id"] == "plan-live-sell"
+    enforcer.guard.assert_called_once()
+    live_repo.insert_execution_plan.assert_awaited_once()
+    live_repo.insert_trade_command.assert_awaited_once()

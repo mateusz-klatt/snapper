@@ -39,6 +39,10 @@ from snapper.core.live_halt_risk import OrderExecution
 from snapper.core.live_halt_risk import on_step
 from snapper.core.live_halt_risk import remaining_claim
 from snapper.core.strategy_order_cap import CloseInventoryOwner
+from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderCommandEnum
+from snapper.core.types import TradeSideEnum
 
 LIVE_WALLET_MAX_EXPOSURE_EUR = "live_wallet_max_exposure_eur"
 LIVE_WALLET_SETTLEMENT_DELAY_SECONDS = "live_wallet_settlement_delay_seconds"
@@ -125,6 +129,69 @@ def is_settlement_currency_base(instrument: str) -> bool:
         Whether the pair's base is the wallet's settlement currency.
     """
     return instrument.startswith(f"{SETTLEMENT_CURRENCY}-")
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryOrderTerms:
+    """Order attributes checked for the recovery-refusal cash-sell exception.
+
+    Attributes:
+        exchange: Effective execution exchange.
+        mode: Execution mode (``live`` or ``paper``).
+        instrument: Native venue symbol.
+        side: Order side (``buy`` or ``sell``).
+        leverage: Margin leverage, or None for cash or futures.
+        reduce_only: Whether the order requests venue-enforced reduce-only.
+        wallet_public_id: Non-empty live wallet public id when known.
+        command_type: Trade command verb (defaults to ``create`` on submit
+            surfaces whose cancels use separate routes).
+    """
+
+    exchange: str
+    mode: str
+    instrument: str
+    side: str
+    leverage: int | None
+    reduce_only: bool
+    wallet_public_id: str | None = None
+    command_type: str = "create"
+
+
+def is_wallet_proved_cash_spot_sell(order: RecoveryOrderTerms) -> bool:
+    """Return whether Kraken Spot live wallet admission can safely bound this order.
+
+    When local position recovery fails certification, only an unlevered Kraken
+    Spot live cash sell of a non-settlement base asset can safely pass because
+    the executor's fenced send claim verifies the full holding against a fresh
+    account snapshot and all sibling exit claims rather than the uncertified
+    engine projection. Buys, settlement-currency base sales (``EUR-*``),
+    margin, futures, paper, ``reduce_only``, and walletless orders stay
+    refused.
+
+    Args:
+        order: Executable order attributes checked against the exception.
+
+    Returns:
+        True only when every wallet-proved cash-spot-sell constraint holds.
+    """
+    if order.command_type not in ("create", OrderCommandEnum.SUBMIT.value):
+        return False
+    if (
+        order.exchange != ExchangeEnum.KRAKEN
+        or order.mode != ExecutionModeEnum.LIVE
+        or order.side != TradeSideEnum.SELL
+    ):
+        return False
+    if order.leverage is not None or order.reduce_only or not order.wallet_public_id:
+        return False
+    normalized = order.instrument.upper().replace("/", "-")
+    base, sep, quote = normalized.partition("-")
+    return (
+        bool(base.strip())
+        and bool(sep)
+        and bool(quote.strip())
+        and not is_settlement_currency_base(normalized)
+    )
 
 
 @dataclass(frozen=True)

@@ -80,6 +80,7 @@ from snapper.application.process_manager.strategy_scope import strategy_registry
 from snapper.application.services.market_persist_policy import MarketPersistPolicy
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import RecoveryOrderTerms
 from snapper.core.process_exit import EX_TEMPFAIL
 from snapper.core.types import HealthStatus
 from snapper.core.types import HealthStatusEnum
@@ -5272,7 +5273,12 @@ class ProcessLauncherService:
             return HealthStatusEnum.HEALTHY
 
     def get_trader_order_refusal(
-        self, *, exchange: str, instrument: str, shard_key: str
+        self,
+        *,
+        exchange: str,
+        instrument: str,
+        shard_key: str,
+        order: RecoveryOrderTerms | None = None,
     ) -> str | None:
         """Ask an in-process trader whether it refuses new orders on this shard.
 
@@ -5284,6 +5290,8 @@ class ProcessLauncherService:
             exchange: Effective execution exchange of the order.
             instrument: Native instrument symbol of the order.
             shard_key: Computed shard key of the order.
+            order: Optional order terms enabling the wallet-proved Kraken Spot
+                cash-sell exception when all constraints match.
 
         Returns:
             Plain-language refusal cause, or None when no refusal applies.
@@ -5293,7 +5301,10 @@ class ProcessLauncherService:
             return None
         try:
             return trader.order_refusal_reason(
-                exchange=exchange, instrument=instrument, shard_key=shard_key
+                exchange=exchange,
+                instrument=instrument,
+                shard_key=shard_key,
+                order=order,
             )
         except Exception as exc:
             logger.warning("Could not read trader order refusal: {}", type(exc).__name__)

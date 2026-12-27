@@ -104,6 +104,7 @@ from snapper.core.idempotency import IDEMPOTENCY_KEY_MAX_LENGTH
 from snapper.core.idempotency import IdempotencyKey
 from snapper.core.idempotency import validate_idempotency_key
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import RecoveryOrderTerms
 from snapper.core.order_numbers import OrderLeverage
 from snapper.core.order_numbers import PositiveOrderNumber
 from snapper.core.types import TERMINAL_AI_REVIEW_STATUSES
@@ -663,6 +664,7 @@ def _trader_order_refusal_result(
     exchange: str,
     instrument: str,
     shard_key: str,
+    order: RecoveryOrderTerms | None = None,
 ) -> CallToolResult | None:
     """Return the structured refusal envelope when the local trader refuses this shard.
 
@@ -672,6 +674,8 @@ def _trader_order_refusal_result(
         exchange: Effective execution exchange of the order.
         instrument: Native instrument symbol of the order.
         shard_key: Computed shard key of the order.
+        order: Optional order terms enabling the wallet-proved Kraken Spot
+            cash-sell exception when all constraints match.
 
     Returns:
         Failure :class:`CallToolResult` with ``error_code="trader_refusing_orders"``,
@@ -689,6 +693,7 @@ def _trader_order_refusal_result(
         exchange=exchange,
         instrument=instrument,
         shard_key=shard_key,
+        order=order,
     )
     if reason is None:
         return None
@@ -737,6 +742,15 @@ async def _reject_if_trader_refuses_prepared(
         exchange=prepared.exchange,
         instrument=prepared.instrument,
         shard_key=prepared.shard_key,
+        order=RecoveryOrderTerms(
+            exchange=prepared.exchange,
+            mode=prepared.mode,
+            instrument=prepared.instrument,
+            side=prepared.side,
+            leverage=prepared.leverage,
+            reduce_only=prepared.reduce_only,
+            wallet_public_id=prepared.wallet_public_id,
+        ),
     )
     if refusal is None:
         return prepared
@@ -2554,6 +2568,15 @@ async def _preview_paper_order(
         exchange=checked.execution_exchange,
         instrument=order.instrument,
         shard_key=shard_key,
+        order=RecoveryOrderTerms(
+            exchange=checked.execution_exchange,
+            mode=checked.mode,
+            instrument=order.instrument,
+            side=order.side,
+            leverage=order.leverage,
+            reduce_only=order.reduce_only,
+            wallet_public_id=checked.wallet_public_id,
+        ),
     )
     if trader_refusal is not None:
         return trader_refusal
