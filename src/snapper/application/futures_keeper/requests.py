@@ -1,8 +1,8 @@
 """What an operator can ask the futures target keeper for, and what became of it.
 
-The loop runs in another process. An operator reaches it only through the setting with the
-last request, and the loop answers only with its records. So everything here writes the
-request, reads the records and says in words what they mean. Nothing here talks to Kraken.
+The loop runs in another process. An operator reaches it only through the settings with the
+last request for each mode, and the loop answers only with its records. So everything here
+writes the request, reads the records and says in words what they mean. Nothing here talks to Kraken.
 """
 
 from collections.abc import Awaitable
@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
@@ -20,9 +21,12 @@ from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TEST_DURATION
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRound
@@ -40,12 +44,19 @@ ANSWER_PATIENCE: Final[timedelta] = TEST_PATIENCE + timedelta(seconds=30)
 _ANY_WALLET: Final[str] = str(UUID(int=0))
 """The settings name no wallet, so reading them needs none."""
 
+_LONGEST_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
+"""Time from the request for a test until nothing of it can be left."""
+
 
 class KeeperRequestError(Exception):
     """The request makes no sense now, or the loop didn't do what was asked.
 
     The text names no amount and no secret, so it can be shown.
     """
+
+
+class KeeperRequestUnknownError(KeeperRequestError):
+    """The database gave no answer, so nobody knows whether the request is stored."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +142,24 @@ def _describe_round(item: KeeperRound, now: datetime) -> JsonObject:
     }
 
 
+def _describe_contract(
+    scope: KeeperScope, rounds: tuple[KeeperRound, ...], now: datetime
+) -> JsonObject:
+    """Return what the loop has done in one contract, without naming the wallet."""
+    return {
+        "mode": scope.mode,
+        "instrument": scope.instrument,
+        "open": [_describe_round(item, now) for item in rounds if not item.is_over],
+        "rounds": len(rounds),
+        "result_usd": str(total_result(rounds)),
+    }
+
+
+def _describe_targets(instructions: KeeperInstructions) -> JsonObject:
+    """Return the target of every contract that the keeper knows."""
+    return {name: _describe_target(instructions, name) for name in KEEPER_CONTRACTS}
+
+
 def describe(state: KeeperState, now: datetime) -> JsonObject:
     """Return everything that the settings and records say.
 
@@ -139,25 +168,50 @@ def describe(state: KeeperState, now: datetime) -> JsonObject:
         now: Current time.
 
     Returns:
-        The switch, the obstacle, the targets, the last request as it is stored, and one
-        entry per wallet, mode and contract that the loop has ever traded.
+        The switch, the obstacle, the targets, the last request for each mode as it is
+        stored, and one entry per wallet, mode and contract that the loop has ever traded.
     """
     instructions = state.instructions
     return {
         "switch": instructions.switch,
         "live_obstacle": instructions.obstacle_for("live"),
-        "targets": {name: _describe_target(instructions, name) for name in KEEPER_CONTRACTS},
+        "targets": _describe_targets(instructions),
         "last_request": instructions.request,
+        "last_rehearsal": instructions.request_for("dry_run"),
         "contracts": [
             {
                 "wallet_public_id": scope.wallet_public_id,
-                "mode": scope.mode,
-                "instrument": scope.instrument,
-                "open": [_describe_round(item, now) for item in rounds if not item.is_over],
-                "rounds": len(rounds),
-                "result_usd": str(total_result(rounds)),
+                **_describe_contract(scope, rounds, now),
             }
             for scope, rounds in state.rounds.items()
+        ],
+    }
+
+
+def describe_rehearsals(state: KeeperState, now: datetime) -> JsonObject:
+    """Return only what the settings and records say about rehearsals.
+
+    This is for a reader who may play tests but was not allowed to see the account. So it has
+    no request with real money, no live round or result, no wallet, and it doesn't tell
+    whether the keeper trades with real money.
+
+    Args:
+        state: Settings and records.
+        now: Current time.
+
+    Returns:
+        Whether the switch is on ``dry_run``, the targets, the last rehearsal as it is stored,
+        and one entry per contract that the loop has ever played.
+    """
+    instructions = state.instructions
+    return {
+        "is_rehearsing": instructions.allows("dry_run"),
+        "targets": _describe_targets(instructions),
+        "last_rehearsal": instructions.request_for("dry_run"),
+        "contracts": [
+            _describe_contract(scope, rounds, now)
+            for scope, rounds in state.rounds.items()
+            if scope.mode == "dry_run"
         ],
     }
 
@@ -172,25 +226,60 @@ def _count_open(rounds: Iterable[KeeperRound]) -> int:
     return sum(not item.is_over for item in rounds)
 
 
-def _waiting_request(state: KeeperState, now: datetime) -> KeeperRequest | None:
-    """Return the stored request if the loop hasn't done it yet, or None."""
-    for mode in KEEPER_MODES:
-        for instrument in KEEPER_CONTRACTS:
-            try:
-                request = read_request(
-                    state.instructions.request, _settings_scope(mode, instrument)
-                )
-            except ValueError:
-                return None
-            if request is None:
-                continue
-            rounds = state.of(mode, instrument)
-            if request.side is None:
-                return request if _opened_before(rounds, request.asked_at) else None
-            has_begun = any(item.openings[0].sent_at >= request.asked_at for item in rounds)
-            is_late = now - request.asked_at >= TEST_PATIENCE
-            return None if has_begun or is_late else request
-    return None
+def _last_request(state: KeeperState, mode: KeeperMode) -> KeeperRequest | None:
+    """Return the stored request for a mode, or None without a valid one."""
+    raw = state.instructions.request_for(mode)
+    try:
+        found = [read_request(raw, _settings_scope(mode, name)) for name in KEEPER_CONTRACTS]
+    except ValueError:
+        return None
+    return next((request for request in found if request is not None), None)
+
+
+def _waiting_request(state: KeeperState, mode: KeeperMode, now: datetime) -> KeeperRequest | None:
+    """Return the stored request for a mode if the loop hasn't done it yet, or None."""
+    request = _last_request(state, mode)
+    if request is None:
+        return None
+    rounds = state.of(mode, request.instrument)
+    if request.ends_round is not None:
+        return request if is_ending(rounds, request) else None
+    if request.side is None:
+        return request if _opened_before(rounds, request.asked_at) else None
+    has_begun = any(item.openings[0].sent_at >= request.asked_at for item in rounds)
+    is_late = now - request.asked_at >= TEST_PATIENCE
+    return None if has_begun or is_late else request
+
+
+def _find_ban(state: KeeperState, now: datetime) -> str | None:
+    """Return why a rehearsal that an operator ended must stay the last request, or None.
+
+    A request to close everything also silences what the strategy wanted before it. That
+    counts until the strategy may not open any more on that day.
+    """
+    request = _last_request(state, "dry_run")
+    if request is None or request.side is not None or request.ends_round is not None:
+        return None
+    try:
+        scope = _settings_scope("dry_run", request.instrument)
+        target = read_target(state.instructions.targets, scope)
+    except ValueError:
+        return None
+    if target is None:
+        return None
+    plan = target.plan
+    day = request.asked_at.astimezone(plan.zone).date()
+    if now >= plan.moment(day, plan.open_until):
+        return None
+    return f"the {_name(request)} still holds the strategy back"
+
+
+def _unknown(error: Exception) -> KeeperRequestUnknownError:
+    """Say that a write has no answer."""
+    return KeeperRequestUnknownError(
+        f"Nobody knows whether the request is stored ({type(error).__name__}). "
+        "Look at status before you ask again"
+    )
 
 
 def _name(request: KeeperRequest) -> str:
@@ -239,10 +328,7 @@ class KeeperDesk:
         try:
             await self.tables.save_request(stamped)
         except Exception as error:
-            raise KeeperRequestError(
-                f"Nobody knows whether the request is stored ({type(error).__name__}). "
-                "Look at status before you ask again"
-            ) from error
+            raise _unknown(error) from error
         return stamped
 
     async def _look(self, request: KeeperRequest) -> tuple[KeeperRound, ...] | None:
@@ -305,7 +391,7 @@ class KeeperDesk:
         Raises:
             KeeperRequestError: The position isn't closed in time.
         """
-        waiting = _waiting_request(await self.read(), self.clock())
+        waiting = _waiting_request(await self.read(), request.mode, self.clock())
         if waiting is not None:
             self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
         request = await self._ask(request)
@@ -326,6 +412,69 @@ class KeeperDesk:
             "health of the futures executor"
         )
 
+    async def hand_in_test(self, request: KeeperRequest) -> KeeperRequest:
+        """Ask for a rehearsal without waiting for it, and only if it disturbs nobody.
+
+        The mode is always ``dry_run``, whatever the request says.
+
+        Args:
+            request: The test, with a side and a size.
+
+        Returns:
+            The request as it is stored.
+
+        Raises:
+            KeeperRequestError: Nothing was asked for, or nobody knows
+                (:class:`KeeperRequestUnknownError`).
+        """
+        request = request.model_copy(update={"asked_at": self.clock(), "mode": "dry_run"})
+        state = await self.read()
+        obstacle = self._find_obstacle(state, request) or _find_strategy_time(state, request)
+        return await self._hand_in(request, state, obstacle)
+
+    async def hand_in_end(self, request: KeeperRequest) -> KeeperRequest:
+        """Ask for the end of a played test without waiting for it.
+
+        The request names the one round that it ends. So the strategy is heard as before, and
+        nothing else is closed. The mode is always ``dry_run``, whatever the request says.
+
+        Args:
+            request: The request, without a side and a size.
+
+        Returns:
+            The request as it is stored.
+
+        Raises:
+            KeeperRequestError: Nothing was asked for, or nobody knows
+                (:class:`KeeperRequestUnknownError`).
+        """
+        state = await self.read()
+        rounds = [item for item in state.of("dry_run", request.instrument) if not item.is_over]
+        number = max((item.first.round_number for item in rounds), default=None)
+        obstacle = "nothing is open" if number is None else None
+        if number == 0:
+            obstacle = "the position belongs to the strategy"
+        change = {"asked_at": self.clock(), "mode": "dry_run", "ends_round": number}
+        return await self._hand_in(request.model_copy(update=change), state, obstacle)
+
+    async def _hand_in(
+        self, request: KeeperRequest, state: KeeperState, obstacle: str | None
+    ) -> KeeperRequest:
+        """Store a request unless something speaks against it or somebody was faster."""
+        waiting = _waiting_request(state, "dry_run", self.clock())
+        if waiting is not None:
+            obstacle = f"the loop still has the {_name(waiting)}"
+        obstacle = obstacle or _find_ban(state, self.clock())
+        if obstacle is not None:
+            raise KeeperRequestError(f"Nothing was asked for: {obstacle}")
+        try:
+            is_stored = await self.tables.replace_rehearsal(request, state.instructions.rehearsal)
+        except Exception as error:
+            raise _unknown(error) from error
+        if not is_stored:
+            raise KeeperRequestError("Nothing was asked for: another request arrived first")
+        return request
+
     def _find_obstacle(self, state: KeeperState, request: KeeperRequest) -> str | None:
         """Return why the loop would not begin a test now, as far as the database knows."""
         instructions, mode = state.instructions, request.mode
@@ -333,12 +482,32 @@ class KeeperDesk:
             target = read_target(instructions.targets, _settings_scope(mode, request.instrument))
         except ValueError as error:
             return f"the target is wrong: {error}"
-        waiting = _waiting_request(state, self.clock())
+        waiting = _waiting_request(state, mode, self.clock())
         if waiting is not None:
             return f"the loop still has the {_name(waiting)}"
         if any(not item.is_over for item in state.of(mode, request.instrument)):
             return "the loop already has a position in this contract"
         return instructions.obstacle_for(mode) or _obstacle_of(target, state.result_usd(mode))
+
+
+def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | None:
+    """Return why a test could keep the strategy from opening, or None.
+
+    The strategy isn't heard while a test is open. So the time covers a late begin, the test
+    itself and its closing. After that an open round raises an alarm. It is counted in UTC,
+    because on the day of a clock change the local times are an hour nearer or further.
+    """
+    scope = _settings_scope(request.mode, request.instrument)
+    target = read_target(state.instructions.targets, scope)
+    assert target is not None
+    plan, now = target.plan, request.asked_at
+    today = now.astimezone(plan.zone).date()
+    for day in (today, today + timedelta(days=1)):
+        starts_at = plan.moment(day, plan.open_from).astimezone(UTC)
+        ends_at = plan.moment(day, plan.open_until)
+        if starts_at - _LONGEST_TEST < now < ends_at:
+            return "the strategy may open a position before the test is over"
+    return None
 
 
 def _obstacle_of(target: KeeperTarget | None, result_usd: Decimal) -> str | None:

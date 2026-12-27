@@ -25,6 +25,7 @@ import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
@@ -33,6 +34,7 @@ from snapper.application.trade.live_halt import audit_live_halt
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.android_push import CREDENTIALS_KEY
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.financial_account_owner import FinancialAccountOwnerUnavailableError
 from snapper.core.financial_account_owner import canonical_financial_account_owner_policy
@@ -91,14 +93,9 @@ CREDENTIAL_KEY_PATTERNS: tuple[str, ...] = (
 def _looks_like_credential_key(key: str) -> bool:
     """Return True if the setting key matches a credential-shaped glob.
 
-    Defense in depth: even though credentials live in the dedicated
-    ``wallet_credentials`` table with Fernet encryption, an
-    administrator could still accidentally insert a credential-shaped
-    row into ``settings`` (or a regression could reintroduce one). This
-    helper guarantees that any such row never reaches the ZMQ
-    ``system.settings`` topic regardless of how it ended up in the
-    database. Pattern matching is intentionally case-insensitive
-    because settings keys flow through humans and forms.
+    Keep credentials such as the Android push service account off the
+    ZMQ ``system.settings`` topic. Matching is case-insensitive because
+    settings keys flow through humans and forms.
     """
     lowered = key.lower()
     return any(fnmatch(lowered, pattern) for pattern in CREDENTIAL_KEY_PATTERNS)
@@ -246,11 +243,14 @@ class SettingsService:
     async def _load_all_settings(self) -> None:
         """Load all settings from database into cache.
 
-        Decrypts encrypted values and parses JSON/primitive types.
+        Only the Android push runtime may decrypt its service account.
+        Exclude that row before populating the shared process cache.
         """
         repository = get_repository(self.db_url)
         async with repository.session() as session:
-            result = await session.execute(select(Setting).where(*where_active_now(Setting)))
+            result = await session.execute(
+                select(Setting).where(Setting.key != CREDENTIALS_KEY, *where_active_now(Setting))
+            )
             settings = result.scalars().all()
             self._cache = {}
             for setting in settings:
@@ -364,8 +364,7 @@ class SettingsService:
             MultipleResultsFound: If more than one active row exists for
                 ``key`` (a corruption the caller must treat as unsafe).
         """
-        repository = get_repository(self.db_url)
-        row = await repository.get_active_setting_value(key)
+        row = await self._read_active_row(key)
         if row is None:
             return None
         value, is_encrypted = row
@@ -396,7 +395,9 @@ class SettingsService:
                 self._cache[key] = self._parse_value(decrypt_if_encrypted(*row))
 
     async def _read_active_row(self, key: str) -> tuple[str, bool] | None:
-        """Read the stored text and encryption flag of one active setting row."""
+        """Treat the sender credential as absent even on a ZMQ-triggered refresh."""
+        if key == CREDENTIALS_KEY:
+            return None
         return await get_repository(self.db_url).get_active_setting_value(key)
 
     async def ai_integration_enabled(self) -> bool:
@@ -487,10 +488,12 @@ class SettingsService:
             force_encrypt_cleartext: Whether to encrypt sensitive values.
 
         Raises:
-            ValueError: The key belongs to the process configuration.
+            ValueError: The key requires a dedicated configuration writer.
             LiveRiskSettingError: A live policy has another writer, or its value
                 is outside the domain that the live order path accepts.
         """
+        if key == CREDENTIALS_KEY:
+            raise ValueError("Android push credentials require dedicated provisioning")
         if key.startswith(PROCESS_CONFIG_PREFIX):
             raise ValueError("Process settings must be updated through process configuration")
         if key == LIVE_CAP_REDUCTION_EXEMPTION:
@@ -532,6 +535,59 @@ class SettingsService:
             + (" (encrypted)" if is_encrypted else "")
         )
 
+    async def replace_futures_keeper_rehearsal(
+        self, value: JsonValue, expected: JsonValue, updated_by: str
+    ) -> bool:
+        """Store a rehearsal of the futures keeper if the stored one is still the expected one.
+
+        The comparison runs under the lock of the write. So a request that an operator stores
+        at the same moment is never lost.
+
+        Args:
+            value: The new request.
+            expected: The request that the caller has read, or None if there was none.
+            updated_by: Who asks.
+
+        Returns:
+            False if the stored request is another one. Then nothing changes.
+        """
+        text, now = self._serialize_value(value), datetime.now(UTC)
+
+        def revision(existing: Setting | None) -> dict[str, object] | None:
+            """Return the new version, or None if somebody else was faster."""
+            stored = None if existing is None else self._parse_value(existing.value)
+            if stored != expected:
+                return None
+            return {
+                "key": FUTURES_KEEPER_REHEARSAL,
+                "value": text,
+                "category": "system",
+                "description": None,
+                "is_encrypted": False,
+                "updated_by": updated_by,
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._tracker.next_sequence("settings"),
+            }
+
+        async with get_repository(self.db_url).session() as session:
+            await begin_scd2_write(session)
+            result = await upsert_scd2(
+                session,
+                Scd2UpsertSpec(
+                    model=Setting,
+                    match_filters=[Setting.key == FUTURES_KEEPER_REHEARSAL],
+                    bus_time=now,
+                    decide=revision,
+                    active_only=True,
+                ),
+            )
+            await session.commit()
+        if result.outcome == "unchanged":
+            return False
+        self._cache[FUTURES_KEEPER_REHEARSAL] = value
+        await self._broadcast_change(FUTURES_KEEPER_REHEARSAL, text, "system", updated_by, now=now)
+        return True
+
     async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:
         """Close the open version of a setting and make every process forget it.
 
@@ -546,7 +602,12 @@ class SettingsService:
 
         Returns:
             ``False`` when the key has no open version.
+
+        Raises:
+            ValueError: Android push credentials require dedicated provisioning.
         """
+        if key == CREDENTIALS_KEY:
+            raise ValueError("Android push credentials require dedicated provisioning")
         now = datetime.now(UTC)
         async with get_repository(self.db_url).session() as session:
             await begin_scd2_write(session)
@@ -758,7 +819,11 @@ class SettingsService:
         repository = get_repository(self.db_url)
         async with repository.session() as session:
             result = await session.execute(
-                select(Setting).where(Setting.category == category, *where_active_now(Setting))
+                select(Setting).where(
+                    Setting.key != CREDENTIALS_KEY,
+                    Setting.category == category,
+                    *where_active_now(Setting),
+                )
             )
             settings = result.scalars().all()
             decrypted_settings = {}

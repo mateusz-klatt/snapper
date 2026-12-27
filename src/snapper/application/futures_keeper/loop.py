@@ -243,7 +243,7 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         logger.warning("Futures keeper: the target of {} is wrong: {}", scope.instrument, error)
         is_wrong = True
     try:
-        request = read_request(instructions.request, scope)
+        request = read_request(instructions.request_for(scope.mode), scope)
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
@@ -516,7 +516,7 @@ class FuturesTargetKeeper:
         other loop can send the order. So when it doesn't leave, it has certainly expired.
 
         The settings are read again as well. Somebody may have set the stop, turned the switch
-        off or asked for something since the pass began.
+        off or asked for something in this mode since the pass began.
         """
         if await _ask("storing an opening order", self._tables.save([step])) != 1:
             return False
@@ -528,7 +528,10 @@ class FuturesTargetKeeper:
         )
         newest = await _ask("reading the settings again", self._tables.read_instructions())
         now = self._clock()
-        is_wanted = newest == instructions and not self._end.is_set()
+        is_same = newest is not None and (
+            newest.seen_by(desk.mode) == instructions.seen_by(desk.mode)
+        )
+        is_wanted = is_same and not self._end.is_set()
         if is_alone and is_wanted and now - step.happened_at <= SEND_WINDOW:
             return True
         dropped = KeeperRecord(

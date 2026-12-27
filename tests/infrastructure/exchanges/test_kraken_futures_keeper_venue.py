@@ -1045,6 +1045,90 @@ async def test_the_reply_to_another_order_is_no_answer(scene: _Scene, reply: Jso
     assert others == strange == KeeperAnswer(None, UNCLEAR_REPLY)
 
 
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"orderPriorExecution": {"cliOrdId": _CLOSE.client_order_id}},
+        {"orderPriorExecution": {"orderId": "order-b"}},
+        {"orderPriorExecution": {"cliOrdId": 7}},
+        {"orderPriorExecution": {"orderId": ["order-a"]}},
+        {"orderPriorExecution": "order-a"},
+        {"orderPriorEdit": {"cliOrdId": _CLOSE.client_order_id}},
+    ],
+)
+async def test_a_conflicting_execution_invalidates_the_whole_reply(
+    scene: _Scene, fields: JsonObject
+) -> None:
+    """A matching outer ID cannot vouch for a contradictory execution.
+
+    Given: Two fills and a contradiction in the second, with or without the outer client ID.
+    When: Kraken returns both fills for the opening order.
+    Then: Neither fill counts and the order remains uncertain.
+    """
+    reply = _status("filled", _execution(0.009, 3000), _execution(0.009, 3001) | fields)
+    status = reply["sendStatus"]
+    assert isinstance(status, dict)
+    scene.reply("sendorder", reply, _ok(sendStatus=status | {"cliOrdId": _OPEN.client_order_id}))
+
+    assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+    assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"order": {"cliOrdId": _OPEN.client_order_id}},
+        {"order": {"orderId": "order-b"}},
+        {"order": {"orderId": False}},
+        {"uid": "order-b"},
+        {"orderTrigger": {"uid": "order-a"}},
+    ],
+)
+async def test_an_unrelated_ending_proves_neither_refusal_nor_partial_close(
+    scene: _Scene, fields: JsonObject
+) -> None:
+    """The final event must refer to the same order as the status and any fills.
+
+    Given: A refusal and a partial reduce-only fill with an unrelated final event.
+    When: The keeper reads each reply for the closing order.
+    Then: Neither a definite refusal nor a partial close is recorded.
+    """
+    rejection: JsonObject = {"type": "REJECT", **fields}
+    cancellation: JsonObject = {"type": "CANCEL", **fields}
+    fill = _execution(0.009, 3000, reduce_only=True)
+    scene.reply(
+        "sendorder",
+        _status("iocWouldNotExecute", rejection),
+        _status("partiallyFilled", fill, cancellation),
+    )
+
+    assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, UNCLEAR_REPLY)
+    assert await _send(scene, _sent(_CLOSE)) == KeeperAnswer(None, UNCLEAR_REPLY)
+
+
+async def test_venue_ids_must_agree_even_without_an_outer_order_id(scene: _Scene) -> None:
+    """A sparse status can still name the order through its events.
+
+    Given: A fill with a null client ID followed by a matching or conflicting cancel.
+    When: Neither status names the venue order at the top level.
+    Then: Only the consistent reply proves a partial fill.
+    """
+    fill: JsonObject = _execution(0.009, 3000) | {
+        "orderPriorExecution": {"orderId": "order-a", "cliOrdId": None}
+    }
+    replies: list[JsonObject] = []
+    for uid in ("order-a", "order-b"):
+        events: list[JsonValue] = [fill, {"type": "CANCEL", "uid": uid}]
+        replies.append(_ok(sendStatus={"status": "placed", "orderEvents": events}))
+    scene.reply("sendorder", *replies)
+
+    accepted = await _send(scene, _sent())
+
+    assert accepted.record is not None
+    assert (accepted.record.event, accepted.record.size) == (ACCEPTED, Decimal("0.009"))
+    assert await _send(scene, _sent()) == KeeperAnswer(None, UNCLEAR_REPLY)
+
+
 async def test_an_opening_order_needs_no_confirmation(scene: _Scene) -> None:
     """Only a closing order has to be reduce-only.
 

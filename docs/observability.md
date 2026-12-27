@@ -257,38 +257,57 @@ about 109 seconds for M1 and 158 seconds for M2.
 
 Sweep coverage advances one page per monitor per tick, `covered_through`
 advances monotonically per committed clean page to the strict bound
-below the page's last row, and every pass rereads the six-hour overlap.
+below the page's last row, and completed passes advance incrementally
+from the last scanned row between 30-minute UTC boundaries
+(`TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL`) so intermediate ticks scan
+only newly settled rows. Whenever `scan_end` crosses a 30-minute
+boundary, the next pass rewinds by `TRADE_INTEGRITY_OVERLAP_REWIND`
+(six hours plus one 30-minute repeat interval, i.e. 6.5 hours) so live
+rows committed late up to the full six-hour overlap remain covered even
+if they arrive just after the previous repeat.
 With `X` swept rows processed per minute (one page divided by
 `max(interval, tick_duration)`, including both monitors, publication and
-any wait) and an ingestion rate `I` across all venues, a steady pass
-lasts about `T = 6 h × r / (1 − r)` with `r = I / X` while `I` stays
-below `X`, and completed coverage updates smoothly per page rather than
-waiting until pass completion. At the default 25,000-row page, `X` is up
-to 25,000 rows a minute when ticks finish inside the 60-second cadence,
-and about 15,300 rows a minute (25,000 × 60 / ~98 s) when both calls use
-their full budget. Measured ingestion is about 2,700 to 2,900
-trades a minute outside the US session, a weekday average of 6,700 to
-12,600, and about 45,000 a minute during the US session, mostly
-equities. Outside the US session `I` therefore stays below `X`, while
-during the US session `I` still exceeds `X`. A pass keeps
-a fixed end and can still complete, but while ingestion meets or exceeds
-sweep throughput, successive passes take longer, completed-coverage lag
-has no finite steady state, and the lag warning keeps firing until the
-pass design changes. A completed pass is no proof of sufficient
-capacity. Adaptive page reductions lower `X` further.
-A newly settled cursor-only violation is detected once a pass reaches
-its bus time. A pass keeps its end fixed, so a row that settles just
-after a pass started waits for the rest of that pass and for the next
-pass to traverse the six-hour overlap: in steady state up to about
-`(2 − r) × T` after settlement, plus the five-minute settlement grace
-counted from its bus time. Passes after a cursor move are transient and
-do not follow these steady-state formulas. These are operational
-bounds, not mathematical guarantees: the live publisher retries
-retained batches without a time limit, so a
-commit stalled for more than the six-hour overlap is outside enforced
-live-row coverage. Archive restore, historical paper replay, and the
-local-UAT trade import do not share that exposure because their trade
-write and exact monitor obligations commit in one transaction.
+any wait) and an ingestion rate `I` across all venues, steady
+back-to-back passes last about `T = 6.5 h × r / (1 − r)` with
+`r = I / X` while `I` stays below `X`, and completed coverage updates
+smoothly per page rather than waiting until pass completion. At the
+default 25,000-row page, `X` is up to 25,000 rows a minute when ticks
+finish inside the 60-second cadence, and about 15,300 rows a minute
+(25,000 × 60 / ~98 s) when both calls use their full budget. Measured
+ingestion is about 2,700 to 2,900 trades a minute outside the US
+session (roughly 42 to 74 minutes to read a 6.5-hour rewind at the
+15,300 to 25,000 rows/minute 60-second throughput), a weekday average of
+6,700 to 12,600 (roughly 105 to 197 minutes at full pages every 60 s, or
+52 to 98 minutes at 30 s, slowing further when ticks exceed the
+interval), and about 45,000 a minute during the US session, mostly
+equities. On a quiet Sunday in #1149 around 1,000 trades a minute (about
+14 pages), a 6.5-hour rewind takes roughly 7 minutes at the deployed
+30-second interval or 14 minutes at 60 s.
+Outside the US session `I` therefore stays below `X`, while during the
+US session `I` still exceeds `X`. A pass keeps a fixed end and can still
+complete, but while ingestion meets or exceeds sweep throughput,
+successive passes take longer, completed-coverage lag has no finite
+steady state, and the lag warning keeps firing until the pass design
+changes. A completed pass is no proof of sufficient capacity. Adaptive
+page reductions lower `X` further.
+A newly settled cursor-only violation is detected on the next
+incremental tick once a pass reaches its bus time (or after the current
+overlap pass finishes when an overlap repeat is running). When overlap
+passes finish within their 30-minute window, a late live row committed
+behind the incremental cursor waits for the next 30-minute repeat
+boundary plus that repeat pass's traversal time `T`: up to about
+`30 min + T` after commit (plus the five-minute settlement grace counted
+from its bus time). If a long overlap pass is still running past a
+30-minute boundary, the next rewind is deferred until that running pass
+completes. Passes after a cursor move are transient and do not follow
+these steady-state formulas. These are operational bounds, not
+mathematical guarantees: the live publisher retries retained batches
+without a time limit, so a commit stalled for more than the six-hour
+overlap (after accounting for the repeat pass's traversal time) is
+outside enforced live-row coverage. Archive restore, historical paper
+replay, and the local-UAT trade import do not share that exposure
+because their trade write and exact monitor obligations commit in one
+transaction.
 
 An M1 or M2 finding blocks the U2-to-U3 widening: inspect the identities
 in heartbeat metadata and database logs, stop the responsible

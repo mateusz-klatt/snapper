@@ -56,6 +56,7 @@ from snapper.mcp.oauth.contracts import MCPOAuthServiceConfig
 from snapper.mcp.oauth.scopes import INITIAL_OAUTH_SCOPE_CEILING
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_ACCOUNT_READ
+from snapper.mcp.oauth.scopes import SNAPPER_FUTURES
 from snapper.mcp.oauth.scopes import SNAPPER_PROPOSE
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import SNAPPER_RESEARCH_WRITE
@@ -97,6 +98,7 @@ _ALL_SCOPES = (
     SNAPPER_ACCOUNT_READ,
     SNAPPER_PROPOSE,
     SNAPPER_TRADE,
+    SNAPPER_FUTURES,
     SNAPPER_REVIEW_WRITE,
     SNAPPER_RESEARCH_WRITE,
     OFFLINE_ACCESS,
@@ -116,11 +118,13 @@ _WRITE_TOOLS = (
     "submit_market_view",
     "propose_order",
     "withdraw_order_proposal",
+    "start_futures_test",
+    "end_futures_test",
 )
 
 
 def _grant_all_scopes(case: HttpCase) -> dict[str, object]:
-    """Authorize, approve as ADMIN, and exchange all 7 OAuth scopes."""
+    """Authorize, approve as ADMIN, and exchange all 8 OAuth scopes."""
     pending = _pending(case, **_authorize_params(scope=" ".join(_ALL_SCOPES)))
     approved = _approve(case, pending)
     token_body = _exchange(case, approved["code"][0])
@@ -132,7 +136,7 @@ def _grant_all_scopes(case: HttpCase) -> dict[str, object]:
 async def full_scope_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[HttpCase]:
-    """Build an isolated OAuth wire app with MCP_CHATGPT_READ_ONLY=false and all 7 scopes."""
+    """Build an isolated OAuth wire app with MCP_CHATGPT_READ_ONLY=false and all 8 scopes."""
     harness = await _build_harness(tmp_path)
     owner_id = str(uuid7())
     membership_id = await _seed_user_with_membership(
@@ -213,11 +217,11 @@ def test_validate_oauth_scopes_enforces_catalog_ceiling_and_narrowing() -> None:
 def test_discovery_metadata_follows_read_only_switch(
     full_scope_case: HttpCase,
 ) -> None:
-    """Discovery advertises all 7 scopes only when MCP_CHATGPT_READ_ONLY is false.
+    """Discovery advertises all 8 scopes only when MCP_CHATGPT_READ_ONLY is false.
 
     Given: An OAuth-enabled Snapper app with ``MCP_CHATGPT_READ_ONLY=false``.
     When: Protected-resource and authorization-server metadata are fetched.
-    Then: ``scopes_supported`` equals all 7 valid scopes, and toggling read-only
+    Then: ``scopes_supported`` equals all 8 valid scopes, and toggling read-only
         back to True advertises only ``snapper.read`` and ``offline_access``.
     """
     for path in (
@@ -270,14 +274,14 @@ async def test_read_only_kill_switch_rejects_existing_write_access_token(
         await read_only_service.verify_access_token(token)
 
 
-def test_full_scope_oauth_login_sees_all_27_tools_and_revocation_kills_them(
+def test_full_scope_oauth_login_sees_all_30_tools_and_revocation_kills_them(
     full_scope_case: HttpCase,
 ) -> None:
     """A full-scope OAuth login sees every catalog tool with accurate annotations.
 
-    Given: An ADMIN owner approving a client registered with all 7 scopes.
+    Given: An ADMIN owner approving a client registered with all 8 scopes.
     When: The access token lists tools, checks annotations, and is later revoked.
-    Then: All 27 tools appear (including the 6 history/preview tools), write tools carry
+    Then: All 30 tools appear (including the 6 history/preview tools), write tools carry
         ``readOnlyHint=False``, read tools carry ``readOnlyHint=True``, and revocation
         immediately causes ``tools/list`` to return 401.
     """
@@ -286,7 +290,7 @@ def test_full_scope_oauth_login_sees_all_27_tools_and_revocation_kills_them(
     catalog = _catalog(_rpc(full_scope_case.client, "tools/list", {}, token=token))
 
     assert set(catalog) == set(TOOL_OAUTH_SCOPES) == set(MCP_TOOL_VISIBILITY_POLICY)
-    assert len(catalog) == 27
+    assert len(catalog) == 30
     for name in _HISTORY_TOOLS:
         assert name in catalog
     for name in _WRITE_TOOLS:
@@ -485,7 +489,7 @@ async def test_verify_access_token_rejects_jwt_when_signed_scope_removed(
 ) -> None:
     """Removing a signed scope from the client or grant rejects the JWT without narrowing.
 
-    Given: A valid access JWT minted with all 7 scopes.
+    Given: A valid access JWT minted with all 8 scopes.
     When: ``snapper.trade`` is removed from ``client.allowed_scopes``, then restored and removed
         from ``grant.scopes``.
     Then: Both verifications raise ``MCPOAuthError("invalid_token")``.
