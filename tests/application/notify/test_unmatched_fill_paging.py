@@ -538,8 +538,8 @@ async def test_next_notice_repairs_a_failure_of_the_notifier(
     find = desk.repo.list_users_with_permission
 
     async def store(row: AlertEventInsertRow, pushes: list[AlertDeliveryInsertRow]) -> str | None:
-        """Fail the first write."""
-        if write.await_count == 1:
+        """Fail the first alert write through all retries so the next notice repairs it."""
+        if write.await_count <= 3:
             raise OSError("database is gone")
         return await insert(row, pushes)
 
@@ -551,6 +551,9 @@ async def test_next_notice_repairs_a_failure_of_the_notifier(
 
     write = AsyncMock(side_effect=store)
     users = AsyncMock(side_effect=resolve)
+    monkeypatch.setattr(
+        "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+    )
     monkeypatch.setattr(desk.repo, "insert_alert_event_if_dedup_absent", write)
     monkeypatch.setattr(desk.repo, "list_users_with_permission", users)
     await desk.sidecar._dispatch(UNMATCHED_FILL_TOPIC, b"{}", datetime.now(UTC))

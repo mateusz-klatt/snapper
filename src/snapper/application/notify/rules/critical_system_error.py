@@ -235,6 +235,7 @@ class CriticalSystemErrorRule(AlertRule):
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
+        self._last_healthy_at: dict[InstanceKey, datetime] = {}
         self._settled: set[EpisodeKey] = set()
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
@@ -242,13 +243,17 @@ class CriticalSystemErrorRule(AlertRule):
 
         Every paged episode of the instance closes after
         ``_EPISODE_CLOSE_HEALTHY_STREAK`` consecutive HEALTHY heartbeats. A
-        warning with any code restarts that streak.
+        warning with any code restarts that streak. Retrying evaluation for
+        the same heartbeat timestamp counts only once.
 
         Args:
             instance: ``(component, name)`` identity of the publisher.
             now: Timestamp of the HEALTHY heartbeat.
         """
         self._rolling_window.pop(instance, None)
+        if self._last_healthy_at.get(instance) == now:
+            return
+        self._last_healthy_at[instance] = now
         streak = self._healthy_streak.get(instance, 0) + 1
         self._healthy_streak[instance] = streak
         if streak < _EPISODE_CLOSE_HEALTHY_STREAK:
@@ -488,6 +493,7 @@ class CriticalSystemErrorRule(AlertRule):
         state_key = (component, name, code)
         self._settled.discard(state_key)
         self._healthy_streak.pop((component, name), None)
+        self._last_healthy_at.pop((component, name), None)
         window = self._rolling_window.setdefault((component, name), [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
         window[:] = [(t, s) for t, s in window if t >= cutoff]

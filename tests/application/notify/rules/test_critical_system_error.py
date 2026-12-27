@@ -783,6 +783,23 @@ class TestDegradedCodes:
         assert len(await harness.beat(start + timedelta(hours=4), "a")) == 1
 
     @pytest.mark.asyncio
+    async def test_repeated_healthy_at_same_timestamp_counts_once_for_streak(self) -> None:
+        """Retrying a single HEALTHY heartbeat during an outage never closes episodes.
+
+        Given: A paged episode on one instance.
+        When: The same HEALTHY heartbeat timestamp is evaluated three times.
+        Then: The healthy streak remains 1 and the episode stays open.
+        """
+        harness = _CodedHarness()
+        start = _base_now()
+        assert len(await harness.beat(start, "a")) == 1
+        same = start + timedelta(minutes=1)
+        for _ in range(3):
+            await harness.beat(same, status="healthy", count=1)
+        assert harness.rule._healthy_streak[("strategy", "live_btc")] == 1
+        assert not harness.rule._episode_closed(("strategy", "live_btc", "a"))
+
+    @pytest.mark.asyncio
     async def test_recovery_closes_every_code_and_keeps_the_short_floor(self) -> None:
         """A recovery never makes an unsettled exit page later than its reminder.
 
