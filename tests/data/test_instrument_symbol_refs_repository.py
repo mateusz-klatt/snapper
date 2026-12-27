@@ -408,6 +408,34 @@ class TestGetPnlTimelineCandles:
         assert [row["open_at"] for row in rows] == sorted(row["open_at"] for row in rows)
         assert all(set(row) == {"instrument_public_id", "open_at", "close"} for row in rows)
 
+    async def test_interval_read_returns_only_the_requested_opens(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """Single minutes and ranges combine across batches, in range-read order."""
+        start = _NOW - timedelta(hours=12)
+        opens = [start + timedelta(minutes=index) for index in range(602)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD, _INST_PAPER], _NOW)
+        singles = [(open_at, open_at) for open_at in opens[1:402]]
+        ranges = [(opens[410], opens[412]), (opens[500], opens[599])]
+        rows = await repository.get_pnl_timeline_candles_in(refs, [*ranges, *singles], _NOW)
+        expected = [*opens[1:402], *opens[410:413], *opens[500:600]]
+        assert [(row["open_at"], row["instrument_public_id"]) for row in rows] == [
+            (open_at, instrument)
+            for open_at in expected
+            for instrument in sorted((_INST_USD, _INST_PAPER))
+        ]
+
+    async def test_interval_read_without_refs_or_intervals_is_empty(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """Nothing to look up, or nowhere to look, returns nothing."""
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        assert await repository.get_pnl_timeline_candles_in([], [(_NOW, _NOW)], _NOW) == []
+        assert await repository.get_pnl_timeline_candles_in(refs, [], _NOW) == []
+
     async def test_returns_candle_version_known_at_as_of(
         self,
         repository: SQLAlchemyRepository,

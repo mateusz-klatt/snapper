@@ -1011,6 +1011,21 @@ class FakeRepo:
         requested = {ref["instrument_public_id"] for ref in refs}
         return [candle for candle in self._candles if candle["instrument_public_id"] in requested]
 
+    async def get_pnl_timeline_candles_in(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Return the range read's candles that open inside one of the intervals."""
+        start = min(lower for lower, _ in open_intervals)
+        end = max(upper for _, upper in open_intervals)
+        return [
+            row
+            for row in await self.get_pnl_timeline_candles(refs, start, end, as_of)
+            if any(lower <= row["open_at"] <= upper for lower, upper in open_intervals)
+        ]
+
     async def get_pnl_fx_rate_exchanges(
         self,
         pairs: Sequence[tuple[str, str]],
@@ -1738,7 +1753,7 @@ class TestBuildWalletPnlSeries:
                 "live",
                 _T0,
                 oversized_end,
-                "1d",
+                "1m",
                 _T0,
             )
         assert "131,042 minute-instrument work units" in str(exc_info.value)
@@ -6122,7 +6137,7 @@ class TestAnchorEvidenceDefenses:
         """No-anchor history cannot bypass the public granularity contract."""
         repo = FakeRepo(has_anchor=False)
         historical_policy = PnlSeriesReadPolicy(allow_anchor_creation=False)
-        with pytest.raises(ValueError, match="Unsupported granularity"):
+        with pytest.raises(ValueError, match="unsupported granularity"):
             await build_wallet_pnl_series(
                 repo,
                 _W1,

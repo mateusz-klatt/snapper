@@ -96,6 +96,7 @@ from functools import partial
 from hashlib import sha256
 from inspect import isawaitable
 from inspect import iscoroutinefunction
+from itertools import batched
 from itertools import pairwise
 from struct import pack
 from typing import Any
@@ -2232,6 +2233,18 @@ def _event_matches_create(dialect: str) -> tuple[ColumnElement[bool], ...]:
 
 _PNL_EXACT_MINUTE_BATCH: Final[int] = 400
 """Exact-minute batch size, kept well under the strictest driver parameter cap."""
+
+_PNL_OPEN_INTERVAL_BATCH: Final[int] = 100
+"""Candle-open intervals matched by one statement."""
+
+
+def _open_interval_filter(intervals: Sequence[tuple[datetime, datetime]]) -> ColumnElement[bool]:
+    """Match ascending inclusive intervals, with their hull bounding the scan."""
+    return and_(
+        Candle.open_at >= intervals[0][0],
+        Candle.open_at <= max(upper for _, upper in intervals),
+        or_(*(Candle.open_at.between(lower, upper) for lower, upper in intervals)),
+    )
 
 
 def _combine_id_aggregates(left: IdAggregate, right: IdAggregate) -> IdAggregate:
@@ -7509,6 +7522,31 @@ class Repository(ABC):
                 carried in ``exchange``. Empty input returns without a query.
             start: Inclusive lower candle-open bound.
             end: Inclusive upper candle-open bound.
+            as_of: Snapshot time selecting the candle version known at the
+                horizon.
+
+        Returns:
+            Rows ordered by candle open time and requested instrument identity.
+        """
+        ...
+
+    @abstractmethod
+    async def get_pnl_timeline_candles_in(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Load finalized one-minute mark candles inside these intervals only.
+
+        Identity, ownership, horizon and order rules are those of
+        :meth:`get_pnl_timeline_candles`. A coarse series uses it to skip the
+        minutes it does not publish.
+
+        Args:
+            refs: Typed instrument references, as in the range read.
+            open_intervals: Disjoint inclusive candle-open intervals. A single
+                minute is an interval whose bounds are equal.
             as_of: Snapshot time selecting the candle version known at the
                 horizon.
 
@@ -27763,6 +27801,62 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Finalized candle closes keyed by requested instrument identity.
         """
+        return await self._pnl_timeline_candles(
+            refs, as_of, and_(Candle.open_at >= start, Candle.open_at <= end)
+        )
+
+    async def get_pnl_timeline_candles_in(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Load finalized one-minute mark candles inside these intervals only.
+
+        Single minutes are matched as a list, so the index on instrument and open
+        time is probed once per minute. Longer intervals are matched as ranges.
+        Both are batched, and the batches share the caller's knowledge horizon.
+
+        Args:
+            refs: Instrument identities and canonical source series.
+            open_intervals: Disjoint inclusive candle-open intervals.
+            as_of: Snapshot time for all temporal predicates.
+
+        Returns:
+            Finalized candle closes keyed by requested instrument identity.
+        """
+        minutes = sorted({lower for lower, upper in open_intervals if lower == upper})
+        ranges = sorted({interval for interval in open_intervals if interval[0] != interval[1]})
+        filters: list[ColumnElement[bool]] = [
+            Candle.open_at.in_(batch)
+            for batch in batched(minutes, _PNL_EXACT_MINUTE_BATCH, strict=False)
+        ]
+        filters.extend(
+            _open_interval_filter(batch)
+            for batch in batched(ranges, _PNL_OPEN_INTERVAL_BATCH, strict=False)
+        )
+        candles: list[PnlTimelineCandleRow] = []
+        for minute_filter in filters:
+            candles.extend(await self._pnl_timeline_candles(refs, as_of, minute_filter))
+        candles.sort(key=lambda row: (row["open_at"], row["instrument_public_id"]))
+        return candles
+
+    async def _pnl_timeline_candles(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        as_of: datetime,
+        minute_filter: ColumnElement[bool],
+    ) -> list[PnlTimelineCandleRow]:
+        """Load mark candles for the distinct source series of these references.
+
+        Args:
+            refs: Instrument identities and canonical source series.
+            as_of: Snapshot time for all temporal predicates.
+            minute_filter: Predicate selecting the candle opens to include.
+
+        Returns:
+            Candle closes ordered by open time and requested instrument.
+        """
         if not refs:
             return []
         refs_by_series: dict[tuple[str, str, str, str | None], list[InstrumentSymbolRefRow]] = {}
@@ -27809,8 +27903,7 @@ class SQLAlchemyRepository(Repository):
                         Symbol.quote,
                     ).in_(list(refs_by_series)),
                     Candle.timeframe == "1m",
-                    Candle.open_at >= start,
-                    Candle.open_at <= end,
+                    minute_filter,
                     Candle.complete.is_(True),
                     *where_active(Candle, as_of),
                 )

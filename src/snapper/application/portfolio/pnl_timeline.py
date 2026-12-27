@@ -3238,6 +3238,31 @@ def _value_point(context: _PointValuationContext) -> PnlTimelinePoint:
     return _finalize_valued_point(prepared, context.point_time, accumulator, attribution)
 
 
+def published_minutes(
+    from_time: datetime, to_time: datetime, granularity: str
+) -> tuple[datetime, ...]:
+    """List the grid minutes one series publishes, without building the grid.
+
+    Args:
+        from_time: Inclusive window start, floored to its minute.
+        to_time: Inclusive window end.
+        granularity: One of ``'1m'``, ``'5m'``, ``'1h'``, ``'1d'``.
+
+    Returns:
+        Ascending bucket endpoints, empty for an inverted window.
+
+    Raises:
+        ValueError: When ``granularity`` is unsupported.
+    """
+    step = _granularity_step(granularity)
+    grid_start = from_time.replace(second=0, microsecond=0)
+    point_count = max(0, (to_time - grid_start) // timedelta(minutes=1) + 1)
+    return tuple(
+        grid_start + timedelta(minutes=index)
+        for index in sorted(_served_point_indices(point_count, step))
+    )
+
+
 def _served_point_indices(point_count: int, step: int) -> frozenset[int]:
     """Select the minute-grid indices a reduced series publishes.
 

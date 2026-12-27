@@ -1,0 +1,210 @@
+"""A coarse series reads only what its published minutes need and values them alike."""
+
+import random
+from collections.abc import Sequence
+from datetime import datetime
+from datetime import timedelta
+from typing import cast
+
+import pytest
+
+from snapper.application.portfolio.pnl_timeline import PnlTimelineWorkBudgetError
+from snapper.application.portfolio.pnl_timeline import published_minutes
+from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
+from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
+from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
+from snapper.data.repository import Repository
+from snapper.data.repository_types import InstrumentSymbolRefRow
+from snapper.data.repository_types import PnlFxRateRow
+from snapper.data.repository_types import PnlTimelineCandleRow
+from tests.application.portfolio.test_pnl_timeline_service import _I1
+from tests.application.portfolio.test_pnl_timeline_service import _I2
+from tests.application.portfolio.test_pnl_timeline_service import _T0
+from tests.application.portfolio.test_pnl_timeline_service import _W1
+from tests.application.portfolio.test_pnl_timeline_service import FakeRepo
+from tests.application.portfolio.test_pnl_timeline_service import _accrual_row
+from tests.application.portfolio.test_pnl_timeline_service import _candle
+from tests.application.portfolio.test_pnl_timeline_service import _exec_row
+from tests.application.portfolio.test_pnl_timeline_service import _fx_row
+from tests.application.portfolio.test_pnl_timeline_service import _m
+from tests.application.portfolio.test_pnl_timeline_service import _ref
+
+_SPAN = 1500
+_CARRY = PnlSeriesReadPolicy(carry_valuation=True)
+
+
+class _BoundedRepo(FakeRepo):
+    """Repository double whose mark reads honour their bounds and count their rows."""
+
+    mark_rows = 0
+
+    async def get_pnl_timeline_candles(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        start: datetime,
+        end: datetime,
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Return only candles whose open time lies inside the requested range."""
+        return await self.get_pnl_timeline_candles_in(refs, [(start, end)], as_of)
+
+    async def get_pnl_timeline_candles_in(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Return only candles whose open time lies inside one of the intervals."""
+        rows = [
+            row
+            for row in await super().get_pnl_timeline_candles(refs, as_of, as_of, as_of)
+            if any(lower <= row["open_at"] <= upper for lower, upper in open_intervals)
+        ]
+        self.mark_rows += len(rows)
+        return rows
+
+
+def _bars(rng: random.Random, instrument: str, density: float) -> list[PnlTimelineCandleRow]:
+    """Build mark bars over the window, each minute present with one probability."""
+    return [
+        _candle(_m(minute), 100.0 + rng.random(), instrument)
+        for minute in range(-30, _SPAN + 1)
+        if rng.random() < density
+    ]
+
+
+def _rates(rng: random.Random, density: float, step: int = 1) -> list[PnlFxRateRow]:
+    """Build EUR/USD closes over the window from one venue."""
+    return [
+        _fx_row("EUR", "USD", minute, 1.1 + rng.random() / 100)
+        for minute in range(-30, _SPAN + 1, step)
+        if rng.random() < density
+    ]
+
+
+def _wallet(seed: int, mark_density: float, rates: list[PnlFxRateRow]) -> _BoundedRepo:
+    """Hold, reduce, close and reopen two instruments with fees and funding."""
+    rng = random.Random(seed)
+    return _BoundedRepo(
+        executions=[
+            _exec_row(_I1, 1, 3, "buy", 2.0, 100.0, 0.2, "USD"),
+            _exec_row(_I2, 2, 47, "buy", 1.0, 100.0, 0.1, "EUR"),
+            _exec_row(_I1, 3, 400, "sell", 2.0, 101.0, 0.2, "USD"),
+            _exec_row(_I1, 4, 1111, "buy", 1.5, 100.5, 0.2, "USD"),
+            _exec_row(_I2, 5, 1301, "sell", 0.5, 101.5, 0.1, "EUR"),
+        ],
+        accruals=[_accrual_row(_I2, 700, -0.3, "EUR")],
+        refs=[_ref(_I1, "BTC-USD", "USD"), _ref(_I2, "SOL-EUR", "EUR")],
+        candles=[*_bars(rng, _I1, 0.97), *_bars(rng, _I2, mark_density)],
+        fx_rows=rates,
+    )
+
+
+async def _series(
+    repo: FakeRepo,
+    granularity: str,
+    *,
+    policy: PnlSeriesReadPolicy = _CARRY,
+    span: int = _SPAN,
+) -> PnlWalletSeriesResult:
+    """Build one USD series over the window at the given granularity."""
+    return await build_wallet_pnl_series(
+        cast(Repository, repo),
+        _W1,
+        "live",
+        _T0,
+        _m(span),
+        granularity,
+        _m(span + 1),
+        "USD",
+        policy=policy,
+    )
+
+
+@pytest.mark.parametrize("carry_valuation", [True, False], ids=["carried", "exact"])
+@pytest.mark.parametrize("granularity", ["5m", "1h", "1d"])
+@pytest.mark.parametrize(
+    ("mark_density", "rate_density", "rate_step"),
+    [(0.9, 0.9, 1), (0.02, 0.5, 1), (0.3, 1.0, 240), (0.02, 0.3, 30)],
+    ids=["small gaps", "illiquid mark", "rate every four hours", "rare mark and rate"],
+)
+async def test_coarse_points_equal_the_minute_series_at_their_endpoints(
+    granularity: str,
+    carry_valuation: bool,
+    mark_density: float,
+    rate_density: float,
+    rate_step: int,
+) -> None:
+    """Reading fewer rows changes no published value and no disclosure.
+
+    Given: Two positions that open, shrink, close and reopen, with bars and rates
+        that are complete, gappy or rare.
+    When: The same window is built per minute and at a coarse granularity.
+    Then: Every published point equals the minute point, carried inputs included.
+    """
+    policy = PnlSeriesReadPolicy(carry_valuation=carry_valuation)
+    for seed in range(3):
+        rates = _rates(random.Random(seed), rate_density, rate_step)
+        minute = await _series(_wallet(seed, mark_density, rates), "1m", policy=policy)
+        coarse = await _series(_wallet(seed, mark_density, rates), granularity, policy=policy)
+        by_minute = {point.point_time: point for point in minute.points}
+        assert [point.point_time for point in coarse.points] == list(
+            published_minutes(_T0, _m(_SPAN), granularity)
+        )
+        assert list(coarse.points) == [by_minute[point.point_time] for point in coarse.points]
+
+
+async def test_coarse_series_loads_only_the_marks_it_publishes() -> None:
+    """With a bar in every minute, one bar per instrument and point is enough."""
+    rates = _rates(random.Random(0), 1.0)
+    repo = _wallet(0, 1.0, rates)
+    repo._candles = [
+        _candle(_m(minute), 100.0, instrument)
+        for minute in range(-30, _SPAN + 1)
+        for instrument in (_I1, _I2)
+    ]
+    coarse = await _series(repo, "1h")
+    assert len(coarse.points) == 26
+    assert repo.mark_rows == 2 * 26
+
+
+async def test_long_window_loads_at_a_coarse_granularity_only() -> None:
+    """Ninety days of two instruments are refused per minute and served per hour."""
+    span = 90 * 24 * 60
+    executions = [
+        _exec_row(_I1, 1, 3, "buy", 2.0, 100.0, 0.0, "USD"),
+        _exec_row(_I2, 2, 5, "buy", 1.0, 100.0, 0.0, "USD"),
+    ]
+    refs = [_ref(_I1, "BTC-USD", "USD"), _ref(_I2, "SOL-USD", "USD")]
+    candles = [
+        _candle(minute - timedelta(minutes=1), 101.0, instrument)
+        for minute in published_minutes(_T0, _m(span), "1h")
+        for instrument in (_I1, _I2)
+    ]
+    repo = _BoundedRepo(executions=executions, refs=refs, candles=candles)
+    with pytest.raises(PnlTimelineWorkBudgetError):
+        await _series(repo, "1m", span=span)
+    hourly = await _series(repo, "1h", span=span)
+    assert len(hourly.points) == 90 * 24 + 1
+    assert {point.valuation_status for point in hourly.points} == {"complete"}
+
+
+async def test_raw_span_stays_bounded_at_every_granularity() -> None:
+    """A year is refused even with one point a day, before any read."""
+    with pytest.raises(PnlTimelineWorkBudgetError):
+        await _series(_BoundedRepo(), "1d", span=365 * 24 * 60)
+
+
+@pytest.mark.parametrize(
+    ("granularity", "offsets"),
+    [("1m", range(8)), ("5m", [4, 7]), ("1h", [7])],
+)
+def test_published_minutes_are_bucket_endpoints(granularity: str, offsets: Sequence[int]) -> None:
+    """The last minute of each bucket is published, the final bucket possibly partial."""
+    start = _T0 + timedelta(seconds=30)
+    assert published_minutes(start, _m(7), granularity) == tuple(_m(offset) for offset in offsets)
+
+
+def test_published_minutes_of_an_inverted_window_are_empty() -> None:
+    """A window that ends before it starts publishes nothing."""
+    assert published_minutes(_m(5), _m(1), "5m") == ()
