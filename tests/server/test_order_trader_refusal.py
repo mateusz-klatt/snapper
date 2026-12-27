@@ -420,21 +420,19 @@ def test_create_app_binds_mcp_process_factory_getter() -> None:
     assert getter() is launcher
 
 
-@pytest.mark.parametrize("scope", ["global", "fill", "shard"])
-def test_create_order_allows_live_cash_spot_sell_under_recovery_refusal(
+def test_create_order_allows_live_cash_spot_sell_under_global_recovery_refusal(
     coordinator: tuple[TraderCoordinator, MagicMock],
-    scope: str,
 ) -> None:
-    """Allow a manual Kraken Spot live cash sell through REST admission under refusal.
+    """Allow a manual Kraken Spot live cash sell through REST admission under global refusal.
 
-    Given: A local trader refusing orders globally, on an unowned fill, or on this shard.
+    Given: A local trader whose global recovery certification latch is set.
     When: A caller posts an unlevered non-reduce-only Kraken Spot live cash sell
         for ``BTC-USD`` to ``POST /api/orders``.
     Then: REST admission agrees with ``_command_refusal`` and accepts the order
         for wallet-proved admission instead of returning HTTP 422.
     """
     coord, _publisher = coordinator
-    _arm_refusal(coord, scope)
+    _arm_refusal(coord, "global")
     repo = _create_order_repo()
     body = _create_order_body()
     body["payload"]["side"] = "sell"
@@ -444,6 +442,34 @@ def test_create_order_allows_live_cash_spot_sell_under_recovery_refusal(
     assert response.status_code == 200
     repo.insert_execution_plan.assert_awaited_once()
     repo.insert_trade_command.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("scope", "cause"), REFUSALS[1:])
+def test_create_order_keeps_scoped_refusals_for_live_cash_spot_sell(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+    scope: str,
+    cause: str,
+) -> None:
+    """Keep unowned-fill and failed-shard refusals active even for Kraken Spot cash sells.
+
+    Given: A local trader with a scoped unowned-fill or failed-shard refusal on ``BTC-USD``.
+    When: A caller posts a Kraken Spot live cash sell for ``BTC-USD`` to ``POST /api/orders``.
+    Then: The endpoint still returns HTTP 422 ``trader_refusing_orders`` with the
+        scoped refusal cause and writes nothing.
+    """
+    coord, _publisher = coordinator
+    _arm_refusal(coord, scope)
+    repo = _create_order_repo()
+    body = _create_order_body()
+    body["payload"]["side"] = "sell"
+
+    response = _post_with_factory(repo, _launcher_with_trader(coord), "/api/orders", body)
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["error_code"] == "trader_refusing_orders"
+    assert response.json()["detail"]["reason"] == cause
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

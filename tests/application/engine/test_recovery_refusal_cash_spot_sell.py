@@ -84,25 +84,23 @@ def _arm_refusal(coord: TraderCoordinator, cmd: TradeCommandRow, scope: str) -> 
         coord._failed_recovery_shard_prefixes.add(parsed[:4])
 
 
-@pytest.mark.parametrize("scope", ["global", "fill", "shard"])
 @pytest.mark.parametrize("command_type", ["create", "submit"])
 @pytest.mark.parametrize("instrument", ["BTC-USD", "BTC-EUR", "XRP/EUR"])
-async def test_cash_spot_sell_passes_recovery_refusal_without_clearing_latch(
+async def test_cash_spot_sell_passes_global_recovery_refusal_without_clearing_latch(
     coordinator: tuple[TraderCoordinator, MagicMock],
-    scope: str,
     command_type: str,
     instrument: str,
 ) -> None:
-    """Publish a Kraken Spot live cash sell while recovery refusal stays latched.
+    """Publish a Kraken Spot live cash sell while global recovery refusal stays latched.
 
-    Given: A trader coordinator in any of the three recovery refusal states.
+    Given: A trader coordinator whose global recovery certification failed.
     When: The outbox publishes a Kraken Spot live cash sell for a non-EUR base asset.
     Then: ``_command_refusal`` returns None, ``_outbox_publish`` emits an
-        ``OrderRequestData`` to the Kraken submit topic, and the refusal state stays set.
+        ``OrderRequestData`` to the Kraken submit topic, and the global latch stays set.
     """
     coord, publisher = coordinator
     cmd = _live_command({"instrument": instrument, "command_type": command_type})
-    _arm_refusal(coord, cmd, scope)
+    _arm_refusal(coord, cmd, "global")
 
     assert coord._command_refusal(cmd) is None
 
@@ -115,14 +113,41 @@ async def test_cash_spot_sell_passes_recovery_refusal_without_clearing_latch(
     assert payload.side == "sell"
     assert payload.leverage is None
     assert payload.reduce_only is False
-    if scope == "global":
-        assert coord._recovery_certification_failed is True
-    elif scope == "fill":
-        assert (cmd["exchange"], cmd["instrument"]) in coord._unowned_fill_scopes
-    else:
-        parsed = parse_shard_key(cmd["shard_key"])
-        assert parsed is not None
-        assert parsed[:4] in coord._failed_recovery_shard_prefixes
+    assert coord._recovery_certification_failed is True
+
+
+@pytest.mark.parametrize("scope", ["fill", "shard"])
+@pytest.mark.parametrize("global_latched", [False, True])
+async def test_scoped_refusals_still_block_cash_spot_sell(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+    scope: str,
+    global_latched: bool,
+) -> None:
+    """Preserve scoped unowned-fill and failed-shard refusals even for cash Spot sells.
+
+    Given: A trader coordinator with a scoped unowned-fill or failed-shard refusal,
+        either alone or alongside the global recovery latch.
+    When: A Kraken Spot live cash sell for that refused market or shard is checked
+        and dispatched through ``_outbox_publish``.
+    Then: Both ``_command_refusal`` and ``_outbox_publish`` keep refusing the sell
+        with the scoped refusal cause and publish nothing.
+    """
+    coord, publisher = coordinator
+    cmd = _live_command({"instrument": "BTC-EUR"})
+    _arm_refusal(coord, cmd, scope)
+    if global_latched:
+        coord._recovery_certification_failed = True
+
+    cause = coord._command_refusal(cmd)
+    assert cause is not None
+    expected_phrase = (
+        "could not be assigned" if scope == "fill" else "recorded position on this market"
+    )
+    assert expected_phrase in cause
+    expected_error = "unowned fill" if scope == "fill" else "shard recovery uncertified"
+    with pytest.raises(RuntimeError, match=expected_error):
+        await coord._outbox_publish(cmd)
+    publisher.send.assert_not_awaited()
 
 
 @pytest.mark.parametrize("scope", ["global", "fill", "shard"])

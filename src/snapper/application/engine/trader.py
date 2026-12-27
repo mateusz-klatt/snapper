@@ -8796,14 +8796,14 @@ class TraderCoordinator(RegisterableProcess):
         Returns:
             Plain-language refusal cause, or None when none applies.
         """
-        if self._allows_uncertified_cash_spot_sell(
+        if getattr(
+            self, "_recovery_certification_failed", False
+        ) and not self._allows_uncertified_cash_spot_sell(
             exchange=exchange,
             instrument=instrument,
             shard_key=shard_key,
             order=order,
         ):
-            return None
-        if getattr(self, "_recovery_certification_failed", False):
             return (
                 "the trader could not verify its recorded positions "
                 "and refuses all orders until a restart"
@@ -8828,8 +8828,10 @@ class TraderCoordinator(RegisterableProcess):
         """Say why the trader refuses this command until a restart, for the person who reads it.
 
         The checks are those of :meth:`_assert_command_scope_certified`. A cancel
-        or a wallet-proved Kraken Spot live cash sell is never refused for these
-        local-certification reasons.
+        is never refused for these local-certification reasons, and a
+        wallet-proved Kraken Spot live cash sell bypasses only the global
+        recovery-certification refusal while scoped fill and shard refusals
+        remain enforced.
 
         Args:
             cmd: Command that failed or expired.
@@ -8848,15 +8850,13 @@ class TraderCoordinator(RegisterableProcess):
 
     def _assert_command_scope_certified(self, cmd: TradeCommandRow) -> None:
         """Refuse dispatch against global contradictions or instrument uncertainty."""
-        if self._allows_uncertified_cash_spot_sell(
+        attempt = f"trade command {cmd['public_id']} ({cmd['command_type']})"
+        if not self._allows_uncertified_cash_spot_sell(
             exchange=cmd["exchange"],
             instrument=cmd["instrument"],
             shard_key=cmd["shard_key"],
             order=self._recovery_order_terms(cmd),
-        ):
-            return
-        attempt = f"trade command {cmd['public_id']} ({cmd['command_type']})"
-        if self._refuse_uncertified_order_execution(attempt):
+        ) and self._refuse_uncertified_order_execution(attempt):
             raise RuntimeError("recovery certification failed; order execution refused")
         if self._refuse_unowned_fill_execution(cmd["exchange"], cmd["instrument"]):
             raise RuntimeError("instrument has an unowned fill; order execution refused")
