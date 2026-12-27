@@ -4653,7 +4653,10 @@ def _coarse_gap_intervals(
             if minutes[index] in served:
                 break
     return [
-        (max(minutes[index - 1], minutes[index] - bound), minutes[index] - 2 * one_minute)
+        (
+            max(minutes[index - 1], minutes[index] - bound - one_minute),
+            minutes[index] - 2 * one_minute,
+        )
         for index in sorted(covered)
         if minutes[index] - minutes[index - 1] > one_minute
     ]

@@ -12,6 +12,7 @@ from snapper.application.portfolio.pnl_timeline import PnlTimelineWorkBudgetErro
 from snapper.application.portfolio.pnl_timeline import published_minutes
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
+from snapper.application.portfolio.pnl_timeline_service import _coarse_gap_intervals
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.data.repository import Repository
 from snapper.data.repository_types import InstrumentSymbolRefRow
@@ -152,6 +153,53 @@ async def test_coarse_points_equal_the_minute_series_at_their_endpoints(
             published_minutes(_T0, _m(_SPAN), granularity)
         )
         assert list(coarse.points) == [by_minute[point.point_time] for point in coarse.points]
+
+
+def test_gap_search_reaches_the_bar_that_closes_at_the_carry_limit() -> None:
+    """The oldest bar searched closes exactly one carry bound before the gap ends."""
+    bound = timedelta(minutes=30)
+    assert _coarse_gap_intervals([_m(100)], [_m(0), _m(100)], set(), bound) == [(_m(69), _m(98))]
+
+
+async def test_rate_at_the_exact_carry_limit_serves_a_coarse_series() -> None:
+    """A rate exactly 96 hours old counts when nothing was read in between.
+
+    Given: A flat stretch longer than the carry limit, then a fee in EUR whose
+        only usable rate closed exactly 96 hours earlier.
+    When: The window is built per minute and per day.
+    Then: Both convert the fee with that rate and agree at every published point.
+    """
+    span = 7 * 24 * 60
+    reopened = 6 * 24 * 60 + 100
+    executions = [
+        _exec_row(_I1, 1, 3, "buy", 1.0, 100.0, 0.1, "EUR"),
+        _exec_row(_I1, 2, 9, "sell", 1.0, 100.0, 0.1, "EUR"),
+        _exec_row(_I1, 3, reopened, "buy", 1.0, 100.0, 0.1, "EUR"),
+        _exec_row(_I1, 4, reopened + 1, "sell", 1.0, 100.0, 0.1, "EUR"),
+    ]
+    rates = [
+        _fx_row("EUR", "USD", 3, 1.1),
+        _fx_row("EUR", "USD", 9, 1.1),
+        _fx_row("EUR", "USD", reopened - 96 * 60, 1.2),
+        _fx_row("EUR", "USD", reopened + 1, 1.3),
+    ]
+    results = [
+        await _series(
+            _BoundedRepo(
+                executions=executions,
+                refs=[_ref(_I1, "BTC-USD", "USD")],
+                candles=[_candle(_m(minute), 100.0) for minute in range(-1, 10)]
+                + [_candle(_m(reopened - 1), 100.0), _candle(_m(reopened), 100.0)],
+                fx_rows=rates,
+            ),
+            granularity,
+            span=span,
+        )
+        for granularity in ("1m", "1d")
+    ]
+    by_minute = {point.point_time: point for point in results[0].points}
+    assert [by_minute[point.point_time] for point in results[1].points] == list(results[1].points)
+    assert results[1].points[-1].fee_pnl == pytest.approx(-0.1 * (1.1 + 1.1 + 1.2 + 1.3))
 
 
 async def test_coarse_series_loads_only_the_marks_it_publishes() -> None:
