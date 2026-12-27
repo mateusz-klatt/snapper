@@ -233,9 +233,116 @@ class CriticalSystemErrorRule(AlertRule):
         self._exit_reminder = _resolve_reminder(os.environ.get(_EXIT_UNSETTLED_REMINDER_ENV_VAR))
         self._rolling_window: dict[InstanceKey, list[tuple[datetime, str]]] = {}
         self._last_fired: dict[EpisodeKey, datetime] = {}
+        self._pending_last_fired: dict[EpisodeKey, tuple[datetime, datetime | None]] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
+        self._pending_recovery_closed: dict[EpisodeKey, tuple[datetime, datetime | None]] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
         self._settled: set[EpisodeKey] = set()
+
+    def _snapshot(self, instance: InstanceKey) -> tuple[
+        list[tuple[datetime, str]] | None,
+        int | None,
+        dict[EpisodeKey, datetime],
+        dict[EpisodeKey, tuple[datetime, datetime | None]],
+        set[EpisodeKey],
+    ]:
+        """Capture mutable per-instance rule state so failed retries leave no side effects."""
+        prev_window = (
+            list(self._rolling_window[instance]) if instance in self._rolling_window else None
+        )
+        return (
+            prev_window,
+            self._healthy_streak.get(instance),
+            {key: value for key, value in self._episode_closed_at.items() if key[:2] == instance},
+            {
+                key: value
+                for key, value in self._pending_recovery_closed.items()
+                if key[:2] == instance
+            },
+            {key for key in self._settled if key[:2] == instance},
+        )
+
+    def _restore(
+        self,
+        instance: InstanceKey,
+        snapshot: tuple[
+            list[tuple[datetime, str]] | None,
+            int | None,
+            dict[EpisodeKey, datetime],
+            dict[EpisodeKey, tuple[datetime, datetime | None]],
+            set[EpisodeKey],
+        ],
+    ) -> None:
+        """Restore per-instance state after an exception so retries evaluate cleanly once."""
+        prev_window, prev_streak, prev_closed, prev_pending_closed, prev_settled = snapshot
+        if prev_window is None:
+            self._rolling_window.pop(instance, None)
+        else:
+            self._rolling_window[instance] = prev_window
+        if prev_streak is None:
+            self._healthy_streak.pop(instance, None)
+        else:
+            self._healthy_streak[instance] = prev_streak
+        for key in [item for item in self._episode_closed_at if item[:2] == instance]:
+            del self._episode_closed_at[key]
+        self._episode_closed_at.update(prev_closed)
+        for key in [item for item in self._pending_recovery_closed if item[:2] == instance]:
+            del self._pending_recovery_closed[key]
+        self._pending_recovery_closed.update(prev_pending_closed)
+        self._settled = {item for item in self._settled if item[:2] != instance} | prev_settled
+
+    def _revert_last_fired(self, state_key: EpisodeKey, now: datetime) -> None:
+        """Restore prior ``_last_fired`` when persistence of ``now``'s page exhausted."""
+        saved = self._pending_last_fired.get(state_key)
+        if saved is None or saved[0] != now or self._last_fired.get(state_key) != now:
+            return
+        if saved[1] is None:
+            self._last_fired.pop(state_key, None)
+        else:
+            self._last_fired[state_key] = saved[1]
+        del self._pending_last_fired[state_key]
+
+    def _revert_recovery_closed(self, state_key: EpisodeKey, now: datetime) -> None:
+        """Restore prior ``_episode_closed_at`` when a recovery row's insert exhausted."""
+        saved = self._pending_recovery_closed.get(state_key)
+        if saved is None or saved[0] != now or self._episode_closed_at.get(state_key) != now:
+            return
+        if saved[1] is None:
+            self._episode_closed_at.pop(state_key, None)
+        else:
+            self._episode_closed_at[state_key] = saved[1]
+        del self._pending_recovery_closed[state_key]
+
+    def on_alert_persist_exhausted(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+    ) -> None:
+        """Revert in-memory page or recovery suppression after exhausted persistence.
+
+        Allows the next eligible heartbeat to re-check durable per-recipient
+        dedup instead of suppressing an unpersisted page for up to 24 hours.
+
+        Args:
+            alert_row: Row returned by :meth:`evaluate` whose insert exhausted retries.
+            now: Entry-boundary timestamp passed to :meth:`evaluate`.
+        """
+        payload = alert_row.get("payload")
+        if not isinstance(payload, dict):
+            return
+        component = payload.get("component")
+        name = payload.get("name")
+        if not isinstance(component, str) or not isinstance(name, str):
+            return
+        if "recovered_code" in payload:
+            code = payload.get("recovered_code")
+            if isinstance(code, str):
+                self._revert_recovery_closed((component, name, code), now)
+            return
+        raw_code = payload.get("degraded_code")
+        self._revert_last_fired(
+            (component, name, raw_code if isinstance(raw_code, str) else ""), now
+        )
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
         """Reset the rolling window and close paged episodes on HEALTHY.
@@ -256,6 +363,20 @@ class CriticalSystemErrorRule(AlertRule):
         for state_key in self._last_fired:
             if state_key[:2] == instance and not self._episode_closed(state_key):
                 self._episode_closed_at[state_key] = now
+
+    def _record_warning(
+        self,
+        instance: InstanceKey,
+        status: HealthStatusEnum,
+        now: datetime,
+    ) -> list[tuple[datetime, str]]:
+        """Clear healthy streak and append one warning observation to the rolling window."""
+        self._healthy_streak.pop(instance, None)
+        window = self._rolling_window.setdefault(instance, [])
+        cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
+        window[:] = [(t, s) for t, s in window if t >= cutoff]
+        window.append((now, status))
+        return window
 
     def _episode_since(self, state_key: EpisodeKey, now: datetime) -> datetime:
         """Return the lower bound for the per-user episode dedup lookup.
@@ -367,6 +488,10 @@ class CriticalSystemErrorRule(AlertRule):
         if code not in RECOVERY_REPORTED_CODES or state_key in self._settled:
             return []
         if not self._episode_closed(state_key):
+            self._pending_recovery_closed[state_key] = (
+                now,
+                self._episode_closed_at.get(state_key),
+            )
             self._episode_closed_at[state_key] = now
         since = now - timedelta(seconds=_RECOVERY_LOOKBACK_SECONDS)
         reason = data.meta.get(RECOVERED_REASON_META_KEY)
@@ -481,17 +606,31 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         if not isinstance(data, HeartbeatData):
             return []
+        instance = (component, name)
+        snapshot = self._snapshot(instance)
+        try:
+            return await self._evaluate_parsed(topic, instance, data, repo, now)
+        except BaseException:
+            self._restore(instance, snapshot)
+            raise
+
+    async def _evaluate_parsed(
+        self,
+        topic: str,
+        instance: InstanceKey,
+        data: HeartbeatData,
+        repo: Repository,
+        now: datetime,
+    ) -> list[AlertEventInsertRow]:
+        """Evaluate one parsed heartbeat frame while caller rolls back state on errors."""
+        component, name = instance
         if data.status == HealthStatusEnum.HEALTHY:
-            self._record_healthy((component, name), now)
+            self._record_healthy(instance, now)
             return await self._recovery_rows(topic, data, repo, now)
         code = _reported_code(data.meta, DEGRADED_CODE_META_KEY)
         state_key = (component, name, code)
         self._settled.discard(state_key)
-        self._healthy_streak.pop((component, name), None)
-        window = self._rolling_window.setdefault((component, name), [])
-        cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
-        window[:] = [(t, s) for t, s in window if t >= cutoff]
-        window.append((now, data.status))
+        window = self._record_warning(instance, data.status, now)
         if len(window) < _CONSECUTIVE_WARNING_THRESHOLD:
             return []
         recent = window[-_CONSECUTIVE_WARNING_THRESHOLD:]
@@ -555,5 +694,6 @@ class CriticalSystemErrorRule(AlertRule):
                 )
             )
         if rows:
+            self._pending_last_fired[state_key] = (now, self._last_fired.get(state_key))
             self._last_fired[state_key] = now
         return rows
