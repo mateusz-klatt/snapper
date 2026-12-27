@@ -5184,7 +5184,7 @@ workflow is documented in
 | Route | Description |
 | ----- | ----------- |
 | `GET /api/live-halt/status` | Latch state, episode, and the latest cancel of every working live order (`stop:live_trading`) |
-| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for all working live orders (`stop:live_trading`, CSRF) |
+| `POST /api/live-halt/stop` | Commit the stop with a `reason`, then request cancels for the working live orders that aren't [proven to only reduce a position](operations.md#orders-the-stop-keeps) (`stop:live_trading`, CSRF) |
 | `POST /api/live-halt/reset` | Release the stop with a `reason` and the reviewed `episode_id` (`reset:live_halt`, CSRF; 409 when the episode differs, no stop is set, `live_trading_mode` is not `halted`, or stop targets remain unresolved) |
 
 For unresolved orders, reset returns HTTP 409 with `live_halt_unresolved_orders`.
