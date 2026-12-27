@@ -24,6 +24,7 @@ from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.order_resolution_dispatch import require_dispatch_guard
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import GuardRepository
@@ -3214,3 +3215,114 @@ class TestOutboxFairScanCursor:
             assert published[:3] == ["cid-btc-cancel-tail", "cid-eth-1", "cid-btc-head"]
         finally:
             await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_outbox_single_db_outage_retries_and_dispatches_once() -> None:
+    """One timed-out poll read keeps the dispatcher running and dispatches the next command once.
+
+    Given: The first undispatched-command poll raises a bare TimeoutError.
+    When: A command becomes readable on the next poll.
+    Then: A warning and recovery info are logged, and the command is published exactly once.
+    """
+    cmd = _make_cmd_row("cmd-after-blip")
+    repo = AsyncMock()
+    repo.get_undispatched_commands = AsyncMock(
+        side_effect=chain([TimeoutError(), [cmd]], repeat([]))
+    )
+    repo.bulk_dispatch_trade_commands = AsyncMock(return_value=1)
+    publish_fn = AsyncMock()
+    records: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda msg: records.append((msg.record["level"].name, msg.record["message"]))
+    )
+    try:
+        dispatcher = OutboxDispatcher(repository=repo, publish_fn=publish_fn, poll_interval=0.01)
+        await dispatcher._dispatch_batch()
+        assert dispatcher._outage_started_at is not None
+        assert dispatcher._next_wait_timeout() > dispatcher._poll_interval
+        assert any(level == "WARNING" and "TimeoutError" in message for level, message in records)
+
+        await dispatcher._dispatch_batch()
+        assert dispatcher._outage_started_at is None
+        assert dispatcher._next_wait_timeout() == dispatcher._poll_interval
+        publish_fn.assert_awaited_once_with(cmd)
+        repo.bulk_dispatch_trade_commands.assert_awaited_once()
+        assert any(
+            level == "INFO" and "reached the database again" in message
+            for level, message in records
+        )
+    finally:
+        logger.remove(sink_id)
+
+
+@pytest.mark.asyncio
+async def test_outbox_outage_throttles_warnings_and_exits_after_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Continuous DB outages throttle warnings and raise DatabaseUnavailableError at the limit.
+
+    Given: Every undispatched-command poll raises a bare TimeoutError.
+    When: Elapsed outage time crosses the repeat-log interval and then the 30-second limit.
+    Then: Warnings are throttled between intervals, and the named outage escapes at the limit.
+    """
+    now = 100.0
+    monkeypatch.setattr(outbox_module.time, "monotonic", lambda: now)
+    repo = AsyncMock()
+    repo.get_undispatched_commands = AsyncMock(side_effect=TimeoutError())
+    records: list[tuple[str, str]] = []
+    sink_id = logger.add(
+        lambda msg: records.append((msg.record["level"].name, msg.record["message"]))
+    )
+    try:
+        dispatcher = OutboxDispatcher(repository=repo, publish_fn=AsyncMock(), poll_interval=0.01)
+        await dispatcher._dispatch_batch()
+        now = 101.0
+        await dispatcher._dispatch_batch()
+        now = 105.0
+        await dispatcher._dispatch_batch()
+        warnings = [message for level, message in records if level == "WARNING"]
+        assert len(warnings) == 2
+
+        now = 130.0
+        with pytest.raises(DatabaseUnavailableError, match="TimeoutError") as raised:
+            await dispatcher._dispatch_batch()
+        assert isinstance(raised.value.__cause__, TimeoutError)
+        assert any(level == "ERROR" and "30.0s" in message for level, message in records)
+    finally:
+        logger.remove(sink_id)
+
+
+@pytest.mark.asyncio
+async def test_outbox_non_outage_fetch_error_propagates_immediately() -> None:
+    """Non-outage fetch failures bypass outage backoff and stop the dispatcher immediately.
+
+    Given: get_undispatched_commands raises a RuntimeError unrelated to database connectivity.
+    When: One batch poll executes.
+    Then: The original error escapes immediately without entering outage state.
+    """
+    boom = RuntimeError("corrupt query")
+    repo = AsyncMock()
+    repo.get_undispatched_commands = AsyncMock(side_effect=boom)
+    dispatcher = OutboxDispatcher(repository=repo, publish_fn=AsyncMock(), poll_interval=0.01)
+    with pytest.raises(RuntimeError) as raised:
+        await dispatcher._dispatch_batch()
+    assert raised.value is boom
+    assert dispatcher._outage_started_at is None
+
+
+@pytest.mark.asyncio
+async def test_outbox_outage_clears_on_empty_batch() -> None:
+    """An empty successful poll clears outage tracking after a transient failure.
+
+    Given: One timed-out poll followed by an empty queue result.
+    When: Two batch polls run back to back.
+    Then: Outage state clears even though no command was dispatched.
+    """
+    repo = AsyncMock()
+    repo.get_undispatched_commands = AsyncMock(side_effect=[TimeoutError(), []])
+    dispatcher = OutboxDispatcher(repository=repo, publish_fn=AsyncMock(), poll_interval=0.01)
+    await dispatcher._dispatch_batch()
+    assert dispatcher._outage_started_at is not None
+    await dispatcher._dispatch_batch()
+    assert dispatcher._outage_started_at is None

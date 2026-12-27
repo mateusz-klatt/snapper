@@ -153,6 +153,8 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_legacy_wallet_short
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.database_outage import DatabaseUnavailableError
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_resolution_store import GuardKey
 from snapper.data.order_resolution_store import OrderResolutionStore
@@ -694,7 +696,8 @@ class TraderCoordinator(RegisterableProcess):
         self._setup_signal_subscriber()
         self._setup_trade_services()
         self.order_resolution = self._build_order_resolution()
-        await self._recover_engine_state_with_retry()
+        with database_outage_boundary():
+            await self._recover_engine_state_with_retry()
         await self._recover_paired_execution_leg_fills()
         await self._recover_paired_execution_guard_state()
         await self._run_trading_loop()
@@ -945,8 +948,8 @@ class TraderCoordinator(RegisterableProcess):
         startup so the process supervisor owns escalation.
 
         Raises:
-            RuntimeError: If all recovery attempts encounter transient
-                database failures.
+            DatabaseUnavailableError: If all recovery attempts encounter
+                transient database failures.
         """
         last_transient: OSError | DBAPIError | None = None
         for attempt in range(1, _RECOVERY_MAX_ATTEMPTS + 1):
@@ -966,7 +969,7 @@ class TraderCoordinator(RegisterableProcess):
                     _RECOVERY_MAX_ATTEMPTS,
                 )
         self._recovery_certification_failed = True
-        raise RuntimeError(
+        raise DatabaseUnavailableError(
             f"engine recovery exhausted {_RECOVERY_MAX_ATTEMPTS} transient attempts"
         ) from last_transient
 

@@ -40,6 +40,7 @@ from snapper.core.live_wallet_risk import LIVE_WALLET_MAX_EXPOSURE_EUR
 from snapper.core.live_wallet_risk import LIVE_WALLET_SETTLEMENT_DELAY_SECONDS
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.repository import get_repository
@@ -2149,3 +2150,36 @@ def test_settlement_delay_setting_is_bounded(raw: str, valid: bool) -> None:
         return
     with pytest.raises(LiveRiskSettingError, match="from 30 to 3600"):
         parse_live_risk_setting(LIVE_WALLET_SETTLEMENT_DELAY_SECONDS, raw)
+
+
+@pytest.mark.asyncio
+async def test_initialize_names_database_outage_without_wrapping_zmq() -> None:
+    """SettingsService.initialize names database outages while keeping ZMQ errors unchanged.
+
+    Given: A settings service whose DB readiness times out with a ConnectionRefusedError cause.
+    When: initialize() runs, and separately when _setup_zmq_publisher raises OSError.
+    Then: Only the database failure becomes DatabaseUnavailableError; ZMQ stays OSError.
+    """
+    service = SettingsService(
+        db_url="sqlite+aiosqlite:///:memory:",
+        zmq_broker_xsub="tcp://127.0.0.1:7500",
+    )
+    outage = RuntimeError("database not ready after 120.0s")
+    outage.__cause__ = ConnectionRefusedError("refused")
+    mock_repo = MagicMock()
+    mock_repo.wait_until_ready = AsyncMock(side_effect=outage)
+    with (
+        patch("snapper.application.services.settings.get_repository", return_value=mock_repo),
+        pytest.raises(DatabaseUnavailableError, match="RuntimeError"),
+    ):
+        await service.initialize()
+
+    mock_repo.wait_until_ready = AsyncMock()
+    with (
+        patch("snapper.application.services.settings.get_repository", return_value=mock_repo),
+        patch.object(service, "_load_all_settings", AsyncMock()),
+        patch.object(service, "_setup_zmq_publisher", side_effect=OSError("zmq down")),
+        pytest.raises(OSError, match="zmq down") as raised,
+    ):
+        await service.initialize()
+    assert not isinstance(raised.value, DatabaseUnavailableError)

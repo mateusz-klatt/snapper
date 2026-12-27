@@ -52,6 +52,7 @@ from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_order_risk import require_live_trading_mode
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.core.process_config import PROCESS_CONFIG_PREFIX
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.financial_account_owner_policy_writer import FinancialOwnerPolicyChange
 from snapper.data.financial_account_owner_policy_writer import write_financial_owner_policy
 from snapper.data.models import Setting
@@ -219,8 +220,9 @@ class SettingsService:
         async with self._lifecycle_lock:
             if self._loaded:
                 return
-            await get_repository(self.db_url).wait_until_ready()
-            await self._load_all_settings()
+            with database_outage_boundary():
+                await get_repository(self.db_url).wait_until_ready()
+                await self._load_all_settings()
             self._setup_zmq_publisher()
             self._loaded = True
 

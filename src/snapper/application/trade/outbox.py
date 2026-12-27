@@ -27,6 +27,8 @@ from snapper.application.trade.cancel_target import CancelTargetUnresolvedError
 from snapper.core.command_material import TradeCommandMaterialChangedError
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.database_outage import DatabaseUnavailableError
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.order_resolution_dispatch import DispatchAlreadyDeliveredError
 from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
 from snapper.data.order_resolution_dispatch import DispatchRejectedError
@@ -72,6 +74,15 @@ _RETRY_STALE_PRUNE_S: Final[float] = 300.0
 
 _SHARD_SKIP_CAP_MULTIPLIER: Final[int] = 10
 """Multiplier on ``max_scan_rows`` capping non-stale shard-deferred skips."""
+
+_OUTBOX_OUTAGE_MAX_S: Final[float] = 30.0
+"""Seconds a continuous database outage is retried before exiting for a DB-aware restart."""
+
+_OUTBOX_OUTAGE_RETRY_S: Final[float] = 1.0
+"""Maximum wait between polls while the database is unreachable."""
+
+_OUTBOX_OUTAGE_LOG_INTERVAL_S: Final[float] = 5.0
+"""Seconds between repeated outage WARNING logs while waiting for the database."""
 
 
 class _ExpiryOutcome(Enum):
@@ -357,6 +368,8 @@ class OutboxDispatcher:
         self._tick_blocked_shards: _ShardOrders = {}
         self._scan_sweep: _ScanSweep | None = None
         self._refusal_fn: RefusalFn | None = None
+        self._outage_started_at: float | None = None
+        self._outage_last_logged_at: float = 0.0
 
     def explain_refusals_with(self, refusal_fn: RefusalFn) -> None:
         """Name the cause of a refusal in the stored error of a command.
@@ -384,6 +397,60 @@ class OutboxDispatcher:
         """
         self._wake.set()
 
+    def _next_wait_timeout(self) -> float:
+        """Return the wait interval before the next poll attempt.
+
+        Returns:
+            ``poll_interval`` normally, or a bounded outage pause while waiting for the database.
+        """
+        if self._outage_started_at is None:
+            return self._poll_interval
+        outage_delay = min(_OUTBOX_OUTAGE_RETRY_S, _OUTBOX_OUTAGE_MAX_S / 4.0)
+        return max(self._poll_interval, outage_delay)
+
+    def _handle_database_outage(self, error: DatabaseUnavailableError) -> None:
+        """Wait out a short database outage and exit with the named error once expired.
+
+        Args:
+            error: Named outage raised while polling the database.
+
+        Raises:
+            DatabaseUnavailableError: Once the continuous outage reaches ``_OUTBOX_OUTAGE_MAX_S``.
+        """
+        now_mono = time.monotonic()
+        if self._outage_started_at is None:
+            self._outage_started_at = now_mono
+            elapsed = 0.0
+            should_warn = True
+        else:
+            elapsed = now_mono - self._outage_started_at
+            should_warn = (now_mono - self._outage_last_logged_at) >= _OUTBOX_OUTAGE_LOG_INTERVAL_S
+        if elapsed >= _OUTBOX_OUTAGE_MAX_S:
+            logger.error(
+                "OutboxDispatcher: database outage lasted {:.1f}s (limit {:.1f}s); "
+                "stopping for database-aware restart: {}",
+                elapsed,
+                _OUTBOX_OUTAGE_MAX_S,
+                error,
+            )
+            raise error
+        if should_warn:
+            self._outage_last_logged_at = now_mono
+            logger.warning(
+                "OutboxDispatcher: waiting for database ({:.1f}s/{:.1f}s): {}",
+                elapsed,
+                _OUTBOX_OUTAGE_MAX_S,
+                error,
+            )
+
+    def _clear_database_outage(self) -> None:
+        """Log recovery and reset outage tracking after a successful poll read."""
+        if self._outage_started_at is None:
+            return
+        elapsed = time.monotonic() - self._outage_started_at
+        self._outage_started_at = None
+        logger.info("OutboxDispatcher: reached the database again after {:.1f}s", elapsed)
+
     async def run(self) -> None:
         """Run the outbox dispatch loop.
 
@@ -395,7 +462,7 @@ class OutboxDispatcher:
         try:
             while True:
                 with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), timeout=self._poll_interval)
+                    await asyncio.wait_for(self._wake.wait(), timeout=self._next_wait_timeout())
                 self._wake.clear()
 
                 if not self._running:
@@ -1281,7 +1348,13 @@ class OutboxDispatcher:
         do not block the shard.
         """
         now = datetime.now(UTC)
-        batch = await self._fetch_owned_batch(now)
+        try:
+            with database_outage_boundary():
+                batch = await self._fetch_owned_batch(now)
+        except DatabaseUnavailableError as exc:
+            self._handle_database_outage(exc)
+            return
+        self._clear_database_outage()
         if not batch.dispatch and not batch.expire_only:
             return
         self._tick_blocked_shards.clear()
