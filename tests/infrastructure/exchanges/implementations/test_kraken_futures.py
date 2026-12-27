@@ -3890,6 +3890,68 @@ class TestOrderMethods:
             assert venue_error not in str(cancel_exc.value)
 
     @pytest.mark.asyncio
+    async def test_rejected_after_execution_contradicts_zero_fill_and_fails_closed(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Reject REJECTED_AFTER_EXECUTION with filled=0.0 across lookup and cancel read-back.
+
+        Given: A raw get_orders_status entry carrying status=REJECTED,
+            error=REJECTED_AFTER_EXECUTION, quantity=2.0, and filled=0.0.
+        When: get_order, find_order_by_client_id, and cancel_order read-back inspect the reply.
+        Then: All three fail closed with neutral error messages instead of settling as zero-fill
+            EXPIRED.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "result": "success",
+                "orders": [
+                    {
+                        "status": "REJECTED",
+                        "error": "REJECTED_AFTER_EXECUTION",
+                        "order": {
+                            "orderId": "ord-after-exec-0",
+                            "cliOrdId": "cid-after-exec-0",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 2.0,
+                            "filled": 0.0,
+                        },
+                    }
+                ],
+            }
+        )
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"result": "success", "cancelStatus": {"status": "filled"}}
+        )
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures."
+            "kraken_futures_ws_to_native",
+            side_effect=lambda raw: symbol_map[raw],
+        ):
+            with pytest.raises(RuntimeError, match="lacks proven fill quantity") as get_exc:
+                await auth_client.get_order(
+                    "ord-after-exec-0",
+                    symbol="BTC-USD-PERP",
+                    expected_amount=2.0,
+                )
+            with pytest.raises(RuntimeError, match="lacks proven fill quantity"):
+                await auth_client.find_order_by_client_id(
+                    "cid-after-exec-0",
+                    symbol="BTC-USD-PERP",
+                )
+            with pytest.raises(AmbiguousOrderCancelError) as cancel_exc:
+                await auth_client.cancel_order(
+                    "ord-after-exec-0",
+                    symbol="BTC-USD-PERP",
+                    expected_amount=2.0,
+                )
+        assert "REJECTED_AFTER_EXECUTION" not in str(get_exc.value)
+        assert "REJECTED_AFTER_EXECUTION" not in str(cancel_exc.value)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "status_only_value",
         ["TRIGGER_PLACED", "REJECTED", "TRIGGER_ACTIVATION_FAILURE"],

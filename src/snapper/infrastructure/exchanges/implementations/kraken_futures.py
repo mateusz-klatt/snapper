@@ -767,6 +767,12 @@ def _validate_cancel_envelope(
     return raw_status, status_str, status_reason
 
 
+def _status_entry_requires_positive_fill(entry: dict[str, Any]) -> bool:
+    """Report whether an order-status entry carries Kraken's post-execution rejection code."""
+    raw_error = entry.get("error")
+    return isinstance(raw_error, str) and raw_error.strip().upper() == "REJECTED_AFTER_EXECUTION"
+
+
 def _resolve_status_entry_status(
     entry: dict[str, Any],
     inner: dict[str, Any] | None = None,
@@ -3011,7 +3017,10 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             expected_amount=expected_amount,
             resolved_status=resolved_status,
         )
-        if resolved_status == ExchangeOrderStatusEnum.EXPIRED and not snapshot.filled_reported:
+        if resolved_status == ExchangeOrderStatusEnum.EXPIRED and (
+            not snapshot.filled_reported
+            or (_status_entry_requires_positive_fill(entry) and snapshot.filled <= 0.0)
+        ):
             raise RuntimeError(
                 "Kraken Futures terminal order-status entry lacks proven fill quantity"
             )
