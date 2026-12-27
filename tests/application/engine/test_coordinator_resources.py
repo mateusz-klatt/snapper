@@ -1,10 +1,12 @@
 """Coordinator lifetime contracts with inert sockets and normally constructed owners."""
 
 import asyncio
+import gc
 from collections.abc import Coroutine
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from weakref import ref
 
 import pytest
 import zmq
@@ -1229,24 +1231,39 @@ async def test_external_stop_during_entry_after_handled_cancellation_skips_setup
 async def test_watchdog_timeout_reports_pending_stack_without_cancelling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Include live coroutine stack details when the bounded watchdog expires.
+    """Include nested await chains and cleanup-task diagnostics when the watchdog expires.
 
-    Given: A gated coroutine task that stays suspended past a shortened test watchdog,
-    When: outcome observes the task until watchdog expiry,
-    Then: An AssertionError reports the task state and suspended frame without cancelling it.
+    Given: A stalled owner task, nested cleanup task, and worker suspended past a shortened watchdog,
+    When: outcome observes the owner task until watchdog expiry,
+    Then: An AssertionError reports outer and inner frames for owner and cleanup without cancelling.
     """
     gate = asyncio.Event()
 
-    async def stalled_coroutine() -> None:
-        """Remain pending on a controlled gate until the test releases it."""
+    async def inner_await() -> None:
+        """Suspend inside a nested coroutine frame until released."""
         await gate.wait()
 
+    async def outer_supervisor() -> None:
+        """Await the inner coroutine so the stack has multiple coroutine frames."""
+        await inner_await()
+
+    async def cleanup_inner() -> BaseException | None:
+        """Suspend inside a nested cleanup frame until released."""
+        await gate.wait()
+        return None
+
+    async def cleanup_outer() -> BaseException | None:
+        """Await the inner cleanup coroutine."""
+        return await cleanup_inner()
+
     monkeypatch.setattr(coordinator_watchdog, "WATCHDOG_TIMEOUT_S", 0.01)
-    task = asyncio.create_task(stalled_coroutine(), name="stalled-watchdog-probe")
-    worker = asyncio.create_task(stalled_coroutine(), name="stalled-worker-probe")
+    task = asyncio.create_task(outer_supervisor(), name="stalled-watchdog-probe")
+    cleanup_task = asyncio.create_task(cleanup_outer(), name="stalled-cleanup-probe")
+    worker = asyncio.create_task(inner_await(), name="stalled-worker-probe")
     lifetime = trader_module.CoordinatorLifetime()
     lifetime.started = True
     lifetime.joining_workers = True
+    lifetime.cleanup_task = cleanup_task
     lifetime.workers = [worker]
     coordinator_watchdog.register_task_lifetime(task, lifetime)
     try:
@@ -1254,16 +1271,44 @@ async def test_watchdog_timeout_reports_pending_stack_without_cancelling(
         with pytest.raises(AssertionError, match="stalled-watchdog-probe") as exc_info:
             await outcome(task)
         message = str(exc_info.value)
-        assert "stalled_coroutine" in message
-        assert "done=False" in message
-        assert "joining_workers=True" in message
-        assert "cleanup_task=none" in message
+        assert "outer_supervisor" in message
+        assert "inner_await" in message
+        assert "cleanup_outer" in message
+        assert "cleanup_inner" in message
+        assert "stalled-cleanup-probe" in message
         assert "stalled-worker-probe" in message
+        assert "joining_workers=True" in message
         assert not task.done()
         assert not task.cancelled()
     finally:
         gate.set()
-        await asyncio.gather(task, worker)
+        await asyncio.gather(task, cleanup_task, worker)
     done_summary = coordinator_watchdog.format_pending_task(cast(asyncio.Task[object], task))
     assert "done=True" in done_summary
     assert "<no active stack frames>" in done_summary
+
+
+async def test_registered_lifetime_breaks_owner_reference_cycle() -> None:
+    """Drop task and lifetime references once callers release them even when owner points back.
+
+    Given: A registered task whose CoordinatorLifetime points back via lifetime.owner,
+    When: Strong references to the task and lifetime are removed and garbage collection runs,
+    Then: Both objects are collected without being retained by the watchdog registry.
+    """
+
+    async def noop_task() -> None:
+        """Complete immediately so no pending coroutine remains."""
+
+    task = asyncio.create_task(noop_task(), name="weak-registry-probe")
+    await task
+    lifetime = trader_module.CoordinatorLifetime()
+    lifetime.owner = task
+    coordinator_watchdog.register_task_lifetime(task, lifetime)
+    task_ref = ref(task)
+    lifetime_ref = ref(lifetime)
+    del task
+    del lifetime
+    await rendezvous()
+    gc.collect()
+    assert task_ref() is None
+    assert lifetime_ref() is None
