@@ -30,6 +30,7 @@ from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -600,16 +601,41 @@ async def test_reconciles_unclaimed_cancel_filled_without_claiming_cancelled(
     assert protection.cancelled_protective_orders == ()
 
 
-async def test_reconciles_modified_kept_order_from_terminal_command_when_get_order_fails(
+def _terminal_event(
+    exchange_order_id: str,
+    status: str | None,
+    cum_fill_size: float | None,
+    received_at: datetime,
+) -> VenueEvent:
+    """Build one live ``order_terminal`` venue event row for reconciliation tests."""
+    return VenueEvent(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        exchange_order_id=exchange_order_id,
+        client_order_id=exchange_order_id,
+        status=status,
+        cum_fill_size=cum_fill_size,
+        received_at=received_at,
+        timestamp=received_at,
+        session_id=str(uuid7()),
+        sequence_id=1,
+    )
+
+
+async def test_reconciles_modified_kept_order_from_confirmed_terminal_event_when_get_order_fails(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """Confirm a swept modified kept order even when the venue drops ended orders.
+    """Confirm a swept modified kept order from a proven terminal event when lookup fails.
 
-    Given: A kept stop-loss order whose modified venue cancel timed out, after which
-        the sweeper confirmed the local command ``cancelled`` with a post-target
-        ``terminal_at``.
+    Given: A kept stop-loss order whose modified venue cancel timed out, followed
+        by a durable ``order_terminal`` event carrying ``status="canceled"`` and
+        a proven ``cum_fill_size=0.0`` recorded after the open observation.
     When: The order disappears from open orders and ``get_order`` raises an error.
-    Then: The guard settles the audit row from the uniquely matched command and
+    Then: The guard settles the audit row from the confirmed terminal event and
         does not query the venue again on the next tick.
     """
     await seed_position(halt_repo, 1.0)
@@ -633,10 +659,18 @@ async def test_reconciles_modified_kept_order_from_terminal_command_when_get_ord
     async with halt_repo.session() as session:
         decisions = await latest_order_decisions(session, state.episode_id)
         assert decisions[kept_stop.public_id].decision == "cancel"
+        session.add(
+            _terminal_event(
+                "venue-sl-mod",
+                "canceled",
+                0.0,
+                datetime.now(UTC) + timedelta(seconds=1),
+            )
+        )
         await session.execute(
             update(TradeCommand)
             .where(TradeCommand.public_id == kept_stop.public_id)
-            .values(status="cancelled", terminal_at=datetime.now(UTC) + timedelta(seconds=1))
+            .values(status="cancelled")
         )
         await session.commit()
     client.get_orders.return_value = []
@@ -660,18 +694,22 @@ async def test_reconcile_fails_closed_on_active_mismatched_or_unproven_orders(
 ) -> None:
     """Keep unresolved orders blocked whenever terminal proof is missing or contradicted.
 
-    Given: Missing venue orders whose lookup fails with no command, returns a
-        mismatched order id, or reports ``open`` despite a cancelled local command.
+    Given: Missing venue orders whose lookup fails with no terminal event, returns
+        a mismatched order id, or reports ``open`` despite a confirmed terminal event.
     When: The guard reconciles unresolved venue cancels.
     Then: Every unproven or venue-open order stays unresolved.
     """
     state = (await stop(halt_repo)).state
     assert state.episode_id and state.latched_at
-    still_open_cmd = halt_order("still-open")
-    still_open_cmd.exchange_order_id = "venue-still-open"
-    still_open_cmd.status = "cancelled"
-    still_open_cmd.terminal_at = datetime.now(UTC) + timedelta(minutes=1)
-    await add_rows(halt_repo, still_open_cmd)
+    await add_rows(
+        halt_repo,
+        _terminal_event(
+            "venue-still-open",
+            "canceled",
+            0.0,
+            datetime.now(UTC) + timedelta(minutes=1),
+        ),
+    )
     guard, client = _venue(halt_repo)
     client.get_orders.return_value = [
         replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id="venue-unproven"),
@@ -700,34 +738,35 @@ async def test_reconcile_fails_closed_on_active_mismatched_or_unproven_orders(
     }
 
 
-async def test_reconcile_rejects_failed_or_stale_local_commands(
+async def test_reconcile_rejects_provisional_unmapped_or_stale_terminal_events(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """Refuse to resolve from failed commands or terminal timestamps predating observation.
+    """Refuse provisional quantity-less, unmapped, invalid, or stale terminal events.
 
-    Given: Three disappeared venue orders backed by a ``failed`` command, a
-        ``cancelled`` command with ``terminal_at`` before the venue target, and a
-        ``cancelled`` command with ``terminal_at`` unset.
+    Given: Four disappeared venue orders whose local ``order_terminal`` events have
+        ``cum_fill_size=None`` (inferred Futures end), an unmapped terminal status,
+        a negative fill quantity, or a ``received_at`` predating the open observation.
     When: ``get_order`` is unavailable during reconciliation.
-    Then: All three remain unresolved.
+    Then: All four remain unresolved.
     """
     state = (await stop(halt_repo)).state
     assert state.episode_id and state.latched_at
-    failed_cmd = halt_order("cmd-failed", status="failed")
-    failed_cmd.exchange_order_id = "venue-cmd-failed"
-    failed_cmd.terminal_at = datetime.now(UTC) + timedelta(minutes=1)
-    stale_cmd = halt_order("cmd-stale", status="cancelled")
-    stale_cmd.exchange_order_id = "venue-cmd-stale"
-    stale_cmd.terminal_at = datetime.now(UTC) - timedelta(minutes=1)
-    no_time_cmd = halt_order("cmd-notime", status="cancelled")
-    no_time_cmd.exchange_order_id = "venue-cmd-notime"
-    no_time_cmd.terminal_at = None
-    await add_rows(halt_repo, failed_cmd, stale_cmd, no_time_cmd)
+    future = datetime.now(UTC) + timedelta(minutes=1)
+    past = datetime.now(UTC) - timedelta(minutes=1)
+    await add_rows(
+        halt_repo,
+        _terminal_event("venue-inferred", "canceled", None, future),
+        _terminal_event("venue-unmapped", "mystery_state", 0.0, future),
+        _terminal_event("venue-negative", "canceled", -1.0, future),
+        _terminal_event("venue-stale", "canceled", 0.0, past),
+    )
     guard, client = _venue(halt_repo)
+    guard = replace(guard, max_reconcile_lookups=4)
     client.get_orders.return_value = [
-        replace(_snapshot("cmd-failed", ExchangeOrderStatusEnum.OPEN), id="venue-cmd-failed"),
-        replace(_snapshot("cmd-stale", ExchangeOrderStatusEnum.OPEN), id="venue-cmd-stale"),
-        replace(_snapshot("cmd-notime", ExchangeOrderStatusEnum.OPEN), id="venue-cmd-notime"),
+        replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id="venue-inferred"),
+        replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id="venue-unmapped"),
+        replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id="venue-negative"),
+        replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id="venue-stale"),
     ]
     client.cancel_order.side_effect = TimeoutError("venue timeout")
     await guard.enforce()
@@ -737,10 +776,123 @@ async def test_reconcile_rejects_failed_or_stale_local_commands(
     async with halt_repo.session() as session:
         unresolved = set(await unresolved_halt_orders(session, state.episode_id, state.latched_at))
     assert unresolved == {
-        f"{HALT_WALLET}:kraken:venue-cmd-failed",
-        f"{HALT_WALLET}:kraken:venue-cmd-stale",
-        f"{HALT_WALLET}:kraken:venue-cmd-notime",
+        f"{HALT_WALLET}:kraken:venue-inferred",
+        f"{HALT_WALLET}:kraken:venue-unmapped",
+        f"{HALT_WALLET}:kraken:venue-negative",
+        f"{HALT_WALLET}:kraken:venue-stale",
     }
+
+
+async def test_reconcile_bounds_slow_prefix_and_rotates_to_later_orders(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Cap per-cycle lookups and rotate fairly so a slow prefix cannot starve later orders.
+
+    Given: Five disappeared venue orders where the first two hang past the per-lookup
+        timeout and the remaining three return ``canceled`` immediately.
+    When: Fresh guard instances run consecutive cycles with ``max_reconcile_lookups=2``
+        and a short lookup timeout.
+    Then: Cycle one bounds work to the first two slow orders, and subsequent cycles
+        rotate past them to settle all three later orders cleanly.
+    """
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    order_ids = [f"venue-o{index}" for index in range(1, 6)]
+    guard, client = _venue(halt_repo)
+    client.get_orders.return_value = [
+        replace(_snapshot(None, ExchangeOrderStatusEnum.OPEN), id=oid) for oid in order_ids
+    ]
+    client.cancel_order.side_effect = TimeoutError("timeout")
+    await guard.enforce()
+
+    looked_up: list[str] = []
+
+    async def slow_prefix_lookup(order_id: str, _symbol: str) -> ExchangeOrderSnapshot:
+        looked_up.append(order_id)
+        if order_id in {"venue-o1", "venue-o2"}:
+            await asyncio.sleep(5)
+        return replace(_snapshot(None, ExchangeOrderStatusEnum.CANCELED), id=order_id)
+
+    client.get_orders.return_value = []
+    client.get_order = AsyncMock(side_effect=slow_prefix_lookup)
+    for _ in range(3):
+        cycle_guard = LiveHaltVenueGuard(
+            halt_repo,
+            client,
+            "kraken",
+            HALT_WALLET,
+            SequenceTracker(),
+            max_reconcile_lookups=2,
+            reconcile_lookup_timeout_seconds=0.02,
+        )
+        await cycle_guard.enforce()
+
+    assert looked_up[:4] == ["venue-o1", "venue-o2", "venue-o3", "venue-o4"]
+    assert "venue-o5" in looked_up
+    async with halt_repo.session() as session:
+        unresolved = set(await unresolved_halt_orders(session, state.episode_id, state.latched_at))
+    assert unresolved == {
+        f"{HALT_WALLET}:kraken:venue-o1",
+        f"{HALT_WALLET}:kraken:venue-o2",
+    }
+
+
+async def test_reconcile_skips_write_when_newer_open_observation_arrives_in_flight(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Refuse to commit a terminal witness when a newer open target arrived in flight.
+
+    Given: An unresolved venue order whose ``get_order`` lookup is in progress.
+    When: A newer ``live-halt-venue-target`` observation for the same order commits
+        before ``get_order`` returns ``canceled``.
+    Then: The write-lock check sees the newer open observation and leaves the order
+        unresolved without writing a stale terminal cancel row.
+    """
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    guard, client = _venue(halt_repo, "reopened")
+    client.cancel_order.side_effect = TimeoutError("timeout")
+    await guard.enforce()
+
+    async def observe_open_again(_order_id: str, _symbol: str) -> ExchangeOrderSnapshot:
+        async with halt_repo.session() as session:
+            audit_live_halt(
+                session,
+                "live-halt-venue-target",
+                {
+                    "episode_id": state.episode_id,
+                    "exchange": "kraken",
+                    "instrument": HALT_MARKET,
+                    "exchange_order_id": "venue-reopened",
+                    "client_order_id": "reopened",
+                    "wallet_public_id": HALT_WALLET,
+                    "order_type": "limit",
+                    "reduce_only": False,
+                    "venue_status": None,
+                },
+                HaltWrite(
+                    SYSTEM_ACTOR, datetime.now(UTC) + timedelta(seconds=1), SequenceTracker()
+                ),
+            )
+            await session.commit()
+        return replace(_snapshot("reopened", ExchangeOrderStatusEnum.CANCELED), id="venue-reopened")
+
+    client.get_orders.return_value = []
+    client.get_order = AsyncMock(side_effect=observe_open_again)
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == [
+            f"{HALT_WALLET}:kraken:venue-reopened"
+        ]
+        cancels = (
+            await session.scalars(
+                select(Control).where(
+                    Control.client_public_id == state.episode_id,
+                    Control.message_type == "live-halt-venue-cancel",
+                )
+            )
+        ).all()
+    assert len(cancels) == 1
 
 
 async def test_reconcile_skips_write_when_episode_resets_or_already_settled_in_flight(

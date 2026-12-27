@@ -10,6 +10,7 @@ long ago while the venue still lists its order as open did not work, so the
 guard records the failure and the sweep retries it.
 """
 
+import asyncio
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -40,13 +41,13 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import within_close_noise
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
-from snapper.data.live_halt_store import ORDER_COMMAND_TYPES
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import inventory_command
 from snapper.data.live_halt_store import latch_cancel_commands
 from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.models import Control
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
@@ -66,11 +67,36 @@ _SENT_CANCEL_STATUSES: Final[frozenset[str]] = frozenset(
     }
 )
 _MAX_ERROR_LENGTH: Final[int] = 512
-_COMMAND_TO_VENUE_STATUS: Final[dict[str, str]] = {
-    TradeCommandStatusEnum.CANCELLED.value: ExchangeOrderStatusEnum.CANCELED.value,
-    TradeCommandStatusEnum.FILLED.value: ExchangeOrderStatusEnum.FILLED.value,
-    TradeCommandStatusEnum.EXPIRED.value: ExchangeOrderStatusEnum.EXPIRED.value,
+RECONCILE_LOOKUPS_PER_CYCLE: Final[int] = 3
+"""Maximum missing unresolved venue orders checked per guard cycle."""
+
+RECONCILE_LOOKUP_TIMEOUT_SECONDS: Final[float] = 10.0
+"""Per-order bound on venue status lookup so slow targets cannot starve recovery."""
+
+_TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
+    "canceled": ExchangeOrderStatusEnum.CANCELED.value,
+    "cancelled": ExchangeOrderStatusEnum.CANCELED.value,
+    "filled": ExchangeOrderStatusEnum.FILLED.value,
+    "closed": ExchangeOrderStatusEnum.CLOSED.value,
+    "expired": ExchangeOrderStatusEnum.EXPIRED.value,
 }
+_RECONCILE_CURSORS: dict[tuple[str, str], str] = {}
+
+
+def _select_reconcile_batch(
+    key: tuple[str, str], missing: list[UnresolvedVenueCancel], limit: int
+) -> list[UnresolvedVenueCancel]:
+    """Rotate across missing unresolved targets so a slow prefix cannot starve later ones."""
+    if not missing:
+        _RECONCILE_CURSORS.pop(key, None)
+        return []
+    ordered = sorted(missing, key=lambda row: row.exchange_order_id)
+    last_id = _RECONCILE_CURSORS.get(key)
+    after = [row for row in ordered if last_id is None or row.exchange_order_id > last_id]
+    before = [row for row in ordered if last_id is not None and row.exchange_order_id <= last_id]
+    batch = [*after, *before][: max(limit, 1)]
+    _RECONCILE_CURSORS[key] = batch[-1].exchange_order_id
+    return batch
 
 
 async def fail_cancel_command(
@@ -116,6 +142,8 @@ class LiveHaltVenueGuard:
     exchange: OrderExchange
     wallet_public_id: str
     tracker: SequenceTracker
+    max_reconcile_lookups: int = RECONCILE_LOOKUPS_PER_CYCLE
+    reconcile_lookup_timeout_seconds: float = RECONCILE_LOOKUP_TIMEOUT_SECONDS
 
     async def enforce(self) -> None:
         """Compare the venue's open orders with the latch, if it is set."""
@@ -145,7 +173,10 @@ class LiveHaltVenueGuard:
                 exchange=self.exchange,
             )
         missing = [item for item in unresolved if item.exchange_order_id not in open_order_ids]
-        for item in missing:
+        batch = _select_reconcile_batch(
+            (self.wallet_public_id, str(self.exchange)), missing, self.max_reconcile_lookups
+        )
+        for item in batch:
             await self._reconcile_missing_cancel(episode_id, item)
 
     async def _reconcile_missing_cancel(self, episode_id: str, item: UnresolvedVenueCancel) -> None:
@@ -156,7 +187,7 @@ class LiveHaltVenueGuard:
         resolved_status = venue_status
         if resolved_status is None:
             async with self.repository.session() as session:
-                resolved_status = await self._command_terminal_status(session, item)
+                resolved_status = await self._confirmed_terminal_event_status(session, item)
         if resolved_status is None:
             return
         await self._record_reconciled_cancel(episode_id, item, resolved_status)
@@ -166,7 +197,8 @@ class LiveHaltVenueGuard:
     ) -> tuple[str | None, bool]:
         """Ask the venue for one missing target's status without trusting mismatched rows."""
         try:
-            snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
+            async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
+                snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
         except Exception as exc:
             logger.warning(
                 "[{}] Live halt could not confirm ended venue order {}: {}",
@@ -182,29 +214,38 @@ class LiveHaltVenueGuard:
             return status, False
         return None, True
 
-    async def _command_terminal_status(
+    async def _confirmed_terminal_event_status(
         self, session: AsyncSession, item: UnresolvedVenueCancel
     ) -> str | None:
-        """Confirm an ended order from its uniquely matched local command after target time."""
-        rows = (
+        """Confirm an ended order only from a post-observation proven ``order_terminal`` event."""
+        events = (
             await session.scalars(
-                select(TradeCommand).where(
-                    TradeCommand.mode == "live",
-                    TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
-                    TradeCommand.wallet_public_id == self.wallet_public_id,
-                    TradeCommand.exchange == self.exchange,
-                    TradeCommand.instrument == item.instrument,
-                    TradeCommand.exchange_order_id == item.exchange_order_id,
-                    where_current_revision(TradeCommand.known_to),
+                select(VenueEvent)
+                .where(
+                    VenueEvent.event_type == "order_terminal",
+                    VenueEvent.mode == "live",
+                    VenueEvent.wallet_public_id == self.wallet_public_id,
+                    VenueEvent.exchange == self.exchange,
+                    VenueEvent.instrument == item.instrument,
+                    VenueEvent.exchange_order_id == item.exchange_order_id,
+                    VenueEvent.received_at > item.observed_open_at,
+                    where_current_revision(VenueEvent.known_to),
                 )
+                .order_by(VenueEvent.id.desc())
             )
         ).all()
-        if len(rows) != 1:
-            return None
-        command = rows[0]
-        if command.terminal_at is None or command.terminal_at <= item.observed_open_at:
-            return None
-        return _COMMAND_TO_VENUE_STATUS.get(command.status)
+        for event in events:
+            if (
+                event.cum_fill_size is None
+                or not isfinite(event.cum_fill_size)
+                or event.cum_fill_size < 0
+            ):
+                continue
+            raw_status = (event.status or "").strip().lower()
+            mapped = _TERMINAL_EVENT_TO_VENUE_STATUS.get(raw_status)
+            if mapped is not None:
+                return mapped
+        return None
 
     async def _record_reconciled_cancel(
         self, episode_id: str, item: UnresolvedVenueCancel, venue_status: str
@@ -233,7 +274,15 @@ class LiveHaltVenueGuard:
                 wallet_public_id=self.wallet_public_id,
                 exchange=self.exchange,
             )
-            if all(row.exchange_order_id != item.exchange_order_id for row in still_unresolved):
+            matching = next(
+                (
+                    row
+                    for row in still_unresolved
+                    if row.exchange_order_id == item.exchange_order_id
+                ),
+                None,
+            )
+            if matching is None or matching.observed_open_at != item.observed_open_at:
                 return
             await self._record_target(session, "live-halt-venue-cancel", document)
         logger.info(
