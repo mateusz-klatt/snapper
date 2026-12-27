@@ -11,6 +11,7 @@ guard records the failure and the sweep retries it.
 """
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -18,6 +19,7 @@ from datetime import timedelta
 from decimal import Decimal
 from math import isfinite
 from typing import Final
+from typing import Literal
 
 from loguru import logger
 from sqlalchemy import select
@@ -39,6 +41,7 @@ from snapper.application.trade.live_halt_protection import UnresolvedVenueCancel
 from snapper.application.trade.live_halt_protection import unresolved_venue_cancels
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import within_close_noise
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
@@ -53,6 +56,8 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.symbols.functions import ccxt_to_native
+from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 UNKNOWN_CANCEL_AGE: Final[timedelta] = timedelta(seconds=90)
@@ -82,6 +87,79 @@ _TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
     "expired": ExchangeOrderStatusEnum.EXPIRED.value,
 }
 _RECONCILE_CURSORS: dict[tuple[str, str], str] = {}
+
+
+@dataclass(frozen=True, slots=True)
+class _VenueLookupOutcome:
+    """Outcome of one direct venue order lookup during halt cancel reconciliation."""
+
+    kind: Literal["terminal", "active", "unavailable", "contradiction"]
+    status: str | None = None
+
+
+def _normalize_instrument(exchange: str, symbol: str) -> str:
+    """Normalize an order symbol with the venue mapper when loaded, else uppercase."""
+    cleaned = symbol.strip().upper()
+    try:
+        if exchange == ExchangeEnum.KRAKEN_FUTURES.value:
+            return kraken_futures_ws_to_native(cleaned)
+        if exchange == ExchangeEnum.KRAKEN.value and "/" in cleaned:
+            return ccxt_to_native(cleaned)
+    except Exception:
+        return cleaned
+    return cleaned
+
+
+def _snapshot_contradicts_target(
+    exchange: str, item: UnresolvedVenueCancel, snapshot: ExchangeOrderSnapshot
+) -> bool:
+    """Return whether a venue lookup reply explicitly contradicts the unresolved target."""
+    if snapshot.id != item.exchange_order_id or not isinstance(snapshot.status, str):
+        return True
+    if not isinstance(snapshot.symbol, str) or _normalize_instrument(
+        exchange, snapshot.symbol
+    ) != _normalize_instrument(exchange, item.instrument):
+        return True
+    return bool(
+        item.client_order_id
+        and snapshot.client_order_id
+        and snapshot.client_order_id != item.client_order_id
+    )
+
+
+def _event_terminal_status(event: VenueEvent) -> str | None:
+    """Map one proven post-observation terminal event to its conservative venue status."""
+    if event.cum_fill_size is None or not isfinite(event.cum_fill_size) or event.cum_fill_size < 0:
+        return None
+    mapped = _TERMINAL_EVENT_TO_VENUE_STATUS.get((event.status or "").strip().lower())
+    if mapped is None:
+        return None
+    if event.event_type == "order_terminal_quantity":
+        return ExchangeOrderStatusEnum.CLOSED.value
+    return mapped
+
+
+def _resolve_terminal_events(
+    item: UnresolvedVenueCancel, events: Sequence[VenueEvent]
+) -> str | None:
+    """Resolve consistent proven terminal events, returning None on any conflict."""
+    resolved: list[tuple[str, str]] = []
+    for event in events:
+        if (
+            item.client_order_id
+            and event.client_order_id
+            and event.client_order_id != item.client_order_id
+        ):
+            return None
+        status = _event_terminal_status(event)
+        if status is not None:
+            resolved.append((event.event_type, status))
+    if not resolved:
+        return None
+    direct_statuses = {status for kind, status in resolved if kind == "order_terminal"}
+    if len(direct_statuses) > 1:
+        return None
+    return resolved[0][1]
 
 
 def _select_reconcile_batch(
@@ -182,10 +260,10 @@ class LiveHaltVenueGuard:
 
     async def _reconcile_missing_cancel(self, episode_id: str, item: UnresolvedVenueCancel) -> None:
         """Verify terminal outcome for one missing venue target and audit it when proven."""
-        venue_status, venue_known_active = await self._lookup_terminal_venue_status(item)
-        if venue_known_active:
+        outcome = await self._lookup_terminal_venue_status(item)
+        if outcome.kind in ("active", "contradiction"):
             return
-        resolved_status = venue_status
+        resolved_status = outcome.status
         if resolved_status is None:
             async with self.repository.session() as session:
                 resolved_status = await self._confirmed_terminal_event_status(session, item)
@@ -195,8 +273,8 @@ class LiveHaltVenueGuard:
 
     async def _lookup_terminal_venue_status(
         self, item: UnresolvedVenueCancel
-    ) -> tuple[str | None, bool]:
-        """Ask the venue for one missing target's status without trusting mismatched rows."""
+    ) -> _VenueLookupOutcome:
+        """Ask the venue for one missing target's status without trusting contradictions."""
         try:
             async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
                 snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
@@ -207,23 +285,30 @@ class LiveHaltVenueGuard:
                 item.exchange_order_id,
                 type(exc).__name__,
             )
-            return None, False
-        if snapshot.id != item.exchange_order_id or not isinstance(snapshot.status, str):
-            return None, False
+            return _VenueLookupOutcome("unavailable")
+        if _snapshot_contradicts_target(self.exchange, item, snapshot):
+            logger.warning(
+                "[{}] Live halt ignored contradictory venue lookup for order {}",
+                self.exchange,
+                item.exchange_order_id,
+            )
+            return _VenueLookupOutcome("contradiction")
         status = str(snapshot.status)
         if status in TERMINAL_VENUE_STATUSES:
-            return status, False
-        return None, True
+            return _VenueLookupOutcome("terminal", status)
+        return _VenueLookupOutcome("active")
 
     async def _confirmed_terminal_event_status(
         self, session: AsyncSession, item: UnresolvedVenueCancel
     ) -> str | None:
-        """Confirm an ended order only from proven post-observation terminal events.
+        """Confirm an ended order only from consistent post-observation terminal events.
 
         Reads both ``order_terminal`` and ``order_terminal_quantity`` appended by
         ``insert_order_terminal_once`` when confirmed cumulative quantity arrives
-        after a quantity-less terminal. Because ``order_terminal_quantity``
-        inherits the first row's status instead of proving cancellation itself, it
+        after a quantity-less terminal. Rejects the fallback whenever any
+        matching event carries a conflicting client order ID or conflicting
+        proven terminal statuses. Because ``order_terminal_quantity`` inherits
+        the first row's status instead of proving cancellation itself, it
         settles the audit as ``closed`` rather than ``canceled``.
         """
         events = (
@@ -242,21 +327,7 @@ class LiveHaltVenueGuard:
                 .order_by(VenueEvent.id.desc())
             )
         ).all()
-        for event in events:
-            if (
-                event.cum_fill_size is None
-                or not isfinite(event.cum_fill_size)
-                or event.cum_fill_size < 0
-            ):
-                continue
-            raw_status = (event.status or "").strip().lower()
-            mapped = _TERMINAL_EVENT_TO_VENUE_STATUS.get(raw_status)
-            if mapped is None:
-                continue
-            if event.event_type == "order_terminal_quantity":
-                return ExchangeOrderStatusEnum.CLOSED.value
-            return mapped
-        return None
+        return _resolve_terminal_events(item, events)
 
     async def _record_reconciled_cancel(
         self, episode_id: str, item: UnresolvedVenueCancel, venue_status: str
@@ -293,7 +364,7 @@ class LiveHaltVenueGuard:
                 ),
                 None,
             )
-            if matching is None or matching.observed_open_at != item.observed_open_at:
+            if matching != item:
                 return
             await self._record_target(session, "live-halt-venue-cancel", document)
         logger.info(

@@ -8,6 +8,8 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
+from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
@@ -607,6 +609,8 @@ def _terminal_event(
     status: str | None,
     cum_fill_size: float | None,
     received_at: datetime,
+    *,
+    client_order_id: str | None = None,
 ) -> VenueEvent:
     """Build one live ``order_terminal`` venue event row for reconciliation tests."""
     return VenueEvent(
@@ -617,7 +621,7 @@ def _terminal_event(
         instrument=HALT_MARKET,
         mode="live",
         exchange_order_id=exchange_order_id,
-        client_order_id=exchange_order_id,
+        client_order_id=client_order_id or exchange_order_id,
         status=status,
         cum_fill_size=cum_fill_size,
         received_at=received_at,
@@ -666,6 +670,7 @@ async def test_reconciles_modified_kept_order_from_confirmed_terminal_event_when
                 "canceled",
                 0.0,
                 datetime.now(UTC) + timedelta(seconds=1),
+                client_order_id="sl-mod",
             )
         )
         await session.execute(
@@ -709,6 +714,7 @@ async def test_reconcile_fails_closed_on_active_mismatched_or_unproven_orders(
             "canceled",
             0.0,
             datetime.now(UTC) + timedelta(minutes=1),
+            client_order_id="still-open",
         ),
     )
     guard, client = _venue(halt_repo)
@@ -1091,3 +1097,199 @@ async def test_reconcile_skips_write_when_episode_resets_or_already_settled_in_f
             )
         ).all()
     assert len(second_rows) == 1
+
+
+def test_normalize_instrument_handles_venue_mappers_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Normalize venue symbols via loaded mappers and fall back to uppercase safely.
+
+    Given: Kraken Spot and Kraken Futures symbols in native, CCXT, and WS
+        forms with working or missing mapper entries.
+    When: ``_normalize_instrument`` normalizes each symbol.
+    Then: Recognized venue aliases map to canonical native symbols and unknown
+        or already-native symbols fall back to trimmed uppercase.
+    """
+    monkeypatch.setattr(
+        live_halt_venue,
+        "ccxt_to_native",
+        lambda sym: "BTC-USD" if sym == "BTC/USD" else (_ for _ in ()).throw(ValueError(sym)),
+    )
+    monkeypatch.setattr(
+        live_halt_venue,
+        "kraken_futures_ws_to_native",
+        lambda sym: (
+            "BTC-USD-PERP" if sym == "PF_XBTUSD" else (_ for _ in ()).throw(ValueError(sym))
+        ),
+    )
+    assert live_halt_venue._normalize_instrument("kraken", " btc-usd ") == "BTC-USD"
+    assert live_halt_venue._normalize_instrument("kraken", "btc/usd") == "BTC-USD"
+    assert live_halt_venue._normalize_instrument("kraken", "unknown/usd") == "UNKNOWN/USD"
+    assert live_halt_venue._normalize_instrument("kraken_futures", "pf_xbtusd") == "BTC-USD-PERP"
+    assert live_halt_venue._normalize_instrument("kraken_futures", "BTC-USD-PERP") == "BTC-USD-PERP"
+
+
+@pytest.mark.parametrize(
+    "contradiction",
+    ["wrong-order-id", "wrong-instrument", "wrong-client-id", "malformed-status"],
+)
+async def test_reconcile_refuses_contradictory_venue_reply_even_with_cached_terminal(
+    halt_repo: SQLAlchemyRepository, contradiction: str
+) -> None:
+    """Never settle on a contradictory venue reply, even when a cached terminal exists.
+
+    Given: An unresolved venue order whose cached ``VenueEvent`` table already
+        contains a valid post-observation ``order_terminal`` row.
+    When: ``get_order`` returns a reply with a wrong order ID, wrong instrument,
+        conflicting client order ID, or malformed non-string status.
+    Then: The order remains unresolved without falling back to the cached
+        terminal; once ``get_order`` becomes unavailable instead of contradictory,
+        the cached terminal settles it cleanly.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    guard, client = _venue(halt_repo, "contra")
+    client.cancel_order.side_effect = TimeoutError("timeout")
+    await guard.enforce()
+
+    event_time = datetime.now(UTC) + timedelta(seconds=1)
+    cached = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        client_order_id="contra",
+        exchange_order_id="venue-contra",
+        status="canceled",
+        cum_fill_size=0.0,
+        received_at=event_time,
+        timestamp=event_time,
+        session_id=str(uuid7()),
+        sequence_id=1,
+    )
+    assert await halt_repo.insert_order_terminal_once(cached)
+
+    base = replace(_snapshot("contra", ExchangeOrderStatusEnum.CANCELED), id="venue-contra")
+    reply = {
+        "wrong-order-id": replace(base, id="venue-other"),
+        "wrong-instrument": replace(base, symbol="ETH-USD"),
+        "wrong-client-id": replace(base, client_order_id="different-client"),
+        "malformed-status": replace(base, status=cast(Any, 123)),
+    }[contradiction]
+
+    client.get_orders.return_value = []
+    client.get_order = AsyncMock(return_value=reply)
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-contra" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    client.get_order = AsyncMock(side_effect=ValueError("Order not found"))
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []
+
+
+async def test_reconcile_refuses_conflicting_fallback_terminal_events(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Reject local fallback when cached terminal events disagree on identity or status.
+
+    Given: Two unresolved venue orders whose ``get_order`` lookup is unavailable:
+        one with a cached terminal event bearing a conflicting ``client_order_id``
+        and one with two proven ``order_terminal`` rows disagreeing on status.
+    When: The venue guard runs reconciliation.
+    Then: Both orders remain unresolved instead of trusting conflicting history.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    guard, client = _venue(halt_repo, "fb-cid", "fb-status")
+    client.cancel_order.side_effect = TimeoutError("timeout")
+    await guard.enforce()
+
+    t1 = datetime.now(UTC) + timedelta(seconds=1)
+    t2 = datetime.now(UTC) + timedelta(seconds=2)
+    session_id = str(uuid7())
+    async with halt_repo.session() as session:
+        session.add_all(
+            (
+                VenueEvent(
+                    event_type="order_terminal",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    client_order_id="fb-cid",
+                    exchange_order_id="venue-fb-cid",
+                    status="canceled",
+                    cum_fill_size=0.0,
+                    received_at=t1,
+                    timestamp=t1,
+                    session_id=session_id,
+                    sequence_id=1,
+                ),
+                VenueEvent(
+                    event_type="order_terminal",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    client_order_id="other-client",
+                    exchange_order_id="venue-fb-cid",
+                    status="canceled",
+                    cum_fill_size=0.0,
+                    received_at=t2,
+                    timestamp=t2,
+                    session_id=session_id,
+                    sequence_id=2,
+                ),
+                VenueEvent(
+                    event_type="order_terminal",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    client_order_id="fb-status",
+                    exchange_order_id="venue-fb-status",
+                    status="canceled",
+                    cum_fill_size=0.0,
+                    received_at=t1,
+                    timestamp=t1,
+                    session_id=session_id,
+                    sequence_id=3,
+                ),
+                VenueEvent(
+                    event_type="order_terminal",
+                    shard_key=f"kraken.{HALT_MARKET}.live",
+                    wallet_public_id=HALT_WALLET,
+                    exchange="kraken",
+                    instrument=HALT_MARKET,
+                    mode="live",
+                    client_order_id="fb-status",
+                    exchange_order_id="venue-fb-status",
+                    status="filled",
+                    cum_fill_size=1.0,
+                    received_at=t2,
+                    timestamp=t2,
+                    session_id=session_id,
+                    sequence_id=4,
+                ),
+            )
+        )
+        await session.commit()
+
+    client.get_orders.return_value = []
+    client.get_order = AsyncMock(side_effect=ValueError("Order not found"))
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        unresolved = await unresolved_halt_orders(session, state.episode_id, state.latched_at)
+    assert f"{HALT_WALLET}:kraken:venue-fb-cid" in unresolved
+    assert f"{HALT_WALLET}:kraken:venue-fb-status" in unresolved
