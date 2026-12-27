@@ -575,3 +575,15 @@ def test_drift_matched_and_halt_remainder_localize_without_english_leak(
     )
     fallback_halt = render("alerts.body.live_halt_protection_known", "pl", "(+5 more)", "none")
     assert "(+5 more)" in fallback_halt
+
+    short_halt = resolve_alert_strings(
+        payload={
+            "title_loc_key": "alerts.title.live_halt_protection_update",
+            "body_loc_key": "alerts.body.live_halt_protection_known",
+            "body_loc_args": ["none confirmed"],
+        },
+        fallback_title="EN halt title",
+        fallback_body="EN halt body",
+        user_language="pl",
+    )
+    assert short_halt == ("EN halt title", "EN halt body")
