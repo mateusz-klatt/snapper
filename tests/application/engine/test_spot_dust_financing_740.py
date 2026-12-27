@@ -287,7 +287,12 @@ def test_skipped_event_does_not_end_a_dust_cycle(event_id: int, identity: int) -
     for index, fill in enumerate(_CASH_DUST_THEN_MARGIN[:2]):
         service.apply_venue_event(_event(index, fill))
     dust = service.get_position(_shard_key()).position_qty
-    skipped = _event(identity, _CASH_DUST_THEN_MARGIN[2])
+    fill_shape: _Fill = (
+        (*_CASH_DUST_THEN_MARGIN[identity][:3], "margin")
+        if identity < len(_CASH_DUST_THEN_MARGIN)
+        else _CASH_DUST_THEN_MARGIN[2]
+    )
+    skipped = _event(identity, fill_shape)
     skipped["id"] = event_id
     assert service.close_superseded_spot_dust(skipped) is False
     service.apply_venue_event(skipped)

@@ -24,6 +24,7 @@ import pytest
 import snapper.application.engine.trader as trader_module
 from snapper.application.engine.trader import TraderCoordinator
 from snapper.application.portfolio.fill_booking import PROJECTION_CALC_VERSION
+from snapper.application.portfolio.fill_booking import ConflictingFillError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import ExecutionRow
 from snapper.data.repository_types import TradeProjectionCheckpointRow
@@ -405,8 +406,8 @@ class TestFullReplaySync:
             "exchange": "kraken",
             "instrument": "BTC-USD",
             "mode": "live",
-            "exchange_order_id": "ex-live",
-            "client_order_id": "c-live",
+            "exchange_order_id": "ex-trade-abc-123",
+            "client_order_id": "c-trade-abc-123",
             "venue_client_id": None,
             "side": "buy",
             "status": "filled",
@@ -423,6 +424,16 @@ class TestFullReplaySync:
         }
         coord.trade_service.apply_venue_event(duplicate)
 
+        assert shard.position.position_qty == pytest.approx(1.5)
+
+        conflicting: VenueEventRow = {
+            **duplicate,
+            "id": shard.last_venue_event_id + 1,
+            "exchange_order_id": "ex-live",
+            "client_order_id": "c-live",
+        }
+        with pytest.raises(ConflictingFillError):
+            coord.trade_service.apply_venue_event(conflicting)
         assert shard.position.position_qty == pytest.approx(1.5)
 
     @pytest.mark.asyncio
