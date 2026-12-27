@@ -137,7 +137,7 @@ help:
 	$(info docker-build-prod             Build Docker image [UID 888, --pull])
 	$(info docker-migrate-dev            Run migrations + seed dev data in Docker)
 	$(info docker-migrate-prod           Run migrations + seed prod data in Docker)
-	$(info docker-push                   Push Docker image)
+	$(info docker-push                   Push Docker image [commit tag first, then latest])
 	$(info docker-run                    Run Docker container [background])
 	$(info docker-run-static             Refresh symbol mappings and underlyings in Docker)
 	$(info docker-research-market-snapshots  Poll whole-market snapshots for research in Docker)
@@ -183,6 +183,20 @@ endif
 DOCKER_NAME := snapper
 IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
+
+# Which commit an image was built from. Local changes outside data/ add "-dirty",
+# because the image then differs from the commit it names.
+GIT_DIRTY = $(if $(shell git status --porcelain -- . ":!data"),-dirty)
+IMAGE_REVISION = $(shell git rev-parse HEAD)$(GIT_DIRTY)
+IMAGE_COMMIT_TAG = $(shell git rev-parse --short=9 HEAD)$(GIT_DIRTY)
+IMAGE_BUILD_ARGS = --label org.opencontainers.image.revision=$(IMAGE_REVISION) -t $(IMAGE_NAME):$(IMAGE_TAG) -t $(IMAGE_NAME):$(IMAGE_COMMIT_TAG)
+
+# Both tags must name one image before a push. A later build of another commit
+# moves IMAGE_TAG, and going back to this commit would then publish two images as one.
+# Make ignores the exit status of a shell call, so a failed read has to lack the "read" mark.
+IMAGE_ID = $(call ID_WHEN_READ,$(shell docker image inspect --format "{{.Id}}" $(IMAGE_NAME):$(1) && echo read))
+ID_WHEN_READ = $(if $(filter read,$(1)),$(firstword $(1)))
+IMAGE_TAGS_AGREE = $(and $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(filter $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(call IMAGE_ID,$(IMAGE_TAG))))
 PYRUN := $(VENV_PY) -m
 
 PYTEST_TIMEOUT := --timeout=60
@@ -752,11 +766,11 @@ else
 endif
 
 docker-build-dev:
-	docker build --build-arg UID=$(DOCKER_DEV_UID) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) .
+	docker build --build-arg UID=$(DOCKER_DEV_UID) --target runtime $(IMAGE_BUILD_ARGS) .
 	docker image prune -f
 
 docker-build-prod:
-	docker build --pull --build-arg UID=$(DOCKER_PROD_UID) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) .
+	docker build --pull --build-arg UID=$(DOCKER_PROD_UID) --target runtime $(IMAGE_BUILD_ARGS) .
 	docker image prune -f
 
 docker-migrate-dev:
@@ -768,6 +782,8 @@ docker-migrate-prod:
 	$(DOCKER_RUN) db-seed --profile prod
 
 docker-push:
+	$(if $(IMAGE_TAGS_AGREE),,$(error $(IMAGE_NAME):$(IMAGE_COMMIT_TAG) and $(IMAGE_NAME):$(IMAGE_TAG) are not the same local image. Build this commit first))
+	docker push $(IMAGE_NAME):$(IMAGE_COMMIT_TAG)
 	docker push $(IMAGE_NAME):$(IMAGE_TAG)
 
 docker-run:
