@@ -2803,20 +2803,190 @@ class TestOrderMethods:
                 },
                 id="nested-symbol-mismatch",
             ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "uid": "other-venue",
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "side": "buy",
+                                    "type": "limit",
+                                    "quantity": 2.0,
+                                    "filled": 1.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="cancel-event-uid-mismatch",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "uid": 12345,
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "quantity": 2.0,
+                                    "filled": 0.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="cancel-event-uid-non-str",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "cliOrdId": "cid-outer",
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "cliOrdId": "cid-inner",
+                                    "symbol": "PF_XBTUSD",
+                                    "quantity": 2.0,
+                                    "filled": 1.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="client-id-outer-inner-mismatch",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "cliOrdId": "cid-outer",
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "cliOrdId": "cid-event",
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "quantity": 2.0,
+                                    "filled": 0.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="client-id-outer-event-mismatch",
+            ),
+            pytest.param(
+                {"cancelStatus": {"status": "cancelled", "cliOrdId": "   "}},
+                id="client-id-blank",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "filled",
+                        "order_id": "ord-123",
+                        "orderEvents": [
+                            {
+                                "type": "EXECUTION",
+                                "uid": "exec-1",
+                                "orderPriorExecution": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "quantity": 2.0,
+                                    "filled": 0.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="filled-execution-order-prior-execution",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "status": "filled",
+                        "order_id": "ord-123",
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "quantity": 2.0,
+                                    "filled": 2.0,
+                                },
+                            }
+                        ],
+                    }
+                },
+                id="non-cancelled-status-with-inline-order",
+            ),
+            pytest.param(
+                {"result": "error", "cancelStatus": {}},
+                id="non-success-without-status",
+            ),
+            pytest.param(
+                {"cancelStatus": {"orderId": "other-venue"}},
+                id="missing-status-foreign-outer-id",
+            ),
+            pytest.param(
+                {
+                    "result": "error",
+                    "cancelStatus": {
+                        "orderId": "other-venue",
+                        "orderEvents": "corrupt",
+                    },
+                },
+                id="corrupt-no-status-result-error",
+            ),
+            pytest.param(
+                {"cancelStatus": {"orderEvents": "corrupt"}},
+                id="missing-status-corrupt-events",
+            ),
+            pytest.param(
+                {
+                    "cancelStatus": {
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "order": {
+                                    "orderId": "other-venue",
+                                    "symbol": "PF_XBTUSD",
+                                },
+                            }
+                        ]
+                    }
+                },
+                id="missing-status-foreign-nested-order",
+            ),
+            pytest.param("corrupt-top-level", id="non-dict-reply-ambiguous"),
+            pytest.param({"cancelStatus": "corrupt"}, id="non-dict-cancel-status-ambiguous"),
         ],
     )
     @pytest.mark.parametrize("read_back_fails", [False, True], ids=["readback-ok", "readback-fail"])
     async def test_cancel_order_rejects_mismatched_or_malformed_inline_identity(
         self,
         auth_client: KrakenFuturesExchangeClient,
-        cancel_reply: dict[str, object],
+        cancel_reply: object,
         read_back_fails: bool,
     ) -> None:
-        """Refuse mismatched or malformed cancel replies and recover via validated read-back.
+        """Refuse mismatched, malformed, or unsupported cancel replies and recover via read-back.
 
-        Given: A Kraken Futures cancel reply with non-success result, contradictory outer
-            cancelStatus or event identity, malformed orderEvents, or a nested inline order
-            with missing or contradictory orderId/symbol.
+        Given: A Kraken Futures cancel reply with non-success result, contradictory outer,
+            event, CANCEL uid, or cross-layer client order identity, malformed payload,
+            unsupported event/terminal shape (such as EXECUTION or filled), or a nested inline
+            order with missing or contradictory orderId/symbol (with or without status).
         When: cancel_order is called with expected_amount and read-back either returns the
             actual venue snapshot or fails.
         Then: Inline conversion is never trusted; read-back is awaited once with
@@ -2857,7 +3027,7 @@ class TestOrderMethods:
         ):
             if read_back_fails:
                 with pytest.raises(
-                    AmbiguousOrderCancelError, match="invalid or mismatched order identity"
+                    AmbiguousOrderCancelError, match="Cancellation reply for ord-123"
                 ):
                     await auth_client.cancel_order(
                         "ord-123", symbol="BTC-USD-PERP", expected_amount=2.0
@@ -2873,22 +3043,101 @@ class TestOrderMethods:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "event_payload",
+        "cancel_reply",
         [
-            pytest.param({"type": "REJECT"}, id="event-without-order"),
-            pytest.param({"type": "CANCEL", "order": {}}, id="event-empty-order"),
+            pytest.param(
+                {
+                    "result": "success",
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "order_id": "ord-123",
+                        "orderEvents": [{"type": "CANCEL", "order": {}}],
+                    },
+                },
+                id="cancel-event-empty-order",
+            ),
+            pytest.param(
+                {
+                    "result": "success",
+                    "cancelStatus": {
+                        "status": "cancelled",
+                        "order_id": "ord-123",
+                        "orderEvents": [{"type": "CANCEL", "uid": "ord-123"}],
+                    },
+                },
+                id="cancel-event-without-order",
+            ),
+            pytest.param(
+                {
+                    "result": "success",
+                    "cancelStatus": {
+                        "status": "filled",
+                        "order_id": "ord-123",
+                        "orderEvents": [],
+                    },
+                },
+                id="filled-status-empty-events",
+            ),
         ],
     )
-    async def test_cancel_order_event_without_nested_order_reads_back(
+    @pytest.mark.parametrize("read_back_fails", [False, True], ids=["readback-ok", "readback-fail"])
+    async def test_cancel_order_terminal_without_inline_order_reads_back(
         self,
         auth_client: KrakenFuturesExchangeClient,
-        event_payload: dict[str, object],
+        cancel_reply: dict[str, object],
+        read_back_fails: bool,
     ) -> None:
-        """Fall back to status read-back when a valid cancel event omits its nested order.
+        """Read back venue truth for cancelled or filled replies that lack an inline order.
 
-        Given: A success cancel reply with one valid event containing no nested order payload.
-        When: cancel_order is called and get_order returns the cancelled order.
-        Then: The validated read-back snapshot is returned without warning about mismatch.
+        Given: A valid cancel reply with cancelled or filled status and no inline order body.
+        When: cancel_order executes and get_order either succeeds or fails.
+        Then: Validated read-back runs once and either returns the snapshot or raises
+            AmbiguousOrderCancelError without fabricating a zero-quantity terminal.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.cancel_order = MagicMock(return_value=cancel_reply)
+        snapshot = ExchangeOrderSnapshot(
+            id="ord-123",
+            client_order_id=None,
+            symbol="BTC-USD-PERP",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=66000.0,
+            status=ExchangeOrderStatusEnum.CLOSED,
+            filled=1.0,
+            remaining=0.0,
+            timestamp=1640995200.0,
+        )
+        read_back = AsyncMock(
+            return_value=snapshot,
+            side_effect=OrderNotFoundError("not listed") if read_back_fails else None,
+        )
+        with (
+            patch.object(auth_client, "get_order", read_back),
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures.logger.warning"
+            ) as warning,
+        ):
+            if read_back_fails:
+                with pytest.raises(AmbiguousOrderCancelError, match="lacks fill evidence"):
+                    await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP")
+            else:
+                result = await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP")
+                assert result is snapshot
+        read_back.assert_awaited_once_with("ord-123", "BTC-USD-PERP")
+        warning.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancel_order_accepts_matching_uid_and_client_id_inline(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Convert inline CANCEL order directly when uid, orderId, symbol, and cliOrdId agree.
+
+        Given: A valid cancel reply echoing matching order_id, CANCEL uid, cliOrdId, and symbol
+            across cancelStatus and orderEvents[0].order.
+        When: cancel_order is called.
+        Then: The inline order converts directly without an extra get_order read-back.
         """
         assert auth_client._trade_client is not None
         auth_client._trade_client.cancel_order = MagicMock(
@@ -2897,8 +3146,75 @@ class TestOrderMethods:
                 "cancelStatus": {
                     "status": "cancelled",
                     "order_id": "ord-123",
-                    "orderEvents": [event_payload],
+                    "cliOrdId": "cid-match",
+                    "orderEvents": [
+                        {
+                            "type": "CANCEL",
+                            "uid": "ord-123",
+                            "order": {
+                                "orderId": "ord-123",
+                                "cliOrdId": "cid-match",
+                                "symbol": "PF_XBTUSD",
+                                "side": "buy",
+                                "type": "limit",
+                                "quantity": 2.0,
+                                "filled": 0.5,
+                                "limitPrice": 66000.0,
+                            },
+                        }
+                    ],
                 },
+            }
+        )
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
+        read_back = AsyncMock()
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures."
+                "kraken_futures_ws_to_native",
+                side_effect=lambda raw: symbol_map[raw],
+            ),
+            patch.object(auth_client, "get_order", read_back),
+        ):
+            snap = await auth_client.cancel_order(
+                "ord-123", symbol="BTC-USD-PERP", expected_amount=2.0
+            )
+        assert snap.id == "ord-123"
+        assert snap.client_order_id == "cid-match"
+        assert snap.status == ExchangeOrderStatusEnum.CANCELED
+        assert snap.filled == pytest.approx(0.5)
+        assert snap.filled_reported is True
+        read_back.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancel_order_missing_status_with_matching_cancel_event_reads_back(
+        self, auth_client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Read back when status is absent even if the inline CANCEL event matches identity.
+
+        Given: A cancel reply without status whose inline CANCEL event matches orderId and symbol.
+        When: cancel_order is called.
+        Then: Inline conversion is skipped and get_order supplies the authoritative snapshot.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={
+                "cancelStatus": {
+                    "orderEvents": [
+                        {
+                            "type": "CANCEL",
+                            "uid": "ord-123",
+                            "order": {
+                                "orderId": "ord-123",
+                                "symbol": "PF_XBTUSD",
+                                "side": "buy",
+                                "type": "limit",
+                                "quantity": 1.0,
+                                "filled": 0.0,
+                            },
+                        }
+                    ]
+                }
             }
         )
         snapshot = ExchangeOrderSnapshot(
@@ -2909,22 +3225,24 @@ class TestOrderMethods:
             type=ExchangeOrderTypeEnum.LIMIT,
             amount=1.0,
             price=66000.0,
-            status=ExchangeOrderStatusEnum.CANCELED,
+            status=ExchangeOrderStatusEnum.OPEN,
             filled=0.0,
             remaining=1.0,
             timestamp=1640995200.0,
         )
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
         read_back = AsyncMock(return_value=snapshot)
         with (
-            patch.object(auth_client, "get_order", read_back),
             patch(
-                "snapper.infrastructure.exchanges.implementations.kraken_futures.logger.warning"
-            ) as warning,
+                "snapper.infrastructure.exchanges.implementations.kraken_futures."
+                "kraken_futures_ws_to_native",
+                side_effect=lambda raw: symbol_map[raw],
+            ),
+            patch.object(auth_client, "get_order", read_back),
         ):
             result = await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP")
         assert result is snapshot
         read_back.assert_awaited_once_with("ord-123", "BTC-USD-PERP")
-        warning.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_cancel_order_mismatched_inline_and_bad_readback_raises_ambiguous(
@@ -2985,7 +3303,7 @@ class TestOrderMethods:
                 "kraken_futures_ws_to_native",
                 side_effect=lambda raw: symbol_map[raw],
             ),
-            pytest.raises(AmbiguousOrderCancelError, match="invalid or mismatched order identity"),
+            pytest.raises(AmbiguousOrderCancelError, match="Cancellation reply for ord-123"),
         ):
             await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP")
 
