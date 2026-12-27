@@ -2,7 +2,9 @@
 
 import json
 import math
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -1102,6 +1104,39 @@ async def test_exact_minute_read_matches_the_range_read_across_batches(
     )
     assert [row["point_time"] for row in incomplete] == [_M2]
     assert await repository.get_portfolio_pnl_samples_at(_query(), []) == []
+
+
+async def test_exact_minute_batches_share_one_snapshot(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A correction committed between two batches is seen by all of them or none.
+
+    Given: Two samples at 1000 and a batch size that needs one statement each.
+    When: Another connection commits 2000 for both right after the first batch.
+    Then: The running read returns both old values, and the next read both new ones.
+    """
+    await repository.record_portfolio_pnl_samples(
+        [_mutate(_complete_sample(minute), cash_usd=1000.0) for minute in (_M1, _M3)], _scope()
+    )
+    monkeypatch.setattr("snapper.data.repository._PNL_EXACT_MINUTE_BATCH", 1)
+    converted: list[float | None] = []
+    convert = repository._portfolio_pnl_sample_to_row
+    path = repository.engine.url.database
+    assert path is not None
+
+    def _commit_after_first_batch(point: PortfolioPnlPoint) -> PortfolioPnlSampleRow:
+        """Rewrite both samples from a second connection after the first row."""
+        if not converted:
+            with closing(sqlite3.connect(path)) as other, other:
+                other.execute("UPDATE portfolio_pnl_points SET cash_usd = 2000.0")
+        converted.append(point.cash_usd)
+        return convert(point)
+
+    monkeypatch.setattr(repository, "_portfolio_pnl_sample_to_row", _commit_after_first_batch)
+    during = await repository.get_portfolio_pnl_samples_at(_query(), [_M1, _M3])
+    after = await repository.get_portfolio_pnl_samples_at(_query(), [_M1, _M3])
+    assert [row["cash_usd"] for row in during] == [1000.0, 1000.0]
+    assert [row["cash_usd"] for row in after] == [2000.0, 2000.0]
 
 
 async def test_range_read_status_filter_selects_one_plane(

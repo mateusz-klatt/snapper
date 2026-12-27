@@ -23846,9 +23846,9 @@ class SQLAlchemyRepository(Repository):
         """Return active samples for one scope at exactly these minutes.
 
         Minutes are matched in ascending batches because the driver caps the
-        bound-parameter list. One session spans the batches, but each batch is
-        its own statement, so a sample written between two of them may or may
-        not be seen, as with any reader that runs beside the snapshotter.
+        bound-parameter list. The batches share one database snapshot, so a
+        correction committed between two of them cannot return some minutes from
+        before it and others from after it.
 
         Args:
             query: Exact sample scope, epoch and calculation version.
@@ -23866,7 +23866,8 @@ class SQLAlchemyRepository(Repository):
             stmt = stmt.where(PortfolioPnlPoint.valuation_status == status)
         stmt = stmt.order_by(PortfolioPnlPoint.point_time)
         samples: list[PortfolioPnlSampleRow] = []
-        async with self.session() as s:
+        async with self.session() as s, s.begin():
+            await self._begin_effective_execution_snapshot(s)
             for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
                 batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
                 rows = await s.execute(stmt.where(PortfolioPnlPoint.point_time.in_(batch)))
