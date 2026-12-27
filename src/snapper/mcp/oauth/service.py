@@ -11,6 +11,7 @@ from datetime import timedelta
 from uuid import uuid7
 
 import bcrypt
+from loguru import logger
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -548,6 +549,8 @@ class MCPOAuthService:
     ) -> OAuthTokenExchangeResult:
         """Return a rotation or report committed strict grant-wide replay revocation.
 
+        A conflict with another transaction starts the whole exchange over once.
+
         Args:
             command: Client authentication, predecessor credential, resource and optional narrower scopes.
 
@@ -555,15 +558,25 @@ class MCPOAuthService:
             An access token and rotated refresh credential after commit.
 
         Raises:
-            MCPOAuthError: If protocol identity, state or current authority is invalid.
+            MCPOAuthError: If protocol identity, state or current authority is invalid, or
+                ``temporarily_unavailable`` when both transactions conflict.
         """
         try:
-            result = await self._exchange_refresh_once(command)
-        except OAuthTransactionConflictError:
-            result = await self._classify_lost_refresh(command)
+            result = await self._exchange_refresh_with_retry(command)
+        except OAuthTransactionConflictError as error:
+            raise MCPOAuthError("temporarily_unavailable") from error
         if isinstance(result, MCPOAuthError):
             raise result
         return result
+
+    async def _exchange_refresh_with_retry(
+        self, command: OAuthRefreshExchangeCommand
+    ) -> OAuthTokenExchangeResult | MCPOAuthError:
+        """Start over once, from client authentication on, after a lost claim rolled back."""
+        try:
+            return await self._exchange_refresh_once(command)
+        except OAuthTransactionConflictError:
+            return await self._exchange_refresh_once(command)
 
     async def _exchange_refresh_once(
         self, command: OAuthRefreshExchangeCommand
@@ -582,6 +595,11 @@ class MCPOAuthService:
             if predecessor.used_at is not None:
                 await tx.revoke_grant(grant.public_id, datetime.now(UTC))
                 await session.commit()
+                logger.warning(
+                    "MCP OAuth: a used refresh token of client {!r} came again, revoked grant {}",
+                    client.client_name,
+                    grant.public_id,
+                )
                 return OAuthRefreshReuseDetectedError("invalid_grant")
             if predecessor.expires_at <= datetime.now(UTC):
                 raise MCPOAuthError("invalid_grant")
@@ -608,22 +626,6 @@ class MCPOAuthService:
         raw_refresh, successor = self._refresh_row(grant_id, scopes, predecessor.family_public_id)
         successor.expires_at = min(successor.expires_at, predecessor.expires_at)
         return raw_refresh, successor
-
-    async def _classify_lost_refresh(self, command: OAuthRefreshExchangeCommand) -> MCPOAuthError:
-        """Reauthenticate and classify only in a new transaction after complete loser rollback."""
-        async with self.store.begin_write_transaction() as session:
-            tx = OAuthTransaction(session)
-            _client, grant, _predecessor, _scopes = await self._refresh_context(tx, command)
-            identity = await self._project(session, grant)
-            if identity is None:
-                await session.commit()
-                return MCPOAuthError("invalid_grant")
-            row = await tx.refresh(command.raw_refresh_token)
-            if row is None or row.revoked_at is not None or row.used_at is None:
-                return MCPOAuthError("invalid_grant")
-            await tx.revoke_grant(grant.public_id, datetime.now(UTC))
-            await session.commit()
-            return OAuthRefreshReuseDetectedError("invalid_grant")
 
     async def revoke_token(self, command: OAuthRevocationCommand) -> None:
         """Revoke the whole grant behind one credential owned by the authenticated client.
