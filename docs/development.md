@@ -793,6 +793,29 @@ make docker-build-prod   # Production image
 make docker-migrate-dev  # Initialize and seed the Docker SQLite database
 ```
 
+`make docker-build-prod` records the commit it was built from. The full hash is in
+the image label `org.opencontainers.image.revision`, and the short hash is a second
+tag next to `latest`. Both end in `-dirty` when tracked files or submodule pointers
+differ from the commit. To see which commit an image carries:
+
+```bash
+docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' klattm/snapper:latest
+```
+
+`make docker-push` pushes the commit tag first and then `latest`. Run it from the
+same checkout state as the build: if the commit tag doesn't exist locally, the push
+stops before it touches `latest`.
+
+Both build targets end with `docker image prune -f`, which deletes every image that
+has no tag and no container. The commit tag keeps earlier production builds, so remove
+old ones by hand when disk space runs short. An image pulled by digest has no tag.
+Give it one right after the pull if you may need it again:
+
+```bash
+docker pull klattm/snapper@sha256:<digest>
+docker tag klattm/snapper@sha256:<digest> klattm/snapper:<commit>
+```
+
 ### Run
 
 ```bash

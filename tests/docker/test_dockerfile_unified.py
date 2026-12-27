@@ -170,6 +170,39 @@ def test_runtime_stage_default_cmd_is_server() -> None:
     assert '["server"]' in cmd_lines[-1]
 
 
+def test_runtime_stage_labels_the_commit_after_every_layer() -> None:
+    """Spec — the image says which commit it was built from.
+
+    Given the runtime stage,
+    When reading its revision label,
+    Then the label takes the REVISION build argument, which is ``unknown`` unless
+    passed, and no RUN or COPY follows it, so a new commit keeps the layer cache.
+    """
+    lines = _runtime_stage_lines()
+    argument = lines.index("ARG REVISION=unknown")
+    assert lines[argument + 1] == 'LABEL org.opencontainers.image.revision="$REVISION"'
+    assert not [line for line in lines[argument:] if line.startswith(("RUN ", "COPY "))]
+
+
+def test_production_image_carries_its_commit_as_label_and_tag() -> None:
+    """Spec — the production targets build and push the commit tag.
+
+    Given the Makefile,
+    When reading the production build and push recipes,
+    Then the build passes the commit and adds it as a tag next to ``latest``, and
+    the push sends the commit tag before ``latest``.
+    """
+    makefile = (_REPO_ROOT / "Makefile").read_text()
+    build = makefile.split("\ndocker-build-prod:\n")[1].split("\n\n")[0]
+    push = makefile.split("\ndocker-push:\n")[1].split("\n\n")[0]
+    assert "--build-arg REVISION=$(IMAGE_REVISION)" in build
+    assert "-t $(IMAGE_NAME):$(IMAGE_TAG) -t $(IMAGE_NAME):$(IMAGE_REVISION_TAG)" in build
+    assert push.splitlines() == [
+        "\tdocker push $(IMAGE_NAME):$(IMAGE_REVISION_TAG)",
+        "\tdocker push $(IMAGE_NAME):$(IMAGE_TAG)",
+    ]
+
+
 def test_runtime_stage_exposes_both_ports() -> None:
     """Spec — runtime EXPOSE declares both 8000 (monolith) and 8081 (sidecar).
 

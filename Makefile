@@ -134,10 +134,10 @@ help:
 	$(info )
 	$(info Docker:)
 	$(info docker-build-dev              Build Docker image [caller UID])
-	$(info docker-build-prod             Build Docker image [UID 888, --pull])
+	$(info docker-build-prod             Build Docker image [UID 888, --pull, tagged latest and commit])
 	$(info docker-migrate-dev            Run migrations + seed dev data in Docker)
 	$(info docker-migrate-prod           Run migrations + seed prod data in Docker)
-	$(info docker-push                   Push Docker image)
+	$(info docker-push                   Push Docker image [commit tag first, then latest])
 	$(info docker-run                    Run Docker container [background])
 	$(info docker-run-static             Refresh symbol mappings and underlyings in Docker)
 	$(info docker-research-market-snapshots  Poll whole-market snapshots for research in Docker)
@@ -183,6 +183,12 @@ endif
 DOCKER_NAME := snapper
 IMAGE_NAME := klattm/snapper
 IMAGE_TAG := latest
+
+# The full commit goes into the image label, the short one becomes a second tag.
+# Both end in "-dirty" when tracked files or submodule pointers differ from it.
+GIT_REVISION = $(shell git describe --always --abbrev=$(1) --dirty --exclude "*")
+IMAGE_REVISION = $(or $(call GIT_REVISION,40),$(error Cannot read the Git commit for the image))
+IMAGE_REVISION_TAG = $(or $(call GIT_REVISION,9),$(error Cannot read the Git commit for the image))
 PYRUN := $(VENV_PY) -m
 
 PYTEST_TIMEOUT := --timeout=60
@@ -756,7 +762,7 @@ docker-build-dev:
 	docker image prune -f
 
 docker-build-prod:
-	docker build --pull --build-arg UID=$(DOCKER_PROD_UID) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) .
+	docker build --pull --build-arg UID=$(DOCKER_PROD_UID) --build-arg REVISION=$(IMAGE_REVISION) --target runtime -t $(IMAGE_NAME):$(IMAGE_TAG) -t $(IMAGE_NAME):$(IMAGE_REVISION_TAG) .
 	docker image prune -f
 
 docker-migrate-dev:
@@ -768,6 +774,7 @@ docker-migrate-prod:
 	$(DOCKER_RUN) db-seed --profile prod
 
 docker-push:
+	docker push $(IMAGE_NAME):$(IMAGE_REVISION_TAG)
 	docker push $(IMAGE_NAME):$(IMAGE_TAG)
 
 docker-run:

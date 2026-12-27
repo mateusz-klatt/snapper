@@ -104,6 +104,10 @@ RUN python -c "from pathlib import Path; \
     ('/app/frontend/dist/snapper.pdf', '/srv/dist/snapper.pdf')), \
     'Documentation PDFs must be readable by the runtime user'"
 
+# Declared last so that a new commit doesn't invalidate the cached layers above.
+ARG REVISION=unknown
+LABEL org.opencontainers.image.revision="$REVISION"
+
 EXPOSE 8000 8081
 ENTRYPOINT ["snapper"]
 CMD ["server"]
