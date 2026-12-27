@@ -6310,13 +6310,30 @@ async def _first_carry_evidence(
     return rows
 
 
+def _fx_group_ballots(
+    pair: FxPairKey, group: _UnpinnedFxGroup, request: _FxRequest
+) -> list[set[datetime]]:
+    """Return the minute sets that may pin a group, the preferred one first.
+
+    A coarse series asks the events and shared points first, so that every
+    granularity pins the same plane.
+    """
+    if request.ballot_minutes is None:
+        return [group.minutes]
+    events = _collapse_fx_minutes(request.event_requirements).get(pair, set())
+    shared = group.minutes & (request.ballot_minutes | events)
+    return [shared, group.minutes] if shared else [group.minutes]
+
+
 async def _discover_carry_only_planes(
     repo: Repository, election: _FxElection, request: _FxRequest
 ) -> None:
     """Find candidate planes for pairs ordinary discovery saw nothing of.
 
     Ordinary discovery looks only near the required minutes, so a pair with one
-    rate per day is discovered again over the whole carry bound.
+    rate per day is discovered again over the whole carry bound. A coarse series
+    does so for every pair without a plane: which planes ordinary discovery sees
+    depends on the published minutes, and thereby on the granularity.
 
     Args:
         repo: Repository providing bounded forex-plane discovery.
@@ -6324,9 +6341,10 @@ async def _discover_carry_only_planes(
         request: Consumers and knowledge horizon of this read.
     """
     undiscovered = {
-        key[1]: group.minutes
+        key[1]: _fx_group_ballots(key[1], group, request)[0]
         for key, group in _unpinned_fx_groups(election, request.identity_planes).items()
-        if key[0] is None and not election.candidate_planes.get(key[1])
+        if key[0] is None
+        and (request.ballot_minutes is not None or not election.candidate_planes.get(key[1]))
     }
     discovered = await _discover_fx_candidates(
         repo, undiscovered, request.as_of, lookback=FX_CARRY_BOUND
@@ -6381,15 +6399,14 @@ async def _pin_carry_only_planes(
                 await _first_carry_evidence(repo, group.minutes, candidates, request.as_of, budget)
             )
     evidence = [*election.rows, *rows]
-    events = _collapse_fx_minutes(request.event_requirements)
     for key, group in ordered:
         _, pair = key
-        candidates = _fx_group_candidates(key, election, request.identity_planes)
-        ballots = [group.minutes]
-        if request.ballot_minutes is not None:
-            ballots.insert(0, group.minutes & (request.ballot_minutes | events.get(pair, set())))
         selected = _first_covered_fx_plane(
-            pair, ballots, candidates, evidence, request.valuation_ccy
+            pair,
+            _fx_group_ballots(pair, group, request),
+            _fx_group_candidates(key, election, request.identity_planes),
+            evidence,
+            request.valuation_ccy,
         )
         if selected is None:
             continue

@@ -344,19 +344,36 @@ async def test_every_coarse_granularity_books_the_same_fee(
     assert results[0].points[-1].fee_pnl != 0.0
 
 
-async def test_ninety_day_fee_does_not_depend_on_the_granularity() -> None:
+def _ninety_day_rates(case: str) -> list[PnlFxRateRow]:
+    """Build EUR/USD closes of two venues over ninety days."""
+    if case == "older rates only":
+        return [
+            _fx_row("EUR", "USD", -1, 1.1),
+            _fx_row("EUR", "USD", 210, 1.1),
+            _fx_row("EUR", "USD", 221, 1.2, exchange="walutomat"),
+        ]
+    daily = {1440 * day - 1 for day in range(1, 91)} | {90 * 1440}
+    hourly = {60 * hour - 1 for hour in range(1, 90 * 24 + 1)}
+    return [_fx_row("EUR", "USD", minute, 1.1) for minute in sorted({200} | hourly - daily)] + [
+        _fx_row("EUR", "USD", minute, 1.2, exchange="walutomat") for minute in sorted({200} | daily)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_fee"), [("both price the fee", -1.2), ("older rates only", -1.1)]
+)
+async def test_ninety_day_fee_does_not_depend_on_the_granularity(
+    case: str, expected_fee: float
+) -> None:
     """A long request books one fee per event at the real work limits.
 
-    Given: Ninety days of two instruments and a fee in EUR that two venues price.
-        One covers most hourly endpoints at 1.10, the other the daily ones at 1.20.
+    Given: Ninety days of two instruments and a fee in EUR at minute 200. Either
+        two venues price it and cover different endpoints, or the only earlier
+        rate is hours old while the other venue starts right after the fee.
     When: The window is requested per hour and per day.
     Then: Both report the same fee, and the points they share are equal.
     """
     span = 90 * 24 * 60
-    daily = published_minutes(_T0, _m(span), "1d")
-    hourly = published_minutes(_T0, _m(span), "1h")
-    offsets = [int((minute - _T0).total_seconds() // 60) for minute in hourly]
-    daily_offsets = [int((minute - _T0).total_seconds() // 60) for minute in daily]
     results = [
         await _series(
             _BoundedRepo(
@@ -367,18 +384,10 @@ async def test_ninety_day_fee_does_not_depend_on_the_granularity() -> None:
                 refs=[_ref(_I1, "BTC-EUR", "EUR"), _ref(_I2, "SOL-USD", "USD")],
                 candles=[
                     _candle(minute - timedelta(minutes=1), 110.0, instrument)
-                    for minute in hourly
+                    for minute in published_minutes(_T0, _m(span), "1h")
                     for instrument in (_I1, _I2)
                 ],
-                fx_rows=[
-                    _fx_row("EUR", "USD", minute, 1.1)
-                    for minute in (200, *offsets)
-                    if minute not in daily_offsets
-                ]
-                + [
-                    _fx_row("EUR", "USD", minute, 1.2, exchange="walutomat")
-                    for minute in (200, *daily_offsets)
-                ],
+                fx_rows=_ninety_day_rates(case),
             ),
             granularity,
             span=span,
@@ -387,7 +396,49 @@ async def test_ninety_day_fee_does_not_depend_on_the_granularity() -> None:
     ]
     by_time = {point.point_time: point for point in results[0].points}
     assert [by_time[point.point_time] for point in results[1].points] == list(results[1].points)
-    assert results[1].points[-1].fee_pnl == pytest.approx(-1.2)
+    assert results[1].points[0].fee_pnl == pytest.approx(expected_fee)
+
+
+@pytest.mark.usefixtures("_sparse_reads")
+@pytest.mark.parametrize("seed", range(12))
+async def test_random_rates_give_every_granularity_the_same_points(seed: int) -> None:
+    """Shared endpoints agree whatever minutes the venues happen to price.
+
+    Given: Fees, a sale and funding in EUR, and three venues with few random
+        rates, some of them quoted the other way round.
+    When: The window is read sparsely per five minutes, hour and day.
+    Then: All of them publish the same daily endpoints.
+    """
+    rng = random.Random(seed)
+    rates: list[PnlFxRateRow] = []
+    for exchange, price in (("kraken", 1.1), ("polygon", 1.3), ("walutomat", 1.2)):
+        inverted = rng.random() < 0.3
+        base, quote = ("USD", "EUR") if inverted else ("EUR", "USD")
+        close = 1 / price if inverted else price
+        rates.extend(
+            _fx_row(base, quote, minute, close, exchange=exchange)
+            for minute in rng.sample(range(-1500, _SPAN), rng.choice([0, 1, 2, 4, 10]))
+        )
+    opened, reduced = sorted(rng.sample(range(1, _SPAN), 2))
+    results = [
+        await _series(
+            _BoundedRepo(
+                executions=[
+                    _exec_row(_I1, 1, opened, "buy", 1.0, 100.0, 1.0, "EUR"),
+                    _exec_row(_I1, 2, reduced, "sell", 0.5, 101.0, 0.7, "EUR"),
+                ],
+                accruals=[_accrual_row(_I1, reduced, -0.3, "EUR")],
+                refs=[_ref(_I1, "BTC-EUR", "EUR")],
+                candles=[_candle(_m(minute), 110.0) for minute in range(-1, _SPAN)],
+                fx_rows=rates,
+            ),
+            granularity,
+        )
+        for granularity in ("1d", "1h", "5m")
+    ]
+    daily = {point.point_time: point for point in results[0].points}
+    for result in results[1:]:
+        assert {p.point_time: p for p in result.points if p.point_time in daily} == daily
 
 
 def test_pair_without_a_shared_minute_votes_with_its_own() -> None:
