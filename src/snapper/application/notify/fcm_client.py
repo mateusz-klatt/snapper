@@ -12,6 +12,7 @@ from typing import Literal
 
 import httpx
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel
@@ -36,6 +37,24 @@ class FcmServiceAccount(BaseModel):
     private_key: SecretStr
     private_key_id: str
     token_uri: Literal["https://oauth2.googleapis.com/token"]
+
+    def validate_for(self, configuration: AndroidPushConfiguration) -> None:
+        """Validate project binding and signing key before activating a sender.
+
+        Args:
+            configuration: Public Firebase options served to Android clients.
+
+        Raises:
+            ValueError: The project or the signing credential is invalid.
+        """
+        if self.project_id != configuration.project_id:
+            raise ValueError("FCM credential project does not match public configuration")
+        try:
+            key = load_pem_private_key(self.private_key.get_secret_value().encode(), password=None)
+            if not isinstance(key, RSAPrivateKey):
+                raise ValueError("FCM requires an RSA signing key")
+        except (ValueError, TypeError, UnsupportedAlgorithm):
+            raise ValueError("Invalid FCM signing key") from None
 
 
 class _TokenResponse(BaseModel):
@@ -98,16 +117,7 @@ class FcmClient:
         clock: Callable[[], datetime],
     ) -> None:
         """Validate project identity before accepting any private credential."""
-        if credentials.project_id != configuration.project_id:
-            raise ValueError("FCM credential project does not match public configuration")
-        try:
-            key = load_pem_private_key(
-                credentials.private_key.get_secret_value().encode(), password=None
-            )
-            if not isinstance(key, RSAPrivateKey):
-                raise ValueError("FCM requires an RSA signing key")
-        except (ValueError, TypeError):
-            raise ValueError("Invalid FCM signing key") from None
+        credentials.validate_for(configuration)
         self.configuration = configuration
         self._credentials = credentials
         self._client = client

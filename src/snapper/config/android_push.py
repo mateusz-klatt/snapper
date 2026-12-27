@@ -1,4 +1,5 @@
-"""Environment contract for optional backend-owned Android push configuration."""
+"""Reserved database setting for Android push activation and delivery."""
 
-CONFIG_FILE_ENV: str = "SNAPPER_ANDROID_PUSH_CONFIG_FILE"
-ENV_VARS: frozenset[str] = frozenset({CONFIG_FILE_ENV})
+from typing import Final
+
+CREDENTIALS_KEY: Final = "android_push_credentials"

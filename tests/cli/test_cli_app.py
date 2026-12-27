@@ -4478,7 +4478,11 @@ class TestNotifyCommand:
 
         monkeypatch.setattr(app_module, "NotifySidecar", DummySidecar)
         monkeypatch.setattr(app_module, "get_bootstrap_settings", lambda: bootstrap)
-        monkeypatch.setattr(app_module, "get_repository", lambda _url: MagicMock())
+        monkeypatch.setattr(
+            app_module,
+            "get_repository",
+            lambda _url: MagicMock(get_active_setting_value=AsyncMock(return_value=None)),
+        )
         monkeypatch.setattr(
             app_module,
             "get_settings_service",
@@ -4536,7 +4540,11 @@ class TestNotifyCommand:
         )
         monkeypatch.setattr(app_module, "NotifySidecar", WaitingSidecar)
         monkeypatch.setattr(app_module, "get_bootstrap_settings", lambda: bootstrap)
-        monkeypatch.setattr(app_module, "get_repository", lambda _url: MagicMock())
+        monkeypatch.setattr(
+            app_module,
+            "get_repository",
+            lambda _url: MagicMock(get_active_setting_value=AsyncMock(return_value=None)),
+        )
         settings = AsyncMock(return_value=MagicMock())
         monkeypatch.setattr(app_module, "get_settings_service", settings)
         config = SimpleNamespace(topic="ie.klatt.snapper", environment="sandbox")
