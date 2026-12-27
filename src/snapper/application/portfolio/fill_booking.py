@@ -71,9 +71,9 @@ def normalize_fill_economic_fingerprint(
         client_order_id=raw.client_order_id or None,
         exchange_order_id=raw.exchange_order_id or None,
         side=raw.side.lower(),
-        fill_size=0.0 if raw.fill_size == 0.0 else float(raw.fill_size),
-        fill_price=0.0 if raw.fill_price == 0.0 else float(raw.fill_price),
-        fee=0.0 if raw.fee == 0.0 else float(raw.fee),
+        fill_size=float(raw.fill_size) + 0.0,
+        fill_price=float(raw.fill_price) + 0.0,
+        fee=float(raw.fee) + 0.0,
         fee_asset=raw.fee_asset,
     )
 

@@ -2655,9 +2655,7 @@ class TraderCoordinator(RegisterableProcess):
             ):
                 return False
             raw_fee = event.get("fee")
-            fee_val = (
-                0.0 if not isinstance(raw_fee, int | float) or raw_fee == 0.0 else float(raw_fee)
-            )
+            fee_val = float(raw_fee) + 0.0 if isinstance(raw_fee, int | float) else 0.0
             payload = (
                 float(fill_size),
                 float(fill_price),
