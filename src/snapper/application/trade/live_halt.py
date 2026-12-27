@@ -31,6 +31,7 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
@@ -55,8 +56,13 @@ from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import partition_anchors
 from snapper.data.models import Control
+from snapper.data.models import Instrument
 from snapper.data.models import LiveHaltLatch
+from snapper.data.models import Position
 from snapper.data.models import Setting
+from snapper.data.models import Symbol
+from snapper.data.models import VenueEvent
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import begin_scd2_write
@@ -292,6 +298,7 @@ async def reset_live_halt(
             {**document, "reason": reason, "episode_id": episode_id},
             write,
         )
+    exposed_wallets = await _exposed_wallets_at_reset(session, previous.latched_at)
     state = await _write_state(session, LIVE_HALT_STATE_RELEASED, reason, episode_id, write)
     audit_live_halt(
         session,
@@ -303,10 +310,54 @@ async def reset_live_halt(
             "override_unresolved": accepted.override_unresolved,
             "released_anchor_ids": [*sorted(accepted.release_anchor_ids)],
             "unresolved_orders": [*unresolved],
+            "exposed_position_wallets": [*exposed_wallets],
         },
         write,
     )
     return state
+
+
+async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime) -> list[str]:
+    """Snapshot live wallets with overlapping positions or unprojected fills at reset."""
+    wallets = set(
+        await session.scalars(
+            select(Position.wallet_public_id)
+            .where(
+                Position.mode == "live",
+                Position.quantity != 0,
+                Position.known_to > latched_at,
+            )
+            .distinct()
+        )
+    )
+    projected_watermark = (
+        select(func.max(func.coalesce(Position.source_venue_event_id, 0)))
+        .join(Instrument, Instrument.public_id == Position.instrument_public_id)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .where(
+            Position.wallet_public_id == VenueEvent.wallet_public_id,
+            Position.mode == "live",
+            Instrument.exchange == VenueEvent.exchange,
+            Symbol.native_symbol == VenueEvent.instrument,
+            where_current_revision(Instrument.known_to),
+            where_current_revision(Symbol.known_to),
+        )
+        .correlate(VenueEvent)
+        .scalar_subquery()
+    )
+    unprojected = await session.scalars(
+        select(VenueEvent.wallet_public_id)
+        .where(
+            VenueEvent.mode == "live",
+            VenueEvent.event_type == "fill_observed",
+            VenueEvent.wallet_public_id.is_not(None),
+            where_current_revision(VenueEvent.known_to),
+            VenueEvent.id > func.coalesce(projected_watermark, 0),
+        )
+        .distinct()
+    )
+    wallets.update(wallet for wallet in unprojected if wallet is not None)
+    return sorted(wallets)
 
 
 async def _require_halted_mode(session: AsyncSession) -> None:

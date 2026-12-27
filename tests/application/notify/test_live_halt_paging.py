@@ -1,6 +1,7 @@
 """Page the owner for every live halt latch, whatever wrote it."""
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC
@@ -14,6 +15,7 @@ from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy import update
 
 from snapper.application.notify import live_halt_paging
@@ -21,6 +23,7 @@ from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_halt_paging import resolve_live_halt_recipients
 from snapper.application.trade import live_halt_protection
 from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
@@ -32,6 +35,7 @@ from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import LatchedEpisode
+from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
@@ -863,17 +867,18 @@ def test_revoked_and_contradicted_alert_bodies_cap_at_500_chars() -> None:
     assert contradicted_row["body"].endswith("…")
 
 
-@pytest.mark.parametrize("kind", ["order", "position"])
+@pytest.mark.parametrize("kind", ["order", "order_skewed_bus_time", "position"])
 async def test_released_halt_ignores_post_release_order_and_position(
     halt_repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
-    kind: Literal["order", "position"],
+    kind: Literal["order", "order_skewed_bus_time", "position"],
 ) -> None:
     """Post-release orders and positions never trigger protection alerts for a released halt.
 
-    Given: A latched halt released with no inventory marker, no overlapping working order
-        and no overlapping non-flat position, followed by an unrelated post-release order
-        or non-flat position.
+    Given: A latched halt released with no inventory marker, no overlapping working order,
+        no unprojected fills and no overlapping non-flat position, followed by an unrelated
+        post-release order (including one with bus timestamp before release) or non-flat
+        position (even with a skewed timestamp).
     When: ``read_halt_protection(..., active=False)`` and ``LiveHaltPagingScanner.run_once``
         run past the five-minute follow-up deadline.
     Then: Protection resolves ``known`` with no orders, only the initial stop page is emitted
@@ -889,16 +894,17 @@ async def test_released_halt_ignores_post_release_order_and_position(
             await live_halt_paging.latched_episodes(session, datetime.min.replace(tzinfo=UTC))
         )[0].latched_at
     after = released.changed_at + timedelta(seconds=10)
-    if kind == "order":
+    skewed_before = released.changed_at - timedelta(seconds=1)
+    if kind in ("order", "order_skewed_bus_time"):
         post_order = halt_order("post-release", status="dispatched")
         post_order.created_at = after
-        post_order.timestamp = after
+        post_order.timestamp = skewed_before if kind == "order_skewed_bus_time" else after
         post_order.exchange_order_id = None
         await add_rows(halt_repo, post_order)
     else:
         await seed_position(halt_repo, 1.0)
         async with halt_repo.session() as session:
-            await session.execute(update(Position).values(timestamp=after))
+            await session.execute(update(Position).values(timestamp=skewed_before))
             await session.commit()
 
     async with halt_repo.session() as session:
@@ -919,50 +925,63 @@ async def test_released_halt_ignores_post_release_order_and_position(
     assert all(r["title"] == "Live trading stopped" for r in rows)
 
 
-@pytest.mark.parametrize("kind", ["order_revised_after_release", "position", "tracked_cancel"])
-async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
+async def _setup_released_overlap_case(
     halt_repo: SQLAlchemyRepository,
-    monkeypatch: pytest.MonkeyPatch,
-    kind: Literal["order_revised_after_release", "position", "tracked_cancel"],
+    episode: str,
+    latched_at: datetime,
+    kind: Literal[
+        "override_unresolved_late_fill",
+        "position_just_past_latch",
+        "unprojected_fill_at_reset",
+        "tracked_cancel",
+    ],
 ) -> None:
-    """Released halts keep inventory requirements and late outcomes for overlapping activity.
-
-    Given: A released halt without venue inventory that overlapped either a working order
-        (whose current SCD2 revision moved past release), a non-flat position, or an
-        episode-tracked order targeted by a sweep cancel command.
-    When: Scans run at ``latched_at + 4m59s``, ``+5m`` and ``+6m``.
-    Then: Protection remains ``pending``, the follow-up waits until the five-minute boundary,
-        and emits once per recipient without breaking deduplication.
-    """
-    episode = await _latch(halt_repo)
-    async with halt_repo.session() as session:
-        latched_at = (await read_live_halt(session)).latched_at
-    assert latched_at is not None
-    await set_live_mode(halt_repo, "halted")
-    async with halt_repo.session() as session:
-        released = await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
-        await session.commit()
+    """Seed one pre-reset overlap case, reset the halt, then apply any post-reset event."""
     before = latched_at - timedelta(seconds=5)
-    after = released.changed_at + timedelta(seconds=10)
-
-    if kind == "order_revised_after_release":
-        earlier = halt_order("overlap-ord", status="created")
-        earlier.created_at = before
-        earlier.timestamp = before
-        earlier.known_to = after
-        earlier.exchange_order_id = None
-        current = halt_order("overlap-ord", status="dispatched")
-        current.public_id = earlier.public_id
-        current.created_at = before
-        current.timestamp = after
-        current.exchange_order_id = None
-        await add_rows(halt_repo, earlier, current)
-    elif kind == "position":
+    override = False
+    pre_order: TradeCommand | None = None
+    if kind == "override_unresolved_late_fill":
+        pre_order = halt_order("pre-unresolved", status="accepted")
+        pre_order.created_at = before
+        pre_order.timestamp = before
+        await add_rows(halt_repo, pre_order)
+        override = True
+    elif kind == "position_just_past_latch":
         await seed_position(halt_repo, 1.0)
         async with halt_repo.session() as session:
-            await session.execute(update(Position).values(timestamp=before))
+            await session.execute(
+                update(Position).values(
+                    timestamp=before, known_to=latched_at + timedelta(microseconds=1)
+                )
+            )
             await session.commit()
-    else:
+    elif kind == "unprojected_fill_at_reset":
+        await add_rows(halt_repo, halt_event("unprojected-fill", side="buy", size=1.0))
+
+    async with halt_repo.session() as session:
+        released = await reset_live_halt(
+            session,
+            "Reviewed",
+            OWNER_ACTOR,
+            episode_id=episode,
+            acknowledged=LiveHaltResetAcknowledgement(override_unresolved=override),
+        )
+        await session.commit()
+    after = released.changed_at + timedelta(seconds=10)
+    if kind == "override_unresolved_late_fill":
+        assert pre_order is not None
+        async with halt_repo.session() as session:
+            await session.execute(
+                update(TradeCommand)
+                .where(TradeCommand.public_id == pre_order.public_id)
+                .values(status="filled", terminal_at=after)
+            )
+            await session.commit()
+        await seed_position(halt_repo, 1.0)
+        async with halt_repo.session() as session:
+            await session.execute(update(Position).values(timestamp=after))
+            await session.commit()
+    elif kind == "tracked_cancel":
         target = halt_order("tracked-ord", status="accepted")
         target.order_type = "stop-loss"
         target.reduce_only = True
@@ -992,6 +1011,43 @@ async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
         )
         await add_rows(halt_repo, target, cancel)
 
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "override_unresolved_late_fill",
+        "position_just_past_latch",
+        "unprojected_fill_at_reset",
+        "tracked_cancel",
+    ],
+)
+async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: Literal[
+        "override_unresolved_late_fill",
+        "position_just_past_latch",
+        "unprojected_fill_at_reset",
+        "tracked_cancel",
+    ],
+) -> None:
+    """Released halts keep inventory requirements and late outcomes via causal reset records.
+
+    Given: A released halt without venue inventory covering: (1) an overridden unresolved
+        order that later fills and projects its first non-flat position after release,
+        (2) a position closing one microsecond after ``latched_at``, (3) an unprojected live
+        fill already committed before reset, or (4) an episode-tracked cancel target.
+    When: Scans run at ``latched_at + 4m59s``, ``+5m`` and ``+6m``.
+    Then: Protection remains ``pending``, the follow-up waits until the five-minute boundary,
+        and emits once per recipient without breaking deduplication.
+    """
+    episode = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    await set_live_mode(halt_repo, "halted")
+    await _setup_released_overlap_case(halt_repo, episode, latched_at, kind)
+
     async with halt_repo.session() as session:
         protection = await read_halt_protection(session, episode, latched_at, active=False)
     assert protection.protective_cancels_state == "pending"
@@ -1017,18 +1073,112 @@ async def test_released_halt_keeps_overlapping_and_episode_owned_evidence(
     assert all(row["title"] == "Live halt protection update" for row in followups)
 
 
-async def test_released_protection_falls_back_when_latch_row_missing(
+async def test_released_halt_excludes_position_closed_exactly_at_latch(
     halt_repo: SQLAlchemyRepository,
 ) -> None:
-    """Missing historical latch rows fall back cleanly without raising.
+    """Half-open SCD2 ``[timestamp, known_to)`` excludes a position ending at ``latched_at``.
 
-    Given: No latched row exists for ``missing-episode``, and an unrelated working order exists.
+    Given: A non-flat position whose ``known_to`` equals ``latched_at`` exactly.
+    When: The halt is reset without inventory and protection is read.
+    Then: The wallet is excluded from ``exposed_position_wallets`` and protection is ``known``.
+    """
+    episode = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    await seed_position(halt_repo, 1.0)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position).values(
+                timestamp=latched_at - timedelta(seconds=5), known_to=latched_at
+            )
+        )
+        await session.commit()
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+        await session.commit()
+    async with halt_repo.session() as session:
+        payload = await session.scalar(
+            select(Control.payload).where(
+                Control.client_public_id == episode,
+                Control.message_type == "live-halt-reset",
+            )
+        )
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    assert json.loads(payload or "{}")["exposed_position_wallets"] == []
+    assert protection.protective_cancels_state == "known"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [None, "{bad-json", "[]", json.dumps({"unresolved_orders": "bad"})],
+    ids=["missing", "invalid-json", "non-dict", "invalid-unresolved"],
+)
+async def test_released_protection_falls_back_when_reset_audit_unusable(
+    halt_repo: SQLAlchemyRepository, payload: str | None
+) -> None:
+    """Missing or malformed reset audits fail closed to unbounded reads.
+
+    Given: An episode without a usable ``live-halt-reset`` audit row and a working order.
     When: ``read_halt_protection(..., active=False)`` runs.
-    Then: The episode stays ``pending`` instead of silently clearing requirements.
+    Then: Protection stays ``pending`` instead of silently clearing requirements.
     """
     await add_rows(halt_repo, halt_order("unbounded"))
+    if payload is not None:
+        async with halt_repo.session() as session:
+            session.add(
+                Control(
+                    transport="rest",
+                    direction="inbound",
+                    message_type="live-halt-reset",
+                    outcome="ok",
+                    payload=payload,
+                    client_public_id="bad-episode",
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=datetime.now(UTC),
+                )
+            )
+            await session.commit()
     async with halt_repo.session() as session:
         protection = await read_halt_protection(
-            session, "missing-episode", datetime.now(UTC) - timedelta(minutes=1), active=False
+            session, "bad-episode", datetime.now(UTC) - timedelta(minutes=1), active=False
         )
+    assert protection.protective_cancels_state == "pending"
+
+
+async def test_released_protection_handles_legacy_reset_audit_and_venue_tokens(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Legacy reset audits without ``exposed_position_wallets`` fall back on positions safely.
+
+    Given: A legacy ``live-halt-reset`` row containing only ``unresolved_orders`` with a
+        non-UUID venue identity token, plus a non-flat position overlapping the episode.
+    When: ``read_halt_protection(..., active=False)`` runs.
+    Then: Non-UUID tokens are ignored without crashing and the legacy position fallback keeps
+        protection ``pending``.
+    """
+    episode = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    await seed_position(halt_repo, 1.0)
+    async with halt_repo.session() as session:
+        session.add(
+            Control(
+                transport="rest",
+                direction="inbound",
+                message_type="live-halt-reset",
+                outcome="ok",
+                payload=json.dumps({"unresolved_orders": [f"{HALT_WALLET}:kraken:venue-1"]}),
+                client_public_id=episode,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=datetime.now(UTC),
+            )
+        )
+        await session.commit()
+    async with halt_repo.session() as session:
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
     assert protection.protective_cancels_state == "pending"
