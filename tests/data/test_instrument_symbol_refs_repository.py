@@ -4,10 +4,13 @@ Pins canonical source-venue symbol resolution, batched finalized candle ranges,
 and exact wallet/mode fill-shard discovery used by the timeline service.
 """
 
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from math import inf
 from pathlib import Path
 
 import pytest
@@ -407,6 +410,180 @@ class TestGetPnlTimelineCandles:
         }
         assert [row["open_at"] for row in rows] == sorted(row["open_at"] for row in rows)
         assert all(set(row) == {"instrument_public_id", "open_at", "close"} for row in rows)
+
+    async def test_interval_read_returns_only_the_requested_opens(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """Single minutes and ranges combine across batches, in range-read order."""
+        start = _NOW - timedelta(hours=12)
+        opens = [start + timedelta(minutes=index) for index in range(602)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD, _INST_PAPER], _NOW)
+        singles = [(open_at, open_at) for open_at in opens[1:402]]
+        ranges = [(opens[410], opens[412]), (opens[500], opens[599])]
+        rows = await repository.get_pnl_timeline_candles_in(refs, [*ranges, *singles], _NOW)
+        expected = [*opens[1:402], *opens[410:413], *opens[500:600]]
+        assert [(row["open_at"], row["instrument_public_id"]) for row in rows] == [
+            (open_at, instrument)
+            for open_at in expected
+            for instrument in sorted((_INST_USD, _INST_PAPER))
+        ]
+
+    async def test_interval_batches_share_one_snapshot(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A correction committed between two batches is seen by all of them or none.
+
+        Given: Two bars at 100 and a batch size that needs one statement each.
+        When: Another connection commits 200 for both right after the first one.
+        Then: The running read keeps both old closes, the next read has both new.
+        """
+        opens = [_NOW - timedelta(minutes=10), _NOW - timedelta(minutes=5)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        monkeypatch.setattr("snapper.data.repository._PNL_EXACT_MINUTE_BATCH", 1)
+        path = repository.engine.url.database
+        assert path is not None
+        reads: list[str] = []
+
+        def _correct_after_first_read(
+            connection: object,
+            cursor: object,
+            statement: str,
+            *details: object,
+        ) -> None:
+            """Rewrite both bars from a second connection after the first read."""
+            if not statement.startswith("SELECT"):
+                return
+            if not reads:
+                with closing(sqlite3.connect(path)) as other, other:
+                    other.execute("UPDATE candles SET close = 200.0")
+            reads.append(statement)
+
+        intervals = [(open_at, open_at) for open_at in opens]
+        sa_event.listen(
+            repository.engine.sync_engine, "after_cursor_execute", _correct_after_first_read
+        )
+        try:
+            during = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        finally:
+            sa_event.remove(
+                repository.engine.sync_engine, "after_cursor_execute", _correct_after_first_read
+            )
+        after = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        assert len(reads) == 2
+        assert [row["close"] for row in during] == [100.0, 100.0]
+        assert [row["close"] for row in after] == [200.0, 200.0]
+
+    async def test_unsorted_overlapping_intervals_return_each_bar_once(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The order and overlap of the intervals don't change what is read.
+
+        Given: Three bars and a batch size of one interval.
+        When: They are requested by unsorted intervals that overlap.
+        Then: Every bar returns once, in time order.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", 1)
+        opens = [_NOW - timedelta(minutes=age) for age in (30, 20, 10)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        intervals = [(opens[1], opens[2]), (opens[2], opens[2]), (opens[0], opens[1])]
+        rows = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        assert [row["open_at"] for row in rows] == opens
+
+    async def test_many_source_series_are_read_in_bounded_statements(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Source series are split, so no statement exceeds the parameter limit.
+
+        Given: One bar, two source series and a batch size of one series.
+        When: The bars of both series are requested.
+        Then: Two statements run and the stored bar returns.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_SOURCE_SERIES_BATCH", 1)
+        async with repository.session() as session:
+            session.add(_candle(_INST_USD, _NOW - timedelta(minutes=5), 100.0))
+            await session.commit()
+        (ref,) = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        other = ref.copy()
+        other["native_symbol"] = "UNKNOWN"
+        reads: list[str] = []
+
+        def _count_read(
+            connection: object, cursor: object, statement: str, *details: object
+        ) -> None:
+            """Record every read statement."""
+            if statement.startswith("SELECT"):
+                reads.append(statement)
+
+        engine = repository.engine.sync_engine
+        sa_event.listen(engine, "after_cursor_execute", _count_read)
+        try:
+            rows = await repository.get_pnl_timeline_candles(
+                [other, ref], _NOW - timedelta(minutes=10), _NOW, _NOW
+            )
+        finally:
+            sa_event.remove(engine, "after_cursor_execute", _count_read)
+        assert len(reads) == 2
+        assert [row["close"] for row in rows] == [100.0]
+
+    async def test_latest_read_finds_one_usable_minute_per_interval(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Each gap yields its latest minute whose closes agree and are positive.
+
+        Given: A listing and a later withdrawn twin of the same series. In the first gap the newest
+            minutes contradict each other, are zero, negative or infinite, and the
+            one before them agrees. The second gap is empty, the third has one bar.
+        When: The latest bars are read, one gap per statement.
+        Then: Only the agreeing minute and the single bar return.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", 1)
+        twin = "00000000-0000-7000-8000-000000000bff"
+        start = _NOW - timedelta(hours=9)
+        opens = [start + timedelta(minutes=index) for index in range(100)]
+        async with repository.session() as session:
+            session.add_all(
+                [
+                    _instrument(twin, _SPID_USD, "kraken", known_to=_NOW + timedelta(minutes=1)),
+                    _candle(_INST_USD, opens[0], 90.0),
+                    _candle(_INST_USD, opens[1], 101.0),
+                    _candle(twin, opens[1], 101.0),
+                    _candle(_INST_USD, opens[2], 0.0),
+                    _candle(_INST_USD, opens[3], -5.0),
+                    _candle(_INST_USD, opens[4], inf),
+                    _candle(_INST_USD, opens[5], 103.0),
+                    _candle(twin, opens[5], 104.0),
+                    _candle(_INST_USD, opens[6], 105.0, complete=False),
+                    _candle(_INST_USD, opens[80], 107.0),
+                ]
+            )
+            await session.commit()
+        ref = (await repository.get_instrument_symbol_refs([_INST_PAPER], _NOW))[0]
+        gaps = [(opens[0], opens[9]), (opens[20], opens[29]), (opens[70], opens[99])]
+        rows = await repository.get_pnl_latest_timeline_candles(ref, gaps, _NOW)
+        assert [(row["instrument_public_id"], row["open_at"], row["close"]) for row in rows] == [
+            (_INST_PAPER, opens[1], 101.0),
+            (_INST_PAPER, opens[1], 101.0),
+            (_INST_PAPER, opens[80], 107.0),
+        ]
+        assert await repository.get_pnl_latest_timeline_candles(ref, [gaps[1]], _NOW) == []
+        assert await repository.get_pnl_latest_timeline_candles(ref, [], _NOW) == []
+
+    async def test_interval_read_without_refs_or_intervals_is_empty(
+        self, repository: SQLAlchemyRepository
+    ) -> None:
+        """Nothing to look up, or nowhere to look, returns nothing."""
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        assert await repository.get_pnl_timeline_candles_in([], [(_NOW, _NOW)], _NOW) == []
+        assert await repository.get_pnl_timeline_candles_in(refs, [], _NOW) == []
 
     async def test_returns_candle_version_known_at_as_of(
         self,

@@ -263,6 +263,9 @@ def _seeded_repo() -> AsyncMock:
             },
         ]
     )
+    repo.get_pnl_timeline_candles_in = AsyncMock(
+        return_value=repo.get_pnl_timeline_candles.return_value
+    )
     repo.get_candles = AsyncMock(
         return_value=[
             _candle(t0 - timedelta(minutes=1), 105.0),

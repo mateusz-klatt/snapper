@@ -714,6 +714,29 @@ async def test_order_stays_here_if_somebody_steps_in(
     assert world.events() == [("open", 1, SENT), ("open", 1, EXPIRED)]
 
 
+async def test_rehearsal_does_not_hold_up_a_real_order(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send a real order although somebody asks for a rehearsal at the same moment.
+
+    Given: A strategy that wants a position with real money.
+    When: A rehearsal is asked for while the pass still reads Kraken, even one that can't
+        be read.
+    Then: The order leaves, and the loop reports no wrong setting.
+    """
+    read_account = world.kraken.read_account
+
+    async def ask_and_read(instrument: str) -> KeeperAccount:
+        """Store a rehearsal in the middle of the pass."""
+        world.tables.instructions = replace(world.tables.instructions, rehearsal="play")
+        return await read_account(instrument)
+
+    monkeypatch.setattr(world.kraken, "read_account", ask_and_read)
+    await world.passes("09:03", "09:04")
+    assert len(world.kraken.sent) == 1
+    assert world.events() == [("open", 1, SENT), ("open", 1, ACCEPTED)]
+
+
 async def test_hanging_call_does_not_stop_the_other_contract(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

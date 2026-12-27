@@ -5,6 +5,8 @@ The real loop answers here. It makes one pass whenever the operator waits.
 
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 
@@ -13,6 +15,7 @@ import pytest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
+from snapper.application.futures_keeper.requests import KeeperRequestUnknownError
 from snapper.application.futures_keeper.requests import describe
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -23,6 +26,8 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
@@ -77,9 +82,16 @@ class Office:
             asked_by="desk",
         )
 
-    def book(self, clock: str, *, result: Decimal | None = None, instrument: str = ETH) -> None:
+    def book(
+        self,
+        clock: str,
+        *,
+        result: Decimal | None = None,
+        instrument: str = ETH,
+        mode: KeeperMode = "live",
+    ) -> None:
         """Store a strategy's round that is open, or that is over with a result per unit."""
-        scope, day, moment = scope_of(instrument), at(clock).date(), at(clock)
+        scope, day, moment = scope_of(instrument, mode), at(clock).date(), at(clock)
         opening = KeeperOrder(scope, day, 0, "open", 1)
         self.tables.records += [
             KeeperRecord(opening, SENT, BUY, LOT, moment, PRICE, ends_at=at("15:00")),
@@ -439,3 +451,249 @@ async def test_status_describes_settings_and_records(office: Office) -> None:
     ]
     office.tables.instructions = replace(office.tables.instructions, targets=None)
     assert describe(await office.desk.read(), office.clock())["targets"] == {BTC: None, ETH: None}
+
+
+def _rehearse(office: Office, clock: str = "12:00") -> None:
+    """Set the switch to rehearsals and the time to one without the strategy."""
+    office.clock.move_to(clock)
+    office.tables.instructions = replace(office.tables.instructions, switch="dry_run")
+
+
+async def test_handed_in_requests_do_not_wait_for_the_loop(office: Office) -> None:
+    """Hand in a test and its end, and let the loop do both later.
+
+    Given: A switch for rehearsals and the strategy's hours over.
+    When: Somebody hands in a test, the loop runs, and then the end of the test.
+    Then: Nothing is printed or waited for, the loop plays both, and Kraken hears nothing.
+    """
+    _rehearse(office)
+    stored = await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.rehearsal == stored.document
+    assert not office.tables.records
+    await office.wait(5)
+    (played,) = (await office.desk.read()).of("dry_run", ETH)
+    assert (played.first.round_number, played.is_over) == (stored.round_number, False)
+    await office.desk.hand_in_end(office.request(None))
+    for _ in range(10):
+        await office.wait(5)
+    (played,) = (await office.desk.read()).of("dry_run", ETH)
+    assert played.is_over
+    assert not office.kraken.sent
+    assert not office.lines
+
+
+@pytest.mark.parametrize(
+    ("clock", "is_refused"),
+    [("07:40", False), ("07:41", True), ("09:59", True), ("10:00", False), ("23:30", False)],
+)
+async def test_handed_in_test_leaves_the_strategy_its_hours(
+    office: Office, clock: str, is_refused: bool
+) -> None:
+    """Refuse a test that could still be open when the strategy wants to open.
+
+    Given: A strategy that opens between nine and ten, and a test of an hour that may begin
+        five minutes late and needs time to close.
+    When: Somebody hands in a test at different times.
+    Then: It is refused from 80 minutes before nine until ten.
+    """
+    _rehearse(office, clock)
+    if is_refused:
+        with pytest.raises(KeeperRequestError, match="the strategy may open a position"):
+            await office.desk.hand_in_test(office.request(mode="dry_run"))
+    else:
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert (office.tables.instructions.rehearsal is None) is is_refused
+
+
+async def test_handed_in_test_needs_what_every_test_needs(office: Office) -> None:
+    """Keep the checks of the command.
+
+    Given: A switch that is off.
+    When: Somebody hands in a test.
+    Then: It is refused and nothing is stored.
+    """
+    _rehearse(office)
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    with pytest.raises(KeeperRequestError, match="Nothing was asked for: the switch is off"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.rehearsal is None
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("nothing", "nothing is open"),
+        ("strategy", "the position belongs to the strategy"),
+        ("waiting", "the loop still has the"),
+    ],
+)
+async def test_handed_in_end_is_only_for_tests(office: Office, case: str, message: str) -> None:
+    """Never end what isn't a test, and never replace a request that waits.
+
+    Given: No position, one of the strategy, or a request that the loop hasn't seen.
+    When: Somebody hands in the end of a test.
+    Then: It is refused and the stored request stays.
+    """
+    _rehearse(office)
+    if case == "strategy":
+        office.book("09:10", mode="dry_run")
+    if case == "waiting":
+        await office.tables.save_request(office.request(instrument=BTC, mode="dry_run"))
+    stored = office.tables.instructions.rehearsal
+    with pytest.raises(KeeperRequestError, match=f"Nothing was asked for: {message}"):
+        await office.desk.hand_in_end(office.request(None))
+    assert office.tables.instructions.rehearsal == stored
+
+
+async def test_handed_in_request_never_replaces_a_faster_one(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lose against an operator who asks at the same moment.
+
+    Given: An operator whose request arrives after the look at the settings.
+    When: Somebody hands in a test.
+    Then: It is refused, and the operator's request stays.
+    """
+    _rehearse(office)
+    faster = office.request(None, instrument=BTC, mode="dry_run")
+    replace_rehearsal = office.tables.replace_rehearsal
+
+    async def arrive_late(request: KeeperRequest, expected: JsonValue) -> bool:
+        """Let the operator be faster."""
+        await office.tables.save_request(faster)
+        return await replace_rehearsal(request, expected)
+
+    monkeypatch.setattr(office.tables, "replace_rehearsal", arrive_late)
+    with pytest.raises(KeeperRequestError, match="another request arrived first"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+    assert office.tables.instructions.rehearsal == faster.document
+
+
+async def test_handed_in_request_without_an_answer_is_unknown(office: Office) -> None:
+    """Don't call a request refused that may be stored.
+
+    Given: A database that doesn't answer the write.
+    When: Somebody hands in a test.
+    Then: The error says that nobody knows.
+    """
+    _rehearse(office)
+    office.tables.failures.add("replace_rehearsal")
+    with pytest.raises(KeeperRequestUnknownError, match="Nobody knows whether"):
+        await office.desk.hand_in_test(office.request(mode="dry_run"))
+
+
+async def test_handed_in_requests_never_touch_real_money(office: Office) -> None:
+    """Leave the live request alone, whatever the caller writes into the mode.
+
+    Given: An operator's request to close with real money.
+    When: Somebody hands in a test and its end, both marked as live.
+    Then: Both are rehearsals, and the operator's request is still the last live one.
+    """
+    _rehearse(office)
+    await office.tables.save_request(office.request(None))
+    real = office.tables.instructions.request
+    test = await office.desk.hand_in_test(office.request())
+    await office.wait(5)
+    end = await office.desk.hand_in_end(office.request(None))
+    assert (test.mode, end.mode) == ("dry_run", "dry_run")
+    assert end.ends_round == test.round_number
+    assert office.tables.instructions.request == real
+    assert not office.kraken.sent
+
+
+async def test_a_second_end_is_refused_while_the_first_waits(office: Office) -> None:
+    """Make a repeated end harmless.
+
+    Given: A played test whose end was handed in, and a loop that hasn't seen it.
+    When: Somebody hands in the end again.
+    Then: It is refused, until the test is over. Then nothing is open any more.
+    """
+    _rehearse(office)
+    await office.desk.hand_in_test(office.request())
+    await office.wait(5)
+    await office.desk.hand_in_end(office.request(None))
+    with pytest.raises(KeeperRequestError, match="the loop still has the request to close"):
+        await office.desk.hand_in_end(office.request(None))
+    for _ in range(10):
+        await office.wait(5)
+    with pytest.raises(KeeperRequestError, match="nothing is open"):
+        await office.desk.hand_in_end(office.request(None))
+
+
+@pytest.mark.parametrize(
+    ("clock", "targets", "is_refused"),
+    [
+        (
+            "09:30",
+            {ETH: TARGET, BTC: {**TARGET, "open_from": "08:00", "open_until": "08:01"}},
+            True,
+        ),
+        ("10:00", {ETH: TARGET, BTC: TARGET}, False),
+        ("09:30", {BTC: {**TARGET, "open_from": "08:00", "open_until": "08:01"}}, False),
+        (
+            "09:30",
+            {ETH: "wrong", BTC: {**TARGET, "open_from": "08:00", "open_until": "08:01"}},
+            False,
+        ),
+    ],
+)
+async def test_an_operators_rehearsal_to_close_stays_as_long_as_it_counts(
+    office: Office, clock: str, targets: JsonObject, is_refused: bool
+) -> None:
+    """Don't bring back a wish of the strategy that an operator has ended.
+
+    Given: An operator who closed ETH in a rehearsal, while its strategy may still open.
+    When: Somebody hands in a test of BTC, whose own opening hours are over.
+    Then: It is refused until the strategy for ETH may not open any more. Without a valid
+        target for ETH nothing could open anyway.
+    """
+    _rehearse(office, clock)
+    office.tables.instructions = replace(office.tables.instructions, targets=targets)
+    closing = office.request(None, mode="dry_run").model_copy(update={"asked_at": at("09:20")})
+    await office.tables.save_request(closing)
+    if is_refused:
+        with pytest.raises(KeeperRequestError, match="still holds the strategy back"):
+            await office.desk.hand_in_test(office.request(instrument=BTC))
+        assert office.tables.instructions.rehearsal == closing.document
+    else:
+        await office.desk.hand_in_test(office.request(instrument=BTC))
+
+
+async def test_older_rehearsal_to_close_is_not_replaced(office: Office) -> None:
+    """Protect an operator's request that an older version has stored.
+
+    Given: A rehearsal to close ETH in the place for real money, and nothing open.
+    When: Somebody hands in a test of BTC while the strategy for ETH may still open.
+    Then: It is refused, and the status shows the old request.
+    """
+    _rehearse(office, "09:30")
+    closing = office.request(None, mode="dry_run").document
+    early = {**TARGET, "open_from": "08:00", "open_until": "08:01"}
+    office.tables.instructions = replace(
+        office.tables.instructions, request=closing, targets={ETH: TARGET, BTC: early}
+    )
+    with pytest.raises(KeeperRequestError, match="still holds the strategy back"):
+        await office.desk.hand_in_test(office.request(instrument=BTC))
+    assert office.tables.instructions.rehearsal is None
+    assert describe(await office.desk.read(), office.clock())["last_rehearsal"] == closing
+
+
+@pytest.mark.parametrize(("minutes", "is_refused"), [(81, False), (79, True), (30, True)])
+async def test_clock_change_does_not_shorten_the_time_before_the_strategy(
+    office: Office, minutes: int, is_refused: bool
+) -> None:
+    """Count real minutes when the clocks go forward.
+
+    Given: A strategy that opens at 3:10 on the night in which 2:00 becomes 3:00.
+    When: Somebody hands in a test some minutes before that.
+    Then: It is refused from 80 real minutes before.
+    """
+    _rehearse(office)
+    target = {**TARGET, "open_from": "03:10", "open_until": "04:00"}
+    office.tables.instructions = replace(office.tables.instructions, targets={ETH: target})
+    office.clock.now = datetime(2026, 3, 29, 1, 10, tzinfo=UTC) - timedelta(minutes=minutes)
+    if is_refused:
+        with pytest.raises(KeeperRequestError, match="the strategy may open a position"):
+            await office.desk.hand_in_test(office.request())
+    else:
+        await office.desk.hand_in_test(office.request())

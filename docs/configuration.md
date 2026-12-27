@@ -1007,14 +1007,15 @@ not listed below off as well; Snapper needs none of them.
 
 The executor of a Kraken Futures wallet runs a small loop, the futures target
 keeper. It holds what a paper strategy decided, with at most one position in
-`BTC-USD-PERP` and one in `ETH-USD-PERP`. Three database settings steer it. The
+`BTC-USD-PERP` and one in `ETH-USD-PERP`. Four database settings steer it. The
 loop reads them in every pass, so a change needs no restart.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
-| `futures_keeper_request` | not set | The last request of an operator as JSON: a test by hand, or no position. |
+| `futures_keeper_request` | not set | The last request of an operator with real money as JSON: a test by hand, or no position. |
+| `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed
     at its end.
@@ -1059,7 +1060,7 @@ An example for `futures_keeper_targets`:
 | `equity_floor_usd` | Value of the futures account that an opening order needs, at least twice `value_usd`. |
 | `loss_limit_usd` | Own loss after which nothing is opened any more. |
 
-An example for `futures_keeper_request`:
+An example for `futures_keeper_rehearsal`:
 
 ```json
 {
@@ -1073,10 +1074,12 @@ An example for `futures_keeper_request`:
 ```
 
 With `null` for both `side` and `size` the loop closes what it holds in this
-contract, and what the strategy wanted until then doesn't count any more. A test by hand starts within five minutes or not at all, and it ends
+contract, and what the strategy wanted until then doesn't count any more. With the
+number of a test in `ends_round` it closes only that test, and the strategy counts as
+before. A test by hand starts within five minutes or not at all, and it ends
 after an hour. It doesn't start either if the strategy opens a position first.
 The commands [`futures-keeper flat` and `futures-keeper test-target`](cli.md#futures-target-keeper)
-write this setting and say what became of the request.
+write the setting for their mode and say what became of the request.
 
 What the loop reports is described in
 [Futures target keeper](operations.md#futures-target-keeper).

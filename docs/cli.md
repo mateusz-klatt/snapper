@@ -2254,7 +2254,7 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
-    the targets, the last request, and open positions and results per contract.
+    the targets, the last request of each mode, and open positions and results per contract.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
@@ -2272,8 +2272,8 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
     says whether the test holds something, or why not, also if the strategy opened a
     position first.
 
-The loop knows only the last request. So finish one before you ask for the next. Any
-other request after `flat`, also one for the other contract or the other mode, lets
+The loop knows only the last request of each mode. So finish one before you ask for the
+next. Any other request after `flat` in the same mode, also one for the other contract, lets
 the strategy's older decision count again. To keep it out, set the switch to `off`.
 `flat` says so when it replaces a request that isn't done yet.
 
@@ -2673,7 +2673,7 @@ Copy the exact redirect URI shown in the ChatGPT connector's OAuth settings.
 | `--name NAME` | string | required | Exact client name for the future consent screen |
 | `--redirect-uri URI` | string, repeatable | required | Exact registered callback URI |
 | `--auth-method METHOD` | string | `client_secret_basic` | `client_secret_basic` or `client_secret_post` |
-| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.review.write`, `snapper.research.write` |
+| `--scope SCOPE` | string, repeatable | `snapper.read`, `offline_access` | Opt-in scopes from `snapper.read`, `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`, `snapper.futures`, `snapper.review.write`, `snapper.research.write` |
 
 Redirect URIs are stored without normalization because the authorization flow
 must compare them exactly. The command accepts HTTPS URIs and HTTP only for the
@@ -2688,6 +2688,7 @@ operators may opt a specific client in to `snapper.propose` (paper order
 proposals confirmed in the web app), `snapper.trade` (direct
 `submit_manual_order` and `cancel_order` without web confirmation — live
 wallets remain gated by `halted` and `live_caps_row_required`),
+`snapper.futures` (tests of the futures target keeper, only played),
 `snapper.review.write`, and `snapper.research.write`. `snapper.read` is always
 required.
 

@@ -9,6 +9,7 @@ from mcp.server import MCPServer
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.mcp.futures_keeper_tools import register_futures_keeper_tools
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
 from snapper.mcp.server import TOKEN_CLAIMS_CTX
@@ -60,6 +61,12 @@ def _build_catalog_server() -> PermissionAwareMCPServer:
         server,
         repository_getter=lambda: None,
         caps_enforcer_getter=lambda: None,
+        claims_getter=get_current_claims,
+    )
+    register_futures_keeper_tools(
+        server,
+        repository_getter=lambda: None,
+        settings_getter=lambda: None,
         claims_getter=get_current_claims,
     )
     return server

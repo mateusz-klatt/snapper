@@ -650,6 +650,19 @@ def _fx_row(
     }
 
 
+def _latest_usable_open(closes: Sequence[tuple[datetime, float]]) -> datetime | None:
+    """Find the latest open whose closes are positive, finite and all equal."""
+    by_open: dict[datetime, set[float]] = {}
+    for open_at, close in closes:
+        by_open.setdefault(open_at, set()).add(close)
+    usable = [
+        open_at
+        for open_at, values in by_open.items()
+        if len(values) == 1 and all(0 < value < math.inf for value in values)
+    ]
+    return max(usable, default=None)
+
+
 class FakeRepo:
     """Minimal repository double exposing only the reads the service uses."""
 
@@ -1010,6 +1023,54 @@ class FakeRepo:
         self.candle_calls.append((ref_list, start, end, as_of))
         requested = {ref["instrument_public_id"] for ref in refs}
         return [candle for candle in self._candles if candle["instrument_public_id"] in requested]
+
+    async def get_pnl_timeline_candles_in(
+        self,
+        refs: Sequence[InstrumentSymbolRefRow],
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Return the range read's candles that open inside one of the intervals."""
+        start = min(lower for lower, _ in open_intervals)
+        end = max(upper for _, upper in open_intervals)
+        return [
+            row
+            for row in await self.get_pnl_timeline_candles(refs, start, end, as_of)
+            if any(lower <= row["open_at"] <= upper for lower, upper in open_intervals)
+        ]
+
+    async def get_pnl_latest_timeline_candles(
+        self,
+        ref: InstrumentSymbolRefRow,
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlTimelineCandleRow]:
+        """Return the candles of each interval's latest agreeing positive minute."""
+        found: list[PnlTimelineCandleRow] = []
+        for lower, upper in open_intervals:
+            rows = [
+                row
+                for row in self._candles
+                if row["instrument_public_id"] == ref["instrument_public_id"]
+                and lower <= row["open_at"] <= upper
+            ]
+            latest = _latest_usable_open([(row["open_at"], row["close"]) for row in rows])
+            found.extend(row for row in rows if row["open_at"] == latest)
+        return found
+
+    async def get_pnl_latest_fx_rate_candles(
+        self,
+        plane: PnlFxRatePlane,
+        open_intervals: Sequence[tuple[datetime, datetime]],
+        as_of: datetime,
+    ) -> list[PnlFxRateRow]:
+        """Return the rates of each interval's latest agreeing positive minute."""
+        found: list[PnlFxRateRow] = []
+        for lower, upper in open_intervals:
+            rows = await self.get_pnl_fx_rate_candles([plane], lower, upper, as_of)
+            latest = _latest_usable_open([(row["open_at"], row["close"]) for row in rows])
+            found.extend(row for row in rows if row["open_at"] == latest)
+        return found
 
     async def get_pnl_fx_rate_exchanges(
         self,
@@ -1738,7 +1799,7 @@ class TestBuildWalletPnlSeries:
                 "live",
                 _T0,
                 oversized_end,
-                "1d",
+                "1m",
                 _T0,
             )
         assert "131,042 minute-instrument work units" in str(exc_info.value)
@@ -6122,7 +6183,7 @@ class TestAnchorEvidenceDefenses:
         """No-anchor history cannot bypass the public granularity contract."""
         repo = FakeRepo(has_anchor=False)
         historical_policy = PnlSeriesReadPolicy(allow_anchor_creation=False)
-        with pytest.raises(ValueError, match="Unsupported granularity"):
+        with pytest.raises(ValueError, match="unsupported granularity"):
             await build_wallet_pnl_series(
                 repo,
                 _W1,

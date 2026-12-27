@@ -25,6 +25,7 @@ import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
@@ -533,6 +534,59 @@ class SettingsService:
             f"Setting {key} updated to: {encrypted_value}"
             + (" (encrypted)" if is_encrypted else "")
         )
+
+    async def replace_futures_keeper_rehearsal(
+        self, value: JsonValue, expected: JsonValue, updated_by: str
+    ) -> bool:
+        """Store a rehearsal of the futures keeper if the stored one is still the expected one.
+
+        The comparison runs under the lock of the write. So a request that an operator stores
+        at the same moment is never lost.
+
+        Args:
+            value: The new request.
+            expected: The request that the caller has read, or None if there was none.
+            updated_by: Who asks.
+
+        Returns:
+            False if the stored request is another one. Then nothing changes.
+        """
+        text, now = self._serialize_value(value), datetime.now(UTC)
+
+        def revision(existing: Setting | None) -> dict[str, object] | None:
+            """Return the new version, or None if somebody else was faster."""
+            stored = None if existing is None else self._parse_value(existing.value)
+            if stored != expected:
+                return None
+            return {
+                "key": FUTURES_KEEPER_REHEARSAL,
+                "value": text,
+                "category": "system",
+                "description": None,
+                "is_encrypted": False,
+                "updated_by": updated_by,
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._tracker.next_sequence("settings"),
+            }
+
+        async with get_repository(self.db_url).session() as session:
+            await begin_scd2_write(session)
+            result = await upsert_scd2(
+                session,
+                Scd2UpsertSpec(
+                    model=Setting,
+                    match_filters=[Setting.key == FUTURES_KEEPER_REHEARSAL],
+                    bus_time=now,
+                    decide=revision,
+                    active_only=True,
+                ),
+            )
+            await session.commit()
+        if result.outcome == "unchanged":
+            return False
+        self._cache[FUTURES_KEEPER_REHEARSAL] = value
+        await self._broadcast_change(FUTURES_KEEPER_REHEARSAL, text, "system", updated_by, now=now)
+        return True
 
     async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:
         """Close the open version of a setting and make every process forget it.

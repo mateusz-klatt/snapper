@@ -543,6 +543,27 @@ to `caps_enforcer_getter` at registration.
     They need an OAuth login with the opt-in scope `snapper.propose`. The owner
     confirms or rejects each proposal in the web app, on the page of the orders.
 
+- **`start_futures_test(instrument, side, size)`**,
+    **`end_futures_test(instrument)`** and **`get_futures_keeper()`** — tests of
+    the [futures target keeper](cli.md#futures-target-keeper) in `BTC-USD-PERP`
+    or `ETH-USD-PERP`. They are always played (`dry_run`) with real prices, and
+    no order is sent to Kraken. A test with real money stays the command
+    `futures-keeper test-target` on the host.
+    The answer comes at once and says only that something was asked for. The test
+    begins within five minutes or not at all and ends after 60 minutes: see
+    `get_futures_keeper`. Nothing is asked for (`futures_request_refused`) while
+    the switch isn't `dry_run`, while another request waits, while a position is
+    open in the contract, after the loss limit, and from 80 minutes before the
+    strategy may open until it no longer may. `end_futures_test` ends only
+    the open test and never a position of the strategy. After `futures_request_unknown` look at
+    `get_futures_keeper` before you ask again.
+    `get_futures_keeper` shows rehearsals only. Requests, positions and results
+    with real money, the wallet, and whether the keeper trades live stay with the
+    command `futures-keeper status` on the host.
+    They need an OAuth login with the opt-in scope `snapper.futures`. The person
+    who approved the login must be an active administrator at the time of the
+    call, else the answer is `futures_keeper_needs_admin`.
+
 - **`get_ohlcv(exchange, instrument, timeframe, since?, until?,
     limit=200)`** — OHLCV candles for a venue + instrument. Range
     mode (both `since` + `until` ISO 8601 UTC) returns chronological
@@ -1271,10 +1292,11 @@ Default web OAuth connectors remain **read-only** (`snapper.read` and
 `offline_access`, and provisioning, consent, token issuance, and token
 verification refuse every write scope. With `MCP_CHATGPT_READ_ONLY=false`,
 operators can opt a specific client (for example the owner's ChatGPT connector)
-in to any combination of the closed 7-scope catalog: `snapper.read` (required),
+in to any combination of the closed 8-scope catalog: `snapper.read` (required),
 `offline_access`, `snapper.account.read`, `snapper.propose`, `snapper.trade`,
+`snapper.futures`,
 `snapper.review.write`, and `snapper.research.write`. Discovery then advertises
-all 7 scopes, while `/authorize` applies RFC 6749 §3.3 narrowing against each
+all 8 scopes, while `/authorize` applies RFC 6749 §3.3 narrowing against each
 client's registered `allowed_scopes` so existing read-only clients keep their
 exact read-only grant. Flipping `MCP_CHATGPT_READ_ONLY` back to `true` and
 restarting/reloading serving processes (bootstrap settings are cached at app
@@ -1309,6 +1331,8 @@ page: `snapper.propose` (`propose_order`, `list_order_proposals`,
 `withdraw_order_proposal`), `snapper.trade` (`submit_manual_order`,
 `cancel_order` — places and cancels orders directly without web confirmation;
 live wallets stay blocked while `halted` or without a `user_trading_caps` row),
+`snapper.futures` (`get_futures_keeper`, `start_futures_test`,
+`end_futures_test` — played only, nothing is sent to Kraken),
 `snapper.review.write` (`submit_ai_review_decision`, `list_pending_ai_reviews`),
 and `snapper.research.write` (`submit_market_view`,
 `list_pending_research_rounds`). `list_venue_account_states`,
@@ -1333,7 +1357,7 @@ only after all three of these steps:
     ```
 
 2. **Let the assistant ask for it.** With `MCP_CHATGPT_READ_ONLY=false`,
-    discovery lists all 7 valid scopes, and `/authorize` narrows requested
+    discovery lists all 8 valid scopes, and `/authorize` narrows requested
     valid scopes down to the client's registered `allowed_scopes`
     (RFC 6749 §3.3). With `MCP_CHATGPT_READ_ONLY=true` (default), enter the
     three read scopes in the assistant's OAuth settings.
