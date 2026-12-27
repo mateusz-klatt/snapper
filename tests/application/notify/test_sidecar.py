@@ -45,6 +45,7 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
+from snapper.application.notify.rules.critical_system_error import CriticalSystemErrorRule
 from snapper.application.notify.sidecar import _DISPATCH_OUTAGE_RETRY_DELAYS_S
 from snapper.application.notify.sidecar import _NETWORK_BACKOFF_CAP_S
 from snapper.application.notify.sidecar import NotifySidecar
@@ -86,6 +87,7 @@ from snapper.data.repository_types import UserAlertDefaultUpsertRow
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.messaging.schemas.data import AlertEventData
+from snapper.messaging.schemas.data import HeartbeatData
 
 
 def _ts(minutes: int = 0) -> datetime:
@@ -2213,6 +2215,263 @@ class TestPersistOutageRetry:
 
         assert flaky_calls == 3
         assert sibling_calls == 1
+
+    @staticmethod
+    def _warning_frame(now: datetime, code: str | None = None) -> bytes:
+        """Build a WARNING heartbeat frame for ``CriticalSystemErrorRule``."""
+        meta: JsonObject = {"degraded_code": code} if code is not None else {}
+        return (
+            HeartbeatData(
+                session_id="s1",
+                sequence_id=1,
+                public_id="019dbb34-f439-77bd-afa8-ee5321d60307",
+                timestamp=now,
+                component="executor.kraken",
+                sequence=1,
+                status="warning",
+                lag_ms=0,
+                meta=meta,
+            )
+            .to_json()
+            .encode("utf-8")
+        )
+
+    @pytest.mark.asyncio
+    async def test_dispatch_exhausted_persistence_rechecks_next_heartbeat(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Allow the next eligible WARNING to persist after all insert retries fail.
+
+        Given: Real ``_dispatch`` with ``CriticalSystemErrorRule`` and one
+            seeded recipient where all alert inserts fail at ``t=2s``.
+        When: Persistence recovers and another WARNING arrives at ``t=12s``
+            and again at ``t=20s``.
+        Then: ``t=12s`` saves the event immediately without 24h suppression,
+            and ``t=20s`` stays suppressed at one stored row.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        monkeypatch.setattr(repo, "list_users_with_permission", AsyncMock(return_value=[user]))
+        rule = CriticalSystemErrorRule()
+        registry = RuleRegistry()
+        registry.register(rule)
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+        )
+        real_insert = sidecar._insert_alert_event
+        fail_inserts = True
+        insert_calls = 0
+
+        async def _flaky_insert(
+            pinned: AlertEventInsertRow, ts: datetime
+        ) -> (
+            tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None
+        ):
+            nonlocal insert_calls
+            insert_calls += 1
+            if fail_inserts:
+                raise ConnectionRefusedError("postgres down")
+            return await real_insert(pinned, ts)
+
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _flaky_insert)
+        topic = "system.heartbeats.executor.kraken"
+        base = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        for offset in (0, 1, 2):
+            ts = base + timedelta(seconds=offset)
+            await sidecar._dispatch(topic, self._warning_frame(ts), ts)
+        assert insert_calls == 3
+        async with repo.session() as session:
+            assert (await session.scalars(select(AlertEvent))).all() == []
+
+        fail_inserts = False
+        await sidecar._dispatch(
+            topic, self._warning_frame(base + timedelta(seconds=12)), base + timedelta(seconds=12)
+        )
+        assert insert_calls == 4
+        await sidecar._dispatch(
+            topic, self._warning_frame(base + timedelta(seconds=20)), base + timedelta(seconds=20)
+        )
+        assert insert_calls == 4
+        async with repo.session() as session:
+            rows = (await session.scalars(select(AlertEvent))).all()
+        assert len(rows) == 1
+        assert rows[0].user_public_id == user
+
+    @pytest.mark.asyncio
+    async def test_dispatch_partial_exhaustion_retries_only_missing_recipient(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Retry only the recipient whose insert exhausted without duplicating saved pages.
+
+        Given: Two recipients where the first alert insert commits and the
+            second exhausts all outage retries at ``t=2s``.
+        When: Persistence recovers and another WARNING arrives at ``t=12s``.
+        Then: The saved recipient is skipped via durable dedup and only the
+            missing recipient receives a row.
+        """
+        user_a = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        user_b = "019dbb34-f439-77bd-afa8-ee5321d60308"
+        await _seed_user(repo, user_a)
+        await _seed_user(repo, user_b)
+        monkeypatch.setattr(
+            repo, "list_users_with_permission", AsyncMock(return_value=[user_a, user_b])
+        )
+        rule = CriticalSystemErrorRule()
+        registry = RuleRegistry()
+        registry.register(rule)
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+        )
+        real_insert = sidecar._insert_alert_event
+        fail_user_b = True
+
+        async def _partial_insert(
+            pinned: AlertEventInsertRow, ts: datetime
+        ) -> (
+            tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None
+        ):
+            if fail_user_b and pinned["user_public_id"] == user_b:
+                raise ConnectionRefusedError("postgres dropped for user_b")
+            return await real_insert(pinned, ts)
+
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _partial_insert)
+        topic = "system.heartbeats.executor.kraken"
+        base = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        for offset in (0, 1, 2):
+            ts = base + timedelta(seconds=offset)
+            await sidecar._dispatch(topic, self._warning_frame(ts), ts)
+
+        async with repo.session() as session:
+            after_partial = (await session.scalars(select(AlertEvent))).all()
+        assert [row.user_public_id for row in after_partial] == [user_a]
+
+        fail_user_b = False
+        await sidecar._dispatch(
+            topic, self._warning_frame(base + timedelta(seconds=12)), base + timedelta(seconds=12)
+        )
+        async with repo.session() as session:
+            rows = (await session.scalars(select(AlertEvent))).all()
+        assert sorted(row.user_public_id for row in rows) == [user_a, user_b]
+
+    @pytest.mark.asyncio
+    async def test_dispatch_ambiguous_commit_keeps_suppression_without_duplicate(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep suppression active when a prior attempt committed before disconnecting.
+
+        Given: Real ``_dispatch`` with ``CriticalSystemErrorRule`` where the
+            insert commits the alert row then raises ``ConnectionRefusedError``.
+        When: The pre-retry lookup confirms the committed row and another
+            WARNING arrives at ``t=12s``.
+        Then: ``_last_fired`` stays set, zero duplicate inserts run, and only
+            one alert row exists.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        monkeypatch.setattr(repo, "list_users_with_permission", AsyncMock(return_value=[user]))
+        rule = CriticalSystemErrorRule()
+        registry = RuleRegistry()
+        registry.register(rule)
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+        )
+        real_insert = sidecar._insert_alert_event
+        insert_calls = 0
+
+        async def _commit_then_drop(
+            pinned: AlertEventInsertRow, ts: datetime
+        ) -> (
+            tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None
+        ):
+            nonlocal insert_calls
+            insert_calls += 1
+            await real_insert(pinned, ts)
+            raise ConnectionRefusedError("dropped after commit")
+
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _commit_then_drop)
+        topic = "system.heartbeats.executor.kraken"
+        base = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        for offset in (0, 1, 2):
+            ts = base + timedelta(seconds=offset)
+            await sidecar._dispatch(topic, self._warning_frame(ts), ts)
+
+        await sidecar._dispatch(
+            topic, self._warning_frame(base + timedelta(seconds=12)), base + timedelta(seconds=12)
+        )
+        assert insert_calls == 1
+        async with repo.session() as session:
+            rows = (await session.scalars(select(AlertEvent))).all()
+        assert len(rows) == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_stop_during_retry_and_dedup_hit_statuses(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Distinguish shutdown during backoff from durable dedup hits.
+
+        Given: A rule whose first row hits a durable dedup skip (``None``) and
+            a second row stops during outage retry backoff.
+        When: ``_dispatch`` processes both rows.
+        Then: Only the stopped row triggers ``on_alert_persist_exhausted``.
+        """
+        exhausted_rows: list[str] = []
+
+        class _TrackingRule(AlertRule):
+            alert_type = "order_fill_full"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "track"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                return [
+                    cast(AlertEventInsertRow, {"public_id": "row-dedup", "alert_type": "a"}),
+                    cast(AlertEventInsertRow, {"public_id": "row-stop", "alert_type": "b"}),
+                ]
+
+            def on_alert_persist_exhausted(
+                self,
+                alert_row: AlertEventInsertRow,
+                _now: datetime,
+            ) -> None:
+                super().on_alert_persist_exhausted(alert_row, _now)
+                exhausted_rows.append(str(alert_row.get("public_id")))
+
+        registry = RuleRegistry()
+        registry.register(_TrackingRule())
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+
+        async def _fake_insert(
+            pinned: AlertEventInsertRow, _ts: datetime
+        ) -> (
+            tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None
+        ):
+            if pinned.get("public_id") == "row-dedup":
+                return None
+            raise ConnectionRefusedError("down before stop")
+
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _fake_insert)
+        monkeypatch.setattr(sidecar, "_wait_outage_retry_delay", AsyncMock(return_value=False))
+
+        await sidecar._dispatch(
+            "orders.events.kraken.BTC-USD.executed",
+            b"{}",
+            datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        )
+        assert exhausted_rows == ["row-stop"]
 
 
 class TestSidecarStart:

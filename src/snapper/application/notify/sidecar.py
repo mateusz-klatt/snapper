@@ -44,6 +44,8 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from enum import Enum
+from functools import partial
 from itertools import count
 from typing import Final
 from uuid import NAMESPACE_URL
@@ -134,6 +136,13 @@ _DISPATCH_OUTAGE_RETRY_DELAYS_S: Final[tuple[float, ...]] = (
 )
 _THROTTLED_RETRY_DEFAULT_S = 60.0
 _ZMQ_STREAM = "sidecar.notify"
+
+
+class _PersistStatus(Enum):
+    """Non-insert outcomes distinguishing durable commit from exhausted retries."""
+
+    ALREADY_COMMITTED = "already_committed"
+    EXHAUSTED = "exhausted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -659,7 +668,11 @@ class NotifySidecar(RegisterableProcess):
             if alert_rows is None:
                 continue
             for alert_row in alert_rows:
-                await self._persist_and_fanout_row(alert_row, now)
+                await self._persist_and_fanout_row(
+                    alert_row,
+                    now,
+                    on_exhausted=partial(rule.on_alert_persist_exhausted, alert_row, now),
+                )
 
     async def _dispatch_wallet_safety(self, payload: bytes, now: datetime) -> None:
         """Route internal bus safety notices through normal persistence and fanout."""
@@ -730,10 +743,28 @@ class NotifySidecar(RegisterableProcess):
             logger.warning("sidecar: {topic} handler raised: {err}", topic=topic, err=exc)
         return True
 
+    async def _insert_for_fanout(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+        on_exhausted: Callable[[], None] | None,
+    ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None:
+        """Persist an alert row and notify ``on_exhausted`` only on unconfirmed exhaustion."""
+        queued = await self._insert_alert_event_with_outage_retry(alert_row, now)
+        if queued is _PersistStatus.EXHAUSTED:
+            if on_exhausted is not None:
+                on_exhausted()
+            return None
+        if queued is _PersistStatus.ALREADY_COMMITTED:
+            return None
+        return queued
+
     async def _persist_and_fanout_row(
         self,
         alert_row: AlertEventInsertRow,
         now: datetime,
+        *,
+        on_exhausted: Callable[[], None] | None = None,
     ) -> None:
         """Insert the alert row + fan out via policy routing.
 
@@ -751,8 +782,10 @@ class NotifySidecar(RegisterableProcess):
         Args:
             alert_row: Row minted by an ``AlertRule.evaluate`` call.
             now: Entry-boundary timestamp (threaded from ``_dispatch``).
+            on_exhausted: Optional callback fired only when persistence
+                exhausts outage retries without confirming a durable commit.
         """
-        queued = await self._insert_alert_event_with_outage_retry(alert_row, now)
+        queued = await self._insert_for_fanout(alert_row, now, on_exhausted)
         if queued is None:
             return
         event_public_id, recipients, android = queued
@@ -947,7 +980,10 @@ class NotifySidecar(RegisterableProcess):
         self,
         alert_row: AlertEventInsertRow,
         now: datetime,
-    ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None:
+    ) -> (
+        tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]]
+        | _PersistStatus
+    ):
         """Retry alert persistence across a short database outage without duplicating rows.
 
         The ``public_id`` is pinned before the first attempt. Before any retry
@@ -957,6 +993,8 @@ class NotifySidecar(RegisterableProcess):
         retry insert, only an ``IntegrityError`` whose matching ``public_id``,
         ``user_public_id``, and ``alert_type`` exist in the database is treated
         as already committed; unrelated integrity errors propagate unchanged.
+        Exhausted retries return ``_PersistStatus.EXHAUSTED`` so callers can
+        revert in-memory suppression without affecting confirmed commits.
         """
         pinned: AlertEventInsertRow = alert_row.copy()
         pinned_pid = pinned.get("public_id") or str(uuid7())
@@ -964,13 +1002,14 @@ class NotifySidecar(RegisterableProcess):
         for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
             try:
                 if attempt > 0 and await self._confirm_pinned_event_committed(pinned, pinned_pid):
-                    return None
+                    return _PersistStatus.ALREADY_COMMITTED
                 try:
                     with database_outage_boundary():
-                        return await self._insert_alert_event(pinned, now)
+                        inserted = await self._insert_alert_event(pinned, now)
+                    return _PersistStatus.ALREADY_COMMITTED if inserted is None else inserted
                 except IntegrityError:
                     if await self._confirm_pinned_event_committed(pinned, pinned_pid):
-                        return None
+                        return _PersistStatus.ALREADY_COMMITTED
                     raise
             except DatabaseUnavailableError as exc:
                 if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
@@ -981,7 +1020,7 @@ class NotifySidecar(RegisterableProcess):
                         pid=pinned_pid,
                         err=exc,
                     )
-                    return None
+                    return _PersistStatus.EXHAUSTED
                 delay = _DISPATCH_OUTAGE_RETRY_DELAYS_S[attempt]
                 logger.warning(
                     "sidecar: retrying alert_type={at} pid={pid} in {delay}s after database"
@@ -992,8 +1031,8 @@ class NotifySidecar(RegisterableProcess):
                     err=exc,
                 )
                 if not await self._wait_outage_retry_delay(delay):
-                    return None
-        return None
+                    return _PersistStatus.EXHAUSTED
+        return _PersistStatus.EXHAUSTED
 
     async def _insert_alert_event(
         self,
