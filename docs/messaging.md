@@ -378,6 +378,17 @@ run again and record the end. The identity is
 `live_wallet_keeper.<client_order_id>.<n>`, where the ID is that of the opening
 order and `n` counts the quarters of an hour since the position had to be closed.
 
+The sidecar also remembers when it last heard each live strategy. If one that
+holds a position or has a working order sends no heartbeat for five minutes, the
+owners of its wallet and every user with `reset:live_halt` get a safety-critical
+`critical_system_error` alert. The alert repeats every 15 minutes, or once a day
+for a strategy that is disabled. If Snapper can't read what an enabled silent
+strategy has open, only users with `reset:live_halt` are told. After a restart
+of the sidecar the five minutes start again. Time that the sidecar spends on another
+message doesn't count as silence. A position that was closed by hand
+at the exchange can keep the alert going until its fill is booked. The identity
+is `live_wallet_silent.<process>.<wallet>.<n>`.
+
 Android provider messages are separate data-only hints containing opaque configuration,
 binding, registration and alert IDs plus a fixed expiry. They do not forward the
 private `AlertEventData` payload. The client fetches authorized details in the

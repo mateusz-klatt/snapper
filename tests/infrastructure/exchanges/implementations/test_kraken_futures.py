@@ -9891,6 +9891,38 @@ class TestConvertSdkOrderFillProvenance:
         assert get_missing.filled_reported is False
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("own", [False, True])
+    async def test_get_order_fills_says_whether_the_list_is_complete(
+        self, auth_client: KrakenFuturesExchangeClient, own: bool
+    ) -> None:
+        """Tell a list that proves the fills of an order from one that may lack some.
+
+        Given: A list with the fill of another order, and with or without one of this order,
+        When: A row is added that doesn't say which order it belongs to,
+        Then: The known fills are still returned, but the list is no longer complete.
+        """
+        assert auth_client._trade_client is not None
+        rows: list[object] = [{"order_id": "ord-2", "fill_id": "f-other"}]
+        if own:
+            rows.append(
+                {
+                    "order_id": "ord-1",
+                    "fill_id": "f-own",
+                    "price": 100.0,
+                    "size": 0.5,
+                    "fillTime": "2026-12-16T17:02:00Z",
+                }
+            )
+        nameless: list[object] = [None, {}, {"size": 0.5}]
+        nameless.extend({"order_id": unusable} for unusable in (None, "", " ", " ord-1 ", 7))
+        for added in ([], *([row] for row in nameless)):
+            auth_client._trade_client.get_fills = MagicMock(return_value={"fills": rows + added})
+            listed = await auth_client.get_order_fills("ord-1")
+            assert listed is not None
+            assert [fill.fill_id for fill in listed.fills] == (["f-own"] if own else [])
+            assert listed.complete is (not added)
+
+    @pytest.mark.asyncio
     async def test_get_order_fills_parses_dedupes_sorts_and_fails_closed(
         self, auth_client: KrakenFuturesExchangeClient
     ) -> None:
@@ -9947,8 +9979,9 @@ class TestConvertSdkOrderFillProvenance:
                 ]
             }
         )
-        fills = await auth_client.get_order_fills("ord-1")
-        assert fills is not None
+        listed = await auth_client.get_order_fills("ord-1")
+        assert listed is not None
+        fills = listed.fills
         assert [f.fill_id for f in fills] == ["fill-1", "fill-2", "fill-3"]
         assert fills[0].fee_paid is None
         assert fills[0].fee_currency is None
@@ -9971,7 +10004,6 @@ class TestConvertSdkOrderFillProvenance:
 
         bad_payloads: tuple[dict[str, object], ...] = (
             {"fills": "not-a-list"},
-            {"fills": []},
             {
                 "fills": [
                     {
@@ -10305,8 +10337,9 @@ class TestConvertSdkOrderFillProvenance:
         rows = [row_b, row_a, zero_b, zero_a] if reversed_order else [row_a, row_b, zero_a, zero_b]
         auth_client._trade_client.get_fills = MagicMock(return_value={"fills": rows})
 
-        fills = await auth_client.get_order_fills("ord-1")
-        assert fills is not None
+        listed = await auth_client.get_order_fills("ord-1")
+        assert listed is not None
+        fills = listed.fills
         assert len(fills) == 2
         assert fills[0].fill_id == "fill-eq-1"
         assert fills[0].price_decimal == "100"
