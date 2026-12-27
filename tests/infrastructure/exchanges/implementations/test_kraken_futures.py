@@ -2972,6 +2972,11 @@ class TestOrderMethods:
             ),
             pytest.param("corrupt-top-level", id="non-dict-reply-ambiguous"),
             pytest.param({"cancelStatus": "corrupt"}, id="non-dict-cancel-status-ambiguous"),
+            pytest.param({"cancelStatus": None}, id="explicit-null-cancel-status"),
+            pytest.param({"cancelStatus": {"status": None}}, id="explicit-null-status"),
+            pytest.param({"cancelStatus": {"status": ""}}, id="explicit-empty-status"),
+            pytest.param({"cancelStatus": {"status": " \t"}}, id="explicit-blank-status"),
+            pytest.param({"cancelStatus": {"status": 123}}, id="explicit-non-str-status"),
         ],
     )
     @pytest.mark.parametrize("read_back_fails", [False, True], ids=["readback-ok", "readback-fail"])

@@ -734,14 +734,17 @@ def _validate_cancel_envelope(
         return None, None, "non-dict cancel reply"
     if "result" in result and result["result"] != "success":
         return None, None, "non-success top-level result"
-    raw_status = result.get("cancelStatus")
-    if raw_status is None:
+    if "cancelStatus" not in result:
         return None, None, None
+    raw_status = result["cancelStatus"]
     if not isinstance(raw_status, dict):
         return None, None, "malformed cancelStatus payload"
-    status_raw = raw_status.get("status")
-    status_str = status_raw if isinstance(status_raw, str) and status_raw.strip() else None
-    return raw_status, status_str, None
+    if "status" not in raw_status:
+        return raw_status, None, None
+    status_raw = raw_status["status"]
+    if not isinstance(status_raw, str) or not status_raw.strip():
+        return raw_status, None, "malformed cancelStatus status field"
+    return raw_status, status_raw, None
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
