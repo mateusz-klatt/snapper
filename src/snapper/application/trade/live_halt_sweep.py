@@ -12,6 +12,7 @@ process that never swept. It never flattens a position.
 """
 
 import asyncio
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -26,6 +27,7 @@ from uuid import uuid7
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.fill_booking import native_base_asset
 from snapper.application.trade.cancel_target import CancelHydrationStamp
 from snapper.application.trade.cancel_target import resolve_and_hydrate_awaiting_target_cancel
 from snapper.application.trade.live_halt import HaltWrite
@@ -253,13 +255,48 @@ async def _decide_before_lock(
     return state, decisions
 
 
+def _freed_cash_budget_groups(
+    orders: Sequence[_EpisodeOrder],
+    pre_decisions: Mapping[str, HaltOrderDecision],
+    locked_previous: Mapping[str, StoredOrderDecision],
+) -> set[tuple[str, str]]:
+    """Identify cash-sell budget groups whose pre-lock consumers ended or cancelled."""
+    orders_by_id = {order.target.public_id: order for order in orders}
+    freed: set[tuple[str, str]] = set()
+    for target_id, pre in pre_decisions.items():
+        if pre.wallet_public_id is None or (
+            pre.decision != "wait" and pre.reason != "cash_sell_covered"
+        ):
+            continue
+        locked = orders_by_id.get(target_id)
+        prior = locked_previous.get(target_id)
+        if (
+            locked is None
+            or locked.cancel is not None
+            or (prior is not None and prior.decision == "cancel")
+        ):
+            freed.add((pre.wallet_public_id, native_base_asset(pre.instrument)))
+    return freed
+
+
+def _stale_exceeds_position(chosen: HaltOrderDecision, freed_groups: set[tuple[str, str]]) -> bool:
+    """Return whether an ``exceeds_position`` cancel lost a sibling budget consumer."""
+    return (
+        chosen.decision == "cancel"
+        and chosen.reason == "exceeds_position"
+        and chosen.wallet_public_id is not None
+        and (chosen.wallet_public_id, native_base_asset(chosen.instrument)) in freed_groups
+    )
+
+
 def _reconcile_decisions_under_lock(
     orders: Sequence[_EpisodeOrder],
     pre_decisions: dict[str, HaltOrderDecision],
     locked_previous: dict[str, StoredOrderDecision],
     now: datetime,
 ) -> dict[str, HaltOrderDecision]:
-    """Bind pre-lock decisions to locked orders without ever re-keeping a cancelled order."""
+    """Bind pre-lock decisions to locked orders without cancelling on stale cash budgets."""
+    freed_groups = _freed_cash_budget_groups(orders, pre_decisions, locked_previous)
     effective: dict[str, HaltOrderDecision] = {}
     for order in orders:
         target = order.target
@@ -287,9 +324,14 @@ def _reconcile_decisions_under_lock(
             )
             continue
         chosen = pre_decisions.get(target.public_id)
-        if chosen is not None:
+        if chosen is not None and not _stale_exceeds_position(chosen, freed_groups):
             effective[target.public_id] = chosen
         else:
+            wait_since = (
+                prior.wait_since
+                if prior is not None and prior.decision == "wait" and prior.wait_since is not None
+                else now
+            )
             effective[target.public_id] = HaltOrderDecision(
                 target_command_public_id=target.public_id,
                 client_order_id=target.client_order_id,
@@ -298,7 +340,7 @@ def _reconcile_decisions_under_lock(
                 wallet_public_id=target.wallet_public_id,
                 decision="wait",
                 reason="pending_evaluation",
-                wait_since=now,
+                wait_since=wait_since,
             )
     return effective
 

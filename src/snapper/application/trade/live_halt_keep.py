@@ -229,7 +229,9 @@ async def decide_working_orders(
     decisions: dict[str, HaltOrderDecision] = {}
     cash_candidates: list[tuple[TradeCommand, Decimal]] = []
     for order in targets:
-        immediate, qty = _classify_immediate(order, context.cancelled_target_ids)
+        immediate, qty = _classify_immediate(
+            order, context.cancelled_target_ids, context.previous_decisions
+        )
         if immediate is not None:
             decisions[order.public_id] = immediate
         else:
@@ -293,11 +295,16 @@ def record_order_decisions(
 
 
 def _classify_immediate(
-    order: TradeCommand, cancelled_target_ids: frozenset[str]
+    order: TradeCommand,
+    cancelled_target_ids: frozenset[str],
+    previous_decisions: Mapping[str, StoredOrderDecision],
 ) -> tuple[HaltOrderDecision | None, Decimal | None]:
-    """Decide orders whose terms alone determine keep or cancel."""
+    """Decide orders whose terms or prior cancel state alone determine keep or cancel."""
     if order.public_id in cancelled_target_ids:
         return _decision(order, "cancel", "already_cancelled"), None
+    prior = previous_decisions.get(order.public_id)
+    if prior is not None and prior.decision == "cancel":
+        return _decision(order, "cancel", prior.reason), None
     quantity = _positive_decimal(order.quantity)
     if quantity is None or not order.wallet_public_id or not order.side:
         return _decision(order, "cancel", "increases_exposure"), None
