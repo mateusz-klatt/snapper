@@ -39,6 +39,45 @@ class UnusableFillAmountError(ValueError):
     """Raised when a fill's size, price or fee cannot be booked."""
 
 
+class ConflictingFillError(UnusableFillAmountError):
+    """Raised when two fills share an execution identifier with different economics."""
+
+
+@dataclass(frozen=True, slots=True)
+class FillEconomicFingerprint:
+    """Canonical state-affecting payload bound to one execution identifier."""
+
+    client_order_id: str | None
+    exchange_order_id: str | None
+    side: str
+    fill_size: float
+    fill_price: float
+    fee: float
+    fee_asset: str
+
+
+def normalize_fill_economic_fingerprint(
+    raw: FillEconomicFingerprint,
+) -> FillEconomicFingerprint:
+    """Normalize optional identifiers, side casing, and signed-zero floats.
+
+    Args:
+        raw: Unnormalized fill fields extracted from an execution or venue event.
+
+    Returns:
+        Canonical economic fingerprint comparable across live and durable planes.
+    """
+    return FillEconomicFingerprint(
+        client_order_id=raw.client_order_id or None,
+        exchange_order_id=raw.exchange_order_id or None,
+        side=raw.side.lower(),
+        fill_size=0.0 if raw.fill_size == 0.0 else float(raw.fill_size),
+        fill_price=0.0 if raw.fill_price == 0.0 else float(raw.fill_price),
+        fee=0.0 if raw.fee == 0.0 else float(raw.fee),
+        fee_asset=raw.fee_asset,
+    )
+
+
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
     """Return True for a finite int or float representable as float, excluding booleans."""
     if not isinstance(value, int | float) or isinstance(value, bool):
