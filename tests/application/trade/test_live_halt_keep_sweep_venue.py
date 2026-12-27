@@ -514,3 +514,158 @@ async def test_sweeper_keeps_surviving_tp_after_venue_guard_revokes_modified_sto
     assert decisions[stop_loss.public_id].decision == "cancel"
     assert decisions[stop_loss.public_id].reason == "venue_attribute_mismatch"
     assert decisions[take_profit.public_id].decision == "keep"
+
+
+async def test_sweeper_defers_stale_exceeds_position_when_guard_revokes_between_phases(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Defer a sibling exceeds_position cancel when a higher-priority stop revokes mid-sweep.
+
+    Given: A 1.0 BTC cash long with a kept 0.6 BTC stop-loss and 0.4 BTC take-profit,
+        trimmed to 0.8 BTC before the sweep runs.
+    When: ``_decide_before_lock`` finishes first (keeping the 0.6 BTC stop-loss and
+        marking the 0.4 BTC take-profit ``exceeds_position``), and ``guard.enforce()``
+        commits ``venue_attribute_mismatch`` on the stop-loss before the sweep enters
+        its writer lock.
+    Then: The sweep inserts a cancel only for ``sl-amended``, defers ``tp-kept`` to
+        ``wait`` instead of cancelling it on stale budget, and the next sweep re-keeps
+        ``tp-kept`` cleanly.
+    """
+    await seed_position(halt_repo, 1.0)
+    stop_loss = halt_order("sl-amended", quantity=0.6, age=timedelta(minutes=20))
+    stop_loss.order_type = "stop-loss"
+    take_profit = halt_order("tp-kept", quantity=0.4, age=timedelta(minutes=10))
+    take_profit.order_type = "take-profit"
+    await add_rows(halt_repo, stop_loss, take_profit)
+
+    report = await stop(halt_repo)
+    episode_id = report.state.episode_id
+    assert episode_id is not None
+    assert await _cancels(halt_repo) == []
+
+    trim_order = halt_order("trim-interleave", side="sell", quantity=0.2, status="filled")
+    trim_fill = halt_event("trim-interleave", side="sell", size=0.2)
+    await add_rows(halt_repo, trim_order, trim_fill)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position)
+            .where(
+                Position.wallet_public_id == HALT_WALLET,
+                Position.instrument_public_id == HALT_INSTRUMENT,
+                where_current_revision(Position.known_to),
+            )
+            .values(quantity=0.8, source_venue_event_id=trim_fill.id)
+        )
+        await session.commit()
+
+    client = MagicMock(spec=ExchangeClientBase)
+    client.cancel_order = AsyncMock(
+        return_value=replace(
+            _venue_snapshot("sl-amended", amount=0.9), status=ExchangeOrderStatusEnum.CANCELED
+        )
+    )
+    client.get_orders = AsyncMock(
+        return_value=[
+            _venue_snapshot("sl-amended", side=OrderSideEnum.SELL, amount=0.9),
+            _venue_snapshot("tp-kept", side=OrderSideEnum.SELL, amount=0.4),
+        ]
+    )
+    guard = LiveHaltVenueGuard(halt_repo, client, "kraken", HALT_WALLET, SequenceTracker())
+    real_decide = live_halt_sweep._decide_before_lock
+
+    async def decide_then_revoke(
+        repo: SQLAlchemyRepository,
+    ) -> tuple[LiveHaltState, dict[str, HaltOrderDecision]]:
+        """Run pre-lock calculation first, then commit the venue guard revocation."""
+        state, decisions = await real_decide(repo)
+        assert decisions[stop_loss.public_id].decision == "keep"
+        assert decisions[take_profit.public_id].decision == "cancel"
+        assert decisions[take_profit.public_id].reason == "exceeds_position"
+        await guard.enforce()
+        return state, decisions
+
+    with patch.object(live_halt_sweep, "_decide_before_lock", side_effect=decide_then_revoke):
+        await LiveHaltSweeper(halt_repo).run_once()
+
+    assert [row.client_order_id for row in await _cancels(halt_repo)] == ["sl-amended"]
+    async with halt_repo.session() as session:
+        mid_decisions = await latest_order_decisions(session, episode_id)
+    assert mid_decisions[stop_loss.public_id].decision == "cancel"
+    assert mid_decisions[stop_loss.public_id].reason == "venue_attribute_mismatch"
+    assert mid_decisions[take_profit.public_id].decision == "wait"
+    assert mid_decisions[take_profit.public_id].reason == "pending_evaluation"
+
+    await LiveHaltSweeper(halt_repo).run_once()
+    assert [row.client_order_id for row in await _cancels(halt_repo)] == ["sl-amended"]
+    async with halt_repo.session() as session:
+        final_decisions = await latest_order_decisions(session, episode_id)
+    assert final_decisions[take_profit.public_id].decision == "keep"
+    assert final_decisions[take_profit.public_id].reason == "cash_sell_covered"
+
+
+def test_reconcile_defers_stale_exceeds_position_preserving_wait_since() -> None:
+    """Preserve original wait_since when deferring a sibling after a budget consumer ends.
+
+    Given: A pre-lock kept stop-loss that disappeared before the lock, a take-profit
+        previously waiting since ``earlier`` now marked ``exceeds_position``, and an
+        exposure-increasing buy on the same wallet and asset.
+    When: ``_reconcile_decisions_under_lock`` reconciles the decisions.
+    Then: The take-profit is deferred to ``wait`` keeping ``earlier``, while the
+        exposure-increasing buy still cancels immediately.
+    """
+    stop_loss = halt_order("sl-gone", quantity=0.6)
+    take_profit = halt_order("tp-wait", quantity=0.4)
+    buy_order = halt_order("buy-cancel", side="buy", quantity=0.2)
+    earlier = datetime.now(UTC) - timedelta(seconds=45)
+    prior_wait = live_halt_sweep.StoredOrderDecision(
+        target_command_public_id=take_profit.public_id,
+        client_order_id=take_profit.client_order_id,
+        decision="wait",
+        reason="position_behind_fills",
+        wait_since=earlier,
+        decided_at=earlier,
+    )
+    gone_stop = HaltOrderDecision(
+        target_command_public_id=stop_loss.public_id,
+        client_order_id=stop_loss.client_order_id,
+        exchange=stop_loss.exchange,
+        instrument=stop_loss.instrument,
+        wallet_public_id=stop_loss.wallet_public_id,
+        decision="keep",
+        reason="cash_sell_covered",
+    )
+    stale_tp = HaltOrderDecision(
+        target_command_public_id=take_profit.public_id,
+        client_order_id=take_profit.client_order_id,
+        exchange=take_profit.exchange,
+        instrument=take_profit.instrument,
+        wallet_public_id=take_profit.wallet_public_id,
+        decision="cancel",
+        reason="exceeds_position",
+    )
+    cancel_buy = HaltOrderDecision(
+        target_command_public_id=buy_order.public_id,
+        client_order_id=buy_order.client_order_id,
+        exchange=buy_order.exchange,
+        instrument=buy_order.instrument,
+        wallet_public_id=buy_order.wallet_public_id,
+        decision="cancel",
+        reason="increases_exposure",
+    )
+    reconciled = _reconcile_decisions_under_lock(
+        [
+            live_halt_sweep._EpisodeOrder(take_profit, None),
+            live_halt_sweep._EpisodeOrder(buy_order, None),
+        ],
+        {
+            stop_loss.public_id: gone_stop,
+            take_profit.public_id: stale_tp,
+            buy_order.public_id: cancel_buy,
+        },
+        {take_profit.public_id: prior_wait},
+        datetime.now(UTC),
+    )
+    assert reconciled[take_profit.public_id].decision == "wait"
+    assert reconciled[take_profit.public_id].wait_since == earlier
+    assert reconciled[buy_order.public_id].decision == "cancel"
+    assert reconciled[buy_order.public_id].reason == "increases_exposure"
