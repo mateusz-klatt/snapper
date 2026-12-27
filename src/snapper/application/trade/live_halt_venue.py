@@ -56,6 +56,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.errors import ExchangeOrderContradictionError
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -278,6 +279,14 @@ class LiveHaltVenueGuard:
         try:
             async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
                 snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
+        except ExchangeOrderContradictionError as exc:
+            logger.warning(
+                "[{}] Live halt ignored contradictory venue lookup for order {}: {}",
+                self.exchange,
+                item.exchange_order_id,
+                exc,
+            )
+            return _VenueLookupOutcome("contradiction")
         except Exception as exc:
             logger.warning(
                 "[{}] Live halt could not confirm ended venue order {}: {}",

@@ -28,6 +28,10 @@ class OrderNotFoundError(ValueError):
     """The venue answered, but it neither lists the order nor shows how it ended."""
 
 
+class ExchangeOrderContradictionError(RuntimeError):
+    """A venue order lookup returned a malformed or identity-contradicting payload."""
+
+
 class OrderLimitPriceUnconfirmedError(ValueError):
     """The adapter could not preserve the checked limit price before send."""
 

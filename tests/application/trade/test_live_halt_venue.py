@@ -41,6 +41,11 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken_futures import (
+    KrakenFuturesExchangeClient,
+)
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
@@ -1293,3 +1298,170 @@ async def test_reconcile_refuses_conflicting_fallback_terminal_events(
         unresolved = await unresolved_halt_orders(session, state.episode_id, state.latched_at)
     assert f"{HALT_WALLET}:kraken:venue-fb-cid" in unresolved
     assert f"{HALT_WALLET}:kraken:venue-fb-status" in unresolved
+
+
+async def test_reconcile_real_kraken_spot_native_contradiction_blocks_cached_fallback(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Block cached fallback when the real Kraken Spot native adapter flags a contradiction.
+
+    Given: An unresolved Kraken Spot order with a valid cached ``order_terminal``
+        event and a real :class:`KrakenExchangeClient` routed through
+        ``_get_order_native``.
+    When: ``get_orders_info`` returns a contradictory pair or a malformed answer,
+        and then later raises a transport ``TimeoutError``.
+    Then: Both adapter contradictions keep the order unresolved without touching
+        the cached terminal, while the transport timeout settles via the cache.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+
+    client = KrakenExchangeClient(api_key="test-key", api_secret="test-secret")
+    user_mock = MagicMock()
+    monkeypatch.setattr(
+        kraken_module,
+        "native_to_ccxt",
+        lambda sym: (_ for _ in ()).throw(ValueError(sym)),
+    )
+    monkeypatch.setattr(client, "_get_user_client", lambda: user_mock)
+    monkeypatch.setattr(
+        client,
+        "_resolve_oneshot_open_order_pair",
+        lambda pair: "ETH-USD" if pair == "XETHZUSD" else None,
+    )
+
+    async def _run_sync(func: Any, *args: Any, **_kwargs: Any) -> Any:
+        return func(*args)
+
+    monkeypatch.setattr(client, "_with_retry", _run_sync)
+    monkeypatch.setattr(
+        client,
+        "get_orders",
+        AsyncMock(return_value=[_snapshot("spot-real", ExchangeOrderStatusEnum.OPEN)]),
+    )
+    monkeypatch.setattr(client, "cancel_order", AsyncMock(side_effect=TimeoutError("timeout")))
+    guard = LiveHaltVenueGuard(halt_repo, client, "kraken", HALT_WALLET, SequenceTracker())
+    await guard.enforce()
+
+    event_time = datetime.now(UTC) + timedelta(seconds=1)
+    cached = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        client_order_id="spot-real",
+        exchange_order_id="venue-spot-real",
+        status="canceled",
+        cum_fill_size=0.0,
+        received_at=event_time,
+        timestamp=event_time,
+        session_id=str(uuid7()),
+        sequence_id=1,
+    )
+    assert await halt_repo.insert_order_terminal_once(cached)
+
+    monkeypatch.setattr(client, "get_orders", AsyncMock(return_value=[]))
+    user_mock.get_orders_info.return_value = {
+        "venue-spot-real": {
+            "status": "closed",
+            "vol": "1.0",
+            "vol_exec": "0.0",
+            "descr": {"pair": "XETHZUSD", "type": "sell", "ordertype": "limit", "price": "100"},
+        }
+    }
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-spot-real" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    user_mock.get_orders_info.return_value = {"OTHER-TXID": {}}
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-spot-real" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    user_mock.get_orders_info.side_effect = TimeoutError("network timeout")
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []
+
+
+async def test_reconcile_real_kraken_futures_malformed_reply_blocks_cached_fallback(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Block cached fallback when the real Kraken Futures adapter gets a malformed reply.
+
+    Given: An unresolved Kraken Futures order with a valid cached
+        ``order_terminal`` event and a real :class:`KrakenFuturesExchangeClient`.
+    When: ``get_orders_status`` returns a payload lacking ``orders`` or containing
+        a non-dict entry, and then later returns an explicit empty ``orders`` list.
+    Then: Both malformed replies keep the order unresolved without falling back
+        to the cache, while the explicit empty list settles via the cached terminal.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+
+    futures_symbol = "BTC-USD-PERP"
+    client = KrakenFuturesExchangeClient(api_key="test-key", api_secret="test-secret")
+    trade_mock = MagicMock()
+    client._trade_client = trade_mock
+
+    async def _dispatch(*, sync_call: Any, **_kwargs: Any) -> Any:
+        return sync_call()
+
+    monkeypatch.setattr(client, "_dispatch_routed_rest", _dispatch)
+    open_snap = replace(
+        _snapshot("fut-real", ExchangeOrderStatusEnum.OPEN),
+        symbol=futures_symbol,
+    )
+    monkeypatch.setattr(client, "get_orders", AsyncMock(return_value=[open_snap]))
+    monkeypatch.setattr(client, "cancel_order", AsyncMock(side_effect=TimeoutError("timeout")))
+    guard = LiveHaltVenueGuard(halt_repo, client, "kraken_futures", HALT_WALLET, SequenceTracker())
+    await guard.enforce()
+
+    event_time = datetime.now(UTC) + timedelta(seconds=1)
+    cached = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken_futures.{futures_symbol}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken_futures",
+        instrument=futures_symbol,
+        mode="live",
+        client_order_id="fut-real",
+        exchange_order_id="venue-fut-real",
+        status="canceled",
+        cum_fill_size=0.0,
+        received_at=event_time,
+        timestamp=event_time,
+        session_id=str(uuid7()),
+        sequence_id=1,
+    )
+    assert await halt_repo.insert_order_terminal_once(cached)
+
+    monkeypatch.setattr(client, "get_orders", AsyncMock(return_value=[]))
+    trade_mock.get_orders_status.return_value = {"result": "ok"}
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken_futures:venue-fut-real" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    trade_mock.get_orders_status.return_value = {"orders": ["bad-entry"]}
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken_futures:venue-fut-real" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    trade_mock.get_orders_status.return_value = {"orders": []}
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []

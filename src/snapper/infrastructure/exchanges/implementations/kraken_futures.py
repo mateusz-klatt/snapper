@@ -96,6 +96,7 @@ from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import ExchangeOrderContradictionError
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.execution_observation_capture import (
@@ -2213,9 +2214,19 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(trade_client),
             sync_call=lambda: trade_client.get_orders_status(orderIds=[order_id]),
         )
-        orders = result.get("orders", [])
-        if orders and not _is_not_listed(orders[0]):
-            return self._convert_status_entry(orders[0], expected_amount=expected_amount)
+        orders = result.get("orders") if isinstance(result, dict) else None
+        if not isinstance(orders, list):
+            raise ExchangeOrderContradictionError(
+                f"Kraken Futures order-status answer for {order_id} lacks an 'orders' list"
+            )
+        if orders:
+            first = orders[0]
+            if not isinstance(first, dict):
+                raise ExchangeOrderContradictionError(
+                    f"Kraken Futures order-status entry for {order_id} is malformed"
+                )
+            if not _is_not_listed(first):
+                return self._convert_status_entry(first, expected_amount=expected_amount)
         ended = (
             None
             if expected_amount is None
