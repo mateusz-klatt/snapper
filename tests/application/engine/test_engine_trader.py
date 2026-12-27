@@ -22,6 +22,7 @@ import pytest
 from loguru import logger
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import IntegrityError as SAIntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import snapper.application.engine.trader as trader_module
 from snapper.application.engine.config import EngineConfigModel
@@ -42,6 +43,7 @@ from snapper.config.app import AppSettings
 from snapper.core.json_types import JsonObject
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import FundingRateRow
 from snapper.data.repository_types import InstrumentSpecRow
@@ -7579,3 +7581,61 @@ def test_trader_restart_after_release_rearms_one_bounded_window(
     restarted._check_in_flight_timeout()
     assert not restarted.order_in_flight
     assert not restarted.hold_terminal_fill("order-123", 0.75)
+
+
+@pytest.mark.asyncio
+async def test_start_trading_names_database_outage_from_recovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Coordinator startup names a database pool timeout during recovery.
+
+    Given: Startup recovery raises a SQLAlchemy pool timeout.
+    When: _start_trading runs.
+    Then: DatabaseUnavailableError escapes so the launcher restarts outside the crash budget.
+    """
+    _configure_settings(monkeypatch)
+    coordinator = TraderCoordinator()
+    for name in (
+        "_initialize_settings",
+        "_recover_paired_execution_leg_fills",
+        "_recover_paired_execution_guard_state",
+        "_run_trading_loop",
+    ):
+        monkeypatch.setattr(coordinator, name, AsyncMock())
+    for name in (
+        "_setup_external_execution",
+        "_setup_trading_components",
+        "_setup_signal_subscriber",
+        "_setup_trade_services",
+    ):
+        monkeypatch.setattr(coordinator, name, MagicMock())
+    monkeypatch.setattr(coordinator, "_build_caps_enforcer", lambda: None)
+    monkeypatch.setattr(coordinator, "_build_order_resolution", lambda: None)
+    monkeypatch.setattr(
+        coordinator, "_recover_engine_state_with_retry", AsyncMock(side_effect=PoolTimeoutError())
+    )
+
+    with pytest.raises(DatabaseUnavailableError, match="TimeoutError"):
+        await coordinator._start_trading()
+
+
+@pytest.mark.asyncio
+async def test_recovery_retry_exhaustion_names_database_outage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted transient recovery raises DatabaseUnavailableError.
+
+    Given: Every bounded recovery pass raises a transient OSError.
+    When: _recover_engine_state_with_retry exhausts all attempts.
+    Then: The raised error is a DatabaseUnavailableError preserving the exhaustion text.
+    """
+    _configure_settings(monkeypatch)
+    coordinator = TraderCoordinator()
+    repository = coordinator.repository
+    repository._is_transient_db_connection_error = (
+        SQLAlchemyRepository._is_transient_db_connection_error
+    )
+    repository.wait_until_ready = AsyncMock()
+    coordinator._recover_engine_state = AsyncMock(side_effect=OSError("database restarting"))
+    with pytest.raises(DatabaseUnavailableError, match="exhausted 3 transient attempts"):
+        await coordinator._recover_engine_state_with_retry()

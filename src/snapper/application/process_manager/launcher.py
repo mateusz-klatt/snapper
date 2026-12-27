@@ -4236,12 +4236,14 @@ class ProcessLauncherService:
         if isinstance(exc, (GeneratorExit, StopAsyncIteration, asyncio.CancelledError)):
             logger.debug(f"Process '{name}' stopped during shutdown: {type(exc).__name__}")
             return ProcessRunStatusEnum.CANCELLED, None
+        message = str(exc)
+        error_text = message if message.strip() else type(exc).__name__
         logger.error(
             "Process '{}' failed with exception: {}; autostart unchanged",
             name,
-            exc,
+            error_text,
         )
-        return ProcessRunStatusEnum.FAILED, str(exc)
+        return ProcessRunStatusEnum.FAILED, error_text
 
     def _resolve_task_success_status(
         self,
