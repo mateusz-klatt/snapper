@@ -4,7 +4,9 @@ Pins canonical source-venue symbol resolution, batched finalized candle ranges,
 and exact wallet/mode fill-shard discovery used by the timeline service.
 """
 
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -427,6 +429,56 @@ class TestGetPnlTimelineCandles:
             for open_at in expected
             for instrument in sorted((_INST_USD, _INST_PAPER))
         ]
+
+    async def test_interval_batches_share_one_snapshot(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A correction committed between two batches is seen by all of them or none.
+
+        Given: Two bars at 100 and a batch size that needs one statement each.
+        When: Another connection commits 200 for both right after the first one.
+        Then: The running read keeps both old closes, the next read has both new.
+        """
+        opens = [_NOW - timedelta(minutes=10), _NOW - timedelta(minutes=5)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        monkeypatch.setattr("snapper.data.repository._PNL_EXACT_MINUTE_BATCH", 1)
+        path = repository.engine.url.database
+        assert path is not None
+        reads: list[str] = []
+
+        def _correct_after_first_read(
+            connection: object,
+            cursor: object,
+            statement: str,
+            parameters: object,
+            context: object,
+            executemany: bool,
+        ) -> None:
+            """Rewrite both bars from a second connection after the first read."""
+            if not statement.startswith("SELECT"):
+                return
+            if not reads:
+                with closing(sqlite3.connect(path)) as other, other:
+                    other.execute("UPDATE candles SET close = 200.0")
+            reads.append(statement)
+
+        intervals = [(open_at, open_at) for open_at in opens]
+        sa_event.listen(
+            repository.engine.sync_engine, "after_cursor_execute", _correct_after_first_read
+        )
+        try:
+            during = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        finally:
+            sa_event.remove(
+                repository.engine.sync_engine, "after_cursor_execute", _correct_after_first_read
+            )
+        after = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        assert len(reads) == 2
+        assert [row["close"] for row in during] == [100.0, 100.0]
+        assert [row["close"] for row in after] == [200.0, 200.0]
 
     async def test_interval_read_without_refs_or_intervals_is_empty(
         self, repository: SQLAlchemyRepository

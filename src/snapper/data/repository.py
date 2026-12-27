@@ -27803,7 +27803,7 @@ class SQLAlchemyRepository(Repository):
             Finalized candle closes keyed by requested instrument identity.
         """
         return await self._pnl_timeline_candles(
-            refs, as_of, and_(Candle.open_at >= start, Candle.open_at <= end)
+            refs, as_of, [and_(Candle.open_at >= start, Candle.open_at <= end)]
         )
 
     async def get_pnl_timeline_candles_in(
@@ -27816,7 +27816,7 @@ class SQLAlchemyRepository(Repository):
 
         Single minutes are matched as a list, so the index on instrument and open
         time is probed once per minute. Longer intervals are matched as ranges.
-        Both are batched, and the batches share the caller's knowledge horizon.
+        Both are batched, and the batches share one database snapshot.
 
         Args:
             refs: Instrument identities and canonical source series.
@@ -27836,29 +27836,26 @@ class SQLAlchemyRepository(Repository):
             _open_interval_filter(batch)
             for batch in batched(ranges, _PNL_OPEN_INTERVAL_BATCH, strict=False)
         )
-        candles: list[PnlTimelineCandleRow] = []
-        for minute_filter in filters:
-            candles.extend(await self._pnl_timeline_candles(refs, as_of, minute_filter))
-        candles.sort(key=lambda row: (row["open_at"], row["instrument_public_id"]))
-        return candles
+        return await self._pnl_timeline_candles(refs, as_of, filters)
 
     async def _pnl_timeline_candles(
         self,
         refs: Sequence[InstrumentSymbolRefRow],
         as_of: datetime,
-        minute_filter: ColumnElement[bool],
+        minute_filters: Sequence[ColumnElement[bool]],
     ) -> list[PnlTimelineCandleRow]:
         """Load mark candles for the distinct source series of these references.
 
         Args:
             refs: Instrument identities and canonical source series.
             as_of: Snapshot time for all temporal predicates.
-            minute_filter: Predicate selecting the candle opens to include.
+            minute_filters: Disjoint predicates selecting the candle opens, one
+                statement each. Several statements share one database snapshot.
 
         Returns:
             Candle closes ordered by open time and requested instrument.
         """
-        if not refs:
+        if not refs or not minute_filters:
             return []
         refs_by_series: dict[tuple[str, str, str, str | None], list[InstrumentSymbolRefRow]] = {}
         for ref in refs:
@@ -27869,63 +27866,61 @@ class SQLAlchemyRepository(Repository):
                 ref["quote_currency"],
             )
             refs_by_series.setdefault(series, []).append(ref)
-        async with self.session() as s:
-            result = await s.execute(
-                select(
+        stmt = (
+            select(
+                Symbol.native_symbol,
+                Instrument.exchange,
+                Symbol.base,
+                Symbol.quote,
+                Candle.open_at,
+                Candle.close,
+            )
+            .select_from(Candle)
+            .join(
+                Instrument,
+                and_(
+                    Candle.instrument_public_id == Instrument.public_id,
+                    Instrument.timestamp <= Candle.timestamp,
+                    Instrument.known_to > Candle.timestamp,
+                ),
+            )
+            .join(
+                Symbol,
+                and_(
+                    Instrument.symbol_public_id == Symbol.public_id,
+                    Symbol.timestamp <= Candle.timestamp,
+                    Symbol.known_to > Candle.timestamp,
+                ),
+            )
+            .where(
+                tuple_(
                     Symbol.native_symbol,
                     Instrument.exchange,
                     Symbol.base,
                     Symbol.quote,
-                    Candle.open_at,
-                    Candle.close,
-                )
-                .select_from(Candle)
-                .join(
-                    Instrument,
-                    and_(
-                        Candle.instrument_public_id == Instrument.public_id,
-                        Instrument.timestamp <= Candle.timestamp,
-                        Instrument.known_to > Candle.timestamp,
-                    ),
-                )
-                .join(
-                    Symbol,
-                    and_(
-                        Instrument.symbol_public_id == Symbol.public_id,
-                        Symbol.timestamp <= Candle.timestamp,
-                        Symbol.known_to > Candle.timestamp,
-                    ),
-                )
-                .where(
-                    tuple_(
-                        Symbol.native_symbol,
-                        Instrument.exchange,
-                        Symbol.base,
-                        Symbol.quote,
-                    ).in_(list(refs_by_series)),
-                    Candle.timeframe == "1m",
-                    minute_filter,
-                    Candle.complete.is_(True),
-                    *where_active(Candle, as_of),
-                )
+                ).in_(list(refs_by_series)),
+                Candle.timeframe == "1m",
+                Candle.complete.is_(True),
+                *where_active(Candle, as_of),
             )
-            candles: list[PnlTimelineCandleRow] = []
-            for native_symbol, exchange, base, quote, open_at, close in result.all():
-                for ref in refs_by_series[(native_symbol, exchange, base, quote)]:
-                    candles.append(
-                        {
-                            "instrument_public_id": ref["instrument_public_id"],
-                            "open_at": open_at,
-                            "close": close,
-                        }
-                    )
-            candles.sort(
-                key=lambda row: (
-                    row["open_at"],
-                    row["instrument_public_id"],
+        )
+        candles: list[PnlTimelineCandleRow] = []
+        async with self.session() as s, s.begin():
+            if len(minute_filters) > 1:
+                await self._begin_effective_execution_snapshot(s)
+            for minute_filter in minute_filters:
+                result = await s.execute(stmt.where(minute_filter))
+                candles.extend(
+                    {
+                        "instrument_public_id": ref["instrument_public_id"],
+                        "open_at": open_at,
+                        "close": close,
+                    }
+                    for native_symbol, exchange, base, quote, open_at, close in result
+                    for ref in refs_by_series[(native_symbol, exchange, base, quote)]
                 )
-            )
-            return candles
+        candles.sort(key=lambda row: (row["open_at"], row["instrument_public_id"]))
+        return candles
 
     async def get_pnl_fx_rate_exchanges(
         self,
