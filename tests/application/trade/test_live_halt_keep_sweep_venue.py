@@ -50,6 +50,7 @@ from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
+from tests.helpers.live_halt import halt_event
 from tests.helpers.live_halt import halt_order
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
@@ -450,3 +451,66 @@ async def test_venue_guard_cancel_modified_kept_exits_cleanly_if_released(
         cash_stop,
     )
     client.cancel_order.assert_not_awaited()
+
+
+async def test_sweeper_keeps_surviving_tp_after_venue_guard_revokes_modified_stop(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Revoking a modified stop-loss on the venue leaves a covered take-profit kept.
+
+    Given: A 1.0 BTC cash long with a kept 0.6 BTC stop-loss and a kept 0.4 BTC
+        take-profit sell.
+    When: The venue guard revokes the stop-loss after Kraken reports an amended
+        0.9 BTC size, the position shrinks to 0.8 BTC, and the sweeper runs.
+    Then: Only the revoked stop-loss receives a sweep cancel command while the
+        covered 0.4 BTC take-profit remains kept.
+    """
+    await seed_position(halt_repo, 1.0)
+    stop_loss = halt_order("sl-amended", quantity=0.6, age=timedelta(minutes=20))
+    stop_loss.order_type = "stop-loss"
+    take_profit = halt_order("tp-kept", quantity=0.4, age=timedelta(minutes=10))
+    take_profit.order_type = "take-profit"
+    await add_rows(halt_repo, stop_loss, take_profit)
+
+    report = await stop(halt_repo)
+    episode_id = report.state.episode_id
+    assert episode_id is not None
+    assert await _cancels(halt_repo) == []
+
+    client = MagicMock(spec=ExchangeClientBase)
+    client.cancel_order = AsyncMock(
+        return_value=replace(
+            _venue_snapshot("sl-amended", amount=0.9), status=ExchangeOrderStatusEnum.CANCELED
+        )
+    )
+    client.get_orders = AsyncMock(
+        return_value=[
+            _venue_snapshot("sl-amended", side=OrderSideEnum.SELL, amount=0.9),
+            _venue_snapshot("tp-kept", side=OrderSideEnum.SELL, amount=0.4),
+        ]
+    )
+    guard = LiveHaltVenueGuard(halt_repo, client, "kraken", HALT_WALLET, SequenceTracker())
+    await guard.enforce()
+
+    trim_order = halt_order("trim-fill", side="sell", quantity=0.2, status="filled")
+    trim_fill = halt_event("trim-fill", side="sell", size=0.2)
+    await add_rows(halt_repo, trim_order, trim_fill)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position)
+            .where(
+                Position.wallet_public_id == HALT_WALLET,
+                Position.instrument_public_id == HALT_INSTRUMENT,
+                where_current_revision(Position.known_to),
+            )
+            .values(quantity=0.8, source_venue_event_id=trim_fill.id)
+        )
+        await session.commit()
+
+    await LiveHaltSweeper(halt_repo).run_once()
+    assert [row.client_order_id for row in await _cancels(halt_repo)] == ["sl-amended"]
+    async with halt_repo.session() as session:
+        decisions = await latest_order_decisions(session, episode_id)
+    assert decisions[stop_loss.public_id].decision == "cancel"
+    assert decisions[stop_loss.public_id].reason == "venue_attribute_mismatch"
+    assert decisions[take_profit.public_id].decision == "keep"

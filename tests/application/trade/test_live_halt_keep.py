@@ -19,6 +19,7 @@ from sqlalchemy import update
 from snapper.application.trade import live_halt_keep
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt_keep import KEEP_WAIT_DEADLINE
+from snapper.application.trade.live_halt_keep import HaltOrderDecision
 from snapper.application.trade.live_halt_keep import KeepEpisodeContext
 from snapper.application.trade.live_halt_keep import decide_working_orders
 from snapper.application.trade.live_halt_keep import evaluate_halt_episode_orders
@@ -673,3 +674,50 @@ def test_keep_decision_timeout_preserves_production_bound_when_marked() -> None:
     ):
         assert fn.__kwdefaults__ is not None
         assert fn.__kwdefaults__["timeout"] == 2.0
+
+
+async def test_revoked_cancel_decision_does_not_consume_budget_of_surviving_cash_sell(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """A persisted cancel decision without a cancel command cannot steal cash-sell budget.
+
+    Given: A 0.8 BTC cash long with a 0.6 BTC stop-loss already marked ``cancel``
+        (``venue_attribute_mismatch``) in control rows before any sweep cancel
+        command exists, plus a 0.4 BTC take-profit sell.
+    When: ``evaluate_halt_episode_orders`` computes decisions for the episode.
+    Then: The revoked stop-loss stays ``cancel`` with its original reason and does
+        not consume ``kept_total``, so the covered 0.4 BTC take-profit stays ``keep``.
+    """
+    episode_id = str(uuid7())
+    await seed_position(halt_repo, 0.8)
+    stop_loss = halt_order("sl-revoked", quantity=0.6, age=timedelta(minutes=20))
+    stop_loss.order_type = "stop-loss"
+    take_profit = halt_order("tp-survive", quantity=0.4, age=timedelta(minutes=10))
+    take_profit.order_type = "take-profit"
+    await add_rows(halt_repo, stop_loss, take_profit)
+
+    revoked = HaltOrderDecision(
+        target_command_public_id=stop_loss.public_id,
+        client_order_id=stop_loss.client_order_id,
+        exchange=stop_loss.exchange,
+        instrument=stop_loss.instrument,
+        wallet_public_id=stop_loss.wallet_public_id,
+        decision="cancel",
+        reason="venue_attribute_mismatch",
+    )
+    async with halt_repo.session() as session:
+        record_order_decisions(
+            session,
+            episode_id,
+            {stop_loss.public_id: revoked},
+            {},
+            HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker()),
+        )
+        await session.commit()
+
+    evaluation = await evaluate_halt_episode_orders(halt_repo, episode_id)
+    assert evaluation.decisions[stop_loss.public_id].decision == "cancel"
+    assert evaluation.decisions[stop_loss.public_id].reason == "venue_attribute_mismatch"
+    assert evaluation.decisions[take_profit.public_id].decision == "keep"
+    assert evaluation.decisions[take_profit.public_id].reason == "cash_sell_covered"
+    assert evaluation.decisions[take_profit.public_id].remaining_quantity == Decimal("0.4")
