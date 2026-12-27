@@ -3005,12 +3005,17 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         else:
             resolved_status = _resolve_status_entry_status(entry)
             merged = entry
-        return self._convert_sdk_order(
+        snapshot = self._convert_sdk_order(
             merged,
             quantity_role="status",
             expected_amount=expected_amount,
             resolved_status=resolved_status,
         )
+        if resolved_status == ExchangeOrderStatusEnum.EXPIRED and not snapshot.filled_reported:
+            raise RuntimeError(
+                "Kraken Futures terminal order-status entry lacks proven fill quantity"
+            )
+        return snapshot
 
     async def find_order_by_client_id(
         self, client_order_id: str, symbol: str | None = None

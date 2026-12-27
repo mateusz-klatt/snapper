@@ -3739,12 +3739,12 @@ class TestOrderMethods:
                 "FULLY_EXECUTED", ExchangeOrderStatusEnum.CLOSED, 2.0, 0.0, id="fully-executed"
             ),
             pytest.param("CANCELLED", ExchangeOrderStatusEnum.CANCELED, 0.5, 1.5, id="cancelled"),
-            pytest.param("REJECTED", ExchangeOrderStatusEnum.EXPIRED, 0.5, 1.5, id="rejected"),
+            pytest.param("REJECTED", ExchangeOrderStatusEnum.EXPIRED, 0.0, 2.0, id="rejected"),
             pytest.param(
                 "TRIGGER_ACTIVATION_FAILURE",
                 ExchangeOrderStatusEnum.EXPIRED,
-                0.5,
-                1.5,
+                0.0,
+                2.0,
                 id="trigger-activation-failure",
             ),
         ],
@@ -3807,6 +3807,87 @@ class TestOrderMethods:
         assert by_cid.id == "ord-doc-123"
         assert by_cid.status == expected_status
         assert by_cid.filled == pytest.approx(filled)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("venue_status", "venue_error"),
+        [
+            pytest.param("REJECTED", "REJECTED_AFTER_EXECUTION", id="rejected-after-execution"),
+            pytest.param("TRIGGER_ACTIVATION_FAILURE", None, id="trigger-activation-failure"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "order_fields",
+        [
+            pytest.param({"quantity": 2.0, "filled": None}, id="null-filled"),
+            pytest.param({"quantity": 2.0}, id="omitted-filled"),
+            pytest.param({"quantity": 1.5, "filled": 0.5}, id="uncorroborated-partial"),
+        ],
+    )
+    async def test_expired_terminal_status_without_proven_fill_fails_closed(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        venue_status: str,
+        venue_error: str | None,
+        order_fields: dict[str, object],
+    ) -> None:
+        """Fail closed when REJECTED or TRIGGER_ACTIVATION_FAILURE lacks proven fill evidence.
+
+        Given: A raw get_orders_status entry carrying REJECTED (including
+            REJECTED_AFTER_EXECUTION) or TRIGGER_ACTIVATION_FAILURE with null, omitted, or
+            uncorroborated fill quantities.
+        When: get_order, find_order_by_client_id, and cancel_order read-back inspect the reply.
+        Then: Direct lookups raise RuntimeError with a neutral message and cancel recovery
+            raises AmbiguousOrderCancelError instead of emitting an unproven EXPIRED terminal.
+        """
+        assert auth_client._trade_client is not None
+        status_entry: dict[str, object] = {
+            "status": venue_status,
+            "order": {
+                "orderId": "ord-unproven-123",
+                "cliOrdId": "cid-unproven-123",
+                "symbol": "PF_XBTUSD",
+                "side": "buy",
+                "type": "limit",
+                **order_fields,
+            },
+        }
+        if venue_error is not None:
+            status_entry["error"] = venue_error
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={"result": "success", "orders": [status_entry]}
+        )
+        auth_client._trade_client.cancel_order = MagicMock(
+            return_value={"result": "success", "cancelStatus": {"status": "filled"}}
+        )
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures."
+            "kraken_futures_ws_to_native",
+            side_effect=lambda raw: symbol_map[raw],
+        ):
+            with pytest.raises(RuntimeError, match="lacks proven fill quantity") as get_exc:
+                await auth_client.get_order(
+                    "ord-unproven-123",
+                    symbol="BTC-USD-PERP",
+                    expected_amount=5.0,
+                )
+            with pytest.raises(RuntimeError, match="lacks proven fill quantity"):
+                await auth_client.find_order_by_client_id(
+                    "cid-unproven-123",
+                    symbol="BTC-USD-PERP",
+                )
+            with pytest.raises(AmbiguousOrderCancelError) as cancel_exc:
+                await auth_client.cancel_order(
+                    "ord-unproven-123",
+                    symbol="BTC-USD-PERP",
+                    expected_amount=5.0,
+                )
+        assert venue_status not in str(get_exc.value)
+        assert venue_status not in str(cancel_exc.value)
+        if venue_error is not None:
+            assert venue_error not in str(get_exc.value)
+            assert venue_error not in str(cancel_exc.value)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
