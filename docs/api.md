@@ -2730,6 +2730,8 @@ below are refused with 409 while it holds a position or has a working order.
 `live_strategy_exposure_unavailable` when Snapper can't read what is open.
 `detail.reason` says what was found. A config edit applies at the next
 launch, so the wallet and markets of a running launch are checked as well.
+That's why a live strategy doesn't start until its run record is stored; Snapper
+retries the start as after a database outage.
 
 Close the position and cancel the orders first. To go ahead anyway, repeat the
 request with `?override_live_guard=true`. That stores a `live-strategy-override`

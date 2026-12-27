@@ -7,7 +7,8 @@ operator's change. It can't rule out a fill that lands right after it.
 
 A config edit takes effect at the next launch. Until then the process looks
 after the wallet and markets it was started with, so the check covers those of
-every recorded running launch as well as those of the stored config.
+every recorded running launch as well as those of the stored config. A live
+strategy can't start without that record.
 """
 
 import asyncio

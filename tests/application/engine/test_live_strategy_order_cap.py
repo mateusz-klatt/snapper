@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -64,6 +65,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import ProcessLifecycleEnum
 from snapper.core.types import ProcessRoleEnum
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import AiReview
 from snapper.data.models import Execution
@@ -1670,6 +1672,40 @@ async def test_invalid_live_create_and_parameter_update_do_not_commit(live_db: _
         )
         assert await session.scalar(process_versions) == 1
     assert current["process_btc"]["parameters"] == _params()
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "paper"])
+async def test_only_a_live_strategy_needs_its_run_record(
+    live_db: _Config, monkeypatch: pytest.MonkeyPatch, exchange: str
+) -> None:
+    """A live strategy never runs without a record of what it was started with.
+
+    Given: A stored strategy and a database that rejects the run record.
+    When: The launcher starts the strategy.
+    Then: The live one isn't spawned and the failure counts as an outage, so
+        it is retried. The paper one starts as before.
+    """
+    await _create(live_db, "process_btc", enabled=True)
+    launcher = ProcessLauncherService(live_db.settings)
+    prepared = AsyncMock()
+    with monkeypatch.context() as patch:
+        patch.setattr(launcher, "start_process", prepared)
+        await launcher.start_strategy_by_name("process_btc", None, [_OPERATOR])
+    assert prepared.await_args is not None
+    config = prepared.await_args.args[0]
+    config = replace(config, parameters={**config.parameters, "exchange": exchange})
+    spawn = AsyncMock()
+    monkeypatch.setattr(launcher, "_start_in_process", spawn)
+    monkeypatch.setattr(
+        launcher, "_create_process_run_record", AsyncMock(side_effect=OSError("no write"))
+    )
+    if exchange == "paper":
+        await launcher.start_process(config)
+        spawn.assert_awaited_once()
+        return
+    with pytest.raises(DatabaseUnavailableError, match="run record wasn't stored"):
+        await launcher.start_process(config)
+    spawn.assert_not_awaited()
 
 
 async def test_live_restart_loads_current_cap_from_persistence(
