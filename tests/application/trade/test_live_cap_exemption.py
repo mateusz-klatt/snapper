@@ -15,13 +15,18 @@ from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from uuid import UUID
+from uuid import uuid7
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.engine import guard_scanner
 from snapper.application.engine.service import TradingEngineService
+from snapper.application.engine.service import _LiveQuantity
 from snapper.application.engine.service import prepare_configured_strategy_order
 from snapper.application.oneshot_roundtrip import workflow as oneshot_workflow
 from snapper.application.plans import service as plan_service
@@ -29,6 +34,7 @@ from snapper.application.pricing.usd_converter import PriceUnavailableError
 from snapper.application.pricing.usd_converter import USDConverter
 from snapper.application.trade import caps_enforcer
 from snapper.application.trade import live_cap_exemption
+from snapper.application.trade import live_wallet_admission
 from snapper.application.trade.caps_enforcer import CapsViolationError
 from snapper.application.trade.caps_enforcer import Guard
 from snapper.application.trade.caps_enforcer import TradingCapsEnforcer
@@ -47,6 +53,8 @@ from snapper.application.trade.live_halt_admission import require_live_halt_admi
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
+from snapper.application.trade.live_wallet_admission import _require_exposure
+from snapper.application.trade.live_wallet_admission import _ReservationClaims
 from snapper.application.trade.live_wallet_admission import _stage_request_exemption_audit
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
@@ -55,8 +63,10 @@ from snapper.application.trade.submission import TradeCommandSubmission
 from snapper.application.trade.trade_service import TradeService
 from snapper.auth.domain.roles import UserRole
 from snapper.core.live_halt_risk import LIVE_CAP_REDUCTION_UNPROVEN
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
+from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.partitioning import ShardOwnership
 from snapper.core.strategy_order_cap import LiveStrategyOrderPolicy
@@ -67,6 +77,8 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AiDelegate
 from snapper.data.models import Control
 from snapper.data.models import ExecutionPlan
+from snapper.data.models import OrderResolutionGuard
+from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import User
 from snapper.data.models import UserTradingCaps
@@ -513,9 +525,14 @@ async def test_strategy_close_may_exceed_its_quantity_cap(
     assert intent.options["leverage"] == leverage
     side = "buy" if leverage else "sell"
     assert intent.side == side
-    assert [(a["cap"], a["side"], a["quantity"]) for a in audits] == [
-        ("quantity exceeds live strategy cap", side, "1.0")
-    ]
+    assert audits == []
+    forwarded = intent.options.get("cap_exemption")
+    assert isinstance(forwarded, PendingCapExemption)
+    assert (forwarded.caps, forwarded.order.side, str(forwarded.order.quantity)) == (
+        ("quantity exceeds live strategy cap",),
+        side,
+        "1.0",
+    )
 
 
 def _cap_engine(halt_repo: SQLAlchemyRepository) -> TradingEngineService:
@@ -582,12 +599,19 @@ async def test_latched_heartbeat_stop_preserves_maximum_through_exemption(
     assert await require_live_halt_admission(halt_repo, order)
     async with halt_repo.session() as session:
         await require_fenced_live_halt_admission(session, order)
-    with patch.object(engine, "_persist_strategy_order", AsyncMock(return_value="exit")):
+    persist_mock = AsyncMock(return_value="exit")
+    with patch.object(engine, "_persist_strategy_order", persist_mock):
         assert (
             await engine.execute_desired_units(0, signal.price, policy=policy, prepared=prepared)
             == "exit"
         )
-    assert [row["quantity"] for row in await _audits(halt_repo)] == ["0.0004"]
+    assert await _audits(halt_repo) == []
+    assert persist_mock.await_args is not None
+    intent_arg = persist_mock.await_args.args[0]
+    forwarded = intent_arg.options.get("cap_exemption")
+    assert isinstance(forwarded, PendingCapExemption)
+    assert forwarded.caps == ("quantity exceeds live strategy cap",)
+    assert str(forwarded.order.quantity) == "0.0004"
 
 
 async def test_unpriced_exempted_protective_close_does_not_block_later_orders(
@@ -1420,6 +1444,7 @@ async def test_manual_and_engine_and_plan_callers_forward_pending_exemption(
     await mcp_tools._insert_manual_order_command(prepared, row_mcp_plain, guard_without)
 
     engine = _cap_engine(halt_repo)
+    engine.execution_socket.tracker = SequenceTracker()
     engine.exchange = ExchangeEnum.KRAKEN_FUTURES
     engine._caps_enforcer = TradingCapsEnforcer(halt_repo, USDConverter(halt_repo))
     row_eng = _live_command_row(
@@ -1600,6 +1625,7 @@ async def test_guard_scanner_and_oneshot_defer_exemption_without_orphans(
                 session_id="seed",
                 sequence_id=1,
             ),
+            exempted_caps=(),
         ),
     )
     async with halt_repo.session() as session:
@@ -1725,3 +1751,625 @@ async def test_executor_defers_final_exemption_and_commits_on_non_kraken_submit(
             is None
         )
     assert await non_kraken._require_final_live_notional(exec_order, ExchangeEnum.PAPER) is None
+
+
+async def test_strategy_over_cap_close_stages_one_attributed_audit_and_leaves_zero_orphans(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Defer strategy over-cap exemption into the order transaction and combine caps.
+
+    Given: A live held position with reduction exemption enabled and a strategy
+        close exceeding ``max_order_base_qty`` (with and without an additional
+        EUR notional cap exemption and AI-review user attribution).
+    When: Persistence fails before commit, and separately when orders commit
+        through ``_send_order`` on Kraken Futures and via AI-attributed guard.
+    Then: Refused or failed submits write zero orphan audit rows, while committed
+        submits write exactly one row naming ``client_order_id``, user attribution,
+        and every exempted cap.
+    """
+    await seed_position(halt_repo, 1.0, exchange="kraken_futures")
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    now = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        session.add(
+            User(
+                public_id="ai-author",
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+                session_id="seed",
+                sequence_id=1,
+                username="ai-author",
+                email=None,
+                password_hash="not-used",
+                role=UserRole.ADMIN.value,
+                is_active=True,
+                created_at=now,
+            )
+        )
+        await session.commit()
+
+    policy = LiveStrategyOrderPolicy(
+        strategy_name="strat-cap",
+        wallet_public_id=HALT_WALLET,
+        operator_public_id="operator",
+        max_order_base_qty=Decimal("0.2"),
+        registry_name="test_strategy",
+        order_base_qty=Decimal("0.2"),
+    )
+    over_cap = _LiveQuantity(Decimal("0.5"), 0.5, over_cap=True)
+
+    refused_engine = _cap_engine(halt_repo)
+    refused_engine.exchange = ExchangeEnum.KRAKEN_FUTURES
+    refused_engine._caps_enforcer = None
+    with (
+        patch.object(refused_engine, "_refuse_disabled_futures_submit", return_value=False),
+        pytest.raises(CapsViolationError),
+    ):
+        await refused_engine._send_order(
+            "sell", over_cap, 100.0, "strat-cap", policy=policy, reduce_only=True
+        )
+    assert await _audits(halt_repo) == []
+
+    engine = _cap_engine(halt_repo)
+    engine.execution_socket.tracker = SequenceTracker()
+    engine.exchange = ExchangeEnum.KRAKEN_FUTURES
+    engine._caps_enforcer = TradingCapsEnforcer(halt_repo, USDConverter(halt_repo))
+    strategy_only_guard = Guard(_CLOSE, "pub-only", 10.0, None, None)
+    with (
+        patch.object(engine, "_refuse_disabled_futures_submit", return_value=False),
+        patch.object(
+            engine._caps_enforcer,
+            "guard_service_principal",
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(return_value=strategy_only_guard),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+    ):
+        dispatched = await engine._send_order(
+            "sell", over_cap, 100.0, "strat-cap", policy=policy, reduce_only=True
+        )
+    assert dispatched is not None
+    audits = await _audits(halt_repo)
+    assert len(audits) == 1
+    assert audits[0]["client_order_id"] == dispatched.client_order_id
+    assert audits[0]["caps"] == ["quantity exceeds live strategy cap"]
+
+    combined_exemption = PendingCapExemption(
+        order=replace(_SELL, exchange="kraken_futures", quantity=0.5, reduce_only=True),
+        caps=(LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,),
+        user_public_id="ai-author",
+    )
+    ai_submission = replace(_CLOSE, user_public_id="ai-author")
+    ai_guard = Guard(ai_submission, "pub-ai", 1000.0, None, combined_exemption)
+    with (
+        patch.object(engine, "_refuse_disabled_futures_submit", return_value=False),
+        patch.object(
+            engine._caps_enforcer,
+            "guard_with_ai_review_attribution",
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(return_value=ai_guard),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+        pytest.raises(CapsViolationError),
+    ):
+        await engine._send_order(
+            "sell",
+            over_cap,
+            100.0,
+            "strat-cap",
+            policy=policy,
+            reduce_only=True,
+            ai_review_public_id="rev-1",
+            ai_review_dispatch_version=1,
+        )
+    assert len(await _audits(halt_repo)) == 1
+    assert not ai_guard.exemption_audited
+
+    async with halt_repo.session() as session:
+        await session.execute(delete(OrderResolutionGuard))
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.client_order_id == dispatched.client_order_id)
+            .values(status=TradeCommandStatusEnum.CANCELLED)
+        )
+        await session.commit()
+
+    with (
+        patch.object(engine, "_refuse_disabled_futures_submit", return_value=False),
+        patch.object(
+            engine._caps_enforcer,
+            "guard_with_ai_review_attribution",
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(return_value=ai_guard),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+    ):
+        dispatched_ai = await engine._send_order(
+            "sell",
+            over_cap,
+            100.0,
+            "strat-cap",
+            policy=policy,
+            reduce_only=True,
+            ai_review_public_id="rev-1",
+            ai_review_dispatch_version=1,
+        )
+    assert dispatched_ai is not None
+    assert ai_guard.exemption_audited
+    audits = await _audits(halt_repo)
+    assert len(audits) == 2
+    assert audits[1]["client_order_id"] == dispatched_ai.client_order_id
+    assert audits[1]["user_public_id"] == "ai-author"
+    assert audits[1]["caps"] == [
+        LIVE_ORDER_NOTIONAL_CAP_EXCEEDED,
+        "quantity exceeds live strategy cap",
+    ]
+
+
+async def test_lookup_command_attribution_ignores_cancels_foreign_wallets_and_other_modes(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Scope command attribution lookup strictly to the wallet's live Kraken order.
+
+    Given: Earlier ``cancel``, foreign-wallet, ``paper``, and ``kraken_futures``
+        commands sharing the same ``client_order_id`` before the wallet's own
+        live Kraken ``create`` command.
+    When: ``_stage_request_exemption_audit`` resolves missing user and plan ids.
+    Then: The audit row receives attribution from the wallet's live Kraken order
+        rather than any decoy command row.
+    """
+    now = datetime.now(UTC)
+    other_wallet = str(uuid7())
+    decoys = [
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=1,
+            command_type="cancel",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=HALT_WALLET,
+            operator_public_id=None,
+            user_public_id=None,
+            plan_public_id=None,
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-scoped-1",
+            venue_client_id="cid-scoped-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="cancel-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=2,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=other_wallet,
+            operator_public_id=None,
+            user_public_id="foreign-user",
+            plan_public_id="foreign-plan",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-scoped-1",
+            venue_client_id="cid-scoped-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="foreign-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=3,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.paper",
+            wallet_public_id=HALT_WALLET,
+            operator_public_id=None,
+            user_public_id="paper-user",
+            plan_public_id="paper-plan",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="paper",
+            strategy_id="bracket",
+            client_order_id="cid-scoped-1",
+            venue_client_id="cid-scoped-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="paper-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=4,
+            command_type="create",
+            shard_key=f"kraken_futures.{HALT_MARKET}.live",
+            wallet_public_id=HALT_WALLET,
+            operator_public_id=None,
+            user_public_id="futures-user",
+            plan_public_id="futures-plan",
+            exchange="kraken_futures",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-scoped-1",
+            venue_client_id="cid-scoped-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="futures-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=5,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=HALT_WALLET,
+            operator_public_id=None,
+            user_public_id="real-owner",
+            plan_public_id="real-plan",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-scoped-1",
+            venue_client_id="cid-scoped-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="real-1",
+        ),
+    ]
+    async with halt_repo.session() as session:
+        session.add_all(decoys)
+        await session.commit()
+
+    terms = WalletOrderTerms(HALT_MARKET, "sell", "market", Decimal("1"), None, None, True)
+    async with halt_repo.session() as session:
+        store = LiveWalletStore(session, HALT_WALLET)
+        await _stage_request_exemption_audit(
+            store,
+            WalletSendRequest("cid-scoped-1", terms),
+            [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED],
+        )
+        await session.commit()
+
+    audits = await _audits(halt_repo)
+    assert len(audits) == 1
+    assert audits[0]["user_public_id"] == "real-owner"
+    assert audits[0]["plan_public_id"] == "real-plan"
+
+
+async def test_lookup_command_attribution_handles_compact_uppercase_wallet_and_ambiguity(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Resolve compact uppercase SQLite wallet aliases and refuse ambiguous duplicates.
+
+    Given: A live Kraken create command persisted with a compact uppercase
+        wallet UUID (as preserved on SQLite), and separately a pair of open
+        live Kraken create commands sharing the same canonical wallet and
+        ``client_order_id``.
+    When: ``_stage_request_exemption_audit`` resolves missing user and plan ids
+        under the canonical lowercase wallet store.
+    Then: The unique compact uppercase command attributes its user and plan ids,
+        while ambiguous duplicate candidates yield ``(None, None)``.
+    """
+    now = datetime.now(UTC)
+    compact_upper = UUID(HALT_WALLET).hex.upper()
+    rows = [
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=1,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=compact_upper,
+            operator_public_id=None,
+            user_public_id="compact-owner",
+            plan_public_id="compact-plan",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-compact-1",
+            venue_client_id="cid-compact-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="compact-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=2,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=HALT_WALLET,
+            operator_public_id=None,
+            user_public_id="dup-owner-1",
+            plan_public_id="dup-plan-1",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-ambiguous-1",
+            venue_client_id="cid-ambiguous-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="dup-1",
+        ),
+        TradeCommand(
+            public_id=str(uuid7()),
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+            session_id="seed",
+            sequence_id=3,
+            command_type="create",
+            shard_key=f"kraken.{HALT_MARKET}.live",
+            wallet_public_id=compact_upper,
+            operator_public_id=None,
+            user_public_id="dup-owner-2",
+            plan_public_id="dup-plan-2",
+            exchange="kraken",
+            instrument=HALT_MARKET,
+            mode="live",
+            strategy_id="bracket",
+            client_order_id="cid-ambiguous-1",
+            venue_client_id="cid-ambiguous-1",
+            side="sell",
+            order_type="market",
+            quantity=1.0,
+            price=None,
+            status=TradeCommandStatusEnum.CREATED,
+            created_at=now,
+            correlation_id="dup-2",
+        ),
+    ]
+    async with halt_repo.session() as session:
+        session.add_all(rows)
+        await session.commit()
+
+    terms = WalletOrderTerms(HALT_MARKET, "sell", "market", Decimal("1"), None, None, True)
+    async with halt_repo.session() as session:
+        store = LiveWalletStore(session, HALT_WALLET)
+        await _stage_request_exemption_audit(
+            store,
+            WalletSendRequest("cid-compact-1", terms),
+            [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED],
+        )
+        await _stage_request_exemption_audit(
+            store,
+            WalletSendRequest("cid-ambiguous-1", terms),
+            [LIVE_WALLET_EXPOSURE_CAP_EXCEEDED],
+        )
+        await session.commit()
+
+    audits = await _audits(halt_repo)
+    assert len(audits) == 2
+    assert audits[0]["client_order_id"] == "cid-compact-1"
+    assert audits[0]["user_public_id"] == "compact-owner"
+    assert audits[0]["plan_public_id"] == "compact-plan"
+    assert audits[1]["client_order_id"] == "cid-ambiguous-1"
+    assert audits[1]["user_public_id"] is None
+    assert audits[1]["plan_public_id"] is None
+
+
+async def _set_cap_exemption_setting(repository: SQLAlchemyRepository, value: str) -> None:
+    """Update the live cap reduction exemption setting in place."""
+    async with repository.session() as session:
+        await session.execute(
+            update(Setting).where(Setting.key == LIVE_CAP_REDUCTION_EXEMPTION).values(value=value)
+        )
+        await session.commit()
+
+
+async def test_regular_strategy_order_re_verifies_deferred_exemption_under_write_lock(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Re-verify deferred strategy cap exemptions inside the fenced order transaction.
+
+    Given: A Kraken Futures strategy close over ``max_order_base_qty`` that
+        passes its pre-insert proof while reduction exemption is enabled.
+    When: Either the opt-in is disabled or a competing sibling sell commits
+        before the command's fenced write transaction runs.
+    Then: The fenced transaction refuses admission with the expected refusal
+        code, rolls back the command insert, and writes zero audit rows.
+    """
+    await seed_position(halt_repo, 1.0, exchange="kraken_futures")
+    await seed_cap_reduction_exemption(halt_repo, "true")
+
+    policy = LiveStrategyOrderPolicy(
+        strategy_name="strat-reverify",
+        wallet_public_id=HALT_WALLET,
+        operator_public_id="operator",
+        max_order_base_qty=Decimal("0.2"),
+        registry_name="test_strategy",
+        order_base_qty=Decimal("0.2"),
+    )
+    over_cap = _LiveQuantity(Decimal("0.5"), 0.5, over_cap=True)
+    engine = _cap_engine(halt_repo)
+    engine.execution_socket.tracker = SequenceTracker()
+    engine.exchange = ExchangeEnum.KRAKEN_FUTURES
+    engine._caps_enforcer = TradingCapsEnforcer(halt_repo, USDConverter(halt_repo))
+    strategy_guard = Guard(_CLOSE, "pub-reverify", 10.0, None, None)
+
+    async def _disable_opt_in_before_insert() -> Guard:
+        await _set_cap_exemption_setting(halt_repo, "false")
+        return strategy_guard
+
+    with (
+        patch.object(engine, "_refuse_disabled_futures_submit", return_value=False),
+        patch.object(
+            engine._caps_enforcer,
+            "guard_service_principal",
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(side_effect=_disable_opt_in_before_insert),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+        pytest.raises(CapsViolationError, match="quantity exceeds live strategy cap"),
+    ):
+        await engine._send_order(
+            "sell", over_cap, 100.0, "strat-reverify", policy=policy, reduce_only=True
+        )
+    assert await _audits(halt_repo) == []
+
+    await _set_cap_exemption_setting(halt_repo, "true")
+
+    async def _commit_sibling_before_insert() -> Guard:
+        await add_rows(
+            halt_repo,
+            halt_order("sibling-futures", side="sell", quantity=0.6, exchange="kraken_futures"),
+        )
+        return strategy_guard
+
+    with (
+        patch.object(engine, "_refuse_disabled_futures_submit", return_value=False),
+        patch.object(
+            engine._caps_enforcer,
+            "guard_service_principal",
+            return_value=AsyncMock(
+                __aenter__=AsyncMock(side_effect=_commit_sibling_before_insert),
+                __aexit__=AsyncMock(return_value=False),
+            ),
+        ),
+        pytest.raises(CapsViolationError, match=LIVE_CAP_REDUCTION_UNPROVEN),
+    ):
+        await engine._send_order(
+            "sell", over_cap, 100.0, "strat-reverify", policy=policy, reduce_only=True
+        )
+    assert await _audits(halt_repo) == []
+    async with halt_repo.session() as session:
+        commands = list((await session.scalars(select(TradeCommand))).all())
+    assert {cmd.client_order_id for cmd in commands} == {"opening", "sibling-futures"}
+
+
+async def test_kraken_spot_wallet_admission_re_verifies_deferred_exemption_under_fence(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Kraken Spot admission re-verifies deferred strategy exemptions even under EUR caps.
+
+    Given: A Kraken Spot close carrying a deferred strategy cap exemption whose
+        order notional and wallet exposure fit their caps, with both covered and
+        uncovered wallet snapshots.
+    When: ``_require_exposure`` runs while the opt-in is enabled, after the
+        opt-in is turned off, and after a sibling claims the durable position.
+    Then: Admission stages one audit row only when the proof still holds under
+        the wallet fence, and refuses with zero audits otherwise.
+    """
+    await seed_position(halt_repo, 1.0)
+    await seed_cap_reduction_exemption(halt_repo, "true")
+    terms = WalletOrderTerms(HALT_MARKET, "sell", "market", Decimal("1"), None, None, False)
+    request = WalletSendRequest(
+        "cid-spot-reverify",
+        terms,
+        cap_exemption=PendingCapExemption(
+            order=_SELL,
+            caps=("quantity exceeds live strategy cap",),
+        ),
+    )
+    covered_evidence = WalletEvidence({"BTC": Decimal("1")}, {})
+    uncovered_evidence = WalletEvidence({"BTC": Decimal("0.5")}, {})
+    claims = _ReservationClaims([], [])
+
+    with patch.object(
+        live_wallet_admission,
+        "require_live_order_notional",
+        AsyncMock(return_value=Decimal("5")),
+    ):
+        async with halt_repo.session() as session:
+            store = LiveWalletStore(session, HALT_WALLET)
+            await _require_exposure(halt_repo, store, request, covered_evidence, claims)
+            await session.commit()
+        audits = await _audits(halt_repo)
+        assert len(audits) == 1
+        assert audits[0]["client_order_id"] == "cid-spot-reverify"
+        assert audits[0]["caps"] == ["quantity exceeds live strategy cap"]
+
+        await _set_cap_exemption_setting(halt_repo, "false")
+        async with halt_repo.session() as session:
+            store = LiveWalletStore(session, HALT_WALLET)
+            with pytest.raises(LiveSubmitRefusalError, match="quantity exceeds live strategy cap"):
+                await _require_exposure(halt_repo, store, request, covered_evidence, claims)
+            await session.rollback()
+
+        with (
+            patch.object(
+                live_wallet_admission,
+                "_position_mark",
+                AsyncMock(return_value=Decimal("5")),
+            ),
+            patch.object(
+                live_wallet_admission,
+                "_gross_positions",
+                AsyncMock(return_value=Decimal("5")),
+            ),
+            patch.object(
+                LiveWalletStore,
+                "setting",
+                AsyncMock(return_value="10000"),
+            ),
+        ):
+            async with halt_repo.session() as session:
+                store = LiveWalletStore(session, HALT_WALLET)
+                with pytest.raises(
+                    LiveSubmitRefusalError, match="quantity exceeds live strategy cap"
+                ):
+                    await _require_exposure(halt_repo, store, request, uncovered_evidence, claims)
+                await session.rollback()
+
+        await _set_cap_exemption_setting(halt_repo, "true")
+        await add_rows(halt_repo, halt_order("sibling-spot", quantity=0.5))
+        async with halt_repo.session() as session:
+            store = LiveWalletStore(session, HALT_WALLET)
+            with pytest.raises(LiveSubmitRefusalError, match=LIVE_CAP_REDUCTION_UNPROVEN):
+                await _require_exposure(halt_repo, store, request, covered_evidence, claims)
+            await session.rollback()
+
+    assert len(await _audits(halt_repo)) == 1

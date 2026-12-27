@@ -713,7 +713,35 @@ __all__ = [
 SYMBOL_UPDATER_LOCK_IDENTITY: Final[str] = "symbol_updater\x1fcatalog"
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
-ENV_VARS: Final[frozenset[str]] = frozenset({_DB_POOL_SIZE_ENV, _DB_MAX_OVERFLOW_ENV})
+_DB_CONNECT_TIMEOUT_ENV: Final[str] = "DB_CONNECT_TIMEOUT_S"
+ENV_VARS: Final[frozenset[str]] = frozenset(
+    {_DB_POOL_SIZE_ENV, _DB_MAX_OVERFLOW_ENV, _DB_CONNECT_TIMEOUT_ENV}
+)
+
+
+def _parse_db_connect_timeout() -> float | None:
+    """Parse optional PostgreSQL connection-establishment timeout from env.
+
+    Returns:
+        Positive finite timeout in seconds, or ``None`` when unset.
+
+    Raises:
+        ValueError: When ``DB_CONNECT_TIMEOUT_S`` is not a positive finite number.
+    """
+    raw = os.getenv(_DB_CONNECT_TIMEOUT_ENV)
+    if raw is None:
+        return None
+    try:
+        timeout = float(raw)
+    except ValueError as error:
+        raise ValueError(
+            f"{_DB_CONNECT_TIMEOUT_ENV} must be a positive finite number, got {raw!r}"
+        ) from error
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"{_DB_CONNECT_TIMEOUT_ENV} must be a positive finite number, got {raw!r}")
+    return timeout
+
+
 _AI_REVIEW_DECISION_ROLE_VALUES: Final[tuple[str, ...]] = tuple(
     sorted(
         role.value
@@ -13023,6 +13051,9 @@ class SQLAlchemyRepository(Repository):
             if application_name is not None:
                 server_settings["application_name"] = application_name
             connect_args["server_settings"] = server_settings
+            connect_timeout = _parse_db_connect_timeout()
+            if connect_timeout is not None:
+                connect_args["timeout"] = connect_timeout
             pool_size = os.getenv(_DB_POOL_SIZE_ENV)
             if pool_size is not None:
                 engine_kwargs["pool_size"] = int(pool_size)
