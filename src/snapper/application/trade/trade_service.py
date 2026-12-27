@@ -497,6 +497,7 @@ class TradeService:
                 self._apply_event_to_shard(temp, event)
             else:
                 self._record_seen_fill(temp, event)
+                temp.last_venue_event_id = max(temp.last_venue_event_id, event["id"])
         return {
             "position_qty": temp.position.position_qty,
             "entry_price": temp.position.entry_price,

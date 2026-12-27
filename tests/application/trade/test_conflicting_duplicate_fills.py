@@ -428,6 +428,7 @@ def test_trade_service_project_overlay_checkpoint_and_eviction() -> None:
     e1_dup = _make_venue_fill(3, exec_id="E-1", trade_id="T-1", fill_size=0.5, fill_price=100.0)
     valid_proj = svc.project_fill_state_from_events([e1, terminal, e1_dup])
     assert valid_proj["position_qty"] == pytest.approx(0.5)
+    assert valid_proj["last_venue_event_id"] == 3
     assert "E-1" in valid_proj.get("seen_exec_fingerprints", {})
 
     e1_conflict = _make_venue_fill(
@@ -642,6 +643,7 @@ def test_trade_service_chained_alias_bridge_in_live_and_replay_projection() -> N
     replay_svc = TradeService()
     projection = replay_svc.project_fill_state_from_events([e1, e2_bridge, e3_only_b])
     assert projection["position_qty"] == pytest.approx(0.5)
+    assert projection["last_venue_event_id"] == live_svc.last_venue_event_id(_LIVE_SHARD) == 3
     assert "A" in projection["seen_exec_ids"]
     assert "B" in projection["seen_exec_ids"]
     assert "B" in projection.get("seen_exec_fingerprints", {})
