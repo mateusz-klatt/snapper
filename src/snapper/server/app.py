@@ -3171,19 +3171,13 @@ def _collect_gap_detection_stats(
     )
 
 
-def _create_monitoring_endpoints_router(
-    manager: WebSocketConnectionManager,
-) -> APIRouter:
-    """Create router for monitoring endpoints (health, ws/stats, zmq/health, status).
-
-    Args:
-        manager: WebSocket connection manager.
+def _create_liveness_router() -> APIRouter:
+    """Create dependency-free HTTP liveness router excluded from OpenAPI.
 
     Returns:
-        APIRouter with monitoring endpoints.
+        APIRouter exposing ``GET /livez``.
     """
     router = APIRouter()
-    zmq_bridge = manager.zmq_bridge
 
     @router.get("/livez", include_in_schema=False)
     async def liveness_check(request: Request) -> LivenessResponse:
@@ -3206,6 +3200,23 @@ def _create_monitoring_endpoints_router(
                 status="alive",
             ),
         )
+
+    return router
+
+
+def _create_monitoring_endpoints_router(
+    manager: WebSocketConnectionManager,
+) -> APIRouter:
+    """Create router for monitoring endpoints (health, ws/stats, zmq/health, status).
+
+    Args:
+        manager: WebSocket connection manager.
+
+    Returns:
+        APIRouter with monitoring endpoints.
+    """
+    router = APIRouter()
+    zmq_bridge = manager.zmq_bridge
 
     @router.get("/health")
     async def health_check(request: Request) -> HealthCheckResponse:
@@ -4185,6 +4196,7 @@ def create_api_router(
     router.include_router(_create_underlying_router())
     router.include_router(_create_orders_executions_router())
     router.include_router(_create_capabilities_router())
+    router.include_router(_create_liveness_router())
     router.include_router(_create_monitoring_endpoints_router(manager))
     router.include_router(live_halt_router)
     router.include_router(live_loss_router)
