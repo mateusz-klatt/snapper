@@ -40,7 +40,9 @@ from snapper.application.portfolio.average_cost import weighted_average_price
 from snapper.application.portfolio.cash_fill_log import CashFillLog
 from snapper.application.portfolio.cash_fill_log import CashFillTerms
 from snapper.application.portfolio.cash_fill_log import place_cash_fill
+from snapper.application.portfolio.fill_booking import ConflictingFillError
 from snapper.application.portfolio.fill_booking import FillBookingInput
+from snapper.application.portfolio.fill_booking import FillEconomicFingerprint
 from snapper.application.portfolio.fill_booking import FillUsabilityContext
 from snapper.application.portfolio.fill_booking import SpotFillFinancing
 from snapper.application.portfolio.fill_booking import SpotPoolFinancing
@@ -49,6 +51,7 @@ from snapper.application.portfolio.fill_booking import fill_amounts_are_usable
 from snapper.application.portfolio.fill_booking import fill_window
 from snapper.application.portfolio.fill_booking import linear_contract_size
 from snapper.application.portfolio.fill_booking import next_spot_pool_financing
+from snapper.application.portfolio.fill_booking import normalize_fill_economic_fingerprint
 from snapper.application.portfolio.fill_booking import resolve_effective_signed_quantity
 from snapper.application.portfolio.fill_booking import resolve_fill_booking
 from snapper.application.portfolio.fill_booking import spot_pool_before_fill
@@ -391,6 +394,7 @@ class TradingEngineService:
     last_sizing_refusal_reason: str | None = None
     terminal_fill_release_listener: Callable[[str, float], None] | None = None
     seen_exec_ids: OrderedDict[str, None]
+    seen_exec_fingerprints: dict[str, FillEconomicFingerprint]
 
     def __init__(
         self,
@@ -464,6 +468,7 @@ class TradingEngineService:
         self.pending_coid_listener: Callable[[str | None, str | None], None] | None = None
         self._order_resolution: OrderResolutionGuard | None = None
         self.seen_exec_ids: OrderedDict[str, None] = OrderedDict()
+        self.seen_exec_fingerprints: dict[str, FillEconomicFingerprint] = {}
         self._repository = repository
         self._outbox = outbox
         self._strategy_tag = strategy_tag
@@ -763,8 +768,8 @@ class TradingEngineService:
         guard_key = (
             fill.trade_id or f"fallback-{fill.client_order_id}-{fill.last_size}-{fill.last_price}"
         )
-        if guard_key in self.seen_exec_ids:
-            logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
+        fingerprint = self._execution_fingerprint(fill)
+        if self._check_duplicate_fill(guard_key, fingerprint):
             return False
         multiplier = self._resolve_fill_multiplier(contract_size)
         fill_input = FillBookingInput(
@@ -850,9 +855,7 @@ class TradingEngineService:
             self.portfolio.set_contract_multiplier(self.instrument, multiplier)
         if reset_dust:
             self._close_superseded_spot_dust()
-        self.seen_exec_ids[guard_key] = None
-        if len(self.seen_exec_ids) > 10_000:
-            self.seen_exec_ids.popitem(last=False)
+        self._record_seen_execution(guard_key, fingerprint)
         self.portfolio.update_fill(
             self.instrument,
             fill.side,
@@ -878,6 +881,41 @@ class TradingEngineService:
         if intent := self.pending_intents.get(fill.client_order_id):
             self._settle_pending_fill(fill, intent)
         return True
+
+    @staticmethod
+    def _execution_fingerprint(fill: ExecutionData) -> FillEconomicFingerprint:
+        """Build the canonical economic fingerprint for one execution frame."""
+        return normalize_fill_economic_fingerprint(
+            FillEconomicFingerprint(
+                client_order_id=fill.client_order_id,
+                exchange_order_id=fill.exchange_order_id,
+                side=fill.side,
+                fill_size=fill.last_size,
+                fill_price=fill.last_price,
+                fee=fill.fee,
+                fee_asset=fill.fee_asset,
+            )
+        )
+
+    def _check_duplicate_fill(self, guard_key: str, fingerprint: FillEconomicFingerprint) -> bool:
+        """Return True for an identical duplicate fill or raise on conflict."""
+        if guard_key not in self.seen_exec_ids:
+            return False
+        recorded = self.seen_exec_fingerprints.get(guard_key)
+        if recorded is not None and recorded != fingerprint:
+            raise ConflictingFillError(
+                f"conflicting duplicate execution {guard_key} for {self.instrument}"
+            )
+        logger.info(f"Duplicate execution {guard_key} ignored for {self.instrument}")
+        return True
+
+    def _record_seen_execution(self, guard_key: str, fingerprint: FillEconomicFingerprint) -> None:
+        """Record a booked execution ID and its economic fingerprint within capacity."""
+        self.seen_exec_ids[guard_key] = None
+        self.seen_exec_fingerprints[guard_key] = fingerprint
+        if len(self.seen_exec_ids) > 10_000:
+            evicted, _ = self.seen_exec_ids.popitem(last=False)
+            self.seen_exec_fingerprints.pop(evicted, None)
 
     def _count_booked_quantity(self, fill: ExecutionData) -> None:
         """Remember the gross quantity booked for each live order.

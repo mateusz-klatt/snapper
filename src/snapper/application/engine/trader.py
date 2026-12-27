@@ -2456,6 +2456,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        shard.seen_exec_fingerprints = dict(projection.get("seen_exec_fingerprints", {}))
         shard.cash_fill_log = projection.get("cash_fill_log", UNKNOWN_CASH_FILL_LOG)
         self.trade_service.restore_fee_accounting(
             shard_key,
@@ -2628,7 +2629,7 @@ class TraderCoordinator(RegisterableProcess):
             require_agreeing_cash_fill_times(fill_events)
         except AmbiguousSpotFinancingError:
             return False
-        payload_by_key: dict[str, tuple[float, float, str]] = {}
+        payload_by_key: dict[str, tuple[float, float, str, float, str]] = {}
         live_owner_by_key: dict[str, tuple[str | None, str | None]] = {}
         for event in fill_events:
             fill_size = event.get("fill_size")
@@ -2653,7 +2654,15 @@ class TraderCoordinator(RegisterableProcess):
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False
-            payload = (float(fill_size), float(fill_price), side)
+            raw_fee = event.get("fee")
+            fee_val = float(raw_fee) + 0.0 if isinstance(raw_fee, int | float) else 0.0
+            payload = (
+                float(fill_size),
+                float(fill_price),
+                side,
+                fee_val,
+                str(event.get("fee_asset") or ""),
+            )
             for key in (event.get("exec_id"), event.get("trade_id")):
                 if not key:
                     continue
@@ -3385,6 +3394,7 @@ class TraderCoordinator(RegisterableProcess):
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
+        engine.seen_exec_fingerprints = dict(shard.seen_exec_fingerprints)
         engine.portfolio.cash = shard.cash
         engine.portfolio.turnover = shard.turnover
         if (
