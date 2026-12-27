@@ -1869,6 +1869,12 @@ authenticated user, login state, time window, mode, currency, granularity or kno
 that retained view. Historical windows remain fixed until the selected horizon
 changes.
 
+**Coarse granularity.** Each `5m`, `1h` or `1d` bucket is represented by its last
+minute. Fills and accruals replay through every minute, but only these published
+minutes are valued. The equity overlay reads stored samples at the published
+minutes only, so `equity_coverage` and its consistency checks describe the samples
+the response shows, not the minutes between them.
+
 **Carried valuation.** Both routes value a minute that has no exact evidence from
 the latest earlier close of the same series: an instrument's own one-minute close
 up to 24 hours old, or an FX close on the elected plane up to 96 hours old.
@@ -1900,7 +1906,7 @@ changing multiple inexact buckets. Both instrument and attribution breakdowns
 must sum exactly, in their existing key order, to the same faithful aggregate.
 Exact and zero buckets are fixed. Recovery admits at most 64 keys across both
 dimensions and 12 binary choices per dimension. For each faithful aggregate,
-at most 4096 tuples per dimension are considered. All raw minutes and all three
+at most 4096 tuples per dimension are considered. All published minutes and all three
 families share at most 262144
 candidate-key visits per build. Completed results, including refusals, reuse
 only the last immutable exact-unit/key-order signature per family. A resource

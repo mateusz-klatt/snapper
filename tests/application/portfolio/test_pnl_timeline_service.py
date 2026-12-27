@@ -1146,6 +1146,20 @@ class FakeRepo:
             and (status is None or row["valuation_status"] == status)
         ]
 
+    async def get_portfolio_pnl_samples_at(
+        self,
+        query: PortfolioPnlSampleQuery,
+        point_times: Sequence[datetime],
+        *,
+        status: str | None = None,
+    ) -> list[PortfolioPnlSampleRow]:
+        """Serve an exact-minute read as one recorded one-minute read per minute."""
+        return [
+            row
+            for minute in point_times
+            for row in await self.get_portfolio_pnl_samples(query, minute, minute, status=status)
+        ]
+
 
 class TestToTimelineExecution:
     """Cover the execution row mapping and fee currency discipline."""
@@ -7059,6 +7073,7 @@ def _overlay_request(
         current_truth=current_truth,
         as_of=to_time or _m(2),
         points=tuple(points),
+        granularity="1m",
     )
 
 
@@ -7777,6 +7792,20 @@ class TestBuildWalletSeriesEquityOverlay:
         assert result.equity_coverage.complete_minutes == 1
         assert result.equity_coverage.first_minute == _m(2)
         assert result.equity_coverage.last_minute == _m(2)
+        assert [call[1:3] for call in repo.sample_calls] == [(_m(2), _m(2))]
+
+    async def test_downsampled_overlay_never_reads_before_activation(self) -> None:
+        """A coarse read keeps the pre-activation clamp of the minute read."""
+        repo = FakeRepo()
+        repo.load_samples([_sample_row(_m(1)), _sample_row(_m(2))])
+        request = replace(
+            _overlay_request([_grid_point(_m(1)), _grid_point(_m(2))]),
+            granularity="1h",
+            activation_t0=_m(2),
+        )
+        result = await _resolve_equity_overlay(cast(Repository, repo), request)
+        assert list(result.overlay) == [_m(2)]
+        assert [call[1:3] for call in repo.sample_calls] == [(_m(2), _m(2))]
 
     async def test_historical_request_has_no_overlay(self) -> None:
         """A historical ``as_of`` request never overlays and never reads samples."""

@@ -1374,6 +1374,7 @@ class _EquityOverlayRequest:
     current_truth: bool
     as_of: datetime
     points: tuple[PnlTimelinePoint, ...]
+    granularity: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -8013,6 +8014,33 @@ def _convert_equity_overlay(
     return _EquityOverlayResult(overlay=MappingProxyType(converted), coverage=coverage)
 
 
+async def _load_overlay_samples(
+    repo: Repository,
+    request: _EquityOverlayRequest,
+    query: PortfolioPnlSampleQuery,
+) -> list[PortfolioPnlSampleRow]:
+    """Load the complete samples at the minutes the series publishes.
+
+    Args:
+        repo: Repository providing the bounded sample reads.
+        request: Requesting scope, window and published points.
+        query: Exact sample predicate set.
+
+    Returns:
+        Complete samples in ascending minute order.
+    """
+    window_start = max(request.from_time, request.activation_t0)
+    if request.granularity == "1m":
+        return await repo.get_portfolio_pnl_samples(
+            query, window_start, request.to_time, status="complete"
+        )
+    return await repo.get_portfolio_pnl_samples_at(
+        query,
+        [point.point_time for point in request.points if point.point_time >= window_start],
+        status="complete",
+    )
+
+
 async def _resolve_equity_overlay(
     repo: Repository,
     request: _EquityOverlayRequest,
@@ -8020,10 +8048,13 @@ async def _resolve_equity_overlay(
     """Load the one bounded complete-sample read and fold it, when eligible (D13/R4).
 
     Only a current-truth scope is eligible; a historical read withholds the
-    overlay without a read. The single ``get_portfolio_pnl_samples`` call applies
-    the exact R4 predicate set (active, ``point_kind='sample'``, exact scope, the
-    USD anchor's epoch, the exact sample ``calc_version``, ``complete`` status)
-    over the requested grid and withholds the outstanding correction suffix.
+    overlay without a read. The one sample read applies the exact R4 predicate set
+    (active, ``point_kind='sample'``, exact scope, the USD anchor's epoch, the
+    exact sample ``calc_version``, ``complete`` status) and withholds the
+    outstanding correction suffix. It covers the published minutes only: the whole
+    window for a 1m series, the bucket endpoints for a coarser one. The coverage
+    disclosure and its fail-closed checks therefore judge exactly the samples the
+    response can show.
 
     Samples exist in USD alone, so the query is always USD-scoped and a non-USD
     request is served by converting the folded overlay at each minute's proven
@@ -8062,12 +8093,7 @@ async def _resolve_equity_overlay(
         calc_version=PNL_SAMPLE_CALC_VERSION,
         require_reconciled=True,
     )
-    samples = await repo.get_portfolio_pnl_samples(
-        query,
-        max(request.from_time, request.activation_t0),
-        request.to_time,
-        status="complete",
-    )
+    samples = await _load_overlay_samples(repo, request, query)
     result = _build_equity_overlay(request, samples)
     if request.valuation_ccy == _USD_VALUATION_BASIS or not result.overlay:
         return result
@@ -9138,6 +9164,7 @@ async def build_wallet_pnl_series(
                     current_truth=policy.current_truth and not global_reasons,
                     as_of=as_of,
                     points=result.points,
+                    granularity=granularity,
                 ),
                 checkpoint_write=checkpoint_write,
                 checkpoint_capture_refusal=capture_refusal,

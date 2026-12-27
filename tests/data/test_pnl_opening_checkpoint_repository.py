@@ -2146,7 +2146,7 @@ async def test_event_fx_candle_fingerprints_by_plane_combines_batches_and_postgr
     """Combine >400 open-minute batches per plane and issue PostgreSQL ``SET LOCAL jit = off``.
 
     Given: 450 opens across two FX planes plus 400 empty opens spanning three
-        ``_PNL_FX_MINUTE_BATCH`` batches, and a mock PostgreSQL dialect session.
+        ``_PNL_EXACT_MINUTE_BATCH`` batches, and a mock PostgreSQL dialect session.
     When: ``get_pnl_event_fx_candle_fingerprints_by_plane`` executes on SQLite and
         under a mocked PostgreSQL session.
     Then: Multi-batch per-plane reduction matches grouped replay and pooled total,
