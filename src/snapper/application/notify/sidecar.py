@@ -80,6 +80,7 @@ from snapper.application.notify.retry_schedule import RetryScheduleUpdate
 from snapper.application.notify.retry_schedule import persist_retry_schedule
 from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.routing import route_alert_to_devices
+from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
@@ -120,7 +121,16 @@ _DEFAULT_DELIVERY_TTL = timedelta(hours=6)
 _MAX_OUTAGE_EXPEDITE_IDS = 256
 _APNS_SEND_TIMEOUT_S = 30.0
 _MAX_ERROR_REASON_LEN = 200
-_DISPATCH_OUTAGE_RETRY_DELAYS_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
+_DISPATCH_OUTAGE_RETRY_DELAYS_S: Final[tuple[float, ...]] = (
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    15.0,
+    15.0,
+    15.0,
+)
 _THROTTLED_RETRY_DEFAULT_S = 60.0
 _ZMQ_STREAM = "sidecar.notify"
 
@@ -636,7 +646,7 @@ class NotifySidecar(RegisterableProcess):
             return
         for rule in matching:
             try:
-                alert_rows = await rule.evaluate(topic, payload, self._repo, now)
+                alert_rows = await self._evaluate_rule_with_outage_retry(rule, topic, payload, now)
             except Exception as exc:
                 logger.warning(
                     "sidecar: rule {rule} raised on topic={topic}: {err}",
@@ -644,6 +654,8 @@ class NotifySidecar(RegisterableProcess):
                     topic=topic,
                     err=exc,
                 )
+                continue
+            if alert_rows is None:
                 continue
             for alert_row in alert_rows:
                 await self._persist_and_fanout_row(alert_row, now)
@@ -728,6 +740,12 @@ class NotifySidecar(RegisterableProcess):
         and ``AlertDelivery.device_public_id`` is non-null. When routing
         returns no eligible devices, no delivery row is inserted and nothing
         is left ``queued``.
+
+        If post-commit read-back hits a database outage, queued pushes remain
+        recoverable via the retry loop while the live WebSocket frame is
+        skipped; if language lookup hits an outage after read-back, the live
+        frame has already been emitted and queued pushes still recover via the
+        retry loop.
 
         Args:
             alert_row: Row minted by an ``AlertRule.evaluate`` call.
@@ -836,6 +854,51 @@ class NotifySidecar(RegisterableProcess):
         )
         await self._publisher.send(topic, frame)
 
+    async def _wait_outage_retry_delay(self, delay: float) -> bool:
+        """Sleep up to ``delay`` seconds unless stop is signaled first."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        return not self._stop_event.is_set()
+
+    async def _evaluate_rule_with_outage_retry(
+        self,
+        rule: AlertRule,
+        topic: str,
+        payload: bytes,
+        now: datetime,
+    ) -> list[AlertEventInsertRow] | None:
+        """Retry one rule's ``evaluate`` call across transient database outages.
+
+        Only the failing rule is retried so sibling rules never evaluate or
+        page twice. Non-outage exceptions propagate unchanged to ``_dispatch``.
+        """
+        for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
+            try:
+                with database_outage_boundary():
+                    return await rule.evaluate(topic, payload, self._repo, now)
+            except DatabaseUnavailableError as exc:
+                if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
+                    logger.warning(
+                        "sidecar: dropped rule {rule} on topic={topic} after database outage"
+                        " retries: {err}",
+                        rule=type(rule).__name__,
+                        topic=topic,
+                        err=exc,
+                    )
+                    return None
+                delay = _DISPATCH_OUTAGE_RETRY_DELAYS_S[attempt]
+                logger.warning(
+                    "sidecar: retrying rule {rule} on topic={topic} in {delay}s after database"
+                    " outage: {err}",
+                    rule=type(rule).__name__,
+                    topic=topic,
+                    delay=delay,
+                    err=exc,
+                )
+                if not await self._wait_outage_retry_delay(delay):
+                    return None
+        return None
+
     async def _insert_alert_event_with_outage_retry(
         self,
         alert_row: AlertEventInsertRow,
@@ -879,9 +942,7 @@ class NotifySidecar(RegisterableProcess):
                     delay=delay,
                     err=exc,
                 )
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
-                if self._stop_event.is_set():
+                if not await self._wait_outage_retry_delay(delay):
                     return None
         return None
 

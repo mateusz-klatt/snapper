@@ -42,6 +42,7 @@ from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.recovery_refusal_paging import RECOVERY_REFUSAL_TOPIC
 from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
+from snapper.application.notify.sidecar import _DISPATCH_OUTAGE_RETRY_DELAYS_S
 from snapper.application.notify.sidecar import _NETWORK_BACKOFF_CAP_S
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.sidecar import _apns_notification_id
@@ -1739,6 +1740,193 @@ class TestPersistOutageRetry:
             await sidecar._persist_and_fanout_row(
                 self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
             )
+
+    def test_dispatch_retry_budget_covers_database_restart(self) -> None:
+        """Keep total dispatch outage backoff at least 60 seconds for PG restarts."""
+        assert sum(_DISPATCH_OUTAGE_RETRY_DELAYS_S) >= 60.0
+
+    @pytest.mark.asyncio
+    async def test_dispatch_retries_rule_evaluate_outage_without_repeating_siblings(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Retry only the rule whose ``evaluate`` hit a transient database outage.
+
+        Given: Two rules subscribed to ``orders.events.``, where the first
+            raises ``ConnectionRefusedError`` once before returning an alert
+            and the second succeeds on its first evaluation.
+        When: ``_dispatch`` handles one frame.
+        Then: Rule 1 is evaluated twice, rule 2 is evaluated once, and both
+            alert rows are forwarded to persistence.
+        """
+        flaky_calls = 0
+        sibling_calls = 0
+        row_one = self._alert_row()
+        row_two = self._alert_row()
+        row_two["alert_type"] = "order_rejected"
+
+        class _FlakyRule(AlertRule):
+            alert_type = "order_fill_full"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "flaky"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal flaky_calls
+                flaky_calls += 1
+                if flaky_calls == 1:
+                    raise ConnectionRefusedError("postgres restarting")
+                return [row_one]
+
+        class _SiblingRule(AlertRule):
+            alert_type = "order_rejected"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "sibling"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal sibling_calls
+                sibling_calls += 1
+                return [row_two]
+
+        registry = RuleRegistry()
+        registry.register(_FlakyRule())
+        registry.register(_SiblingRule())
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        persist = AsyncMock()
+        monkeypatch.setattr(sidecar, "_persist_and_fanout_row", persist)
+
+        await sidecar._dispatch(
+            "orders.events.kraken.BTC-USD.executed",
+            b"{}",
+            datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        )
+
+        assert flaky_calls == 2
+        assert sibling_calls == 1
+        assert persist.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_dispatch_does_not_retry_non_outage_evaluate_error(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep single-attempt warning behavior for non-outage rule errors."""
+        calls = 0
+
+        class _BrokenRule(AlertRule):
+            alert_type = "order_fill_full"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "broken"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal calls
+                calls += 1
+                raise RuntimeError("rule bug")
+
+        registry = RuleRegistry()
+        registry.register(_BrokenRule())
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+
+        await sidecar._dispatch(
+            "orders.events.kraken.BTC-USD.executed",
+            b"{}",
+            datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        )
+
+        assert calls == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_exhausts_rule_evaluate_outage_without_poisoning_siblings(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Drop one rule after exhausting outage retries while sibling rules still run."""
+        flaky_calls = 0
+        sibling_calls = 0
+
+        class _DownRule(AlertRule):
+            alert_type = "order_fill_full"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "down"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal flaky_calls
+                flaky_calls += 1
+                raise ConnectionRefusedError("still down")
+
+        class _OkRule(AlertRule):
+            alert_type = "order_rejected"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "ok"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal sibling_calls
+                sibling_calls += 1
+                return []
+
+        registry = RuleRegistry()
+        registry.register(_DownRule())
+        registry.register(_OkRule())
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+        )
+
+        await sidecar._dispatch(
+            "orders.events.kraken.BTC-USD.executed",
+            b"{}",
+            datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        )
+
+        assert flaky_calls == 3
+        assert sibling_calls == 1
 
 
 class TestSidecarStart:
