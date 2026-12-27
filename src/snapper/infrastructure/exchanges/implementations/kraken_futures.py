@@ -208,6 +208,12 @@ _CONNECT_OWNERSHIP_LOST_MSG = "WebSocket client replaced during connect"
 _QUEUE_MAX_SIZE = 10000
 _TICK_QUEUE_MAX_SIZE = 50000
 _FUTURES_PLACED_STATUSES = frozenset(_STATUS_MAP)
+_FUTURES_ORDER_STATUS_MAP: Final[dict[str, ExchangeOrderStatusEnum]] = {
+    **_STATUS_MAP,
+    "TRIGGER_PLACED": ExchangeOrderStatusEnum.OPEN,
+    "REJECTED": ExchangeOrderStatusEnum.EXPIRED,
+    "TRIGGER_ACTIVATION_FAILURE": ExchangeOrderStatusEnum.EXPIRED,
+}
 _FUTURES_CANCEL_REFUSED_STATUSES: Final[frozenset[str]] = frozenset({"rejected"})
 _FUTURES_RECOGNIZED_CANCEL_STATUSES: Final[frozenset[str]] = (
     frozenset(_STATUS_MAP) | _FUTURES_CANCEL_REFUSED_STATUSES | frozenset({"notFound"})
@@ -740,7 +746,7 @@ def _validate_cancel_status_field(
     if not isinstance(status_raw, str) or not status_raw.strip():
         return None, "malformed cancelStatus status field"
     if status_raw not in _FUTURES_RECOGNIZED_CANCEL_STATUSES:
-        return None, f"unrecognized cancelStatus status {status_raw!r}"
+        return None, "unrecognized cancelStatus status field"
     return status_raw, None
 
 
@@ -761,22 +767,20 @@ def _validate_cancel_envelope(
     return raw_status, status_str, status_reason
 
 
-def _require_status_entry_status(
+def _resolve_status_entry_status(
     entry: dict[str, Any],
     inner: dict[str, Any] | None = None,
-) -> str:
-    """Require a recognized Kraken Futures venue status on an order-status entry."""
+) -> ExchangeOrderStatusEnum:
+    """Resolve a recognized Kraken Futures ``get_orders_status`` enum value."""
     if "status" in entry:
         raw_status = entry["status"]
     elif inner is not None and "status" in inner:
         raw_status = inner["status"]
     else:
         raw_status = None
-    if not isinstance(raw_status, str) or raw_status not in _STATUS_MAP:
-        raise RuntimeError(
-            f"Kraken Futures order-status entry carries unrecognized status {raw_status!r}"
-        )
-    return raw_status
+    if not isinstance(raw_status, str) or raw_status not in _FUTURES_ORDER_STATUS_MAP:
+        raise RuntimeError("Kraken Futures order-status entry carries an unrecognized venue status")
+    return _FUTURES_ORDER_STATUS_MAP[raw_status]
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
@@ -2996,15 +3000,16 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 raise RuntimeError(
                     "Kraken Futures order-status entry disagrees with its nested order identity"
                 )
-            status_str = _require_status_entry_status(entry, inner)
-            merged = {**inner, "status": status_str}
+            resolved_status = _resolve_status_entry_status(entry, inner)
+            merged = inner
         else:
-            status_str = _require_status_entry_status(entry)
-            merged = {**entry, "status": status_str}
+            resolved_status = _resolve_status_entry_status(entry)
+            merged = entry
         return self._convert_sdk_order(
             merged,
             quantity_role="status",
             expected_amount=expected_amount,
+            resolved_status=resolved_status,
         )
 
     async def find_order_by_client_id(
@@ -3716,6 +3721,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         *,
         quantity_role: Literal["total", "status"] = "total",
         expected_amount: float | None = None,
+        resolved_status: ExchangeOrderStatusEnum | None = None,
     ) -> ExchangeOrderSnapshot:
         """Convert a Kraken Futures SDK order dict to ExchangeOrderSnapshot.
 
@@ -3731,6 +3737,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 (``"status"``).
             expected_amount: Optional caller-known original order size used to
                 corroborate status-endpoint ``quantity`` payloads.
+            resolved_status: Optional pre-validated order status mapped by an
+                endpoint-specific status table.
 
         Returns:
             ExchangeOrderSnapshot with mapped fields.
@@ -3741,7 +3749,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             native_symbol = kraken_futures_ws_to_native(kraken_symbol)
         except ValueError:
             native_symbol = kraken_symbol
-        status = _map_kraken_status(data.get("status", "placed"))
+        status = (
+            resolved_status
+            if resolved_status is not None
+            else _map_kraken_status(data.get("status", "placed"))
+        )
         amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(
             data,
             context=_QuantityResolutionContext(

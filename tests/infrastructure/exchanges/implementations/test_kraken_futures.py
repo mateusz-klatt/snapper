@@ -3454,9 +3454,11 @@ class TestOrderMethods:
                 "kraken_futures_ws_to_native",
                 side_effect=lambda raw: symbol_map[raw],
             ),
-            pytest.raises(AmbiguousOrderCancelError),
+            pytest.raises(AmbiguousOrderCancelError) as exc_info,
         ):
             await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP", expected_amount=2.0)
+        assert "futureValue" not in str(exc_info.value)
+        assert "futureValue" not in str(exc_info.value.__cause__)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -3538,6 +3540,54 @@ class TestOrderMethods:
                 ExchangeOrderStatusEnum.OPEN,
                 0.5,
                 id="nested-inner-recognized-placed",
+            ),
+            pytest.param(
+                {
+                    "status": "TRIGGER_PLACED",
+                    "order": {
+                        "orderId": "ord-123",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "stp",
+                        "quantity": 2.0,
+                        "filled": 0.0,
+                    },
+                },
+                ExchangeOrderStatusEnum.OPEN,
+                0.0,
+                id="known-trigger-placed",
+            ),
+            pytest.param(
+                {
+                    "status": "REJECTED",
+                    "order": {
+                        "orderId": "ord-123",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "limit",
+                        "quantity": 1.5,
+                        "filled": 0.5,
+                    },
+                },
+                ExchangeOrderStatusEnum.EXPIRED,
+                0.5,
+                id="known-rejected-preserves-fills",
+            ),
+            pytest.param(
+                {
+                    "status": "TRIGGER_ACTIVATION_FAILURE",
+                    "order": {
+                        "orderId": "ord-123",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "stp",
+                        "quantity": 1.5,
+                        "filled": 0.5,
+                    },
+                },
+                ExchangeOrderStatusEnum.EXPIRED,
+                0.5,
+                id="known-trigger-activation-failure-preserves-fills",
             ),
         ],
     )
@@ -3676,6 +3726,134 @@ class TestOrderMethods:
         assert snap.status == ExchangeOrderStatusEnum.OPEN
         assert snap.filled == pytest.approx(0.0)
         assert snap.filled_reported is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("venue_status", "expected_status", "filled", "quantity"),
+        [
+            pytest.param("ENTERED_BOOK", ExchangeOrderStatusEnum.OPEN, 0.5, 1.5, id="entered-book"),
+            pytest.param(
+                "TRIGGER_PLACED", ExchangeOrderStatusEnum.OPEN, 0.0, 2.0, id="trigger-placed"
+            ),
+            pytest.param(
+                "FULLY_EXECUTED", ExchangeOrderStatusEnum.CLOSED, 2.0, 0.0, id="fully-executed"
+            ),
+            pytest.param("CANCELLED", ExchangeOrderStatusEnum.CANCELED, 0.5, 1.5, id="cancelled"),
+            pytest.param("REJECTED", ExchangeOrderStatusEnum.EXPIRED, 0.5, 1.5, id="rejected"),
+            pytest.param(
+                "TRIGGER_ACTIVATION_FAILURE",
+                ExchangeOrderStatusEnum.EXPIRED,
+                0.5,
+                1.5,
+                id="trigger-activation-failure",
+            ),
+        ],
+    )
+    async def test_order_status_lookups_handle_all_documented_kraken_enum_values(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        venue_status: str,
+        expected_status: ExchangeOrderStatusEnum,
+        filled: float,
+        quantity: float,
+    ) -> None:
+        """Accept all six documented OrderStatusJson statuses across get_order and find_order_by_client_id.
+
+        Given: A raw get_orders_status nested entry carrying one of Kraken's six documented
+            OrderStatusJson enum values with matching orderId, cliOrdId, and symbol.
+        When: Both get_order and find_order_by_client_id execute against the raw SDK double.
+        Then: Active statuses map to OPEN, terminal fill/cancel map to CLOSED/CANCELED,
+            REJECTED and TRIGGER_ACTIVATION_FAILURE settle as terminal EXPIRED, and reported
+            fill quantities are preserved.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "result": "success",
+                "orders": [
+                    {
+                        "status": venue_status,
+                        "order": {
+                            "orderId": "ord-doc-123",
+                            "cliOrdId": "cid-doc-123",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "stp",
+                            "quantity": quantity,
+                            "filled": filled,
+                        },
+                    }
+                ],
+            }
+        )
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures."
+            "kraken_futures_ws_to_native",
+            side_effect=lambda raw: symbol_map[raw],
+        ):
+            by_id = await auth_client.get_order(
+                "ord-doc-123",
+                symbol="BTC-USD-PERP",
+                expected_amount=2.0,
+                expected_client_order_id="cid-doc-123",
+            )
+            by_cid = await auth_client.find_order_by_client_id("cid-doc-123", symbol="BTC-USD-PERP")
+        assert by_id.id == "ord-doc-123"
+        assert by_id.status == expected_status
+        assert by_id.filled == pytest.approx(filled)
+        assert by_id.filled_reported is True
+        assert by_cid is not None
+        assert by_cid.id == "ord-doc-123"
+        assert by_cid.status == expected_status
+        assert by_cid.filled == pytest.approx(filled)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status_only_value",
+        ["TRIGGER_PLACED", "REJECTED", "TRIGGER_ACTIVATION_FAILURE"],
+    )
+    async def test_create_order_keeps_status_only_values_out_of_submit_allowlist(
+        self,
+        auth_client: KrakenFuturesExchangeClient,
+        status_only_value: str,
+    ) -> None:
+        """Keep order-status-only enum values out of accepted create_order placement statuses.
+
+        Given: A create_order SDK reply echoing a valid order_id with TRIGGER_PLACED,
+            REJECTED, or TRIGGER_ACTIVATION_FAILURE in sendStatus.status.
+        When: create_order validates placement identity.
+        Then: Placement is not accepted as live and AmbiguousOrderSubmitError is raised without
+            interpolating the raw status value.
+        """
+        assert auth_client._trade_client is not None
+        auth_client._trade_client.create_order = MagicMock(
+            return_value={
+                "result": "success",
+                "sendStatus": {
+                    "order_id": "ord-sub-123",
+                    "status": status_only_value,
+                },
+            }
+        )
+        request = ExchangeOrderRequest(
+            symbol="BTC-USD-PERP",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=65000.0,
+            client_order_id="cid-sub-123",
+        )
+        with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures."
+                "native_to_kraken_futures_ws",
+                return_value="PF_XBTUSD",
+            ),
+            pytest.raises(AmbiguousOrderSubmitError) as exc_info,
+        ):
+            await auth_client.create_order(request)
+        assert status_only_value not in str(exc_info.value)
 
     @pytest.mark.asyncio
     async def test_get_order_returns_snapshot(
