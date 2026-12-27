@@ -1532,6 +1532,19 @@ def _is_inferred_end(snapshot: ExchangeOrderSnapshot) -> bool:
     return getattr(snapshot, "final_fill_inferred", False) is True
 
 
+def _is_cancel_without_quantity(snapshot: ExchangeOrderSnapshot) -> bool:
+    """Return whether the venue calls the order cancelled but doesn't say how much was filled.
+
+    A positive quantity that contradicts itself isn't meant here. The fill
+    reconciliation already holds such an order.
+    """
+    return (
+        snapshot.status == ExchangeOrderStatusEnum.CANCELED
+        and not getattr(snapshot, "filled_reported", True)
+        and not is_positive_finite(snapshot.filled)
+    )
+
+
 def _proven_cancelled_fill(snapshot: ExchangeOrderSnapshot) -> float | None:
     """Return the final fill of a cancelled order when the venue accounted for all of it.
 
@@ -2648,7 +2661,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             db_order.get("filled_size"),
         )
         snapshot, classification = (
-            (pre_resolved, _classify_recovery_snapshot(pre_resolved))
+            self._recovery_verdict(pre_resolved)
             if pre_resolved is not None
             else await self._resolve_recovery_snapshot(
                 exchange_order_id, db_order, exchange_by_id, exchange_name
@@ -3254,7 +3267,21 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"{exchange_order_id} on exchange: {e}"
             )
             return None, "unverifiable"
-        return snap, _classify_recovery_snapshot(snap)
+        return self._recovery_verdict(snap)
+
+    def _recovery_verdict(
+        self, snapshot: ExchangeOrderSnapshot
+    ) -> tuple[ExchangeOrderSnapshot | None, str]:
+        """Classify a venue read at the recovery, and drop one that proves no final fill.
+
+        A Futures cancel without a filled quantity must not close the order. As
+        unverifiable it stays tracked, and reconciliation reviews its end.
+        """
+        if isinstance(
+            self.exchange_client, KrakenFuturesExchangeClient
+        ) and _is_cancel_without_quantity(snapshot):
+            return None, "unverifiable"
+        return snapshot, _classify_recovery_snapshot(snapshot)
 
     async def _ensure_recovery_venue_order_id(
         self,
@@ -10831,7 +10858,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             pending.forget_inferred_fill()
             return False
-        if _is_inferred_end(snapshot) and await self._review_inferred_end(
+        if self._end_needs_review(snapshot) and await self._review_unproven_end(
             exchange_oid, pending, snapshot
         ):
             return False
@@ -10921,13 +10948,25 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._has_published_exec_id(fill.fill_id, pending) for fill in fills
         )
 
-    async def _review_inferred_end(
+    def _end_needs_review(self, snapshot: ExchangeOrderSnapshot) -> bool:
+        """Say whether a venue read shows an end without proving the final fill.
+
+        Kraken Futures can call an order cancelled and leave its filled quantity
+        empty. That zero is no evidence, so the end is treated like one that is
+        only inferred from the fills.
+        """
+        return _is_inferred_end(snapshot) or (
+            isinstance(self.exchange_client, KrakenFuturesExchangeClient)
+            and _is_cancel_without_quantity(snapshot)
+        )
+
+    async def _review_unproven_end(
         self,
         exchange_oid: str,
         pending: PendingOrderState,
         snapshot: ExchangeOrderSnapshot,
     ) -> bool:
-        """Keep an order whose end is only inferred until a second read confirms it.
+        """Keep an order whose final fill isn't proven until a later read settles it.
 
         The terminal is recorded without a quantity, so a restart restores the
         review instead of losing the end of the order. The visible part is
@@ -10935,8 +10974,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         Args:
             exchange_oid: Venue-assigned order id.
-            pending: Tracked order that the venue no longer lists.
-            snapshot: Venue read whose end is only inferred from the fills.
+            pending: Tracked order that the venue no longer lists as open.
+            snapshot: Venue read whose end is inferred from the fills, or a
+                cancel without a filled quantity.
 
         Returns:
             True when nothing may close the order now: its review goes on, or
@@ -10946,7 +10986,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not await self._may_review_end(pending, exchange_name):
             return False
         pending.start_native_review()
-        await self._note_inferred_end(pending, snapshot, exchange_name)
+        if _is_inferred_end(snapshot):
+            await self._note_inferred_end(pending, snapshot, exchange_name)
         async with pending.fill_lock:
             if self.pending_orders.get(pending.request.client_order_id) is not pending:
                 return True

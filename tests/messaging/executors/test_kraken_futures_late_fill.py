@@ -18,6 +18,7 @@ from snapper.application.trade.futures_inventory_read import CurrentFuturesInven
 from snapper.application.trade.futures_open_inventory import FuturesOpenOrdersSnapshot
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderEventEnum
+from snapper.data.repository_types import OrderRow
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
@@ -70,6 +71,14 @@ def _open_status() -> dict[str, list[dict[str, object]]]:
         "limitPrice": 100.0,
     }
     return {"orders": [{"order": order, "status": "ENTERED_BOOK"}]}
+
+
+def _cancelled_status(quantity: float, filled: float | None) -> dict[str, list[dict[str, object]]]:
+    """Return Kraken's status reply for the cancelled order, with the open and filled quantity."""
+    reply = _open_status()
+    reply["orders"][0]["status"] = "CANCELLED"
+    cast(dict[str, object], reply["orders"][0]["order"]).update(quantity=quantity, filled=filled)
+    return reply
 
 
 class _Venue:
@@ -665,3 +674,87 @@ async def test_late_status_of_a_closed_order_changes_nothing(venue: _Venue, stat
     await venue.reconcile(61)
     assert (venue.pending.cancel_reported_filled, venue.pending.cancel_proven_filled) == (0.5, None)
     assert executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
+
+
+@pytest.mark.parametrize("seen_at_once", [True, False], ids=["listed", "late"])
+async def test_cancel_without_a_filled_quantity_waits_for_the_fills(
+    venue: _Venue, seen_at_once: bool
+) -> None:
+    """Book the fill of an order that Kraken calls cancelled without a quantity (snapper#1187).
+
+    Given: A tracked order for 2.0 that is gone, a status ``CANCELLED`` with ``filled: null``,
+        and a fill of 0.5 that Kraken lists at once or a minute later.
+    When: Reconciliation reads the status, and Kraken then forgets the order.
+    Then: The order stays tracked, the 0.5 is booked once, and only then the order closes with it.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    venue.library.get_orders_status.return_value = _cancelled_status(2.0, None)
+    venue.library.get_fills.return_value = _fills(0.5) if seen_at_once else _fills()
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert (venue.booked, venue.tracked) == (0.5 if seen_at_once else 0, True)
+    assert venue.recorded == [None]
+    venue.library.get_orders_status.return_value = {"orders": []}
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0.5, True)
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (0.5, False, 1)
+    assert venue.recorded[-1] == 0.5
+
+
+async def test_cancel_that_never_gets_a_quantity_closes_without_one(venue: _Venue) -> None:
+    """End the review although Kraken keeps answering without a quantity.
+
+    Given: A status that stays ``CANCELLED`` with ``filled: null``, and no fill.
+    When: Reconciliation goes on until six minutes have passed.
+    Then: The order stays tracked until then, and closes without a claimed quantity.
+    """
+    venue.library.get_orders_status.return_value = _cancelled_status(2.0, None)
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    for _ in range(5):
+        await venue.reconcile(61)
+        assert venue.tracked
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0, False)
+    assert set(venue.recorded) == {None}
+
+
+@pytest.mark.parametrize(
+    ("quantity", "filled"), [(2.0, 0.0), (1.5, 0.5)], ids=["nothing", "partial"]
+)
+async def test_cancel_with_a_filled_quantity_closes_at_once(
+    venue: _Venue, quantity: float, filled: float
+) -> None:
+    """Take a quantity that Kraken states as final.
+
+    Given: A status ``CANCELLED`` that states 0 or 0.5 of 2.0 as filled.
+    When: Reconciliation reads it.
+    Then: The stated part is booked, and the order closes with it in the same cycle.
+    """
+    venue.library.get_orders_status.return_value = _cancelled_status(quantity, filled)
+    venue.library.get_fills.return_value = _fills(filled) if filled else _fills()
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    assert await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert (venue.booked, venue.tracked, venue.recorded) == (filled, False, [filled])
+
+
+@pytest.mark.parametrize(
+    ("filled", "verdict"), [(None, "unverifiable"), (0.0, "terminal")], ids=["unknown", "nothing"]
+)
+async def test_restart_keeps_a_cancel_without_a_filled_quantity(
+    venue: _Venue, filled: float | None, verdict: str
+) -> None:
+    """Don't close an order at the restart whose final fill Kraken doesn't state.
+
+    Given: An order from the database whose status is ``CANCELLED``, with or without a quantity.
+    When: The recovery asks Kraken for it.
+    Then: Without a quantity it is unverifiable, so it stays tracked for reconciliation.
+    """
+    venue.library.get_orders_status.return_value = _cancelled_status(2.0, filled)
+    order = cast(OrderRow, {"instrument": "BTC-USD-PERP"})
+    snapshot, classification = await venue.executor._resolve_recovery_snapshot(
+        "ex-1", order, {}, ExchangeEnum.KRAKEN_FUTURES
+    )
+    assert classification == verdict
+    assert (snapshot is None) is (filled is None)
