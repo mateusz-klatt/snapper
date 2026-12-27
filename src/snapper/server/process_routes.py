@@ -1564,7 +1564,6 @@ async def set_process_desired_state(
     factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
     cache: Annotated[RemoteSummaryCache | None, Depends(get_remote_summary_cache)],
     registry: Annotated[ProcessCommandAckRegistry | None, Depends(get_command_ack_registry)],
-    repo: Annotated[Repository, Depends(get_repository_for_processes)],
     principal: Annotated[
         AuthPrincipal,
         Depends(
@@ -1606,11 +1605,11 @@ async def set_process_desired_state(
         cache: Cross-coordinator summary cache (owning-coordinator lookup).
         registry: Command-ack registry for the sub-second nudge/await (``None``
             when unwired — the PATCH then falls back to reconcile-pending).
-        repo: Repository for the strategy scope check.
         principal: Authenticated caller (recorded as the editor).
         _csrf: CSRF guard (Bearer callers bypass).
         body: The desired-state action.
-        guard: Check for a live strategy that still has something open.
+        guard: Check for a live strategy that still has something open. Its
+            repository also serves the strategy scope check.
 
     Returns:
         The applied action with the owning coordinator and whether it is
@@ -1619,8 +1618,7 @@ async def set_process_desired_state(
     Raises:
         HTTPException: 404 (instance / unknown), 422 (template / missing
             nonce), 409 (restart of a disabled process, or an exposed live
-            strategy), 403/400 (strategy
-            scope).
+            strategy), 403/400 (strategy scope).
     """
     action = body.payload.action
     if is_executor_instance(name):
@@ -1639,7 +1637,7 @@ async def set_process_desired_state(
         action,
         body.payload.restart_nonce,
         principal,
-        repo,
+        guard.repo,
     )
     if is_strategy and action == "disable":
         await guard.check(name, "disable", principal.username)

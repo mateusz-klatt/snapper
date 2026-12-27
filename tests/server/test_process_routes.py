@@ -4606,10 +4606,9 @@ class TestSetProcessDesiredState:
             factory=factory,
             cache=cache,
             registry=registry,
-            repo=repo or MagicMock(),
             principal=principal or _operator_principal(),
             _csrf=None,
-            guard=LiveStrategyGuard(MagicMock(), False),
+            guard=LiveStrategyGuard(repo or MagicMock(), False),
             body=body,
         )
 
