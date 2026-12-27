@@ -31,6 +31,7 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import OAuthAuthorizationCode
 from snapper.data.models import OAuthClient
 from snapper.data.models import OAuthGrant
+from snapper.data.models import OAuthRefreshToken
 from snapper.data.models import User
 from snapper.data.models import UserActiveToken
 from snapper.data.models import UserOperatorMembership
@@ -45,6 +46,7 @@ from snapper.mcp.oauth.contracts import OAuthRefreshReuseDetectedError
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
 from snapper.mcp.oauth.scopes import permissions_for_oauth_scopes
+from snapper.mcp.oauth.service import REFRESH_REUSE_GRACE
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.mcp.oauth.store import MCPOAuthStore
 
@@ -465,7 +467,7 @@ async def test_confirmed_refresh_reuse_commits_grant_revocation_and_immediately_
 ) -> None:
     """Verify predecessor reuse revokes affected grant + families and blocks issued access JWTs.
 
-    Given a rotated predecessor and multiple families on its grant.
+    Given a predecessor rotated longer ago than the grace period and multiple families on its grant.
     When the predecessor is reused with valid client and resource parameters.
     Then revocation commits and existing access is immediately denied.
     """
@@ -590,6 +592,13 @@ async def test_confirmed_refresh_reuse_commits_grant_revocation_and_immediately_
         )
     assert await svc.verify_access_token(rotated_one.access_token) is not None
 
+    async with harness.repository.session() as session:
+        await session.execute(
+            update(OAuthRefreshToken)
+            .where(OAuthRefreshToken.used_at.is_not(None))
+            .values(used_at=datetime.now(UTC) - REFRESH_REUSE_GRACE)
+        )
+        await session.commit()
     with pytest.raises(reuse_error_cls):
         await svc.exchange_refresh_token(
             refresh_cmd_cls(

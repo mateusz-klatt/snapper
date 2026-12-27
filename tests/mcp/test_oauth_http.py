@@ -528,6 +528,30 @@ def test_full_flow_consent_code_refresh_narrowing_and_revocation(case: HttpCase)
     assert revoked.status_code == 200 and revoked.json() == {}
 
 
+async def test_a_repeated_refresh_asks_to_try_again_and_keeps_the_grant(case: HttpCase) -> None:
+    """The app learns that the refusal is temporary, not that its connection is over.
+
+    Given an app that refreshes twice with the same token within a second.
+    When the second request arrives.
+    Then it gets an uncacheable 503 with Retry-After and the first answer keeps working.
+    """
+    tokens = _tokens(case)
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": tokens["refresh_token"],
+        "resource": _RESOURCE,
+    }
+    first = case.client.post("/api/mcp/token", headers=_basic(), data=form)
+    second = case.client.post("/api/mcp/token", headers=_basic(), data=form)
+
+    assert first.status_code == 200
+    assert second.status_code == 503 and second.json() == {"error": "temporarily_unavailable"}
+    assert second.headers["retry-after"] == "1" and second.headers["cache-control"] == "no-store"
+    assert await _grants_revoked(case) == [False]
+    form["refresh_token"] = first.json()["refresh_token"]
+    assert case.client.post("/api/mcp/token", headers=_basic(), data=form).status_code == 200
+
+
 @pytest.mark.parametrize("conflicts", [1, 2], ids=["retry-succeeds", "retry-conflicts"])
 async def test_a_refresh_starts_over_once_after_a_lost_claim(
     case: HttpCase, monkeypatch: pytest.MonkeyPatch, conflicts: int

@@ -158,6 +158,24 @@ class OAuthTransaction:
         result = await self.session.execute(statement.execution_options(populate_existing=True))
         return result.scalar_one_or_none()
 
+    async def has_unused_successor(self, predecessor: OAuthRefreshToken) -> bool:
+        """Report whether the token that replaced this one hasn't been used yet.
+
+        Args:
+            predecessor: Refresh token already loaded in this transaction.
+
+        Returns:
+            True only while the direct successor is neither used nor revoked.
+        """
+        result = await self.session.execute(
+            select(OAuthRefreshToken.id).where(
+                OAuthRefreshToken.public_id == predecessor.replaced_by_public_id,
+                OAuthRefreshToken.used_at.is_(None),
+                OAuthRefreshToken.revoked_at.is_(None),
+            )
+        )
+        return result.scalar_one_or_none() is not None
+
     async def resolve_request(
         self, request: OAuthAuthorizationRequest, decision: str, now: datetime
     ) -> None:
