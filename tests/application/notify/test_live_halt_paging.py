@@ -9,6 +9,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -21,6 +22,7 @@ from sqlalchemy import update
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.live_halt_paging import resolve_live_halt_recipients
+from snapper.application.trade import live_halt
 from snapper.application.trade import live_halt_protection
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
@@ -35,12 +37,14 @@ from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import LatchedEpisode
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import Position
 from snapper.data.models import TradeCommand
+from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -1112,8 +1116,24 @@ async def test_released_halt_excludes_position_closed_exactly_at_latch(
 
 @pytest.mark.parametrize(
     "payload",
-    [None, "{bad-json", "[]", json.dumps({"unresolved_orders": "bad"})],
-    ids=["missing", "invalid-json", "non-dict", "invalid-unresolved"],
+    [
+        None,
+        "{bad-json",
+        "[]",
+        json.dumps({"unresolved_orders": "bad"}),
+        json.dumps({"unresolved_orders": [], "exposed_position_wallets": "bad"}),
+        json.dumps({"unresolved_orders": [], "max_trade_command_id": True}),
+        json.dumps({"unresolved_orders": [], "max_trade_command_id": -1}),
+    ],
+    ids=[
+        "missing",
+        "invalid-json",
+        "non-dict",
+        "invalid-unresolved",
+        "invalid-exposed-wallets",
+        "bool-max-command-id",
+        "negative-max-command-id",
+    ],
 )
 async def test_released_protection_falls_back_when_reset_audit_unusable(
     halt_repo: SQLAlchemyRepository, payload: str | None
@@ -1177,6 +1197,372 @@ async def test_released_protection_handles_legacy_reset_audit_and_venue_tokens(
                 sequence_id=1,
                 timestamp=datetime.now(UTC),
             )
+        )
+        await session.commit()
+    async with halt_repo.session() as session:
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    assert protection.protective_cancels_state == "pending"
+
+
+async def test_released_halt_excludes_position_closed_with_flat_checkpoint(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """A flat checkpoint covering the closing fill excludes the wallet from a later halt.
+
+    Given: An opening fill projected into ``Position``, a closing fill committed into a flat
+        ``TradeProjectionCheckpoint``, and ``close_position_projection`` run before latching.
+    When: A later empty halt resets without inventory, then a subsequent unconsumed fill arrives
+        and another halt resets.
+    Then: The first reset records ``exposed_position_wallets == []`` and resolves ``known``;
+        the later unconsumed fill ahead of the flat checkpoint is captured as ``pending``.
+    """
+    opening = halt_event("open-fill", side="buy", size=1.0)
+    await add_rows(halt_repo, opening)
+    open_time = datetime.now(UTC) - timedelta(minutes=2)
+    await seed_position(halt_repo, 1.0)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position).values(timestamp=open_time, source_venue_event_id=opening.id)
+        )
+        instrument_id = await session.scalar(select(Position.instrument_public_id))
+        await session.commit()
+    assert instrument_id is not None
+
+    closing = halt_event("close-fill", side="sell", size=1.0)
+    await add_rows(halt_repo, closing)
+    close_time = datetime.now(UTC) - timedelta(minutes=1)
+    await add_rows(
+        halt_repo,
+        TradeProjectionCheckpoint(
+            shard_key=closing.shard_key,
+            wallet_public_id=HALT_WALLET,
+            position_qty=0.0,
+            cash=100.0,
+            peak_equity=100.0,
+            realized_pnl=0.0,
+            turnover=2.0,
+            last_venue_event_id=closing.id,
+            checkpoint_at=close_time,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=close_time,
+            known_to=KNOWN_TO_MAX,
+        ),
+    )
+    assert await halt_repo.close_position_projection(instrument_id, "live", HALT_WALLET, close_time)
+
+    first = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    async with halt_repo.session() as session:
+        await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=first)
+        await session.commit()
+    async with halt_repo.session() as session:
+        payload = await session.scalar(
+            select(Control.payload).where(
+                Control.client_public_id == first,
+                Control.message_type == "live-halt-reset",
+            )
+        )
+        first_protection = await read_halt_protection(session, first, latched_at, active=False)
+    assert json.loads(payload or "{}")["exposed_position_wallets"] == []
+    assert first_protection.protective_cancels_state == "known"
+
+    await add_rows(halt_repo, halt_event("later-fill", side="buy", size=0.5))
+    second = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        second_latched_at = (await read_live_halt(session)).latched_at
+    assert second_latched_at is not None
+    async with halt_repo.session() as session:
+        await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=second)
+        await session.commit()
+    async with halt_repo.session() as session:
+        second_payload = await session.scalar(
+            select(Control.payload).where(
+                Control.client_public_id == second,
+                Control.message_type == "live-halt-reset",
+            )
+        )
+        second_protection = await read_halt_protection(
+            session, second, second_latched_at, active=False
+        )
+    assert json.loads(second_payload or "{}")["exposed_position_wallets"] == [HALT_WALLET]
+    assert second_protection.protective_cancels_state == "pending"
+
+
+async def test_exposed_wallets_at_reset_uses_single_consistent_snapshot(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_exposed_wallets_at_reset`` executes one SQL ``UNION`` so projections cannot interleave.
+
+    Given: An unprojected live ``fill_observed`` event on a wallet with no ``Position`` yet.
+    When: ``_exposed_wallets_at_reset`` runs with a spy that simulates a concurrent projection
+        commit if a second ``session.scalars`` call were ever issued.
+    Then: Exactly one SQL statement executes and the wallet is captured.
+    """
+    fill = halt_event("race-fill", side="buy", size=1.0)
+    await add_rows(halt_repo, fill)
+    latched_at = datetime.now(UTC) - timedelta(seconds=5)
+    calls = 0
+    async with halt_repo.session() as session:
+        real_scalars = session.scalars
+
+        async def spy_scalars(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                await seed_position(halt_repo, 1.0)
+            return await real_scalars(*args, **kwargs)
+
+        monkeypatch.setattr(session, "scalars", spy_scalars)
+        exposed = await live_halt._exposed_wallets_at_reset(session, latched_at)
+    assert calls == 1
+    assert exposed == [HALT_WALLET]
+
+
+async def test_reset_captures_non_flat_checkpoint_without_position_row(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """A non-flat live ``TradeProjectionCheckpoint`` keeps exposure visible without ``Position``.
+
+    Given: An active non-flat live checkpoint whose ``Position`` projection row has not landed.
+    When: A halt resets without working orders or inventory.
+    Then: ``exposed_position_wallets`` contains the wallet and protection stays ``pending``.
+    """
+    fill = halt_event("cp-only-fill", side="buy", size=1.0)
+    await add_rows(halt_repo, fill)
+    now = datetime.now(UTC) - timedelta(seconds=2)
+    await add_rows(
+        halt_repo,
+        TradeProjectionCheckpoint(
+            shard_key=fill.shard_key,
+            wallet_public_id=HALT_WALLET,
+            position_qty=1.0,
+            cash=90.0,
+            peak_equity=100.0,
+            realized_pnl=0.0,
+            turnover=1.0,
+            last_venue_event_id=fill.id,
+            checkpoint_at=now,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+        ),
+    )
+    episode = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    async with halt_repo.session() as session:
+        await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+        await session.commit()
+    async with halt_repo.session() as session:
+        payload = await session.scalar(
+            select(Control.payload).where(
+                Control.client_public_id == episode,
+                Control.message_type == "live-halt-reset",
+            )
+        )
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    assert json.loads(payload or "{}")["exposed_position_wallets"] == [HALT_WALLET]
+    assert protection.protective_cancels_state == "pending"
+
+
+async def _resurrect_rejected_order(
+    halt_repo: SQLAlchemyRepository, rejected: TradeCommand, accepted_at: datetime
+) -> None:
+    """Close a ``rejected`` command version and insert its resurrected ``accepted`` successor."""
+    resurrected = halt_order(rejected.client_order_id, status="accepted")
+    resurrected.public_id = rejected.public_id
+    resurrected.correlation_id = rejected.correlation_id
+    resurrected.created_at = rejected.created_at
+    resurrected.timestamp = accepted_at
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand).where(TradeCommand.id == rejected.id).values(known_to=accepted_at)
+        )
+        session.add(resurrected)
+        await session.commit()
+
+
+async def test_released_halt_keeps_resurrected_rejected_command(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-reset ``rejected`` order resurrected to ``accepted`` stays visible in the old halt.
+
+    Given: A command rejected before reset (absent from ``unresolved_orders``), plus a second
+        command created, rejected and resurrected entirely after reset.
+    When: Both transition from ``rejected`` to ``accepted`` post-reset and protection is scanned.
+    Then: The pre-reset resurrected command keeps protection ``pending`` and pages at ``+5m``,
+        while the post-reset resurrected command does not contaminate an empty released episode.
+    """
+    pre_rejected = halt_order("false-rejected", status="rejected")
+    pre_rejected.terminal_at = pre_rejected.created_at
+    await add_rows(halt_repo, pre_rejected)
+    episode = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    async with halt_repo.session() as session:
+        released = await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+        await session.commit()
+    async with halt_repo.session() as session:
+        payload = await session.scalar(
+            select(Control.payload).where(
+                Control.client_public_id == episode,
+                Control.message_type == "live-halt-reset",
+            )
+        )
+    assert pre_rejected.public_id not in json.loads(payload or "{}")["unresolved_orders"]
+
+    after = released.changed_at + timedelta(seconds=10)
+    await _resurrect_rejected_order(halt_repo, pre_rejected, after)
+    async with halt_repo.session() as session:
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    assert protection.protective_cancels_state == "pending"
+
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    await scanner.run_once(latched_at + timedelta(minutes=5))
+    followups = [
+        call.args[0]
+        for call in emit.await_args_list
+        if call.args[0]["dedup_key"] == f"live_halt.{episode}.protection"
+    ]
+    assert [row["user_public_id"] for row in followups] == ["user-a", "user-b"]
+
+    clean_episode_at = datetime.now(UTC)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == pre_rejected.public_id)
+            .values(known_to=clean_episode_at, status="cancelled")
+        )
+        await session.commit()
+    clean_episode = await _latch(halt_repo)
+    async with halt_repo.session() as session:
+        clean_latched_at = (await read_live_halt(session)).latched_at
+    assert clean_latched_at is not None
+    async with halt_repo.session() as session:
+        clean_released = await reset_live_halt(
+            session, "Reviewed", OWNER_ACTOR, episode_id=clean_episode
+        )
+        await session.commit()
+    clean_after = clean_released.changed_at + timedelta(seconds=10)
+    post_rejected = halt_order("post-rejected", status="rejected")
+    post_rejected.created_at = clean_after
+    post_rejected.timestamp = clean_after
+    await add_rows(halt_repo, post_rejected)
+    await _resurrect_rejected_order(halt_repo, post_rejected, clean_after + timedelta(seconds=1))
+    async with halt_repo.session() as session:
+        clean_protection = await read_halt_protection(
+            session, clean_episode, clean_latched_at, active=False
+        )
+    assert clean_protection.protective_cancels_state == "known"
+
+
+@pytest.mark.parametrize("position_timing", ["pre_release", "post_release"])
+async def test_released_protection_legacy_empty_reset_bounds_positions(
+    halt_repo: SQLAlchemyRepository, position_timing: Literal["pre_release", "post_release"]
+) -> None:
+    """Legacy empty reset audits ignore positions opened after the latch closed.
+
+    Given: A valid legacy ``live-halt-reset`` payload containing only empty
+        ``unresolved_orders`` and a closed latch version.
+    When: A non-flat live position existed before release or opens after release.
+    Then: Pre-release positions stay ``pending`` while post-release positions resolve ``known``.
+    """
+    episode = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    if position_timing == "pre_release":
+        await seed_position(halt_repo, 1.0)
+        async with halt_repo.session() as session:
+            await session.execute(update(Position).values(timestamp=latched_at))
+            await session.commit()
+    async with halt_repo.session() as session:
+        released = await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+        await session.execute(
+            update(Control)
+            .where(
+                Control.client_public_id == episode,
+                Control.message_type == "live-halt-reset",
+            )
+            .values(payload=json.dumps({"unresolved_orders": []}))
+        )
+        await session.commit()
+    if position_timing == "post_release":
+        await seed_position(halt_repo, 1.0)
+        async with halt_repo.session() as session:
+            await session.execute(
+                update(Position).values(timestamp=released.changed_at + timedelta(seconds=10))
+            )
+            await session.commit()
+    async with halt_repo.session() as session:
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    expected = "pending" if position_timing == "pre_release" else "known"
+    assert protection.protective_cancels_state == expected
+
+
+@pytest.mark.parametrize("closed_latch", [True, False], ids=["closed-latch", "open-latch"])
+async def test_released_protection_legacy_audit_tracks_resurrected_rejected(
+    halt_repo: SQLAlchemyRepository, closed_latch: bool
+) -> None:
+    """Legacy audits without ``max_trade_command_id`` keep pre-release resurrected orders."""
+    pre_rejected = halt_order("legacy-false-rejected", status="rejected")
+    pre_rejected.terminal_at = pre_rejected.created_at
+    await add_rows(halt_repo, pre_rejected)
+    episode = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    if closed_latch:
+        async with halt_repo.session() as session:
+            released = await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+            await session.execute(
+                update(Control)
+                .where(
+                    Control.client_public_id == episode,
+                    Control.message_type == "live-halt-reset",
+                )
+                .values(payload=json.dumps({"unresolved_orders": []}))
+            )
+            await session.commit()
+        released_at = released.changed_at
+    else:
+        released_at = latched_at + timedelta(seconds=5)
+        async with halt_repo.session() as session:
+            session.add(
+                Control(
+                    transport="rest",
+                    direction="inbound",
+                    message_type="live-halt-reset",
+                    outcome="ok",
+                    payload=json.dumps({"unresolved_orders": []}),
+                    client_public_id=episode,
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=released_at,
+                )
+            )
+            await session.commit()
+    after = released_at + timedelta(seconds=10)
+    await _resurrect_rejected_order(halt_repo, pre_rejected, after)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.id == pre_rejected.id)
+            .values(timestamp=released_at - timedelta(seconds=1))
         )
         await session.commit()
     async with halt_repo.session() as session:

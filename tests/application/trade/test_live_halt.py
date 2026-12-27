@@ -172,6 +172,7 @@ async def test_reset_needs_owner_episode_and_halted_mode(
         "released_anchor_ids": [],
         "unresolved_orders": [],
         "exposed_position_wallets": [],
+        "max_trade_command_id": 0,
     }
 
 

@@ -31,7 +31,10 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import exists
 from sqlalchemy import func
+from sqlalchemy import literal
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
@@ -61,6 +64,8 @@ from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import Setting
 from snapper.data.models import Symbol
+from snapper.data.models import TradeCommand
+from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
@@ -95,6 +100,7 @@ _SCD2_WRITE_RESERVED_KEY: Final[str] = "scd2_write_reserved"
 
 _MAX_REASON_LENGTH: Final[int] = 256
 _MAX_ACTOR_LENGTH: Final[int] = 128
+_FLAT_POSITION_TOLERANCE: Final[float] = 1e-12
 
 _WRITER_LOCK: Final[str] = "SELECT pg_advisory_xact_lock(hashtext('snapper.live_halt'))"
 
@@ -299,6 +305,9 @@ async def reset_live_halt(
             write,
         )
     exposed_wallets = await _exposed_wallets_at_reset(session, previous.latched_at)
+    max_command_id = int(
+        await session.scalar(select(func.coalesce(func.max(TradeCommand.id), 0))) or 0
+    )
     state = await _write_state(session, LIVE_HALT_STATE_RELEASED, reason, episode_id, write)
     audit_live_halt(
         session,
@@ -311,6 +320,7 @@ async def reset_live_halt(
             "released_anchor_ids": [*sorted(accepted.release_anchor_ids)],
             "unresolved_orders": [*unresolved],
             "exposed_position_wallets": [*exposed_wallets],
+            "max_trade_command_id": max_command_id,
         },
         write,
     )
@@ -318,17 +328,40 @@ async def reset_live_halt(
 
 
 async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime) -> list[str]:
-    """Snapshot live wallets with overlapping positions or unprojected fills at reset."""
-    wallets = set(
-        await session.scalars(
-            select(Position.wallet_public_id)
-            .where(
-                Position.mode == "live",
-                Position.quantity != 0,
-                Position.known_to > latched_at,
+    """Snapshot exposed live wallets in one SQL statement under the reset writer fence.
+
+    Combines overlapping live positions, non-flat live checkpoints, unconsumed
+    live fills ahead of a flat checkpoint (indexed by ``ix_venue_events_shard_id``),
+    and unconsumed live fills on shards without an active checkpoint into a single
+    ``UNION`` query so PostgreSQL ``READ COMMITTED`` reads one MVCC snapshot.
+    """
+    live_shard = or_(
+        TradeProjectionCheckpoint.shard_key.like("%.%.live"),
+        TradeProjectionCheckpoint.shard_key.like("%.%.live.%"),
+    )
+    positions_stmt = select(Position.wallet_public_id).where(
+        Position.mode == "live",
+        Position.quantity != 0,
+        Position.known_to > latched_at,
+    )
+    checkpoints_stmt = select(TradeProjectionCheckpoint.wallet_public_id).where(
+        live_shard,
+        func.abs(TradeProjectionCheckpoint.position_qty) >= _FLAT_POSITION_TOLERANCE,
+        TradeProjectionCheckpoint.known_to > latched_at,
+    )
+    unconsumed_flat_cp_stmt = select(TradeProjectionCheckpoint.wallet_public_id).where(
+        live_shard,
+        where_current_revision(TradeProjectionCheckpoint.known_to),
+        func.abs(TradeProjectionCheckpoint.position_qty) < _FLAT_POSITION_TOLERANCE,
+        exists(
+            select(literal(1)).where(
+                VenueEvent.shard_key == TradeProjectionCheckpoint.shard_key,
+                VenueEvent.mode == "live",
+                VenueEvent.event_type == "fill_observed",
+                where_current_revision(VenueEvent.known_to),
+                VenueEvent.id > func.coalesce(TradeProjectionCheckpoint.last_venue_event_id, 0),
             )
-            .distinct()
-        )
+        ),
     )
     projected_watermark = (
         select(func.max(func.coalesce(Position.source_venue_event_id, 0)))
@@ -345,18 +378,23 @@ async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime)
         .correlate(VenueEvent)
         .scalar_subquery()
     )
-    unprojected = await session.scalars(
-        select(VenueEvent.wallet_public_id)
-        .where(
-            VenueEvent.mode == "live",
-            VenueEvent.event_type == "fill_observed",
-            VenueEvent.wallet_public_id.is_not(None),
-            where_current_revision(VenueEvent.known_to),
-            VenueEvent.id > func.coalesce(projected_watermark, 0),
-        )
-        .distinct()
+    unconsumed_no_cp_stmt = select(VenueEvent.wallet_public_id).where(
+        VenueEvent.mode == "live",
+        VenueEvent.event_type == "fill_observed",
+        VenueEvent.wallet_public_id.is_not(None),
+        where_current_revision(VenueEvent.known_to),
+        ~exists(
+            select(literal(1)).where(
+                TradeProjectionCheckpoint.shard_key == VenueEvent.shard_key,
+                where_current_revision(TradeProjectionCheckpoint.known_to),
+            )
+        ),
+        VenueEvent.id > func.coalesce(projected_watermark, 0),
     )
-    wallets.update(wallet for wallet in unprojected if wallet is not None)
+    combined = positions_stmt.union(
+        checkpoints_stmt, unconsumed_flat_cp_stmt, unconsumed_no_cp_stmt
+    )
+    wallets = {wallet for wallet in await session.scalars(combined) if wallet is not None}
     return sorted(wallets)
 
 

@@ -19,6 +19,8 @@ from sqlalchemy import and_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -27,6 +29,7 @@ from snapper.data.live_halt_store import revoked_kept_order_decisions
 from snapper.data.live_halt_store import working_live_orders
 from snapper.data.models import Control
 from snapper.data.models import Instrument
+from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
@@ -380,6 +383,7 @@ class _ResetEvidence:
 
     unresolved_command_ids: frozenset[str]
     exposed_position_wallets: frozenset[str] | None
+    max_trade_command_id: int | None
 
 
 def _parse_uuid(raw: str) -> str | None:
@@ -391,8 +395,28 @@ def _parse_uuid(raw: str) -> str | None:
     return raw
 
 
+def _parse_optional_wallets(data: dict[str, object]) -> tuple[bool, frozenset[str] | None]:
+    """Parse optional ``exposed_position_wallets``, rejecting malformed present values."""
+    if "exposed_position_wallets" not in data:
+        return True, None
+    raw_wallets = data["exposed_position_wallets"]
+    if isinstance(raw_wallets, list) and all(isinstance(item, str) for item in raw_wallets):
+        return True, frozenset(raw_wallets)
+    return False, None
+
+
+def _parse_optional_max_id(data: dict[str, object]) -> tuple[bool, int | None]:
+    """Parse optional ``max_trade_command_id``, rejecting booleans, negatives and bad types."""
+    if "max_trade_command_id" not in data:
+        return True, None
+    raw_max = data["max_trade_command_id"]
+    if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max >= 0:
+        return True, raw_max
+    return False, None
+
+
 async def _read_reset_evidence(session: AsyncSession, episode_id: str) -> _ResetEvidence | None:
-    """Load the causal unresolved orders and exposed wallets written by ``reset_live_halt``."""
+    """Load causal reset evidence, returning None when missing or malformed."""
     payload = await session.scalar(
         select(Control.payload)
         .where(
@@ -415,16 +439,29 @@ async def _read_reset_evidence(session: AsyncSession, episode_id: str) -> _Reset
         isinstance(item, str) for item in raw_unresolved
     ):
         return None
+    wallets_ok, exposed_wallets = _parse_optional_wallets(data)
+    max_id_ok, max_command_id = _parse_optional_max_id(data)
+    if not wallets_ok or not max_id_ok:
+        return None
     unresolved_ids = frozenset(
         uid for item in raw_unresolved if (uid := _parse_uuid(item)) is not None
     )
-    raw_wallets = data.get("exposed_position_wallets")
-    exposed_wallets = (
-        frozenset(raw_wallets)
-        if isinstance(raw_wallets, list) and all(isinstance(item, str) for item in raw_wallets)
-        else None
+    return _ResetEvidence(unresolved_ids, exposed_wallets, max_command_id)
+
+
+async def _episode_released_at(session: AsyncSession, episode_id: str) -> datetime | None:
+    """Return the close time of a released latch episode, or None if unavailable."""
+    return await session.scalar(
+        select(LiveHaltLatch.known_to)
+        .where(
+            LiveHaltLatch.scope == LIVE_HALT_SCOPE,
+            LiveHaltLatch.state == LIVE_HALT_STATE_LATCHED,
+            LiveHaltLatch.episode_id == episode_id,
+            ~where_current_revision(LiveHaltLatch.known_to),
+        )
+        .order_by(LiveHaltLatch.known_to.desc())
+        .limit(1)
     )
-    return _ResetEvidence(unresolved_ids, exposed_wallets)
 
 
 async def _released_command_cancels(
@@ -451,19 +488,67 @@ async def _tracked_command_wallets(
     return {wallet for wallet in wallets if wallet}
 
 
-async def _exposed_position_wallets(session: AsyncSession, latched_at: datetime) -> set[str]:
-    """Return wallets holding a non-flat live position overlapping ``(latched_at, inf)``."""
-    return set(
-        await session.scalars(
-            select(Position.wallet_public_id)
-            .where(
-                Position.mode == "live",
-                Position.quantity != 0,
-                Position.known_to > latched_at,
-            )
-            .distinct()
+async def _resurrected_command_ids(
+    session: AsyncSession,
+    candidate_ids: set[str],
+    latched_at: datetime,
+    reset_evidence: _ResetEvidence,
+    released_at: datetime | None,
+) -> set[str]:
+    """Identify working commands resurrected from a pre-reset ``rejected`` version."""
+    if not candidate_ids:
+        return set()
+    filters = [
+        TradeCommand.public_id.in_(sorted(candidate_ids)),
+        TradeCommand.status == "rejected",
+        TradeCommand.known_to > latched_at,
+    ]
+    if reset_evidence.max_trade_command_id is not None:
+        filters.append(TradeCommand.id <= reset_evidence.max_trade_command_id)
+    elif released_at is not None:
+        filters.append(TradeCommand.timestamp <= released_at)
+    return set(await session.scalars(select(TradeCommand.public_id).where(*filters).distinct()))
+
+
+async def _exposed_position_wallets(
+    session: AsyncSession, latched_at: datetime, *, released_at: datetime | None = None
+) -> set[str]:
+    """Return wallets holding a non-flat live position overlapping the episode."""
+    filters = [
+        Position.mode == "live",
+        Position.quantity != 0,
+        Position.known_to > latched_at,
+    ]
+    if released_at is not None:
+        filters.append(Position.timestamp <= released_at)
+    return set(await session.scalars(select(Position.wallet_public_id).where(*filters).distinct()))
+
+
+async def _released_wallets(
+    session: AsyncSession,
+    episode_id: str,
+    latched_at: datetime,
+    reset_evidence: _ResetEvidence,
+    known_ids: set[str],
+) -> tuple[set[str], datetime | None]:
+    """Resolve released-episode wallet requirements and optional legacy close bound."""
+    released_at = (
+        None
+        if (
+            reset_evidence.exposed_position_wallets is not None
+            and reset_evidence.max_trade_command_id is not None
         )
+        else await _episode_released_at(session, episode_id)
     )
+    wallets = (
+        set(reset_evidence.exposed_position_wallets)
+        if reset_evidence.exposed_position_wallets is not None
+        else await _exposed_position_wallets(session, latched_at, released_at=released_at)
+    )
+    wallets.update(
+        await _tracked_command_wallets(session, reset_evidence.unresolved_command_ids, known_ids)
+    )
+    return wallets, released_at
 
 
 async def _command_cancels(
@@ -486,18 +571,20 @@ async def _command_cancels(
     decisions = await latest_order_decisions(session, episode_id) if working else {}
     wallets: set[str]
     if reset_evidence is not None:
-        tracked = set(by_id) | set(decisions) | reset_evidence.unresolved_command_ids
-        working = [order for order in working if order.public_id in tracked]
-        wallets = (
-            set(reset_evidence.exposed_position_wallets)
-            if reset_evidence.exposed_position_wallets is not None
-            else await _exposed_position_wallets(session, latched_at)
+        wallets, released_at = await _released_wallets(
+            session, episode_id, latched_at, reset_evidence, set(by_id)
         )
-        wallets.update(
-            await _tracked_command_wallets(
-                session, reset_evidence.unresolved_command_ids, set(by_id)
+        tracked = set(by_id) | set(decisions) | reset_evidence.unresolved_command_ids
+        tracked.update(
+            await _resurrected_command_ids(
+                session,
+                {order.public_id for order in working} - tracked,
+                latched_at,
+                reset_evidence,
+                released_at,
             )
         )
+        working = [order for order in working if order.public_id in tracked]
     else:
         wallets = await _exposed_position_wallets(session, latched_at)
     wallets.update(
