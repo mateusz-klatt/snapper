@@ -454,3 +454,52 @@ async def test_a_heartbeat_read_late_still_counts(case: _Case) -> None:
     await case.beat(notifier, 14, LIVE_TOPICS)
     assert await case.scan(notifier, 18.9) == []
     assert len(await case.scan(notifier, 19)) == 2
+
+
+@pytest.mark.parametrize("is_heard", [False, True])
+async def test_a_live_config_that_is_not_valid_is_still_watched(
+    case: _Case, monkeypatch: pytest.MonkeyPatch, is_heard: bool
+) -> None:
+    """A broken config can't switch the alarm off.
+
+    Given: An enabled live strategy whose stored parameters aren't valid. A
+        launch with valid parameters is running.
+    When: That launch is silent, or still sends heartbeats.
+    Then: The silent one is reported to the administrator, the other isn't.
+    """
+    await case.strategy.store()
+    await case.strategy.launch()
+    stored = await paging.read_current_process_configs(case.people.repo)
+    parameters = stored["btc"]["parameters"]
+    assert isinstance(parameters, dict)
+    broken = {"btc": {**stored["btc"], "parameters": {**parameters, "inputs": 7}}}
+    monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=broken))
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    if is_heard:
+        await case.beat(notifier, 4, LIVE_TOPICS)
+    pages = await case.scan(notifier, 5)
+    assert [page.user_public_id for page in pages] == ([] if is_heard else [case.admin])
+
+
+async def test_a_failed_read_says_nothing_about_other_processes(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database problem doesn't log an error for every process.
+
+    Given: A process that is no strategy, and launches that can't be read.
+    When: The notifier scans.
+    Then: Nobody is paged and no error is logged.
+    """
+    configs = {"feed": {"enabled": True, "class": "a.Feed", "parameters": {"exchange": "kraken"}}}
+    monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=configs))
+    monkeypatch.setattr(paging, "read_live_configs", AsyncMock(side_effect=TimeoutError))
+    lines: list[str] = []
+    handler = logger.add(lambda line: lines.append(str(line)), level="ERROR", format="{message}")
+    try:
+        notifier = case.notifier()
+        await case.scan(notifier, 0)
+        assert await case.scan(notifier, 10) == []
+    finally:
+        logger.remove(handler)
+    assert lines == []

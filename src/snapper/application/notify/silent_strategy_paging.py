@@ -86,9 +86,15 @@ def _parameters(config: JsonObject) -> StrategyProcessParameters:
     return StrategyProcessParameters.model_validate(config["parameters"])
 
 
-def _configured_identity(config: JsonObject) -> StrategyIdentity:
-    """Derive what the heartbeats of a live config have to look like."""
-    parameters = _parameters(config)
+def _configured_identity(config: JsonObject) -> StrategyIdentity | None:
+    """Derive what the heartbeats of a live config have to look like.
+
+    A config that can't be read has no heartbeats that could be told apart.
+    """
+    try:
+        parameters = _parameters(config)
+    except ValueError:
+        return None
     topics = (signal_topic(parameters.exchange, output) for output in parameters.outputs)
     return parameters.name, frozenset(topics)
 
@@ -274,6 +280,7 @@ class SilentStrategyPagingScanner:
         """
         findings: list[_Finding] = []
         enabled = bool(config.get("enabled"))
+        live = [config]
         try:
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 live = await read_live_configs(repo, name, config)
@@ -288,8 +295,10 @@ class SilentStrategyPagingScanner:
                             findings.append(_Finding(name, problem, silent, enabled, wallet))
         except Exception as exc:
             logger.warning("silent_strategy_paging: can't check '{}': {!r}", name, exc)
-            silent = self._silence([config], now)
-            if not enabled or not is_scoped_live(name, config) or silent < SILENCE:
+            if not enabled or not is_scoped_live(name, config):
+                return
+            silent = self._silence(live, now)
+            if silent < SILENCE:
                 return
             findings = [_Finding(name, "What it still has open is unknown", silent, enabled, None)]
         for finding in findings:
@@ -299,8 +308,9 @@ class SilentStrategyPagingScanner:
         """Measure how long the notifier has listened without hearing any launch."""
         listened = self._listening_time(now)
         latest = self._listening_since or listened
-        for config in live:
-            latest = max(latest, self._last_heard.get(_configured_identity(config), latest))
+        for identity in map(_configured_identity, live):
+            if identity is not None:
+                latest = max(latest, self._last_heard.get(identity, latest))
         return listened - latest
 
     async def _page(self, finding: _Finding, now: datetime) -> None:
