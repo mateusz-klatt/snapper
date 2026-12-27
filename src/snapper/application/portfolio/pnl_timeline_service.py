@@ -1503,8 +1503,6 @@ class PnlWalletTimelineResult:
 
 def _empty_pnl_series(granularity: str, valuation_ccy: str) -> PnlWalletSeriesResult:
     """Return the honest no-anchor result without inventing pre-activation points."""
-    if granularity not in {"1m", "5m", "1h", "1d"}:
-        raise ValueError(f"Unsupported granularity: {granularity!r}")
     return PnlWalletSeriesResult(
         points=(),
         granularity=granularity,
