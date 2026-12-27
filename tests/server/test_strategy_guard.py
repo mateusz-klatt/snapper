@@ -26,6 +26,7 @@ from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
 from snapper.data.models import Control
 from snapper.data.models import Position
+from snapper.data.models import ProcessRun
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
@@ -74,6 +75,31 @@ class GuardCase:
                     session_id=str(uuid7()),
                     sequence_id=1,
                     timestamp=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+
+    async def launch(self, status: str = "running", **changes: object) -> None:
+        """Record a launch with the stored parameters, changed if given."""
+        configs = await strategy_guard.read_current_process_configs(self.repo)
+        stored = configs["btc"]["parameters"]
+        assert isinstance(stored, dict)
+        parameters = {**stored, **json.loads(json.dumps(changes))}
+        await self.launch_record({"mode": "process", "parameters": parameters}, status)
+
+    async def launch_record(self, parameters: JsonObject | None, status: str = "running") -> None:
+        """Record a launch with exactly these run parameters."""
+        async with self.repo.session() as session:
+            session.add(
+                ProcessRun(
+                    public_id=str(uuid7()),
+                    process_name="btc",
+                    role="strategy",
+                    lifecycle="long_running",
+                    status=status,
+                    parameters=parameters,
+                    started_at=datetime.now(UTC),
+                    **self.ledger.stamp(),
                 )
             )
             await session.commit()
@@ -312,3 +338,67 @@ async def test_unconfigured_strategy_has_no_exposure(case: GuardCase) -> None:
     action = strategy_guard.OperatorAction("gone", "stop", "alice", False)
     await strategy_guard.guard_live_strategy(case.repo, action)
     assert await case.records() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["disable", "stop"])
+@pytest.mark.parametrize("stored", ["wallet", "paper"])
+async def test_the_running_launch_counts_until_it_ends(
+    case: GuardCase, action: str, stored: str
+) -> None:
+    """A pending config edit doesn't hide what the running process looks after.
+
+    Given: A strategy with a working order, started on one wallet, whose stored
+        config already names another wallet or paper trading.
+    When: An operator switches it off, then again after that launch has ended.
+    Then: The first request is refused for the order and the second passes.
+    """
+    changes = {"wallet_public_id": str(uuid7())} if stored == "wallet" else {"exchange": "paper"}
+    await case.store(**changes)
+    await case.ledger.instrument("BTC-EUR")
+    await case.command("accepted")
+    await case.launch(
+        status="completed", exchange="kraken", wallet_public_id=case.ledger.scope.wallet_public_id
+    )
+    assert (await case.request(action)).status_code == 200
+    await case.launch(exchange="kraken", wallet_public_id=case.ledger.scope.wallet_public_id)
+    refused = await case.request(action)
+    assert refused.status_code == 409, refused.text
+    assert "has 1 working order(s)" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_holdings_name_the_wallet_when_two_are_involved(case: GuardCase) -> None:
+    """Two wallets with the same market stay apart in the answer.
+
+    Given: A lot on the wallet of the running launch, and a stored config with
+        another wallet.
+    When: An operator disables the strategy.
+    Then: The refusal says which wallet holds the lot.
+    """
+    await case.store(wallet_public_id=str(uuid7()))
+    instrument = await case.ledger.instrument("BTC-EUR")
+    await case.ledger.fill(instrument, strategy=case.ledger.scope.strategy_public_id)
+    wallet = case.ledger.scope.wallet_public_id
+    await case.launch(wallet_public_id=wallet)
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert f"holds 0.0004 BTC-EUR (wallet {wallet})" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recorded", [None, {"mode": "process"}])
+async def test_a_launch_without_parameters_is_unknown(
+    case: GuardCase, recorded: JsonObject | None
+) -> None:
+    """A running launch that can't say what it trades counts as unknown.
+
+    Given: A running launch without recorded parameters.
+    When: An operator disables the strategy.
+    Then: The request is refused as unknown.
+    """
+    await case.store()
+    await case.launch_record(recorded)
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposure_unavailable"

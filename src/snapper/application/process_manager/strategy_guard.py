@@ -4,6 +4,10 @@ A live strategy watches its own stop loss. Disabling or stopping its process
 also stops that watch, so a position it holds would stay open without one, and
 an order it still has at the venue could open one. The check runs before the
 operator's change. It can't rule out a fill that lands right after it.
+
+A config edit takes effect at the next launch. Until then the process looks
+after the wallet and markets it was started with, so the check covers those of
+every recorded running launch as well as those of the stored config.
 """
 
 import asyncio
@@ -28,8 +32,10 @@ from snapper.application.process_manager.strategy_scope import StrategyScopeErro
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.models import Control
+from snapper.data.models import ProcessRun
 from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
@@ -86,7 +92,8 @@ class StrategyExposure:
     """What one live strategy still has open.
 
     Attributes:
-        holdings: Quantity per instrument, as exact text.
+        holdings: Quantity per instrument, as exact text. The wallet is named
+            too when more than one is involved.
         orders: Client order IDs that have not ended.
     """
 
@@ -116,7 +123,7 @@ async def _owned_quantity(
         return Decimal(0)
 
 
-async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> list[str]:
+async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> set[str]:
     """List strategy orders on the scope's market that have not ended.
 
     One enabled live strategy owns a wallet's market, so an open strategy
@@ -136,7 +143,13 @@ async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) 
             where_current_revision(TradeCommand.known_to),
         )
     )
-    return sorted(rows)
+    return set(rows)
+
+
+def _label(scopes: set[StrategyInventoryScope], wallet: str, instrument: str) -> str:
+    """Name a holding, with its wallet when the scopes span several."""
+    several = len({scope.wallet_public_id for scope in scopes}) > 1
+    return f"{instrument} (wallet {wallet})" if several else instrument
 
 
 async def _short_positions(
@@ -146,7 +159,7 @@ async def _short_positions(
     markets = {(scope.wallet_public_id, scope.exchange, scope.instrument) for scope in scopes}
     wallets = sorted({scope.wallet_public_id for scope in scopes})
     return {
-        row["instrument"]: str(row["quantity"])
+        _label(scopes, str(row["wallet_public_id"]), row["instrument"]): str(row["quantity"])
         for row in await repository.get_positions(now, wallet_public_ids=wallets)
         if (row["wallet_public_id"], row["exchange"], row["instrument"]) in markets
         and row["mode"] == ExecutionModeEnum.LIVE.value
@@ -164,8 +177,33 @@ def _is_scoped_live(name: str, config: JsonObject) -> bool:
     )
 
 
-async def _read_exposure(
+async def _live_configs(
     repository: SQLAlchemyRepository, name: str, config: JsonObject
+) -> list[JsonObject]:
+    """Collect the live configs in force: the stored one and that of each running launch.
+
+    Raises:
+        StrategyScopeError: A running launch doesn't say what it was started with.
+    """
+    async with repository.session() as session:
+        launches = await session.scalars(
+            select(ProcessRun.parameters).where(
+                ProcessRun.process_name == name,
+                ProcessRun.status == ProcessRunStatusEnum.RUNNING.value,
+                where_current_revision(ProcessRun.known_to),
+            )
+        )
+    configs = [config]
+    for launch in launches:
+        parameters = (launch or {}).get("parameters")
+        if not isinstance(parameters, dict):
+            raise StrategyScopeError("a running launch has no recorded parameters")
+        configs.append({**config, "parameters": parameters})
+    return [candidate for candidate in configs if _is_scoped_live(name, candidate)]
+
+
+async def _read_exposure(
+    repository: SQLAlchemyRepository, name: str, configs: list[JsonObject]
 ) -> StrategyExposure:
     """Read everything the live strategy still has open.
 
@@ -173,16 +211,22 @@ async def _read_exposure(
         StrategyScopeError: The wallet or market of the strategy can't be resolved.
     """
     now = datetime.now(UTC)
-    scopes = await live_inventory_scopes(repository, name, config, now)
-    if not scopes:
-        raise StrategyScopeError("wallet or market can't be resolved")
+    scopes: set[StrategyInventoryScope] = set()
+    for config in configs:
+        resolved = await live_inventory_scopes(repository, name, config, now)
+        if not resolved:
+            raise StrategyScopeError("wallet or market can't be resolved")
+        scopes |= resolved
     exposure = StrategyExposure(holdings=await _short_positions(repository, scopes, now))
+    orders: set[str] = set()
     async with repository.session() as session:
-        for scope in sorted(scopes, key=lambda item: item.instrument):
+        for scope in sorted(scopes, key=lambda item: (item.instrument, item.wallet_public_id)):
             owned = await _owned_quantity(session, scope, now)
             if owned > OWNED_INVENTORY_DUST:
-                exposure.holdings[scope.instrument] = str(owned)
-            exposure.orders.extend(await _working_orders(session, scope))
+                label = _label(scopes, scope.wallet_public_id, scope.instrument)
+                exposure.holdings[label] = str(owned)
+            orders.update(await _working_orders(session, scope))
+    exposure.orders = sorted(orders)
     return exposure
 
 
@@ -236,9 +280,12 @@ async def guard_live_strategy(repository: SQLAlchemyRepository, action: Operator
     try:
         async with asyncio.timeout(READ_TIMEOUT_SECONDS):
             config = (await read_current_process_configs(repository)).get(action.name)
-            if config is None or not _is_scoped_live(action.name, config):
+            if config is None:
                 return
-            exposure = await _read_exposure(repository, action.name, config)
+            configs = await _live_configs(repository, action.name, config)
+            if not configs:
+                return
+            exposure = await _read_exposure(repository, action.name, configs)
     except Exception as exc:
         logger.warning("Live strategy guard can't read '{}': {!r}", action.name, exc)
         refusal = StrategyGuardError(
