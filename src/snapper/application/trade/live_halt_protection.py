@@ -509,7 +509,6 @@ async def _resurrected_command_ids(
     ]
     if reset_evidence.max_trade_command_id is not None:
         filters.append(pre.id <= reset_evidence.max_trade_command_id)
-        filters.append(succ.id > reset_evidence.max_trade_command_id)
     elif released_at is not None:
         filters.append(pre.timestamp < released_at)
     return frozenset(await session.scalars(select(pre.public_id).where(*filters).distinct()))

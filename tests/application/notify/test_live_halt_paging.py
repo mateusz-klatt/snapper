@@ -1718,8 +1718,202 @@ async def test_stale_open_position_superseded_only_by_covering_flat_checkpoint(
         ),
     )
     async with halt_repo.session() as session:
-        exposed = await live_halt._exposed_wallets_at_reset(session, now - timedelta(seconds=5))
+        exposed = await live_halt._exposed_wallets_at_reset(session, now + timedelta(seconds=5))
     assert exposed == expected
+
+
+async def test_stale_open_position_flat_wallet_not_poisoned_by_other_nonflat_wallet(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """A non-flat checkpoint on wallet B never cancels wallet A's covering flat checkpoint.
+
+    Given: Wallet A holds a stale open ``Position`` superseded by its active flat live
+        checkpoint, while wallet B holds a live ``Position`` and non-flat checkpoint on the
+        same instrument.
+    When: ``_exposed_wallets_at_reset`` runs and the predicate is compiled for PostgreSQL.
+    Then: Only wallet B is returned, and the inner non-flat ``EXISTS`` binds to ``flat_cp``
+        without re-introducing ``positions`` in its ``FROM`` clause.
+    """
+    other_wallet = str(uuid7())
+    await seed_position(halt_repo, 1.0)
+    closing = halt_event("wallet-a-close", side="sell", size=1.0)
+    await add_rows(halt_repo, closing)
+    now = datetime.now(UTC) - timedelta(seconds=5)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position).values(timestamp=now, source_venue_event_id=closing.id)
+        )
+        instrument_id = await session.scalar(select(Position.instrument_public_id))
+        await session.commit()
+    assert instrument_id is not None
+    await add_rows(
+        halt_repo,
+        TradeProjectionCheckpoint(
+            shard_key=closing.shard_key,
+            wallet_public_id=HALT_WALLET,
+            position_qty=0.0,
+            cash=100.0,
+            peak_equity=100.0,
+            realized_pnl=0.0,
+            turnover=2.0,
+            last_venue_event_id=closing.id,
+            checkpoint_at=now,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=now,
+            known_to=KNOWN_TO_MAX,
+        ),
+    )
+    async with halt_repo.session() as session:
+        session.add(
+            Position(
+                instrument_public_id=instrument_id,
+                mode="live",
+                wallet_public_id=other_wallet,
+                quantity=1.0,
+                realized_pnl=0.0,
+                source_venue_event_id=closing.id,
+                timestamp=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                known_to=KNOWN_TO_MAX,
+            )
+        )
+        session.add(
+            TradeProjectionCheckpoint(
+                shard_key=f"{closing.shard_key}.w{other_wallet.replace('-', '')[:12]}",
+                wallet_public_id=other_wallet,
+                position_qty=1.0,
+                cash=90.0,
+                peak_equity=100.0,
+                realized_pnl=0.0,
+                turnover=1.0,
+                last_venue_event_id=closing.id,
+                checkpoint_at=now,
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=now,
+                known_to=KNOWN_TO_MAX,
+            )
+        )
+        await session.commit()
+    async with halt_repo.session() as session:
+        exposed = await live_halt._exposed_wallets_at_reset(session, now + timedelta(seconds=5))
+    assert exposed == [other_wallet]
+    compiled = str(
+        select(Position.wallet_public_id)
+        .where(live_halt._stale_position_uncovered_predicate(now + timedelta(seconds=5)))
+        .compile(dialect=postgresql.dialect())
+    )
+    inner_exists = compiled.rsplit("NOT (EXISTS", maxsplit=1)[1]
+    assert "positions" not in inner_exists.split("WHERE", maxsplit=1)[0]
+    assert "positions.wallet_public_id" not in inner_exists
+    assert "trade_projection_checkpoints_1.wallet_public_id" in inner_exists
+
+
+async def test_closed_overlapping_position_not_pruned_by_flat_checkpoint_during_halt(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """A position closed during a halt stays exposed even when a flat checkpoint lands.
+
+    Given: A non-flat live ``Position`` open at ``latched_at`` that is later closed with
+        ``known_to > latched_at``, paired with an active flat live checkpoint timestamped
+        after ``latched_at``.
+    When: ``_exposed_wallets_at_reset`` runs.
+    Then: The closed overlapping revision keeps the wallet exposed.
+    """
+    await seed_position(halt_repo, 1.0)
+    closing = halt_event("halt-close", side="sell", size=1.0)
+    await add_rows(halt_repo, closing)
+    before = datetime.now(UTC) - timedelta(seconds=10)
+    latched_at = before + timedelta(seconds=5)
+    closed_at = latched_at + timedelta(seconds=5)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Position).values(
+                timestamp=before, known_to=closed_at, source_venue_event_id=closing.id
+            )
+        )
+        await session.commit()
+    await add_rows(
+        halt_repo,
+        TradeProjectionCheckpoint(
+            shard_key=closing.shard_key,
+            wallet_public_id=HALT_WALLET,
+            position_qty=0.0,
+            cash=100.0,
+            peak_equity=100.0,
+            realized_pnl=0.0,
+            turnover=2.0,
+            last_venue_event_id=closing.id,
+            checkpoint_at=closed_at,
+            session_id=str(uuid7()),
+            sequence_id=1,
+            timestamp=closed_at,
+            known_to=KNOWN_TO_MAX,
+        ),
+    )
+    async with halt_repo.session() as session:
+        exposed = await live_halt._exposed_wallets_at_reset(session, latched_at)
+    assert exposed == [HALT_WALLET]
+
+
+async def test_resurrected_rejected_order_survives_pg_sequence_id_gap(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Out-of-order PostgreSQL sequence ids never hide a pre-reset rejected resurrection.
+
+    Given: A pre-reset ``rejected`` command (id ``1``), a concurrent unrelated command that
+        commits with a higher id (id ``3``) before reset records ``max_trade_command_id = 3``,
+        and the resurrection successor commits afterward with an intermediate id (id ``2``).
+    When: ``read_halt_protection(..., active=False)`` runs.
+    Then: The resurrected command stays visible and protection remains ``pending``.
+    """
+    pre_rejected = halt_order("seq-gap-rejected", status="rejected")
+    pre_rejected.terminal_at = pre_rejected.created_at
+    unrelated = halt_order("unrelated-higher-id", status="cancelled")
+    unrelated.terminal_at = unrelated.created_at
+    await add_rows(halt_repo, pre_rejected, unrelated)
+    episode = await _latch(halt_repo)
+    await set_live_mode(halt_repo, "halted")
+    async with halt_repo.session() as session:
+        latched_at = (await read_live_halt(session)).latched_at
+    assert latched_at is not None
+    async with halt_repo.session() as session:
+        released = await reset_live_halt(session, "Reviewed", OWNER_ACTOR, episode_id=episode)
+        await session.commit()
+    after = released.changed_at + timedelta(seconds=10)
+    await _resurrect_rejected_order(halt_repo, pre_rejected, after)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(Control)
+            .where(
+                Control.client_public_id == episode,
+                Control.message_type == "live-halt-reset",
+            )
+            .values(
+                payload=json.dumps(
+                    {
+                        "unresolved_orders": [],
+                        "exposed_position_wallets": [],
+                        "max_trade_command_id": int(
+                            await session.scalar(
+                                select(TradeCommand.id).where(
+                                    TradeCommand.public_id == pre_rejected.public_id,
+                                    TradeCommand.status == "accepted",
+                                )
+                            )
+                            or 0
+                        )
+                        + 1,
+                    }
+                )
+            )
+        )
+        await session.commit()
+    async with halt_repo.session() as session:
+        protection = await read_halt_protection(session, episode, latched_at, active=False)
+    assert protection.protective_cancels_state == "pending"
 
 
 async def test_released_halt_keeps_resurrected_rejected_command_filled_before_scan(

@@ -356,8 +356,14 @@ def _checkpoint_matches_live_market(
     )
 
 
-def _stale_position_uncovered_predicate() -> ColumnElement[bool]:
-    """Keep a non-flat ``Position`` unless an active flat live checkpoint supersedes it."""
+def _stale_position_uncovered_predicate(latched_at: datetime) -> ColumnElement[bool]:
+    """Keep a non-flat ``Position`` unless it is an active row superseded before ``latched_at``.
+
+    Closed overlapping revisions are never pruned. An open row is suppressed
+    only when an active flat live checkpoint effective at or before
+    ``latched_at`` covers its non-NULL ``source_venue_event_id`` with no active
+    non-flat sibling shard for the same wallet and market.
+    """
     flat_cp = aliased(TradeProjectionCheckpoint)
     nonflat_cp = aliased(TradeProjectionCheckpoint)
     market_prefix = Instrument.exchange + "." + Symbol.native_symbol + ".live"
@@ -370,6 +376,7 @@ def _stale_position_uncovered_predicate() -> ColumnElement[bool]:
             and_(
                 flat_cp.wallet_public_id == Position.wallet_public_id,
                 where_current_revision(flat_cp.known_to),
+                flat_cp.timestamp <= latched_at,
                 func.abs(flat_cp.position_qty) < _FLAT_POSITION_TOLERANCE,
                 flat_cp.last_venue_event_id >= Position.source_venue_event_id,
                 _checkpoint_matches_live_market(flat_cp, market_prefix),
@@ -380,16 +387,22 @@ def _stale_position_uncovered_predicate() -> ColumnElement[bool]:
             where_current_revision(Instrument.known_to),
             where_current_revision(Symbol.known_to),
             ~exists(
-                select(literal(1)).where(
-                    nonflat_cp.wallet_public_id == Position.wallet_public_id,
+                select(literal(1))
+                .where(
+                    nonflat_cp.wallet_public_id == flat_cp.wallet_public_id,
                     where_current_revision(nonflat_cp.known_to),
                     func.abs(nonflat_cp.position_qty) >= _FLAT_POSITION_TOLERANCE,
                     _checkpoint_matches_live_market(nonflat_cp, market_prefix),
                 )
+                .correlate(flat_cp, Instrument, Symbol)
             ),
         )
+    ).correlate(Position)
+    return or_(
+        ~where_current_revision(Position.known_to),
+        Position.source_venue_event_id.is_(None),
+        ~covered_by_flat_checkpoint,
     )
-    return or_(Position.source_venue_event_id.is_(None), ~covered_by_flat_checkpoint)
 
 
 async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime) -> list[str]:
@@ -408,7 +421,7 @@ async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime)
         Position.mode == "live",
         Position.quantity != 0,
         Position.known_to > latched_at,
-        _stale_position_uncovered_predicate(),
+        _stale_position_uncovered_predicate(latched_at),
     )
     checkpoints_stmt = select(TradeProjectionCheckpoint.wallet_public_id).where(
         live_shard,
