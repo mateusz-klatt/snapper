@@ -69,6 +69,7 @@ from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_krake
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_trade
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
+from snapper.infrastructure.exchanges.ccxt_json import with_stdlib_ccxt_json
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -908,7 +909,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         self.sandbox = sandbox
         self._api_key = api_key
         self._api_secret = api_secret
-        self._ccxt_client = cast(Any, ccxt.krakenfutures)({"sandbox": sandbox, "timeout": 30000})
+        self._ccxt_client = cast(Any, ccxt.krakenfutures)(
+            with_stdlib_ccxt_json({"sandbox": sandbox, "timeout": 30000})
+        )
         self._ccxt_client.set_sandbox_mode(sandbox)
         self._market_client: Market | None = None
         self._trade_client: Trade | None = None

@@ -92,6 +92,7 @@ from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_ticker
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_trade_list
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
+from snapper.infrastructure.exchanges.ccxt_json import with_stdlib_ccxt_json
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -1057,14 +1058,16 @@ class KrakenExchangeClient(ExchangeClientBase):
         self.api_key = api_key
         self.api_secret = api_secret
         self.sandbox = sandbox
-        self._ccxt_kwargs: dict[str, object] = {
-            "apiKey": api_key,
-            "secret": api_secret,
-            "sandbox": sandbox,
-            "enableRateLimit": enable_rate_limit,
-            "timeout": 30000,
-            "rateLimit": 1000,
-        }
+        self._ccxt_kwargs = with_stdlib_ccxt_json(
+            {
+                "apiKey": api_key,
+                "secret": api_secret,
+                "sandbox": sandbox,
+                "enableRateLimit": enable_rate_limit,
+                "timeout": 30000,
+                "rateLimit": 1000,
+            }
+        )
         self._ccxt_client = cast(Any, ccxt.kraken)(dict(self._ccxt_kwargs))
         self._ledger_ccxt_client: ccxt.kraken | None = None
         self._wallet_account_id: str | None = None
