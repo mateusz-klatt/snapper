@@ -43,6 +43,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.implementations import kraken_futures as kf
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
@@ -5448,6 +5449,246 @@ class TestKrakenFuturesLiveFixtures:
         assert snap.id == "a178ba6f-fallback"
         assert snap.status == ExchangeOrderStatusEnum.OPEN
         assert snap.symbol == "BTC-USD-PERP"
+
+    @pytest.mark.asyncio
+    async def test_cancel_read_back_accepts_matching_nested_identity_without_outer_id(
+        self, client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Accept a nested cancel read-back matching the requested order without an outer ID.
+
+        Given: A cancel reply lacking orderEvents and a get_orders_status entry with no outer
+            ID whose nested order echoes the requested orderId and symbol,
+        When: cancel_order reads back the order with expected_amount,
+        Then: The validated canceled snapshot and reconciled fill quantities are returned.
+        """
+        assert client._trade_client is not None
+        client._trade_client.cancel_order = MagicMock(
+            return_value={"cancelStatus": {"status": "cancelled", "orderEvents": []}}
+        )
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "result": "success",
+                "orders": [
+                    {
+                        "status": "CANCELLED",
+                        "order": {
+                            "orderId": "requested-venue",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "lmt",
+                            "quantity": 0.4,
+                            "filled": 0.6,
+                            "limitPrice": 66000.0,
+                        },
+                    }
+                ],
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            side_effect=lambda s: (
+                {"PF_XBTUSD": "BTC-USD-PERP", "PF_ETHUSD": "ETH-USD-PERP"}[s]
+                if s in {"PF_XBTUSD", "PF_ETHUSD"}
+                else s
+            ),
+        ):
+            snap = await client.cancel_order("requested-venue", "BTC-USD-PERP", expected_amount=1.0)
+        assert snap.id == "requested-venue"
+        assert snap.symbol == "BTC-USD-PERP"
+        assert snap.status == ExchangeOrderStatusEnum.CANCELED
+        assert snap.amount == pytest.approx(1.0)
+        assert snap.filled == pytest.approx(0.6)
+        assert snap.remaining == pytest.approx(0.4)
+        assert snap.filled_reported is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("status_entry", "expected_error"),
+        [
+            pytest.param(
+                {
+                    "status": "CANCELLED",
+                    "order": {
+                        "orderId": "other-venue",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "lmt",
+                        "quantity": 0.4,
+                        "filled": 0.6,
+                    },
+                },
+                "contradictory nested identity",
+                id="mismatched-nested-orderId",
+            ),
+            pytest.param(
+                {
+                    "status": "CANCELLED",
+                    "order": {
+                        "order_id": "other-venue",
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "lmt",
+                        "quantity": 0.4,
+                        "filled": 0.6,
+                    },
+                },
+                "contradictory nested identity",
+                id="mismatched-nested-order_id",
+            ),
+            pytest.param(
+                {
+                    "status": "CANCELLED",
+                    "order": {
+                        "orderId": "requested-venue",
+                        "symbol": "PF_ETHUSD",
+                        "side": "buy",
+                        "type": "lmt",
+                        "quantity": 0.4,
+                        "filled": 0.6,
+                    },
+                },
+                "contradictory nested identity",
+                id="mismatched-nested-symbol",
+            ),
+            pytest.param(
+                {
+                    "status": "CANCELLED",
+                    "order": {
+                        "symbol": "PF_XBTUSD",
+                        "side": "buy",
+                        "type": "lmt",
+                        "quantity": 0.4,
+                        "filled": 0.6,
+                    },
+                },
+                "lacks matching order identity",
+                id="missing-nested-order-id",
+            ),
+            pytest.param(
+                {"status": "CANCELLED", "order": {}},
+                "lacks matching order identity",
+                id="empty-nested-without-outer-id",
+            ),
+        ],
+    )
+    async def test_cancel_read_back_rejects_invalid_nested_identity_without_outer_id(
+        self,
+        client: KrakenFuturesExchangeClient,
+        status_entry: dict[str, object],
+        expected_error: str,
+    ) -> None:
+        """Reject mismatched or missing nested identity during ordinary cancel read-back.
+
+        Given: A get_orders_status entry without an outer ID whose nested order belongs to
+            another order, belongs to another symbol, or omits an order ID,
+        When: _read_back_cancelled_order and cancel_order inspect the reply,
+        Then: Direct read-back raises RuntimeError, a bare cancelled reply fails closed with
+            AmbiguousOrderCancelError, and a notFound reply stays indeterminate OPEN.
+        """
+        assert client._trade_client is not None
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={"result": "success", "orders": [status_entry]}
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            side_effect=lambda s: (
+                {"PF_XBTUSD": "BTC-USD-PERP", "PF_ETHUSD": "ETH-USD-PERP"}[s]
+                if s in {"PF_XBTUSD", "PF_ETHUSD"}
+                else s
+            ),
+        ):
+            with pytest.raises(RuntimeError, match=expected_error):
+                await client._read_back_cancelled_order(
+                    "requested-venue", "BTC-USD-PERP", expected_amount=1.0
+                )
+            client._trade_client.cancel_order = MagicMock(
+                return_value={"cancelStatus": {"status": "cancelled", "orderEvents": []}}
+            )
+            with pytest.raises(AmbiguousOrderCancelError):
+                await client.cancel_order("requested-venue", "BTC-USD-PERP", expected_amount=1.0)
+            client._trade_client.cancel_order = MagicMock(
+                return_value={"cancelStatus": {"status": "notFound", "orderEvents": []}}
+            )
+            fallback = await client.cancel_order(
+                "requested-venue", "BTC-USD-PERP", expected_amount=1.0
+            )
+        assert fallback.id == "requested-venue"
+        assert fallback.status == ExchangeOrderStatusEnum.OPEN
+        assert fallback.filled_reported is False
+
+    @pytest.mark.asyncio
+    async def test_get_order_rejects_nested_cliordid_mismatch_and_preserves_valid_absence(
+        self, client: KrakenFuturesExchangeClient
+    ) -> None:
+        """Reject a nested client-order-ID mismatch while preserving valid absence reconciliation.
+
+        Given: A nested status entry with a wrong cliOrdId, followed by valid notFound absence
+            markers with and without expected_amount fill reconciliation,
+        When: get_order is called,
+        Then: The nested cliOrdId mismatch raises RuntimeError, valid absence with
+            expected_amount reconciles via fills, and valid absence without expected_amount
+            raises OrderNotFoundError.
+        """
+        assert client._trade_client is not None
+        client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "result": "success",
+                "orders": [
+                    {
+                        "status": "CANCELLED",
+                        "order": {
+                            "orderId": "requested-venue",
+                            "cliOrdId": "other-cid",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "lmt",
+                            "quantity": 0.0,
+                            "filled": 0.5,
+                        },
+                    }
+                ],
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            side_effect=lambda s: (
+                {"PF_XBTUSD": "BTC-USD-PERP", "PF_ETHUSD": "ETH-USD-PERP"}[s]
+                if s in {"PF_XBTUSD", "PF_ETHUSD"}
+                else s
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="contradictory nested identity"):
+                await client.get_order(
+                    "requested-venue",
+                    "BTC-USD-PERP",
+                    expected_client_order_id="expected-cid",
+                )
+            client._trade_client.get_orders_status = MagicMock(
+                return_value={"result": "success", "orders": [{"status": "notFound", "order": {}}]}
+            )
+            client._trade_client.get_fills = MagicMock(
+                return_value={
+                    "fills": [
+                        {
+                            "order_id": "requested-venue",
+                            "fill_id": "fill-1",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "price": 66000.0,
+                            "size": 1.0,
+                            "fillTime": "2026-12-27T14:00:00Z",
+                        }
+                    ]
+                }
+            )
+            reconciled = await client.get_order(
+                "requested-venue", "BTC-USD-PERP", expected_amount=1.0
+            )
+            assert reconciled.id == "requested-venue"
+            assert reconciled.status == ExchangeOrderStatusEnum.CLOSED
+            assert reconciled.filled == pytest.approx(1.0)
+            with pytest.raises(OrderNotFoundError):
+                await client.get_order("requested-venue", "BTC-USD-PERP")
 
     @pytest.mark.asyncio
     async def test_get_order_fully_executed(self, client: KrakenFuturesExchangeClient) -> None:
