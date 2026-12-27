@@ -37,6 +37,7 @@ do not provide exclusive or exactly-once APNs delivery.
 
 import asyncio
 import contextlib
+import json
 from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -1844,6 +1845,10 @@ def _build_apns_payload(event: AlertEventRow, *, user_language: str | None = Non
     coerced to ``str`` per element so integer args like
     ``%lld`` placeholders work without callers having to pre-stringify.
 
+    APNs refuses a payload above ``_APNS_PAYLOAD_MAX_BYTES``. A payload that
+    is too large keeps only the custom keys a tap needs, and as a last step it
+    also uses the stored text, whose length the database bounds.
+
     Args:
         event: Persisted ``AlertEventRow`` as returned by
             ``get_alert_event_by_public_id``.
@@ -1853,24 +1858,64 @@ def _build_apns_payload(event: AlertEventRow, *, user_language: str | None = Non
     Returns:
         JSON-ready dict to hand to ``ApnsClientPool.send``.
     """
-    title, body = _resolve_localized_title_body(event, user_language)
+    text = _resolve_localized_title_body(event, user_language)
+    custom: JsonObject = {
+        key: value
+        for key, value in (event.get("payload") or {}).items()
+        if key not in _APNS_PAYLOAD_SKIP_KEYS
+    }
+    payload = _assemble_apns_payload(event, text, custom)
+    if _apns_payload_fits(payload):
+        return payload
+    logger.warning(
+        "sidecar: APNs payload too large, custom context dropped — alert_event={pid}",
+        pid=event["public_id"],
+    )
+    custom = {key: value for key, value in custom.items() if key in _APNS_PAYLOAD_TAP_KEYS}
+    payload = _assemble_apns_payload(event, text, custom)
+    if _apns_payload_fits(payload):
+        return payload
+    return _assemble_apns_payload(event, (event["title"], event["body"]), custom)
+
+
+def _apns_payload_fits(payload: JsonObject) -> bool:
+    """Return whether APNs accepts the payload, encoded the way ``aioapns`` sends it."""
+    return len(json.dumps(payload, ensure_ascii=False).encode()) <= _APNS_PAYLOAD_MAX_BYTES
+
+
+def _assemble_apns_payload(
+    event: AlertEventRow, text: tuple[str, str], custom: JsonObject
+) -> JsonObject:
+    """Combine the alert text, the custom keys and the alert's own fields.
+
+    Args:
+        event: Persisted alert row.
+        text: Title and body to show.
+        custom: Custom keys to send next to ``aps``.
+
+    Returns:
+        JSON-ready APNs payload.
+    """
+    title, body = text
     aps: JsonObject = {
         "alert": {"title": title, "body": body},
     }
     thread_key = event.get("thread_key")
     if thread_key is not None:
         aps["thread-id"] = thread_key
-    payload: JsonObject = {"aps": aps}
-    extra = event.get("payload")
-    if extra is not None:
-        for key, value in extra.items():
-            if key in _APNS_PAYLOAD_SKIP_KEYS:
-                continue
-            payload[key] = value
-    payload["alert_type"] = event["alert_type"]
-    payload["priority"] = event["priority"]
-    return payload
+    return {
+        "aps": aps,
+        **custom,
+        "alert_type": event["alert_type"],
+        "priority": event["priority"],
+    }
 
+
+_APNS_PAYLOAD_MAX_BYTES: Final = 4096
+"""Largest payload APNs accepts for an alert push."""
+
+_APNS_PAYLOAD_TAP_KEYS: frozenset[str] = frozenset({"alert_event_public_id", "deep_link_path"})
+"""Custom keys the iOS app reads when the user taps a push."""
 
 _APNS_PAYLOAD_SKIP_KEYS: frozenset[str] = frozenset(
     {
@@ -1879,6 +1924,9 @@ _APNS_PAYLOAD_SKIP_KEYS: frozenset[str] = frozenset(
         "title_loc_args",
         "body_loc_key",
         "body_loc_args",
+        "cancelled_protective_orders",
+        "kept_orders",
+        "open_positions",
     }
 )
 """Keys excluded from the APNs custom payload.
@@ -1889,6 +1937,8 @@ notify rules and the backend resolver — iOS does not consume them
 (the backend resolves the title/body server-side), so we strip them
 from the wire payload to (a) save the 4 KB APNs budget and (b)
 avoid leaking exchange/instrument/reason values in a second place.
+The lists of a live-halt page can exceed that budget on their own. The
+body already summarizes them, and the stored alert keeps them in full.
 """
 
 

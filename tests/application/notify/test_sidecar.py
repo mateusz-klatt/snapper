@@ -13,6 +13,7 @@ are mocked or swapped in per test.
 import asyncio
 import errno
 import inspect
+import json
 import socket
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
@@ -36,6 +37,7 @@ from sqlalchemy.exc import DBAPIError
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
+from snapper.application.notify.live_halt_paging import build_live_halt_alert_row
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -58,7 +60,12 @@ from snapper.application.notify.sidecar import describe_sidecar_task
 from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt_protection import HaltKeptOrder
+from snapper.application.trade.live_halt_protection import HaltOpenPosition
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.core.json_types import JsonObject
+from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
 from snapper.data.models import AlertEvent
@@ -457,6 +464,78 @@ class TestBuildApnsPayload:
         payload = _build_apns_payload(self._row(alert_type="order_rejected", priority="high"))
         assert payload["alert_type"] == "order_rejected"
         assert payload["priority"] == "high"
+
+    @pytest.mark.parametrize("language", ["en", "pl", "my", "ja"])
+    def test_large_halt_page_fits_the_apns_limit(self, language: str) -> None:
+        """A halt page with many orders is still small enough for APNs.
+
+        Given: A protection update with thirty cancelled orders, positions and
+            kept orders.
+        When: Its APNs payload is built.
+        Then: It fits in 4096 bytes without the lists and still names the halt.
+        """
+        reference = "0" * 36
+        protection = HaltProtection(
+            "unknown",
+            tuple(
+                HaltProtectiveCancel(
+                    reference, "kraken", "BTC-EUR", reference, reference, "stop-loss", False
+                )
+                for _ in range(30)
+            ),
+            tuple(HaltOpenPosition(reference, "BTC-EUR", "long", 1.5) for _ in range(30)),
+        )
+        kept = HaltKeptOrder(
+            reference, "kraken", "BTC-EUR", reference, reference, "limit", "sell", 1.5, True, "r"
+        )
+        episode = LatchedEpisode("episode-1", "manual", "user", "u-1", _ts(), True)
+        row = build_live_halt_alert_row(episode, "u-1", None, protection, kept_orders=(kept,) * 30)
+        payload = _build_apns_payload(
+            self._row(title=row["title"], body=row["body"], payload=row["payload"]),
+            user_language=language,
+        )
+        assert len(json.dumps(payload, ensure_ascii=False).encode()) <= 4096
+        assert payload["episode_id"] == "episode-1"
+        assert not {"cancelled_protective_orders", "kept_orders", "open_positions"} & set(payload)
+
+    @pytest.mark.parametrize(
+        ("size", "keeps_context"), [(3900, True), (4096, False)], ids=["fits", "too large"]
+    )
+    def test_oversized_context_is_dropped_but_the_tap_target_stays(
+        self, size: int, keeps_context: bool
+    ) -> None:
+        """An unexpected large field never costs the user the push.
+
+        Given: An alert whose custom context fits or exceeds the APNs limit.
+        When: Its APNs payload is built.
+        Then: The text and the tap target stay, and only a context that is too
+            large is dropped.
+        """
+        payload = _build_apns_payload(
+            self._row(payload={"deep_link_path": "/orders/1", "detail": "x" * size})
+        )
+        assert ("detail" in payload) is keeps_context
+        assert payload["deep_link_path"] == "/orders/1"
+        assert payload["aps"] == {"alert": {"title": "Filled", "body": "body"}}
+
+    def test_oversized_localized_text_falls_back_to_the_stored_text(self) -> None:
+        """A translated body with a huge argument is replaced by the stored one.
+
+        Given: A localized alert whose diagnostic argument alone exceeds the limit.
+        When: Its APNs payload is built for a Polish user.
+        Then: The push shows the stored title and body.
+        """
+        payload = _build_apns_payload(
+            self._row(
+                payload={
+                    "title_loc_key": "alerts.title.order_rejected",
+                    "body_loc_key": "alerts.body.order_rejected",
+                    "body_loc_args": ["BTC-EUR", "buy", "1", "x" * 5000],
+                }
+            ),
+            user_language="pl",
+        )
+        assert payload["aps"] == {"alert": {"title": "Filled", "body": "body"}}
 
     def test_user_language_none_keeps_english_title_body(self) -> None:
         """No-preference path emits stored EN title/body.
