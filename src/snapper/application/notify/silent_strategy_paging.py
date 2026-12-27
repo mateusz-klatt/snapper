@@ -12,6 +12,16 @@ operator has disabled. The stored pages are the only memory of what was sent,
 so a restart of the notifier doesn't repeat one. It does give every strategy
 another five minutes.
 
+One scan alone never pages. A strategy that has just been started is silent
+until its first heartbeat, a few seconds later, and may have an order by then.
+So the next scan has to find it silent too, with no heartbeat in between. A
+start doesn't reset anything, or a strategy that crashes at every start would
+never be reported.
+
+Several strategies can share a wallet's market, for example one that runs and
+some that are disabled. Each one answers for its own orders and for those that
+no other check covers. Orders of execution plans don't belong to any strategy.
+
 The notifier handles one frame at a time, and heartbeats wait in the queue
 meanwhile. Only the time in which it was ready to receive counts as silence, so
 a slow database or push service can't make a healthy strategy look silent.
@@ -38,14 +48,17 @@ from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.application.process_manager.config_resolver import read_current_process_configs
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.strategy_guard import READ_TIMEOUT_SECONDS
+from snapper.application.process_manager.strategy_guard import drop_foreign_orders
 from snapper.application.process_manager.strategy_guard import is_scoped_live
 from snapper.application.process_manager.strategy_guard import read_exposure
 from snapper.application.process_manager.strategy_guard import read_live_configs
+from snapper.application.process_manager.strategy_guard import resolve_scopes
 from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.data.strategy_inventory import StrategyInventoryScope
 from snapper.messaging.schemas.data import HeartbeatData
 from snapper.messaging.topics.builders import heartbeat_topic
 from snapper.messaging.topics.builders import signal_topic
@@ -53,10 +66,11 @@ from snapper.messaging.topics.builders import signal_topic
 SILENT_STRATEGY_SCAN_INTERVAL_SECONDS: Final[float] = 60.0
 """Pause between two scans."""
 
-SILENCE: Final[timedelta] = timedelta(minutes=5)
+SILENCE: Final[timedelta] = timedelta(minutes=4)
 """Time without a heartbeat after which a strategy counts as silent.
 
-A strategy sends one every two seconds. A container restart takes less.
+The page follows a scan later, so after five to six minutes. A strategy sends
+a heartbeat every two seconds, and a container restart takes less than that.
 """
 
 PAGE_SPACING: Final[timedelta] = timedelta(minutes=15)
@@ -105,6 +119,26 @@ def _by_wallet(configs: list[JsonObject]) -> list[list[JsonObject]]:
     for config in configs:
         groups.setdefault(_parameters(config).wallet_public_id, []).append(config)
     return list(groups.values())
+
+
+async def _covered_by_others(
+    repo: SQLAlchemyRepository, name: str, configs: dict[str, JsonObject]
+) -> set[StrategyInventoryScope]:
+    """Collect the wallets and markets that the checks of all other strategies cover.
+
+    A strategy that can't be checked covers nothing, so its orders count for
+    everybody on the market.
+    """
+    scopes: set[StrategyInventoryScope] = set()
+    for other in configs.keys() - {name}:
+        try:
+            live = await read_live_configs(repo, other, configs[other])
+            covered = [await resolve_scopes(repo, other, group) for group in _by_wallet(live)]
+        except Exception as exc:
+            logger.warning("silent_strategy_paging: '{}' covers nothing: {!r}", other, exc)
+            continue
+        scopes = scopes.union(*covered)
+    return scopes
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,6 +218,7 @@ class SilentStrategyPagingScanner:
         self._loop_task: asyncio.Task[None] | None = None
         self._listening_since: datetime | None = None
         self._last_heard: dict[StrategyIdentity, datetime] = {}
+        self._suspects: dict[str, datetime] = {}
         self._busy_since: datetime | None = None
         self._busy_time = timedelta()
 
@@ -251,7 +286,7 @@ class SilentStrategyPagingScanner:
             await asyncio.sleep(SILENT_STRATEGY_SCAN_INTERVAL_SECONDS)
 
     async def run_once(self, now: datetime | None = None) -> None:
-        """Page about every silent live strategy that has something open.
+        """Page about every live strategy that two scans in a row find exposed and silent.
 
         Args:
             now: Reference time override for tests.
@@ -263,22 +298,37 @@ class SilentStrategyPagingScanner:
             return
         async with asyncio.timeout(READ_TIMEOUT_SECONDS):
             configs = await read_current_process_configs(self._repo)
-        for name, config in configs.items():
+        listened = self._listening_time(reference)
+        suspects: dict[str, datetime] = {}
+        for name in configs:
             try:
-                await self._check(self._repo, name, config, reference)
+                findings = await self._check(self._repo, name, configs, reference)
+                if not findings:
+                    continue
+                suspects[name] = listened
+                heard = listened - findings[0].silent
+                if self._suspects.get(name, heard) > heard:
+                    for finding in findings:
+                        await self._page(finding, reference)
             except Exception as exc:
                 logger.error("silent_strategy_paging: '{}' failed, will retry: {!r}", name, exc)
+        self._suspects = suspects
 
     async def _check(
-        self, repo: SQLAlchemyRepository, name: str, config: JsonObject, now: datetime
-    ) -> None:
-        """Check one process and page once per wallet.
+        self,
+        repo: SQLAlchemyRepository,
+        name: str,
+        configs: dict[str, JsonObject],
+        now: datetime,
+    ) -> list[_Finding]:
+        """Check one process and list one finding per wallet.
 
-        A strategy that is enabled but can't be checked is paged about as well.
+        A strategy that is enabled but can't be checked is a finding as well.
         For a disabled one the log is enough, because an old config whose wallet
         is gone would otherwise page forever.
         """
         findings: list[_Finding] = []
+        config = configs[name]
         enabled = bool(config.get("enabled"))
         live = [config]
         try:
@@ -286,9 +336,12 @@ class SilentStrategyPagingScanner:
                 live = await read_live_configs(repo, name, config)
                 silent = self._silence(live, now)
                 if not live or silent < SILENCE:
-                    return
+                    return []
                 for group in _by_wallet(live):
                     exposure = await read_exposure(repo, name, group)
+                    if exposure.orders:
+                        others = await _covered_by_others(repo, name, configs)
+                        await drop_foreign_orders(repo, exposure, others)
                     if exposure.problem is not None:
                         problem = f"It {exposure.problem}"
                         for wallet in exposure.wallets:
@@ -296,13 +349,12 @@ class SilentStrategyPagingScanner:
         except Exception as exc:
             logger.warning("silent_strategy_paging: can't check '{}': {!r}", name, exc)
             if not enabled or not is_scoped_live(name, config):
-                return
+                return []
             silent = self._silence(live, now)
             if silent < SILENCE:
-                return
-            findings = [_Finding(name, "What it still has open is unknown", silent, enabled, None)]
-        for finding in findings:
-            await self._page(finding, now)
+                return []
+            return [_Finding(name, "What it still has open is unknown", silent, enabled, None)]
+        return findings
 
     def _silence(self, live: list[JsonObject], now: datetime) -> timedelta:
         """Measure how long the notifier has listened without hearing any launch."""

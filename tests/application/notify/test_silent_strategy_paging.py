@@ -64,21 +64,23 @@ class _Case:
         await notifier._silent_strategy_paging_scanner.run_once(self.start + minute * MINUTE)
         return await self.people.pages()
 
-    async def beat(self, notifier: NotifySidecar, minute: float, topics: list[str]) -> None:
-        """Send a heartbeat of a strategy named ``btc`` over the notifier's bus."""
+    async def beat(
+        self, notifier: NotifySidecar, minute: float, topics: list[str], name: str = "btc"
+    ) -> None:
+        """Send a heartbeat of a strategy over the notifier's bus."""
         data = HeartbeatData(
             public_id=str(uuid7()),
             timestamp=self.start,
             session_id="strategy",
             sequence_id=1,
-            component="strategy.btc",
+            component=f"strategy.{name}",
             sequence=1,
             status=HealthStatusEnum.HEALTHY,
             lag_ms=0,
             meta={"output_topics": [*topics]},
         )
         await notifier._dispatch(
-            "system.heartbeats.strategy.btc",
+            f"system.heartbeats.strategy.{name}",
             data.model_dump_json().encode(),
             self.start + minute * MINUTE,
         )
@@ -207,6 +209,7 @@ async def test_silence_without_exposure_is_no_alarm(case: _Case, exchange: str) 
         await case.buy()
     notifier = case.notifier()
     await case.scan(notifier, 0)
+    assert await case.scan(notifier, 9) == []
     assert await case.scan(notifier, 10) == []
 
 
@@ -221,6 +224,7 @@ async def test_a_strategy_switched_off_on_purpose_reminds_once_a_day(case: _Case
     await case.buy()
     notifier = case.notifier()
     await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
     assert len(await case.scan(notifier, 5)) == 2
     assert len(await case.scan(notifier, 60 * 24 + 4)) == 2
     assert len(await case.scan(notifier, 60 * 24 + 5)) == 4
@@ -231,7 +235,7 @@ async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, ena
     """What can't be checked counts as a problem, but not for an old config.
 
     Given: A strategy with a running launch that has no recorded parameters.
-    When: Two scans run ten minutes apart.
+    When: It stays silent for ten minutes.
     Then: An enabled one is reported, only to the administrator, because the
         wallet isn't known. A disabled one isn't reported.
     """
@@ -239,6 +243,7 @@ async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, ena
     await case.strategy.launch_record(None)
     notifier = case.notifier()
     assert await case.scan(notifier, 0) == []
+    assert await case.scan(notifier, 9) == []
     pages = await case.scan(notifier, 10)
     assert [page.user_public_id for page in pages] == ([case.admin] if enabled else [])
     if enabled:
@@ -262,6 +267,7 @@ async def test_owners_only_see_their_own_wallet(case: _Case) -> None:
     await case.buy()
     notifier = case.notifier()
     await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
     pages = await case.scan(notifier, 5)
     assert {page.user_public_id for page in pages} == {case.owner, case.admin}
     assert {(page.payload or {})["live_wallet_public_id"] for page in pages} == {case.people.wallet}
@@ -278,8 +284,8 @@ async def test_one_failing_recipient_does_not_stop_the_others(case: _Case) -> No
     await case.buy()
     emit = AsyncMock(side_effect=[RuntimeError("no"), None])
     scanner = SilentStrategyPagingScanner(case.people.repo, emit)
-    await scanner.run_once(case.start)
-    await scanner.run_once(case.start + 5 * MINUTE)
+    for minute in (0, 4, 5):
+        await scanner.run_once(case.start + minute * MINUTE)
     assert {call.args[0]["user_public_id"] for call in emit.await_args_list} == {
         case.admin,
         case.owner,
@@ -306,8 +312,8 @@ async def test_nobody_to_page_is_logged(case: _Case, monkeypatch: pytest.MonkeyP
     try:
         await case.scan(case.notifier(), 0)
         notifier = case.notifier()
-        await case.scan(notifier, 0)
-        await case.scan(notifier, 5)
+        for minute in (0, 4, 5):
+            await case.scan(notifier, minute)
     finally:
         logger.remove(handler)
     assert [line.strip() for line in lines] == [
@@ -360,11 +366,13 @@ async def test_a_failed_read_is_no_alarm_for_others(
     await case.scan(notifier, 0)
     await case.beat(notifier, 9, LIVE_TOPICS)
     assert await case.scan(notifier, 10) == []
+    assert await case.scan(notifier, 11) == []
     stored = await paging.read_current_process_configs(case.people.repo)
     parameters = stored["btc"]["parameters"]
     assert isinstance(parameters, dict)
     paper = {"btc": {**stored["btc"], "parameters": {**parameters, "exchange": "paper"}}}
     monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=paper))
+    assert await case.scan(notifier, 29) == []
     assert await case.scan(notifier, 30) == []
 
 
@@ -384,6 +392,7 @@ async def test_a_broken_config_does_not_stop_the_scan(
     monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=configs))
     notifier = case.notifier()
     await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
     assert len(await case.scan(notifier, 5)) == 2
 
 
@@ -478,6 +487,7 @@ async def test_a_live_config_that_is_not_valid_is_still_watched(
     await case.scan(notifier, 0)
     if is_heard:
         await case.beat(notifier, 4, LIVE_TOPICS)
+    await case.scan(notifier, 4)
     pages = await case.scan(notifier, 5)
     assert [page.user_public_id for page in pages] == ([] if is_heard else [case.admin])
 
@@ -499,7 +509,183 @@ async def test_a_failed_read_says_nothing_about_other_processes(
     try:
         notifier = case.notifier()
         await case.scan(notifier, 0)
+        assert await case.scan(notifier, 9) == []
         assert await case.scan(notifier, 10) == []
     finally:
         logger.remove(handler)
     assert lines == []
+
+
+@dataclass(frozen=True, slots=True)
+class _Origin:
+    """What the record of an order says about its sender.
+
+    Attributes:
+        signal: Strategy name on the order's signal.
+        is_own_review: Whether an AI review of ``btc`` approved the order.
+        is_plan: Whether an execution plan sent it.
+    """
+
+    signal: str | None = None
+    is_own_review: bool = False
+    is_plan: bool = False
+
+    async def send(self, strategy: GuardCase) -> None:
+        """Store a working order with these records."""
+        links: dict[str, str] = {}
+        if self.signal is not None:
+            links["signal_public_id"] = await strategy.signal(self.signal)
+        if self.is_own_review:
+            own = strategy.ledger.scope.strategy_public_id
+            assert own is not None
+            links["ai_review_public_id"] = await strategy.review(own)
+        if self.is_plan:
+            links["plan_public_id"] = str(uuid7())
+        await strategy.command("accepted", **links)
+
+
+@pytest.mark.parametrize(
+    ("origin", "is_paged"),
+    [
+        pytest.param(_Origin(signal="fresh"), False, id="running-strategy"),
+        pytest.param(_Origin(is_plan=True), False, id="execution-plan"),
+        pytest.param(_Origin(is_own_review=True), True, id="own"),
+        pytest.param(_Origin(signal="fresh", is_own_review=True), True, id="own-with-same-name"),
+        pytest.param(_Origin(signal="gone"), True, id="deleted-strategy"),
+        pytest.param(_Origin(), True, id="unknown"),
+    ],
+)
+async def test_a_finished_run_answers_only_for_its_own_and_unknown_orders(
+    case: _Case, origin: _Origin, is_paged: bool
+) -> None:
+    """A healthy strategy's order isn't blamed on a disabled one beside it.
+
+    Given: A disabled strategy that was never heard, and a running one that
+        sends heartbeats, on the same wallet and market.
+    When: The notifier scans while one order is open.
+    Then: The disabled one is reported for an order that is its own or of
+        unknown origin, and not for that of the running one or of a plan.
+    """
+    await case.strategy.store(enabled=False)
+    await case.strategy.store(name="fresh", params={})
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await origin.send(case.strategy)
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.beat(notifier, 9, LIVE_TOPICS, "fresh")
+    await case.scan(notifier, 9)
+    pages = await case.scan(notifier, 10)
+    assert {page.user_public_id for page in pages} == (
+        {case.owner, case.admin} if is_paged else set()
+    )
+    assert all(page.body.startswith("btc has sent no heartbeat for 10 minutes") for page in pages)
+
+
+async def test_a_silent_strategy_is_reported_once_for_its_order(case: _Case) -> None:
+    """Exactly the strategy that sent the order is reported.
+
+    Given: A strategy without AI reviews that has an order and went silent, and
+        a disabled reviewed one on the same wallet and market.
+    When: The notifier scans.
+    Then: Both recipients get one page, about the strategy with the order.
+    """
+    await case.strategy.store(enabled=False)
+    await case.strategy.store(name="fresh", params={})
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await _Origin(signal="fresh").send(case.strategy)
+    notifier = case.notifier()
+    for minute in (0, 4, 5):
+        pages = await case.scan(notifier, minute)
+    assert {page.user_public_id for page in pages} == {case.owner, case.admin}
+    assert [page.body.split()[0] for page in pages] == ["fresh", "fresh"]
+
+
+async def test_an_order_of_a_reviewed_strategy_is_not_blamed_on_a_named_one(case: _Case) -> None:
+    """The AI review tells the sender as well as the signal does.
+
+    Given: A running reviewed strategy with an order, and a disabled one without
+        reviews on the same wallet and market.
+    When: The notifier scans.
+    Then: Nobody is paged.
+    """
+    await case.strategy.store()
+    await case.strategy.store(name="old", enabled=False, params={})
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await _Origin(is_own_review=True).send(case.strategy)
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.beat(notifier, 9, LIVE_TOPICS)
+    await case.scan(notifier, 9)
+    assert await case.scan(notifier, 10) == []
+
+
+@pytest.mark.parametrize("fault", ["moved", "launch-without-record", "invalid-config"])
+async def test_an_order_that_its_sender_does_not_cover_still_counts(
+    case: _Case, fault: str
+) -> None:
+    """No order drops out because its sender can't answer for it.
+
+    Given: A disabled strategy, and an order of another one that was moved to
+        another market or can't be checked itself.
+    When: The notifier scans.
+    Then: The disabled strategy is reported.
+    """
+    await case.strategy.store(enabled=False)
+    markets = ["ETH-EUR"] if fault == "moved" else ["BTC-EUR"]
+    changes: dict[str, object] = {"params": {}, "outputs": markets}
+    if fault == "invalid-config":
+        changes["inputs"] = 7
+    await case.strategy.store(enabled=fault != "invalid-config", name="fresh", **changes)
+    if fault == "launch-without-record":
+        await case.strategy.launch_record(None, name="fresh")
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await _Origin(signal="fresh").send(case.strategy)
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.beat(notifier, 9, [f"signals.kraken.{market}.live" for market in markets], "fresh")
+    await case.scan(notifier, 9)
+    pages = await case.scan(notifier, 10)
+    assert [page.body.split()[0] for page in pages] == ["btc", "btc"]
+
+
+@pytest.mark.parametrize("is_heard", [True, False], ids=["healthy", "crash-loop"])
+async def test_a_start_is_no_silence_but_a_crash_loop_is(case: _Case, is_heard: bool) -> None:
+    """A new strategy gets one scan until it is heard, however often it starts.
+
+    Given: A notifier that has listened for ten minutes.
+    When: A strategy is switched on and has an order before its first
+        heartbeat. Then it is heard, or it crashes and starts again.
+    Then: The first scan pages nobody. The second one pages only about the
+        strategy that wasn't heard.
+    """
+    await case.strategy.ledger.instrument("BTC-EUR")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.scan(notifier, 10)
+    await case.strategy.store()
+    await case.strategy.launch()
+    await case.strategy.command("accepted")
+    assert await case.scan(notifier, 11) == []
+    if is_heard:
+        await case.beat(notifier, 11.05, LIVE_TOPICS)
+    await case.strategy.launch()
+    assert len(await case.scan(notifier, 12)) == (0 if is_heard else 2)
+
+
+async def test_a_quiet_scan_clears_the_suspicion(case: _Case) -> None:
+    """Two suspicions only count when no healthy scan lies between them.
+
+    Given: A strategy with an order that was found silent once and then heard.
+    When: It is silent again.
+    Then: The first scan that notices pages nobody, the next one does.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
+    await case.beat(notifier, 4.5, LIVE_TOPICS)
+    assert await case.scan(notifier, 5) == []
+    assert await case.scan(notifier, 9) == []
+    assert len(await case.scan(notifier, 10)) == 2
