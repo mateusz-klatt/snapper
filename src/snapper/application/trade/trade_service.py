@@ -393,6 +393,7 @@ class TradeService:
         event_id = event["id"]
 
         if event_id <= shard.last_venue_event_id:
+            self._reconcile_stale_event(shard, event)
             return
 
         if event_type == "order_accepted":
@@ -461,6 +462,7 @@ class TradeService:
                     )
                 ]
             if any(key in seen for key in keys):
+                seen.update(keys)
                 continue
             seen.update(keys)
             result.append(event)
@@ -489,8 +491,12 @@ class TradeService:
         require_agreeing_cash_fill_times(events)
         self._require_consistent_fill_fingerprints(events)
         temp = ShardState(cash=self._initial_cash, peak_equity=self._initial_cash)
-        for event in self.dedup_fill_events(events):
-            self._apply_event_to_shard(temp, event)
+        kept_ids = {id(event) for event in self.dedup_fill_events(events)}
+        for event in events:
+            if id(event) in kept_ids:
+                self._apply_event_to_shard(temp, event)
+            else:
+                self._record_seen_fill(temp, event)
         return {
             "position_qty": temp.position.position_qty,
             "entry_price": temp.position.entry_price,
@@ -579,7 +585,7 @@ class TradeService:
             True when the shard held a superseded remainder that is now flat.
         """
         shard = self._get_or_create_shard(event["shard_key"])
-        if event["id"] <= shard.last_venue_event_id or self._is_duplicate_fill(shard, event):
+        if self._is_duplicate_fill(shard, event) or event["id"] <= shard.last_venue_event_id:
             return False
         return self._close_superseded_spot_dust(shard, event)
 
@@ -775,10 +781,16 @@ class TradeService:
             staged = self._stage_sided_fill(shard, event, multiplier, notional)
         return new_turnover, staged
 
+    def _reconcile_stale_event(self, shard: ShardState, event: VenueEventRow) -> None:
+        """Validate duplicate economics and preserve new aliases on below-watermark fills."""
+        if event["event_type"] == "fill_observed" and self._is_duplicate_fill(shard, event):
+            self._record_seen_fill(shard, event)
+
     def _apply_fill(self, shard: ShardState, event: VenueEventRow) -> None:
         """Apply a fill to position and cash projection."""
         prepared = self._prepare_fill(shard, event)
         if prepared is None:
+            self._record_seen_fill(shard, event)
             return
         new_turnover, staged = prepared
         event_time = event.get("venue_timestamp") or event["received_at"]

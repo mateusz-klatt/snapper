@@ -345,6 +345,8 @@ def test_trade_service_refuses_conflicting_duplicate_fill_without_mutation(
 
     with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias"):
         svc.apply_venue_event(conflicting_above)
+    with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias"):
+        svc.apply_venue_event(conflicting_below)
 
     after = svc.snapshot_for_checkpoint(_LIVE_SHARD)
     assert after["position_qty"] == before["position_qty"]
@@ -396,6 +398,14 @@ def test_trade_service_refuses_unusable_duplicate_scalars_and_protects_spot_dust
     )
     with pytest.raises(ConflictingFillError):
         svc.close_superseded_spot_dust(conflicting_margin)
+    with pytest.raises(ConflictingFillError):
+        svc.close_superseded_spot_dust({**conflicting_margin, "id": 1})
+    assert (
+        svc.close_superseded_spot_dust(
+            _make_venue_fill(1, exec_id="unseen-below", trade_id=None, spot_financing="margin")
+        )
+        is False
+    )
     assert svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(SPOT_POOL_DUST_QUANTITY)
 
 
@@ -569,3 +579,78 @@ async def test_checkpoint_verification_hydrates_shard_and_engine_fingerprints(
                 last_price=250.0,
             )
         )
+
+
+def test_trade_service_below_watermark_reconciles_stale_events_and_bridges_alias() -> None:
+    """Handle non-fill, unseen stale fill, and bridge duplicate below the watermark.
+
+    Given: a shard at watermark 10 that booked exec_id='A' without trade_id,
+    When: stale non-fill, unseen stale fill, and stale bridge fill ('A' + 'B') arrive,
+    Then: state and watermark stay intact while 'B' is learned for later dedup and conflict checks.
+    """
+    svc = TradeService()
+    svc.apply_venue_event(_make_venue_fill(10, exec_id="A", trade_id=None))
+
+    stale_non_fill: VenueEventRow = {**_make_venue_fill(8), "event_type": "order_terminal"}
+    svc.apply_venue_event(stale_non_fill)
+
+    stale_unseen = _make_venue_fill(7, exec_id="UNSEEN", trade_id=None, fill_size=0.9)
+    assert svc.can_apply_venue_event(stale_unseen) is False
+    svc.apply_venue_event(stale_unseen)
+    assert svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(0.5)
+    assert svc.last_venue_event_id(_LIVE_SHARD) == 10
+
+    stale_bridge = _make_venue_fill(9, exec_id="A", trade_id="B")
+    assert svc.can_apply_venue_event(stale_bridge) is True
+    svc.apply_venue_event(stale_bridge)
+    assert svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(0.5)
+    assert svc.last_venue_event_id(_LIVE_SHARD) == 10
+
+    follow_b_same = _make_venue_fill(11, exec_id=None, trade_id="B")
+    svc.apply_venue_event(follow_b_same)
+    assert svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(0.5)
+
+    follow_b_conflict = _make_venue_fill(12, exec_id=None, trade_id="B", fill_price=55_000.0)
+    assert svc.can_apply_venue_event(follow_b_conflict) is False
+    with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias B"):
+        svc.apply_venue_event(follow_b_conflict)
+
+
+def test_trade_service_chained_alias_bridge_in_live_and_replay_projection() -> None:
+    """Preserve newly learned aliases across identical bridge duplicates in live and replay paths.
+
+    Given: fill observations (1) exec_id='A', (2) exec_id='A' + trade_id='B', (3) trade_id='B',
+    When: applied incrementally or replayed via dedup_fill_events and project_fill_state_from_events,
+    Then: the third observation never double-books and conflicting 'B' observations are refused.
+    """
+    e1 = _make_venue_fill(1, exec_id="A", trade_id=None)
+    e2_bridge = _make_venue_fill(2, exec_id="A", trade_id="B")
+    e3_only_b = _make_venue_fill(3, exec_id=None, trade_id="B")
+    e4_conflict_b = _make_venue_fill(4, exec_id=None, trade_id="B", fill_size=0.9)
+
+    deduped = TradeService.dedup_fill_events([e1, e2_bridge, e3_only_b])
+    assert [row["id"] for row in deduped] == [1]
+
+    live_svc = TradeService()
+    live_svc.apply_venue_event(e1)
+    live_svc.apply_venue_event(e2_bridge)
+    live_svc.apply_venue_event(e3_only_b)
+    assert live_svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(0.5)
+    with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias B"):
+        live_svc.apply_venue_event(e4_conflict_b)
+
+    replay_svc = TradeService()
+    projection = replay_svc.project_fill_state_from_events([e1, e2_bridge, e3_only_b])
+    assert projection["position_qty"] == pytest.approx(0.5)
+    assert "A" in projection["seen_exec_ids"]
+    assert "B" in projection["seen_exec_ids"]
+    assert "B" in projection.get("seen_exec_fingerprints", {})
+
+    with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias B"):
+        replay_svc.project_fill_state_from_events([e1, e2_bridge, e4_conflict_b])
+
+    replay_svc.overlay_fill_state(_LIVE_SHARD, projection)
+    replay_svc.apply_venue_event(_make_venue_fill(5, exec_id=None, trade_id="B"))
+    assert replay_svc.get_position(_LIVE_SHARD).position_qty == pytest.approx(0.5)
+    with pytest.raises(ConflictingFillError, match="conflicting duplicate fill alias B"):
+        replay_svc.apply_venue_event(_make_venue_fill(6, exec_id=None, trade_id="B", fee=9.99))
