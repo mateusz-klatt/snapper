@@ -3302,8 +3302,8 @@ Default clients remain
 read-only (`snapper.read`, `offline_access`), and `MCP_CHATGPT_READ_ONLY`
 defaults to `true`. With `MCP_CHATGPT_READ_ONLY=false`, an operator can
 explicitly provision or widen a client (such as the owner's ChatGPT connector)
-with opt-in scopes from the full 7-scope catalog (`snapper.account.read`,
-`snapper.propose`, `snapper.trade`, `snapper.review.write`,
+with opt-in scopes from the full 8-scope catalog (`snapper.account.read`,
+`snapper.propose`, `snapper.trade`, `snapper.futures`, `snapper.review.write`,
 `snapper.research.write`). Flipping `MCP_CHATGPT_READ_ONLY` back to `true`
 immediately refuses write-scoped requests, grants, and tokens. Existing
 delegate PATs still use their normal
@@ -3323,9 +3323,9 @@ and `/api/mcp/.well-known/openid-configuration`. Setting
   document: the exact resource, its authorization server, and
   `scopes_supported`. While `MCP_CHATGPT_READ_ONLY=true` (default), discovery
   lists only `snapper.read` and `offline_access`. With
-  `MCP_CHATGPT_READ_ONLY=false`, discovery lists all 7 supported scopes
+  `MCP_CHATGPT_READ_ONLY=false`, discovery lists all 8 supported scopes
   (`snapper.read`, `snapper.account.read`, `snapper.propose`, `snapper.trade`,
-  `snapper.review.write`, `snapper.research.write`, `offline_access`).
+  `snapper.futures`, `snapper.review.write`, `snapper.research.write`, `offline_access`).
   `/authorize` narrows valid in-ceiling requested scopes to the client's
   registered `allowed_scopes` (RFC 6749 §3.3), so existing read-only clients
   keep only their registered grant while token exchange, refresh and
