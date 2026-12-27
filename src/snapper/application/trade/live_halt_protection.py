@@ -17,6 +17,8 @@ from sqlalchemy import and_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
+from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -25,9 +27,11 @@ from snapper.data.live_halt_store import revoked_kept_order_decisions
 from snapper.data.live_halt_store import working_live_orders
 from snapper.data.models import Control
 from snapper.data.models import Instrument
+from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Position
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import is_open_ended_version
 from snapper.data.models import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 0.25
@@ -168,9 +172,10 @@ async def read_halt_protection(
         partial(_venue_cancels, episode_id=episode_id),
         timeout_seconds=detail_timeout_seconds,
     )
+    commands_reader = _command_cancels if active else _released_command_cancels
     commands_coro = _detail(
         session,
-        partial(_command_cancels, episode_id=episode_id, latched_at=latched_at),
+        partial(commands_reader, episode_id=episode_id, latched_at=latched_at),
         timeout_seconds=detail_timeout_seconds,
     )
     if active:
@@ -371,8 +376,74 @@ async def read_revoked_kept_halt_orders(
     return tuple(rows)
 
 
-async def _command_cancels(
+async def _episode_released_at(session: AsyncSession, episode_id: str) -> datetime | None:
+    """Return the close time of a released latched row, or None when open or missing."""
+    known_to = await session.scalar(
+        select(LiveHaltLatch.known_to)
+        .where(
+            LiveHaltLatch.scope == LIVE_HALT_SCOPE,
+            LiveHaltLatch.state == LIVE_HALT_STATE_LATCHED,
+            LiveHaltLatch.episode_id == episode_id,
+        )
+        .order_by(LiveHaltLatch.id.desc())
+        .limit(1)
+    )
+    if known_to is None or is_open_ended_version(known_to):
+        return None
+    return known_to
+
+
+async def _released_command_cancels(
     session: AsyncSession, episode_id: str, latched_at: datetime
+) -> _CancelEvidence:
+    """Bound command and position evidence of a released episode to its close time."""
+    released_at = await _episode_released_at(session, episode_id)
+    return await _command_cancels(session, episode_id, latched_at, released_at=released_at)
+
+
+async def _overlapping_working_orders(
+    session: AsyncSession,
+    working: list[TradeCommand],
+    released_at: datetime,
+    *,
+    tracked_ids: set[str],
+) -> list[TradeCommand]:
+    """Keep working orders tracked by the episode or recorded before release."""
+    earlier = set(
+        await session.scalars(
+            select(TradeCommand.public_id)
+            .where(
+                TradeCommand.public_id.in_([order.public_id for order in working]),
+                TradeCommand.timestamp <= released_at,
+            )
+            .distinct()
+        )
+    )
+    return [
+        order for order in working if order.public_id in tracked_ids or order.public_id in earlier
+    ]
+
+
+async def _exposed_position_wallets(
+    session: AsyncSession, latched_at: datetime, released_at: datetime | None
+) -> set[str]:
+    """Return wallets holding a non-flat live position overlapping the episode window."""
+    filters = [
+        Position.mode == "live",
+        Position.quantity != 0,
+        Position.known_to > latched_at,
+    ]
+    if released_at is not None:
+        filters.append(Position.timestamp <= released_at)
+    return set(await session.scalars(select(Position.wallet_public_id).where(*filters).distinct()))
+
+
+async def _command_cancels(
+    session: AsyncSession,
+    episode_id: str,
+    latched_at: datetime,
+    *,
+    released_at: datetime | None = None,
 ) -> _CancelEvidence:
     """Check target outcomes even when an earlier cancel attempt failed."""
     cancels = await latch_cancel_commands(session, episode_id)
@@ -383,15 +454,13 @@ async def _command_cancels(
         )
     )
     by_id = {target.public_id: target for target in targets}
-    working = await working_live_orders(session, episode_id)
+    working = list(await working_live_orders(session, episode_id))
     decisions = await latest_order_decisions(session, episode_id) if working else {}
-    wallets = set(
-        await session.scalars(
-            select(Position.wallet_public_id)
-            .where(Position.mode == "live", Position.quantity != 0, Position.known_to > latched_at)
-            .distinct()
+    if released_at is not None and working:
+        working = await _overlapping_working_orders(
+            session, working, released_at, tracked_ids=set(by_id) | set(decisions)
         )
-    )
+    wallets = await _exposed_position_wallets(session, latched_at, released_at)
     wallets.update(
         order.wallet_public_id for order in (*working, *by_id.values()) if order.wallet_public_id
     )
