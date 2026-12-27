@@ -192,3 +192,68 @@ async def test_reconcile_does_not_count_an_outage(
             await launcher._reconcile_one(config)
     assert launcher.is_parked(NAME) is False
     assert NAME not in launcher._reconcile_start_failures
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (RuntimeError("   "), "RuntimeError"),
+        (RuntimeError("explicit failure"), "explicit failure"),
+    ],
+)
+async def test_task_exception_without_text_uses_exception_type(
+    monkeypatch: pytest.MonkeyPatch, error: Exception, expected: str
+) -> None:
+    """Task failures with empty or blank text log and store their exception type.
+
+    Given: A finished process task whose exception may have no text.
+    When: The launcher handles task completion.
+    Then: Both the error log and finalized run error carry the message or exception type name.
+    """
+    launcher = _launcher(monkeypatch)
+    finalize = AsyncMock()
+    monkeypatch.setattr(launcher, "_finalize_lineage_run", finalize)
+    monkeypatch.setattr(launcher, "_maybe_schedule_restart", AsyncMock())
+    log = MagicMock()
+    monkeypatch.setattr(launcher_module, "logger", log)
+    task = await _dead_task(error)
+
+    await launcher._handle_task_completion(NAME, task, run_public_id="run-1", launch_generation=0)
+
+    log.error.assert_called_once_with(
+        "Process '{}' failed with exception: {}; autostart unchanged",
+        NAME,
+        expected,
+    )
+    assert finalize.await_args is not None
+    finalization = finalize.await_args.args[0]
+    assert finalization.status is ProcessRunStatusEnum.FAILED
+    assert finalization.error == expected
+
+
+async def test_outbox_outage_task_keeps_restart_budget_and_records_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A coordinator ending with DatabaseUnavailableError restarts outside the crash budget.
+
+    Given: A supervised task exiting with DatabaseUnavailableError from a TimeoutError.
+    When: The launcher handles task completion.
+    Then: The run stores the named error and only the database restart counter increments.
+    """
+    launcher = _launcher(monkeypatch)
+    launcher._launch_generation[NAME] = 1
+    finalize = AsyncMock()
+    monkeypatch.setattr(launcher, "_finalize_lineage_run", finalize)
+    monkeypatch.setattr(launcher, "_delayed_restart", AsyncMock())
+    outage = DatabaseUnavailableError("database unavailable: TimeoutError")
+    outage.__cause__ = TimeoutError()
+    task = await _dead_task(outage)
+
+    await launcher._handle_task_completion(NAME, task, run_public_id="run-2", launch_generation=1)
+    await launcher._restart_tasks.pop(NAME)
+
+    assert finalize.await_args is not None
+    assert finalize.await_args.args[0].error == "database unavailable: TimeoutError"
+    assert launcher._database_restart_attempts[NAME] == 1
+    assert launcher._restart_attempts.get(NAME, 0) == 0
