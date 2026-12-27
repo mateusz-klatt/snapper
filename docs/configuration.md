@@ -125,6 +125,7 @@ factory and only affect PostgreSQL engines.
 | -------- | ------- | ----------- |
 | `DB_POOL_SIZE` | SQLAlchemy default | Per-process pool size. |
 | `DB_MAX_OVERFLOW` | SQLAlchemy default | Per-process overflow connections. |
+| `DB_CONNECT_TIMEOUT_S` | asyncpg default | Optional PostgreSQL connection-establishment timeout in seconds (does not cancel running queries or commits). |
 
 Set them on the dedicated feed container when publisher subprocesses
 would otherwise multiply the default pool toward PostgreSQL
@@ -304,13 +305,13 @@ of missing keys rather than producing cryptic APNs errors at
 first-send time. They are seeded under category `apns` via the
 proprietary seed profile (`proprietary/data/seed/{dev,prod}.toml`).
 
-Optional Android delivery uses `SNAPPER_ANDROID_PUSH_CONFIG_FILE`, an explicit
-runtime JSON file separate from the APNs settings. Empty means Android is disabled
-for that process; it does not retire a shared configuration. Set `apns_enabled:false`
-in the runtime file for FCM-only startup without APNs credentials. Credential-file
-paths resolve relative to the runtime JSON, and metadata exposes only public
-Firebase options. The shared push-beta gate still applies.
+Android delivery reads one encrypted JSON setting, `android_push_credentials`
+in category `fcm`. The API and notification service read the same active row
+on startup. The general settings API and process cache exclude the sender key.
+An absent setting leaves APNs enabled and Android delivery off. Use an explicit
+`apns_enabled: false` for FCM-only startup. The shared push-beta gate still applies.
 
+Use `snapper android-push-apply` for changes after the initial seed.
 Use `snapper android-push-state` to read the opaque configuration revision before
 activation or explicit global disable. Runtime `expected_configuration_revision`
 compares that durable active/disabled head; initial null cannot become valid again
@@ -1308,6 +1309,8 @@ ZMQ_BROKER_XPUB=tcp://127.0.0.1:7501
 # PostgreSQL pool clamps for multi-process feed deployments
 # DB_POOL_SIZE=2
 # DB_MAX_OVERFLOW=3
+# Optional PostgreSQL connection-establishment timeout (seconds)
+# DB_CONNECT_TIMEOUT_S=10
 
 # Coordinator sharding (multi-instance trade-zmq / multi-worker uvicorn)
 SNAPPER_COORDINATOR_INSTANCE_ID=0

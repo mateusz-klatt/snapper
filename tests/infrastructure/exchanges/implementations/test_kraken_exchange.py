@@ -9971,24 +9971,34 @@ class TestFindOrderByClientIdNativeFallback:
         user_mock.get_closed_orders.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_paged_closed_answer_cannot_prove_absence(
-        self, kraken_client: KrakenExchangeClient
+    @pytest.mark.parametrize(
+        ("count", "has_closed_order"),
+        [
+            pytest.param(False, False, id="boolean-false"),
+            pytest.param(True, True, id="boolean-true"),
+            pytest.param(-1, False, id="negative"),
+            pytest.param(0, True, id="underreported"),
+            pytest.param(2, True, id="paged"),
+            pytest.param(0.0, False, id="float"),
+            pytest.param("0", False, id="string"),
+        ],
+    )
+    async def test_invalid_closed_count_cannot_prove_absence(
+        self, kraken_client: KrakenExchangeClient, count: object, has_closed_order: bool
     ) -> None:
-        """A closed-orders page smaller than count refuses to claim absence.
+        """A closed answer needs an integer count equal to its row count.
 
-        Given: A closed answer whose count exceeds the returned rows
-            (the venue paged or ignored the cl_ord_id filter) and no
-            entry matching the client id,
+        Given: A closed answer with a non-integer or inconsistent count and no
+            matching client id,
         When: find_order_by_client_id is called,
-        Then: RuntimeError propagates — a non-exhaustive answer may hide
-            the order, so it must never read as venue-confirmed absence.
+        Then: RuntimeError propagates because the answer cannot prove absence.
         """
         user_mock = MagicMock()
         user_mock.get_open_orders.return_value = {"open": {}}
-        user_mock.get_closed_orders.return_value = {
-            "closed": {"TX-B": self._native_order("other-cid", status="closed")},
-            "count": 2,
-        }
+        orders = (
+            {"TX-B": self._native_order("other-cid", status="closed")} if has_closed_order else {}
+        )
+        user_mock.get_closed_orders.return_value = {"closed": orders, "count": count}
         mapper_patch, user_patch = self._patched(kraken_client, user_mock)
         with mapper_patch, user_patch, pytest.raises(RuntimeError, match="provably exhaustive"):
             await kraken_client.find_order_by_client_id("cid-n11", "BTC-EUR")

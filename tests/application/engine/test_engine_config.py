@@ -1834,6 +1834,7 @@ async def test_outbox_publish_sends_to_zmq() -> None:
     Then: msg_publisher.send is called with OrderRequestData.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -1875,6 +1876,7 @@ async def test_recovery_certification_contradiction_emits_no_order(command_type:
     Then: publication raises loudly before the ZMQ publisher is called.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -1929,6 +1931,7 @@ async def test_uncertified_recovery_still_publishes_cancel() -> None:
     Then: The cancel is published with its exchange order id intact.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2005,6 +2008,7 @@ async def test_outbox_publish_submit_registers_order_shard_key() -> None:
         ownership filter.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2043,6 +2047,7 @@ async def test_outbox_publish_replace_does_not_register_order_shard_key() -> Non
     Then: ``_order_shard_keys`` is not populated for that client order id.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2083,6 +2088,7 @@ async def test_outbox_publish_cancel_sends_order_cancel_data() -> None:
         the venue adapter.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2131,6 +2137,7 @@ async def test_outbox_publish_cancel_rehydrates_missing_exchange_order_id(id_sou
     Then: the resulting ``OrderCancelData`` carries the hydrated venue id.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2198,6 +2205,7 @@ async def test_outbox_publish_cancel_repo_returns_none_holds_created() -> None:
     Then: it raises the dedicated hold exception and sends no frame.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -2245,6 +2253,7 @@ async def test_outbox_publish_propagates_leverage_and_reduce_only() -> None:
         observes the request-time margin metadata instead of defaults.
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()
@@ -3695,6 +3704,7 @@ async def test_outbox_publish_forwards_true_age_via_signaled_at() -> None:
         stamped (each publish IS a new bus frame).
     """
     coord = TraderCoordinator.__new__(TraderCoordinator)
+    coord._tracker = SequenceTracker()
     coord.order_resolution = None
     coord._unbooked_fills = {}
     coord.msg_publisher = AsyncMock()

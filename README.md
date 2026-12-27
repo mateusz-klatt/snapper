@@ -766,8 +766,8 @@ behind the `delegate` profile and is not part of the default stack.
   evaluates the alert rules,
   records `alert_events`, republishes `alerts.{user}.{type}` for the
   WebSocket bridge, and fans deliveries out to APNs using the
-  `apns_*` settings, plus optional backend-owned FCM FID delivery configured through
-  `SNAPPER_ANDROID_PUSH_CONFIG_FILE`. FCM-only startup can disable APNs without
+  `apns_*` settings, plus optional FCM FID delivery from the encrypted
+  `android_push_credentials` database setting. FCM-only startup can disable APNs without
   requiring APNs credentials. Without this container the ENTIRE alert chain is
   dark — no alert rows, no UI alerts, no push. The process supervises its
   receive and retry workers, awaits their cleanup on shutdown, and propagates

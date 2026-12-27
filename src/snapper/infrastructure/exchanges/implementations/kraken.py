@@ -2643,15 +2643,14 @@ class KrakenExchangeClient(ExchangeClientBase):
             None.
 
         Raises:
-            RuntimeError: If the closed-order response may be paged or count-less.
+            RuntimeError: If the closed-order count is invalid or disagrees with the rows.
         """
         count = response.get("count")
-        if not isinstance(count, int) or count > len(orders):
+        if type(count) is not int or count != len(orders):
             raise RuntimeError(
                 f"Kraken closed-orders answer for {client_order_id} is not "
                 f"provably exhaustive (count={count!r}, rows={len(orders)}): "
-                f"a paged or count-less answer that may hide the order "
-                f"cannot prove absence"
+                "expected an integer count equal to the number of returned orders"
             )
 
     async def _fetch_orders_from_exchange(

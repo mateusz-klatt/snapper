@@ -13,6 +13,7 @@ are mocked or swapped in per test.
 import asyncio
 import errno
 import inspect
+import json
 import socket
 from collections.abc import AsyncGenerator
 from collections.abc import Awaitable
@@ -39,6 +40,7 @@ from snapper.application.notify import live_halt_paging
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
 from snapper.application.notify.fcm_delivery import FcmDeliveryService
+from snapper.application.notify.live_halt_paging import build_live_halt_alert_row
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -63,7 +65,12 @@ from snapper.application.notify.sidecar import describe_sidecar_task
 from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt_protection import HaltKeptOrder
+from snapper.application.trade.live_halt_protection import HaltOpenPosition
+from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.core.json_types import JsonObject
+from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
 from snapper.data.models import AlertEvent
@@ -463,6 +470,78 @@ class TestBuildApnsPayload:
         payload = _build_apns_payload(self._row(alert_type="order_rejected", priority="high"))
         assert payload["alert_type"] == "order_rejected"
         assert payload["priority"] == "high"
+
+    @pytest.mark.parametrize("language", ["en", "pl", "my", "ja"])
+    def test_large_halt_page_fits_the_apns_limit(self, language: str) -> None:
+        """A halt page with many orders is still small enough for APNs.
+
+        Given: A protection update with thirty cancelled orders, positions and
+            kept orders.
+        When: Its APNs payload is built.
+        Then: It fits in 4096 bytes without the lists and still names the halt.
+        """
+        reference = "0" * 36
+        protection = HaltProtection(
+            "unknown",
+            tuple(
+                HaltProtectiveCancel(
+                    reference, "kraken", "BTC-EUR", reference, reference, "stop-loss", False
+                )
+                for _ in range(30)
+            ),
+            tuple(HaltOpenPosition(reference, "BTC-EUR", "long", 1.5) for _ in range(30)),
+        )
+        kept = HaltKeptOrder(
+            reference, "kraken", "BTC-EUR", reference, reference, "limit", "sell", 1.5, True, "r"
+        )
+        episode = LatchedEpisode("episode-1", "manual", "user", "u-1", _ts(), True)
+        row = build_live_halt_alert_row(episode, "u-1", None, protection, kept_orders=(kept,) * 30)
+        payload = _build_apns_payload(
+            self._row(title=row["title"], body=row["body"], payload=row["payload"]),
+            user_language=language,
+        )
+        assert len(json.dumps(payload, ensure_ascii=False).encode()) <= 4096
+        assert payload["episode_id"] == "episode-1"
+        assert not {"cancelled_protective_orders", "kept_orders", "open_positions"} & set(payload)
+
+    @pytest.mark.parametrize(
+        ("size", "keeps_context"), [(3900, True), (4096, False)], ids=["fits", "too large"]
+    )
+    def test_oversized_context_is_dropped_but_the_tap_target_stays(
+        self, size: int, keeps_context: bool
+    ) -> None:
+        """An unexpected large field never costs the user the push.
+
+        Given: An alert whose custom context fits or exceeds the APNs limit.
+        When: Its APNs payload is built.
+        Then: The text and the tap target stay, and only a context that is too
+            large is dropped.
+        """
+        payload = _build_apns_payload(
+            self._row(payload={"deep_link_path": "/orders/1", "detail": "x" * size})
+        )
+        assert ("detail" in payload) is keeps_context
+        assert payload["deep_link_path"] == "/orders/1"
+        assert payload["aps"] == {"alert": {"title": "Filled", "body": "body"}}
+
+    def test_oversized_localized_text_falls_back_to_the_stored_text(self) -> None:
+        """A translated body with a huge argument is replaced by the stored one.
+
+        Given: A localized alert whose diagnostic argument alone exceeds the limit.
+        When: Its APNs payload is built for a Polish user.
+        Then: The push shows the stored title and body.
+        """
+        payload = _build_apns_payload(
+            self._row(
+                payload={
+                    "title_loc_key": "alerts.title.order_rejected",
+                    "body_loc_key": "alerts.body.order_rejected",
+                    "body_loc_args": ["BTC-EUR", "buy", "1", "x" * 5000],
+                }
+            ),
+            user_language="pl",
+        )
+        assert payload["aps"] == {"alert": {"title": "Filled", "body": "body"}}
 
     def test_user_language_none_keeps_english_title_body(self) -> None:
         """No-preference path emits stored EN title/body.
@@ -1619,6 +1698,59 @@ class TestRetryLoopLifecycle:
         await asyncio.sleep(0.02)
         await sidecar.stop()
         await asyncio.wait_for(task, timeout=2.0)
+
+    @pytest.mark.asyncio
+    async def test_transient_database_outage_retries_on_next_tick(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep the retry loop alive across a transient PostgreSQL restart.
+
+        Given: The first ``list_deliveries_ready_for_retry`` poll fails with
+            ``ConnectionRefusedError`` and the second succeeds.
+        When: ``_process_retry_queue_loop`` runs across two ticks.
+        Then: The loop survives the outage, polls again, and stops cleanly once
+            the stop event is set.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr("snapper.application.notify.sidecar._RETRY_LOOP_INTERVAL_S", 0.01)
+        recovered = asyncio.Event()
+        calls = 0
+
+        async def _flaky_list(_now: datetime) -> list[AlertDeliveryRow]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionRefusedError("postgres restarting")
+            recovered.set()
+            return []
+
+        monkeypatch.setattr(repo, "list_deliveries_ready_for_retry", _flaky_list)
+        task = asyncio.create_task(sidecar._process_retry_queue_loop())
+        await asyncio.wait_for(recovered.wait(), timeout=2.0)
+        await sidecar.stop()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert calls >= 2
+
+    @pytest.mark.asyncio
+    async def test_non_outage_error_still_propagates_from_retry_loop(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Do not swallow non-outage programming errors inside the retry loop.
+
+        Given: ``list_deliveries_ready_for_retry`` raises a non-outage
+            ``RuntimeError``.
+        When: ``_process_retry_queue_loop`` runs one tick.
+        Then: The error propagates instead of being deferred as a database outage.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr("snapper.application.notify.sidecar._RETRY_LOOP_INTERVAL_S", 0.01)
+        monkeypatch.setattr(
+            repo,
+            "list_deliveries_ready_for_retry",
+            AsyncMock(side_effect=RuntimeError("unexpected defect")),
+        )
+        with pytest.raises(RuntimeError, match="unexpected defect"):
+            await asyncio.wait_for(sidecar._process_retry_queue_loop(), timeout=2.0)
 
 
 class TestPersistOutageRetry:

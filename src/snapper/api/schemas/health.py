@@ -114,6 +114,21 @@ class GapDetectionStats(StrictBody):
     )
 
 
+class LivenessData(StrictDataSchema[Literal["liveness"]]):
+    """Domain data for the dependency-free HTTP liveness endpoint.
+
+    Attributes:
+        type: Payload item type discriminator.
+        status: Always ``"alive"`` while the HTTP event loop serves requests.
+    """
+
+    type: Literal["liveness"] = "liveness"
+    status: Literal["alive"] = Field(
+        default="alive",
+        description="Process HTTP liveness status",
+    )
+
+
 class HealthCheckData(StrictDataSchema[Literal["health_check"]]):
     """Domain data for the main health check endpoint.
 
@@ -135,6 +150,12 @@ class HealthCheckData(StrictDataSchema[Literal["health_check"]]):
     connections: ConnectionStats = Field(description=_CONN_STATS_DESC)
     topics: HealthTopics = Field(description="Topics availability")
     gap_detection: GapDetectionStats = Field(description="Gap detection statistics")
+
+
+class LivenessResponse(PayloadResponse[Literal["liveness_response"], LivenessData]):
+    """Envelope-wrapped response for ``GET /api/livez``."""
+
+    type: Literal["liveness_response"] = "liveness_response"
 
 
 class HealthCheckResponse(PayloadResponse[Literal["health_check_response"], HealthCheckData]):
@@ -423,6 +444,8 @@ __all__ = [
     "HealthCheckData",
     "HealthCheckResponse",
     "HealthTopics",
+    "LivenessData",
+    "LivenessResponse",
     "RestRateData",
     "RestRateExchangeStats",
     "RestRateResponse",

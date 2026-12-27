@@ -284,7 +284,10 @@ class TestLifespan:
                     stop=AsyncMock(),
                 ),
             ),
-            patch("snapper.server.app.get_repository"),
+            patch(
+                "snapper.server.app.get_repository",
+                return_value=MagicMock(get_active_setting_value=AsyncMock(return_value=None)),
+            ),
             patch.multiple(
                 "snapper.server.app",
                 _start_system_metrics_snapshotter=AsyncMock(),
@@ -566,7 +569,10 @@ class TestLifespan:
                     stop=AsyncMock(),
                 ),
             ),
-            patch("snapper.server.app.get_repository"),
+            patch(
+                "snapper.server.app.get_repository",
+                return_value=MagicMock(get_active_setting_value=AsyncMock(return_value=None)),
+            ),
             patch(
                 "snapper.server.app.get_ws_auth_manager",
                 return_value=MagicMock(
@@ -1560,7 +1566,10 @@ class TestLifespan:
                     stop=AsyncMock(),
                 ),
             ),
-            patch("snapper.server.app.get_repository"),
+            patch(
+                "snapper.server.app.get_repository",
+                return_value=MagicMock(get_active_setting_value=AsyncMock(return_value=None)),
+            ),
             patch(
                 "snapper.server.app.get_ws_auth_manager",
                 return_value=MagicMock(

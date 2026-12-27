@@ -2605,8 +2605,9 @@ that recovery every `PORTFOLIO_DRIFT_RECOVERY_INTERVAL_SECONDS` (default
 60), restoring any `drift.<episode_public_id>` page whose real-time bus
 event was lost. The same pass pages filled live wallet orders that have not
 settled for 10 minutes. APNs configuration comes from the `apns_*` settings provisioned
-through the seed profile. Android is disabled unless an explicit
-`SNAPPER_ANDROID_PUSH_CONFIG_FILE` configures its sender; `apns_enabled:false`
+through the seed profile. Android also reads its encrypted
+`android_push_credentials` setting at startup. Android delivery defaults to off.
+An explicit `apns_enabled: false`
 permits FCM-only startup without APNs credentials. See [Android push](android-push.md).
 
 ```bash
@@ -2629,10 +2630,23 @@ sender credentials or changing state:
 snapper android-push-state
 ```
 
-The JSON contains `revision` and `active_configuration_id`. Copy the opaque revision
-into runtime `expected_configuration_revision` before a new activation or explicit
-disable. Both fields are null only before any decision; a disabled head retains its
-revision. This command neither enables delivery nor contacts Google. See
+The JSON contains the configuration `revision`, `active_configuration_id` and
+the open credential row's `setting_id`. An unseeded database has no setting ID.
+Copy the opaque revision into `expected_configuration_revision` before a new
+activation or explicit disable. A disabled head retains its revision.
+
+### `android-push-apply`
+
+Replace an existing Android push setting from the deployment seed profile.
+Read the current ID with `android-push-state` and substitute it for 123 below.
+
+```sh
+snapper android-push-apply --profile prod --expected-setting-id 123
+```
+
+The command accepts `prod` or `dev`, checks both versions and writes a new
+encrypted settings row. Restart the API and notification service together to
+apply the decision. For the initial insert use `db-seed`. See
 [configuration decisions](android-push.md#runtime-configuration).
 
 ## AI Integration

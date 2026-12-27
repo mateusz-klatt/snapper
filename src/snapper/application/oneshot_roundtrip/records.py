@@ -144,6 +144,7 @@ class AdmissionRequest:
     submitted_notional_usd: float | None
     ownership: ShardOwnership | None
     identity_factory: Callable[[], CommandIdentity]
+    exempted_caps: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

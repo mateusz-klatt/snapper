@@ -8905,6 +8905,11 @@ class TraderCoordinator(RegisterableProcess):
           could trap an order at the venue while the system is unable
           to certify its position.
 
+        The frame carries this coordinator's session and the next number of
+        its own topic and wallet. The command row keeps the stamp of whoever
+        created it: those numbers also count plans, rejected commands and
+        other topics, so on the wire they would look like lost messages.
+
         Args:
             cmd: TradeCommandRow dict from the outbox dispatcher.
         """
@@ -8931,8 +8936,8 @@ class TraderCoordinator(RegisterableProcess):
             cancel = OrderCancelData(
                 public_id=cmd["client_order_id"],
                 timestamp=datetime.now(UTC),
-                session_id=cmd["session_id"],
-                sequence_id=cmd["sequence_id"],
+                session_id=self._tracker.session_id,
+                sequence_id=self._next_command_sequence(topic, cmd),
                 exchange=exchange,
                 instrument=cmd["instrument"],
                 exchange_order_id=resolved_venue_id,
@@ -8947,7 +8952,18 @@ class TraderCoordinator(RegisterableProcess):
         topic = order_command_topic(exchange, cmd["instrument"], OrderCommandEnum.SUBMIT)
         order = order_request_from_command(cmd)
         await self._prepare_command_route(cmd)
-        await self.msg_publisher.send(topic, order)
+        stamped = order.model_copy(
+            update={
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._next_command_sequence(topic, cmd),
+            }
+        )
+        await self.msg_publisher.send(topic, stamped)
+
+    def _next_command_sequence(self, topic: str, cmd: TradeCommandRow) -> int:
+        """Number one published command the way the executor's gap detector counts."""
+        wallet_public_id = cmd.get("wallet_public_id") or ""
+        return self._tracker.next_sequence(f"outbox.{topic}.{wallet_public_id}")
 
     async def _funding_accrual_loop(self) -> None:
         """Periodically charge funding/rollover fees to open positions.

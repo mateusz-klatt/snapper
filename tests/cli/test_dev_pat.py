@@ -640,6 +640,7 @@ class TestDevMintPatFileWriteHardening:
         patch_httpx_client(_build_mock_transport())
         loose_dir = tmp_path / "shared"
         loose_dir.mkdir(mode=0o755)
+        loose_dir.chmod(0o755)
         target = loose_dir / "dev-pat.json"
 
         result = runner.invoke(
