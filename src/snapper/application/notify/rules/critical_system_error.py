@@ -235,27 +235,62 @@ class CriticalSystemErrorRule(AlertRule):
         self._last_fired: dict[EpisodeKey, datetime] = {}
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
-        self._last_healthy_at: dict[InstanceKey, datetime] = {}
-        self._last_warning_seen: dict[InstanceKey, tuple[datetime, HealthStatusEnum, str]] = {}
         self._settled: set[EpisodeKey] = set()
+
+    def _snapshot(self, instance: InstanceKey) -> tuple[
+        list[tuple[datetime, str]] | None,
+        int | None,
+        dict[EpisodeKey, datetime],
+        set[EpisodeKey],
+    ]:
+        """Capture mutable per-instance rule state so failed retries leave no side effects."""
+        prev_window = (
+            list(self._rolling_window[instance]) if instance in self._rolling_window else None
+        )
+        return (
+            prev_window,
+            self._healthy_streak.get(instance),
+            {key: value for key, value in self._episode_closed_at.items() if key[:2] == instance},
+            {key for key in self._settled if key[:2] == instance},
+        )
+
+    def _restore(
+        self,
+        instance: InstanceKey,
+        snapshot: tuple[
+            list[tuple[datetime, str]] | None,
+            int | None,
+            dict[EpisodeKey, datetime],
+            set[EpisodeKey],
+        ],
+    ) -> None:
+        """Restore per-instance state after an exception so retries evaluate cleanly once."""
+        prev_window, prev_streak, prev_closed, prev_settled = snapshot
+        if prev_window is None:
+            self._rolling_window.pop(instance, None)
+        else:
+            self._rolling_window[instance] = prev_window
+        if prev_streak is None:
+            self._healthy_streak.pop(instance, None)
+        else:
+            self._healthy_streak[instance] = prev_streak
+        for key in [item for item in self._episode_closed_at if item[:2] == instance]:
+            del self._episode_closed_at[key]
+        self._episode_closed_at.update(prev_closed)
+        self._settled = {item for item in self._settled if item[:2] != instance} | prev_settled
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
         """Reset the rolling window and close paged episodes on HEALTHY.
 
         Every paged episode of the instance closes after
         ``_EPISODE_CLOSE_HEALTHY_STREAK`` consecutive HEALTHY heartbeats. A
-        warning with any code restarts that streak. Retrying evaluation for
-        the same heartbeat timestamp counts only once.
+        warning with any code restarts that streak.
 
         Args:
             instance: ``(component, name)`` identity of the publisher.
             now: Timestamp of the HEALTHY heartbeat.
         """
         self._rolling_window.pop(instance, None)
-        self._last_warning_seen.pop(instance, None)
-        if self._last_healthy_at.get(instance) == now:
-            return
-        self._last_healthy_at[instance] = now
         streak = self._healthy_streak.get(instance, 0) + 1
         self._healthy_streak[instance] = streak
         if streak < _EPISODE_CLOSE_HEALTHY_STREAK:
@@ -268,19 +303,14 @@ class CriticalSystemErrorRule(AlertRule):
         self,
         instance: InstanceKey,
         status: HealthStatusEnum,
-        code: str,
         now: datetime,
     ) -> list[tuple[datetime, str]]:
-        """Clear healthy state and append one warning observation per unique heartbeat."""
+        """Clear healthy streak and append one warning observation to the rolling window."""
         self._healthy_streak.pop(instance, None)
-        self._last_healthy_at.pop(instance, None)
         window = self._rolling_window.setdefault(instance, [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
         window[:] = [(t, s) for t, s in window if t >= cutoff]
-        warning_key = (now, status, code)
-        if self._last_warning_seen.get(instance) != warning_key:
-            window.append((now, status))
-            self._last_warning_seen[instance] = warning_key
+        window.append((now, status))
         return window
 
     def _episode_since(self, state_key: EpisodeKey, now: datetime) -> datetime:
@@ -507,13 +537,31 @@ class CriticalSystemErrorRule(AlertRule):
             return []
         if not isinstance(data, HeartbeatData):
             return []
+        instance = (component, name)
+        snapshot = self._snapshot(instance)
+        try:
+            return await self._evaluate_parsed(topic, instance, data, repo, now)
+        except BaseException:
+            self._restore(instance, snapshot)
+            raise
+
+    async def _evaluate_parsed(
+        self,
+        topic: str,
+        instance: InstanceKey,
+        data: HeartbeatData,
+        repo: Repository,
+        now: datetime,
+    ) -> list[AlertEventInsertRow]:
+        """Evaluate one parsed heartbeat frame while caller rolls back state on errors."""
+        component, name = instance
         if data.status == HealthStatusEnum.HEALTHY:
-            self._record_healthy((component, name), now)
+            self._record_healthy(instance, now)
             return await self._recovery_rows(topic, data, repo, now)
         code = _reported_code(data.meta, DEGRADED_CODE_META_KEY)
         state_key = (component, name, code)
         self._settled.discard(state_key)
-        window = self._record_warning((component, name), data.status, code, now)
+        window = self._record_warning(instance, data.status, now)
         if len(window) < _CONSECUTIVE_WARNING_THRESHOLD:
             return []
         recent = window[-_CONSECUTIVE_WARNING_THRESHOLD:]

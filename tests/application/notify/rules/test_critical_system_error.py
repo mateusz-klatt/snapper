@@ -783,28 +783,52 @@ class TestDegradedCodes:
         assert len(await harness.beat(start + timedelta(hours=4), "a")) == 1
 
     @pytest.mark.asyncio
-    async def test_repeated_healthy_at_same_timestamp_counts_once_for_streak(self) -> None:
-        """Retrying a single HEALTHY heartbeat during an outage never closes episodes.
+    async def test_failed_healthy_retry_counts_once_for_streak(self) -> None:
+        """Retrying a failed HEALTHY evaluation during an outage leaves state rolled back.
 
-        Given: A paged episode on one instance.
-        When: The same HEALTHY heartbeat timestamp is evaluated three times.
-        Then: The healthy streak remains 1 and the episode stays open.
+        Given: A paged recovery-reported episode on one instance.
+        When: A HEALTHY recovery frame fails twice with
+            ``ConnectionRefusedError`` inside ``list_users_with_permission``,
+            succeeds on the third try, and a subsequent recovery frame fails.
+        Then: Each failed attempt rolls back the rolling window, healthy streak
+            (including from an existing non-zero value), and episode close
+            timestamp, leaving streak at 1.
         """
-        harness = _CodedHarness()
+        harness = _RecoveryHarness()
         start = _base_now()
-        assert len(await harness.beat(start, "a")) == 1
+        assert len(await harness.behind(start)) == 1
         same = start + timedelta(minutes=1)
-        for _ in range(3):
-            await harness.beat(same, status="healthy", count=1)
-        assert harness.rule._healthy_streak[("strategy", "live_btc")] == 1
-        assert not harness.rule._episode_closed(("strategy", "live_btc", "a"))
+        later = start + timedelta(minutes=2)
+        harness.repo.list_users_with_permission = AsyncMock(
+            side_effect=[
+                ConnectionRefusedError("down 1"),
+                ConnectionRefusedError("down 2"),
+                ["operator"],
+                ConnectionRefusedError("down 3"),
+            ]
+        )
+        for _ in range(2):
+            with pytest.raises(ConnectionRefusedError):
+                await harness.recovered(same)
+            assert ("marketdata", "kraken") not in harness.rule._healthy_streak
+            assert not harness.rule._episode_closed(("marketdata", "kraken", "candles_behind"))
+        rows = await harness.recovered(same)
+        assert len(rows) == 1
+        assert harness.rule._healthy_streak[("marketdata", "kraken")] == 1
+        assert harness.rule._episode_closed(("marketdata", "kraken", "candles_behind"))
+        with pytest.raises(ConnectionRefusedError):
+            await harness.recovered(later)
+        assert ("marketdata", "kraken") not in harness.rule._rolling_window
+        assert harness.rule._healthy_streak[("marketdata", "kraken")] == 1
+        assert harness.rule._episode_closed_at[("marketdata", "kraken", "candles_behind")] == same
 
     @pytest.mark.asyncio
-    async def test_retried_warning_at_same_timestamp_does_not_double_append_window(self) -> None:
-        """Retrying a WARNING frame during an outage keeps the rolling window accurate.
+    async def test_retried_warning_after_outage_does_not_double_append_window(self) -> None:
+        """Retrying a failed WARNING evaluation keeps the rolling window accurate.
 
-        Given: Code ``a`` warnings at 0s, 1s, and 599s, with the 599s evaluation
-            retried once at the same timestamp.
+        Given: Code ``a`` warnings at 0s and 1s, and a 599s evaluation whose
+            first DB lookup raises ``ConnectionRefusedError`` before succeeding
+            on retry.
         When: A single code ``b`` warning arrives at 603s (only 2 actual warnings
             in the 600s window).
         Then: No page fires at 603s and the window holds exactly 2 entries.
@@ -813,8 +837,12 @@ class TestDegradedCodes:
         start = _base_now()
         assert await harness.beat(start, "a", count=1) == []
         assert await harness.beat(start + timedelta(seconds=1), "a", count=1) == []
+        harness.repo.list_users_with_permission = AsyncMock(
+            side_effect=[ConnectionRefusedError("down"), ["admin-1"], ["admin-1"]]
+        )
+        with pytest.raises(ConnectionRefusedError):
+            await harness.beat(start + timedelta(seconds=599), "a", count=1)
         assert len(await harness.beat(start + timedelta(seconds=599), "a", count=1)) == 1
-        await harness.beat(start + timedelta(seconds=599), "a", count=1)
         assert await harness.beat(start + timedelta(seconds=603), "b", count=1) == []
         assert len(harness.rule._rolling_window[("strategy", "live_btc")]) == 2
 
