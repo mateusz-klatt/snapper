@@ -275,11 +275,14 @@ default 25,000-row page, `X` is up to 25,000 rows a minute when ticks
 finish inside the 60-second cadence, and about 15,300 rows a minute
 (25,000 × 60 / ~98 s) when both calls use their full budget. Measured
 ingestion is about 2,700 to 2,900 trades a minute outside the US
-session, a weekday average of 6,700 to 12,600, and about 45,000 a minute
-during the US session, mostly equities (at the 60-second cadence, those
-weekday rates imply roughly 42 to 74 minutes to read a 6.5-hour rewind
-alone; on a quiet Sunday in #1149 at the deployed 30-second interval
-around 1,000 trades a minute, a rewind took roughly 7 to 14 minutes).
+session (roughly 42 to 74 minutes to read a 6.5-hour rewind at the
+15,300 to 25,000 rows/minute 60-second throughput), a weekday average of
+6,700 to 12,600 (roughly 105 to 197 minutes at full pages every 60 s, or
+52 to 98 minutes at 30 s, slowing further when ticks exceed the
+interval), and about 45,000 a minute during the US session, mostly
+equities. On a quiet Sunday in #1149 around 1,000 trades a minute (about
+14 pages), a 6.5-hour rewind takes roughly 7 minutes at the deployed
+30-second interval or 14 minutes at 60 s.
 Outside the US session `I` therefore stays below `X`, while during the
 US session `I` still exceeds `X`. A pass keeps a fixed end and can still
 complete, but while ingestion meets or exceeds sweep throughput,
