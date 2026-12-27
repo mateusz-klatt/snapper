@@ -1615,6 +1615,132 @@ class TestRetryLoopLifecycle:
         await asyncio.wait_for(task, timeout=2.0)
 
 
+class TestPersistOutageRetry:
+    """``_persist_and_fanout_row`` survives short PostgreSQL outages without duplicating rows."""
+
+    @staticmethod
+    def _alert_row() -> AlertEventInsertRow:
+        return AlertEventInsertRow(
+            session_id="sess-outage",
+            sequence_id=1,
+            timestamp=datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+            user_public_id="00000000-0000-7000-8000-000000000001",
+            alert_type="order_fill_full",
+            priority="high",
+            title="Filled",
+            body="Order filled",
+        )
+
+    @pytest.mark.asyncio
+    async def test_transient_outage_retries_with_pinned_public_id_and_saves(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Retry an ordinary alert insert after a transient outage using one stable public_id.
+
+        Given: The first ``_insert_alert_event`` attempt fails with
+            ``ConnectionRefusedError``, ``get_alert_event_by_public_id`` confirms
+            nothing committed, and the second attempt succeeds.
+        When: ``_persist_and_fanout_row`` runs.
+        Then: Both attempts carry the same pinned ``public_id`` and fanout completes.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        seen_pids: list[str | None] = []
+        now = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+
+        async def _flaky_insert(
+            row: AlertEventInsertRow,
+            _now: datetime,
+        ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]]:
+            seen_pids.append(row.get("public_id"))
+            if len(seen_pids) == 1:
+                raise ConnectionRefusedError("postgres restarting")
+            pid = row["public_id"]
+            assert isinstance(pid, str)
+            return pid, [], []
+
+        lookup = AsyncMock(side_effect=[None, {"public_id": "saved"}])
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _flaky_insert)
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", lookup)
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", AsyncMock())
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), now)
+
+        assert len(seen_pids) == 2
+        assert seen_pids[0] is not None
+        assert seen_pids[0] == seen_pids[1]
+
+    @pytest.mark.asyncio
+    async def test_ambiguous_disconnect_after_commit_does_not_duplicate_insert(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Skip re-inserting when the pinned public_id already committed before disconnect.
+
+        Given: The first ``_insert_alert_event`` raises ``ConnectionRefusedError``
+            after committing, and the pre-retry lookup finds that ``public_id``.
+        When: ``_persist_and_fanout_row`` retries.
+        Then: ``_insert_alert_event`` is called only once and no duplicate is created.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        insert = AsyncMock(side_effect=ConnectionRefusedError("dropped after commit"))
+        monkeypatch.setattr(sidecar, "_insert_alert_event", insert)
+        monkeypatch.setattr(
+            repo,
+            "get_alert_event_by_public_id",
+            AsyncMock(return_value={"public_id": "already-there"}),
+        )
+
+        await sidecar._persist_and_fanout_row(
+            self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        )
+
+        insert.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_prolonged_outage_exhausts_retries_without_crashing_sidecar(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Return cleanly after exhausting retries during a prolonged outage."""
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0, 0.0)
+        )
+        insert = AsyncMock(side_effect=ConnectionRefusedError("still down"))
+        monkeypatch.setattr(sidecar, "_insert_alert_event", insert)
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", AsyncMock(return_value=None))
+
+        await sidecar._persist_and_fanout_row(
+            self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        )
+
+        assert insert.await_count == 3
+
+    @pytest.mark.asyncio
+    async def test_non_outage_insert_error_still_propagates(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Propagate non-outage programming errors instead of retrying or dropping."""
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event",
+            AsyncMock(side_effect=RuntimeError("schema defect")),
+        )
+
+        with pytest.raises(RuntimeError, match="schema defect"):
+            await sidecar._persist_and_fanout_row(
+                self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+            )
+
+
 class TestSidecarStart:
     """``start`` subscribes every registry prefix + drains outbox + spawns retry loop."""
 
@@ -1969,7 +2095,12 @@ class TestPersistAndFanoutRow:
 
         await sidecar._persist_and_fanout_row(alert_row, _ts())
 
-        insert.assert_awaited_once_with(alert_row, _ts())
+        insert.assert_awaited_once()
+        assert insert.await_args is not None
+        inserted_row, inserted_at = insert.await_args.args
+        assert {k: v for k, v in inserted_row.items() if k != "public_id"} == alert_row
+        assert isinstance(inserted_row["public_id"], str) and inserted_row["public_id"]
+        assert inserted_at == _ts()
         read_back.assert_not_awaited()
         apns.send.assert_not_awaited()
 

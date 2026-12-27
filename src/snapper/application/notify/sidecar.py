@@ -90,6 +90,8 @@ from snapper.application.notify.unmatched_fill_paging import UnmatchedFillPage
 from snapper.application.notify.unmatched_fill_paging import build_unmatched_fill_alert_rows
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.core.json_types import JsonObject
+from snapper.data.database_outage import DatabaseUnavailableError
+from snapper.data.database_outage import database_outage_boundary
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertDeliveryAttemptCancelWrite
@@ -118,6 +120,7 @@ _DEFAULT_DELIVERY_TTL = timedelta(hours=6)
 _MAX_OUTAGE_EXPEDITE_IDS = 256
 _APNS_SEND_TIMEOUT_S = 30.0
 _MAX_ERROR_REASON_LEN = 200
+_DISPATCH_OUTAGE_RETRY_DELAYS_S: Final[tuple[float, ...]] = (0.5, 1.0, 2.0, 4.0)
 _THROTTLED_RETRY_DEFAULT_S = 60.0
 _ZMQ_STREAM = "sidecar.notify"
 
@@ -730,11 +733,21 @@ class NotifySidecar(RegisterableProcess):
             alert_row: Row minted by an ``AlertRule.evaluate`` call.
             now: Entry-boundary timestamp (threaded from ``_dispatch``).
         """
-        queued = await self._insert_alert_event(alert_row, now)
+        queued = await self._insert_alert_event_with_outage_retry(alert_row, now)
         if queued is None:
             return
         event_public_id, recipients, android = queued
-        event = await self._repo.get_alert_event_by_public_id(event_public_id)
+        try:
+            with database_outage_boundary():
+                event = await self._repo.get_alert_event_by_public_id(event_public_id)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; read-back deferred during database outage:"
+                " {err}",
+                pid=event_public_id,
+                err=exc,
+            )
+            return
         if event is None:
             logger.warning(
                 "sidecar: freshly inserted alert_event {pid} missing on read-back —"
@@ -756,7 +769,17 @@ class NotifySidecar(RegisterableProcess):
             )
             return
         recipient_user_pid = event["user_public_id"]
-        languages = await self._repo.get_default_languages_for_users([recipient_user_pid])
+        try:
+            with database_outage_boundary():
+                languages = await self._repo.get_default_languages_for_users([recipient_user_pid])
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; language lookup deferred during database"
+                " outage: {err}",
+                pid=event_public_id,
+                err=exc,
+            )
+            return
         user_language = languages.get(recipient_user_pid)
         expires_at = now + _DEFAULT_DELIVERY_TTL
         for device, delivery_pid in recipients:
@@ -812,6 +835,55 @@ class NotifySidecar(RegisterableProcess):
             }
         )
         await self._publisher.send(topic, frame)
+
+    async def _insert_alert_event_with_outage_retry(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+    ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None:
+        """Retry alert persistence across a short database outage without duplicating rows.
+
+        The ``public_id`` is pinned before the first attempt. Before any retry
+        after a transient outage, the sidecar checks whether that ``public_id``
+        already committed so an ambiguous disconnect cannot insert the alert
+        twice (already-committed queued deliveries are picked up by the retry
+        loop). Non-outage exceptions propagate unchanged.
+        """
+        pinned: AlertEventInsertRow = alert_row.copy()
+        pinned_pid = pinned.get("public_id") or str(uuid7())
+        pinned["public_id"] = pinned_pid
+        for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
+            try:
+                if attempt > 0:
+                    with database_outage_boundary():
+                        if await self._repo.get_alert_event_by_public_id(pinned_pid) is not None:
+                            return None
+                with database_outage_boundary():
+                    return await self._insert_alert_event(pinned, now)
+            except DatabaseUnavailableError as exc:
+                if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
+                    logger.warning(
+                        "sidecar: dropped alert_type={at} pid={pid} after database outage"
+                        " retries: {err}",
+                        at=pinned.get("alert_type"),
+                        pid=pinned_pid,
+                        err=exc,
+                    )
+                    return None
+                delay = _DISPATCH_OUTAGE_RETRY_DELAYS_S[attempt]
+                logger.warning(
+                    "sidecar: retrying alert_type={at} pid={pid} in {delay}s after database"
+                    " outage: {err}",
+                    at=pinned.get("alert_type"),
+                    pid=pinned_pid,
+                    delay=delay,
+                    err=exc,
+                )
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                if self._stop_event.is_set():
+                    return None
+        return None
 
     async def _insert_alert_event(
         self,
