@@ -32,3 +32,6 @@ async def test_livez_returns_200_without_database_or_launcher_health() -> None:
     assert body["payload"]["type"] == "liveness"
     assert body["payload"]["status"] == "alive"
     failing_factory.get_core_health.assert_not_called()
+    spec = app.openapi()
+    assert "/api/livez" not in spec["paths"]
+    assert not any("Liveness" in name for name in spec.get("components", {}).get("schemas", {}))

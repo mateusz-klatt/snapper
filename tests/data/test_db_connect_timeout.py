@@ -87,7 +87,7 @@ def test_postgres_connect_timeout_sets_asyncpg_timeout(
 def test_sqlite_ignores_db_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep SQLite busy timeout unchanged even when ``DB_CONNECT_TIMEOUT_S`` is invalid.
 
-    Given: ``DB_CONNECT_TIMEOUT_S`` is set in the environment.
+    Given: ``DB_CONNECT_TIMEOUT_S`` is set to an invalid value in the environment.
     When: An in-memory SQLite ``SQLAlchemyRepository`` initializes.
     Then: SQLite keeps ``timeout=30`` and does not read the PostgreSQL timeout.
     """

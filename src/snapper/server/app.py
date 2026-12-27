@@ -3185,7 +3185,7 @@ def _create_monitoring_endpoints_router(
     router = APIRouter()
     zmq_bridge = manager.zmq_bridge
 
-    @router.get("/livez")
+    @router.get("/livez", include_in_schema=False)
     async def liveness_check(request: Request) -> LivenessResponse:
         """Report HTTP process liveness without touching the database or launcher."""
         tracker: SequenceTracker = request.app.state.rest_tracker
