@@ -31,6 +31,7 @@ from typing import Final
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import and_
 from sqlalchemy import exists
 from sqlalchemy import func
 from sqlalchemy import literal
@@ -39,6 +40,8 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from snapper.application.trade.live_halt_protection import unresolved_halt_orders
 from snapper.application.trade.live_loss_reset import close_orphan_loss_budgets
@@ -327,22 +330,85 @@ async def reset_live_halt(
     return state
 
 
+def _live_checkpoint_shard_predicate(dialect_name: str) -> ColumnElement[bool]:
+    """Match checkpoints whose canonical third ``shard_key`` segment equals ``live``."""
+    if dialect_name == "postgresql":
+        return func.split_part(TradeProjectionCheckpoint.shard_key, ".", 3) == "live"
+    first_dot = func.instr(TradeProjectionCheckpoint.shard_key, ".")
+    after_exchange = func.substr(TradeProjectionCheckpoint.shard_key, first_dot + 1)
+    second_dot = func.instr(after_exchange, ".")
+    mode_and_rest = func.substr(after_exchange, second_dot + 1)
+    return and_(
+        first_dot > 0,
+        second_dot > 0,
+        or_(mode_and_rest == "live", mode_and_rest.like("live.%")),
+    )
+
+
+def _checkpoint_matches_live_market(
+    checkpoint: type[TradeProjectionCheckpoint],
+    market_prefix: ColumnElement[str],
+) -> ColumnElement[bool]:
+    """Match ``checkpoint.shard_key`` to ``<exchange>.<instrument>.live`` without LIKE wildcards."""
+    return or_(
+        checkpoint.shard_key == market_prefix,
+        func.substr(checkpoint.shard_key, 1, func.length(market_prefix) + 1) == market_prefix + ".",
+    )
+
+
+def _stale_position_uncovered_predicate() -> ColumnElement[bool]:
+    """Keep a non-flat ``Position`` unless an active flat live checkpoint supersedes it."""
+    flat_cp = aliased(TradeProjectionCheckpoint)
+    nonflat_cp = aliased(TradeProjectionCheckpoint)
+    market_prefix = Instrument.exchange + "." + Symbol.native_symbol + ".live"
+    covered_by_flat_checkpoint = exists(
+        select(literal(1))
+        .select_from(Instrument)
+        .join(Symbol, Symbol.public_id == Instrument.symbol_public_id)
+        .join(
+            flat_cp,
+            and_(
+                flat_cp.wallet_public_id == Position.wallet_public_id,
+                where_current_revision(flat_cp.known_to),
+                func.abs(flat_cp.position_qty) < _FLAT_POSITION_TOLERANCE,
+                flat_cp.last_venue_event_id >= Position.source_venue_event_id,
+                _checkpoint_matches_live_market(flat_cp, market_prefix),
+            ),
+        )
+        .where(
+            Instrument.public_id == Position.instrument_public_id,
+            where_current_revision(Instrument.known_to),
+            where_current_revision(Symbol.known_to),
+            ~exists(
+                select(literal(1)).where(
+                    nonflat_cp.wallet_public_id == Position.wallet_public_id,
+                    where_current_revision(nonflat_cp.known_to),
+                    func.abs(nonflat_cp.position_qty) >= _FLAT_POSITION_TOLERANCE,
+                    _checkpoint_matches_live_market(nonflat_cp, market_prefix),
+                )
+            ),
+        )
+    )
+    return or_(Position.source_venue_event_id.is_(None), ~covered_by_flat_checkpoint)
+
+
 async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime) -> list[str]:
     """Snapshot exposed live wallets in one SQL statement under the reset writer fence.
 
-    Combines overlapping live positions, non-flat live checkpoints, unconsumed
-    live fills ahead of a flat checkpoint (indexed by ``ix_venue_events_shard_id``),
-    and unconsumed live fills on shards without an active checkpoint into a single
-    ``UNION`` query so PostgreSQL ``READ COMMITTED`` reads one MVCC snapshot.
+    Combines overlapping live positions (unless superseded by a current flat
+    live checkpoint with no non-flat sibling shard), non-flat live checkpoints
+    (exact 3rd ``shard_key`` segment equals ``live``), unconsumed live fills
+    ahead of a flat checkpoint (wallet-scoped and indexed by
+    ``ix_venue_events_shard_id``), and unconsumed live fills on shards without
+    an active checkpoint for that wallet into a single ``UNION`` query so
+    PostgreSQL ``READ COMMITTED`` reads one MVCC snapshot.
     """
-    live_shard = or_(
-        TradeProjectionCheckpoint.shard_key.like("%.%.live"),
-        TradeProjectionCheckpoint.shard_key.like("%.%.live.%"),
-    )
+    live_shard = _live_checkpoint_shard_predicate(session.get_bind().dialect.name)
     positions_stmt = select(Position.wallet_public_id).where(
         Position.mode == "live",
         Position.quantity != 0,
         Position.known_to > latched_at,
+        _stale_position_uncovered_predicate(),
     )
     checkpoints_stmt = select(TradeProjectionCheckpoint.wallet_public_id).where(
         live_shard,
@@ -356,6 +422,7 @@ async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime)
         exists(
             select(literal(1)).where(
                 VenueEvent.shard_key == TradeProjectionCheckpoint.shard_key,
+                VenueEvent.wallet_public_id == TradeProjectionCheckpoint.wallet_public_id,
                 VenueEvent.mode == "live",
                 VenueEvent.event_type == "fill_observed",
                 where_current_revision(VenueEvent.known_to),
@@ -386,6 +453,7 @@ async def _exposed_wallets_at_reset(session: AsyncSession, latched_at: datetime)
         ~exists(
             select(literal(1)).where(
                 TradeProjectionCheckpoint.shard_key == VenueEvent.shard_key,
+                TradeProjectionCheckpoint.wallet_public_id == VenueEvent.wallet_public_id,
                 where_current_revision(TradeProjectionCheckpoint.known_to),
             )
         ),
