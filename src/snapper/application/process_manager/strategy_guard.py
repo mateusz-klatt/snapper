@@ -24,6 +24,11 @@ from decimal import Decimal
 from typing import Final
 
 from loguru import logger
+from sqlalchemy import ColumnElement
+from sqlalchemy import and_
+from sqlalchemy import exists
+from sqlalchemy import false
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.exc import NoResultFound
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,8 +43,10 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
+from snapper.data.models import AiReview
 from snapper.data.models import Control
 from snapper.data.models import ProcessRun
+from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
@@ -98,13 +105,23 @@ class StrategyExposure:
     Attributes:
         holdings: Quantity per instrument, as exact text. The wallet is named
             too when more than one is involved.
-        orders: Client order IDs that have not ended.
+        commands: Client order ID of every order command that has not ended,
+            by the ID of the command.
         wallets: Resolved IDs of the wallets that were read.
     """
 
     holdings: dict[str, str] = field(default_factory=dict)
-    orders: list[str] = field(default_factory=list)
+    commands: dict[str, str] = field(default_factory=dict)
     wallets: list[str] = field(default_factory=list)
+
+    @property
+    def orders(self) -> list[str]:
+        """List the orders that have not ended.
+
+        Returns:
+            Their client order IDs, each one once.
+        """
+        return sorted(set(self.commands.values()))
 
     @property
     def problem(self) -> str | None:
@@ -129,16 +146,16 @@ async def _owned_quantity(
         return Decimal(0)
 
 
-async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> set[str]:
-    """List strategy orders on the scope's market that have not ended.
+async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> dict[str, str]:
+    """Read the strategy order commands on the scope's market that have not ended.
 
-    One enabled live strategy owns a wallet's market, so an open strategy
-    command there belongs to it.
+    Each one counts, whoever sent it, because not every order says which
+    strategy that was. ``drop_foreign_orders`` removes those that do. The
+    result has the client order ID by command ID, because a client order ID
+    alone isn't unique.
     """
-    rows = await session.scalars(
-        select(TradeCommand.client_order_id)
-        .distinct()
-        .where(
+    rows = await session.execute(
+        select(TradeCommand.public_id, TradeCommand.client_order_id).where(
             TradeCommand.wallet_public_id == scope.wallet_public_id,
             TradeCommand.exchange == scope.exchange,
             TradeCommand.instrument == scope.instrument,
@@ -147,6 +164,41 @@ async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) 
             TradeCommand.command_type.in_(_OPENING_COMMANDS),
             TradeCommand.status.not_in(TERMINAL_COMMAND_STATUSES),
             where_current_revision(TradeCommand.known_to),
+        )
+    )
+    return dict(rows.all())
+
+
+def _names(scope: StrategyInventoryScope) -> ColumnElement[bool]:
+    """Match an order on the scope's market whose signal or AI review names the strategy."""
+    if scope.strategy_name is None:
+        named = exists().where(
+            AiReview.public_id == TradeCommand.ai_review_public_id,
+            AiReview.strategy_public_id == scope.strategy_public_id,
+        )
+    else:
+        named = exists().where(
+            Signal.public_id == TradeCommand.signal_public_id,
+            where_current_revision(Signal.known_to),
+            Signal.strategy_name == scope.strategy_name,
+        )
+    return and_(
+        TradeCommand.wallet_public_id == scope.wallet_public_id,
+        TradeCommand.exchange == scope.exchange,
+        TradeCommand.instrument == scope.instrument,
+        named,
+    )
+
+
+async def _matching_commands(
+    session: AsyncSession, commands: list[str], conditions: list[ColumnElement[bool]]
+) -> set[str]:
+    """Select those of the commands that meet at least one condition."""
+    rows = await session.scalars(
+        select(TradeCommand.public_id).where(
+            TradeCommand.public_id.in_(commands),
+            where_current_revision(TradeCommand.known_to),
+            or_(false(), *conditions),
         )
     )
     return set(rows)
@@ -237,6 +289,31 @@ async def read_live_configs(
     return [candidate for candidate in configs if is_scoped_live(name, candidate)]
 
 
+async def resolve_scopes(
+    repository: SQLAlchemyRepository, name: str, configs: list[JsonObject]
+) -> set[StrategyInventoryScope]:
+    """Resolve the wallets and markets of a strategy's live configs.
+
+    Args:
+        repository: Repository holding the wallets.
+        name: Process name.
+        configs: Live configs whose wallets and markets count.
+
+    Returns:
+        One scope per wallet and market.
+
+    Raises:
+        StrategyScopeError: The wallet or market of a config can't be resolved.
+    """
+    scopes: set[StrategyInventoryScope] = set()
+    for config in configs:
+        resolved = await live_inventory_scopes(repository, name, config, datetime.now(UTC))
+        if not resolved:
+            raise StrategyScopeError("wallet or market can't be resolved")
+        scopes |= resolved
+    return scopes
+
+
 async def read_exposure(
     repository: SQLAlchemyRepository, name: str, configs: list[JsonObject]
 ) -> StrategyExposure:
@@ -253,21 +330,16 @@ async def read_exposure(
     Raises:
         StrategyScopeError: The wallet or market of the strategy can't be resolved.
     """
-    scopes: set[StrategyInventoryScope] = set()
-    for config in configs:
-        resolved = await live_inventory_scopes(repository, name, config, datetime.now(UTC))
-        if not resolved:
-            raise StrategyScopeError("wallet or market can't be resolved")
-        scopes |= resolved
+    scopes = await resolve_scopes(repository, name, configs)
     ordered = sorted(scopes, key=lambda item: (item.instrument, item.wallet_public_id))
-    orders: set[str] = set()
+    commands: dict[str, str] = {}
     async with repository.session() as session:
         for scope in ordered:
-            orders.update(await _working_orders(session, scope))
+            commands |= await _working_orders(session, scope)
     now = datetime.now(UTC)
     exposure = StrategyExposure(
         holdings=await _short_positions(repository, scopes, now),
-        orders=sorted(orders),
+        commands=commands,
         wallets=sorted({scope.wallet_public_id for scope in scopes}),
     )
     async with repository.session() as session:
@@ -277,6 +349,37 @@ async def read_exposure(
                 label = _label(scopes, scope.wallet_public_id, scope.instrument)
                 exposure.holdings[label] = str(owned)
     return exposure
+
+
+async def drop_foreign_orders(
+    repository: SQLAlchemyRepository,
+    exposure: StrategyExposure,
+    own: set[StrategyInventoryScope],
+    others: set[StrategyInventoryScope],
+) -> None:
+    """Remove the working orders that are known to belong to somebody else.
+
+    Such an order comes from an execution plan, or its signal or AI review
+    names one of the other strategies on the same wallet and market, and not
+    this one. An order that names nobody, or a strategy that isn't among the
+    others, stays.
+
+    The guard doesn't call this. It refuses to switch a strategy off while
+    any strategy order is open on its market.
+
+    Args:
+        repository: Repository holding orders, signals and reviews.
+        exposure: What the strategy has open. Its commands are changed in place.
+        own: What names the strategy itself, per wallet and market.
+        others: The same of the other strategies, as far as their checks cover it.
+    """
+    foreign = [TradeCommand.plan_public_id.is_not(None), *map(_names, others)]
+    commands = [*exposure.commands]
+    async with repository.session() as session:
+        dropped = await _matching_commands(session, commands, foreign)
+        dropped -= await _matching_commands(session, commands, [*map(_names, own)])
+    for command in dropped:
+        del exposure.commands[command]
 
 
 async def _record_override(

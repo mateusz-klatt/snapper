@@ -2744,6 +2744,8 @@ non-strategy target requires `manage:processes`.
 
 A live strategy watches its own stop loss, so `stop` and the `disable` action
 below are refused with 409 while it holds a position or has a working order.
+Every strategy order that is open on its wallet and market counts, even one that
+another strategy sent.
 `detail.error_code` is `live_strategy_exposed`, or
 `live_strategy_exposure_unavailable` when Snapper can't read what is open.
 `detail.reason` says what was found. A config edit applies at the next

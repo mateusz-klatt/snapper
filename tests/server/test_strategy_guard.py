@@ -29,6 +29,7 @@ from snapper.data.models import Control
 from snapper.data.models import Position
 from snapper.data.models import ProcessRun
 from snapper.data.models import Setting
+from snapper.data.models import Signal
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import get_repository
@@ -46,10 +47,15 @@ class GuardCase:
     ledger: _Ledger
     client: AsyncClient
 
-    async def store(self, *, enabled: bool = True, **changes: object) -> None:
-        """Store the strategy, with changed parameters if given."""
+    async def store(
+        self, *, enabled: bool = True, name: str = "btc", process: str = "", **changes: object
+    ) -> None:
+        """Store the strategy, with changed parameters if given.
+
+        The process has the name of the strategy unless another one is given.
+        """
         parameters: JsonObject = {
-            "name": "btc",
+            "name": name,
             "exchange": "kraken",
             "inputs": [],
             "outputs": ["BTC-EUR"],
@@ -70,7 +76,7 @@ class GuardCase:
         async with self.repo.session() as session:
             session.add(
                 Setting(
-                    key="process_btc",
+                    key=f"process_{process or name}",
                     value=json.dumps(config),
                     category="process",
                     session_id=str(uuid7()),
@@ -88,13 +94,15 @@ class GuardCase:
         parameters = {**stored, **json.loads(json.dumps(changes))}
         await self.launch_record({"mode": "process", "parameters": parameters}, status)
 
-    async def launch_record(self, parameters: JsonObject | None, status: str = "running") -> None:
+    async def launch_record(
+        self, parameters: JsonObject | None, status: str = "running", name: str = "btc"
+    ) -> None:
         """Record a launch with exactly these run parameters."""
         async with self.repo.session() as session:
             session.add(
                 ProcessRun(
                     public_id=str(uuid7()),
-                    process_name="btc",
+                    process_name=name,
                     role="strategy",
                     lifecycle="long_running",
                     status=status,
@@ -136,9 +144,37 @@ class GuardCase:
                 )
             )
 
-    async def command(self, status: str, surface: str = "strategy") -> None:
-        """Store one order command on the strategy's market."""
-        wallet = self.ledger.scope.wallet_public_id
+    async def signal(self, strategy: str) -> str:
+        """Store a signal of the named strategy and return its ID."""
+        public_id = str(uuid7())
+        async with self.repo.session() as session:
+            session.add(
+                Signal(
+                    public_id=public_id,
+                    instrument_public_id=str(uuid7()),
+                    wallet_public_id=self.ledger.scope.wallet_public_id,
+                    fired_at=datetime.now(UTC),
+                    side="buy",
+                    strength=1.0,
+                    reason="test",
+                    strategy_name=strategy,
+                    **self.ledger.stamp(),
+                )
+            )
+            await session.commit()
+        return public_id
+
+    async def review(self, strategy_public_id: str) -> str:
+        """Store an approved AI review of a strategy and return its ID."""
+        review = self.ledger.review(strategy_public_id, str(uuid7()))
+        async with self.repo.session() as session:
+            session.add(review)
+            await session.commit()
+            return review.public_id
+
+    async def command(self, status: str, surface: str = "strategy", **links: str) -> None:
+        """Store one order command on the strategy's market, linked to its origin if given."""
+        wallet = links.pop("wallet_public_id", self.ledger.scope.wallet_public_id)
         client_order_id = f"cid-{status}-{surface}"
         async with self.repo.session() as session:
             session.add(
@@ -160,6 +196,7 @@ class GuardCase:
                     status=status,
                     source_surface=surface,
                     created_at=datetime.now(UTC),
+                    **links,
                     **self.ledger.stamp(),
                 )
             )
@@ -235,6 +272,23 @@ async def test_only_open_strategy_orders_count(case: GuardCase) -> None:
     await case.command("accepted", surface="rest")
     assert (await case.request("disable")).status_code == 200
     await case.command("accepted")
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert "has 1 working order(s)" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_order_of_another_strategy_still_blocks(case: GuardCase) -> None:
+    """The guard doesn't rely on what an order says about its sender.
+
+    Given: Two live strategies on one market, and an order that one of them sent.
+    When: An operator disables the other one.
+    Then: The request is refused.
+    """
+    await case.store()
+    await case.store(name="fresh", params={})
+    await case.ledger.instrument("BTC-EUR")
+    await case.command("accepted", signal_public_id=await case.signal("fresh"))
     refused = await case.request("disable")
     assert refused.status_code == 409
     assert "has 1 working order(s)" in refused.json()["detail"]["reason"]
