@@ -34,6 +34,7 @@ services:
       - ZMQ_BROKER_XPUB=tcp://snapper-broker:7501
       - PYTHONPATH=/app/proprietary-strategies/src
       - STRATEGY_EXTRA_PACKAGES=strategies
+      - DB_CONNECT_TIMEOUT_S=10
     expose:
       - "8000"
     volumes:
