@@ -1065,6 +1065,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """
         self._candle_aggregator: CandleAggregator | None = None
         self._voided_candle_windows: set[_CandleRepairKey] = set()
+        self._derived_repair_unknown_stats: dict[_CandleRepairKey, tuple[bool, bool]] = {}
         self._completion_clock: CompletionClock = CompletionClock.WALL
         self._completion_through: datetime | None = None
         self._stale_trade_candle_marks: int = 0
@@ -5306,6 +5307,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         instrument = await self._ensure_instrument(candle.symbol)
         if instrument is None:
             return False
+        repair_key = _CandleRepairKey(candle.symbol, timeframe, candle.interval_begin)
+        vwap_unknown, trades_unknown = self._derived_repair_unknown_stats.pop(
+            repair_key, (False, False)
+        )
         row: CandleUpsertRow = {
             "instrument_public_id": instrument,
             "timeframe": timeframe,
@@ -5317,9 +5322,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             "high": candle.high,
             "low": candle.low,
             "close": candle.close,
-            "vwap": candle.vwap,
+            "vwap": None if vwap_unknown else candle.vwap,
             "volume": candle.volume,
-            "trades": candle.trades,
+            "trades": None if trades_unknown else candle.trades,
             "complete": True,
             "source": "synthesized",
             "price_basis": self._candle_price_basis_for(timeframe),
@@ -5438,6 +5443,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         Returns:
             The candle or ``None``, and the source versions that were read.
         """
+        self._derived_repair_unknown_stats.pop(key, None)
         repository = self.repository
         aggregator = self._candle_aggregator
         if repository is None or aggregator is None:
@@ -5473,8 +5479,24 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             repair_aggregator.fold(self._candle_update_from_row(row, key.symbol))
         for timeframe, candle in repair_aggregator.flush(window_end):
             if timeframe == key.timeframe and candle.interval_begin == key.window_begin:
+                self._record_derived_repair_unknown_stats(key, rows)
                 return candle, sources
         return None, sources
+
+    def _record_derived_repair_unknown_stats(
+        self, key: _CandleRepairKey, rows: list[CandleRow]
+    ) -> None:
+        """Preserve unknown VWAP or trade count when any constituent minute omits them."""
+        vwap_unknown = any(row["vwap"] is None and row["volume"] > 0 for row in rows)
+        trades_unknown = any(row["trades"] is None for row in rows)
+        if vwap_unknown or trades_unknown:
+            self._derived_repair_unknown_stats[key] = (vwap_unknown, trades_unknown)
+        else:
+            self._derived_repair_unknown_stats.pop(key, None)
+
+    def _allow_unknown_catchup_statistics(self) -> bool:
+        """Whether repaired 1m history for this venue may carry unknown VWAP or trades."""
+        return False
 
     def _candle_repair_source_ready(
         self,
@@ -5498,12 +5520,18 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             Whether exact historical or existing normal source requirements hold.
         """
         pending = self._pending_candle_repairs.get(key)
+        allow_unknown = self._allow_unknown_catchup_statistics()
         if pending is not None and pending.historical_only:
             return (
                 expected is not None
                 and len(rows) == len(expected)
                 and observed == expected
-                and all(is_complete_historical_minute(row, datetime.now(UTC)) for row in rows)
+                and all(
+                    is_complete_historical_minute(
+                        row, datetime.now(UTC), allow_unknown_statistics=allow_unknown
+                    )
+                    for row in rows
+                )
             )
         if self._candle_repair_requires_full_grid():
             return observed == _window_minutes(key.window_begin, window_seconds(key.timeframe))
@@ -5732,6 +5760,14 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             instrument_public_id, timeframe, candle.interval_begin, native_symbol
         )
         topic, candle_msg = self._synthesized_candle_message(candle, exchange, timeframe, public_id)
+        repair_key = _CandleRepairKey(native_symbol, timeframe, candle.interval_begin)
+        vwap_unknown, trades_unknown = self._derived_repair_unknown_stats.pop(
+            repair_key, (False, False)
+        )
+        if vwap_unknown:
+            candle_msg.vwap = None
+        if trades_unknown:
+            candle_msg.trades = None
         row = self._build_candle_row(
             candle_msg,
             instrument_public_id,
@@ -5739,6 +5775,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             complete=candle.complete,
             price_basis=self._candle_price_basis_for(timeframe),
         )
+        if vwap_unknown:
+            row["vwap"] = None
+        if trades_unknown:
+            row["trades"] = None
         if await self._publish_message(topic, candle_msg) is not None:
             self._voided_candle_windows.discard(
                 _CandleRepairKey(native_symbol, timeframe, candle.interval_begin)
@@ -6019,8 +6059,20 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         candidates = [row for row in rows if row["open_at"] < minute_floor]
         if any(not row["complete"] for row in candidates):
             return
+        tf_seconds = aggregator.timeframe_seconds(timeframe)
+        by_window: dict[datetime, list[CandleRow]] = {}
         for row in candidates:
+            open_at = row["open_at"]
+            window_begin = datetime.fromtimestamp(
+                int(open_at.timestamp()) // tf_seconds * tf_seconds, UTC
+            )
+            by_window.setdefault(window_begin, []).append(row)
             aggregator.seed_1m(timeframe, self._candle_update_from_row(row, native_symbol))
+        for window_begin, window_rows in by_window.items():
+            self._record_derived_repair_unknown_stats(
+                _CandleRepairKey(native_symbol, timeframe, window_begin),
+                window_rows,
+            )
 
     @staticmethod
     def _candle_update_from_row(row: CandleRow, symbol: str) -> CandleUpdate:

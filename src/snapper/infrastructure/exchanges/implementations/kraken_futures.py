@@ -106,6 +106,7 @@ from snapper.infrastructure.exchanges.execution_wire_receipts import (
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import is_execution_control_message
 from snapper.infrastructure.exchanges.execution_wire_receipts import private_message_wire_bytes
+from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_execution_routes import futures_execution_route
 from snapper.infrastructure.exchanges.kraken_futures_authenticated_socket import (
     authenticated_private_close_resolved,
@@ -132,6 +133,10 @@ from snapper.infrastructure.exchanges.kraken_futures_balance_stream import (
     KrakenFuturesBalanceStream,
 )
 from snapper.infrastructure.exchanges.kraken_futures_balance_stream import futures_balance_channel
+from snapper.infrastructure.exchanges.kraken_futures_closed_candles import FuturesClosedCandle
+from snapper.infrastructure.exchanges.kraken_futures_closed_candles import (
+    parse_kraken_futures_closed_candles,
+)
 from snapper.infrastructure.exchanges.kraken_futures_discovery import load_futures_public_markets
 from snapper.infrastructure.exchanges.kraken_futures_private_receive import (
     bind_owned_futures_private_callback,
@@ -1031,6 +1036,44 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             sync_call=self._ccxt_client.load_markets,
         )
 
+    async def disconnect_websocket(self) -> None:
+        """Close only the public WebSocket client while keeping REST catchup usable."""
+        client = self._ws_client
+        if client and await self._bounded_ws_close(client, "WS"):
+            if self._ws_client is client:
+                self._ws_client = None
+
+    def trade_live_since(self, ws_symbol: str) -> float | None:
+        """Return when ``ws_symbol``'s trade subscription entered its current live stretch.
+
+        Args:
+            ws_symbol: Kraken Futures wire product identifier (e.g. ``PF_XBTUSD``).
+
+        Returns:
+            Wall-clock UNIX time when the trade stream became live, or ``None``.
+        """
+        return self._health_tracker.live_since("trade", ws_symbol)
+
+    def await_trade_replay(self, ws_symbols: list[str]) -> int:
+        """Mark trade streams pending reconnect replay so unconfirmed minutes stay withheld.
+
+        Args:
+            ws_symbols: Wire product identifiers whose trade subscriptions must replay.
+
+        Returns:
+            Number of tracked trade streams marked awaiting replay.
+        """
+        return self._health_tracker.await_replay("trade", ws_symbols)
+
+    def reset_trade_candle_epoch(self) -> None:
+        """Discard partial trade-built candle state across a feed break."""
+        self._candle_builder = TradeCandleBuilder(interval_seconds=60)
+        while True:
+            try:
+                self._candle_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     async def disconnect(self) -> None:
         """Close all Kraken Futures connections.
 
@@ -1824,6 +1867,41 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             last=float(data.get("last") or 0),
             timestamp=float(data.get("timestamp") or 0) / 1000,
         )
+
+    async def get_closed_1m_candles(
+        self, symbol: str, start: datetime, end: datetime
+    ) -> list[FuturesClosedCandle]:
+        """Acquire closed 1m Kraken Futures Charts candles in one routed REST call.
+
+        Args:
+            symbol: Canonical native Kraken Futures symbol (e.g. ``BTC-USD-PERP``).
+            start: Inclusive whole-minute UTC lower bound.
+            end: Exclusive whole-minute UTC closed horizon.
+
+        Returns:
+            Validated strictly ascending closed 1m candles inside ``[start, end)``.
+
+        Raises:
+            ValueError: When the symbol, window, or venue response fails validation.
+            Exception: Propagates routed REST failures unchanged.
+        """
+        product = native_to_kraken_futures_ws(symbol)
+        request = ClosedCandleRequest(symbol, product, start, end, datetime.now(UTC))
+        parameters: dict[str, str | int] = {
+            "symbol": product,
+            "price_type": "trade",
+            "interval": "1m",
+            "from": int(start.timestamp()),
+            "to": int(end.timestamp()) - 1,
+        }
+        self._record_rest_call()
+        payload = await self._dispatch_routed_rest(
+            operation="closed_ohlc_catchup",
+            kind="public_read",
+            target=ccxt_proxy_target(self._ccxt_client),
+            sync_call=lambda: self._ccxt_client.chartsGetPriceTypeSymbolInterval(parameters),
+        )
+        return parse_kraken_futures_closed_candles(payload, request)
 
     async def get_ohlcv(
         self,

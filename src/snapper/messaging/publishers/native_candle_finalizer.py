@@ -123,30 +123,44 @@ def _closed_historical_minute(opened: datetime, closed_before: datetime) -> bool
     )
 
 
-def is_complete_historical_minute(row: CandleRow, closed_before: datetime) -> bool:
+def _valid_historical_statistics(row: CandleRow, *, allow_unknown: bool) -> bool:
+    """Validate optional historical VWAP and trade count under venue provenance rules."""
+    vwap = row["vwap"]
+    if vwap is None:
+        if not allow_unknown:
+            return False
+    elif not _finite_historical_candle_number(vwap) or vwap < 0:
+        return False
+    trades = row["trades"]
+    if trades is None:
+        return allow_unknown
+    return type(trades) is int and trades >= 0
+
+
+def is_complete_historical_minute(
+    row: CandleRow, closed_before: datetime, *, allow_unknown_statistics: bool = False
+) -> bool:
     """Validate full original minute fields without inventing nullable values.
 
     Args:
         row: Actual persisted minute observation re-read for historical synthesis.
         closed_before: Exclusive horizon through which minutes are fully closed.
+        allow_unknown_statistics: Permit ``vwap=None`` and ``trades=None`` for
+            venues whose native history reports OHLCV without those fields.
 
     Returns:
         Whether boundary, completeness and every required business field are usable.
     """
-    values = (row["open"], row["high"], row["low"], row["close"], row["volume"], row["vwap"])
+    values = (row["open"], row["high"], row["low"], row["close"], row["volume"])
     if row["complete"] is not True or row["timeframe"] != "1m":
         return False
     if not all(_finite_historical_candle_number(value) for value in values):
         return False
-    trades = row["trades"]
-    if type(trades) is not int:
+    if not _valid_historical_statistics(row, allow_unknown=allow_unknown_statistics):
         return False
-    vwap = cast(float, row["vwap"])
     return all(
         (
-            trades >= 0,
             row["volume"] >= 0,
-            vwap >= 0,
             row["low"] > 0,
             row["low"] <= min(row["open"], row["close"]),
             row["high"] >= max(row["open"], row["close"], row["low"]),
