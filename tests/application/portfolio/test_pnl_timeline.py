@@ -409,6 +409,50 @@ class TestMachineReadableIncompletenessReasons:
         assert raw.points[4].incompleteness_reasons == ()
         assert sampled.points == (raw.points[4],)
 
+    @pytest.mark.parametrize(
+        ("granularity", "endpoints"),
+        [("5m", [*range(4, 90, 5), 90]), ("1h", [59, 90]), ("1d", [90])],
+    )
+    def test_coarse_series_equals_the_minute_series_and_values_only_endpoints(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        granularity: str,
+        endpoints: list[int],
+    ) -> None:
+        """Reaching an endpoint without valuing the minutes before it changes nothing.
+
+        Given: Fills, accruals and an order regression between the endpoints,
+        When: The same window is built per minute and at a coarse interval,
+        Then: Every endpoint is identical and no other minute was valued.
+        """
+        executions = (
+            _exec("I1", 1, 1, "buy", 2.0, 100.0, fee=0.3),
+            _exec("I1", 2, 31, "sell", 0.5, 104.0, fee=0.1),
+            _exec("I1", 3, 57, "sell", 0.5, 103.0, fee=0.1),
+            _exec("I1", 4, 52, "buy", 0.25, 101.0, fee=0.1),
+            _exec("I2", 5, 62, "buy", 1.0, 50.0, fee=0.2),
+        )
+        accruals = (TimelineAccrual("I1", _m(33), -0.7), TimelineAccrual("I2", _m(71), 0.4))
+        marks: MarkMap = {
+            (instrument, _m(minute)): price + minute / 10
+            for instrument, price in (("I1", 100.0), ("I2", 50.0))
+            for minute in range(91)
+        }
+        raw = build_pnl_timeline(executions, accruals, marks, _window(0, 90))
+        valued: list[datetime] = []
+        value_point = pnl_timeline._value_point
+
+        def record_value_point(context: _PointValuationContext) -> PnlTimelinePoint:
+            """Record each valued minute and delegate to the real valuation."""
+            valued.append(context.point_time)
+            return value_point(context)
+
+        monkeypatch.setattr(pnl_timeline, "_value_point", record_value_point)
+        coarse = build_pnl_timeline(executions, accruals, marks, _window(0, 90, granularity))
+
+        assert coarse.points == tuple(raw.points[index] for index in endpoints)
+        assert valued == [_m(index) for index in endpoints]
+
     def test_unstamped_unavailable_basis_fails_loudly(self) -> None:
         """A future basis path cannot silently invent a fallback reason."""
         unstamped_basis_context = _PointValuationContext(

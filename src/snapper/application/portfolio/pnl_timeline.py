@@ -116,7 +116,8 @@ checklist:
   components this endpoint value equals the sum of every per-minute delta from t0
   through the bucket end (the flow-preserving reduction the checklist demands);
   for the stock components it is the required endpoint value. A bucket's
-  ``valuation_status`` is therefore its endpoint minute's status.
+  ``valuation_status`` is therefore its endpoint minute's status. Events replay
+  through every minute, but only the published endpoints are valued.
 - **Work budget.** Pool keys are indexed once by instrument in deterministic
   order. Each minute visits each indexed pool at most once for valuation, and an
   accrual visits only its instrument's pools; neither path scans the full book
@@ -3237,26 +3238,23 @@ def _value_point(context: _PointValuationContext) -> PnlTimelinePoint:
     return _finalize_valued_point(prepared, context.point_time, accumulator, attribution)
 
 
-def _downsample(points: Sequence[PnlTimelinePoint], step: int) -> list[PnlTimelinePoint]:
-    """Reduce the 1m series to the requested bucket width by endpoint selection.
+def _served_point_indices(point_count: int, step: int) -> frozenset[int]:
+    """Select the minute-grid indices a reduced series publishes.
 
     Each bucket of ``step`` consecutive 1m points is represented by its last
     point. The cumulative flow components at that endpoint equal the summed
     per-minute deltas across the bucket, and the stock components are the
     endpoint values, so one endpoint selection satisfies both the flow and stock
-    downsampling rules.
+    downsampling rules. No other minute is published, so no other is valued.
 
     Args:
-        points: The ordered 1m points.
-        step: Bucket width in minutes (``1`` returns the series unchanged).
+        point_count: Number of minutes in the grid.
+        step: Bucket width in minutes (``1`` selects every minute).
 
     Returns:
-        The downsampled points.
+        The last grid index of every bucket, the final one possibly partial.
     """
-    result: list[PnlTimelinePoint] = []
-    for start in range(0, len(points), step):
-        result.append(points[min(start + step, len(points)) - 1])
-    return result
+    return frozenset(min(start + step, point_count) - 1 for start in range(0, point_count, step))
 
 
 @dataclass
@@ -4192,14 +4190,29 @@ def _point_valuation_context(
     )
 
 
-def _build_minute_points(
+def _build_served_points(
     state: _TimelineBuildState,
     evidence: _TimelineBuildEvidence,
     schedule: _TimelineSchedule,
+    step: int,
 ) -> tuple[list[PnlTimelinePoint], _EventCursor]:
-    """Walk the minute grid while preserving event and withholding order."""
+    """Walk every grid minute in event order and value only the published ones.
+
+    Events and withholding boundaries still advance minute by minute, so the
+    state reaching a published minute does not depend on the bucket width.
+
+    Args:
+        state: Mutable replay state seeded from the opening.
+        evidence: Marks, lineage and incompleteness evidence of this build.
+        schedule: Prepared events, shadow boundaries and the minute grid.
+        step: Bucket width in minutes.
+
+    Returns:
+        The published points in order and the final event cursor.
+    """
     cursor = _EventCursor()
-    minute_points: list[PnlTimelinePoint] = []
+    served = _served_point_indices(len(schedule.minute_grid), step)
+    points: list[PnlTimelinePoint] = []
     active_shadow_trigger: str | None = None
     for point_index, point_time in enumerate(schedule.minute_grid):
         if state.activation_time is None or point_time > state.activation_time:
@@ -4212,6 +4225,8 @@ def _build_minute_points(
             )
         if point_index in schedule.shadow_trigger_changes:
             active_shadow_trigger = schedule.shadow_trigger_changes[point_index]
+        if point_index not in served:
+            continue
         global_reasons = _point_global_reasons(
             state.activation_time,
             point_time,
@@ -4224,8 +4239,8 @@ def _build_minute_points(
             point_time,
             global_reasons,
         )
-        minute_points.append(_value_point(context))
-    return minute_points, cursor
+        points.append(_value_point(context))
+    return points, cursor
 
 
 def _captured_scope_maps(
@@ -4454,7 +4469,7 @@ def build_pnl_timeline(
     state = _initialize_timeline_state(opening)
     _validate_timeline_execution_scopes(state, executions)
     schedule = _timeline_schedule(state, executions, accruals, window, opening)
-    minute_points, cursor = _build_minute_points(state, evidence, schedule)
+    points, cursor = _build_served_points(state, evidence, schedule, step)
     if window.capture_checkpoint:
         closing_checkpoint, closing_checkpoint_refusal = _capture_closing_checkpoint(
             state,
@@ -4467,7 +4482,7 @@ def build_pnl_timeline(
         closing_checkpoint = None
         closing_checkpoint_refusal = None
     return PnlTimelineResult(
-        points=tuple(_downsample(minute_points, step)),
+        points=tuple(points),
         granularity=window.granularity,
         valuation_ccy=window.valuation_ccy,
         closing_checkpoint=closing_checkpoint,

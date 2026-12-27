@@ -21,6 +21,7 @@ from snapper.application.portfolio.pnl_anchor_identity import portfolio_pnl_anch
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioPnlPoint
 from snapper.data.models import VenueAccountObservation
+from snapper.data.repository import _PNL_EXACT_MINUTE_BATCH
 from snapper.data.repository import PortfolioPnlSampleConflictError
 from snapper.data.repository import PortfolioPnlSampleQuery
 from snapper.data.repository import PortfolioPnlSampleScope
@@ -1080,6 +1081,27 @@ async def test_range_read_applies_the_r4_predicate_set(
     assert all(row["point_kind"] == "sample" for row in windowed)
     clipped = await repository.get_portfolio_pnl_samples(_query(), _M2, _M2)
     assert [row["point_time"] for row in clipped] == [_M2]
+
+
+async def test_exact_minute_read_matches_the_range_read_across_batches(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """The exact read returns the range read's rows at its minutes only.
+
+    The listed minutes are unordered, repeated and more than one batch long, and
+    they include minutes with no row, a foreign epoch and a foreign calculation.
+    """
+    await _seed_read_fixture(repository)
+    absent = [_M5 + timedelta(minutes=offset) for offset in range(1, _PNL_EXACT_MINUTE_BATCH + 1)]
+    minutes = [*reversed(absent), _M5, _M3, _T0, _M1, _M3]
+    rows = await repository.get_portfolio_pnl_samples_at(_query(), minutes)
+    windowed = await repository.get_portfolio_pnl_samples(_query(), _T0, _M5)
+    assert rows == [row for row in windowed if row["point_time"] in {_M1, _M3}]
+    incomplete = await repository.get_portfolio_pnl_samples_at(
+        _query(), [_M1, _M2, _M3], status="incomplete"
+    )
+    assert [row["point_time"] for row in incomplete] == [_M2]
+    assert await repository.get_portfolio_pnl_samples_at(_query(), []) == []
 
 
 async def test_range_read_status_filter_selects_one_plane(

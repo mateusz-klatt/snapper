@@ -2230,7 +2230,7 @@ def _event_matches_create(dialect: str) -> tuple[ColumnElement[bool], ...]:
     )
 
 
-_PNL_FX_MINUTE_BATCH: Final[int] = 400
+_PNL_EXACT_MINUTE_BATCH: Final[int] = 400
 """Exact-minute batch size, kept well under the strictest driver parameter cap."""
 
 
@@ -7968,6 +7968,22 @@ class Repository(ABC):
         exact scope, epoch and calc_version) plus ``window_start <= point_time <=
         window_end`` and an optional ``valuation_status`` filter, ordered by
         ``point_time`` ascending.
+        """
+        ...
+
+    @abstractmethod
+    async def get_portfolio_pnl_samples_at(
+        self,
+        query: PortfolioPnlSampleQuery,
+        point_times: Sequence[datetime],
+        *,
+        status: str | None = None,
+    ) -> list[PortfolioPnlSampleRow]:
+        """Return active samples for one scope at exactly these minutes.
+
+        The same predicate set and order as :meth:`get_portfolio_pnl_samples`,
+        with the listed minutes in place of the inclusive window, so a coarse
+        series never loads the samples it does not publish.
         """
         ...
 
@@ -23782,6 +23798,43 @@ class SQLAlchemyRepository(Repository):
             rows = (await s.execute(stmt)).scalars().all()
             return [self._portfolio_pnl_sample_to_row(row) for row in rows]
 
+    async def get_portfolio_pnl_samples_at(
+        self,
+        query: PortfolioPnlSampleQuery,
+        point_times: Sequence[datetime],
+        *,
+        status: str | None = None,
+    ) -> list[PortfolioPnlSampleRow]:
+        """Return active samples for one scope at exactly these minutes.
+
+        Minutes are matched in ascending batches because the driver caps the
+        bound-parameter list. One session spans the batches, but each batch is
+        its own statement, so a sample written between two of them may or may
+        not be seen, as with any reader that runs beside the snapshotter.
+
+        Args:
+            query: Exact sample scope, epoch and calculation version.
+            point_times: Minutes to match; duplicates are read once.
+            status: Optional valuation-status filter.
+
+        Returns:
+            Matching samples ordered by ``point_time`` ascending.
+        """
+        wanted = sorted(set(point_times))
+        if not wanted:
+            return []
+        stmt = select(PortfolioPnlPoint).where(*self._portfolio_pnl_sample_query_filters(query))
+        if status is not None:
+            stmt = stmt.where(PortfolioPnlPoint.valuation_status == status)
+        stmt = stmt.order_by(PortfolioPnlPoint.point_time)
+        samples: list[PortfolioPnlSampleRow] = []
+        async with self.session() as s:
+            for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
+                batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
+                rows = await s.execute(stmt.where(PortfolioPnlPoint.point_time.in_(batch)))
+                samples.extend(self._portfolio_pnl_sample_to_row(row) for row in rows.scalars())
+        return samples
+
     async def get_portfolio_pnl_sample_peak(
         self, query: PortfolioPnlSampleQuery, before: datetime
     ) -> float | None:
@@ -27417,8 +27470,8 @@ class SQLAlchemyRepository(Repository):
             return IdAggregate(0, 0, 0, None)
         wanted = sorted(set(open_ats))
         total = IdAggregate(0, 0, 0, None)
-        for index in range(0, len(wanted), _PNL_FX_MINUTE_BATCH):
-            batch = wanted[index : index + _PNL_FX_MINUTE_BATCH]
+        for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
+            batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
             total = _combine_id_aggregates(
                 total, await self._pnl_fx_rate_candle_aggregate(planes, as_of, batch)
             )
@@ -27466,7 +27519,7 @@ class SQLAlchemyRepository(Repository):
         """Aggregate consumed event-FX candles per ``(base, quote, exchange)`` plane.
 
         Runs over :meth:`_scope_pnl_fx_rate_candles` batched by
-        :data:`_PNL_FX_MINUTE_BATCH`, grouping by plane and combining batch
+        :data:`_PNL_EXACT_MINUTE_BATCH`, grouping by plane and combining batch
         aggregates per plane via :func:`_combine_id_aggregates`. Planes with no
         matching rows are omitted from the returned map.
 
@@ -27483,8 +27536,8 @@ class SQLAlchemyRepository(Repository):
             return {}
         wanted = sorted(set(open_ats))
         by_plane: dict[PnlFxRatePlane, IdAggregate] = {}
-        for index in range(0, len(wanted), _PNL_FX_MINUTE_BATCH):
-            batch = wanted[index : index + _PNL_FX_MINUTE_BATCH]
+        for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
+            batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
             batch_by_plane = await self._pnl_fx_rate_candle_aggregates_by_plane(
                 planes, as_of, batch
             )
@@ -27857,8 +27910,8 @@ class SQLAlchemyRepository(Repository):
             return []
         wanted = sorted(set(open_ats))
         planes: set[PnlFxRatePlane] = set()
-        for index in range(0, len(wanted), _PNL_FX_MINUTE_BATCH):
-            batch = wanted[index : index + _PNL_FX_MINUTE_BATCH]
+        for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
+            batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
             planes.update(
                 await self._pnl_fx_rate_exchanges(pairs, as_of, Candle.open_at.in_(batch))
             )
@@ -27973,8 +28026,8 @@ class SQLAlchemyRepository(Repository):
             return []
         wanted = sorted(set(open_ats))
         rows: list[PnlFxRateRow] = []
-        for index in range(0, len(wanted), _PNL_FX_MINUTE_BATCH):
-            batch = wanted[index : index + _PNL_FX_MINUTE_BATCH]
+        for index in range(0, len(wanted), _PNL_EXACT_MINUTE_BATCH):
+            batch = wanted[index : index + _PNL_EXACT_MINUTE_BATCH]
             rows.extend(await self._pnl_fx_rate_candles(planes, as_of, Candle.open_at.in_(batch)))
         rows.sort(key=_pnl_fx_rate_row_order)
         return rows
