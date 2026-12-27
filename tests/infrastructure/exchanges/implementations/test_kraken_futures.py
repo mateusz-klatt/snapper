@@ -8503,7 +8503,8 @@ class TestConvertSdkOrderFillProvenance:
             out-of-order, malformed, and empty payloads,
         When: auth_client.get_order_fills("ord-1") is called,
         Then: valid fills are deduplicated, chronologically sorted, preserve fee-less items as
-            None without guessing, and any malformed matching row or envelope returns None.
+            None without guessing, any malformed matching row or envelope returns None, and a
+            usable list without a fill of the order returns an empty list.
         """
         assert auth_client._trade_client is not None
         auth_client._trade_client.get_fills = MagicMock(
@@ -8572,9 +8573,12 @@ class TestConvertSdkOrderFillProvenance:
         assert fills[2].fee_currency == "BTC"
         assert fills[2].liquidity_ind is None
 
+        for listed in ([], [{"order_id": "ord-2", "fill_id": "f-other"}]):
+            auth_client._trade_client.get_fills = MagicMock(return_value={"fills": listed})
+            assert await auth_client.get_order_fills("ord-1") == []
+
         bad_payloads: tuple[dict[str, object], ...] = (
             {"fills": "not-a-list"},
-            {"fills": []},
             {
                 "fills": [
                     {

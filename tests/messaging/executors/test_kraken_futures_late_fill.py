@@ -720,6 +720,90 @@ async def test_cancel_that_never_gets_a_quantity_closes_without_one(venue: _Venu
     assert set(venue.recorded) == {None}
 
 
+def _unusable_fills() -> _Fills:
+    """Return a list of fills whose entry for the order lacks its ID."""
+    fills = _fills(2.0)
+    fills["fills"][0]["fill_id"] = None
+    return fills
+
+
+@pytest.mark.parametrize("answers_first", [0, 2], ids=["never-read", "read-before"])
+@pytest.mark.parametrize(
+    "outage", [ConnectionRefusedError("offline"), _unusable_fills()], ids=["failed", "unusable"]
+)
+async def test_outage_of_the_fills_alone_never_closes_the_order(
+    venue: _Venue, outage: OSError | _Fills, answers_first: int
+) -> None:
+    """Don't take a list of fills that can't be read for an empty one.
+
+    Given: A status that stays ``CANCELLED`` with ``filled: null``, and a list of fills that
+        can't be read or used, from the start or after two empty answers.
+    When: That lasts longer than the review, and the list then shows the whole order.
+    Then: The order was still tracked, and the fill is booked once.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    venue.library.get_orders_status.return_value = _cancelled_status(2.0, None)
+    broken: dict[str, object] = (
+        {"side_effect": outage} if isinstance(outage, OSError) else {"return_value": outage}
+    )
+    if not answers_first:
+        venue.library.get_fills.configure_mock(**broken)
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    for _ in range(answers_first):
+        await venue.reconcile(61)
+    venue.library.get_fills.configure_mock(**broken)
+    for _ in range(7):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0, True)
+    venue.library.get_fills.configure_mock(side_effect=None, return_value=_fills(2.0))
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (2.0, False, 1)
+
+
+async def test_first_empty_list_after_an_outage_does_not_close_the_order(venue: _Venue) -> None:
+    """Wait for a second answer after an outage at the end of the review.
+
+    Given: Empty answers until the list of fills fails at the end of the review.
+    When: The list answers again and is still empty.
+    Then: The first answer leaves the order tracked, and the second closes it.
+    """
+    await venue.cancel()
+    await venue.reconcile(300)
+    venue.library.get_fills.side_effect = OSError("offline")
+    await venue.reconcile(61)
+    assert venue.tracked
+    venue.library.get_fills.side_effect = None
+    await venue.reconcile(61)
+    assert venue.tracked
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0, False)
+    assert set(venue.recorded) == {None}
+
+
+async def test_contradictory_quantity_that_is_booked_proves_nothing(venue: _Venue) -> None:
+    """Go on with the review when Kraken repeats the booked part without proof.
+
+    Given: A booked 0.5 of 2.0, and a status ``CANCELLED`` that states 0.5 as filled but
+        1.0 as the size.
+    When: Reconciliation reads it, and the list of fills shows another 1.0 a minute later.
+    Then: The order stays tracked, the 1.0 is booked once, and the order closes with 1.5.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    venue.library.get_fills.return_value = _fills(0.5)
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.booked == 0.5
+    venue.library.get_orders_status.return_value = _cancelled_status(1.0, 0.5)
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert (venue.booked, venue.tracked) == (0.5, True)
+    venue.library.get_orders_status.return_value = {"orders": []}
+    venue.library.get_fills.return_value = _fills(0.5, 1.0)
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (1.5, False, 2)
+    assert venue.recorded[-1] == 1.5
+
+
 @pytest.mark.parametrize(
     ("quantity", "filled"), [(2.0, 0.0), (1.5, 0.5)], ids=["nothing", "partial"]
 )
@@ -740,21 +824,24 @@ async def test_cancel_with_a_filled_quantity_closes_at_once(
 
 
 @pytest.mark.parametrize(
-    ("filled", "verdict"), [(None, "unverifiable"), (0.0, "terminal")], ids=["unknown", "nothing"]
+    ("quantity", "filled", "verdict"),
+    [(2.0, None, "unverifiable"), (1.0, 0.5, "unverifiable"), (2.0, 0.0, "terminal")],
+    ids=["unknown", "contradictory", "nothing"],
 )
-async def test_restart_keeps_a_cancel_without_a_filled_quantity(
-    venue: _Venue, filled: float | None, verdict: str
+async def test_restart_keeps_a_cancel_without_a_proven_quantity(
+    venue: _Venue, quantity: float, filled: float | None, verdict: str
 ) -> None:
-    """Don't close an order at the restart whose final fill Kraken doesn't state.
+    """Don't close an order at the restart whose final fill Kraken doesn't prove.
 
-    Given: An order from the database whose status is ``CANCELLED``, with or without a quantity.
+    Given: An order for 2.0 from the database whose status is ``CANCELLED``, with a filled
+        quantity that is missing, contradicts the size, or is a plain zero.
     When: The recovery asks Kraken for it.
-    Then: Without a quantity it is unverifiable, so it stays tracked for reconciliation.
+    Then: Without proof it is unverifiable, so it stays tracked for reconciliation.
     """
-    venue.library.get_orders_status.return_value = _cancelled_status(2.0, filled)
+    venue.library.get_orders_status.return_value = _cancelled_status(quantity, filled)
     order = cast(OrderRow, {"instrument": "BTC-USD-PERP"})
     snapshot, classification = await venue.executor._resolve_recovery_snapshot(
         "ex-1", order, {}, ExchangeEnum.KRAKEN_FUTURES
     )
     assert classification == verdict
-    assert (snapshot is None) is (filled is None)
+    assert (snapshot is None) is (verdict == "unverifiable")

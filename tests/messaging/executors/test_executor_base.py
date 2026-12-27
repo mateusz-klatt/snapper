@@ -20480,7 +20480,9 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         clock.monotonic.return_value = 521.0
         await _retry_terminals(ex, exchange)
         assert ("c1" in ex.pending_orders) is (exchange == "kraken_futures")
-        cast(MagicMock, ex.exchange_client).get_order.side_effect = OrderNotFoundError("c1")
+        client = cast(MagicMock, ex.exchange_client)
+        client.get_order.side_effect = OrderNotFoundError("c1")
+        client.get_order_fills = AsyncMock(return_value=[])
         for later in (522.0, 582.0):
             clock.monotonic.return_value = later
             await _retry_terminals(ex, exchange)
@@ -20501,7 +20503,9 @@ async def test_restarted_futures_review_keeps_its_original_end() -> None:
     events = repo.get_order_lifecycle_events.return_value
     recorded_at = datetime.now(UTC) - timedelta(seconds=100)
     events[:] = [{**events[0], "cum_fill_size": None, "timestamp": recorded_at}]
-    cast(MagicMock, ex.exchange_client).get_order.side_effect = OrderNotFoundError("c1")
+    client = cast(MagicMock, ex.exchange_client)
+    client.get_order.side_effect = OrderNotFoundError("c1")
+    client.get_order_fills.return_value = []
     with patch.object(base_module, "time", wraps=time_module) as clock:
         clock.monotonic.return_value = 1000.0
         await ex._recover_pending_orders("kraken_futures")
