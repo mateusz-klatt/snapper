@@ -13,7 +13,9 @@ from snapper.application.portfolio.pnl_timeline import PnlTimelineWorkBudgetErro
 from snapper.application.portfolio.pnl_timeline import published_minutes
 from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPolicy
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
+from snapper.application.portfolio.pnl_timeline_service import _ballot_fx_minutes
 from snapper.application.portfolio.pnl_timeline_service import _coarse_gap_intervals
+from snapper.application.portfolio.pnl_timeline_service import _FxRequest
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.data.repository import Repository
 from snapper.data.repository_types import InstrumentSymbolRefRow
@@ -297,6 +299,116 @@ async def test_request_within_the_limit_elects_its_venue_with_every_minute() -> 
     by_minute = {point.point_time: point for point in results[0].points}
     assert [by_minute[point.point_time] for point in results[1].points] == list(results[1].points)
     assert results[1].points[-1].fee_pnl == pytest.approx(-1.1)
+
+
+@pytest.mark.usefixtures("_sparse_reads")
+@pytest.mark.parametrize(
+    ("kraken_minutes", "walutomat_minutes"),
+    [
+        ([200, *range(59, 1439, 60)], [200, 1439, 1500]),
+        (range(30, 1411, 60), [175, 1415, 1475]),
+    ],
+    ids=["both price the fee", "neither prices the fee"],
+)
+async def test_every_coarse_granularity_books_the_same_fee(
+    kraken_minutes: Sequence[int], walutomat_minutes: Sequence[int]
+) -> None:
+    """The chosen granularity never changes a fee or a shared endpoint.
+
+    Given: A held position and a fee in EUR at minute 200. One venue prices most
+        hourly endpoints at 1.10, the other the daily endpoints at 1.20. In the
+        second case both have only earlier rates for the fee and the endpoints.
+    When: The window is read sparsely per five minutes, hour and day.
+    Then: All of them publish the same money at the daily endpoints.
+    """
+    rates = [_fx_row("EUR", "USD", minute, 1.1) for minute in kraken_minutes] + [
+        _fx_row("EUR", "USD", minute, 1.2, exchange="walutomat") for minute in walutomat_minutes
+    ]
+    results = [
+        await _series(
+            _BoundedRepo(
+                executions=[_exec_row(_I1, 1, 200, "buy", 1.0, 100.0, 1.0, "EUR")],
+                refs=[_ref(_I1, "BTC-EUR", "EUR")],
+                candles=[_candle(_m(minute), 110.0) for minute in range(-1, _SPAN)],
+                fx_rows=rates,
+            ),
+            granularity,
+        )
+        for granularity in ("1d", "1h", "5m")
+    ]
+    daily = {point.point_time: point for point in results[0].points}
+    assert len(daily) == 2
+    for result in results[1:]:
+        shared = {p.point_time: p for p in result.points if p.point_time in daily}
+        assert shared == daily
+    assert results[0].points[-1].fee_pnl != 0.0
+
+
+async def test_ninety_day_fee_does_not_depend_on_the_granularity() -> None:
+    """A long request books one fee per event at the real work limits.
+
+    Given: Ninety days of two instruments and a fee in EUR that two venues price.
+        One covers most hourly endpoints at 1.10, the other the daily ones at 1.20.
+    When: The window is requested per hour and per day.
+    Then: Both report the same fee, and the points they share are equal.
+    """
+    span = 90 * 24 * 60
+    daily = published_minutes(_T0, _m(span), "1d")
+    hourly = published_minutes(_T0, _m(span), "1h")
+    offsets = [int((minute - _T0).total_seconds() // 60) for minute in hourly]
+    daily_offsets = [int((minute - _T0).total_seconds() // 60) for minute in daily]
+    results = [
+        await _series(
+            _BoundedRepo(
+                executions=[
+                    _exec_row(_I1, 1, 200, "buy", 1.0, 100.0, 1.0, "EUR"),
+                    _exec_row(_I2, 2, 5, "buy", 1.0, 100.0, 0.0, "USD"),
+                ],
+                refs=[_ref(_I1, "BTC-EUR", "EUR"), _ref(_I2, "SOL-USD", "USD")],
+                candles=[
+                    _candle(minute - timedelta(minutes=1), 110.0, instrument)
+                    for minute in hourly
+                    for instrument in (_I1, _I2)
+                ],
+                fx_rows=[
+                    _fx_row("EUR", "USD", minute, 1.1)
+                    for minute in (200, *offsets)
+                    if minute not in daily_offsets
+                ]
+                + [
+                    _fx_row("EUR", "USD", minute, 1.2, exchange="walutomat")
+                    for minute in (200, *daily_offsets)
+                ],
+            ),
+            granularity,
+            span=span,
+        )
+        for granularity in ("1h", "1d")
+    ]
+    by_time = {point.point_time: point for point in results[0].points}
+    assert [by_time[point.point_time] for point in results[1].points] == list(results[1].points)
+    assert results[1].points[-1].fee_pnl == pytest.approx(-1.2)
+
+
+def test_pair_without_a_shared_minute_votes_with_its_own() -> None:
+    """A pair that no other granularity shares still elects a venue.
+
+    Given: One pair read at a daily endpoint and at another minute, and a second
+        pair read only at a minute that is no daily endpoint.
+    When: The voting minutes of a coarse series are derived.
+    Then: The first pair votes with its daily endpoint and the second with its own.
+    """
+    euro, pound = ("EUR", "USD"), ("GBP", "USD")
+    marks = {_I1: {euro: {_m(59), _m(1439)}, pound: {_m(119)}}}
+    request = _FxRequest(
+        mark_requirements=marks,
+        event_requirements={},
+        identity_planes={},
+        as_of=_m(_SPAN),
+        valuation_ccy="USD",
+        ballot_minutes=frozenset({_m(1439)}),
+    )
+    assert _ballot_fx_minutes(request, marks) == {_I1: {euro: {_m(1439)}, pound: {_m(119)}}}
 
 
 async def test_exact_valuation_is_never_read_sparsely() -> None:

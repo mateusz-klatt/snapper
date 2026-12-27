@@ -951,6 +951,29 @@ class TestGetPnlFxRateCandles:
             (_M, "USD", "EUR", "kraken", 0.8),
         ]
 
+    async def test_unsorted_overlapping_intervals_return_each_rate_once(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The order and overlap of the intervals don't change what is read.
+
+        Given: Rates on two consecutive minutes.
+        When: They are requested by unsorted overlapping intervals, in one
+            statement and in several.
+        Then: Both ways return each rate once, in time order.
+        """
+        first, last = _M - timedelta(minutes=1), _M
+        intervals = [(last, last), (first, last), (first, first)]
+        for size in (100, 1):
+            monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", size)
+            rows = await repository.get_pnl_fx_rate_candles(
+                [("EUR", "USD", "kraken")],
+                first,
+                last,
+                _NOW + timedelta(days=1),
+                open_intervals=intervals,
+            )
+            assert [row["close"] for row in rows] == [1.20, 1.25]
+
     async def test_matches_exact_currency_legs_and_exchange(
         self, repository: SQLAlchemyRepository
     ) -> None:

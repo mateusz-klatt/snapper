@@ -327,7 +327,8 @@ PNL_TIMELINE_DENSE_WORK_UNITS: Final[int] = PNL_TIMELINE_MAX_WORK_UNITS
 Shared FX venues are elected by how many valued minutes they cover, so a series
 that reads fewer minutes can elect another venue and publish other money. A coarse
 request that fits this limit therefore reads and votes with every minute. Only a
-request too large for that reads its published minutes alone.
+request too large for that reads its published minutes alone, and votes with the
+minutes every coarse granularity shares, so all of them elect the same venue.
 """
 
 PNL_TIMELINE_MARKER_LIMIT: Final[int] = 2_000
@@ -2789,6 +2790,17 @@ class _SeriesGrid:
     def valued_points(self) -> int:
         """Return how many grid minutes this series values."""
         return self.raw_minutes if self.coarse_minutes is None else len(self.coarse_minutes)
+
+    @property
+    def ballot_minutes(self) -> frozenset[datetime] | None:
+        """Return the published minutes that every coarse granularity has in common.
+
+        Bucket widths divide each other and start at the same minute, so the daily
+        endpoints are published at every granularity. ``None`` means every minute.
+        """
+        if self.coarse_minutes is None:
+            return None
+        return frozenset(published_minutes(self.from_time, self.to_time, "1d"))
 
     def for_work(self, participants: int) -> _SeriesGrid:
         """Read every minute when that fits the dense limit, and bound the work.
@@ -5763,6 +5775,10 @@ class _FxRequest:
     consumers receive a plane, yet never votes for a plane on a pair that has an
     exact-consuming minute. Without that separation a carried minute could move
     the election and change the value of a minute that has exact evidence.
+
+    ``ballot_minutes`` restricts the marks that vote in a coarse series to those
+    that every granularity of the same window reads. Events always vote. Without it
+    the granularity could elect another venue and change a booked fee.
     """
 
     mark_requirements: Mapping[str, _FxMinuteRequirements]
@@ -5772,6 +5788,7 @@ class _FxRequest:
     valuation_ccy: str
     carried_mark_requirements: Mapping[str, _FxMinuteRequirements] = field(default_factory=dict)
     coarse_minutes: tuple[datetime, ...] | None = None
+    ballot_minutes: frozenset[datetime] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -5819,7 +5836,8 @@ class _FxMinuteSets:
         exact: Minutes consumed by an exact mark or an event, by instrument and pair.
         consumers: Who must receive a plane, which also includes carried marks.
         voters: Minutes that decide between planes; a carried mark votes only on
-            a pair nobody consumes exactly.
+            a pair nobody consumes exactly, and a coarse series only with minutes
+            that every granularity shares.
         mark_reads: Mark minutes per pair that bound discovery and candle loading.
     """
 
@@ -5836,7 +5854,7 @@ def _fx_minute_sets(request: _FxRequest) -> _FxMinuteSets:
     return _FxMinuteSets(
         exact=exact,
         consumers=_merge_instrument_fx_minutes(exact, carried),
-        voters=_election_fx_minutes(exact, carried),
+        voters=_ballot_fx_minutes(request, _election_fx_minutes(exact, carried)),
         mark_reads=_collapse_fx_minutes(
             _merge_instrument_fx_minutes(request.mark_requirements, carried)
         ),
@@ -5866,6 +5884,53 @@ def _election_fx_minutes(
             if pair not in exact_pairs:
                 voting.setdefault(instrument_public_id, {}).setdefault(pair, set()).update(minutes)
     return voting
+
+
+def _within_ballot(
+    requirements: Mapping[str, _FxMinuteRequirements], ballot: frozenset[datetime]
+) -> _FxInstrumentRequirements:
+    """Keep the required minutes inside the ballot, dropping pairs without any."""
+    kept: _FxInstrumentRequirements = {}
+    for instrument_public_id, pairs in requirements.items():
+        for pair, minutes in pairs.items():
+            shared = ballot.intersection(minutes)
+            if shared:
+                kept.setdefault(instrument_public_id, {})[pair] = set(shared)
+    return kept
+
+
+def _ballot_fx_minutes(
+    request: _FxRequest, voters: _FxInstrumentRequirements
+) -> _FxInstrumentRequirements:
+    """Let a coarse series vote only with minutes that every granularity reads.
+
+    A pair without such a minute has no event and no daily point, so no other
+    granularity shares a value with it, and all its own minutes vote.
+
+    Args:
+        request: Consumers and the shared minutes, ``None`` for a dense series.
+        voters: Voting minutes when every published minute counts.
+
+    Returns:
+        Voting minutes by instrument and pair.
+    """
+    ballot = request.ballot_minutes
+    if ballot is None:
+        return voters
+    shared = _election_fx_minutes(
+        _merge_instrument_fx_minutes(
+            _within_ballot(request.mark_requirements, ballot), request.event_requirements
+        ),
+        _within_ballot(request.carried_mark_requirements, ballot),
+    )
+    decided = {pair for pairs in shared.values() for pair in pairs}
+    remaining = {
+        instrument_public_id: {
+            pair: minutes for pair, minutes in pairs.items() if pair not in decided
+        }
+        for instrument_public_id, pairs in voters.items()
+    }
+    return _merge_instrument_fx_minutes(shared, remaining)
 
 
 @pnl_read_stage("fx")
@@ -6270,6 +6335,22 @@ async def _discover_carry_only_planes(
         election.candidate_planes.setdefault(pair, set()).update(planes)
 
 
+def _first_covered_fx_plane(
+    pair: FxPairKey,
+    ballots: Sequence[set[datetime]],
+    candidates: set[PnlFxRatePlane],
+    evidence: Sequence[PnlFxRateRow],
+    valuation_ccy: str,
+) -> PnlFxRatePlane | None:
+    """Return the winner of the first ballot that any candidate can serve."""
+    for minutes in ballots:
+        covered = _covered_fx_minutes({pair: minutes}, evidence, FX_CARRY_BOUND)
+        selected = _preferred_fx_plane(pair, minutes, candidates, covered, valuation_ccy)
+        if selected is not None:
+            return selected
+    return None
+
+
 async def _pin_carry_only_planes(
     repo: Repository,
     election: _FxElection,
@@ -6300,14 +6381,15 @@ async def _pin_carry_only_planes(
                 await _first_carry_evidence(repo, group.minutes, candidates, request.as_of, budget)
             )
     evidence = [*election.rows, *rows]
+    events = _collapse_fx_minutes(request.event_requirements)
     for key, group in ordered:
         _, pair = key
-        selected = _preferred_fx_plane(
-            pair,
-            group.minutes,
-            _fx_group_candidates(key, election, request.identity_planes),
-            _covered_fx_minutes({pair: group.minutes}, evidence, FX_CARRY_BOUND),
-            request.valuation_ccy,
+        candidates = _fx_group_candidates(key, election, request.identity_planes)
+        ballots = [group.minutes]
+        if request.ballot_minutes is not None:
+            ballots.insert(0, group.minutes & (request.ballot_minutes | events.get(pair, set())))
+        selected = _first_covered_fx_plane(
+            pair, ballots, candidates, evidence, request.valuation_ccy
         )
         if selected is None:
             continue
@@ -9316,6 +9398,7 @@ async def build_wallet_pnl_series(
                     valuation_ccy=valuation_ccy,
                     carried_mark_requirements=mark_carry.fx_requirements,
                     coarse_minutes=grid.coarse_minutes,
+                    ballot_minutes=grid.ballot_minutes,
                 ),
                 replay=replay,
                 market_refs=market_refs,

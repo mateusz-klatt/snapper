@@ -2238,6 +2238,25 @@ _PNL_EXACT_MINUTE_BATCH: Final[int] = 400
 _PNL_OPEN_INTERVAL_BATCH: Final[int] = 100
 """Candle-open intervals matched by one statement."""
 
+_PNL_SOURCE_SERIES_BATCH: Final[int] = 1_000
+"""Mark candle series matched by one statement, at four bound parameters each."""
+
+
+def _merge_open_intervals(
+    intervals: Iterable[tuple[datetime, datetime]],
+) -> list[tuple[datetime, datetime]]:
+    """Return ascending disjoint intervals covering the same minutes.
+
+    Batches read them one after another, so an overlap would return a candle twice.
+    """
+    merged: list[tuple[datetime, datetime]] = []
+    for lower, upper in sorted(intervals):
+        if merged and lower <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(upper, merged[-1][1]))
+        else:
+            merged.append((lower, upper))
+    return merged
+
 
 def _open_interval_filter(intervals: Sequence[tuple[datetime, datetime]]) -> ColumnElement[bool]:
     """Match ascending inclusive intervals, with their hull bounding the scan."""
@@ -2312,6 +2331,11 @@ def _pnl_mark_candle_query(
     )
 
 
+def _pnl_mark_candle_order(row: PnlTimelineCandleRow) -> tuple[datetime, str]:
+    """Order mark candles by open time, then by instrument."""
+    return row["open_at"], row["instrument_public_id"]
+
+
 async def _read_mark_candles(
     s: AsyncSession,
     stmt: Select[str, str, str, str | None, datetime, float],
@@ -2331,7 +2355,7 @@ async def _read_mark_candles(
             for native_symbol, exchange, base, quote, open_at, close in result
             for ref in refs_by_series[(native_symbol, exchange, base, quote)]
         )
-    candles.sort(key=lambda row: (row["open_at"], row["instrument_public_id"]))
+    candles.sort(key=_pnl_mark_candle_order)
     return candles
 
 
@@ -28013,8 +28037,9 @@ class SQLAlchemyRepository(Repository):
         Returns:
             Finalized candle closes keyed by requested instrument identity.
         """
-        ranges = sorted({interval for interval in open_intervals if interval[0] != interval[1]})
-        filters = _exact_open_filters(lower for lower, upper in open_intervals if lower == upper)
+        merged = _merge_open_intervals(open_intervals)
+        ranges = [interval for interval in merged if interval[0] != interval[1]]
+        filters = _exact_open_filters(lower for lower, upper in merged if lower == upper)
         filters.extend(
             _open_interval_filter(batch)
             for batch in batched(ranges, _PNL_OPEN_INTERVAL_BATCH, strict=False)
@@ -28091,11 +28116,16 @@ class SQLAlchemyRepository(Repository):
         if not refs or not minute_filters:
             return []
         refs_by_series = _refs_by_source_series(refs)
-        stmt = _pnl_mark_candle_query(refs_by_series, as_of)
+        series_batches = list(batched(refs_by_series, _PNL_SOURCE_SERIES_BATCH, strict=False))
+        candles: list[PnlTimelineCandleRow] = []
         async with self.session() as s:
-            if len(minute_filters) > 1:
+            if len(minute_filters) * len(series_batches) > 1:
                 await self._begin_effective_execution_snapshot(s)
-            return await _read_mark_candles(s, stmt, refs_by_series, minute_filters)
+            for series in series_batches:
+                stmt = _pnl_mark_candle_query(series, as_of)
+                candles.extend(await _read_mark_candles(s, stmt, refs_by_series, minute_filters))
+        candles.sort(key=_pnl_mark_candle_order)
+        return candles
 
     async def get_pnl_fx_rate_exchanges(
         self,
@@ -28323,7 +28353,9 @@ class SQLAlchemyRepository(Repository):
         minute_filter = and_(Candle.open_at >= start, Candle.open_at <= end)
         filters = [
             and_(minute_filter, _open_interval_filter(batch))
-            for batch in batched(open_intervals, _PNL_OPEN_INTERVAL_BATCH, strict=False)
+            for batch in batched(
+                _merge_open_intervals(open_intervals), _PNL_OPEN_INTERVAL_BATCH, strict=False
+            )
         ]
         rows = await self._pnl_fx_rate_candles(planes, as_of, *(filters or [minute_filter]))
         rows.sort(key=_pnl_fx_rate_row_order)

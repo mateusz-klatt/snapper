@@ -1888,8 +1888,10 @@ is counted in two steps:
     for many instruments, while a 90-day `1m` request works for one.
 
 When several venues can price one currency pair, the venue is chosen by its coverage of
-the minutes a request reads. A request of the second kind votes with its published
-minutes only, so its venue can differ from that of a shorter request over the same time.
+the minutes a request reads. A request of the second kind votes with its fees, fills and
+other events and with the daily points of its window. All granularities share those, so
+the choice of `5m`, `1h` or `1d` doesn't change a fee or a shared point. A request over
+another window can still choose another venue.
 
 **Carried valuation.** Both routes value a minute that has no exact evidence from
 the latest earlier close of the same series: an instrument's own one-minute close

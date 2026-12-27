@@ -479,6 +479,61 @@ class TestGetPnlTimelineCandles:
         assert [row["close"] for row in during] == [100.0, 100.0]
         assert [row["close"] for row in after] == [200.0, 200.0]
 
+    async def test_unsorted_overlapping_intervals_return_each_bar_once(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The order and overlap of the intervals don't change what is read.
+
+        Given: Three bars and a batch size of one interval.
+        When: They are requested by unsorted intervals that overlap.
+        Then: Every bar returns once, in time order.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_OPEN_INTERVAL_BATCH", 1)
+        opens = [_NOW - timedelta(minutes=age) for age in (30, 20, 10)]
+        async with repository.session() as session:
+            session.add_all([_candle(_INST_USD, open_at, 100.0) for open_at in opens])
+            await session.commit()
+        refs = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        intervals = [(opens[1], opens[2]), (opens[2], opens[2]), (opens[0], opens[1])]
+        rows = await repository.get_pnl_timeline_candles_in(refs, intervals, _NOW)
+        assert [row["open_at"] for row in rows] == opens
+
+    async def test_many_source_series_are_read_in_bounded_statements(
+        self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Source series are split, so no statement exceeds the parameter limit.
+
+        Given: One bar, two source series and a batch size of one series.
+        When: The bars of both series are requested.
+        Then: Two statements run and the stored bar returns.
+        """
+        monkeypatch.setattr("snapper.data.repository._PNL_SOURCE_SERIES_BATCH", 1)
+        async with repository.session() as session:
+            session.add(_candle(_INST_USD, _NOW - timedelta(minutes=5), 100.0))
+            await session.commit()
+        (ref,) = await repository.get_instrument_symbol_refs([_INST_USD], _NOW)
+        other = ref.copy()
+        other["native_symbol"] = "UNKNOWN"
+        reads: list[str] = []
+
+        def _count_read(
+            connection: object, cursor: object, statement: str, *details: object
+        ) -> None:
+            """Record every read statement."""
+            if statement.startswith("SELECT"):
+                reads.append(statement)
+
+        engine = repository.engine.sync_engine
+        sa_event.listen(engine, "after_cursor_execute", _count_read)
+        try:
+            rows = await repository.get_pnl_timeline_candles(
+                [other, ref], _NOW - timedelta(minutes=10), _NOW, _NOW
+            )
+        finally:
+            sa_event.remove(engine, "after_cursor_execute", _count_read)
+        assert len(reads) == 2
+        assert [row["close"] for row in rows] == [100.0]
+
     async def test_latest_read_finds_one_usable_minute_per_interval(
         self, repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
     ) -> None:
