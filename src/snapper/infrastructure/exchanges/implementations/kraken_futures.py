@@ -609,6 +609,12 @@ def _extract_order_status_entry(
     )
 
 
+def _names_its_order(row: object) -> bool:
+    """Say whether a row of a fills reply states which order it belongs to."""
+    order_id = row.get("order_id") if isinstance(row, dict) else None
+    return isinstance(order_id, str) and bool(order_id.strip())
+
+
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
     """Report whether a list of fills starts before an order was made.
 
@@ -2524,7 +2530,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         Fails closed (returns ``None``) when the fills envelope is malformed,
         any row belonging to ``order_id`` lacks a valid ``fill_id``, valid
         timezone-aware ``fillTime``, or valid positive price/size, or duplicate
-        ``fill_id`` rows disagree on normalized venue evidence. Fee-less items
+        ``fill_id`` rows disagree on normalized venue evidence. The same holds
+        when no row belongs to ``order_id`` but one doesn't name its order: such
+        a row could be the fill, so the reply proves nothing. Fee-less items
         keep ``fee_paid=None`` and ``fee_currency=None`` without guessing.
 
         Args:
@@ -2564,6 +2572,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 continue
             seen_by_id[record.fill_id] = record
             row_order.append((record.timestamp, idx, record.fill_id))
+        if not seen_by_id and not all(_names_its_order(row) for row in raw_fills):
+            return None
         row_order.sort(key=lambda item: (item[0], item[1]))
         return [seen_by_id[fill_id] for _, _, fill_id in row_order]
 

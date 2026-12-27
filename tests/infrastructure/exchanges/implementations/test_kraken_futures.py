@@ -8577,6 +8577,12 @@ class TestConvertSdkOrderFillProvenance:
             auth_client._trade_client.get_fills = MagicMock(return_value={"fills": listed})
             assert await auth_client.get_order_fills("ord-1") == []
 
+        other: dict[str, object] = {"order_id": "ord-2", "fill_id": "f-other"}
+        nameless: tuple[object, ...] = (None, {}, {"size": 0.5}, {"order_id": " "}, {"order_id": 7})
+        for row in nameless:
+            auth_client._trade_client.get_fills = MagicMock(return_value={"fills": [other, row]})
+            assert await auth_client.get_order_fills("ord-1") is None
+
         bad_payloads: tuple[dict[str, object], ...] = (
             {"fills": "not-a-list"},
             {

@@ -727,9 +727,18 @@ def _unusable_fills() -> _Fills:
     return fills
 
 
+def _nameless_fills() -> _Fills:
+    """Return a list of fills whose only entry doesn't say which order it belongs to."""
+    fills = _fills(2.0)
+    fills["fills"][0]["order_id"] = None
+    return fills
+
+
 @pytest.mark.parametrize("answers_first", [0, 2], ids=["never-read", "read-before"])
 @pytest.mark.parametrize(
-    "outage", [ConnectionRefusedError("offline"), _unusable_fills()], ids=["failed", "unusable"]
+    "outage",
+    [ConnectionRefusedError("offline"), _unusable_fills(), _nameless_fills()],
+    ids=["failed", "unusable", "nameless"],
 )
 async def test_outage_of_the_fills_alone_never_closes_the_order(
     venue: _Venue, outage: OSError | _Fills, answers_first: int
