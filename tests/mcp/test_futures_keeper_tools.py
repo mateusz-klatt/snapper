@@ -20,6 +20,7 @@ from sqlalchemy import update
 import snapper.mcp.futures_keeper_tools as tools
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.services.settings import SettingsService
@@ -28,6 +29,7 @@ from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.json_types import JsonObject
@@ -45,6 +47,7 @@ from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import PRICE
 from tests.application.futures_keeper.fakes import TARGET
+from tests.application.futures_keeper.fakes import WALLET
 from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import at
@@ -102,9 +105,9 @@ class _Desk:
             await session.execute(update(User).values(**values))
             await session.commit()
 
-    async def play(self, round_number: int) -> None:
-        """Store an open played round, as the loop does."""
-        order = KeeperOrder(scope_of(mode="dry_run"), at("12:00").date(), round_number, "open", 1)
+    async def play(self, round_number: int, mode: KeeperMode = "dry_run") -> None:
+        """Store an open round, as the loop does."""
+        order = KeeperOrder(scope_of(mode=mode), at("12:00").date(), round_number, "open", 1)
         moment, side = self.clock.now, TradeSideEnum.BUY
         await KeeperTables(self.repo, self.settings).save(
             [
@@ -227,6 +230,38 @@ async def test_only_a_test_can_be_ended(desk: _Desk, round_number: int, is_test:
     else:
         assert "belongs to the strategy" in str(answer["message"])
         assert FUTURES_KEEPER_REHEARSAL not in desk.settings.values
+
+
+@pytest.mark.parametrize("switch", ["off", "dry_run", "on"])
+async def test_nothing_about_real_money_is_shown(desk: _Desk, switch: str) -> None:
+    """Show only what the consent page promises.
+
+    Given: A request and an open round with real money, next to a played round.
+    When: The assistant looks at the keeper.
+    Then: It sees the played round and no trace of the request, the round or the wallet.
+    """
+    live_request = _END | {
+        "mode": "live",
+        "side": "buy",
+        "size": "0.001",
+        "asked_at": at("11:00").isoformat(),
+        "asked_by": "the-operator",
+    }
+    desk.settings.values |= {FUTURES_KEEPER_SWITCH: switch, FUTURES_KEEPER_REQUEST: live_request}
+    await desk.play(8, "live")
+    await desk.play(7)
+
+    answer = await desk.call("get_futures_keeper")
+
+    shown = cast(JsonObject, answer["details"])
+    (contract,) = cast(list[JsonObject], shown["contracts"])
+    (played,) = cast(list[JsonObject], contract["open"])
+    assert set(shown) == {"is_rehearsing", "targets", "last_rehearsal", "contracts"}
+    assert shown["is_rehearsing"] is (switch == "dry_run")
+    assert shown["last_rehearsal"] is None
+    assert (contract["mode"], contract["rounds"], played["round_number"]) == ("dry_run", 1, 7)
+    seen = json.dumps(answer)
+    assert not [word for word in ("the-operator", "live", WALLET) if word in seen]
 
 
 @pytest.mark.parametrize("size", ["0", "-1", "NaN", "much"])

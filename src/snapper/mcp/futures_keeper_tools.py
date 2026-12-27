@@ -30,7 +30,7 @@ from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.requests import KeeperRequestError
 from snapper.application.futures_keeper.requests import KeeperRequestUnknownError
-from snapper.application.futures_keeper.requests import describe
+from snapper.application.futures_keeper.requests import describe_rehearsals
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.services.settings import SettingsService
 from snapper.auth.domain.permissions import Permission
@@ -132,12 +132,12 @@ async def _may_owner_steer(repo: Repository, claims: MCPOAuthAccessTokenClaims) 
 
 
 async def _status(desk: KeeperDesk, _: str) -> CallToolResult:
-    """Show what the settings and the records say."""
+    """Show what the settings and the records say about rehearsals."""
     return to_call_tool_result(
         success=True,
         error_code=None,
-        message="Settings and records of the futures target keeper.",
-        details=sanitize_output(describe(await desk.read(), _clock())),
+        message="Rehearsals of the futures target keeper.",
+        details=sanitize_output(describe_rehearsals(await desk.read(), _clock())),
     )
 
 
@@ -203,16 +203,16 @@ def register_futures_keeper_tools(
 
     @mcp_server.tool(annotations=_annotations(is_reading=True))
     async def get_futures_keeper() -> CallToolResult:
-        """Show what the futures target keeper is set to, holds and has earned.
+        """Show what the futures target keeper plays, and what became of a test.
 
-        Use it to see what became of a test. The keeper looks at requests every few seconds
-        to minutes, so a test needs a moment to appear.
+        It shows rehearsals only, nothing about real money. The keeper looks at requests
+        every few seconds to minutes, so a test needs a moment to appear.
 
         Returns:
-            Envelope with ``switch`` (``off``, ``dry_run`` or ``on``), ``targets``,
-            ``last_request`` (live), ``last_rehearsal`` and ``contracts``. Each contract has a ``mode``: ``dry_run``
-            is only played, ``live`` is real money. Its ``open`` rounds show side, size and
-            ``ends_at``, and ``is_test`` tells a test from the strategy.
+            Envelope with ``is_rehearsing`` (tests are only possible while it is true),
+            ``targets``, ``last_rehearsal`` and ``contracts``. The ``open`` rounds of a
+            contract show side, size and ``ends_at``, and ``is_test`` tells a test from the
+            strategy. ``result_usd`` is played money.
         """
         return await counter.answer("get_futures_keeper", _status)
 

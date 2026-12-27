@@ -142,6 +142,24 @@ def _describe_round(item: KeeperRound, now: datetime) -> JsonObject:
     }
 
 
+def _describe_contract(
+    scope: KeeperScope, rounds: tuple[KeeperRound, ...], now: datetime
+) -> JsonObject:
+    """Return what the loop has done in one contract, without naming the wallet."""
+    return {
+        "mode": scope.mode,
+        "instrument": scope.instrument,
+        "open": [_describe_round(item, now) for item in rounds if not item.is_over],
+        "rounds": len(rounds),
+        "result_usd": str(total_result(rounds)),
+    }
+
+
+def _describe_targets(instructions: KeeperInstructions) -> JsonObject:
+    """Return the target of every contract that the keeper knows."""
+    return {name: _describe_target(instructions, name) for name in KEEPER_CONTRACTS}
+
+
 def describe(state: KeeperState, now: datetime) -> JsonObject:
     """Return everything that the settings and records say.
 
@@ -157,19 +175,43 @@ def describe(state: KeeperState, now: datetime) -> JsonObject:
     return {
         "switch": instructions.switch,
         "live_obstacle": instructions.obstacle_for("live"),
-        "targets": {name: _describe_target(instructions, name) for name in KEEPER_CONTRACTS},
+        "targets": _describe_targets(instructions),
         "last_request": instructions.request,
         "last_rehearsal": instructions.request_for("dry_run"),
         "contracts": [
             {
                 "wallet_public_id": scope.wallet_public_id,
-                "mode": scope.mode,
-                "instrument": scope.instrument,
-                "open": [_describe_round(item, now) for item in rounds if not item.is_over],
-                "rounds": len(rounds),
-                "result_usd": str(total_result(rounds)),
+                **_describe_contract(scope, rounds, now),
             }
             for scope, rounds in state.rounds.items()
+        ],
+    }
+
+
+def describe_rehearsals(state: KeeperState, now: datetime) -> JsonObject:
+    """Return only what the settings and records say about rehearsals.
+
+    This is for a reader who may play tests but was not allowed to see the account. So it has
+    no request with real money, no live round or result, no wallet, and it doesn't tell
+    whether the keeper trades with real money.
+
+    Args:
+        state: Settings and records.
+        now: Current time.
+
+    Returns:
+        Whether the switch is on ``dry_run``, the targets, the last rehearsal as it is stored,
+        and one entry per contract that the loop has ever played.
+    """
+    instructions = state.instructions
+    return {
+        "is_rehearsing": instructions.allows("dry_run"),
+        "targets": _describe_targets(instructions),
+        "last_rehearsal": instructions.request_for("dry_run"),
+        "contracts": [
+            _describe_contract(scope, rounds, now)
+            for scope, rounds in state.rounds.items()
+            if scope.mode == "dry_run"
         ],
     }
 

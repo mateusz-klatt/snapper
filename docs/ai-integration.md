@@ -557,6 +557,9 @@ to `caps_enforcer_getter` at registration.
     strategy may open until it no longer may. `end_futures_test` ends only
     the open test and never a position of the strategy. After `futures_request_unknown` look at
     `get_futures_keeper` before you ask again.
+    `get_futures_keeper` shows rehearsals only. Requests, positions and results
+    with real money, the wallet, and whether the keeper trades live stay with the
+    command `futures-keeper status` on the host.
     They need an OAuth login with the opt-in scope `snapper.futures`. The person
     who approved the login must be an active administrator at the time of the
     call, else the answer is `futures_keeper_needs_admin`.
