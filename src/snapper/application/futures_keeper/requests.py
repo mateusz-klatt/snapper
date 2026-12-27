@@ -10,6 +10,7 @@ from collections.abc import Callable
 from collections.abc import Iterable
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
@@ -158,7 +159,7 @@ def describe(state: KeeperState, now: datetime) -> JsonObject:
         "live_obstacle": instructions.obstacle_for("live"),
         "targets": {name: _describe_target(instructions, name) for name in KEEPER_CONTRACTS},
         "last_request": instructions.request,
-        "last_rehearsal": instructions.rehearsal,
+        "last_rehearsal": instructions.request_for("dry_run"),
         "contracts": [
             {
                 "wallet_public_id": scope.wallet_public_id,
@@ -451,7 +452,8 @@ def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | Non
     """Return why a test could keep the strategy from opening, or None.
 
     The strategy isn't heard while a test is open. So the time covers a late begin, the test
-    itself and its closing. After that an open round raises an alarm.
+    itself and its closing. After that an open round raises an alarm. It is counted in UTC,
+    because on the day of a clock change the local times are an hour nearer or further.
     """
     scope = _settings_scope(request.mode, request.instrument)
     target = read_target(state.instructions.targets, scope)
@@ -459,7 +461,8 @@ def _find_strategy_time(state: KeeperState, request: KeeperRequest) -> str | Non
     plan, now = target.plan, request.asked_at
     today = now.astimezone(plan.zone).date()
     for day in (today, today + timedelta(days=1)):
-        starts_at, ends_at = plan.moment(day, plan.open_from), plan.moment(day, plan.open_until)
+        starts_at = plan.moment(day, plan.open_from).astimezone(UTC)
+        ends_at = plan.moment(day, plan.open_until)
         if starts_at - _LONGEST_TEST < now < ends_at:
             return "the strategy may open a position before the test is over"
     return None

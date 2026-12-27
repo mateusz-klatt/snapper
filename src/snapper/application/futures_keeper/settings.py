@@ -185,13 +185,19 @@ class KeeperInstructions:
     def request_for(self, mode: KeeperMode) -> JsonValue:
         """Return the last request for a mode as it is stored.
 
+        Older versions stored rehearsals together with real money. Such a request still counts
+        until the first one is stored in the new place.
+
         Args:
             mode: ``live`` or ``dry_run``.
 
         Returns:
             The request, not checked yet, or None if nobody has asked for anything.
         """
-        return self.request if mode == "live" else self.rehearsal
+        if mode == "live" or self.rehearsal is not None:
+            return self.request if mode == "live" else self.rehearsal
+        is_old = isinstance(self.request, dict) and self.request.get("mode") == "dry_run"
+        return self.request if is_old else None
 
     def seen_by(self, mode: KeeperMode) -> Self:
         """Leave out the request that a mode doesn't look at.
@@ -204,7 +210,7 @@ class KeeperInstructions:
         """
         if mode == "live":
             return replace(self, rehearsal=None)
-        return replace(self, request=None)
+        return replace(self, request=None, rehearsal=self.request_for("dry_run"))
 
     def allows(self, mode: KeeperMode) -> bool:
         """Report whether the switch lets the keeper open positions in a mode.

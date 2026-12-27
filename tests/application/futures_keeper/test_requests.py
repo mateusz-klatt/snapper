@@ -5,6 +5,8 @@ The real loop answers here. It makes one pass whenever the operator waits.
 
 from collections.abc import Sequence
 from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 
@@ -655,3 +657,43 @@ async def test_an_operators_rehearsal_to_close_stays_as_long_as_it_counts(
         assert office.tables.instructions.rehearsal == closing.document
     else:
         await office.desk.hand_in_test(office.request(instrument=BTC))
+
+
+async def test_older_rehearsal_to_close_is_not_replaced(office: Office) -> None:
+    """Protect an operator's request that an older version has stored.
+
+    Given: A rehearsal to close ETH in the place for real money, and nothing open.
+    When: Somebody hands in a test of BTC while the strategy for ETH may still open.
+    Then: It is refused, and the status shows the old request.
+    """
+    _rehearse(office, "09:30")
+    closing = office.request(None, mode="dry_run").document
+    early = {**TARGET, "open_from": "08:00", "open_until": "08:01"}
+    office.tables.instructions = replace(
+        office.tables.instructions, request=closing, targets={ETH: TARGET, BTC: early}
+    )
+    with pytest.raises(KeeperRequestError, match="still holds the strategy back"):
+        await office.desk.hand_in_test(office.request(instrument=BTC))
+    assert office.tables.instructions.rehearsal is None
+    assert describe(await office.desk.read(), office.clock())["last_rehearsal"] == closing
+
+
+@pytest.mark.parametrize(("minutes", "is_refused"), [(81, False), (79, True), (30, True)])
+async def test_clock_change_does_not_shorten_the_time_before_the_strategy(
+    office: Office, minutes: int, is_refused: bool
+) -> None:
+    """Count real minutes when the clocks go forward.
+
+    Given: A strategy that opens at 3:10 on the night in which 2:00 becomes 3:00.
+    When: Somebody hands in a test some minutes before that.
+    Then: It is refused from 80 real minutes before.
+    """
+    _rehearse(office)
+    target = {**TARGET, "open_from": "03:10", "open_until": "04:00"}
+    office.tables.instructions = replace(office.tables.instructions, targets={ETH: target})
+    office.clock.now = datetime(2026, 3, 29, 1, 10, tzinfo=UTC) - timedelta(minutes=minutes)
+    if is_refused:
+        with pytest.raises(KeeperRequestError, match="the strategy may open a position"):
+            await office.desk.hand_in_test(office.request())
+    else:
+        await office.desk.hand_in_test(office.request())

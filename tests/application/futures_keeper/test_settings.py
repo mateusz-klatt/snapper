@@ -475,3 +475,20 @@ def test_each_mode_sees_only_its_own_request() -> None:
     assert played.seen_by("dry_run") != before.seen_by("dry_run")
     assert real.seen_by("dry_run") == before.seen_by("dry_run")
     assert real.seen_by("live") != before.seen_by("live")
+
+
+def test_rehearsal_of_an_older_version_still_counts() -> None:
+    """Keep an operator's rehearsal over the update that split the settings.
+
+    Given: A rehearsal that an older version stored in the place for real money.
+    When: Each mode looks, before and after a new rehearsal is stored.
+    Then: The rehearsal counts until the new one, and it never counts as real money.
+    """
+    old = _asked(at("9:30")).model_copy(update={"mode": "dry_run"}).document
+    before = KeeperInstructions("dry_run", None, old, None)
+    assert before.request_for("dry_run") == old
+    assert before.seen_by("dry_run").rehearsal == old
+    assert read_request(before.request_for("live"), scope_of()) is None
+    assert replace(before, rehearsal={"new": True}).request_for("dry_run") == {"new": True}
+    real = KeeperInstructions("dry_run", None, _asked(at("9:30")).document, None)
+    assert real.request_for("dry_run") is None
