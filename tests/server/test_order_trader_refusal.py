@@ -418,3 +418,73 @@ def test_create_app_binds_mcp_process_factory_getter() -> None:
     launcher = _launcher_with_trader(None)
     app.state.process_factory = launcher
     assert getter() is launcher
+
+
+@pytest.mark.parametrize("scope", ["global", "fill", "shard"])
+def test_create_order_allows_live_cash_spot_sell_under_recovery_refusal(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+    scope: str,
+) -> None:
+    """Allow a manual Kraken Spot live cash sell through REST admission under refusal.
+
+    Given: A local trader refusing orders globally, on an unowned fill, or on this shard.
+    When: A caller posts an unlevered non-reduce-only Kraken Spot live cash sell
+        for ``BTC-USD`` to ``POST /api/orders``.
+    Then: REST admission agrees with ``_command_refusal`` and accepts the order
+        for wallet-proved admission instead of returning HTTP 422.
+    """
+    coord, _publisher = coordinator
+    _arm_refusal(coord, scope)
+    repo = _create_order_repo()
+    body = _create_order_body()
+    body["payload"]["side"] = "sell"
+
+    response = _post_with_factory(repo, _launcher_with_trader(coord), "/api/orders", body)
+
+    assert response.status_code == 200
+    repo.insert_execution_plan.assert_awaited_once()
+    repo.insert_trade_command.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        ("EUR-USD", "sell", None, False, False),
+        ("BTC-USD", "sell", 2, True, False),
+        ("BTC-USD", "sell", None, False, True),
+        ("BTC-USD", "buy", None, False, False),
+    ],
+)
+def test_create_order_keeps_non_cash_spot_sells_refused_under_recovery_refusal(
+    coordinator: tuple[TraderCoordinator, MagicMock],
+    case: tuple[str, str, int | None, bool, bool],
+) -> None:
+    """Keep EUR-base, margin, paper, and buy orders refused at REST admission.
+
+    Given: A local trader whose global recovery certification failed.
+    When: A caller posts a non-qualifying manual order to ``POST /api/orders``.
+    Then: The endpoint returns HTTP 422 ``trader_refusing_orders`` without writes.
+    """
+    instrument, side, leverage, reduce_only, is_paper = case
+    coord, _publisher = coordinator
+    _arm_refusal(coord, "global", instrument=instrument)
+    repo = _create_order_repo()
+    if is_paper:
+        _arm_execution_venue(repo, is_paper=True, credential_exchanges=("paper",))
+    body = _create_order_body()
+    body["payload"]["instrument"] = instrument
+    body["payload"]["side"] = side
+    if is_paper:
+        body["payload"]["mode"] = "paper"
+    if leverage is not None:
+        body["payload"]["leverage"] = leverage
+    if reduce_only:
+        body["payload"]["reduce_only"] = True
+
+    response = _post_with_factory(repo, _launcher_with_trader(coord), "/api/orders", body)
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["error_code"] == "trader_refusing_orders"
+    assert response.json()["detail"]["reason"] == ALL_ORDERS
+    repo.insert_execution_plan.assert_not_awaited()
+    repo.insert_trade_command.assert_not_awaited()
