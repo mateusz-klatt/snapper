@@ -1,0 +1,314 @@
+"""Tests for the guard that keeps an exposed live strategy running."""
+
+import json
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from unittest.mock import patch
+from uuid import uuid7
+
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport
+from httpx import AsyncClient
+from httpx import Response
+from sqlalchemy import select
+
+from snapper.application.process_manager import strategy_guard
+from snapper.application.process_manager.launcher import ProcessLauncherService
+from snapper.auth.dependencies import require_authentication
+from snapper.auth.dependencies import validate_csrf_token
+from snapper.config.settings import AppSettings
+from snapper.core.json_types import JsonObject
+from snapper.data.models import Control
+from snapper.data.models import Position
+from snapper.data.models import Setting
+from snapper.data.models import TradeCommand
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import get_repository
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.server import process_routes
+from tests.data.test_strategy_inventory import _Ledger
+from tests.server.test_process_routes import _operator_principal
+
+
+@dataclass
+class GuardCase:
+    """One stored live strategy behind the real process routes."""
+
+    repo: SQLAlchemyRepository
+    ledger: _Ledger
+    client: AsyncClient
+
+    async def store(self, **changes: object) -> None:
+        """Store the strategy, with changed parameters if given."""
+        parameters: JsonObject = {
+            "name": "btc",
+            "exchange": "kraken",
+            "inputs": [],
+            "outputs": ["BTC-EUR"],
+            "wallet_public_id": self.ledger.scope.wallet_public_id,
+            "operator_public_id": str(uuid7()),
+            "order_base_qty": 0.0004,
+            "max_order_base_qty": 0.0004,
+            "params": {"ai_review_strategy_public_id": self.ledger.scope.strategy_public_id},
+        }
+        parameters.update(json.loads(json.dumps(changes)))
+        config = {
+            "enabled": True,
+            "class": "a.B",
+            "method": "start",
+            "role": "strategy",
+            "parameters": parameters,
+        }
+        async with self.repo.session() as session:
+            session.add(
+                Setting(
+                    key="process_btc",
+                    value=json.dumps(config),
+                    category="process",
+                    session_id=str(uuid7()),
+                    sequence_id=1,
+                    timestamp=datetime.now(UTC),
+                )
+            )
+            await session.commit()
+
+    async def enabled(self) -> bool:
+        """Read the stored enabled flag."""
+        configs = await strategy_guard.read_current_process_configs(self.repo)
+        return bool(configs["btc"]["enabled"])
+
+    async def request(self, action: str, *, override: bool = False) -> Response:
+        """Send one operator request."""
+        params = {"override_live_guard": "true"} if override else {}
+        if action == "stop":
+            return await self.client.post("/processes/btc/stop", params=params)
+        body = {
+            "type": "process_desired_state_request",
+            "session_id": str(uuid7()),
+            "sequence_id": 1,
+            "public_id": str(uuid7()),
+            "timestamp": datetime.now(UTC).isoformat(),
+            "payload": {"action": action, "restart_nonce": "nonce-0001"},
+        }
+        return await self.client.patch("/processes/btc/desired-state", json=body, params=params)
+
+    async def records(self) -> list[Control]:
+        """Read the stored overrides."""
+        async with self.repo.session() as session:
+            return list(
+                await session.scalars(
+                    select(Control).where(
+                        Control.message_type == strategy_guard.OVERRIDE_MESSAGE_TYPE
+                    )
+                )
+            )
+
+    async def command(self, status: str, surface: str = "strategy") -> None:
+        """Store one order command on the strategy's market."""
+        wallet = self.ledger.scope.wallet_public_id
+        client_order_id = f"cid-{status}-{surface}"
+        async with self.repo.session() as session:
+            session.add(
+                TradeCommand(
+                    public_id=str(uuid7()),
+                    command_type="create",
+                    shard_key=f"kraken.BTC-EUR.live.{wallet[-12:]}",
+                    wallet_public_id=wallet,
+                    exchange="kraken",
+                    instrument="BTC-EUR",
+                    mode="live",
+                    strategy_id="signal",
+                    client_order_id=client_order_id,
+                    venue_client_id=client_order_id,
+                    side="buy",
+                    order_type="limit",
+                    quantity=0.0004,
+                    price=1.0,
+                    status=status,
+                    source_surface=surface,
+                    created_at=datetime.now(UTC),
+                    **self.ledger.stamp(),
+                )
+            )
+            await session.commit()
+
+
+@pytest.fixture
+async def case(tmp_path: Path) -> AsyncIterator[GuardCase]:
+    """Mount the process routes over an empty ledger."""
+    url = f"sqlite+aiosqlite:///{tmp_path / 'guard.db'}"
+    repo = get_repository(url)
+    assert isinstance(repo, SQLAlchemyRepository)
+    await repo.create_all()
+    factory = ProcessLauncherService(MagicMock(spec=AppSettings, db_url=url))
+    app = FastAPI()
+    app.include_router(process_routes.router)
+    app.state.rest_tracker = SequenceTracker()
+    app.dependency_overrides[require_authentication] = lambda: _operator_principal()
+    app.dependency_overrides[validate_csrf_token] = lambda: None
+    app.dependency_overrides[process_routes.get_process_factory] = lambda: factory
+    app.dependency_overrides[process_routes.get_repository_for_processes] = lambda: repo
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            yield GuardCase(repo, _Ledger(repo), client)
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["disable", "stop"])
+async def test_held_lot_needs_a_recorded_override(case: GuardCase, action: str) -> None:
+    """A position keeps its strategy running until the operator insists.
+
+    Given: A live strategy that still holds what it bought.
+    When: An operator switches it off, first plainly and then with the override.
+    Then: The first request changes nothing, the second works and records who
+        gave up which position.
+    """
+    await case.store()
+    instrument = await case.ledger.instrument("BTC-EUR")
+    await case.ledger.fill(instrument, strategy=case.ledger.scope.strategy_public_id)
+    refused = await case.request(action)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposed"
+    assert "holds 0.0004 BTC-EUR" in refused.json()["detail"]["reason"]
+    assert await case.enabled()
+    assert await case.records() == []
+    allowed = await case.request(action, override=True)
+    assert allowed.status_code == 200, allowed.text
+    assert await case.enabled() is (action == "stop")
+    (record,) = await case.records()
+    assert record.detail == action
+    assert json.loads(record.payload or "") == {
+        "process": "btc",
+        "operator": _operator_principal().username,
+        "code": "live_strategy_exposed",
+        "holdings": {"BTC-EUR": "0.0004"},
+        "working_orders": [],
+    }
+
+
+@pytest.mark.asyncio
+async def test_only_open_strategy_orders_count(case: GuardCase) -> None:
+    """A working entry order counts, ended and manual orders don't.
+
+    Given: An ended strategy order and a working manual order on the market.
+    When: The strategy is disabled, then again after it has a working order.
+    Then: The first request passes and the second is refused.
+    """
+    await case.store()
+    await case.ledger.instrument("BTC-EUR")
+    await case.command("filled")
+    await case.command("accepted", surface="rest")
+    assert (await case.request("disable")).status_code == 200
+    await case.command("accepted")
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert "has 1 working order(s)" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_short_position_counts(case: GuardCase) -> None:
+    """A short position is found although owned buys show nothing.
+
+    Given: A live short position on the strategy's market.
+    When: The strategy is disabled.
+    Then: The request is refused.
+    """
+    await case.store()
+    instrument = await case.ledger.instrument("BTC-EUR")
+    async with case.repo.session() as session:
+        session.add(
+            Position(
+                public_id=str(uuid7()),
+                instrument_public_id=instrument,
+                wallet_public_id=case.ledger.scope.wallet_public_id,
+                mode="live",
+                quantity=-0.5,
+                realized_pnl=0.0,
+                **case.ledger.stamp(),
+            )
+        )
+        await session.commit()
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert "holds -0.5 BTC-EUR" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [{"exchange": "paper"}, {"wallet_public_id": ""}, {}],
+    ids=["paper", "without-wallet", "unknown-instrument"],
+)
+async def test_nothing_to_protect(case: GuardCase, changes: dict[str, str]) -> None:
+    """A strategy that can't hold anything is switched off as before.
+
+    Given: A paper strategy, one without a wallet, or one whose market has no
+        instrument and therefore no fills.
+    When: An operator disables it.
+    Then: The request passes and leaves no override record.
+    """
+    await case.store(**changes)
+    assert (await case.request("disable")).status_code == 200
+    assert not await case.enabled()
+    assert await case.records() == []
+
+
+@pytest.mark.asyncio
+async def test_unknown_exposure_is_refused(case: GuardCase) -> None:
+    """An unreadable exposure isn't treated as none, and never blocks for good.
+
+    Given: A live strategy whose wallet label doesn't resolve.
+    When: An operator disables it without and with the override.
+    Then: The first request is refused as unknown, the second passes and the
+        record says that the exposure was unknown.
+    """
+    await case.store(wallet_public_id="label:missing")
+    refused = await case.request("disable")
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposure_unavailable"
+    assert (await case.request("disable", override=True)).status_code == 200
+    (record,) = await case.records()
+    evidence = json.loads(record.payload or "")
+    assert evidence["holdings"] is None
+    assert evidence["working_orders"] is None
+
+
+@pytest.mark.asyncio
+async def test_restart_is_not_guarded(case: GuardCase) -> None:
+    """A restart keeps the watch and needs no check.
+
+    Given: An enabled live strategy.
+    When: An operator restarts it.
+    Then: The guard isn't asked.
+    """
+    await case.store()
+    with (
+        patch.object(process_routes, "guard_live_strategy", AsyncMock()) as guard,
+        patch(
+            "snapper.application.process_manager.registry_syncer.validate_process_config_write",
+            AsyncMock(),
+        ),
+    ):
+        assert (await case.request("restart")).status_code == 200
+    guard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_strategy_has_no_exposure(case: GuardCase) -> None:
+    """A name without a stored config is left to the caller's own answer.
+
+    Given: No stored process of that name.
+    When: The guard is asked.
+    Then: It doesn't refuse.
+    """
+    action = strategy_guard.OperatorAction("gone", "stop", "alice", False)
+    await strategy_guard.guard_live_strategy(case.repo, action)
+    assert await case.records() == []

@@ -46,6 +46,7 @@ from uuid import uuid7
 from fastapi import APIRouter
 from fastapi import Depends
 from fastapi import HTTPException
+from fastapi import Query
 from fastapi import Request
 from sqlalchemy import select
 
@@ -84,6 +85,9 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.registry import get_registered_processes
+from snapper.application.process_manager.strategy_guard import OperatorAction
+from snapper.application.process_manager.strategy_guard import StrategyGuardError
+from snapper.application.process_manager.strategy_guard import guard_live_strategy
 from snapper.application.process_manager.strategy_scope import StrategyGrantScopeError
 from snapper.application.process_manager.strategy_scope import StrategyOperatorScopeError
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
@@ -577,6 +581,61 @@ def get_repository_for_processes() -> Repository:
     """
     settings = get_settings()
     return get_repository(settings.db_url)
+
+
+@dataclass(frozen=True, slots=True)
+class LiveStrategyGuard:
+    """Request-scoped check before a live strategy is switched off.
+
+    Attributes:
+        repo: Repository holding the strategy's config, orders and fills.
+        override: Whether the caller accepts an unwatched position.
+    """
+
+    repo: Repository
+    override: bool
+
+    async def check(self, name: str, action: Literal["disable", "stop"], operator: str) -> None:
+        """Refuse the action while the live strategy has something open.
+
+        Args:
+            name: Strategy process name.
+            action: Requested action.
+            operator: Authenticated user name for the audit record.
+
+        Raises:
+            HTTPException: 409 when the strategy is exposed or its exposure
+                is unknown, and the caller did not override the guard.
+        """
+        if not isinstance(self.repo, SQLAlchemyRepository):
+            return
+        try:
+            await guard_live_strategy(
+                self.repo, OperatorAction(name, action, operator, self.override)
+            )
+        except StrategyGuardError as exc:
+            raise HTTPException(
+                status_code=409, detail={"error_code": exc.code, "reason": str(exc)}
+            ) from exc
+
+
+def get_live_strategy_guard(
+    repo: Annotated[Repository, Depends(get_repository_for_processes)],
+    override_live_guard: Annotated[
+        bool,
+        Query(description="Switch the live strategy off although it still has something open"),
+    ] = False,
+) -> LiveStrategyGuard:
+    """Bind the live strategy guard to one request.
+
+    Args:
+        repo: Process repository.
+        override_live_guard: Explicit acceptance of an unwatched position.
+
+    Returns:
+        The guard for this request.
+    """
+    return LiveStrategyGuard(repo, override_live_guard)
 
 
 async def _read_persisted_strategy_parameters(
@@ -1396,6 +1455,7 @@ async def stop_process(
         ),
     ],
     _csrf: Annotated[None, Depends(validate_csrf_token)],
+    guard: Annotated[LiveStrategyGuard, Depends(get_live_strategy_guard)],
 ) -> ProcessStopResponse:
     role = await _resolve_process_role_for_stop(factory, name)
     enforce_permission(
@@ -1406,6 +1466,8 @@ async def stop_process(
             else Permission.MANAGE_PROCESSES
         ),
     )
+    if role is ProcessRoleEnum.STRATEGY:
+        await guard.check(name, "stop", user.username)
     result = await factory.stop_process_by_name(name)
     sid, seq, pid, ts = _mint_provenance(request)
     data = ProcessStopData(
@@ -1515,6 +1577,7 @@ async def set_process_desired_state(
     ],
     _csrf: Annotated[None, Depends(validate_csrf_token)],
     body: Annotated[ProcessDesiredStateRequest, Depends(json_body(ProcessDesiredStateRequest))],
+    guard: Annotated[LiveStrategyGuard, Depends(get_live_strategy_guard)],
 ) -> ProcessDesiredStateResponse:
     """Set a process's persistent desired state: enable, disable, or restart.
 
@@ -1532,7 +1595,9 @@ async def set_process_desired_state(
     ``restart`` requires the process to be enabled (409) and a client-minted
     ``restart_nonce`` (422) so a retried request cannot double-bounce.
     Enabling a strategy re-runs the operator/wallet/grant scope check
-    (fail-closed) before the write.
+    (fail-closed) before the write. Disabling a live strategy that still
+    holds a position or has a working order is refused (409) unless the
+    caller overrides the guard.
 
     Args:
         http_request: FastAPI request (provenance).
@@ -1545,6 +1610,7 @@ async def set_process_desired_state(
         principal: Authenticated caller (recorded as the editor).
         _csrf: CSRF guard (Bearer callers bypass).
         body: The desired-state action.
+        guard: Check for a live strategy that still has something open.
 
     Returns:
         The applied action with the owning coordinator and whether it is
@@ -1552,7 +1618,8 @@ async def set_process_desired_state(
 
     Raises:
         HTTPException: 404 (instance / unknown), 422 (template / missing
-            nonce), 409 (restart of a disabled process), 403/400 (strategy
+            nonce), 409 (restart of a disabled process, or an exposed live
+            strategy), 403/400 (strategy
             scope).
     """
     action = body.payload.action
@@ -1574,6 +1641,8 @@ async def set_process_desired_state(
         principal,
         repo,
     )
+    if is_strategy and action == "disable":
+        await guard.check(name, "disable", principal.username)
     try:
         await factory.update_process_config(
             name=name,

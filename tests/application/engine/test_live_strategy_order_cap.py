@@ -35,9 +35,9 @@ from snapper.application.process_manager.launcher import ProcessLauncherService
 from snapper.application.process_manager.process_parameters import StrategyProcessParameters
 from snapper.application.process_manager.registry_syncer import ProcessRegistrySyncer
 from snapper.application.process_manager.strategy_admission import LiveStrategyScope
-from snapper.application.process_manager.strategy_admission import _live_inventory_scopes
 from snapper.application.process_manager.strategy_admission import _resolve_inventory_wallet_id
 from snapper.application.process_manager.strategy_admission import _strategy_inventory_identity
+from snapper.application.process_manager.strategy_admission import live_inventory_scopes
 from snapper.application.process_manager.strategy_admission import resolve_live_signal_policy
 from snapper.application.process_manager.strategy_admission import resolve_live_strategy_start
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
@@ -2264,19 +2264,19 @@ async def test_live_inventory_scope_helpers_cover_ai_paper_and_malformed_configs
     assert _strategy_inventory_identity({"name": "  "}) == (None, None)
 
     core_cfg: JsonObject = {"class": "Core", "role": "core", "parameters": {}}
-    assert await _live_inventory_scopes(live_db.repo, "core", core_cfg, now) == set()
+    assert await live_inventory_scopes(live_db.repo, "core", core_cfg, now) == set()
     bad_outputs: JsonObject = {
         "class": "Strategy",
         "role": "strategy",
         "parameters": {"exchange": "kraken", "outputs": "BTC-EUR", "name": "s"},
     }
-    assert await _live_inventory_scopes(live_db.repo, "bad", bad_outputs, now) == set()
+    assert await live_inventory_scopes(live_db.repo, "bad", bad_outputs, now) == set()
     no_wallet: JsonObject = {
         "class": "Strategy",
         "role": "strategy",
         "parameters": {"exchange": "kraken", "outputs": ["BTC-EUR"], "name": "s"},
     }
-    assert await _live_inventory_scopes(live_db.repo, "nowallet", no_wallet, now) == set()
+    assert await live_inventory_scopes(live_db.repo, "nowallet", no_wallet, now) == set()
 
     paper_params = {"name": "paper_s", "inputs": ["ticks"], "outputs": [_INSTRUMENT]}
     await _create(live_db, "paper_s", parameters=paper_params)

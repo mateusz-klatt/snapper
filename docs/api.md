@@ -2722,6 +2722,20 @@ the generated `executor_<exchange>_w<wallet_short>` instance instead.
 Stop a running process. A strategy target requires `stop:strategies`; a
 non-strategy target requires `manage:processes`.
 
+#### Live strategies that still have something open
+
+A live strategy watches its own stop loss, so `stop` and the `disable` action
+below are refused with 409 while it holds a position or has a working order.
+`detail.error_code` is `live_strategy_exposed`, or
+`live_strategy_exposure_unavailable` when Snapper can't read what is open.
+`detail.reason` says what was found.
+
+Close the position and cancel the orders first. To go ahead anyway, repeat the
+request with `?override_live_guard=true`. That stores a `live-strategy-override`
+control record with the user name and what was open. It doesn't sell anything.
+A restart isn't refused. The check can't rule out a fill that lands right
+after it.
+
 **Request:**
 
 ```http
@@ -2822,7 +2836,8 @@ exclusive ownership of each wallet, exchange, and instrument combination.
 **Errors** include 404 for an executor instance or unknown process, 422 for a
 bare executor template or missing restart nonce, and 403 or 400 for invalid
 strategy scope. A 409 indicates a restart of a disabled process, a missing
-live cap, or an overlap with another enabled live strategy.
+live cap, an overlap with another enabled live strategy, or disabling a live
+strategy that still has something open.
 
 ### PATCH /api/processes/{name}/config
 
