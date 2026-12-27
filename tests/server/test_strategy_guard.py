@@ -17,6 +17,7 @@ from httpx import ASGITransport
 from httpx import AsyncClient
 from httpx import Response
 from sqlalchemy import select
+from sqlalchemy import update
 
 from snapper.application.process_manager import strategy_guard
 from snapper.application.process_manager.launcher import ProcessLauncherService
@@ -384,6 +385,65 @@ async def test_holdings_name_the_wallet_when_two_are_involved(case: GuardCase) -
     refused = await case.request("disable")
     assert refused.status_code == 409
     assert f"holds 0.0004 BTC-EUR (wallet {wallet})" in refused.json()["detail"]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_fill_during_the_check_is_not_missed(
+    case: GuardCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An order that fills while the guard reads is seen in one place or the other.
+
+    Given: A live strategy with a working order.
+    When: The order fills between the reads of owned lots and working orders.
+    Then: Disabling the strategy is refused.
+    """
+    await case.store()
+    instrument = await case.ledger.instrument("BTC-EUR")
+    await case.command("accepted")
+    has_filled = False
+
+    def fill_after(name: str) -> None:
+        """Let the order fill once the first of the two reads is done."""
+        read = getattr(strategy_guard, name)
+
+        async def reading(*args: object) -> object:
+            """Read, then fill the order unless that already happened."""
+            nonlocal has_filled
+            result = await read(*args)
+            if not has_filled:
+                has_filled = True
+                async with case.repo.session() as session:
+                    await session.execute(update(TradeCommand).values(status="filled"))
+                    await session.commit()
+                await case.ledger.fill(instrument, strategy=case.ledger.scope.strategy_public_id)
+            return result
+
+        monkeypatch.setattr(strategy_guard, name, reading)
+
+    for name in ("_owned_quantity", "_working_orders"):
+        fill_after(name)
+    refused = await case.request("disable")
+    assert has_filled
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wallet", ["", None])
+async def test_a_live_launch_without_a_wallet_is_unknown(
+    case: GuardCase, wallet: str | None
+) -> None:
+    """A stored paper config doesn't excuse a live launch that names no wallet.
+
+    Given: A paper config, and a running launch on Kraken without a wallet.
+    When: An operator disables the strategy.
+    Then: The request is refused as unknown.
+    """
+    await case.store(exchange="paper")
+    await case.launch(exchange="kraken", wallet_public_id=wallet)
+    refused = await case.request("disable")
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["error_code"] == "live_strategy_exposure_unavailable"
 
 
 @pytest.mark.asyncio
