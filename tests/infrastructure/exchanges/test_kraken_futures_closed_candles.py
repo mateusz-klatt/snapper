@@ -56,6 +56,8 @@ def test_parse_preserves_window_bounds_and_distinguishes_zero_volume() -> None:
     before = request.start - timedelta(minutes=1)
     traded = request.start
     quiet = request.start + timedelta(minutes=1)
+    tiny = request.start + timedelta(minutes=2)
+    signed_zero = request.start + timedelta(minutes=3)
     at_end = request.end
     payload = {
         "candles": [
@@ -69,6 +71,8 @@ def test_parse_preserves_window_bounds_and_distinguishes_zero_volume() -> None:
                 "close": 102.0,
                 "volume": 0,
             },
+            _row(tiny, volume="1e-12"),
+            _row(signed_zero, volume="-0.0"),
             _row(at_end),
         ],
         "more_candles": True,
@@ -76,7 +80,7 @@ def test_parse_preserves_window_bounds_and_distinguishes_zero_volume() -> None:
 
     candles = parse_kraken_futures_closed_candles(payload, request)
 
-    assert [c.interval_begin for c in candles] == [traded, quiet]
+    assert [c.interval_begin for c in candles] == [traded, quiet, tiny, signed_zero]
     assert candles[0].symbol == "BTC-USD-PERP"
     assert (candles[0].open, candles[0].high, candles[0].low, candles[0].close) == (
         100.0,
@@ -92,6 +96,10 @@ def test_parse_preserves_window_bounds_and_distinguishes_zero_volume() -> None:
     assert candles[1].volume == 0.0
     assert candles[1].vwap is None
     assert candles[1].trades == 0
+    assert candles[2].volume == 1e-12
+    assert candles[2].trades is None
+    assert candles[3].volume == 0.0
+    assert candles[3].trades == 0
 
 
 def test_parse_accepts_empty_candles_list() -> None:

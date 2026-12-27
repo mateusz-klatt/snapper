@@ -83,7 +83,7 @@ def _parse_candle(row: object, symbol: str) -> FuturesClosedCandle:
         volume=volume,
         interval_begin=open_at,
         vwap=None,
-        trades=0 if volume == 0.0 else None,
+        trades=None if volume > 0 else 0,
     )
 
 
