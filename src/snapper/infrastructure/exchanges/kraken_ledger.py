@@ -3,9 +3,12 @@
 Ledgers calls cost 2 Kraken API-counter points. TradeBalance costs 1. One
 account-observer pass may spend at most ``KRAKEN_LEDGER_PASS_BUDGET_POINTS``.
 Paging keeps ``end`` fixed and reconciles unique ledger ids with Kraken's
-``count``. A budget-stopped walk can resume at its persisted offset. The cursor
-is the newest second in a reconciled window plus the ids at that second, so the
-next pass overlaps that second.
+``count``. Full pages may carry Kraken's ``KRAKEN_LEDGER_PLACEHOLDER_COUNT``
+instead of an exact total, so the exact count is recorded only from a
+non-placeholder page and a placeholder on a short terminal page fails closed.
+A budget-stopped walk can resume at its persisted offset. The cursor is the
+newest second in a reconciled window plus the ids at that second, so the next
+pass overlaps that second.
 """
 
 import json
@@ -34,6 +37,7 @@ KRAKEN_LEDGER_PASS_BUDGET_POINTS: Final = 6
 KRAKEN_LEDGER_CALL_COST: Final = 2
 KRAKEN_TRADE_BALANCE_CALL_COST: Final = 1
 KRAKEN_LEDGER_PAGE_SIZE: Final = 50
+KRAKEN_LEDGER_PLACEHOLDER_COUNT: Final = 250_000
 
 type LedgerPassStatus = Literal[
     "ok",
@@ -742,12 +746,15 @@ def classify_ledger_window(
 
     Returns:
         ``ok`` when a finished faithful walk collected at least ``count`` unique ids,
-        ``ledger_backlog`` when the budget stops before a short page without unfaithful
-        rows, otherwise ``ledger_cursor_gap``.
+        ``ledger_backlog`` when no unfaithful row was seen and either no exact count
+        was reported yet or the budget stopped the walk before a short page,
+        otherwise ``ledger_cursor_gap``.
     """
-    if reported is None or (exhausted and not unfaithful):
+    if unfaithful:
+        return "ledger_cursor_gap"
+    if reported is None or exhausted:
         return "ledger_backlog"
-    if unfaithful or seen < reported:
+    if seen < reported:
         return "ledger_cursor_gap"
     return "ok"
 
@@ -780,9 +787,13 @@ async def collect_ledger_window(
 
     Matches the Spot ``LedgerWalker`` contract for full pages: paging never stops
     early when a full page merely meets ``count``, so an undercounted full page
-    still reads to the short or empty page. If ``count`` changes between pages
-    or resumed passes, the walk returns ``ledger_cursor_gap`` so the caller
-    restarts at offset zero instead of skipping a shifted entry.
+    still reads to the short or empty page. Kraken's
+    ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on a full page is treated as non-exact
+    (including when carried in ``request.expected_count`` from an older cursor)
+    and is never stored as ``reported_count`` or ``expected_count``. On a short
+    or empty terminal page, ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` is accepted as
+    an exact total only when it equals ``offset + len(entries)``; otherwise it
+    fails closed as ``ledger_cursor_gap`` just like differing exact counts.
 
     Args:
         request: Frozen window and remaining API-counter points.
@@ -796,17 +807,21 @@ async def collect_ledger_window(
     """
     if request.call_cost <= 0:
         raise ValueError("ledger call cost must be positive")
+    initial_reported = (
+        None
+        if request.expected_count == KRAKEN_LEDGER_PLACEHOLDER_COUNT
+        else request.expected_count
+    )
     state = _Collect(
-        reported=request.expected_count,
+        reported=initial_reported,
         offset=request.offset,
     )
     while state.points + request.call_cost <= request.budget_points:
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
             return _outcome(state, request)
-        if state.reported is not None and page.count != state.reported:
+        if not _record_page_count(state, page, request.page_size):
             return _outcome(state, request, forced="ledger_cursor_gap")
-        state.reported = page.count
         _absorb_page(state.absorb, page, request)
         if len(page.entries) < request.page_size:
             return _outcome(state, request)
@@ -930,6 +945,27 @@ def _negative_time(parsed: Decimal, field_name: str) -> bool:
 def _floor_second(ledger_time: str) -> int:
     """Return the unix second containing a non-negative ledger time."""
     return int(Decimal(ledger_time).to_integral_value(rounding=ROUND_FLOOR))
+
+
+def _record_page_count(state: _Collect, page: KrakenLedgerPage, page_size: int) -> bool:
+    """Record an exact page count and return whether paging may proceed.
+
+    Kraken returns ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on full Ledgers pages and
+    may also emit it on a short page if its count times out. A placeholder on a
+    full page is ignored without overwriting any exact count; on a short or empty
+    terminal page it is treated as exact only when it matches the cumulative page
+    offset (``state.offset``, already incremented by ``len(page.entries)``).
+    """
+    is_short = len(page.entries) < page_size
+    if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
+        if not is_short:
+            return True
+        if state.offset != page.count:
+            return False
+    if state.reported is not None and page.count != state.reported:
+        return False
+    state.reported = page.count
+    return True
 
 
 def _absorb_page(absorb: _Absorb, page: KrakenLedgerPage, request: LedgerCollectRequest) -> None:
