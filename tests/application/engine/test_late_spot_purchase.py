@@ -1219,7 +1219,7 @@ async def test_checkpoint_duplicate_fill_time_evidence(
         events = await repo.get_venue_events_after(_SHARD, 0)
         coord = _coordinator(repo)
         checkpoint = _checkpoint([fill], events[0]["id"])
-        assert await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, [])
+        assert await coord._restore_checkpoint_trade_service(_CONTEXT, checkpoint, events[1:])
         assert (
             await coord._checkpoint_fill_evidence_certain(_SHARD, _WALLET, checkpoint)
         ) is agrees

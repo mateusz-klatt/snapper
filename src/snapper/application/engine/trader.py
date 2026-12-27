@@ -124,6 +124,8 @@ from snapper.config.settings import get_settings
 from snapper.config.settings import get_settings_service
 from snapper.config.settings import get_settings_with_service
 from snapper.core.candle_price import candle_mark
+from snapper.core.live_wallet_risk import RecoveryOrderTerms
+from snapper.core.live_wallet_risk import is_wallet_proved_cash_spot_sell
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.numeric import is_positive_finite
 from snapper.core.paired_execution import paired_halt_reason
@@ -2456,6 +2458,7 @@ class TraderCoordinator(RegisterableProcess):
             self._recovery_certification_failed = True
             return False
         shard.seen_exec_ids = verified.seen_exec_ids
+        shard.seen_exec_fingerprints = dict(projection.get("seen_exec_fingerprints", {}))
         shard.cash_fill_log = projection.get("cash_fill_log", UNKNOWN_CASH_FILL_LOG)
         self.trade_service.restore_fee_accounting(
             shard_key,
@@ -2628,7 +2631,7 @@ class TraderCoordinator(RegisterableProcess):
             require_agreeing_cash_fill_times(fill_events)
         except AmbiguousSpotFinancingError:
             return False
-        payload_by_key: dict[str, tuple[float, float, str]] = {}
+        payload_by_key: dict[str, tuple[float, float, str, float, str]] = {}
         live_owner_by_key: dict[str, tuple[str | None, str | None]] = {}
         for event in fill_events:
             fill_size = event.get("fill_size")
@@ -2653,7 +2656,15 @@ class TraderCoordinator(RegisterableProcess):
                 or side not in (TradeSideEnum.BUY, TradeSideEnum.SELL)
             ):
                 return False
-            payload = (float(fill_size), float(fill_price), side)
+            raw_fee = event.get("fee")
+            fee_val = float(raw_fee) + 0.0 if isinstance(raw_fee, int | float) else 0.0
+            payload = (
+                float(fill_size),
+                float(fill_price),
+                side,
+                fee_val,
+                str(event.get("fee_asset") or ""),
+            )
             for key in (event.get("exec_id"), event.get("trade_id")):
                 if not key:
                     continue
@@ -3385,6 +3396,7 @@ class TraderCoordinator(RegisterableProcess):
         engine.entry_price = shard.position.entry_price
         engine.peak_equity = shard.peak_equity
         engine.seen_exec_ids = OrderedDict.fromkeys(shard.seen_exec_ids)
+        engine.seen_exec_fingerprints = dict(shard.seen_exec_fingerprints)
         engine.portfolio.cash = shard.cash
         engine.portfolio.turnover = shard.turnover
         if (
@@ -8714,8 +8726,70 @@ class TraderCoordinator(RegisterableProcess):
         self.engines[engine_key] = engine
         self.last_signal_time.setdefault(engine_key, 0.0)
 
+    @staticmethod
+    def _recovery_order_terms(cmd: TradeCommandRow) -> RecoveryOrderTerms:
+        """Extract order attributes checked for the recovery-refusal exception.
+
+        Args:
+            cmd: Durable trade command row.
+
+        Returns:
+            Normalized recovery-refusal order attributes.
+        """
+        return RecoveryOrderTerms(
+            exchange=cmd["exchange"],
+            mode=cmd["mode"],
+            instrument=cmd["instrument"],
+            side=cmd["side"],
+            leverage=cmd.get("leverage"),
+            reduce_only=bool(cmd.get("reduce_only", False)),
+            wallet_public_id=cmd.get("wallet_public_id"),
+            command_type=cmd["command_type"],
+        )
+
+    @staticmethod
+    def _allows_uncertified_cash_spot_sell(
+        *,
+        exchange: str,
+        instrument: str,
+        shard_key: str,
+        order: RecoveryOrderTerms | None,
+    ) -> bool:
+        """Return whether ``order`` matches ``shard_key`` and qualifies as a cash Spot sell.
+
+        Args:
+            exchange: Effective execution exchange of the order.
+            instrument: Native instrument symbol of the order.
+            shard_key: Computed shard key of the order.
+            order: Optional executable order terms; None fails closed.
+
+        Returns:
+            True only when the order matches the shard scope and wallet-proved
+            Kraken Spot live cash-sell rules.
+        """
+        if order is None or order.exchange != exchange or order.instrument != instrument:
+            return False
+        if not is_wallet_proved_cash_spot_sell(order):
+            return False
+        parsed = parse_shard_key(shard_key)
+        if parsed is None or parsed[:3] != (order.exchange, order.instrument, order.mode):
+            return False
+        expected = compute_shard_key(
+            instrument=order.instrument,
+            exchange=cast(OrderExchange, order.exchange),
+            mode=cast(ExecutionMode, order.mode),
+            wallet_public_id=order.wallet_public_id or "",
+            strategy_tag=parsed[4],
+        )
+        return expected == shard_key
+
     def _scope_refusal_reason(
-        self, *, exchange: str, instrument: str, shard_key: str
+        self,
+        *,
+        exchange: str,
+        instrument: str,
+        shard_key: str,
+        order: RecoveryOrderTerms | None = None,
     ) -> str | None:
         """Return why orders on this scope are refused until a restart, or None.
 
@@ -8726,11 +8800,20 @@ class TraderCoordinator(RegisterableProcess):
             exchange: Effective execution exchange of the order.
             instrument: Native instrument symbol of the order.
             shard_key: Computed shard key of the order.
+            order: Optional order terms enabling the wallet-proved Kraken Spot
+                cash-sell exception when all constraints match.
 
         Returns:
             Plain-language refusal cause, or None when none applies.
         """
-        if getattr(self, "_recovery_certification_failed", False):
+        if getattr(
+            self, "_recovery_certification_failed", False
+        ) and not self._allows_uncertified_cash_spot_sell(
+            exchange=exchange,
+            instrument=instrument,
+            shard_key=shard_key,
+            order=order,
+        ):
             return (
                 "the trader could not verify its recorded positions "
                 "and refuses all orders until a restart"
@@ -8754,8 +8837,11 @@ class TraderCoordinator(RegisterableProcess):
     def _command_refusal(self, cmd: TradeCommandRow) -> str | None:
         """Say why the trader refuses this command until a restart, for the person who reads it.
 
-        The checks are those of :meth:`_assert_command_scope_certified`. A cancel is
-        never refused for these reasons.
+        The checks are those of :meth:`_assert_command_scope_certified`. A cancel
+        is never refused for these local-certification reasons, and a
+        wallet-proved Kraken Spot live cash sell bypasses only the global
+        recovery-certification refusal while scoped fill and shard refusals
+        remain enforced.
 
         Args:
             cmd: Command that failed or expired.
@@ -8769,12 +8855,18 @@ class TraderCoordinator(RegisterableProcess):
             exchange=cmd["exchange"],
             instrument=cmd["instrument"],
             shard_key=cmd["shard_key"],
+            order=self._recovery_order_terms(cmd),
         )
 
     def _assert_command_scope_certified(self, cmd: TradeCommandRow) -> None:
         """Refuse dispatch against global contradictions or instrument uncertainty."""
         attempt = f"trade command {cmd['public_id']} ({cmd['command_type']})"
-        if self._refuse_uncertified_order_execution(attempt):
+        if not self._allows_uncertified_cash_spot_sell(
+            exchange=cmd["exchange"],
+            instrument=cmd["instrument"],
+            shard_key=cmd["shard_key"],
+            order=self._recovery_order_terms(cmd),
+        ) and self._refuse_uncertified_order_execution(attempt):
             raise RuntimeError("recovery certification failed; order execution refused")
         if self._refuse_unowned_fill_execution(cmd["exchange"], cmd["instrument"]):
             raise RuntimeError("instrument has an unowned fill; order execution refused")
@@ -9369,7 +9461,14 @@ class TraderCoordinator(RegisterableProcess):
             return HealthStatusEnum.ERROR
         return HealthStatusEnum.WARNING if refusals else HealthStatusEnum.HEALTHY
 
-    def order_refusal_reason(self, *, exchange: str, instrument: str, shard_key: str) -> str | None:
+    def order_refusal_reason(
+        self,
+        *,
+        exchange: str,
+        instrument: str,
+        shard_key: str,
+        order: RecoveryOrderTerms | None = None,
+    ) -> str | None:
         """Say why this trader refuses a new order on this shard until a restart.
 
         Checks in-memory state only, and only after startup recovery has
@@ -9381,6 +9480,8 @@ class TraderCoordinator(RegisterableProcess):
             exchange: Effective execution exchange of the order.
             instrument: Native instrument symbol of the order.
             shard_key: Computed shard key of the order.
+            order: Optional order terms enabling the wallet-proved Kraken Spot
+                cash-sell exception when all constraints match.
 
         Returns:
             Plain-language refusal cause matching ``last_error``, or None.
@@ -9390,7 +9491,10 @@ class TraderCoordinator(RegisterableProcess):
         if self._ownership is not None and not self._ownership.owns(shard_key):
             return None
         return self._scope_refusal_reason(
-            exchange=exchange, instrument=instrument, shard_key=shard_key
+            exchange=exchange,
+            instrument=instrument,
+            shard_key=shard_key,
+            order=order,
         )
 
     async def _routing_guard_outcome(

@@ -23,6 +23,7 @@ from typing import Any
 
 from snapper.config.settings import AppSettings
 from snapper.core.json_types import JsonObject
+from snapper.core.live_wallet_risk import RecoveryOrderTerms
 from snapper.core.types import HealthStatus
 from snapper.core.types import HealthStatusEnum
 from snapper.core.types import ProcessLifecycleEnum
@@ -84,7 +85,14 @@ class RegisterableProcess(ABC):
         """
         return HealthStatusEnum.HEALTHY
 
-    def order_refusal_reason(self, *, exchange: str, instrument: str, shard_key: str) -> str | None:
+    def order_refusal_reason(
+        self,
+        *,
+        exchange: str,
+        instrument: str,
+        shard_key: str,
+        order: RecoveryOrderTerms | None = None,
+    ) -> str | None:
         """Say whether this process refuses new orders for this shard until a restart.
 
         Called on manual order admission paths, so an override only looks at
@@ -94,6 +102,8 @@ class RegisterableProcess(ABC):
             exchange: Effective execution exchange of the order.
             instrument: Native instrument symbol of the order.
             shard_key: Computed shard key of the order.
+            order: Optional order terms enabling the wallet-proved Kraken Spot
+                cash-sell exception when all constraints match.
 
         Returns:
             Plain-language refusal cause, or None when no refusal applies.

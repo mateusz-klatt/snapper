@@ -793,6 +793,27 @@ make docker-build-prod   # Production image
 make docker-migrate-dev  # Initialize and seed the Docker SQLite database
 ```
 
+Both build targets tag the image twice, as `latest` and with the short commit, and write the full commit to the
+label `org.opencontainers.image.revision`. Local changes outside `data/` add `-dirty` to both. To see which commit an
+image was built from:
+
+```bash
+docker image inspect klattm/snapper:latest \
+    --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
+```
+
+`make docker-push` first checks that the tag of the checked-out commit and `latest` are the same local image, and
+pushes nothing if they differ or one is missing. It then pushes the commit tag before `latest`, so `latest` in the
+registry always has a named version beside it. Push from the same commit that you built.
+
+The build ends with `docker image prune -f`, which deletes every image without a tag. An image pulled by digest has no
+tag, so give it one right after the pull:
+
+```bash
+docker pull klattm/snapper@sha256:<digest>
+docker tag klattm/snapper@sha256:<digest> klattm/snapper:<short commit>
+```
+
 ### Run
 
 ```bash

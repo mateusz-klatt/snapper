@@ -1,0 +1,540 @@
+"""Synthetic Kraken cash evidence for accounts that can also use margin."""
+
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from decimal import Decimal
+from decimal import Inexact
+from decimal import localcontext
+
+import pytest
+
+from snapper.application.portfolio.margin_cash_replay import CashAsset
+from snapper.application.portfolio.margin_cash_replay import CashBalance
+from snapper.application.portfolio.margin_cash_replay import CashComparison
+from snapper.application.portfolio.margin_cash_replay import CashCut
+from snapper.application.portfolio.margin_cash_replay import CashFill
+from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
+from snapper.application.portfolio.margin_cash_replay import CashPosting
+from snapper.application.portfolio.margin_cash_replay import CashRange
+from snapper.application.portfolio.margin_cash_replay import CashReplay
+from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from tests.helpers.margin_ledger_contract import margin_ledger_contract
+
+_BTC = CashAsset("spot", "currency", "XXBT")
+_EUR = CashAsset("spot", "currency", "ZEUR")
+_ANCHOR = CashCut(
+    wallet_public_id="wallet",
+    account_scope="account",
+    certificate_id="opening",
+    time_text="100",
+    source_watermark=7,
+    balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "100")),
+    certified=True,
+    flat_confirmed=True,
+)
+_CURRENT = replace(
+    _ANCHOR,
+    certificate_id="closing",
+    time_text="120",
+    source_watermark=9,
+    balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "100.98")),
+)
+_INTERVAL = CashRange(
+    anchor_certificate_id="opening",
+    current_certificate_id="closing",
+    venue_ledger_ids=("b1", "b2", "s1", "s2"),
+    certified=True,
+    margin_free=True,
+    posting_rules=(CashHalfUpPolicy(_BTC, 10, 10), CashHalfUpPolicy(_EUR, 4, 4)),
+)
+_BUY = CashFill(
+    wallet_public_id="wallet",
+    scope_sequence=8,
+    refid="buy",
+    base=_BTC,
+    quote=_EUR,
+    side="buy",
+    size_text="1.0000000001",
+    counter_amount_text="10.30",
+    fee_text="0.0000000001",
+    fee_asset=_BTC,
+)
+_SELL = replace(
+    _BUY,
+    scope_sequence=9,
+    refid="sell",
+    side="sell",
+    size_text="1",
+    counter_amount_text="11.30",
+    fee_text="0.02",
+    fee_asset=_EUR,
+)
+
+
+def _posting(
+    ledger_id: str, refid: str, when: str, asset: CashAsset, values: tuple[str, str, str]
+) -> CashPosting:
+    """Supply native amount, fee and running balance independently of the local fill."""
+    amount, fee, balance = values
+    entry = VenueLedgerEntryRecord(
+        wallet_public_id="wallet",
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id=ledger_id,
+        refid=refid,
+        ledger_time_text=when,
+        ledger_type="trade",
+        subtype="tradespot",
+        aclass=asset.aclass,
+        asset=asset.asset,
+        amount_text=amount,
+        fee_text=fee,
+        balance_text=balance,
+        observed_at=datetime.fromtimestamp(121, UTC),
+        observation_id="observation",
+    )
+    return CashPosting(asset.stream, entry)
+
+
+_LEGS = (
+    _posting("b1", "buy", "110.125", _BTC, ("1.0000000001", "0.0000000001", "1")),
+    _posting("b2", "buy", "110.125", _EUR, ("-10.30", "0", "89.70")),
+    _posting("s1", "sell", "120", _BTC, ("-1", "0", "0")),
+    _posting("s2", "sell", "120", _EUR, ("11.30", "0.02", "100.98")),
+)
+_ROUND_TRIP = CashReplay(_ANCHOR, _CURRENT, _INTERVAL, _LEGS, (_BUY, _SELL))
+_EMPTY = CashReplay(
+    _ANCHOR,
+    replace(_CURRENT, source_watermark=7, balances=_ANCHOR.balances),
+    replace(_INTERVAL, venue_ledger_ids=()),
+    (),
+    (),
+)
+
+
+def _assert_incomplete(replay: CashReplay, reason: str | None = None) -> None:
+    """Insufficient evidence must withhold every comparison."""
+    result = evaluate_cash_replay(replay)
+    assert result.status == "incomplete"
+    assert result.reason
+    if reason is not None:
+        assert result.reason == reason
+    assert result.comparisons == ()
+
+
+def test_cash_example_uses_recorded_kraken_postings() -> None:
+    """Replay the sanitized T1 through T6 legs with synthetic cuts and local costs.
+
+    Given the recorded postings and quoted fees plus independent half-up rules,
+    When the fifth cost is exactly halfway between two posting units,
+    Then all six transfers agree and the closing base residual remains visible.
+    """
+    samples = margin_ledger_contract()
+    base = CashAsset("spot", "currency", "XXRP")
+    amounts = ("4.07", "4.07", "5", "5", "5", "4.99999999")
+    costs = ("4.10129999", "3.98376001", "4.88298765", "4.87996789", "4.88145000", "4.88480001")
+    fills = tuple(
+        replace(
+            _BUY,
+            scope_sequence=i + 8,
+            base=base,
+            side=trade.side,
+            refid=trade.alias,
+            size_text=amounts[i],
+            counter_amount_text=costs[i],
+            fee_text=trade.fee_value,
+            fee_asset=_EUR,
+        )
+        for i, trade in enumerate(samples.trades[:6])
+    )
+    rows = samples.ledgers[:12]
+    assert {(x.type, x.subtype, x.aclass) for x in rows} == {("trade", "tradespot", "currency")}
+    postings = tuple(
+        _posting(
+            row.alias,
+            row.refid,
+            str(101 + i // 2),
+            CashAsset("spot", row.aclass, row.asset),
+            (row.amount, row.fee, row.balance),
+        )
+        for i, row in enumerate(rows)
+    )
+    anchor = replace(_ANCHOR, balances=(CashBalance(base, "0"), CashBalance(_EUR, "90.3136")))
+    current = replace(
+        _CURRENT,
+        source_watermark=13,
+        balances=(CashBalance(base, "0.00000001"), CashBalance(_EUR, "90.0146")),
+    )
+    interval = replace(
+        _INTERVAL,
+        venue_ledger_ids=tuple(row.alias for row in rows),
+        posting_rules=(CashHalfUpPolicy(base, 8, 8), CashHalfUpPolicy(_EUR, 4, 4)),
+    )
+    result = evaluate_cash_replay(CashReplay(anchor, current, interval, postings, fills))
+    assert result.status == "matched"
+    assert result.comparisons[0].expected == Decimal("0.00000001")
+
+
+@pytest.mark.parametrize(
+    ("rules", "reason"),
+    [
+        ((), "missing_posting_rule"),
+        ((_INTERVAL.posting_rules[0],), "missing_posting_rule"),
+        (_INTERVAL.posting_rules * 2, "duplicate_posting_rule"),
+        ((CashHalfUpPolicy(_EUR, -1, 4),), "invalid_posting_precision"),
+        ((CashHalfUpPolicy(_BTC, 8, 63),), "invalid_posting_precision"),
+        ((CashHalfUpPolicy(_BTC, True, 8),), "invalid_posting_precision"),
+    ],
+)
+def test_posting_precision_must_be_proven(rules: tuple[CashHalfUpPolicy, ...], reason: str) -> None:
+    """Refuse to infer rounding from ledger values.
+
+    Given two fully attributed trades,
+    When a needed rule is absent or ambiguous,
+    Then matching amounts cannot authorize a comparison.
+    """
+    _assert_incomplete(
+        replace(_ROUND_TRIP, interval=replace(_INTERVAL, posting_rules=rules)), reason
+    )
+
+
+def test_fee_and_amount_round_independently_per_trade() -> None:
+    """Apply each field's certified scale before computing net cash.
+
+    Given a four-decimal gross amount rule and a two-decimal fee rule,
+    When the trade reports more digits in both fields,
+    Then only differences remaining after each rounding operation are discrepancies.
+    """
+    interval = replace(
+        _INTERVAL, posting_rules=(CashHalfUpPolicy(_BTC, 10, 10), CashHalfUpPolicy(_EUR, 4, 2))
+    )
+    sell = replace(_SELL, counter_amount_text="11.30004", fee_text="0.015")
+    replay = replace(_ROUND_TRIP, interval=interval, fills=(_BUY, sell))
+    assert evaluate_cash_replay(replay).status == "matched"
+    wrong = replace(replay, fills=(_BUY, replace(sell, fee_text="0.025")))
+    result = evaluate_cash_replay(wrong)
+    assert result.status == "mismatched"
+    assert result.reason == "execution_ledger_mismatch"
+    tiny = replace(replay, fills=(_BUY, replace(sell, counter_amount_text="0.00004")))
+    _assert_incomplete(tiny, "zero_posted_amount")
+
+
+def test_buy_and_sell_charge_each_native_fee_once() -> None:
+    """Keep the base fee on entry and the quote fee on exit in their own currencies.
+
+    Given two trades with paired postings at identical times within each pair,
+    When the second trade lands exactly at the closing cut under low ambient precision,
+    Then the tiny entry fee and the closing fee both settle exactly once.
+    """
+    with localcontext() as context:
+        context.prec = 3
+        context.traps[Inexact] = True
+        result = evaluate_cash_replay(_ROUND_TRIP)
+    assert result.status == "matched"
+    assert result.reason is None
+    zero = Decimal(0)
+    final = Decimal("100.98")
+    assert set(result.comparisons) == {
+        CashComparison(_BTC, zero, zero, zero),
+        CashComparison(_EUR, final, final, final),
+    }
+
+
+def test_empty_interval_preserves_separate_streams() -> None:
+    """An empty certified interval preserves the opening inventory.
+
+    Given two balance streams with the same currency code,
+    When no trades or postings occur,
+    Then both amounts remain individually identifiable.
+    """
+    reserve = replace(_EUR, stream="reserve")
+    balances = (*_ANCHOR.balances, CashBalance(reserve, "7"))
+    replay = replace(
+        _EMPTY,
+        anchor=replace(_ANCHOR, balances=balances),
+        current=replace(_EMPTY.current, balances=balances),
+    )
+    result = evaluate_cash_replay(replay)
+    assert result.status == "matched"
+    assert {row.asset: row.expected for row in result.comparisons} == {
+        _BTC: Decimal(0),
+        _EUR: Decimal(100),
+        reserve: Decimal(7),
+    }
+
+
+def test_unsupported_balance_class_stays_incomplete_even_without_trades() -> None:
+    """Constrain replay to proven currency streams.
+
+    Given two identical snapshots in an unsupported asset class,
+    When there is no intervening ledger activity,
+    Then the evidence still cannot prove a currency balance.
+    """
+    balances = (CashBalance(replace(_EUR, aclass="other"), "1"),)
+    _assert_incomplete(
+        replace(
+            _EMPTY,
+            anchor=replace(_ANCHOR, balances=balances),
+            current=replace(_EMPTY.current, balances=balances),
+        ),
+        "unsupported_asset_class",
+    )
+
+
+def test_unexplained_venue_total_mismatches() -> None:
+    """Keep the venue total independent of the two reconstructed balances.
+
+    Given fully covered and consistent trades,
+    When the reported closing total differs by a small amount,
+    Then all three exact totals remain available for investigation.
+    """
+    actual = Decimal("100.98000000000001")
+    balances = (CashBalance(_BTC, "0"), CashBalance(_EUR, str(actual)))
+    result = evaluate_cash_replay(
+        replace(_ROUND_TRIP, current=replace(_CURRENT, balances=balances))
+    )
+    assert result.status == "mismatched"
+    assert result.reason == "closing_balance_mismatch"
+    expected = Decimal("100.98")
+    assert CashComparison(_EUR, expected, expected, actual) in result.comparisons
+
+
+def test_discrepancies_with_equal_net_cash_are_still_visible() -> None:
+    """Each attributed fill must agree with the venue individually.
+
+    Given local purchase and sale costs both overstated by one cent,
+    When the closing totals agree because the two mistakes offset,
+    Then the fill comparison still detects the discrepancy.
+    """
+    fills = (
+        replace(_BUY, counter_amount_text="10.31"),
+        replace(_SELL, counter_amount_text="11.31"),
+    )
+    result = evaluate_cash_replay(replace(_ROUND_TRIP, fills=fills))
+    assert result.status == "mismatched"
+    assert result.reason == "execution_ledger_mismatch"
+    assert result.comparisons
+    assert all(row.expected == row.ledger == row.actual for row in result.comparisons)
+
+
+def test_inconsistent_local_fee_mismatches() -> None:
+    """The venue's ledger cannot silently determine the local fee.
+
+    Given the sale reports a higher fee locally than on the exchange,
+    When both legs and the venue balances are present,
+    Then only the expected EUR balance reflects that extra cent.
+    """
+    fills = (_BUY, replace(_SELL, fee_text="0.03"))
+    result = evaluate_cash_replay(replace(_ROUND_TRIP, fills=fills))
+    assert result.status == "mismatched"
+    final = Decimal("100.98")
+    assert CashComparison(_EUR, Decimal("100.97"), final, final) in result.comparisons
+
+
+def test_external_deposit_needs_attribution() -> None:
+    """An external posting cannot establish cash ownership by arithmetic alone.
+
+    Given a deposit that fully explains the change in EUR,
+    When the interval contains no local execution or deposit ownership evidence,
+    Then the result remains incomplete even with a continuous ledger.
+    """
+    credit = _posting("d1", "deposit", "115", _EUR, ("5", "0", "105"))
+    credit = replace(credit, entry=replace(credit.entry, ledger_type="deposit"))
+    closing = replace(_EMPTY.current, balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "105")))
+    _assert_incomplete(
+        replace(
+            _EMPTY,
+            current=closing,
+            interval=replace(_INTERVAL, venue_ledger_ids=("d1",)),
+            postings=(credit,),
+        ),
+        "unsupported_posting",
+    )
+
+
+def test_without_certification_even_an_empty_interval_is_incomplete() -> None:
+    """Matching totals cannot replace explicit evidence for both boundaries.
+
+    Given an empty interval whose start and end have identical balances,
+    When the starting anchor or any required proof is missing,
+    Then the cash comparison cannot establish a match.
+    """
+    _assert_incomplete(replace(_EMPTY, anchor=None), "missing_anchor")
+    _assert_incomplete(replace(_EMPTY, anchor=replace(_ANCHOR, certified=False)))
+    _assert_incomplete(replace(_EMPTY, current=replace(_EMPTY.current, certified=False)))
+    _assert_incomplete(replace(_EMPTY, interval=replace(_EMPTY.interval, certified=False)))
+
+
+def test_margin_or_unknown_liabilities_require_the_position_evaluator() -> None:
+    """Cash consistency alone cannot account for leverage.
+
+    Given apparently matching cash totals at both ends,
+    When either cut lacks flatness proof or margin occurred between the cuts,
+    Then even a closed position prevents a cash-only verdict.
+    """
+    _assert_incomplete(replace(_EMPTY, anchor=replace(_ANCHOR, flat_confirmed=False)))
+    _assert_incomplete(replace(_EMPTY, current=replace(_EMPTY.current, flat_confirmed=False)))
+    _assert_incomplete(
+        replace(_EMPTY, interval=replace(_EMPTY.interval, margin_free=False)), "margin_not_excluded"
+    )
+    _assert_incomplete(
+        replace(_ROUND_TRIP, fills=(_BUY, replace(_SELL, leverage=2))), "margin_execution"
+    )
+
+
+@pytest.mark.parametrize(
+    "current",
+    [
+        replace(_CURRENT, wallet_public_id="another-wallet"),
+        replace(_CURRENT, account_scope="another-account"),
+        replace(_CURRENT, certificate_id="another-certificate"),
+        replace(_CURRENT, source_watermark=6),
+        replace(_CURRENT, source_watermark=-1),
+        replace(_CURRENT, certificate_id=" "),
+        replace(_CURRENT, time_text="99"),
+        replace(_CURRENT, time_text="100"),
+    ],
+)
+def test_foreign_or_reversed_cut_is_incomplete(current: CashCut) -> None:
+    """Both cuts must describe one account and a strictly forward interval.
+
+    Given a valid opening inventory,
+    When the closing cut belongs to another scope or moves backward,
+    Then the interval is unusable.
+    """
+    _assert_incomplete(replace(_ROUND_TRIP, current=current))
+
+
+def test_incomplete_or_duplicate_inventory_is_unusable() -> None:
+    """A missing asset is distinct from an explicitly witnessed zero.
+
+    Given a round trip with a zero closing BTC balance,
+    When either inventory omits a row or gives two totals for one stream,
+    Then no total may be guessed or silently overwritten.
+    """
+    _assert_incomplete(replace(_EMPTY, anchor=replace(_ANCHOR, balances=())))
+    _assert_incomplete(replace(_EMPTY, current=replace(_EMPTY.current, balances=())))
+    missing_btc = replace(_CURRENT, balances=(_CURRENT.balances[1],))
+    _assert_incomplete(replace(_ROUND_TRIP, current=missing_btc))
+    duplicate = replace(_ANCHOR, balances=(*_ANCHOR.balances, _ANCHOR.balances[0]))
+    _assert_incomplete(replace(_ROUND_TRIP, anchor=duplicate), "duplicate_balance")
+    negative = replace(_CURRENT, balances=(CashBalance(_BTC, "-1"), CashBalance(_EUR, "1")))
+    _assert_incomplete(replace(_ROUND_TRIP, current=negative), "negative_balance")
+
+
+@pytest.mark.parametrize("value", ["nan", "Infinity", "", "1_0", "0.01 ", "9" * 65])
+def test_invalid_native_numbers_are_refused(value: str) -> None:
+    """Require exact, finite and unambiguous decimal text.
+
+    Given a native amount in an invalid format,
+    When replay encounters the posting,
+    Then no exception or partial balance escapes.
+    """
+    malformed = replace(_LEGS[0], entry=replace(_LEGS[0].entry, amount_text=value))
+    _assert_incomplete(replace(_ROUND_TRIP, postings=(malformed, *_LEGS[1:])), "invalid_decimal")
+
+
+def test_manifest_cannot_omit_or_duplicate_ledger_ids() -> None:
+    """Enforce exact membership even when the arithmetic would otherwise work.
+
+    Given a continuous ledger with a valid local prefix,
+    When the manifest names another start, omits an identity or repeats an entry,
+    Then the selection cannot be certified.
+    """
+    _assert_incomplete(
+        replace(_ROUND_TRIP, interval=replace(_INTERVAL, anchor_certificate_id="wrong"))
+    )
+    _assert_incomplete(replace(_ROUND_TRIP, interval=replace(_INTERVAL, venue_ledger_ids=("b1",))))
+    repeated = replace(_LEGS[1], entry=replace(_LEGS[1].entry, venue_ledger_id="b1"))
+    duplicated = replace(_INTERVAL, venue_ledger_ids=("b1", "b1", "s1", "s2"))
+    _assert_incomplete(
+        replace(_ROUND_TRIP, interval=duplicated, postings=(_LEGS[0], repeated, *_LEGS[2:]))
+    )
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        replace(_LEGS[0].entry, wallet_public_id="elsewhere"),
+        replace(_LEGS[0].entry, exchange="kraken_futures"),
+        replace(_LEGS[0].entry, mode="paper"),
+        replace(_LEGS[0].entry, ledger_time_text="100"),
+        replace(_LEGS[0].entry, ledger_time_text="120.01"),
+        replace(_LEGS[0].entry, subtype="unknown"),
+        replace(_LEGS[0].entry, subtype=""),
+        replace(_LEGS[0].entry, ledger_time_text="110.124"),
+        replace(_LEGS[0].entry, refid="unknown"),
+        replace(_LEGS[0].entry, balance_text="1.0000000001"),
+        replace(_LEGS[0].entry, asset="BTC"),
+        replace(_LEGS[0].entry, fee_text="-0.0000000001"),
+        replace(_LEGS[0].entry, amount_text="-1", fee_text="0", balance_text="-1"),
+    ],
+)
+def test_posting_identity_timing_and_continuity_are_required(entry: VenueLedgerEntryRecord) -> None:
+    """The closing balance alone cannot certify the posting chain.
+
+    Given a round trip with its original closing inventory,
+    When a posting breaks the account, timing, ownership or balance evidence,
+    Then the entire comparison remains incomplete.
+    """
+    first = replace(_LEGS[0], entry=entry)
+    _assert_incomplete(replace(_ROUND_TRIP, postings=(first, *_LEGS[1:])))
+
+
+def test_uncertain_order_of_events_in_the_same_balance_stream() -> None:
+    """Two competing trades must not be ordered by lexical ledger ID.
+
+    Given two distinct trades at the same exact time in the same asset streams,
+    When the candidate order happens to balance,
+    Then ambiguity still prevents a match.
+    """
+    purchases = tuple(replace(p, entry=replace(p.entry, ledger_time_text="120")) for p in _LEGS[:2])
+    _assert_incomplete(
+        replace(_ROUND_TRIP, postings=(*purchases, *_LEGS[2:])), "native_ordering_unproven"
+    )
+
+
+def test_incomplete_or_duplicate_trade_legs_are_unusable() -> None:
+    """Require a complete and uniquely attributed set of trade legs.
+
+    Given a manifest covering every supplied ledger ID,
+    When a local execution lacks a leg or has a third posting,
+    Then structural gaps are detected independently of the manifest.
+    """
+    missing = replace(_INTERVAL, venue_ledger_ids=("b1", "b2", "s1"))
+    _assert_incomplete(
+        replace(_ROUND_TRIP, interval=missing, postings=_LEGS[:-1]), "unattributed_trade_legs"
+    )
+    extra = _posting("b3", "buy", "111", _EUR, ("0", "0", "89.70"))
+    expanded = replace(_INTERVAL, venue_ledger_ids=("b1", "b2", "b3", "s1", "s2"))
+    _assert_incomplete(
+        replace(_ROUND_TRIP, interval=expanded, postings=(*_LEGS[:2], extra, *_LEGS[2:])),
+        "ambiguous_trade_legs",
+    )
+
+
+@pytest.mark.parametrize(
+    "sell",
+    [
+        replace(_SELL, scope_sequence=8),
+        replace(_SELL, scope_sequence=10),
+        replace(_SELL, wallet_public_id="elsewhere"),
+        replace(_SELL, refid="buy"),
+        replace(_SELL, refid="other"),
+        replace(_SELL, quote=_BTC),
+        replace(_SELL, size_text="0"),
+        replace(_SELL, counter_amount_text="-1"),
+        replace(_SELL, fee_text="-0.02"),
+        replace(_SELL, fee_asset=replace(_EUR, asset="EURC")),
+    ],
+)
+def test_invalid_or_unattributed_fill_is_incomplete(sell: CashFill) -> None:
+    """Require a continuous, uniquely owned and economically valid execution prefix.
+
+    Given a valid ledger with both sides of each trade,
+    When the second fill has an invalid sequence, identity, amount or asset,
+    Then its ledger entries alone cannot establish a match.
+    """
+    _assert_incomplete(replace(_ROUND_TRIP, fills=(_BUY, sell)))
