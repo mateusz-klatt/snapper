@@ -790,10 +790,14 @@ async def collect_ledger_window(
     still reads to the short or empty page. Kraken's
     ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on a full page is treated as non-exact
     (including when carried in ``request.expected_count`` from an older cursor)
-    and is never stored as ``reported_count`` or ``expected_count``. On a short
-    or empty terminal page, ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` is accepted as
-    an exact total only when it equals ``offset + len(entries)``; otherwise it
-    fails closed as ``ledger_cursor_gap`` just like differing exact counts.
+    and is never stored as ``reported_count`` or ``expected_count``. Because
+    this collector does not retain entry ids across separate passes, resuming
+    at a positive offset without a prior exact count fails closed as
+    ``ledger_cursor_gap`` (restarting at offset zero), and a budget-stopped
+    pass that saw only placeholder counts resets its resume offset to zero so
+    a late older-timestamp posting cannot hide behind a cross-pass duplicate.
+    A placeholder on a short or empty terminal page, or two differing exact
+    counts between pages or resumed passes, also returns ``ledger_cursor_gap``.
 
     Args:
         request: Frozen window and remaining API-counter points.
@@ -816,6 +820,8 @@ async def collect_ledger_window(
         reported=initial_reported,
         offset=request.offset,
     )
+    if request.offset > 0 and state.reported is None:
+        return _outcome(state, request, forced="ledger_cursor_gap")
     while state.points + request.call_cost <= request.budget_points:
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
@@ -952,16 +958,12 @@ def _record_page_count(state: _Collect, page: KrakenLedgerPage, page_size: int) 
 
     Kraken returns ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on full Ledgers pages and
     may also emit it on a short page if its count times out. A placeholder on a
-    full page is ignored without overwriting any exact count; on a short or empty
-    terminal page it is treated as exact only when it matches the cumulative page
-    offset (``state.offset``, already incremented by ``len(page.entries)``).
+    full page is ignored without overwriting any exact count; a placeholder on a
+    short or empty terminal page or a mismatch between exact counts fails closed.
     """
     is_short = len(page.entries) < page_size
     if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
-        if not is_short:
-            return True
-        if state.offset != page.count:
-            return False
+        return not is_short
     if state.reported is not None and page.count != state.reported:
         return False
     state.reported = page.count
@@ -1048,7 +1050,7 @@ def _outcome(
     expected_count = state.reported
     cursor_second: int | None = None
     cursor_ids: tuple[str, ...] = ()
-    if status == "ledger_cursor_gap":
+    if status == "ledger_cursor_gap" or (status == "ledger_backlog" and state.reported is None):
         next_ofs = 0
         expected_count = None
         received = 0

@@ -756,13 +756,18 @@ async def test_collect_placeholder_full_page_then_short_page_reconciles_exact_co
 
 
 @pytest.mark.asyncio
-async def test_collect_placeholder_resumes_across_passes_without_storing_placeholder() -> None:
-    """Resume after a placeholder full page without treating it as an exact count.
+async def test_collect_placeholder_budget_stop_and_resume_fail_closed() -> None:
+    """Do not resume across passes when only placeholder counts were seen.
 
-    Given a budgeted first pass that sees only a full placeholder page and a resumed
-        pass starting either from None or from a legacy stored placeholder count,
-    When the terminal short page arrives with exact count three or times out first,
-    Then the exact count reconciles ok and the placeholder is never stored.
+    Given a budgeted first pass that sees only a full placeholder page, or a
+        resumed pass at a positive offset with expected_count None or legacy
+        250000 after a late older-timestamp posting shifts a duplicate row onto
+        the resumed page,
+    When collection runs,
+    Then the budget-stopped first pass returns ledger_backlog reset to offset
+        zero (preserving observed entries without cursor progress), and any
+        resumed pass without an exact expected_count fails closed as
+        ledger_cursor_gap before calling fetch_page.
     """
     first = await collect_ledger_window(
         _request(budget=2, page_size=2),
@@ -776,55 +781,39 @@ async def test_collect_placeholder_resumes_across_passes_without_storing_placeho
     assert first.status == "ledger_backlog"
     assert first.reported_count is None
     assert first.expected_count is None
-    assert first.next_ofs == 2
-    assert first.received_count == 2
+    assert first.next_ofs == 0
+    assert first.received_count == 0
+    assert first.window_cursor_second is None
+    assert first.window_cursor_ids == ()
+    assert [entry.venue_ledger_id for entry in first.entries] == ["A", "B"]
 
-    for expected_count in (first.expected_count, KRAKEN_LEDGER_PLACEHOLDER_COUNT):
+    async def fail_if_called(query: LedgerPageQuery) -> KrakenLedgerPage:
+        raise AssertionError(f"unexpected resumed fetch at offset {query.offset}")
+
+    for expected_count in (None, KRAKEN_LEDGER_PLACEHOLDER_COUNT):
         resumed = LedgerCollectRequest(
             start=_START,
             end=_END,
             budget_points=4,
             call_cost=2,
             page_size=2,
-            offset=first.next_ofs,
-            expected_count=expected_count,
-            received_count=first.received_count,
-            window_cursor_second=first.window_cursor_second,
-            window_cursor_ids=first.window_cursor_ids,
-        )
-        second = await collect_ledger_window(
-            resumed,
-            _pages(KrakenLedgerPage(entries=(_entry("C", _START),), count=3)),
-        )
-        assert second.status == "ok"
-        assert second.reported_count == 3
-        assert second.expected_count == 3
-        assert second.received_count == 3
-        assert second.cursor_second == _END
-        assert second.cursor_ids == ("A", "B")
-
-    async def timeout_fetch(query: LedgerPageQuery) -> KrakenLedgerPage:
-        del query
-        raise TimeoutError("late response")
-
-    legacy_timeout = await collect_ledger_window(
-        LedgerCollectRequest(
-            start=_START,
-            end=_END,
-            budget_points=4,
-            call_cost=2,
-            page_size=2,
             offset=2,
-            expected_count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
+            expected_count=expected_count,
             received_count=2,
             window_cursor_second=_END,
             window_cursor_ids=("A", "B"),
-        ),
-        timeout_fetch,
-    )
-    assert legacy_timeout.status == "ledger_backlog"
-    assert legacy_timeout.reported_count is None
-    assert legacy_timeout.expected_count is None
+        )
+        outcome = await collect_ledger_window(resumed, fail_if_called)
+        assert outcome.status == "ledger_cursor_gap"
+        assert outcome.calls == 0
+        assert outcome.points_used == 0
+        assert outcome.reported_count is None
+        assert outcome.expected_count is None
+        assert outcome.next_ofs == 0
+        assert outcome.received_count == 0
+        assert outcome.window_cursor_second is None
+        assert outcome.window_cursor_ids == ()
+        assert outcome.cursor_second is None
 
 
 @pytest.mark.asyncio
@@ -994,73 +983,27 @@ async def test_collect_placeholder_full_page_with_unfaithful_row_is_a_gap() -> N
 
 
 @pytest.mark.asyncio
-async def test_collect_exact_250000_terminal_page_checks_structural_equality() -> None:
-    """Accept count 250000 on a terminal page only when offset plus rows matches it.
+async def test_collect_placeholder_single_pass_catches_late_insert_duplicate() -> None:
+    """Detect a late older-timestamp insert within a single placeholder walk.
 
-    Given a resumed pass ending on an empty page whose cumulative offset equals
-        the placeholder value 250000,
-    When prior progress matches 250000 with no conflicting exact count, or when a
-        prior exact count or received total disagrees,
-    Then only the structurally matching walk returns ok with reported_count 250000.
+    Given a single pass whose first full page returns 50 rows with placeholder
+        count and whose second short page repeats the 50th row with exact count
+        51 because an older posting shifted earlier offsets,
+    When the collector finishes the short page,
+    Then unique deduplication yields 50 against count 51 and returns
+        ledger_cursor_gap without advancing the cursor.
     """
-    base = LedgerCollectRequest(
-        start=_START,
-        end=_END,
-        budget_points=2,
-        call_cost=2,
-        page_size=KRAKEN_LEDGER_PAGE_SIZE,
-        offset=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
-        expected_count=None,
-        received_count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
-        window_cursor_second=_END,
-        window_cursor_ids=("LAST",),
+    full_page = tuple(_entry(f"L{index:03d}", _END) for index in range(KRAKEN_LEDGER_PAGE_SIZE))
+    outcome = await collect_ledger_window(
+        _request(budget=6, page_size=KRAKEN_LEDGER_PAGE_SIZE),
+        _pages(
+            KrakenLedgerPage(entries=full_page, count=KRAKEN_LEDGER_PLACEHOLDER_COUNT),
+            KrakenLedgerPage(entries=(full_page[-1],), count=KRAKEN_LEDGER_PAGE_SIZE + 1),
+        ),
     )
-    ok_outcome = await collect_ledger_window(
-        base,
-        _pages(KrakenLedgerPage(entries=(), count=KRAKEN_LEDGER_PLACEHOLDER_COUNT)),
-    )
-    assert ok_outcome.status == "ok"
-    assert ok_outcome.reported_count == KRAKEN_LEDGER_PLACEHOLDER_COUNT
-    assert ok_outcome.expected_count == KRAKEN_LEDGER_PLACEHOLDER_COUNT
-    assert ok_outcome.cursor_second == _END
-    assert ok_outcome.cursor_ids == ("LAST",)
-
-    short_received = LedgerCollectRequest(
-        start=_START,
-        end=_END,
-        budget_points=2,
-        call_cost=2,
-        page_size=KRAKEN_LEDGER_PAGE_SIZE,
-        offset=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
-        expected_count=None,
-        received_count=KRAKEN_LEDGER_PLACEHOLDER_COUNT - 1,
-        window_cursor_second=_END,
-        window_cursor_ids=("LAST",),
-    )
-    short_outcome = await collect_ledger_window(
-        short_received,
-        _pages(KrakenLedgerPage(entries=(), count=KRAKEN_LEDGER_PLACEHOLDER_COUNT)),
-    )
-    assert short_outcome.status == "ledger_cursor_gap"
-    assert short_outcome.expected_count is None
-    assert short_outcome.next_ofs == 0
-
-    mismatched_expected = LedgerCollectRequest(
-        start=_START,
-        end=_END,
-        budget_points=2,
-        call_cost=2,
-        page_size=KRAKEN_LEDGER_PAGE_SIZE,
-        offset=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
-        expected_count=KRAKEN_LEDGER_PLACEHOLDER_COUNT - 1,
-        received_count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
-        window_cursor_second=_END,
-        window_cursor_ids=("LAST",),
-    )
-    mismatch_outcome = await collect_ledger_window(
-        mismatched_expected,
-        _pages(KrakenLedgerPage(entries=(), count=KRAKEN_LEDGER_PLACEHOLDER_COUNT)),
-    )
-    assert mismatch_outcome.status == "ledger_cursor_gap"
-    assert mismatch_outcome.reported_count == KRAKEN_LEDGER_PLACEHOLDER_COUNT - 1
-    assert mismatch_outcome.expected_count is None
+    assert outcome.status == "ledger_cursor_gap"
+    assert outcome.reported_count == KRAKEN_LEDGER_PAGE_SIZE + 1
+    assert outcome.expected_count is None
+    assert outcome.next_ofs == 0
+    assert outcome.received_count == 0
+    assert outcome.cursor_second is None
