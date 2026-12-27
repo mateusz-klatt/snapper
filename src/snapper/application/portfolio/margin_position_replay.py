@@ -296,7 +296,7 @@ class _IncompleteMarginError(Exception):
     def __init__(self, reason: str, *, withdraw_authority: bool = False) -> None:
         """Record the deterministic refusal reason and authority-revocation flag."""
         super().__init__(reason)
-        self.reason = reason
+        self.cause_code = reason
         self.withdraw_authority = withdraw_authority
 
 
@@ -1165,6 +1165,6 @@ def evaluate_margin_replay(replay: MarginReplay) -> MarginResult:
     except _IncompleteMarginError as exc:
         return MarginResult(
             "incomplete",
-            exc.reason,
+            exc.cause_code,
             withdraw_prior_authority=exc.withdraw_authority,
         )
