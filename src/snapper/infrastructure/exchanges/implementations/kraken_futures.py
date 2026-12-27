@@ -96,7 +96,6 @@ from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderCancelError
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
-from snapper.infrastructure.exchanges.errors import ExchangeOrderContradictionError
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import RestPoolDispatchError
 from snapper.infrastructure.exchanges.execution_observation_capture import (
@@ -415,10 +414,104 @@ def _require_futures_submit_identity(
     )
 
 
-def _is_not_listed(entry: dict[str, Any]) -> bool:
-    """Report whether an order-status entry only says that Kraken doesn't list the order."""
-    label = str(entry.get("status", "")).lower()
-    return not entry.get("order") and label in ("notfound", "invalidorderid")
+def _normalize_futures_symbol(symbol: str) -> str:
+    """Normalize a Kraken Futures WS or native symbol to canonical uppercase form."""
+    cleaned = symbol.strip().upper()
+    try:
+        return kraken_futures_ws_to_native(cleaned)
+    except Exception:
+        return cleaned
+
+
+def _is_not_listed_status(entry: dict[str, Any]) -> bool:
+    """Report whether a status entry carries a Kraken Futures not-listed label."""
+    status = entry.get("status")
+    return isinstance(status, str) and status.strip().lower() in ("notfound", "invalidorderid")
+
+
+def _id_field_contradicts(
+    entry: dict[str, Any], keys: tuple[str, ...], expected: str | None
+) -> bool:
+    """Report whether any present identifier field on an absence marker contradicts expected."""
+    for key in keys:
+        raw = entry.get(key)
+        if raw is None:
+            continue
+        if not isinstance(raw, str) or (expected is not None and raw.strip() != expected):
+            return True
+    return False
+
+
+def _symbol_field_contradicts(entry: dict[str, Any], expected_symbol: str | None) -> bool:
+    """Report whether a present symbol field on an absence marker contradicts expected."""
+    raw_symbol = entry.get("symbol")
+    if raw_symbol is None:
+        return False
+    if not isinstance(raw_symbol, str):
+        return True
+    if expected_symbol is None:
+        return False
+    return _normalize_futures_symbol(raw_symbol) != _normalize_futures_symbol(expected_symbol)
+
+
+def _is_not_listed(
+    entry: object,
+    *,
+    expected_order_id: str | None = None,
+    expected_client_order_id: str | None = None,
+    expected_symbol: str | None = None,
+) -> bool:
+    """Report whether an order-status entry validly says Kraken does not list the order."""
+    if not isinstance(entry, dict) or not _is_not_listed_status(entry):
+        return False
+    nested = entry.get("order")
+    if nested is not None and (not isinstance(nested, dict) or bool(nested)):
+        return False
+    return not (
+        _id_field_contradicts(entry, ("orderId", "order_id"), expected_order_id)
+        or _id_field_contradicts(entry, ("cliOrdId", "client_order_id"), expected_client_order_id)
+        or _symbol_field_contradicts(entry, expected_symbol)
+    )
+
+
+def _validate_single_status_entry(
+    entry: object, order_id: str, symbol: str | None
+) -> dict[str, Any] | None:
+    """Validate one single-order status entry, returning None only on valid absence."""
+    if not isinstance(entry, dict):
+        raise RuntimeError(
+            f"Kraken Futures order-status answer for {order_id} has a non-dict entry"
+        )
+    if _is_not_listed(entry, expected_order_id=order_id, expected_symbol=symbol):
+        return None
+    nested = entry.get("order")
+    if nested is not None and not isinstance(nested, dict):
+        raise RuntimeError(
+            f"Kraken Futures order-status answer for {order_id} has a malformed nested order"
+        )
+    if _is_not_listed_status(entry):
+        raise RuntimeError(
+            f"Kraken Futures not-found marker for {order_id} has invalid payload or identity"
+        )
+    return entry
+
+
+def _extract_dict_order_status_entry(
+    result: dict[str, Any], order_id: str, symbol: str | None
+) -> dict[str, Any] | None:
+    """Extract one validated order-status entry from a dict reply, or None on valid absence."""
+    orders = result.get("orders")
+    if not isinstance(orders, list):
+        raise RuntimeError(
+            f"Kraken Futures order-status answer for {order_id} lacks an 'orders' list"
+        )
+    if not orders:
+        return None
+    if len(orders) != 1:
+        raise RuntimeError(
+            f"Kraken Futures order-status answer for {order_id} returned {len(orders)} entries"
+        )
+    return _validate_single_status_entry(orders[0], order_id, symbol)
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
@@ -2214,19 +2307,13 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(trade_client),
             sync_call=lambda: trade_client.get_orders_status(orderIds=[order_id]),
         )
-        orders = result.get("orders") if isinstance(result, dict) else None
-        if not isinstance(orders, list):
-            raise ExchangeOrderContradictionError(
-                f"Kraken Futures order-status answer for {order_id} lacks an 'orders' list"
-            )
-        if orders:
-            first = orders[0]
-            if not isinstance(first, dict):
-                raise ExchangeOrderContradictionError(
-                    f"Kraken Futures order-status entry for {order_id} is malformed"
-                )
-            if not _is_not_listed(first):
-                return self._convert_status_entry(first, expected_amount=expected_amount)
+        if isinstance(result, dict):
+            entry = _extract_dict_order_status_entry(result, order_id, symbol)
+        else:
+            orders = result.get("orders", [])
+            entry = cast(dict[str, Any], orders[0])
+        if entry is not None:
+            return self._convert_status_entry(entry, expected_amount=expected_amount)
         ended = (
             None
             if expected_amount is None
@@ -2659,7 +2746,12 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 f"Kraken Futures order-status response lacks an 'orders' list for "
                 f"{client_order_id}: cannot answer authoritatively ({result})"
             )
-        if not orders or _is_not_listed(orders[0]):
+        if not orders or (
+            len(orders) == 1
+            and _is_not_listed(
+                orders[0], expected_client_order_id=client_order_id, expected_symbol=symbol
+            )
+        ):
             return await self._find_order_in_fills(client_order_id, symbol)
         entry = orders[0]
         if not entry.get("order"):

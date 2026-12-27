@@ -21,6 +21,9 @@ from math import isfinite
 from typing import Final
 from typing import Literal
 
+import ccxt
+import httpx
+import requests
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,7 +59,8 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
-from snapper.infrastructure.exchanges.errors import ExchangeOrderContradictionError
+from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -88,6 +92,28 @@ _TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
     "expired": ExchangeOrderStatusEnum.EXPIRED.value,
 }
 _RECONCILE_CURSORS: dict[tuple[str, str], str] = {}
+_UNAVAILABLE_LOOKUP_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    TimeoutError,
+    ConnectionError,
+    OrderNotFoundError,
+    CircuitBreakerOpenError,
+    ccxt.RequestTimeout,
+    ccxt.ExchangeNotAvailable,
+    ccxt.RateLimitExceeded,
+    ccxt.DDoSProtection,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+)
+"""Lookup errors proving the venue was unreachable or authoritatively did not list the order.
+
+Broad library base classes such as ``ccxt.NetworkError`` (which includes
+``InvalidNonce``), ``ccxt.OrderNotFound`` (which CCXT also raises on malformed
+Kraken envelopes), and ``requests.RequestException`` (which includes response
+decoding errors) are intentionally excluded so any malformed or ambiguous reply
+keeps the unresolved order fail-closed instead of falling back to local events.
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,15 +305,7 @@ class LiveHaltVenueGuard:
         try:
             async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
                 snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
-        except ExchangeOrderContradictionError as exc:
-            logger.warning(
-                "[{}] Live halt ignored contradictory venue lookup for order {}: {}",
-                self.exchange,
-                item.exchange_order_id,
-                exc,
-            )
-            return _VenueLookupOutcome("contradiction")
-        except Exception as exc:
+        except _UNAVAILABLE_LOOKUP_ERRORS as exc:
             logger.warning(
                 "[{}] Live halt could not confirm ended venue order {}: {}",
                 self.exchange,
@@ -295,6 +313,14 @@ class LiveHaltVenueGuard:
                 type(exc).__name__,
             )
             return _VenueLookupOutcome("unavailable")
+        except Exception as exc:
+            logger.warning(
+                "[{}] Live halt ignored unexpected venue lookup error for order {}: {}",
+                self.exchange,
+                item.exchange_order_id,
+                type(exc).__name__,
+            )
+            return _VenueLookupOutcome("contradiction")
         if _snapshot_contradicts_target(self.exchange, item, snapshot):
             logger.warning(
                 "[{}] Live halt ignored contradictory venue lookup for order {}",

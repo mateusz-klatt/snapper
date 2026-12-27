@@ -115,7 +115,6 @@ from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
-from snapper.infrastructure.exchanges.errors import ExchangeOrderContradictionError
 from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
 from snapper.infrastructure.exchanges.errors import KrakenOrderValidationError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
@@ -2437,7 +2436,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         )
         entry = response.get(order_id) if isinstance(response, dict) else None
         if not isinstance(entry, dict):
-            raise ExchangeOrderContradictionError(
+            raise RuntimeError(
                 f"Kraken returned a malformed orders-info answer for {order_id}: "
                 f"cannot interpret the order state"
             )
@@ -5546,7 +5545,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         pair = _mapping_string_value(descr, "pair")
         native_symbol = self._resolve_oneshot_open_order_pair(pair)
         if native_symbol is None or native_symbol != expected_symbol:
-            raise ExchangeOrderContradictionError(
+            raise RuntimeError(
                 f"Kraken order {txid} returned pair {pair!r}, "
                 f"which does not verify expected instrument {expected_symbol!r}"
             )
