@@ -793,9 +793,17 @@ async def collect_ledger_window(
     and is never stored as ``reported_count`` or ``expected_count``. Because
     this collector does not retain entry ids across separate passes, resuming
     at a positive offset without a prior exact count fails closed as
-    ``ledger_cursor_gap`` (restarting at offset zero), and a budget-stopped
-    pass that saw only placeholder counts resets its resume offset to zero so
-    a late older-timestamp posting cannot hide behind a cross-pass duplicate.
+    ``ledger_cursor_gap`` (restarting at offset zero), a resumed pass that sees
+    ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on any page also fails closed as
+    ``ledger_cursor_gap`` (even when carrying an earlier exact count, closing
+    mixed-generation duplicate swaps), and a budget-stopped pass that saw only
+    placeholder counts resets its resume offset to zero so a late
+    older-timestamp posting cannot hide behind a cross-pass duplicate. With the
+    Margin observer's ``KRAKEN_LEDGER_PASS_BUDGET_POINTS`` (6) minus
+    ``KRAKEN_TRADE_BALANCE_CALL_COST`` (1), two Ledgers calls fit per pass, so
+    stable placeholder windows up to 99 entries drain in one pass while windows
+    of 100 or more entries (including exact 100 needing an empty tail page)
+    stay ``ledger_backlog`` until cross-pass distinct-id proof is wired.
     A placeholder on a short or empty terminal page, or two differing exact
     counts between pages or resumed passes, also returns ``ledger_cursor_gap``.
 
@@ -822,11 +830,12 @@ async def collect_ledger_window(
     )
     if request.offset > 0 and state.reported is None:
         return _outcome(state, request, forced="ledger_cursor_gap")
+    resumed = request.offset > 0
     while state.points + request.call_cost <= request.budget_points:
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
             return _outcome(state, request)
-        if not _record_page_count(state, page, request.page_size):
+        if not _record_page_count(state, page, request.page_size, resumed=resumed):
             return _outcome(state, request, forced="ledger_cursor_gap")
         _absorb_page(state.absorb, page, request)
         if len(page.entries) < request.page_size:
@@ -953,17 +962,25 @@ def _floor_second(ledger_time: str) -> int:
     return int(Decimal(ledger_time).to_integral_value(rounding=ROUND_FLOOR))
 
 
-def _record_page_count(state: _Collect, page: KrakenLedgerPage, page_size: int) -> bool:
+def _record_page_count(
+    state: _Collect,
+    page: KrakenLedgerPage,
+    page_size: int,
+    *,
+    resumed: bool,
+) -> bool:
     """Record an exact page count and return whether paging may proceed.
 
     Kraken returns ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on full Ledgers pages and
     may also emit it on a short page if its count times out. A placeholder on a
-    full page is ignored without overwriting any exact count; a placeholder on a
-    short or empty terminal page or a mismatch between exact counts fails closed.
+    full page is ignored only on a fresh pass starting at offset zero (where all
+    ids stay in memory for deduplication); any placeholder on a resumed pass, on
+    a short or empty terminal page, or a mismatch between exact counts fails
+    closed.
     """
     is_short = len(page.entries) < page_size
     if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
-        return not is_short
+        return not is_short and not resumed
     if state.reported is not None and page.count != state.reported:
         return False
     state.reported = page.count

@@ -10,7 +10,9 @@ import pytest
 
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_CALL_COST
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PAGE_SIZE
+from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PASS_BUDGET_POINTS
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PLACEHOLDER_COUNT
+from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_TRADE_BALANCE_CALL_COST
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
@@ -980,6 +982,98 @@ async def test_collect_placeholder_full_page_with_unfaithful_row_is_a_gap() -> N
     assert outcome.reported_count is None
     assert outcome.expected_count is None
     assert [entry.venue_ledger_id for entry in outcome.entries] == ["A"]
+
+
+@pytest.mark.asyncio
+async def test_collect_resumed_exact_pass_rejects_full_placeholder_page() -> None:
+    """Reject a placeholder full page on a resumed pass even with an exact count.
+
+    Given a resumed pass at offset 100 carrying prior exact expected_count 151,
+        and a full page returning placeholder count 250000 after a tied-timestamp
+        swap could repeat an earlier entry,
+    When the collector reads that resumed full page,
+    Then it fails closed as ledger_cursor_gap without absorbing the page, keeps
+        reported_count at 151, and resets offset and received_count to zero.
+    """
+    resumed = LedgerCollectRequest(
+        start=_START,
+        end=_END,
+        budget_points=6,
+        call_cost=KRAKEN_LEDGER_CALL_COST,
+        page_size=KRAKEN_LEDGER_PAGE_SIZE,
+        offset=100,
+        expected_count=151,
+        received_count=100,
+        window_cursor_second=_END,
+        window_cursor_ids=("A100",),
+    )
+    full_page = tuple(_entry(f"R{index:03d}", _END) for index in range(KRAKEN_LEDGER_PAGE_SIZE))
+    outcome = await collect_ledger_window(
+        resumed,
+        _pages(
+            KrakenLedgerPage(entries=full_page, count=KRAKEN_LEDGER_PLACEHOLDER_COUNT),
+            KrakenLedgerPage(entries=(_entry("TAIL", _END),), count=151),
+        ),
+    )
+    assert outcome.status == "ledger_cursor_gap"
+    assert outcome.calls == 1
+    assert outcome.reported_count == 151
+    assert outcome.expected_count is None
+    assert outcome.next_ofs == 0
+    assert outcome.received_count == 0
+    assert outcome.entries == ()
+    assert outcome.cursor_second is None
+
+
+@pytest.mark.asyncio
+async def test_collect_margin_observer_budget_drains_99_and_backlogs_100() -> None:
+    """Document the five-point observer budget bound for placeholder windows.
+
+    Given the remaining five API-counter points after a one-point TradeBalance
+        read (allowing two 50-row Ledgers calls per pass),
+    When a stable placeholder window contains 99 entries versus 100 entries,
+    Then 99 drains ok in one pass while 100 stops as ledger_backlog reset to
+        offset zero because the empty third page exceeds the pass budget.
+    """
+    remaining_budget = KRAKEN_LEDGER_PASS_BUDGET_POINTS - KRAKEN_TRADE_BALANCE_CALL_COST
+    entries_99 = tuple(_entry(f"N{index:03d}", _END) for index in range(99))
+    ok_outcome = await collect_ledger_window(
+        _request(budget=remaining_budget, page_size=KRAKEN_LEDGER_PAGE_SIZE),
+        _pages(
+            KrakenLedgerPage(
+                entries=entries_99[:KRAKEN_LEDGER_PAGE_SIZE],
+                count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
+            ),
+            KrakenLedgerPage(entries=entries_99[KRAKEN_LEDGER_PAGE_SIZE:], count=99),
+        ),
+    )
+    assert ok_outcome.status == "ok"
+    assert ok_outcome.calls == 2
+    assert ok_outcome.reported_count == 99
+    assert ok_outcome.expected_count == 99
+    assert ok_outcome.received_count == 99
+
+    entries_100 = tuple(_entry(f"H{index:03d}", _END) for index in range(100))
+    backlog_outcome = await collect_ledger_window(
+        _request(budget=remaining_budget, page_size=KRAKEN_LEDGER_PAGE_SIZE),
+        _pages(
+            KrakenLedgerPage(
+                entries=entries_100[:KRAKEN_LEDGER_PAGE_SIZE],
+                count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
+            ),
+            KrakenLedgerPage(
+                entries=entries_100[KRAKEN_LEDGER_PAGE_SIZE:],
+                count=KRAKEN_LEDGER_PLACEHOLDER_COUNT,
+            ),
+        ),
+    )
+    assert backlog_outcome.status == "ledger_backlog"
+    assert backlog_outcome.calls == 2
+    assert backlog_outcome.reported_count is None
+    assert backlog_outcome.expected_count is None
+    assert backlog_outcome.next_ofs == 0
+    assert backlog_outcome.received_count == 0
+    assert backlog_outcome.cursor_second is None
 
 
 @pytest.mark.asyncio
