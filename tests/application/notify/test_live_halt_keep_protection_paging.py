@@ -338,7 +338,7 @@ async def test_paging_reports_kept_orders_scoped_by_wallet_and_pages_revoked_kep
     for row in revoked_pages:
         assert row["alert_type"] == LIVE_HALT_ALERT_TYPE
         assert row["is_safety_critical"] is True and row["priority"] == "high"
-        assert row["title"] == "Kept live halt order cancelled"
+        assert row["title"] == "Live halt no longer keeps an order"
         assert "venue_attribute_mismatch" in row["body"]
         payload = row["payload"]
         assert payload is not None

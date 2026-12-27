@@ -146,11 +146,14 @@ def build_revoked_kept_order_alert_row(
     user_public_id: str,
     operator_public_id: str | None,
 ) -> AlertEventInsertRow:
-    """Build a safety-critical page when a previously kept halt order is cancelled.
+    """Build a safety-critical page when the stop decides to cancel a kept order.
+
+    The decision alone triggers the page. The venue may not have answered yet or
+    may have refused the cancel, so the text claims no cancellation.
 
     Args:
-        episode: Halt episode where the order was kept and later cancelled.
-        order: Previously kept order that transitioned to ``cancel``.
+        episode: Halt episode whose decision changed from keep to cancel.
+        order: Previously kept order whose latest decision is ``cancel``.
         user_public_id: Recipient owning the order's wallet or able to reset.
         operator_public_id: Owning operator of the recipient, when known.
 
@@ -171,10 +174,12 @@ def build_revoked_kept_order_alert_row(
         alert_type=LIVE_HALT_ALERT_TYPE,
         priority="high",
         is_safety_critical=True,
-        title="Kept live halt order cancelled",
+        title="Live halt no longer keeps an order",
         body=_cap_alert_body(
-            f"Previously kept reducing order {order.instrument} {order.order_type}{modifier} "
-            f"({order_id}) was cancelled during the live halt ({order.reason})."
+            f"The live halt decided to cancel the previously kept reducing order "
+            f"{order.instrument} {order.order_type}{modifier} ({order_id}): {order.reason}. "
+            "This does not confirm the cancellation. "
+            "Check the order at the venue before replacing protection."
         ),
         payload={
             "episode_id": episode.episode_id,
@@ -697,7 +702,7 @@ class LiveHaltPagingScanner:
                 )
 
     async def _page_revoked_kept_orders(self, episode: LatchedEpisode, now: datetime) -> None:
-        """Page wallet owners and resetters if a previously kept order is later cancelled."""
+        """Page wallet owners and resetters once a kept order is to be cancelled."""
         async with self._repo.session() as session:
             revoked = await read_revoked_kept_halt_orders(session, episode.episode_id)
         if not revoked:
