@@ -19,7 +19,7 @@ last=
 for argument in "$@"; do last=$argument; done
 case "$1" in
     push) echo "$last" >> "$FAKE_DOCKER_DIR/pushed" ;;
-    image) cat "$FAKE_DOCKER_DIR/${last##*:}" ;;
+    image) cat "$FAKE_DOCKER_DIR/${last##*:}" && test ! -e "$FAKE_DOCKER_DIR/broken" ;;
 esac
 """
 
@@ -38,8 +38,16 @@ def _git(checkout: Path, *arguments: str) -> str:
     ).stdout.strip()
 
 
-def _push(tmp_path: Path, commit_image: str | None, latest_image: str | None) -> tuple[int, str]:
+def _push(
+    tmp_path: Path, commit_image: str | None, latest_image: str | None, *, broken: bool = False
+) -> tuple[int, str]:
     """Push from a clean checkout whose two tags name the given images.
+
+    Args:
+        tmp_path: Empty directory for the checkout and the fake Docker CLI.
+        commit_image: Image ID behind the commit tag, or None when the tag is missing.
+        latest_image: Image ID behind ``latest``, or None when the tag is missing.
+        broken: Let every image lookup print its answer and still fail.
 
     Returns:
         The exit status of make, and the pushed names with the commit written as ``COMMIT``.
@@ -57,6 +65,8 @@ def _push(tmp_path: Path, commit_image: str | None, latest_image: str | None) ->
     for tag, image in ((commit, commit_image), ("latest", latest_image)):
         if image is not None:
             (images / tag).write_text(f"{image}\n")
+    if broken:
+        (images / "broken").touch()
     docker = binaries / "docker"
     docker.write_text(_FAKE_DOCKER)
     docker.chmod(0o755)
@@ -105,6 +115,19 @@ def test_push_refuses_tags_that_are_not_one_image(
     Then make fails before the first push.
     """
     status, pushed = _push(tmp_path, commit_image, latest_image)
+
+    assert status != 0
+    assert pushed == ""
+
+
+def test_push_refuses_an_image_id_from_a_failed_lookup(tmp_path: Path) -> None:
+    """Spec — an answer that came with an error proves nothing.
+
+    Given a Docker CLI that prints the same image ID for both tags but fails,
+    When running ``make docker-push``,
+    Then make fails before the first push.
+    """
+    status, pushed = _push(tmp_path, "sha256:a", "sha256:a", broken=True)
 
     assert status != 0
     assert pushed == ""

@@ -193,7 +193,9 @@ IMAGE_BUILD_ARGS = --label org.opencontainers.image.revision=$(IMAGE_REVISION) -
 
 # Both tags must name one image before a push. A later build of another commit
 # moves IMAGE_TAG, and going back to this commit would then publish two images as one.
-IMAGE_ID = $(shell docker image inspect --format "{{.Id}}" $(IMAGE_NAME):$(1))
+# Make ignores the exit status of a shell call, so a failed read has to lack the "read" mark.
+IMAGE_ID = $(call ID_WHEN_READ,$(shell docker image inspect --format "{{.Id}}" $(IMAGE_NAME):$(1) && echo read))
+ID_WHEN_READ = $(if $(filter read,$(1)),$(firstword $(1)))
 IMAGE_TAGS_AGREE = $(and $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(filter $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(call IMAGE_ID,$(IMAGE_TAG))))
 PYRUN := $(VENV_PY) -m
 
