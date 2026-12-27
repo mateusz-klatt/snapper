@@ -21,7 +21,7 @@ from snapper.data.models import Trade
 from snapper.data.models import TradeIntegrityMonitorCursor
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.trade_integrity import TRADE_INTEGRITY_LAG_THRESHOLD
-from snapper.data.trade_integrity import TRADE_INTEGRITY_OVERLAP
+from snapper.data.trade_integrity import TRADE_INTEGRITY_OVERLAP_REWIND
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
 
 _NOW = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
@@ -1259,7 +1259,7 @@ async def test_covered_through_remains_monotone_across_overlap_restart_and_compl
     assert pass_two.pass_completed
     assert pass_two.sweep_rows == 0
     assert pass_two.covered_through == first_scan_end
-    assert pass_two.cursor_timestamp == first_scan_end - TRADE_INTEGRITY_OVERLAP
+    assert pass_two.cursor_timestamp == first_scan_end - TRADE_INTEGRITY_OVERLAP_REWIND
     assert pass_two.cursor_id == 0
     assert [page.pass_completed for page in pass_three_pages] == [False, False, False, True]
     assert [page.covered_through for page in pass_three_pages] == [
@@ -1424,7 +1424,9 @@ async def test_incremental_ticks_skip_overlap_until_next_repeat_finds_late_row(
     assert boundary_tick.pass_completed
     assert boundary_tick.findings == ()
     assert boundary_tick.cursor_id == 0
-    assert boundary_tick.cursor_timestamp == (_NOW - timedelta(minutes=2)) - TRADE_INTEGRITY_OVERLAP
+    assert boundary_tick.cursor_timestamp == (
+        (_NOW - timedelta(minutes=2)) - TRADE_INTEGRITY_OVERLAP_REWIND
+    )
 
     repeat_tick = await repository.run_trade_integrity_monitor(
         monitor=monitor,
@@ -1516,4 +1518,103 @@ async def test_overlap_cadence_keeps_coverage_lag_far_below_alert_threshold(
     assert overlap_restarts == 2
     assert incremental_ticks >= 30
     assert max_lag_seconds < int(TRADE_INTEGRITY_LAG_THRESHOLD.total_seconds()) // 4
+    await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_periodic_overlap_rewind_catches_late_row_near_six_hour_cutoff(
+    tmp_path: Path,
+) -> None:
+    """Preserve the full six-hour late-commit window across the 30-minute repeat gap.
+
+    Given: An incremental monitor whose settled horizon reached 12:05 UTC inside
+        the 12:00..12:30 repeat bucket.
+    When: A violating live trade pair timestamped 06:10 UTC (5 h 55 m old)
+        commits behind the incremental cursor at 12:10 UTC, and ticks advance
+        incrementally until the 12:30 UTC overlap repeat boundary triggers.
+    Then: The padded 6 h 30 m rewind starts at 05:59 UTC (before 06:10 UTC) and
+        the repeat pass detects the late violation instead of skipping it.
+    """
+    path = tmp_path / "six-hour-cutoff-edge.db"
+    _create_constraint_free_monitor_db(path)
+    base = datetime(2026, 7, 29, 12, 5, tzinfo=UTC)
+    _insert_trade(
+        path,
+        public_id="42000000-0000-0000-0000-000000000001",
+        trade_id="seed-clean",
+        executed_at=datetime(2026, 7, 29, 11, 58, tzinfo=UTC),
+        timestamp=datetime(2026, 7, 29, 11, 59, tzinfo=UTC),
+    )
+    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
+    first = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=base,
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    assert first.pass_completed
+
+    _insert_trade(
+        path,
+        public_id="42000000-0000-0000-0000-000000000002",
+        trade_id="live-1204",
+        executed_at=datetime(2026, 7, 29, 12, 3, tzinfo=UTC),
+        timestamp=datetime(2026, 7, 29, 12, 4, tzinfo=UTC),
+    )
+    inc_1 = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=datetime(2026, 7, 29, 12, 10, tzinfo=UTC),
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    inc_2 = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=datetime(2026, 7, 29, 12, 11, tzinfo=UTC),
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    assert inc_1.pass_completed and inc_2.pass_completed and inc_2.findings == ()
+
+    late_ts = datetime(2026, 7, 29, 6, 10, tzinfo=UTC)
+    _insert_trade(
+        path,
+        public_id="42000000-0000-0000-0000-000000000010",
+        trade_id="cutoff-edge-conflict",
+        executed_at=late_ts - timedelta(minutes=1),
+        timestamp=late_ts,
+    )
+    _insert_trade(
+        path,
+        public_id="42000000-0000-0000-0000-000000000011",
+        trade_id="cutoff-edge-conflict",
+        executed_at=late_ts - timedelta(minutes=2),
+        timestamp=late_ts + timedelta(microseconds=1),
+    )
+
+    pre_boundary = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=datetime(2026, 7, 29, 12, 34, tzinfo=UTC),
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    assert pre_boundary.pass_completed and pre_boundary.findings == ()
+
+    boundary = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=datetime(2026, 7, 29, 12, 35, tzinfo=UTC),
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    assert boundary.pass_completed
+    assert boundary.cursor_id == 0
+    assert boundary.cursor_timestamp == datetime(2026, 7, 29, 5, 59, tzinfo=UTC)
+
+    repeat = await repository.run_trade_integrity_monitor(
+        monitor="m1",
+        now=datetime(2026, 7, 29, 12, 36, tzinfo=UTC),
+        sweep_limit=100,
+        worklog_limit=100,
+    )
+    assert len(repeat.findings) == 1
+    assert repeat.findings[0].trade_id == "cutoff-edge-conflict"
     await repository.engine.dispose()
