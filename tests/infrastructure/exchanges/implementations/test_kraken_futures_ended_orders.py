@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import UUID
@@ -286,17 +287,18 @@ async def test_partly_filled_order_is_over_after_minute_plus_skew_buffer(
     Then: It counts as cancelled only once the last fill is older than 90 s,
         matching the skew buffer in _reaches_back_to_order.
     """
-    now = datetime.now(UTC)
+    now = _MADE_AT + timedelta(minutes=15)
     fills = [
         _fill(number, at=now - timedelta(seconds=age_s), size=0.25)
         for number, age_s in enumerate(ages_s)
     ]
-    if over:
-        ended, _ = await _end_of(fills)
-        assert ended.status == ExchangeOrderStatusEnum.CANCELED
-        return
-    with pytest.raises(ValueError, match="not found"):
-        await _end_of(fills)
+    with patch(f"{_MODULE}.time", SimpleNamespace(time=lambda: now.timestamp())):
+        if over:
+            ended, _ = await _end_of(fills)
+            assert ended.status == ExchangeOrderStatusEnum.CANCELED
+            return
+        with pytest.raises(ValueError, match="not found"):
+            await _end_of(fills)
 
 
 async def test_fills_are_not_asked_when_the_size_of_the_order_is_unknown() -> None:
