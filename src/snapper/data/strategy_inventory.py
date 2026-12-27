@@ -11,10 +11,13 @@ wallet counts against the strategy: sells on any pair of that asset, buys on
 pairs quoted in it, and fees charged in it.
 """
 
+from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from itertools import batched
+from itertools import groupby
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -26,6 +29,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Subquery
 
+from snapper.application.portfolio.fill_booking import fill_window
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import AiReview
 from snapper.data.models import Execution
@@ -35,7 +40,9 @@ from snapper.data.models import Order
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.repository import where_active
+from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,14 +106,14 @@ class AssetFill:
 
 
 def open_owned_quantity(fills: Iterable[AssetFill]) -> Decimal:
-    """Fold fills in booking order into the strategy's open quantity.
+    """Fold fills in the supplied order into the strategy's open quantity.
 
     Every outflow of the asset counts against the strategy, whoever caused
     it, while only its own buys add to it. The result can therefore fall
     short of what is owned but not exceed it.
 
     Args:
-        fills: Every fill that moved the held asset, oldest first.
+        fills: Every fill that moved the held asset, in execution or fallback booking order.
 
     Returns:
         The quantity received by the strategy that has not left since.
@@ -130,6 +137,125 @@ def _exact(value: str | None, fallback: float) -> Decimal:
         The amount.
     """
     return Decimal(str(fallback) if value is None else value)
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedFill:
+    """Pair a movement of the held asset with its persisted execution."""
+
+    execution: Execution
+    order: Order
+    instrument: str
+    movement: AssetFill
+
+    def witness_time(self, witness: VenueEvent) -> datetime | None:
+        """Return the venue's exact time if the witness describes this entire fill."""
+        execution = self.execution
+        if (
+            self.order.wallet_public_id != execution.wallet_public_id
+            or self.order.mode != execution.mode
+            or self.order.side != execution.side
+            or not is_usable_venue_order_id(self.order.client_order_id)
+            or not is_usable_venue_order_id(self.order.exchange_order_id)
+            or witness.client_order_id != self.order.client_order_id
+            or witness.exchange_order_id != self.order.exchange_order_id
+            or witness.instrument != self.instrument
+            or witness.side != execution.side
+            or (witness.exec_id, witness.trade_id) != (execution.exec_id, execution.trade_id)
+            or not any(
+                is_usable_venue_order_id(alias) for alias in (witness.exec_id, witness.trade_id)
+            )
+        ):
+            return None
+        amounts = (
+            (witness.fill_size, _exact(execution.size_decimal, execution.size)),
+            (witness.fill_price, _exact(execution.price_decimal, execution.price)),
+            (witness.fee, _exact(execution.fee_decimal, execution.fee)),
+        )
+        if witness.fee_asset != execution.fee_asset or any(
+            observed is None or Decimal(str(observed)) != recorded for observed, recorded in amounts
+        ):
+            return None
+        window = fill_window(
+            witness.client_order_id,
+            (witness.exec_id, witness.trade_id),
+            witness.payload_json,
+            witness.venue_timestamp,
+        )
+        return window.earliest if window.earliest == window.latest else None
+
+
+async def _witnessed_times(
+    session: AsyncSession, fills: list[_RecordedFill], as_of: datetime
+) -> dict[int, set[datetime | None]]:
+    """Read candidate witnesses in the executions' own wallet and order scope.
+
+    Keep contradictory candidates so they prevent reordering. Batch the
+    execution IDs to stay below both database drivers' parameter limits.
+    """
+    times: dict[int, set[datetime | None]] = defaultdict(set)
+    for batch in batched(fills, 500, strict=False):
+        by_id = {fill.execution.id: fill for fill in batch}
+        candidates = await session.execute(
+            select(Execution.id, VenueEvent)
+            .join(Order, Order.public_id == Execution.order_public_id)
+            .join(
+                VenueEvent,
+                and_(
+                    VenueEvent.client_order_id == Order.client_order_id,
+                    VenueEvent.wallet_public_id == Execution.wallet_public_id,
+                    VenueEvent.exchange == Execution.exchange,
+                    VenueEvent.mode == Execution.mode,
+                    or_(
+                        VenueEvent.exec_id == Execution.exec_id,
+                        VenueEvent.trade_id == Execution.trade_id,
+                    ),
+                ),
+            )
+            .where(
+                Execution.id.in_(by_id),
+                *where_active(Order, as_of),
+                *where_active(VenueEvent, as_of),
+                VenueEvent.event_type == "fill_observed",
+                VenueEvent.received_at <= as_of,
+            )
+        )
+        for execution_id, witness in candidates:
+            times[execution_id].add(by_id[execution_id].witness_time(witness))
+    return times
+
+
+async def _venue_ordered_movements(
+    session: AsyncSession, fills: list[_RecordedFill], as_of: datetime
+) -> list[AssetFill]:
+    """Use Kraken venue order only where every relevant movement is proven.
+
+    Credits and debits tied at one venue time may change the clipped running
+    balance. All uncertainty keeps the established booking order.
+    """
+    relevant = [
+        fill
+        for fill in fills
+        if fill.movement.change < 0 or (fill.movement.is_own and fill.movement.change > 0)
+    ]
+    fallback = [fill.movement for fill in relevant]
+    if len({fill.change > 0 for fill in fallback}) < 2:
+        return fallback
+    times = await _witnessed_times(session, relevant, as_of)
+    ordered: list[tuple[datetime, AssetFill]] = []
+    for fill in relevant:
+        witnessed = times.get(fill.execution.id, set())
+        if len(witnessed) != 1:
+            return fallback
+        moment = next(iter(witnessed))
+        if moment is None:
+            return fallback
+        ordered.append((moment, fill.movement))
+    ordered.sort(key=lambda item: item[0])
+    for _, tied in groupby(ordered, key=lambda item: item[0]):
+        if len({fill.change > 0 for _, fill in tied}) > 1:
+            return fallback
+    return [fill for _, fill in ordered]
 
 
 def _rank_versions(model: type[Instrument] | type[Symbol]) -> Subquery:
@@ -235,7 +361,7 @@ async def load_open_owned_quantity(
     )
     annulled = exists().where(ExecutionAnnulment.target_execution_public_id == Execution.public_id)
     result = await session.execute(
-        select(Execution, symbol.base, symbol.native_symbol, is_own)
+        select(Execution, Order, symbol.base, symbol.native_symbol, is_own)
         .join(Order, Order.public_id == Execution.order_public_id)
         .join(instrument, instrument.public_id == Order.instrument_public_id)
         .join(symbol, symbol.public_id == instrument.symbol_public_id)
@@ -250,14 +376,22 @@ async def load_open_owned_quantity(
         )
         .order_by(Execution.scope_sequence)
     )
-    return open_owned_quantity(
-        AssetFill(
-            side=row.side,
-            size=_exact(row.size_decimal, row.size),
-            counter=_exact(row.counter_amount_decimal, row.price * row.size),
-            fee=_exact(row.fee_decimal, row.fee) if row.fee_asset == asset else Decimal(0),
-            is_base=base == asset,
-            is_own=own and native_symbol == scope.instrument,
+    fills = [
+        _RecordedFill(
+            row,
+            order,
+            native_symbol,
+            AssetFill(
+                side=row.side,
+                size=_exact(row.size_decimal, row.size),
+                counter=_exact(row.counter_amount_decimal, row.price * row.size),
+                fee=_exact(row.fee_decimal, row.fee) if row.fee_asset == asset else Decimal(0),
+                is_base=base == asset,
+                is_own=own and native_symbol == scope.instrument,
+            ),
         )
-        for row, base, native_symbol, own in result
-    )
+        for row, order, base, native_symbol, own in result
+    ]
+    if scope.exchange == ExchangeEnum.KRAKEN:
+        return open_owned_quantity(await _venue_ordered_movements(session, fills, as_of))
+    return open_owned_quantity(fill.movement for fill in fills)
