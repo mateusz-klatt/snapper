@@ -584,13 +584,17 @@ async def _require_exposure(
 
 
 async def _lookup_command_attribution(
-    session: AsyncSession, client_order_id: str
+    session: AsyncSession, wallet_id: str, client_order_id: str
 ) -> tuple[str | None, str | None]:
-    """Read user and plan ids from the open command row when send-claim lacks them."""
+    """Read user and plan ids from the wallet's open live Kraken order command."""
     row = (
         await session.execute(
             select(TradeCommand.user_public_id, TradeCommand.plan_public_id).where(
                 where_open_version(TradeCommand),
+                TradeCommand.wallet_public_id == wallet_id,
+                TradeCommand.exchange == ExchangeEnum.KRAKEN.value,
+                TradeCommand.mode == "live",
+                TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
                 TradeCommand.client_order_id == client_order_id,
             )
         )
@@ -614,7 +618,7 @@ async def _stage_request_exemption_audit(
     )
     if user_id is None or plan_id is None:
         stored_user, stored_plan = await _lookup_command_attribution(
-            store.session, request.client_id
+            store.session, store.wallet_id, request.client_id
         )
         user_id = user_id or stored_user
         plan_id = plan_id or stored_plan

@@ -1,5 +1,6 @@
 """Tests for retryable live halt refusals on one-shot round-trip exits."""
 
+import json
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -34,6 +35,7 @@ from snapper.core.live_halt_risk import LIVE_HALT_LATCHED
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_UNAVAILABLE
 from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
+from snapper.core.live_order_risk import LIVE_CAP_REDUCTION_EXEMPTION
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
@@ -44,11 +46,14 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Control
 from snapper.data.models import Instrument
 from snapper.data.models import LiveHaltLatch
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
+from snapper.data.models import OneshotRoundtripJournal
 from snapper.data.models import Position
+from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.messaging.infrastructure.publisher import MessagePublisher
@@ -71,6 +76,7 @@ from tests.application.oneshot_roundtrip.support import request
 from tests.application.oneshot_roundtrip.support import set_position
 from tests.application.oneshot_roundtrip.support import shard_key
 from tests.helpers.kraken_account import ACCOUNT_A
+from tests.helpers.live_halt import seed_cap_reduction_exemption
 
 
 def _policy(cap: Decimal = QUANTITY) -> LiveStrategyOrderPolicy:
@@ -522,10 +528,10 @@ async def test_oneshot_sell_releases_claim_and_retries_through_real_caps_enforce
 async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
     repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, code: str
 ) -> None:
-    """Release the sell claim when _over_cap_close_is_exempt refuses with a retryable code.
+    """Release the sell claim when _prove_over_cap_close_exemption refuses with a retryable code.
 
     Given: A proven one-shot long with a claimed sell over the strategy cap.
-    When: commit_exemption raises a retryable code inside _send_order.
+    When: prove_reduction_exemption raises a retryable code inside _send_order.
     Then: The claim returns to buy_filled with no incident so the sale can retry.
     """
     sell_time = NOW + timedelta(seconds=6)
@@ -535,10 +541,11 @@ async def test_oneshot_over_cap_exemption_retryable_refusal_releases_sell_claim(
     assert claim.envelope is not None and claim.phase == "sell_sent"
 
     monkeypatch.setattr(
-        "snapper.application.engine.service.commit_exemption",
+        "snapper.application.engine.service.prove_reduction_exemption",
         AsyncMock(side_effect=LiveSubmitRefusalError(code)),
     )
     engine = await _real_engine(repo)
+    engine.position_qty = float(QUANTITY)
     over_cap_qty = _LiveQuantity(QUANTITY, float(QUANTITY), over_cap=True)
     result = await engine._send_order(
         TradeSideEnum.SELL,
@@ -670,3 +677,116 @@ async def test_oneshot_sell_retryable_refusal_past_deadline_still_commits_incide
     expired_row = await journal(repo)
     assert expired_row is not None
     assert (expired_row.outcome, expired_row.incident_reason) == ("incident", "deadline")
+
+
+@pytest.mark.asyncio
+async def test_oneshot_over_cap_close_audits_atomically_and_rechecks_in_journal_lock(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stage strategy over-cap exemption inside one-shot admission without orphan audits.
+
+    Given: A proven one-shot long with reduction exemption enabled and an over-cap
+        sell signal.
+    When: One-shot admission runs after the opt-in flips off before the journal
+        lock, and separately when admission commits normally.
+    Then: The refused admission leaves zero orphan audit rows, while the committed
+        admission writes one audit row naming ``client_order_id`` and
+        ``strategy_max_order_base_qty``.
+    """
+    sell_time = NOW + timedelta(seconds=6)
+    monkeypatch.setattr("snapper.application.oneshot_roundtrip.workflow.utc_now", lambda: sell_time)
+    await seed_cap_reduction_exemption(repo, "true")
+    await _prove_buy(repo)
+    claim = await advance_oneshot(repo, request(Poll(now=sell_time)))
+    assert claim.envelope is not None and claim.phase == "sell_sent"
+
+    engine = await _real_engine(repo)
+    engine.position_qty = float(QUANTITY)
+    over_cap_qty = _LiveQuantity(QUANTITY, float(QUANTITY), over_cap=True)
+    provenance = _StrategyOrderProvenance(
+        signal_public_id=claim.envelope.public_id,
+        signal_side=claim.envelope.side,
+        signal_strength=claim.envelope.strength,
+        origin="live",
+    )
+
+    real_admit = engine._admit_oneshot_order
+
+    async def disable_before_lock(
+        side: TradeSideEnum,
+        quantity: float,
+        price: float,
+        options: dict[str, object],
+        notional: float | None,
+    ) -> object:
+        async with repo.session() as session:
+            await session.execute(
+                update(Setting)
+                .where(Setting.key == LIVE_CAP_REDUCTION_EXEMPTION)
+                .values(value="false")
+            )
+            await session.commit()
+        return await real_admit(side, quantity, price, options, notional)
+
+    monkeypatch.setattr(engine, "_admit_oneshot_order", disable_before_lock)
+    refused = await engine._send_order(
+        TradeSideEnum.SELL,
+        over_cap_qty,
+        100.0,
+        "engine-sell",
+        policy=_policy(),
+        provenance=provenance,
+    )
+    assert refused is None
+    async with repo.session() as session:
+        refused_audits = (
+            await session.scalars(
+                select(Control.payload).where(Control.message_type == "live-cap-exemption")
+            )
+        ).all()
+    assert refused_audits == []
+
+    monkeypatch.setattr(engine, "_admit_oneshot_order", real_admit)
+    async with repo.session() as session:
+        await session.execute(
+            update(Setting).where(Setting.key == LIVE_CAP_REDUCTION_EXEMPTION).values(value="true")
+        )
+        await session.execute(
+            update(OneshotRoundtripJournal).values(
+                phase="buy_filled",
+                outcome=None,
+                incident_reason=None,
+                sell_signal_public_id=None,
+                sell_command_public_id=None,
+            )
+        )
+        await session.commit()
+    claim_ok = await advance_oneshot(repo, request(Poll(now=sell_time + timedelta(seconds=1))))
+    assert claim_ok.envelope is not None
+    dispatched = await engine._send_order(
+        TradeSideEnum.SELL,
+        over_cap_qty,
+        100.0,
+        "engine-sell",
+        policy=_policy(),
+        provenance=_StrategyOrderProvenance(
+            signal_public_id=claim_ok.envelope.public_id,
+            signal_side=claim_ok.envelope.side,
+            signal_strength=claim_ok.envelope.strength,
+            origin="live",
+        ),
+    )
+    assert dispatched is not None
+    async with repo.session() as session:
+        audits = [
+            json.loads(payload)
+            for payload in (
+                await session.scalars(
+                    select(Control.payload).where(Control.message_type == "live-cap-exemption")
+                )
+            ).all()
+            if payload is not None
+        ]
+    assert len(audits) == 1
+    assert audits[0]["client_order_id"] == dispatched.client_order_id
+    assert "quantity exceeds live strategy cap" in audits[0]["caps"]
