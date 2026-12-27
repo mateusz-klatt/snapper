@@ -8,33 +8,36 @@ Google reachability or device delivery.
 
 ## Runtime configuration
 
-Apply database migrations before starting the API or notification sidecar. Set
-`SNAPPER_ANDROID_PUSH_CONFIG_FILE` to an explicitly provisioned, private JSON file
-in each process that should serve Android metadata or send Android notifications.
-An empty variable leaves that process Android-disabled and retains APNs defaults.
-It does not retire shared configuration or stop another configured sender.
+The API and `snapper notify` load one encrypted `android_push_credentials`
+row from the database at startup. Both use the same credentials and the same
+activation decision. The general settings API, settings cache and event bus
+exclude this value. Without a row, Android stays off and APNs remains on.
+Absence alone does not retire an existing shared configuration.
 
-For container deployments, provision read-only mounts for the runtime JSON and
-its referenced private credential file into the API and notification processes
-that need them. Mount paths are deployment-specific; setting the environment
-variable does not create mounts or copy credentials.
+### Provisioning
 
-Read the current operator CAS state without changing it:
+1. Run `snapper android-push-state` against the target database after schema
+   migration. It reads the current `revision`, `active_configuration_id` and
+   `setting_id` without loading secrets or sending a notification. Use the revision
+   for `expected_configuration_revision`. All three values start as null.
+2. Register `ch.snapper.android` in the backend owner's Firebase project and
+   authorize a service account for Firebase Messaging in that same project.
+   Use a new UUID for the configuration. The public Firebase options and
+   private service account go in one JSON string in a `[[settings]]` entry.
+   Keep the JSON inside a TOML literal string to preserve PEM newline escapes.
 
-```sh
-snapper android-push-state
-```
+The following example contains placeholders only.
 
-The result contains `revision` and `active_configuration_id`, both initially null.
-Copy the observed revision into `expected_configuration_revision` when preparing
-an activation or disable decision. A first activation can use:
-
-```json
+```toml
+[[settings]]
+key = "android_push_credentials"
+category = "fcm"
+description = "Android push sender"
+value = '''
 {
     "enabled": true,
-    "apns_enabled": false,
+    "apns_enabled": true,
     "expected_configuration_revision": null,
-    "credentials_file": "private/service-account.json",
     "configuration": {
         "configuration_id": "11111111-1111-4111-8111-111111111111",
         "protocol": "fcm_fid",
@@ -43,38 +46,82 @@ an activation or disable decision. A first activation can use:
         "application_id": "your-registered-firebase-android-app-id",
         "api_key": "your-public-client-api-key",
         "messaging_sender_id": "your-project-sender-id"
+    },
+    "credentials": {
+        "type": "service_account",
+        "project_id": "your-firebase-project",
+        "client_email": "sender@example.invalid",
+        "private_key": "replace-with-the-JSON-encoded-service-account-PEM",
+        "private_key_id": "your-key-id",
+        "token_uri": "https://oauth2.googleapis.com/token"
     }
 }
+'''
 ```
 
-Use a newly generated UUID for the real configuration; these are illustrative
-public values. Relative credential paths resolve from the runtime JSON directory,
-not the current working directory. The service-account file must authorize
-Firebase Messaging for the same project. OAuth uses the fixed Google token
-endpoint and Firebase Messaging scope. No ambient credential discovery occurs.
-Never commit the private file or include it in an image. Credential validation
-errors omit raw private input. Metadata exposes only public Firebase options.
+For production, `make migrate-prod` and `make docker-migrate-prod` run
+`db-init` followed by `db-seed --profile prod`. The first existing seed profile
+wins. The loader checks `data/seed/prod.toml`, then `proprietary/data/seed/prod.toml`,
+then the packaged profile. A host override must contain the entire intended
+profile. Docker mounts the deployment's `data` directory at `/app/data` during
+the migration.
 
-Register the actual Android package in the backend owner's Firebase project.
+Treat the seed as a secret. Database encryption only protects the stored row.
+Keep the source profile, its backups, build contexts and any images containing
+it private. Never include a live key in public examples, logs or issue reports.
+Seeding validates the sender and encrypts the value using the same settings
+mechanism as APNs. It inserts a missing key once. Editing the profile and
+rerunning the migration cannot replace an existing or retired setting.
+
+Remove the obsolete `SNAPPER_ANDROID_PUSH_CONFIG_FILE` variable from older
+deployments. The sender does not read credential files or discover ambient
+credentials. Restart both services after provisioning. Verify the configuration
+head and Android registration separately from device delivery. OAuth uses the
+fixed Google token endpoint and the Firebase Messaging scope.
+
+### Activation and replacement
+
 Optional Android API-key restrictions must match the installed APK's app-signing
 certificate, including the Play app-signing certificate for Play distribution.
-The upload certificate is a separate key. Public client options do not grant
-permission to send messages.
+The upload certificate is a separate key. Public client options alone cannot
+send messages.
 
-API and `snapper notify` startup validate the sender before atomically activating
-the configuration. Same active UUID and identical public options are restart
-idempotent. Change the UUID when public options change; credential-only rotation
-may keep it. Retired UUIDs never reactivate. A competing or stale predecessor
-fails startup rather than overwriting a newer decision.
+The API and notifier each disable Android locally and log recovery advice if
+the row is unencrypted, cannot be decrypted, contains an invalid sender or
+conflicts with the current configuration. If the sender passed validation
+but the revision check fails, the process keeps the explicit APNs choice.
+An unreadable decision leaves APNs enabled with its normal startup requirements.
+A local failure leaves the shared head and bindings unchanged.
 
-For a global disable, read the current revision and provision explicit JSON with
-`enabled:false` and that `expected_configuration_revision`. This atomically
-retires the active configuration and its Android bindings and records a disabled
-head. Every start applies the file again, and a disabled head stays as it is, so a
-process with an unchanged disable file restarts normally. Initial null is never
-valid for an activation after any decision, including initial disable. Read the new
-revision before the next activation. A disable with a stale revision still fails
-startup while another configuration is active. Removing a process's filename is only a local disable.
+To rotate a key, change public options or recover from a broken sender:
+
+1. Run `snapper android-push-state`. Save the current `setting_id` and copy
+   `revision` into `expected_configuration_revision` in the same seed profile.
+   A missing setting needs the initial seed. The replacement command only
+   updates an existing setting.
+2. Update the JSON in that profile. Keep the existing configuration UUID
+   for a new service key with identical public options. Use a fresh UUID
+   for changed public options. The command rejects retired IDs.
+3. Apply the single setting in a maintenance window, substituting the
+   actual setting ID for the example below. Restart the API and notifier
+   together and verify the shared revision and device registration.
+
+```sh
+snapper android-push-apply --profile prod --expected-setting-id 123
+```
+
+The command checks the row ID and configuration revision, encrypts the
+replacement and preserves the previous version. It reads the same TOML
+profile as `db-seed` and applies only the sender setting. It never needs the
+old key to be decryptable. A successful write takes effect at process startup.
+Read the state again if either version changed in the meantime.
+
+To disable Android globally, replace the JSON with an explicit
+`enabled: false` decision with the current `expected_configuration_revision`
+and omit both configuration and credentials. Use the same command and restart
+both services. This retires active Android bindings. Restarting with the same
+decision is idempotent. Set `apns_enabled` to false only for an intentional
+deployment without APNs.
 
 ## Registration and delivery
 

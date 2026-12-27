@@ -37,6 +37,9 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 0.25
+TERMINAL_VENUE_STATUSES: Final[frozenset[str]] = frozenset(
+    {"canceled", "filled", "closed", "expired"}
+)
 _PROTECTIVE_TYPES: Final = frozenset(
     {
         "stop",
@@ -112,6 +115,21 @@ class HaltProtection:
     protective_cancels_state: Literal["pending", "known", "unknown"] = "unknown"
     cancelled_protective_orders: tuple[HaltProtectiveCancel, ...] | None = None
     open_positions: tuple[HaltOpenPosition, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UnresolvedVenueCancel:
+    """One unresolved venue cancel audit row and when the order was last seen open."""
+
+    wallet_public_id: str
+    exchange: str
+    instrument: str
+    client_order_id: str | None
+    exchange_order_id: str
+    order_type: str
+    reduce_only: bool
+    venue_status: str | None
+    observed_open_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -617,33 +635,86 @@ def _cancel_identity(order: HaltProtectiveCancel) -> _OrderKey:
     return order.wallet_public_id, order.exchange, order.exchange_order_id
 
 
-async def _latest_venue_orders(
+async def _latest_venue_order_records(
     session: AsyncSession, episode_id: str
-) -> tuple[dict[_OrderKey, _VenueCancelAudit], bool]:
-    """Read the latest answer per venue order using the indexed episode identity."""
-    payloads = await session.scalars(
-        select(Control.payload)
-        .where(
-            Control.client_public_id == episode_id,
-            Control.message_type.in_(("live-halt-venue-target", "live-halt-venue-cancel")),
+) -> tuple[dict[_OrderKey, tuple[_VenueCancelAudit, datetime]], bool]:
+    """Read the latest answer and last open-observation time per venue order."""
+    rows = (
+        await session.execute(
+            select(Control.message_type, Control.payload, Control.timestamp)
+            .where(
+                Control.client_public_id == episode_id,
+                Control.message_type.in_(("live-halt-venue-target", "live-halt-venue-cancel")),
+            )
+            .order_by(Control.id)
         )
-        .order_by(Control.id)
-    )
-    latest: dict[_OrderKey, _VenueCancelAudit] = {}
+    ).all()
+    latest: dict[_OrderKey, tuple[_VenueCancelAudit, datetime]] = {}
     unknown = False
-    for payload in payloads:
+    for message_type, payload, recorded_at in rows:
         try:
             facts = _AUDIT_ADAPTER.validate_json(payload or "")
         except ValidationError:
             unknown = True
             continue
-        latest[_cancel_identity(facts.order())] = facts
+        key = _cancel_identity(facts.order())
+        if message_type == "live-halt-venue-target" or key not in latest:
+            observed_open_at = recorded_at
+        else:
+            observed_open_at = latest[key][1]
+        latest[key] = (facts, observed_open_at)
     return latest, unknown
+
+
+async def _latest_venue_orders(
+    session: AsyncSession, episode_id: str
+) -> tuple[dict[_OrderKey, _VenueCancelAudit], bool]:
+    """Read the latest answer per venue order using the indexed episode identity."""
+    records, unknown = await _latest_venue_order_records(session, episode_id)
+    return {key: facts for key, (facts, _) in records.items()}, unknown
 
 
 def _unresolved(facts: _VenueCancelAudit) -> bool:
     """Include ambiguous and failed cancels until there is terminal evidence."""
-    return facts.venue_status not in ("canceled", "filled", "closed", "expired")
+    return facts.venue_status not in TERMINAL_VENUE_STATUSES
+
+
+async def unresolved_venue_cancels(
+    session: AsyncSession,
+    episode_id: str,
+    *,
+    wallet_public_id: str,
+    exchange: str,
+) -> list[UnresolvedVenueCancel]:
+    """Return unresolved venue cancel audits owned by one executor in an episode.
+
+    Args:
+        session: Caller-owned session.
+        episode_id: Active stop episode id.
+        wallet_public_id: Wallet handled by the executor.
+        exchange: Exchange handled by the executor.
+
+    Returns:
+        Unresolved venue cancel audits with their last open-observation times.
+    """
+    records, _ = await _latest_venue_order_records(session, episode_id)
+    return [
+        UnresolvedVenueCancel(
+            wallet_public_id=facts.wallet_public_id,
+            exchange=facts.exchange,
+            instrument=facts.instrument,
+            client_order_id=facts.client_order_id,
+            exchange_order_id=facts.exchange_order_id,
+            order_type=facts.order_type,
+            reduce_only=facts.reduce_only,
+            venue_status=facts.venue_status,
+            observed_open_at=observed_open_at,
+        )
+        for facts, observed_open_at in records.values()
+        if facts.wallet_public_id == wallet_public_id
+        and facts.exchange == exchange
+        and _unresolved(facts)
+    ]
 
 
 async def unresolved_halt_orders(

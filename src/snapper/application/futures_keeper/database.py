@@ -10,6 +10,7 @@ from datetime import UTC
 from datetime import datetime
 from typing import Final
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
@@ -23,6 +24,7 @@ from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
@@ -63,6 +65,7 @@ class KeeperTables:
                 targets=await fresh(FUTURES_KEEPER_TARGETS),
                 request=await fresh(FUTURES_KEEPER_REQUEST),
                 obstacle=await self._read_obstacle(),
+                rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
             )
 
     async def _read_obstacle(self) -> str | None:
@@ -125,16 +128,33 @@ class KeeperTables:
             return await store_records(self._repository, records)
 
     async def save_request(self, request: KeeperRequest) -> None:
-        """Store what an operator asks for. It replaces the request before it.
+        """Store what an operator asks for. It replaces the last request for the same mode.
 
         Args:
             request: The new request.
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             await self._settings.update_setting(
-                FUTURES_KEEPER_REQUEST,
-                request.model_dump(mode="json"),
+                FUTURES_KEEPER_REQUEST if request.mode == "live" else FUTURES_KEEPER_REHEARSAL,
+                request.document,
                 updated_by=request.asked_by,
+            )
+
+    async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:
+        """Store a request for a rehearsal, unless another one arrived in the meantime.
+
+        This never touches a request with real money.
+
+        Args:
+            request: The new request.
+            expected: The request that the caller has seen, as it is stored, or None.
+
+        Returns:
+            False if the stored request is another one. Then nothing changes.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await self._settings.replace_futures_keeper_rehearsal(
+                request.document, expected, updated_by=request.asked_by
             )
 
     async def turn_off(self) -> None:

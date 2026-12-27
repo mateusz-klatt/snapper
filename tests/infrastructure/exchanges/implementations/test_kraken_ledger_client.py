@@ -247,6 +247,61 @@ async def test_ledger_reads_use_the_dedicated_private_client(
 
 
 @pytest.mark.asyncio
+async def test_cursor_ledger_requests_keep_bounds_and_use_private_read_policy() -> None:
+    """Keep the original bounds and pass the native continuation unchanged.
+
+    Given a dedicated Ledger endpoint that returns a cursor then a terminal page,
+    When the client reads both pages with the original bounds,
+    Then each request uses cursor mode and the existing private read policy.
+    """
+    token = "opaque+/=token"
+    client, ccxt_client, retry = _client(
+        {"error": [], "result": {"ledger": {}, "count": None, "cursor": {"next": token}}},
+        _trade_body(),
+    )
+    first = await client.read_venue_ledger_cursor_page(10, 20)
+    ccxt_client.ledgers_body = {"error": [], "result": {"ledger": {}, "count": None}}
+    second = await client.read_venue_ledger_cursor_page(10, 20, first.next_cursor)
+
+    assert first.next_cursor == token
+    assert second.next_cursor is None
+    assert ccxt_client.ledger_params == [
+        {"start": 10, "end": 20, "with_cursor": "true"},
+        {"start": 10, "end": 20, "with_cursor": "true", "cursor": token},
+    ]
+    assert [kr.ccxt.kraken.urlencode_nested(params) for params in ccxt_client.ledger_params] == [
+        "start=10&end=20&with_cursor=true",
+        "start=10&end=20&with_cursor=true&cursor=opaque%2B%2F%3Dtoken",
+    ]
+    assert client._ccxt_client.ledger_params == []
+    assert retry.functions == [ccxt_client.privatePostLedgers] * 2
+    for kwargs in retry.kwargs:
+        assert kwargs["egress_kind"] == "private_idempotent_read"
+        assert kwargs["egress_operation"] == "privatePostLedgers"
+        assert kwargs["retry_network_errors"] is False
+        assert kwargs["retry_rate_limit_errors"] is False
+        target = kwargs["egress_target"]
+        assert isinstance(target, RestProxyTarget)
+        assert target.client is ccxt_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["", "  "])
+async def test_cursor_ledger_request_rejects_blank_tokens_before_io(cursor: str) -> None:
+    """A blank token must not silently restart pagination.
+
+    Given a blank explicit cursor,
+    When the client receives a continuation request,
+    Then no private call is sent.
+    """
+    client, ccxt_client, retry = _client(_ledger_body(), _trade_body())
+    with pytest.raises(ValueError, match="cursor"):
+        await client.read_venue_ledger_cursor_page(10, 20, cursor)
+    assert ccxt_client.ledger_params == []
+    assert retry.functions == []
+
+
+@pytest.mark.asyncio
 async def test_ledger_reads_require_credentials_on_the_same_client() -> None:
     """Missing credentials fail before a private call.
 

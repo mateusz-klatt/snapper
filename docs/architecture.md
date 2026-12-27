@@ -1825,7 +1825,7 @@ claim, so only the winner reaches web and provider fanout. The same pass pages
 10 minutes after Kraken reported it. The scanner never writes
 episode, reconciliation, position, order, rebase, or trading state. Its
 `apns_*` settings are read from the database. Optional Android sender configuration
-comes from an explicit runtime JSON; it is disabled by default and does not change
+comes from one encrypted `android_push_credentials` setting. It defaults to off and preserves
 APNs payloads or registration semantics. See [Android push](android-push.md).
 
 `NotifySidecar.start` supervises separate receive and retry workers. A retry

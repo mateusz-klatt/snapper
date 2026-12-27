@@ -3,6 +3,7 @@
 import base64
 import json
 import tomllib
+from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.roles import UserRole
+from snapper.config.android_push import CREDENTIALS_KEY as ANDROID_PUSH_CREDENTIALS_KEY
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Setting
 from snapper.data.seed.loader import SUPPORTED_SEED_FORMAT_VERSIONS
@@ -48,6 +50,7 @@ from snapper.data.seed.loader import run_seed
 from snapper.data.seed.loader import seed_default_multi_tenant
 from snapper.data.seed.loader import seed_settings
 from snapper.data.seed.loader import seed_users
+from snapper.infrastructure.security.encryption import SettingsEncryptionService
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SQLITE_KNOWN_TO_MAX = "9999-12-31 23:59:59.000000"
@@ -1317,6 +1320,77 @@ class TestSeedUsers:
 
 class TestSeedSettings:
     """Tests for settings seeding into database."""
+
+    @pytest.fixture
+    def android_seed_conn(self) -> Iterator[Connection]:
+        """Create a disposable settings table with the production temporal constraints."""
+        engine = create_engine("sqlite://", poolclass=NullPool)
+        with engine.begin() as conn:
+            Setting.metadata.tables["settings"].create(conn)
+            yield conn
+
+    @pytest.fixture
+    def seed_encryption(self, monkeypatch: pytest.MonkeyPatch) -> SettingsEncryptionService:
+        """Keep the seed encryption key independent of the host environment."""
+        encryption = SettingsEncryptionService("synthetic-seed-key")
+        monkeypatch.setattr("snapper.data.seed.loader.get_encryption_service", lambda: encryption)
+        return encryption
+
+    @pytest.mark.parametrize("known_to", [_SQLITE_KNOWN_TO_MAX, "2024-01-02 00:00:00.000000"])
+    def test_seed_android_push_encrypts_once_and_preserves_history(
+        self,
+        android_seed_conn: Connection,
+        seed_encryption: SettingsEncryptionService,
+        known_to: str,
+    ) -> None:
+        """Encrypt Android settings once and preserve current and historical rows on reruns.
+
+        Given: A JSON setting containing an explicit Android disable decision.
+        When: The profile is applied twice with the first row active or already closed.
+        Then: Only one encrypted row exists and decrypts once to the original JSON.
+        """
+        payload = '{"enabled":false}'
+        setting = SeedSetting(
+            ANDROID_PUSH_CREDENTIALS_KEY, payload, "notifications", "Android push"
+        )
+        with (
+            patch(
+                "snapper.data.seed.loader._timestamp_value",
+                return_value="2024-01-01 00:00:00.000000",
+            ),
+            patch("snapper.data.seed.loader._known_to_value", return_value=known_to),
+        ):
+            assert seed_settings(android_seed_conn, [setting], SequenceTracker()) == 1
+        value, encrypted = android_seed_conn.execute(
+            text("SELECT value, is_encrypted FROM settings")
+        ).one()
+        assert encrypted == 1
+        assert value != payload
+        assert seed_encryption.decrypt(value) == payload
+        assert seed_settings(android_seed_conn, [setting], SequenceTracker()) == 0
+        assert android_seed_conn.execute(text("SELECT value, known_to FROM settings")).one() == (
+            value,
+            known_to,
+        )
+
+    @pytest.mark.parametrize("payload", ["invalid-private-json", '{"enabled":true}'])
+    def test_seed_android_push_rejects_invalid_input_without_disclosure(
+        self, android_seed_conn: Connection, payload: str
+    ) -> None:
+        """Reject malformed or incomplete credentials before insertion.
+
+        Given: An Android setting that fails validation.
+        When: The profile is seeded.
+        Then: The error omits the raw value and the database remains empty.
+        """
+        setting = SeedSetting(
+            ANDROID_PUSH_CREDENTIALS_KEY, payload, "notifications", "Android push"
+        )
+        with pytest.raises(ValueError) as error:
+            seed_settings(android_seed_conn, [setting], SequenceTracker())
+        assert payload not in str(error.value)
+        assert payload not in repr(setting)
+        assert android_seed_conn.scalar(text("SELECT COUNT(*) FROM settings")) == 0
 
     def test_seed_settings_inserts_records(self, tmp_path: Path) -> None:
         """Test seed_settings inserts setting records.

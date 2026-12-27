@@ -42,9 +42,11 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection
 from sqlalchemy.pool import NullPool
 
+from snapper.application.notify.android_credentials import validate_android_push_credentials
 from snapper.application.portfolio.reconciliation_methods import PortfolioReconciliationMethod
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
+from snapper.config.android_push import CREDENTIALS_KEY as ANDROID_PUSH_CREDENTIALS_KEY
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
@@ -199,7 +201,7 @@ class SeedSetting:
     """
 
     key: str
-    value: str
+    value: str = field(repr=False)
     category: str
     description: str
 
@@ -941,6 +943,8 @@ def seed_settings(conn: Connection, settings: list[SeedSetting], tracker: Sequen
     ):
         raise LiveRiskSettingError("Seed profiles can only initialize the live cap opt-in as false")
     for setting in settings:
+        if setting.key == ANDROID_PUSH_CREDENTIALS_KEY:
+            validate_android_push_credentials(setting.value)
         if setting.key == LIVE_WALLET_LOSS_LIMIT_EUR:
             parse_loss_limit(setting.value)
         if setting.key == LIVE_TRADING_MODE:
@@ -1383,7 +1387,7 @@ def run_seed(profile: str) -> tuple[int, int]:
     """
     seed_data = load_seed_profile(profile)
     db_url = _sync_db_url(BootstrapSettingsLoader().db_url)
-    engine = create_engine(db_url, poolclass=NullPool)
+    engine = create_engine(db_url, poolclass=NullPool, hide_parameters=True)
     tracker = SequenceTracker()
     with engine.connect() as conn:
         existing_bootstrap_rows: dict[str, int] = {

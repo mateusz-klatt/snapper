@@ -783,6 +783,179 @@ class TestDegradedCodes:
         assert len(await harness.beat(start + timedelta(hours=4), "a")) == 1
 
     @pytest.mark.asyncio
+    async def test_failed_healthy_retry_counts_once_for_streak(self) -> None:
+        """Retrying a failed HEALTHY evaluation during an outage leaves state rolled back.
+
+        Given: A paged recovery-reported episode on one instance.
+        When: A HEALTHY recovery frame fails twice with
+            ``ConnectionRefusedError`` inside ``list_users_with_permission``,
+            succeeds on the third try, and a subsequent recovery frame fails.
+        Then: Each failed attempt rolls back the rolling window, healthy streak
+            (including from an existing non-zero value), and episode close
+            timestamp, leaving streak at 1.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        assert len(await harness.behind(start)) == 1
+        same = start + timedelta(minutes=1)
+        later = start + timedelta(minutes=2)
+        harness.repo.list_users_with_permission = AsyncMock(
+            side_effect=[
+                ConnectionRefusedError("down 1"),
+                ConnectionRefusedError("down 2"),
+                ["operator"],
+                ConnectionRefusedError("down 3"),
+            ]
+        )
+        for _ in range(2):
+            with pytest.raises(ConnectionRefusedError):
+                await harness.recovered(same)
+            assert ("marketdata", "kraken") not in harness.rule._healthy_streak
+            assert not harness.rule._episode_closed(("marketdata", "kraken", "candles_behind"))
+        rows = await harness.recovered(same)
+        assert len(rows) == 1
+        assert harness.rule._healthy_streak[("marketdata", "kraken")] == 1
+        assert harness.rule._episode_closed(("marketdata", "kraken", "candles_behind"))
+        with pytest.raises(ConnectionRefusedError):
+            await harness.recovered(later)
+        assert ("marketdata", "kraken") not in harness.rule._rolling_window
+        assert harness.rule._healthy_streak[("marketdata", "kraken")] == 1
+        assert harness.rule._episode_closed_at[("marketdata", "kraken", "candles_behind")] == same
+
+    @pytest.mark.asyncio
+    async def test_persist_exhausted_reverts_last_fired_and_ignores_invalid_rows(self) -> None:
+        """Exhausted page inserts revert ``_last_fired`` and ignore unrelated payloads.
+
+        Given: A paged episode and a reopened episode after recovery.
+        When: ``on_alert_persist_exhausted`` fires for invalid, mismatched,
+            repeated, initial, and reopened page rows.
+        Then: Invalid or mismatched calls are ignored, initial exhaustion clears
+            ``_last_fired``, and reopened exhaustion restores the prior page
+            timestamp while preserving ``_episode_closed``.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        page_row = (await harness.behind(start))[0]
+        page_at = start + timedelta(seconds=2)
+        key = ("marketdata", "kraken", "candles_behind")
+        assert harness.rule._last_fired[key] == page_at
+
+        harness.rule.on_alert_persist_exhausted(
+            cast(AlertEventInsertRow, {"payload": "not-a-dict"}), page_at
+        )
+        harness.rule.on_alert_persist_exhausted(
+            cast(AlertEventInsertRow, {"payload": {"component": 1, "name": "kraken"}}), page_at
+        )
+        harness.rule.on_alert_persist_exhausted(
+            cast(
+                AlertEventInsertRow,
+                {"payload": {"component": "marketdata", "name": "kraken", "recovered_code": 7}},
+            ),
+            page_at,
+        )
+        harness.rule.on_alert_persist_exhausted(page_row, start)
+        assert harness.rule._last_fired[key] == page_at
+
+        harness.rule.on_alert_persist_exhausted(page_row, page_at)
+        assert key not in harness.rule._last_fired
+        harness.rule.on_alert_persist_exhausted(page_row, page_at)
+
+        harness.stored.clear()
+        harness.rule = CriticalSystemErrorRule()
+        page_row = (await harness.behind(start))[0]
+        rec_at = start + timedelta(minutes=5)
+        await harness.recovered(rec_at)
+        reopen_at = start + timedelta(minutes=61)
+        reopen_rows = await harness.behind(reopen_at)
+        reopen_fired = reopen_at + timedelta(seconds=2)
+        assert harness.rule._last_fired[key] == reopen_fired
+        harness.rule.on_alert_persist_exhausted(reopen_rows[0], reopen_fired)
+        assert harness.rule._last_fired[key] == page_at
+        assert harness.rule._episode_closed(key)
+
+    @pytest.mark.asyncio
+    async def test_persist_exhausted_reverts_recovery_close_and_keeps_streak_close(self) -> None:
+        """Exhausted recovery inserts revert only recovery-driven closes.
+
+        Given: Recovery rows with no prior close, a stale prior close, partial
+            exhaustion across two recipients, and a 3-healthy-streak close.
+        When: ``on_alert_persist_exhausted`` fires for each exhausted row.
+        Then: Recovery-driven closes revert cleanly, retries emit only missing
+            recipients, and a 3-healthy-streak close stays intact.
+        """
+        harness = _RecoveryHarness()
+        start = _base_now()
+        key = ("marketdata", "kraken", "candles_behind")
+        rec_at = start + timedelta(minutes=5)
+        await harness.behind(start)
+        rec_rows = await harness.recovered(rec_at)
+        assert harness.rule._episode_closed_at[key] == rec_at
+        harness.rule.on_alert_persist_exhausted(rec_rows[0], rec_at)
+        assert key not in harness.rule._episode_closed_at
+
+        harness.stored.clear()
+        harness.rule = CriticalSystemErrorRule()
+        await harness.behind(start)
+        harness.rule._episode_closed_at[key] = start + timedelta(seconds=1)
+        await harness.recovered(rec_at)
+        assert harness.rule._episode_closed_at[key] == rec_at
+        harness.rule.on_alert_persist_exhausted(rec_rows[0], rec_at)
+        assert harness.rule._episode_closed_at[key] == start + timedelta(seconds=1)
+
+        harness.stored.clear()
+        harness.rule = CriticalSystemErrorRule()
+        harness.repo.list_users_with_permission = AsyncMock(return_value=["op-1", "op-2"])
+        await harness.behind(start)
+        harness.storing = False
+        partial_rec = await harness.recovered(rec_at)
+        harness.stored.append(partial_rec[0])
+        harness.rule.on_alert_persist_exhausted(partial_rec[1], rec_at)
+        assert key not in harness.rule._episode_closed_at
+        harness.storing = True
+        retry_rec = await harness.recovered(rec_at + timedelta(seconds=10))
+        assert [row["user_public_id"] for row in retry_rec] == ["op-2"]
+
+        harness.stored.clear()
+        harness.rule = CriticalSystemErrorRule()
+        harness.repo.list_users_with_permission = AsyncMock(return_value=["op-1"])
+        await harness.behind(start)
+        harness.storing = False
+        first_at = start + timedelta(minutes=1)
+        second_at = start + timedelta(minutes=2)
+        first_rec = await harness.recovered(first_at)
+        harness.rule.on_alert_persist_exhausted(first_rec[0], first_at)
+        second_rec = await harness.recovered(second_at)
+        harness.rule.on_alert_persist_exhausted(second_rec[0], second_at)
+        third_at = start + timedelta(minutes=3)
+        third_rec = await harness.recovered(third_at)
+        harness.rule.on_alert_persist_exhausted(third_rec[0], third_at)
+        assert harness.rule._episode_closed_at[key] == third_at
+
+    @pytest.mark.asyncio
+    async def test_retried_warning_after_outage_does_not_double_append_window(self) -> None:
+        """Retrying a failed WARNING evaluation keeps the rolling window accurate.
+
+        Given: Code ``a`` warnings at 0s and 1s, and a 599s evaluation whose
+            first DB lookup raises ``ConnectionRefusedError`` before succeeding
+            on retry.
+        When: A single code ``b`` warning arrives at 603s (only 2 actual warnings
+            in the 600s window).
+        Then: No page fires at 603s and the window holds exactly 2 entries.
+        """
+        harness = _CodedHarness()
+        start = _base_now()
+        assert await harness.beat(start, "a", count=1) == []
+        assert await harness.beat(start + timedelta(seconds=1), "a", count=1) == []
+        harness.repo.list_users_with_permission = AsyncMock(
+            side_effect=[ConnectionRefusedError("down"), ["admin-1"], ["admin-1"]]
+        )
+        with pytest.raises(ConnectionRefusedError):
+            await harness.beat(start + timedelta(seconds=599), "a", count=1)
+        assert len(await harness.beat(start + timedelta(seconds=599), "a", count=1)) == 1
+        assert await harness.beat(start + timedelta(seconds=603), "b", count=1) == []
+        assert len(harness.rule._rolling_window[("strategy", "live_btc")]) == 2
+
+    @pytest.mark.asyncio
     async def test_recovery_closes_every_code_and_keeps_the_short_floor(self) -> None:
         """A recovery never makes an unsettled exit page later than its reminder.
 

@@ -156,6 +156,7 @@ from snapper.application.updaters.underlying_updater import UnderlyingUpdater
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.user_service import UserService
 from snapper.cli.accrual_retirement import retire_accruals
+from snapper.cli.android_push import android_push_apply
 from snapper.cli.android_push import android_push_state
 from snapper.cli.cancel_target_repair import repair_cancel_targets
 from snapper.cli.candle_audit import audit_candles
@@ -186,7 +187,6 @@ from snapper.cli.pnl_minimum_activation_gate import pnl_minimum_gate_app
 from snapper.cli.synthesized_candle_rebuild import rebuild_synthesized_candles
 from snapper.cli.token_preflight import token_app
 from snapper.cli.trade_projection_checkpoints import retire_trade_projection_checkpoints
-from snapper.config.android_push import CONFIG_FILE_ENV as ANDROID_PUSH_CONFIG_FILE_ENV
 from snapper.config.settings import BootstrapSettingsLoader
 from snapper.config.settings import get_bootstrap_settings
 from snapper.config.settings import get_settings
@@ -3331,9 +3331,7 @@ def notify() -> None:
         bootstrap = get_bootstrap_settings()
         repo = get_repository(bootstrap.db_url)
         settings_svc = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
-        async with android_runtime_context(
-            repo, os.getenv(ANDROID_PUSH_CONFIG_FILE_ENV)
-        ) as android_runtime:
+        async with android_runtime_context(repo) as android_runtime:
             apns_config = load_apns_config(settings_svc) if android_runtime.apns_enabled else None
             apns_pool = build_apns_client_pool(apns_config) if apns_config is not None else None
             apns_topic = apns_config.topic if apns_config is not None else ""
@@ -3376,6 +3374,7 @@ def notify() -> None:
 
 
 app.command(name="android-push-state")(android_push_state)
+app.command(name="android-push-apply")(android_push_apply)
 app.command(name="dev-mint-pat")(dev_mint_pat)
 app.command(name="repair-candles", context_settings=REPAIR_CANDLES_CONTEXT)(repair_candles)
 app.command(name="rebuild-synthesized-candles", context_settings=REPAIR_CANDLES_CONTEXT)(

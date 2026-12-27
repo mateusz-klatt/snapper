@@ -10,6 +10,8 @@ long ago while the venue still lists its order as open did not work, so the
 guard records the failure and the sweep retries it.
 """
 
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -17,7 +19,11 @@ from datetime import timedelta
 from decimal import Decimal
 from math import isfinite
 from typing import Final
+from typing import Literal
 
+import ccxt
+import httpx
+import requests
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,8 +39,12 @@ from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_halt_keep import HaltOrderDecision
 from snapper.application.trade.live_halt_keep import record_order_decisions
+from snapper.application.trade.live_halt_protection import TERMINAL_VENUE_STATUSES
+from snapper.application.trade.live_halt_protection import UnresolvedVenueCancel
+from snapper.application.trade.live_halt_protection import unresolved_venue_cancels
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import within_close_noise
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import OrderExchange
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
@@ -43,10 +53,20 @@ from snapper.data.live_halt_store import latch_cancel_commands
 from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.models import Control
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
+from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.errors import OrderNotFoundError
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken_futures import (
+    KrakenFuturesExchangeClient,
+)
+from snapper.infrastructure.symbols.functions import ccxt_to_native
+from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 UNKNOWN_CANCEL_AGE: Final[timedelta] = timedelta(seconds=90)
@@ -61,6 +81,139 @@ _SENT_CANCEL_STATUSES: Final[frozenset[str]] = frozenset(
     }
 )
 _MAX_ERROR_LENGTH: Final[int] = 512
+RECONCILE_LOOKUPS_PER_CYCLE: Final[int] = 3
+"""Maximum missing unresolved venue orders checked per guard cycle."""
+
+RECONCILE_LOOKUP_TIMEOUT_SECONDS: Final[float] = 10.0
+"""Per-order bound on venue status lookup so slow targets cannot starve recovery."""
+
+_TERMINAL_EVENT_TYPES: Final[tuple[str, str]] = ("order_terminal", "order_terminal_quantity")
+_TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
+    "canceled": ExchangeOrderStatusEnum.CANCELED.value,
+    "cancelled": ExchangeOrderStatusEnum.CANCELED.value,
+    "filled": ExchangeOrderStatusEnum.FILLED.value,
+    "closed": ExchangeOrderStatusEnum.CLOSED.value,
+    "expired": ExchangeOrderStatusEnum.EXPIRED.value,
+}
+_RECONCILE_CURSORS: dict[tuple[str, str], str] = {}
+_TRANSPORT_CAUSE_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    TimeoutError,
+    ConnectionError,
+    requests.exceptions.Timeout,
+    requests.exceptions.ConnectionError,
+    httpx.TimeoutException,
+    httpx.NetworkError,
+)
+_UNAVAILABLE_LOOKUP_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    *_TRANSPORT_CAUSE_ERRORS,
+    OrderNotFoundError,
+    CircuitBreakerOpenError,
+    ccxt.RequestTimeout,
+)
+"""Lookup errors proving the venue was unreachable or authoritatively did not list the order.
+
+Broad or ambiguous CCXT classes such as ``ccxt.NetworkError`` (without a
+concrete transport cause), ``ccxt.ExchangeNotAvailable``, ``ccxt.DDoSProtection``,
+``ccxt.RateLimitExceeded``, ``ccxt.OrderNotFound``, and ``requests.RequestException``
+are intentionally excluded because CCXT can raise them from malformed or
+contradictory HTTP 200 envelopes.
+"""
+
+
+def _is_unavailable_lookup_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` proves transport unavailability or validated absence."""
+    if isinstance(exc, _UNAVAILABLE_LOOKUP_ERRORS):
+        return True
+    return type(exc) is ccxt.NetworkError and isinstance(exc.__cause__, _TRANSPORT_CAUSE_ERRORS)
+
+
+@dataclass(frozen=True, slots=True)
+class _VenueLookupOutcome:
+    """Outcome of one direct venue order lookup during halt cancel reconciliation."""
+
+    kind: Literal["terminal", "active", "unavailable", "contradiction"]
+    status: str | None = None
+
+
+def _normalize_instrument(exchange: str, symbol: str) -> str:
+    """Normalize an order symbol with the venue mapper when loaded, else uppercase."""
+    cleaned = symbol.strip().upper()
+    try:
+        if exchange == ExchangeEnum.KRAKEN_FUTURES.value:
+            return kraken_futures_ws_to_native(cleaned)
+        if exchange == ExchangeEnum.KRAKEN.value and "/" in cleaned:
+            return ccxt_to_native(cleaned)
+    except Exception:
+        return cleaned
+    return cleaned
+
+
+def _snapshot_contradicts_target(
+    exchange: str, item: UnresolvedVenueCancel, snapshot: ExchangeOrderSnapshot
+) -> bool:
+    """Return whether a venue lookup reply explicitly contradicts the unresolved target."""
+    if snapshot.id != item.exchange_order_id or not isinstance(snapshot.status, str):
+        return True
+    if not isinstance(snapshot.symbol, str) or _normalize_instrument(
+        exchange, snapshot.symbol
+    ) != _normalize_instrument(exchange, item.instrument):
+        return True
+    return bool(
+        item.client_order_id
+        and snapshot.client_order_id
+        and snapshot.client_order_id != item.client_order_id
+    )
+
+
+def _event_terminal_status(event: VenueEvent) -> str | None:
+    """Map one proven post-observation terminal event to its conservative venue status."""
+    if event.cum_fill_size is None or not isfinite(event.cum_fill_size) or event.cum_fill_size < 0:
+        return None
+    mapped = _TERMINAL_EVENT_TO_VENUE_STATUS.get((event.status or "").strip().lower())
+    if mapped is None:
+        return None
+    if event.event_type == "order_terminal_quantity":
+        return ExchangeOrderStatusEnum.CLOSED.value
+    return mapped
+
+
+def _resolve_terminal_events(
+    item: UnresolvedVenueCancel, events: Sequence[VenueEvent]
+) -> str | None:
+    """Resolve consistent proven terminal events, returning None on any conflict."""
+    resolved: list[tuple[str, str]] = []
+    for event in events:
+        if (
+            item.client_order_id
+            and event.client_order_id
+            and event.client_order_id != item.client_order_id
+        ):
+            return None
+        status = _event_terminal_status(event)
+        if status is not None:
+            resolved.append((event.event_type, status))
+    if not resolved:
+        return None
+    direct_statuses = {status for kind, status in resolved if kind == "order_terminal"}
+    if len(direct_statuses) > 1:
+        return None
+    return resolved[0][1]
+
+
+def _select_reconcile_batch(
+    key: tuple[str, str], missing: list[UnresolvedVenueCancel], limit: int
+) -> list[UnresolvedVenueCancel]:
+    """Rotate across missing unresolved targets so a slow prefix cannot starve later ones."""
+    if not missing:
+        _RECONCILE_CURSORS.pop(key, None)
+        return []
+    ordered = sorted(missing, key=lambda row: row.exchange_order_id)
+    last_id = _RECONCILE_CURSORS.get(key)
+    after = [row for row in ordered if last_id is None or row.exchange_order_id > last_id]
+    before = [row for row in ordered if last_id is not None and row.exchange_order_id <= last_id]
+    batch = [*after, *before][: max(limit, 1)]
+    _RECONCILE_CURSORS[key] = batch[-1].exchange_order_id
+    return batch
 
 
 async def fail_cancel_command(
@@ -106,16 +259,182 @@ class LiveHaltVenueGuard:
     exchange: OrderExchange
     wallet_public_id: str
     tracker: SequenceTracker
+    max_reconcile_lookups: int = RECONCILE_LOOKUPS_PER_CYCLE
+    reconcile_lookup_timeout_seconds: float = RECONCILE_LOOKUP_TIMEOUT_SECONDS
 
     async def enforce(self) -> None:
         """Compare the venue's open orders with the latch, if it is set."""
         async with self.repository.session() as session:
             state = await read_live_halt(session)
         if state.latched and state.latched_at is not None and state.episode_id is not None:
-            for order in await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN):
+            open_orders = await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+            for order in open_orders:
                 await self._enforce_order(order, state, state.episode_id)
-
+            await self._reconcile_unresolved_cancels(
+                state.episode_id, {order.id for order in open_orders}
+            )
             await self._record_inventory(state.episode_id)
+
+    async def _reconcile_unresolved_cancels(
+        self, episode_id: str, open_order_ids: set[str]
+    ) -> None:
+        """Settle prior failed venue cancels that are no longer open on the venue."""
+        async with self.repository.session() as session:
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != episode_id:
+                return
+            unresolved = await unresolved_venue_cancels(
+                session,
+                episode_id,
+                wallet_public_id=self.wallet_public_id,
+                exchange=self.exchange,
+            )
+        missing = [item for item in unresolved if item.exchange_order_id not in open_order_ids]
+        batch = _select_reconcile_batch(
+            (self.wallet_public_id, str(self.exchange)), missing, self.max_reconcile_lookups
+        )
+        for item in batch:
+            await self._reconcile_missing_cancel(episode_id, item)
+
+    async def _reconcile_missing_cancel(self, episode_id: str, item: UnresolvedVenueCancel) -> None:
+        """Verify terminal outcome for one missing venue target and audit it when proven."""
+        outcome = await self._lookup_terminal_venue_status(item)
+        if outcome.kind in ("active", "contradiction"):
+            return
+        resolved_status = outcome.status
+        if resolved_status is None:
+            async with self.repository.session() as session:
+                resolved_status = await self._confirmed_terminal_event_status(session, item)
+        if resolved_status is None:
+            return
+        await self._record_reconciled_cancel(episode_id, item, resolved_status)
+
+    async def _fetch_venue_order(self, item: UnresolvedVenueCancel) -> ExchangeOrderSnapshot:
+        """Query the venue for one missing target with adapter-specific strictness."""
+        if isinstance(self.client, KrakenExchangeClient):
+            return await self.client.get_order(
+                item.exchange_order_id,
+                item.instrument,
+                retry_rate_limit_errors=False,
+            )
+        if isinstance(self.client, KrakenFuturesExchangeClient):
+            return await self.client.get_order(
+                item.exchange_order_id,
+                item.instrument,
+                expected_client_order_id=item.client_order_id,
+            )
+        return await self.client.get_order(item.exchange_order_id, item.instrument)
+
+    async def _lookup_terminal_venue_status(
+        self, item: UnresolvedVenueCancel
+    ) -> _VenueLookupOutcome:
+        """Ask the venue for one missing target's status without trusting contradictions."""
+        try:
+            async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
+                snapshot = await self._fetch_venue_order(item)
+        except Exception as exc:
+            if _is_unavailable_lookup_error(exc):
+                logger.warning(
+                    "[{}] Live halt could not confirm ended venue order {}: {}",
+                    self.exchange,
+                    item.exchange_order_id,
+                    type(exc).__name__,
+                )
+                return _VenueLookupOutcome("unavailable")
+            logger.warning(
+                "[{}] Live halt ignored unexpected venue lookup error for order {}: {}",
+                self.exchange,
+                item.exchange_order_id,
+                type(exc).__name__,
+            )
+            return _VenueLookupOutcome("contradiction")
+        if _snapshot_contradicts_target(self.exchange, item, snapshot):
+            logger.warning(
+                "[{}] Live halt ignored contradictory venue lookup for order {}",
+                self.exchange,
+                item.exchange_order_id,
+            )
+            return _VenueLookupOutcome("contradiction")
+        status = str(snapshot.status)
+        if status in TERMINAL_VENUE_STATUSES:
+            return _VenueLookupOutcome("terminal", status)
+        return _VenueLookupOutcome("active")
+
+    async def _confirmed_terminal_event_status(
+        self, session: AsyncSession, item: UnresolvedVenueCancel
+    ) -> str | None:
+        """Confirm an ended order only from consistent post-observation terminal events.
+
+        Reads both ``order_terminal`` and ``order_terminal_quantity`` appended by
+        ``insert_order_terminal_once`` when confirmed cumulative quantity arrives
+        after a quantity-less terminal. Rejects the fallback whenever any
+        matching event carries a conflicting client order ID or conflicting
+        proven terminal statuses. Because ``order_terminal_quantity`` inherits
+        the first row's status instead of proving cancellation itself, it
+        settles the audit as ``closed`` rather than ``canceled``.
+        """
+        events = (
+            await session.scalars(
+                select(VenueEvent)
+                .where(
+                    VenueEvent.event_type.in_(_TERMINAL_EVENT_TYPES),
+                    VenueEvent.mode == "live",
+                    VenueEvent.wallet_public_id == self.wallet_public_id,
+                    VenueEvent.exchange == self.exchange,
+                    VenueEvent.instrument == item.instrument,
+                    VenueEvent.exchange_order_id == item.exchange_order_id,
+                    VenueEvent.received_at > item.observed_open_at,
+                    where_current_revision(VenueEvent.known_to),
+                )
+                .order_by(VenueEvent.id.desc())
+            )
+        ).all()
+        return _resolve_terminal_events(item, events)
+
+    async def _record_reconciled_cancel(
+        self, episode_id: str, item: UnresolvedVenueCancel, venue_status: str
+    ) -> None:
+        """Persist a confirmed terminal status for a previously unresolved venue cancel."""
+        document: JsonObject = {
+            "episode_id": episode_id,
+            "exchange": self.exchange,
+            "instrument": item.instrument,
+            "exchange_order_id": item.exchange_order_id,
+            "client_order_id": item.client_order_id,
+            "wallet_public_id": self.wallet_public_id,
+            "order_type": item.order_type,
+            "reduce_only": item.reduce_only,
+            "venue_status": venue_status,
+            "error": None,
+        }
+        async with self.repository.session() as session:
+            await reserve_live_halt_write(session)
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != episode_id:
+                return
+            still_unresolved = await unresolved_venue_cancels(
+                session,
+                episode_id,
+                wallet_public_id=self.wallet_public_id,
+                exchange=self.exchange,
+            )
+            matching = next(
+                (
+                    row
+                    for row in still_unresolved
+                    if row.exchange_order_id == item.exchange_order_id
+                ),
+                None,
+            )
+            if matching != item:
+                return
+            await self._record_target(session, "live-halt-venue-cancel", document)
+        logger.info(
+            "[{}] Live halt confirmed ended venue order {}: {}",
+            self.exchange,
+            item.exchange_order_id,
+            venue_status,
+        )
 
     async def _record_inventory(self, episode_id: str) -> None:
         """Mark the first completed inventory only after processing all its orders."""

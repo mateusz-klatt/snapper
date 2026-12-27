@@ -166,8 +166,18 @@ class FakeTables(KeeperTables):
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""
         self.answer("save_request")
-        document = request.model_dump(mode="json")
-        self.instructions = replace(self.instructions, request=document)
+        if request.mode == "live":
+            self.instructions = replace(self.instructions, request=request.document)
+        else:
+            self.instructions = replace(self.instructions, rehearsal=request.document)
+
+    async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:
+        """Store a rehearsal unless another one arrived since it was read."""
+        self.answer("replace_rehearsal")
+        if self.instructions.rehearsal != expected:
+            return False
+        await self.save_request(request)
+        return True
 
     async def turn_off(self) -> None:
         """Remember that the switch was turned off."""

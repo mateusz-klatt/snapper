@@ -19,6 +19,7 @@ from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.android_push import CREDENTIALS_KEY
 from snapper.config.settings_routes import get_all_settings
 from snapper.config.settings_routes import get_public_feature_flags
 from snapper.config.settings_routes import get_push_beta_users
@@ -195,6 +196,7 @@ class TestSettingsRoutes:
     @pytest.mark.parametrize(
         "key",
         [
+            CREDENTIALS_KEY,
             "process_strategy",
             "oneshot-cash-wallet",
             "oneshot-buy-probe",
@@ -205,7 +207,7 @@ class TestSettingsRoutes:
     async def test_generic_mutations_refuse_reserved_settings(
         self, mutation: str, key: str
     ) -> None:
-        """Generic mutations refuse process configuration and one-shot evidence.
+        """Generic mutations refuse credentials, process configuration and one-shot evidence.
 
         Given: A key reserved for a dedicated writer.
         When: Setting or removing it.
@@ -346,6 +348,50 @@ class TestSettingsRoutes:
             )
         assert result.count == 1
         assert result.payload[0].category == "auth"
+
+    @pytest.mark.asyncio
+    async def test_android_credentials_hidden_from_settings_history(self) -> None:
+        """Even historical reads must omit the entire private row, including its ciphertext.
+
+        Given: A public setting and a sender credential in the same category.
+        When: An administrator reads all settings or requests the old category contents.
+        Then: The count and serialized response describe only the public setting.
+        """
+        repo = MockRepository()
+        repo.set_settings(
+            [
+                self._make_mock_setting(
+                    key=CREDENTIALS_KEY,
+                    category="push",
+                    value="private-ciphertext",
+                    description="private-description",
+                ),
+                self._make_mock_setting(
+                    key="push_enabled",
+                    category="push",
+                    value="true",
+                    description=None,
+                    updated_by=None,
+                ),
+            ]
+        )
+        as_of = datetime(2026, 1, 1, tzinfo=UTC)
+        with (
+            patch("snapper.config.settings_routes.get_settings", return_value=MagicMock()),
+            patch("snapper.config.settings_routes.get_repository", return_value=repo),
+            patch.object(repo, "get_settings", wraps=repo.get_settings) as read,
+        ):
+            current = await get_all_settings(self._make_rest_request(), self._make_user())
+            history = await get_all_settings(
+                self._make_rest_request(), self._make_user(), category="push", as_of=as_of
+            )
+        read.assert_awaited_with(as_of=as_of, category="push")
+        for result in (current, history):
+            assert result.count == 1
+            assert [setting.key for setting in result.payload] == ["push_enabled"]
+            serialized = result.model_dump_json()
+            assert CREDENTIALS_KEY not in serialized
+            assert "private-" not in serialized
 
     @pytest.mark.asyncio
     async def test_get_setting_categories(self) -> None:

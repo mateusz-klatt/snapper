@@ -344,15 +344,14 @@ one to `failed`. It recognizes a dead manager by its lock file in
 Don't delete files there while containers run. Otherwise their runs stay
 `running` after a kill.
 
-Android delivery is disabled by default. For a configured backend, inspect
-`snapper android-push-state` before changing the runtime JSON. Activation or global
-disable requires the current `expected_configuration_revision`; removing the file
-from one process only disables that process. A global disable retires bindings and
-leaves a durable disabled revision, fencing old senders. Restarting with identical
-active configuration/options is idempotent; changed public options need a new UUID.
-Do not infer device delivery from metadata availability or a provider receipt.
-See [Android push operations](android-push.md) for credential-file resolution,
-FCM-only startup, fixed expiry and validation limits.
+Android delivery defaults to off. Both the API and notification service
+read the encrypted `android_push_credentials` setting at startup. Check
+`snapper android-push-state` before changing the sender. A global disable
+retires bindings and leaves a durable disabled revision, fencing old senders.
+Restarting with identical active options is idempotent. Changed public
+options need a new configuration UUID. Verify delivery on a real device
+after deployment. See [Android push operations](android-push.md) for seed
+precedence, FCM-only startup and validation limits.
 
 
 ### Frozen event loop
@@ -2565,8 +2564,10 @@ configured database.
 
 1. The latch and its audit row commit first. From then on live orders are
     refused unless they are proven to only reduce a position.
-2. The sweep then requests a cancel for every live order that was working or
-    being sent, on every wallet and venue. If the sweep fails, the latch stays.
+2. The sweep then requests a cancel for the live orders that were working or
+    being sent, on every wallet and venue, except the
+    [orders the stop keeps](#orders-the-stop-keeps). If the sweep fails, the
+    latch stays.
 3. The trader repeats the sweep every five seconds while the latch is set. It
     retries a refused cancel after 30 seconds. Repeating the stop retries at
     once.
@@ -2589,8 +2590,8 @@ A Kraken close can be placed as soon as the unclaimed position covers it.
 When the wallet reserves a proven reduction under the latch, it records the
 episode in the same transaction.
 The sweep leaves that order alone for this episode only. The send claim
-checks the proof again. An earlier order, including a protective order, stays
-a target even if its host clock was fast. A later stop after reset covers
+checks the proof again. An earlier order stays subject to the sweep even if
+its host clock was fast. A later stop after reset covers
 orders admitted during the previous episode.
 
 For a missing acknowledgement, the sweep holds the cancel until the command,
@@ -2599,8 +2600,9 @@ venue order. Check the wallet, venue, instrument and order identifiers if a
 cancel stays pending. Conflicting evidence needs reconciliation. An inventory
 scan cannot authorize a new venue-only cancel after its episode ends.
 
-**The stop never closes a position, and it cancels protective orders.** Resting
-stop-loss, take-profit and reduce-only orders are included in the sweep.
+**The stop never closes a position, and it requests a cancel for every
+protective order that it can't prove to only reduce one.**
+
 The stop and status responses return `protection` with confirmed protective
 cancels and the available live position projection by wallet, instrument, side
 and quantity. A cancel request or refusal does not count as a cancellation.
@@ -2617,6 +2619,7 @@ closing the position. Set `live_trading_mode=halted` only once the wallet is
 flat. It blocks every live submit, including sells. After a key rotation
 restart the executor. If the old key was revoked, cancels cannot work until
 the executor loads the new key.
+
 When the stop cancels or refuses one leg of a paired trade, the other leg is
 not flattened automatically, also not after a reset. The group moves to
 `manual_intervention`. A leg refused by the loss limit counts the same way,
@@ -2634,6 +2637,36 @@ seconds. They get another one when the group moves to `manual_intervention`,
 for each live leg with an open quantity. From then on nothing closes these
 legs until an operator does. If an alert still says that Snapper is trying, a
 closing order may be in flight: check it at the venue before closing by hand.
+
+### Orders the stop keeps
+
+The sweep decides this for each order that was working before the stop, and
+again every five seconds:
+
+| Order | Decision |
+| ----- | -------- |
+| The venue enforces reduce-only for it and the order carries the flag | keep |
+| Unlevered Kraken sell that fits into the position | keep |
+| The position can't be read, or it is behind its fills | wait for at most two minutes, then cancel |
+| Anything else, also every sell of the EUR settlement balance | cancel |
+
+Competing Kraken sells of one asset are kept in a fixed order until the
+position is used up: stop orders first, then take-profits, then the rest,
+oldest first. The other open sells of that asset count against the position
+too. Only the quantity that hasn't been filled counts.
+
+**A decision to cancel is not a confirmed cancellation.** The sweep requests the
+cancel, and the venue can answer later or refuse it.
+
+Once the stop has decided to cancel an order, it never keeps it again. The
+executor also compares a kept order with the venue. The decision changes to
+cancel if the side differs, the quantity is larger, or the reduce-only flag is
+missing on a product where the venue enforces it.
+
+The follow-up alert lists the kept orders. If the decision changes from keep to
+cancel, the owners of that wallet and users with `reset:live_halt` get a
+separate alert. Confirm the outcome at the venue before replacing protection.
+The decisions are stored as `live-halt-order-decision` control records.
 
 ### Orders while the latch is set
 

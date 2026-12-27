@@ -202,11 +202,6 @@
         "PLR0913": 8
       }
     },
-    "src/snapper/application/notify/rules/critical_system_error.py": {
-      "CriticalSystemErrorRule.evaluate": {
-        "C901": 12
-      }
-    },
     "src/snapper/application/notify/sidecar.py": {
       "NotifySidecar.__init__": {
         "PLR0913": 10
