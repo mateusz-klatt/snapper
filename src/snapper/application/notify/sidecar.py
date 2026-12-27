@@ -937,7 +937,8 @@ class NotifySidecar(RegisterableProcess):
         Only the failing rule is retried so sibling rules never evaluate or
         page twice. Non-outage exceptions propagate unchanged to ``_dispatch``.
         """
-        for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
+        attempt = 0
+        while True:
             try:
                 with database_outage_boundary():
                     return await rule.evaluate(topic, payload, self._repo, now)
@@ -962,7 +963,7 @@ class NotifySidecar(RegisterableProcess):
                 )
                 if not await self._wait_outage_retry_delay(delay):
                     return None
-        return None
+                attempt += 1
 
     async def _confirm_pinned_event_committed(
         self, pinned: AlertEventInsertRow, pinned_pid: str
@@ -999,7 +1000,8 @@ class NotifySidecar(RegisterableProcess):
         pinned: AlertEventInsertRow = alert_row.copy()
         pinned_pid = pinned.get("public_id") or str(uuid7())
         pinned["public_id"] = pinned_pid
-        for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
+        attempt = 0
+        while True:
             try:
                 if attempt > 0 and await self._confirm_pinned_event_committed(pinned, pinned_pid):
                     return _PersistStatus.ALREADY_COMMITTED
@@ -1032,7 +1034,7 @@ class NotifySidecar(RegisterableProcess):
                 )
                 if not await self._wait_outage_retry_delay(delay):
                     return _PersistStatus.EXHAUSTED
-        return _PersistStatus.EXHAUSTED
+                attempt += 1
 
     async def _insert_alert_event(
         self,

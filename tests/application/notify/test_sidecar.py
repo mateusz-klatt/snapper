@@ -2473,6 +2473,142 @@ class TestPersistOutageRetry:
         )
         assert exhausted_rows == ["row-stop"]
 
+    @pytest.mark.asyncio
+    async def test_post_commit_read_back_outage_skips_fanout_without_crashing(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Skip live frame and push fanout when post-commit read-back hits an outage.
+
+        Given: An alert insert that already committed.
+        When: ``get_alert_event_by_public_id`` raises ``ConnectionRefusedError``.
+        Then: ``_persist_and_fanout_row`` returns cleanly without publishing a live frame.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        publish = AsyncMock()
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event_with_outage_retry",
+            AsyncMock(return_value=("019dbb34-f439-77bd-afa8-ee5321d60307", [], [])),
+        )
+        monkeypatch.setattr(
+            repo,
+            "get_alert_event_by_public_id",
+            AsyncMock(side_effect=ConnectionRefusedError("postgres down on read-back")),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", publish)
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), _ts())
+
+        publish.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_post_commit_language_lookup_outage_keeps_live_frame_and_skips_apns(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Emit the live frame and defer APNs when language lookup hits an outage.
+
+        Given: A committed alert with one routed APNs device.
+        When: ``get_default_languages_for_users`` raises ``ConnectionRefusedError``.
+        Then: The live WebSocket frame is still emitted and ``apns.send`` is skipped.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        device = (await repo.list_active_notification_devices_for_user(user))[0]
+        event = await _seed_alert_event(repo, user)
+        sidecar, apns = _make_sidecar(repo)
+        publish = AsyncMock()
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event_with_outage_retry",
+            AsyncMock(return_value=(event["public_id"], [(device, device_pid)], [])),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", publish)
+        monkeypatch.setattr(
+            repo,
+            "get_default_languages_for_users",
+            AsyncMock(side_effect=ConnectionRefusedError("postgres down on languages")),
+        )
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), _ts())
+
+        publish.assert_awaited_once()
+        apns.send.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatch_rule_evaluate_stop_during_retry_drops_cleanly(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Stop retrying ``rule.evaluate`` immediately when shutdown is signaled.
+
+        Given: A rule whose ``evaluate`` raises ``ConnectionRefusedError``.
+        When: ``_wait_outage_retry_delay`` returns ``False``.
+        Then: ``_dispatch`` stops after the first attempt without crashing.
+        """
+        calls = 0
+
+        class _OutageRule(AlertRule):
+            alert_type = "order_fill_full"
+            subscribe_topic_prefixes = ("orders.events.",)
+            priority = "high"
+            is_safety_critical = False
+            thread_key_prefix = "stop"
+            suppression_window_seconds = 0
+
+            async def evaluate(
+                self,
+                _topic: str,
+                _payload: bytes,
+                _repo: Repository,
+                _now: datetime,
+            ) -> list[AlertEventInsertRow]:
+                nonlocal calls
+                calls += 1
+                raise ConnectionRefusedError("postgres down on evaluate")
+
+        registry = RuleRegistry()
+        registry.register(_OutageRule())
+        sidecar, _ = _make_sidecar(repo, registry=registry)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        monkeypatch.setattr(sidecar, "_wait_outage_retry_delay", AsyncMock(return_value=False))
+
+        await sidecar._dispatch(
+            "orders.events.kraken.BTC-USD.executed",
+            b"{}",
+            datetime(2026, 12, 27, 13, 0, tzinfo=UTC),
+        )
+
+        assert calls == 1
+
+    @pytest.mark.asyncio
+    async def test_dispatch_unmatched_fill_logs_when_persist_raises(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Catch and log persistence errors while dispatching unmatched-fill notices.
+
+        Given: A valid unmatched-fill notice producing one alert row.
+        When: ``_persist_and_fanout_row`` raises ``RuntimeError``.
+        Then: ``_dispatch_unmatched_fill`` logs a warning and returns cleanly.
+        """
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar.UnmatchedFillPage.model_validate_json",
+            lambda _payload: MagicMock(),
+        )
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar.build_unmatched_fill_alert_rows",
+            AsyncMock(return_value=[self._alert_row()]),
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_persist_and_fanout_row",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        )
+
+        await sidecar._dispatch_unmatched_fill(b"{}", _ts())
+
 
 class TestSidecarStart:
     """``start`` subscribes every registry prefix + drains outbox + spawns retry loop."""
