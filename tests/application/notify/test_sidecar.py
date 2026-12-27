@@ -32,10 +32,12 @@ from aioapns.exceptions import MaxAttemptsExceeded
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import IntegrityError
 
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.apns_client import ApnsSendResult
 from snapper.application.notify.apns_client import _map_result
+from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -1690,15 +1692,20 @@ class TestPersistOutageRetry:
         )
         insert = AsyncMock(side_effect=ConnectionRefusedError("dropped after commit"))
         monkeypatch.setattr(sidecar, "_insert_alert_event", insert)
+        row = self._alert_row()
         monkeypatch.setattr(
             repo,
             "get_alert_event_by_public_id",
-            AsyncMock(return_value={"public_id": "already-there"}),
+            AsyncMock(
+                return_value={
+                    "public_id": "already-there",
+                    "user_public_id": row["user_public_id"],
+                    "alert_type": row["alert_type"],
+                }
+            ),
         )
 
-        await sidecar._persist_and_fanout_row(
-            self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
-        )
+        await sidecar._persist_and_fanout_row(row, datetime(2026, 12, 27, 13, 0, tzinfo=UTC))
 
         insert.assert_awaited_once()
 
@@ -1740,6 +1747,150 @@ class TestPersistOutageRetry:
             await sidecar._persist_and_fanout_row(
                 self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
             )
+
+    @pytest.mark.asyncio
+    async def test_toctou_commit_between_lookup_and_retry_resolves_pinned_integrity_error(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Resolve a matching IntegrityError when the first commit lands after lookup.
+
+        Given: Attempt 1 raises ``ConnectionRefusedError`` without returning, the
+            pre-retry lookup returns ``None``, and the original row commits right
+            before attempt 2 inserts into real SQLite with the same ``public_id``.
+        When: ``_persist_and_fanout_row`` retries.
+        Then: The matching ``IntegrityError`` is treated as already committed and
+            no exception escapes (exactly one row exists).
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        now = datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+        row = self._alert_row()
+        row["user_public_id"] = user
+        real_insert = sidecar._insert_alert_event
+        real_lookup = repo.get_alert_event_by_public_id
+        calls = 0
+
+        async def _reset_then_real_insert(
+            pinned: AlertEventInsertRow, ts: datetime
+        ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise ConnectionRefusedError("reset after send")
+            await real_insert(pinned, ts)
+            return await real_insert(pinned, ts)
+
+        lookup_calls = 0
+
+        async def _stale_first_lookup(pid: str) -> AlertEventRow | None:
+            nonlocal lookup_calls
+            lookup_calls += 1
+            if lookup_calls == 1:
+                return None
+            return await real_lookup(pid)
+
+        monkeypatch.setattr(sidecar, "_insert_alert_event", _reset_then_real_insert)
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", _stale_first_lookup)
+
+        await sidecar._persist_and_fanout_row(row, now)
+
+        assert calls == 2
+        async with repo.session() as session:
+            assert len((await session.scalars(select(AlertEvent))).all()) == 1
+
+    @pytest.mark.asyncio
+    async def test_unrelated_integrity_error_still_propagates(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Keep unrelated IntegrityError failures visible instead of suppressing them."""
+        sidecar, _ = _make_sidecar(repo)
+        monkeypatch.setattr(
+            "snapper.application.notify.sidecar._DISPATCH_OUTAGE_RETRY_DELAYS_S", (0.0,)
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event",
+            AsyncMock(side_effect=IntegrityError("stmt", {}, Exception("other unique"))),
+        )
+        monkeypatch.setattr(repo, "get_alert_event_by_public_id", AsyncMock(return_value=None))
+
+        with pytest.raises(IntegrityError):
+            await sidecar._persist_and_fanout_row(
+                self._alert_row(), datetime(2026, 12, 27, 13, 0, tzinfo=UTC)
+            )
+
+    @pytest.mark.asyncio
+    async def test_post_commit_provider_admission_outage_leaves_queued_delivery(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Defer FCM and APNs initial attempts when DB drops after alert commit.
+
+        Given: An alert event and its queued deliveries have already committed.
+        When: Post-commit FCM ``get_delivery_by_public_id`` and APNs admission
+            both hit ``ConnectionRefusedError``.
+        Then: ``_persist_and_fanout_row`` completes cleanly without crashing the
+            receive loop, leaving queued rows for the retry loop.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        device = (await repo.list_active_notification_devices_for_user(user))[0]
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, apns = _make_sidecar(repo)
+        real_fcm = FcmDeliveryService(repo, MagicMock(), SequenceTracker(), MagicMock())
+        sidecar._android = real_fcm
+        fcm_row = AlertDeliveryInsertRow(
+            public_id="019dbb34-f439-77bd-afa8-ee5321d60399",
+            session_id="t",
+            sequence_id=9,
+            timestamp=_ts(),
+            alert_event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+            status="queued",
+            created_at=_ts(),
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event_with_outage_retry",
+            AsyncMock(return_value=(event["public_id"], [(device, delivery_pid)], [fcm_row])),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", AsyncMock())
+        monkeypatch.setattr(
+            repo,
+            "get_delivery_by_public_id",
+            AsyncMock(side_effect=ConnectionRefusedError("postgres down on fcm")),
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_charge_delivery_attempt",
+            AsyncMock(side_effect=ConnectionRefusedError("postgres down on apns charge")),
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_cancel_if_scope_revoked",
+            AsyncMock(return_value=False),
+        )
+        monkeypatch.setattr(
+            repo,
+            "get_default_languages_for_users",
+            AsyncMock(return_value={user: "en"}),
+        )
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), _ts())
+
+        apns.send.assert_not_awaited()
+        assert delivery_pid not in sidecar._apns_in_flight
 
     def test_dispatch_retry_budget_covers_database_restart(self) -> None:
         """Keep total dispatch outage backoff at least 60 seconds for PG restarts."""

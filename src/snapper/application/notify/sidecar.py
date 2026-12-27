@@ -54,6 +54,7 @@ from uuid import uuid7
 from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import IntegrityError
 
 from snapper.application.notify.apns_client import ApnsClientPool
 from snapper.application.notify.apns_client import ApnsDeliveryOptions
@@ -776,7 +777,7 @@ class NotifySidecar(RegisterableProcess):
         await self._publish_alert_event_frame(event, now)
         if self._android is not None:
             for delivery in android:
-                await self._android.attempt_queued(delivery["public_id"], now)
+                await self._try_android_attempt_queued(event_public_id, delivery["public_id"], now)
         if not recipients:
             logger.info(
                 "sidecar: routing cascade suppressed all devices for alert_event {pid}"
@@ -809,7 +810,38 @@ class NotifySidecar(RegisterableProcess):
                 expires_at=expires_at,
                 created_at=now,
             )
+            await self._try_apns_attempt_delivery(event_public_id, target, now)
+
+    async def _try_android_attempt_queued(
+        self, event_public_id: str, delivery_public_id: str, now: datetime
+    ) -> None:
+        """Attempt an already-queued FCM delivery, deferring cleanly on database outage."""
+        assert self._android is not None
+        try:
+            await self._android.attempt_queued(delivery_public_id, now)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; FCM attempt {did} deferred during"
+                " database outage: {err}",
+                pid=event_public_id,
+                did=delivery_public_id,
+                err=exc,
+            )
+
+    async def _try_apns_attempt_delivery(
+        self, event_public_id: str, target: _DeliveryTarget, now: datetime
+    ) -> None:
+        """Attempt an already-queued APNs delivery, deferring cleanly on database outage."""
+        try:
             await self._attempt_delivery(target, now)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; APNs attempt {did} deferred during"
+                " database outage: {err}",
+                pid=event_public_id,
+                did=target.delivery_public_id,
+                err=exc,
+            )
 
     async def _publish_alert_event_frame(self, event: AlertEventRow, now: datetime) -> None:
         """Emit an ``AlertEventData`` frame onto the ZMQ bus.
@@ -899,6 +931,18 @@ class NotifySidecar(RegisterableProcess):
                     return None
         return None
 
+    async def _confirm_pinned_event_committed(
+        self, pinned: AlertEventInsertRow, pinned_pid: str
+    ) -> bool:
+        """Verify whether the pinned alert identity is already committed in the database."""
+        with database_outage_boundary():
+            existing = await self._repo.get_alert_event_by_public_id(pinned_pid)
+        return (
+            existing is not None
+            and existing["user_public_id"] == pinned["user_public_id"]
+            and existing["alert_type"] == pinned["alert_type"]
+        )
+
     async def _insert_alert_event_with_outage_retry(
         self,
         alert_row: AlertEventInsertRow,
@@ -909,20 +953,25 @@ class NotifySidecar(RegisterableProcess):
         The ``public_id`` is pinned before the first attempt. Before any retry
         after a transient outage, the sidecar checks whether that ``public_id``
         already committed so an ambiguous disconnect cannot insert the alert
-        twice (already-committed queued deliveries are picked up by the retry
-        loop). Non-outage exceptions propagate unchanged.
+        twice. If the first commit lands between the pre-retry check and the
+        retry insert, only an ``IntegrityError`` whose matching ``public_id``,
+        ``user_public_id``, and ``alert_type`` exist in the database is treated
+        as already committed; unrelated integrity errors propagate unchanged.
         """
         pinned: AlertEventInsertRow = alert_row.copy()
         pinned_pid = pinned.get("public_id") or str(uuid7())
         pinned["public_id"] = pinned_pid
         for attempt in range(len(_DISPATCH_OUTAGE_RETRY_DELAYS_S) + 1):
             try:
-                if attempt > 0:
+                if attempt > 0 and await self._confirm_pinned_event_committed(pinned, pinned_pid):
+                    return None
+                try:
                     with database_outage_boundary():
-                        if await self._repo.get_alert_event_by_public_id(pinned_pid) is not None:
-                            return None
-                with database_outage_boundary():
-                    return await self._insert_alert_event(pinned, now)
+                        return await self._insert_alert_event(pinned, now)
+                except IntegrityError:
+                    if await self._confirm_pinned_event_committed(pinned, pinned_pid):
+                        return None
+                    raise
             except DatabaseUnavailableError as exc:
                 if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
                     logger.warning(
@@ -1126,31 +1175,34 @@ class NotifySidecar(RegisterableProcess):
         if apns is None:
             return
         admission_now = self._clock()
-        if await self._cancel_if_scope_revoked(
-            target.delivery_public_id, target.event, admission_now
-        ):
-            return
-        deadline_now = self._clock() if isinstance(target, _QueuedDeliveryTarget) else admission_now
-        deadline = await self._resolve_delivery_deadline(target, deadline_now)
-        if await self._expire_if_past_deadline(
-            target.delivery_public_id,
-            target.prior_error_reason,
-            deadline,
-            deadline_now,
-        ):
-            return
-        admitted = await self._charge_delivery_attempt(target)
-        if admitted is None:
-            return
-        admitted_target, current_attempt = admitted
-        send_now = self._clock()
-        if await self._expire_if_past_deadline(
-            admitted_target.delivery_public_id,
-            admitted_target.prior_error_reason,
-            deadline,
-            send_now,
-        ):
-            return
+        with database_outage_boundary():
+            if await self._cancel_if_scope_revoked(
+                target.delivery_public_id, target.event, admission_now
+            ):
+                return
+            deadline_now = (
+                self._clock() if isinstance(target, _QueuedDeliveryTarget) else admission_now
+            )
+            deadline = await self._resolve_delivery_deadline(target, deadline_now)
+            if await self._expire_if_past_deadline(
+                target.delivery_public_id,
+                target.prior_error_reason,
+                deadline,
+                deadline_now,
+            ):
+                return
+            admitted = await self._charge_delivery_attempt(target)
+            if admitted is None:
+                return
+            admitted_target, current_attempt = admitted
+            send_now = self._clock()
+            if await self._expire_if_past_deadline(
+                admitted_target.delivery_public_id,
+                admitted_target.prior_error_reason,
+                deadline,
+                send_now,
+            ):
+                return
         await self._send_admitted_delivery(apns, admitted_target, current_attempt)
 
     async def _charge_delivery_attempt(

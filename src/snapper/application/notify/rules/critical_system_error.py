@@ -236,6 +236,7 @@ class CriticalSystemErrorRule(AlertRule):
         self._episode_closed_at: dict[EpisodeKey, datetime] = {}
         self._healthy_streak: dict[InstanceKey, int] = {}
         self._last_healthy_at: dict[InstanceKey, datetime] = {}
+        self._last_warning_seen: dict[InstanceKey, tuple[datetime, HealthStatusEnum, str]] = {}
         self._settled: set[EpisodeKey] = set()
 
     def _record_healthy(self, instance: InstanceKey, now: datetime) -> None:
@@ -251,6 +252,7 @@ class CriticalSystemErrorRule(AlertRule):
             now: Timestamp of the HEALTHY heartbeat.
         """
         self._rolling_window.pop(instance, None)
+        self._last_warning_seen.pop(instance, None)
         if self._last_healthy_at.get(instance) == now:
             return
         self._last_healthy_at[instance] = now
@@ -497,7 +499,10 @@ class CriticalSystemErrorRule(AlertRule):
         window = self._rolling_window.setdefault((component, name), [])
         cutoff = now - timedelta(seconds=_ROLLING_WINDOW_SECONDS)
         window[:] = [(t, s) for t, s in window if t >= cutoff]
-        window.append((now, data.status))
+        warning_key = (now, data.status, code)
+        if self._last_warning_seen.get((component, name)) != warning_key:
+            window.append((now, data.status))
+            self._last_warning_seen[(component, name)] = warning_key
         if len(window) < _CONSECUTIVE_WARNING_THRESHOLD:
             return []
         recent = window[-_CONSECUTIVE_WARNING_THRESHOLD:]

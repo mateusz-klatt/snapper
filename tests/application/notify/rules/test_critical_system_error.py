@@ -800,6 +800,25 @@ class TestDegradedCodes:
         assert not harness.rule._episode_closed(("strategy", "live_btc", "a"))
 
     @pytest.mark.asyncio
+    async def test_retried_warning_at_same_timestamp_does_not_double_append_window(self) -> None:
+        """Retrying a WARNING frame during an outage keeps the rolling window accurate.
+
+        Given: Code ``a`` warnings at 0s, 1s, and 599s, with the 599s evaluation
+            retried once at the same timestamp.
+        When: A single code ``b`` warning arrives at 603s (only 2 actual warnings
+            in the 600s window).
+        Then: No page fires at 603s and the window holds exactly 2 entries.
+        """
+        harness = _CodedHarness()
+        start = _base_now()
+        assert await harness.beat(start, "a", count=1) == []
+        assert await harness.beat(start + timedelta(seconds=1), "a", count=1) == []
+        assert len(await harness.beat(start + timedelta(seconds=599), "a", count=1)) == 1
+        await harness.beat(start + timedelta(seconds=599), "a", count=1)
+        assert await harness.beat(start + timedelta(seconds=603), "b", count=1) == []
+        assert len(harness.rule._rolling_window[("strategy", "live_btc")]) == 2
+
+    @pytest.mark.asyncio
     async def test_recovery_closes_every_code_and_keeps_the_short_floor(self) -> None:
         """A recovery never makes an unsettled exit page later than its reminder.
 
