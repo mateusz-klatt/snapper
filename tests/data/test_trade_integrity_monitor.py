@@ -1527,12 +1527,13 @@ async def test_periodic_overlap_rewind_catches_late_row_near_six_hour_cutoff(
 ) -> None:
     """Preserve the full six-hour late-commit window across the 30-minute repeat gap.
 
-    Given: An incremental monitor whose settled horizon reached 12:05 UTC inside
-        the 12:00..12:30 repeat bucket.
-    When: A violating live trade pair timestamped 06:10 UTC (5 h 55 m old)
-        commits behind the incremental cursor at 12:10 UTC, and ticks advance
-        incrementally until the 12:30 UTC overlap repeat boundary triggers.
-    Then: The padded 6 h 30 m rewind starts at 05:59 UTC (before 06:10 UTC) and
+    Given: An incremental monitor whose settled horizon reached 12:06 UTC
+        (after the 12:11 UTC tick) inside the 12:00..12:30 repeat bucket.
+    When: A violating live trade pair timestamped 06:12 UTC (5 h 59 m behind
+        the 12:11 UTC tick, strictly inside six hours yet before the unpadded
+        06:29 UTC cutoff) commits behind the incremental cursor, and ticks
+        advance incrementally until the 12:30 UTC overlap repeat triggers.
+    Then: The padded 6 h 30 m rewind starts at 05:59 UTC (before 06:12 UTC) and
         the repeat pass detects the late violation instead of skipping it.
     """
     path = tmp_path / "six-hour-cutoff-edge.db"
@@ -1575,7 +1576,7 @@ async def test_periodic_overlap_rewind_catches_late_row_near_six_hour_cutoff(
     )
     assert inc_1.pass_completed and inc_2.pass_completed and inc_2.findings == ()
 
-    late_ts = datetime(2026, 7, 29, 6, 10, tzinfo=UTC)
+    late_ts = datetime(2026, 7, 29, 6, 12, tzinfo=UTC)
     _insert_trade(
         path,
         public_id="42000000-0000-0000-0000-000000000010",
