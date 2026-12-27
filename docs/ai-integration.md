@@ -1665,9 +1665,13 @@ token or bridge entry directly.)
     Claude.ai and ChatGPT so each has its own callback URI, consent
     label, and revocation boundary.
 - **Refresh replay revokes the grant:** Reusing a consumed refresh token
-    immediately revokes the entire `oauth_grants` row and every refresh
-    family attached to it (`invalid_grant`), requiring re-consent.
-    The server logs a warning with the app name and the grant ID, never a
+    revokes the entire `oauth_grants` row and every refresh family attached
+    to it (`invalid_grant`), requiring re-consent. During the first 30 seconds
+    after a rotation, while the new token is still unused, a repeat is only
+    refused with `503 temporarily_unavailable` and `Retry-After`. It gets no
+    tokens and revokes nothing, because several sessions of one app can
+    refresh at the same moment, for example after a restart. In both cases
+    the server logs a warning with the app name and the grant ID, never a
     token. If two transactions conflict in the database, the exchange starts
     over once. After a second conflict the app gets
     `503 temporarily_unavailable` with `Retry-After`, and its token stays

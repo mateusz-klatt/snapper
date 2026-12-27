@@ -2722,7 +2722,9 @@ authorization, token exchange, and revocation when `MCP_OAUTH_ENABLED=true`.
 
 Authorization-code exchange and refresh rotation validate the exact resource,
 client and current delegate binding inside one transaction. Reuse of a consumed
-refresh token revokes its grant and every refresh family on that grant.
+refresh token revokes its grant and every refresh family on that grant. Only a
+repeat within 30 seconds of a rotation, while the new token is still unused, is
+refused without revoking anything.
 Issuing a refresh token requires `offline_access`. A valid refresh that
 narrows the scope set to `snapper.read` consumes its predecessor and returns
 an access token alone. A later reuse of that predecessor is treated as replay.

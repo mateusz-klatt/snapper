@@ -40,6 +40,7 @@ from snapper.auth.routes import router as auth_router
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.schemas.user import UserProfile
 from snapper.auth.tokens import TokenManager
+from snapper.auth.tokens import hash_token
 from snapper.auth.user_service import UserAuthorityConflictError
 from snapper.auth.user_service import UserService
 from snapper.data.models import KNOWN_TO_MAX
@@ -69,6 +70,7 @@ from snapper.mcp.oauth.contracts import OAuthRevocationCommand
 from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
+from snapper.mcp.oauth.service import REFRESH_REUSE_GRACE
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -397,14 +399,15 @@ async def test_code_one_use_race_leaves_one_successor_family(
         )
 
 
-async def test_refresh_race_commits_strict_grant_wide_revocation(
+async def test_refresh_race_has_one_winner_and_only_a_later_reuse_revokes_the_grant(
     pg_frame: PGFrame, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A waiting reuse revokes the first rotation and every sibling family after commit.
+    """The waiting request gets nothing at first, and strict revocation follows after the grace period.
 
     Given two refresh families on one grant and an unrelated live grant.
-    When two PostgreSQL pools race to use one predecessor.
-    Then confirmed reuse retires the affected grant and every attached family only.
+    When two PostgreSQL pools race to use one predecessor, which comes again later.
+    Then the race has one winner and revokes nothing, and the later reuse retires the
+    affected grant and every attached family only.
     """
     owner_id, tokens = await _tokens(pg_frame)
     assert tokens.refresh_token is not None
@@ -441,8 +444,19 @@ async def test_refresh_race_commits_strict_grant_wide_revocation(
         await _wait_for_native_lock(pg_frame)
         release.set()
         rotated = await asyncio.wait_for(first, 10)
-        with pytest.raises(OAuthRefreshReuseDetectedError):
+        with pytest.raises(MCPOAuthError, match="temporarily_unavailable"):
             await asyncio.wait_for(second, 10)
+        assert await pg_frame.first.verify_access_token(rotated.access_token)
+        assert await pg_frame.first.verify_access_token(sibling.access_token)
+        async with pg_frame.repository.session() as session:
+            await session.execute(
+                update(OAuthRefreshToken)
+                .where(OAuthRefreshToken.token_hash == hash_token(tokens.refresh_token))
+                .values(used_at=datetime.now(UTC) - REFRESH_REUSE_GRACE)
+            )
+            await session.commit()
+        with pytest.raises(OAuthRefreshReuseDetectedError):
+            await pg_frame.second.exchange_refresh_token(_refresh(tokens.refresh_token))
         with pytest.raises(MCPOAuthError):
             await pg_frame.first.verify_access_token(rotated.access_token)
         with pytest.raises(MCPOAuthError):

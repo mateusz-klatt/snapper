@@ -58,6 +58,16 @@ from snapper.mcp.oauth.store import MCPOAuthStore
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
 
+REFRESH_REUSE_GRACE = timedelta(seconds=30)
+"""How long a second use of a replaced refresh token is refused without revoking the grant.
+
+Several sessions of one app can share a connection. After a restart they all find
+the access token expired and refresh at the same moment. Taking that for theft cut
+the connection until a person approved it again. The second request gets no tokens,
+so every refresh token still has one successor at most. The time counts from the
+rotation, and a repeat doesn't extend it.
+"""
+
 _PKCE_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _PKCE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}\Z")
 _BINDING_CONFLICT = (
@@ -547,9 +557,11 @@ class MCPOAuthService:
     async def exchange_refresh_token(
         self, command: OAuthRefreshExchangeCommand
     ) -> OAuthTokenExchangeResult:
-        """Return a rotation or report committed strict grant-wide replay revocation.
+        """Return a rotation or report committed grant-wide replay revocation.
 
-        A conflict with another transaction starts the whole exchange over once.
+        A second use within ``REFRESH_REUSE_GRACE`` of a rotation is refused and changes
+        nothing while the successor is unused. Any other second use revokes the whole
+        grant. A conflict with another transaction starts the whole exchange over once.
 
         Args:
             command: Client authentication, predecessor credential, resource and optional narrower scopes.
@@ -559,7 +571,8 @@ class MCPOAuthService:
 
         Raises:
             MCPOAuthError: If protocol identity, state or current authority is invalid, or
-                ``temporarily_unavailable`` when both transactions conflict.
+                ``temporarily_unavailable`` after a spared repeat or when both
+                transactions conflict.
         """
         try:
             result = await self._exchange_refresh_with_retry(command)
@@ -593,6 +606,13 @@ class MCPOAuthService:
             if predecessor is None or predecessor.revoked_at is not None:
                 raise MCPOAuthError("invalid_grant")
             if predecessor.used_at is not None:
+                if await self._is_concurrent_use(tx, predecessor):
+                    logger.warning(
+                        "MCP OAuth: refused a repeated refresh of client {!r}, kept grant {}",
+                        client.client_name,
+                        grant.public_id,
+                    )
+                    raise MCPOAuthError("temporarily_unavailable")
                 await tx.revoke_grant(grant.public_id, datetime.now(UTC))
                 await session.commit()
                 logger.warning(
@@ -626,6 +646,20 @@ class MCPOAuthService:
         raw_refresh, successor = self._refresh_row(grant_id, scopes, predecessor.family_public_id)
         successor.expires_at = min(successor.expires_at, predecessor.expires_at)
         return raw_refresh, successor
+
+    @staticmethod
+    async def _is_concurrent_use(tx: OAuthTransaction, predecessor: OAuthRefreshToken) -> bool:
+        """Report whether a used token was replaced only a moment ago by a still unused one.
+
+        A token used up by an access-only exchange has no successor that another
+        session could hold, so its second use always counts as replay.
+        """
+        used_at = predecessor.used_at
+        if used_at is None or predecessor.replaced_by_public_id is None:
+            return False
+        if not timedelta(0) <= datetime.now(UTC) - used_at < REFRESH_REUSE_GRACE:
+            return False
+        return await tx.has_unused_successor(predecessor)
 
     async def revoke_token(self, command: OAuthRevocationCommand) -> None:
         """Revoke the whole grant behind one credential owned by the authenticated client.

@@ -35,6 +35,7 @@ from snapper.mcp.oauth.contracts import OAuthRevocationCommand
 from snapper.mcp.oauth.contracts import OAuthTokenExchangeResult
 from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.scopes import SNAPPER_READ
+from snapper.mcp.oauth.service import REFRESH_REUSE_GRACE
 from snapper.mcp.oauth.service import MCPOAuthService
 from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
 from tests.mcp.test_oauth_service import _CLIENT_ID
@@ -129,36 +130,115 @@ async def test_replay_after_terminal_access_only_exchange_revokes_the_grant(
         await oauth_case.harness.service.verify_access_token(narrowed.access_token)
 
 
-@pytest.mark.asyncio
-async def test_a_reused_refresh_token_is_logged_without_any_token(oauth_case: OAuthCase) -> None:
-    """The log tells why a connection ended, so nobody has to guess.
+async def _age_used_tokens(case: OAuthCase, age: timedelta) -> None:
+    """Move the use of every used refresh token into the past."""
+    async with case.harness.repository.session() as session:
+        await session.execute(
+            update(OAuthRefreshToken)
+            .where(OAuthRefreshToken.used_at.is_not(None))
+            .values(used_at=datetime.now(UTC) - age)
+        )
+        await session.commit()
 
-    Given a rotated refresh token.
-    When it is presented again.
-    Then the grant is revoked at once and one warning names the app and the grant, but no token.
+
+@pytest.mark.parametrize("scopes", [None, (SNAPPER_READ,)])
+@pytest.mark.asyncio
+async def test_a_repeat_right_after_a_rotation_gets_nothing_and_revokes_nothing(
+    oauth_case: OAuthCase, scopes: tuple[str, ...] | None
+) -> None:
+    """Two sessions of one app may refresh at the same moment without losing the connection.
+
+    Given a refresh token that was rotated a moment ago.
+    When it is presented again, with the same scopes or fewer.
+    Then the repeat is refused as temporary, no token is added and the first pair keeps working.
     """
     service = oauth_case.harness.service
     tokens = await _tokens(oauth_case)
     assert tokens.refresh_token is not None
     rotated = await service.exchange_refresh_token(_refresh(tokens.refresh_token))
     assert rotated.refresh_token is not None
-    async with oauth_case.harness.repository.session() as session:
+    before = [(row.public_id, row.used_at) for row in await _refresh_rows(oauth_case)]
+
+    with pytest.raises(MCPOAuthError, match="temporarily_unavailable") as refusal:
+        await service.exchange_refresh_token(replace(_refresh(tokens.refresh_token), scopes=scopes))
+
+    assert not isinstance(refusal.value, OAuthRefreshReuseDetectedError)
+    assert [(row.public_id, row.used_at) for row in await _refresh_rows(oauth_case)] == before
+    assert not await _grant_revoked(oauth_case)
+    assert await service.verify_access_token(rotated.access_token)
+    assert (await service.exchange_refresh_token(_refresh(rotated.refresh_token))).refresh_token
+
+
+@pytest.mark.parametrize(
+    ("age", "is_refused_only"),
+    [
+        (timedelta(seconds=-5), False),
+        (timedelta(seconds=5), True),
+        (REFRESH_REUSE_GRACE - timedelta(seconds=5), True),
+        (REFRESH_REUSE_GRACE, False),
+        (timedelta(days=1), False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_only_the_grace_period_spares_the_grant_and_each_case_is_logged(
+    oauth_case: OAuthCase, age: timedelta, is_refused_only: bool
+) -> None:
+    """A stolen token that comes again later still costs the whole connection.
+
+    Given a token rotated some time ago, or in the future by a wrong clock.
+    When it is presented to a new service, as after a restart.
+    Then only a recent rotation spares the grant, and the log names the app but no token.
+    """
+    harness = oauth_case.harness
+    tokens = await _tokens(oauth_case)
+    assert tokens.refresh_token is not None
+    rotated = await harness.service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    assert rotated.refresh_token is not None
+    await _age_used_tokens(oauth_case, age)
+    async with harness.repository.session() as session:
         client = (
             await session.execute(select(OAuthClient).where(OAuthClient.client_id == _CLIENT_ID))
         ).scalar_one()
-        grant = (await session.execute(select(OAuthGrant))).scalar_one()
+    restarted = MCPOAuthService(
+        repository=harness.repository,
+        token_manager=harness.token_manager,
+        delegate_service=harness.service.delegate_service,
+        config=harness.service.config,
+    )
     lines: list[str] = []
     sink = logger.add(lines.append, format="{level} {message}")
     try:
-        with pytest.raises(OAuthRefreshReuseDetectedError):
-            await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+        with pytest.raises(MCPOAuthError) as refusal:
+            await restarted.exchange_refresh_token(_refresh(tokens.refresh_token))
     finally:
         logger.remove(sink)
 
-    warnings = [line for line in lines if "MCP OAuth" in line]
-    assert len(warnings) == 1 and warnings[0].startswith("WARNING")
-    assert client.client_name in warnings[0] and grant.public_id in warnings[0]
-    assert tokens.refresh_token not in warnings[0] and rotated.refresh_token not in warnings[0]
+    assert str(refusal.value) == ("temporarily_unavailable" if is_refused_only else "invalid_grant")
+    assert await _grant_revoked(oauth_case) != is_refused_only
+    log = "".join(line for line in lines if "MCP OAuth" in line)
+    assert log.startswith("WARNING") and client.client_name in log
+    assert ("kept grant" if is_refused_only else "revoked grant") in log
+    assert tokens.refresh_token not in log and rotated.refresh_token not in log
+
+
+@pytest.mark.asyncio
+async def test_only_the_token_replaced_last_is_spared(oauth_case: OAuthCase) -> None:
+    """Once the successor was used, an older token can only be a replay.
+
+    Given two rotations in a row within the grace period.
+    When the first token comes again.
+    Then the grant is revoked at once.
+    """
+    service = oauth_case.harness.service
+    tokens = await _tokens(oauth_case)
+    assert tokens.refresh_token is not None
+    rotated = await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    assert rotated.refresh_token is not None
+    await service.exchange_refresh_token(_refresh(rotated.refresh_token))
+
+    with pytest.raises(OAuthRefreshReuseDetectedError):
+        await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+
     assert await _grant_revoked(oauth_case)
 
 
@@ -168,7 +248,7 @@ async def test_a_retry_after_a_conflict_still_revokes_a_token_used_meanwhile(
 ) -> None:
     """The second attempt reads what is committed and decides about reuse again.
 
-    Given a refresh that loses a conflict because another request used the same token first.
+    Given a refresh that loses a conflict because another request used the same token long before.
     When the exchange starts over.
     Then it finds the token used, revokes the grant and the winner's tokens stop working.
     """
@@ -185,6 +265,7 @@ async def test_a_retry_after_a_conflict_still_revokes_a_token_used_meanwhile(
         result = await exchange(self, command)
         if isinstance(result, OAuthTokenExchangeResult):
             winners.append(result)
+            await _age_used_tokens(oauth_case, REFRESH_REUSE_GRACE)
             raise OAuthTransactionConflictError("another request was first")
         return result
 
