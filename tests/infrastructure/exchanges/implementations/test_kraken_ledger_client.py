@@ -260,7 +260,7 @@ async def test_cursor_ledger_requests_keep_bounds_and_use_private_read_policy() 
         _trade_body(),
     )
     first = await client.read_venue_ledger_cursor_page(10, 20)
-    ccxt_client.ledgers_body = {"error": [], "result": {"ledger": {}}}
+    ccxt_client.ledgers_body = {"error": [], "result": {"ledger": {}, "count": None}}
     second = await client.read_venue_ledger_cursor_page(10, 20, first.next_cursor)
 
     assert first.next_cursor == token

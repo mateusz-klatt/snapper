@@ -23,7 +23,6 @@ def test_cursor_page_preserves_posting_order_and_the_exact_token() -> None:
             }
         }
     )
-    assert page.count is None
     assert page.next_cursor == token
     assert [entry.venue_ledger_id for entry in page.entries] == ["L2", "L1"]
     assert page.entries[0].amount == "-1.2500"
@@ -38,14 +37,27 @@ def test_cursor_page_preserves_posting_order_and_the_exact_token() -> None:
 def test_cursor_page_ends_without_a_next_token(cursor_fields: dict[str, object]) -> None:
     """Recognize each supported form of an absent continuation.
 
-    Given an empty result without a next token,
+    Given a cursor result without a next token,
     When its cursor metadata is absent, null, empty, or has a null next field,
-    Then it is terminal regardless of the reported count.
+    Then the returned page contains the final posting and no next token.
     """
-    page = parse_ledgers_cursor_payload({"result": {"ledger": {}, "count": 100, **cursor_fields}})
-    assert page.entries == ()
+    page = parse_ledgers_cursor_payload(
+        {"result": {"ledger": {"L1": _row()}, "count": None, **cursor_fields}}
+    )
+    assert [entry.venue_ledger_id for entry in page.entries] == ["L1"]
     assert page.next_cursor is None
-    assert page.count == 100
+
+
+@pytest.mark.parametrize("count_fields", [{}, {"count": 0}, {"count": 100}, {"count": "100"}])
+def test_cursor_page_requires_explicit_null_count(count_fields: dict[str, object]) -> None:
+    """Reject replies that could be incomplete offset pages.
+
+    Given a Ledgers result with a numeric, malformed, or missing count,
+    When the cursor reader receives the result without a continuation token,
+    Then it raises instead of returning a terminal page.
+    """
+    with pytest.raises(ValueError, match="count"):
+        parse_ledgers_cursor_payload({"result": {"ledger": {"L1": _row()}, **count_fields}})
 
 
 @pytest.mark.parametrize(
