@@ -370,6 +370,7 @@ class OutboxDispatcher:
         self._refusal_fn: RefusalFn | None = None
         self._outage_started_at: float | None = None
         self._outage_last_logged_at: float = 0.0
+        self._outage_next_retry_at: float = 0.0
 
     def explain_refusals_with(self, refusal_fn: RefusalFn) -> None:
         """Name the cause of a refusal in the stored error of a command.
@@ -397,16 +398,30 @@ class OutboxDispatcher:
         """
         self._wake.set()
 
-    def _next_wait_timeout(self) -> float:
-        """Return the wait interval before the next poll attempt.
+    def _outage_delay(self) -> float:
+        """Return the bounded pause between database polls during an outage.
 
         Returns:
-            ``poll_interval`` normally, or a bounded outage pause while waiting for the database.
+            Seconds to wait before retrying the database read.
         """
-        if self._outage_started_at is None:
-            return self._poll_interval
         outage_delay = min(_OUTBOX_OUTAGE_RETRY_S, _OUTBOX_OUTAGE_MAX_S / 4.0)
         return max(self._poll_interval, outage_delay)
+
+    async def _wait_for_next_poll(self) -> None:
+        """Wait for a wake signal or poll interval while enforcing active outage backoff."""
+        if self._outage_started_at is None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=self._poll_interval)
+            self._wake.clear()
+            return
+        while self._running:
+            remaining = self._outage_next_retry_at - time.monotonic()
+            if remaining <= 0.0:
+                self._wake.clear()
+                return
+            self._wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=remaining)
 
     def _handle_database_outage(self, error: DatabaseUnavailableError) -> None:
         """Wait out a short database outage and exit with the named error once expired.
@@ -434,6 +449,7 @@ class OutboxDispatcher:
                 error,
             )
             raise error
+        self._outage_next_retry_at = now_mono + self._outage_delay()
         if should_warn:
             self._outage_last_logged_at = now_mono
             logger.warning(
@@ -449,6 +465,7 @@ class OutboxDispatcher:
             return
         elapsed = time.monotonic() - self._outage_started_at
         self._outage_started_at = None
+        self._outage_next_retry_at = 0.0
         logger.info("OutboxDispatcher: reached the database again after {:.1f}s", elapsed)
 
     async def run(self) -> None:
@@ -461,9 +478,7 @@ class OutboxDispatcher:
         logger.info("OutboxDispatcher started")
         try:
             while True:
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(self._wake.wait(), timeout=self._next_wait_timeout())
-                self._wake.clear()
+                await self._wait_for_next_poll()
 
                 if not self._running:
                     break

@@ -3240,12 +3240,12 @@ async def test_outbox_single_db_outage_retries_and_dispatches_once() -> None:
         dispatcher = OutboxDispatcher(repository=repo, publish_fn=publish_fn, poll_interval=0.01)
         await dispatcher._dispatch_batch()
         assert dispatcher._outage_started_at is not None
-        assert dispatcher._next_wait_timeout() > dispatcher._poll_interval
+        assert dispatcher._outage_next_retry_at > 0.0
         assert any(level == "WARNING" and "TimeoutError" in message for level, message in records)
 
         await dispatcher._dispatch_batch()
         assert dispatcher._outage_started_at is None
-        assert dispatcher._next_wait_timeout() == dispatcher._poll_interval
+        assert dispatcher._outage_next_retry_at == 0.0
         publish_fn.assert_awaited_once_with(cmd)
         repo.bulk_dispatch_trade_commands.assert_awaited_once()
         assert any(
@@ -3326,3 +3326,53 @@ async def test_outbox_outage_clears_on_empty_batch() -> None:
     assert dispatcher._outage_started_at is not None
     await dispatcher._dispatch_batch()
     assert dispatcher._outage_started_at is None
+
+
+@pytest.mark.asyncio
+async def test_outbox_outage_backoff_ignores_repeated_notify_and_stops_promptly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated notify() calls cannot shorten outage backoff, while stop() exits promptly.
+
+    Given: A fast failing database poll during an active outage backoff window.
+    When: Notifications fire continuously across multiple retries, then stop() is called mid-wait.
+    Then: Consecutive polls remain separated by the outage delay and stop() exits immediately.
+    """
+    monkeypatch.setattr(outbox_module, "_OUTBOX_OUTAGE_RETRY_S", 0.06)
+    monkeypatch.setattr(outbox_module, "_OUTBOX_OUTAGE_MAX_S", 5.0)
+    timestamps: list[float] = []
+    enough_polls = asyncio.Event()
+
+    async def _fast_fail(**_kwargs: object) -> list[TradeCommandRow]:
+        timestamps.append(time.monotonic())
+        if len(timestamps) >= 3:
+            enough_polls.set()
+        raise TimeoutError()
+
+    repo = AsyncMock()
+    repo.get_undispatched_commands = AsyncMock(side_effect=_fast_fail)
+    dispatcher = OutboxDispatcher(repository=repo, publish_fn=AsyncMock(), poll_interval=0.005)
+    runner = asyncio.create_task(dispatcher.run())
+
+    async def _spam_notify() -> None:
+        while not enough_polls.is_set():
+            dispatcher.notify()
+            await asyncio.sleep(0.002)
+
+    notifier = asyncio.create_task(_spam_notify())
+    try:
+        async with asyncio.timeout(2.0):
+            await enough_polls.wait()
+        gaps = [second - first for first, second in zip(timestamps, timestamps[1:], strict=False)]
+        assert len(gaps) >= 2
+        assert all(gap >= 0.045 for gap in gaps)
+        stop_started = time.monotonic()
+        dispatcher.stop()
+        async with asyncio.timeout(0.5):
+            await runner
+        assert (time.monotonic() - stop_started) < 0.04
+    finally:
+        enough_polls.set()
+        notifier.cancel()
+        runner.cancel()
+        await asyncio.gather(notifier, runner, return_exceptions=True)
