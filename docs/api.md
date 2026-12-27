@@ -3387,13 +3387,21 @@ cannot succeed by retrying.
 - `GET /api/mcp-oauth/consent` reads the pending request from the
   `X-MCP-OAuth-Request` header, never from the query, and returns
   `mcp_oauth_consent_request` with the client name, scopes, resource, the
-  caller's operators and the remaining lifetime. It never returns state, the
-  redirect URI or a secret, and changes nothing. Unknown, expired and resolved
-  requests are indistinguishable.
+  caller's operators and the remaining lifetime. `can_stay_connected` is `true`
+  when the request leaves out `offline_access` although the client's
+  registration allows it, and `access_expires_in` says after how many seconds
+  such a connection ends. It never returns state, the redirect URI or a secret,
+  and changes nothing. Unknown, expired and resolved requests are
+  indistinguishable.
 - `POST /api/mcp-oauth/consent/approve` takes
   `mcp_oauth_consent_approve_request` with `oauth_request`,
-  `operator_public_id` and `replace_existing_grant`. Approving a different
-  scope set for an existing grant needs `replace_existing_grant=true`.
+  `operator_public_id`, `replace_existing_grant` and `stay_connected`.
+  Approving a different scope set for an existing grant needs
+  `replace_existing_grant=true`. `stay_connected=true` adds `offline_access` to
+  a request that left it out, so the code, the grant and the token response all
+  name it and the client gets a refresh token. It is `false` unless the owner
+  chooses it, and answers `400 consent_scope_invalid` when the client's
+  registration doesn't allow `offline_access`.
 - `POST /api/mcp-oauth/consent/deny` takes `mcp_oauth_consent_deny_request`
   with `oauth_request` and `operator_public_id`, under the same operator
   authority checks.

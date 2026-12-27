@@ -22,6 +22,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.ai_delegates.service import DelegateOperatorBindingError
@@ -34,7 +35,10 @@ from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.data.models import OAuthAuthorizationCode
 from snapper.data.models import OAuthAuthorizationRequest
+from snapper.data.models import OAuthClient
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OAuthRefreshToken
 from snapper.mcp.oauth.contracts import OAuthPendingDescription
@@ -212,19 +216,28 @@ def _describe(case: HttpCase, request_id: str) -> Response:
     return case.client.get("/api/mcp-oauth/consent", headers={"X-MCP-OAuth-Request": request_id})
 
 
-def _approve(case: HttpCase, request_id: str, *, replace: bool = False) -> dict[str, list[str]]:
-    """Approve through the consent API and return the callback query."""
-    response = case.client.post(
+def _submit_approval(
+    case: HttpCase, request_id: str, *, replace: bool = False, stay_connected: bool | None = None
+) -> Response:
+    """Send the approval; None leaves the choice to stay connected out of the body."""
+    payload: JsonObject = {
+        "oauth_request": request_id,
+        "operator_public_id": _OPERATOR_A,
+        "replace_existing_grant": replace,
+    }
+    if stay_connected is not None:
+        payload["stay_connected"] = stay_connected
+    return case.client.post(
         "/api/mcp-oauth/consent/approve",
-        json=_envelope(
-            "mcp_oauth_consent_approve_request",
-            {
-                "oauth_request": request_id,
-                "operator_public_id": _OPERATOR_A,
-                "replace_existing_grant": replace,
-            },
-        ),
+        json=_envelope("mcp_oauth_consent_approve_request", payload),
     )
+
+
+def _approve(
+    case: HttpCase, request_id: str, *, replace: bool = False, stay_connected: bool | None = None
+) -> dict[str, list[str]]:
+    """Approve through the consent API and return the callback query."""
+    response = _submit_approval(case, request_id, replace=replace, stay_connected=stay_connected)
     assert response.status_code == 200, response.text
     target = urlsplit(response.json()["payload"]["redirect_to"])
     assert f"{target.scheme}://{target.netloc}{target.path}" == _REDIRECT_URI
@@ -526,6 +539,122 @@ def test_full_flow_consent_code_refresh_narrowing_and_revocation(case: HttpCase)
         "/api/mcp/revoke", headers=_basic(), data={"token": narrowed["access_token"]}
     )
     assert revoked.status_code == 200 and revoked.json() == {}
+
+
+def _refresh_exchange(case: HttpCase, refresh_token: JsonValue) -> JsonObject:
+    """Rotate one refresh token with Basic client authentication."""
+    response = case.client.post(
+        "/api/mcp/token",
+        headers=_basic(),
+        data={
+            "grant_type": "refresh_token",
+            "refresh_token": str(refresh_token),
+            "resource": _RESOURCE,
+        },
+    )
+    assert response.status_code == 200, response.text
+    body: JsonObject = response.json()
+    return body
+
+
+@pytest.mark.parametrize(
+    ("scope", "is_offered"), [("snapper.read", True), ("snapper.read offline_access", False)]
+)
+def test_consent_offers_to_stay_connected_only_if_the_app_did_not_ask(
+    case: HttpCase, scope: str, is_offered: bool
+) -> None:
+    """The consent page can offer what a reconnecting app forgot to ask for.
+
+    Given a client registered for offline access.
+    When it asks for a connection without offline_access, or with it.
+    Then only the first request offers the choice, and it names when the connection ends.
+    """
+    payload = _describe(case, _pending(case, scope=scope)).json()["payload"]
+    assert payload["scopes"] == scope.split()
+    assert payload["can_stay_connected"] is is_offered
+    assert payload["access_expires_in"] == 900
+
+
+@pytest.mark.parametrize("stay_connected", [None, False])
+def test_a_connection_ends_with_its_access_token_unless_the_owner_adds_offline_access(
+    case: HttpCase, stay_connected: bool | None
+) -> None:
+    """Approving a request without offline access keeps the connection short.
+
+    Given a request that leaves out offline_access.
+    When the owner approves it without choosing to stay connected.
+    Then the client gets the requested scope alone and no refresh token.
+    """
+    callback = _approve(case, _pending(case, scope="snapper.read"), stay_connected=stay_connected)
+    tokens = _exchange(case, callback["code"][0])
+    assert tokens["scope"] == "snapper.read" and "refresh_token" not in tokens
+
+
+async def test_the_owner_can_let_an_app_stay_connected_that_did_not_ask_for_it(
+    case: HttpCase,
+) -> None:
+    """The owner's choice reaches the code, the grant and every later rotation.
+
+    Given a client registered for offline access that asks for snapper.read only.
+    When the owner chooses to stay connected.
+    Then the token response names offline_access, the connection survives two rotations,
+        and the stored request still shows what the client asked for.
+    """
+    callback = _approve(case, _pending(case, scope="snapper.read"), stay_connected=True)
+    tokens = _exchange(case, callback["code"][0])
+    assert tokens["scope"] == "snapper.read offline_access"
+    second = _refresh_exchange(case, tokens["refresh_token"])
+    third = _refresh_exchange(case, second["refresh_token"])
+    assert third["scope"] == "snapper.read offline_access" and "refresh_token" in third
+    async with case.harness.repository.session() as session:
+        asked = (await session.execute(select(OAuthAuthorizationRequest.scopes))).scalars().all()
+        approved = (await session.execute(select(OAuthAuthorizationCode.scopes))).scalars().all()
+        granted = (await session.execute(select(OAuthGrant.scopes))).scalars().all()
+    assert asked == [["snapper.read"]]
+    assert approved == granted == [["snapper.read", "offline_access"]]
+
+
+def test_a_short_connection_can_be_replaced_by_one_that_stays(case: HttpCase) -> None:
+    """Reconnecting an app whose short connection is still on record works.
+
+    Given a connection that was approved without offline access.
+    When the app asks again and the owner chooses to stay connected.
+    Then the owner has to confirm the replacement, and the new connection can be renewed.
+    """
+    _approve(case, _pending(case, scope="snapper.read"))
+    again = _pending(case, scope="snapper.read")
+    refused = _submit_approval(case, again, stay_connected=True)
+    assert refused.status_code == 409
+    assert refused.json() == {"detail": {"error_code": "grant_replacement_required"}}
+    callback = _approve(case, again, replace=True, stay_connected=True)
+    assert "refresh_token" in _exchange(case, callback["code"][0])
+
+
+async def test_an_app_registered_without_offline_access_cannot_stay_connected(
+    case: HttpCase,
+) -> None:
+    """The registration limits the owner's choice.
+
+    Given a client registered for snapper.read alone.
+    When the consent page reads its request and an approval still asks to stay connected.
+    Then the page doesn't offer it, the approval is refused and nothing is granted.
+    """
+    async with case.harness.repository.session() as session:
+        await session.execute(
+            update(OAuthClient)
+            .where(OAuthClient.client_id == _CLIENT_ID)
+            .values(allowed_scopes=["snapper.read"])
+        )
+        await session.commit()
+    request_id = _pending(case)
+    payload = _describe(case, request_id).json()["payload"]
+    assert payload["scopes"] == ["snapper.read"] and payload["can_stay_connected"] is False
+    refused = _submit_approval(case, request_id, stay_connected=True)
+    assert refused.status_code == 400
+    assert refused.json() == {"detail": {"error_code": "consent_scope_invalid"}}
+    assert await _grants_revoked(case) == []
+    tokens = _exchange(case, _approve(case, request_id)["code"][0])
+    assert tokens["scope"] == "snapper.read" and "refresh_token" not in tokens
 
 
 async def _grants_revoked(case: HttpCase) -> list[bool]:

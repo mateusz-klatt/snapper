@@ -19,6 +19,7 @@ import jwt
 import pytest
 import pytest_asyncio
 from freezegun import freeze_time
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy import update
 
@@ -99,6 +100,35 @@ async def test_refresh_narrowed_without_offline_access_is_terminal_and_access_on
     assert rows[0].used_at is not None
     assert rows[0].replaced_by_public_id is None
     assert rows[0].revoked_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_refresh_that_gives_up_the_connection_is_logged(oauth_case: OAuthCase) -> None:
+    """The log says why an app has to be connected again, and names no token.
+
+    Given a connection that can be renewed.
+    When the app refreshes once as usual and then without offline_access.
+    Then only the second refresh leaves a line with the app and its grant.
+    """
+    lines: list[str] = []
+    tokens = await _tokens(oauth_case)
+    service = oauth_case.harness.service
+    sink = logger.add(lines.append, format="{level} {message}")
+    try:
+        rotated = await service.exchange_refresh_token(_refresh(str(tokens.refresh_token)))
+        assert lines == []
+        await service.exchange_refresh_token(
+            replace(_refresh(str(rotated.refresh_token)), scopes=(SNAPPER_READ,))
+        )
+    finally:
+        logger.remove(sink)
+    async with oauth_case.harness.repository.session() as session:
+        grant_id = (await session.execute(select(OAuthGrant.public_id))).scalar_one()
+    expected = (
+        "INFO MCP OAuth: client 'ChatGPT Connector' refreshed without offline_access, "
+        f"grant {grant_id} can't be renewed again\n"
+    )
+    assert lines == [expected]
 
 
 @pytest.mark.asyncio

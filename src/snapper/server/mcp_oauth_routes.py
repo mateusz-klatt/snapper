@@ -724,6 +724,8 @@ async def consent_request(
             operators=await _operator_options(repo, owner),
             read_only=frozenset(detail.scopes) <= READING_OAUTH_SCOPES | {OFFLINE_ACCESS},
             expires_in=detail.expires_in,
+            can_stay_connected=detail.can_stay_connected,
+            access_expires_in=detail.access_expires_in,
         ),
     )
 
@@ -778,6 +780,7 @@ async def approve_consent(
                 owner=owner,
                 operator_public_id=payload.operator_public_id,
                 replace_existing_grant=payload.replace_existing_grant,
+                stay_connected=payload.stay_connected,
             )
         )
     except (
