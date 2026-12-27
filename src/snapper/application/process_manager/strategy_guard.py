@@ -105,22 +105,23 @@ class StrategyExposure:
     Attributes:
         holdings: Quantity per instrument, as exact text. The wallet is named
             too when more than one is involved.
-        orders: Client order IDs that have not ended.
-        scopes: Wallets and markets that were read.
+        commands: Client order ID of every order command that has not ended,
+            by the ID of the command.
+        wallets: Resolved IDs of the wallets that were read.
     """
 
     holdings: dict[str, str] = field(default_factory=dict)
-    orders: list[str] = field(default_factory=list)
-    scopes: set[StrategyInventoryScope] = field(default_factory=set)
+    commands: dict[str, str] = field(default_factory=dict)
+    wallets: list[str] = field(default_factory=list)
 
     @property
-    def wallets(self) -> list[str]:
-        """List the wallets that were read.
+    def orders(self) -> list[str]:
+        """List the orders that have not ended.
 
         Returns:
-            Their resolved IDs, each one once.
+            Their client order IDs, each one once.
         """
-        return sorted({scope.wallet_public_id for scope in self.scopes})
+        return sorted(set(self.commands.values()))
 
     @property
     def problem(self) -> str | None:
@@ -145,16 +146,16 @@ async def _owned_quantity(
         return Decimal(0)
 
 
-async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> set[str]:
-    """List strategy orders on the scope's market that have not ended.
+async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) -> dict[str, str]:
+    """Read the strategy order commands on the scope's market that have not ended.
 
     Each one counts, whoever sent it, because not every order says which
-    strategy that was. ``drop_foreign_orders`` removes those that do.
+    strategy that was. ``drop_foreign_orders`` removes those that do. The
+    result has the client order ID by command ID, because a client order ID
+    alone isn't unique.
     """
-    rows = await session.scalars(
-        select(TradeCommand.client_order_id)
-        .distinct()
-        .where(
+    rows = await session.execute(
+        select(TradeCommand.public_id, TradeCommand.client_order_id).where(
             TradeCommand.wallet_public_id == scope.wallet_public_id,
             TradeCommand.exchange == scope.exchange,
             TradeCommand.instrument == scope.instrument,
@@ -165,7 +166,7 @@ async def _working_orders(session: AsyncSession, scope: StrategyInventoryScope) 
             where_current_revision(TradeCommand.known_to),
         )
     )
-    return set(rows)
+    return dict(rows.all())
 
 
 def _names(scope: StrategyInventoryScope) -> ColumnElement[bool]:
@@ -189,15 +190,13 @@ def _names(scope: StrategyInventoryScope) -> ColumnElement[bool]:
     )
 
 
-async def _matching_orders(
-    session: AsyncSession, orders: list[str], conditions: list[ColumnElement[bool]]
+async def _matching_commands(
+    session: AsyncSession, commands: list[str], conditions: list[ColumnElement[bool]]
 ) -> set[str]:
-    """Select those of the orders that meet at least one condition."""
+    """Select those of the commands that meet at least one condition."""
     rows = await session.scalars(
-        select(TradeCommand.client_order_id)
-        .distinct()
-        .where(
-            TradeCommand.client_order_id.in_(orders),
+        select(TradeCommand.public_id).where(
+            TradeCommand.public_id.in_(commands),
             where_current_revision(TradeCommand.known_to),
             or_(false(), *conditions),
         )
@@ -333,15 +332,15 @@ async def read_exposure(
     """
     scopes = await resolve_scopes(repository, name, configs)
     ordered = sorted(scopes, key=lambda item: (item.instrument, item.wallet_public_id))
-    orders: set[str] = set()
+    commands: dict[str, str] = {}
     async with repository.session() as session:
         for scope in ordered:
-            orders.update(await _working_orders(session, scope))
+            commands |= await _working_orders(session, scope)
     now = datetime.now(UTC)
     exposure = StrategyExposure(
         holdings=await _short_positions(repository, scopes, now),
-        orders=sorted(orders),
-        scopes=scopes,
+        commands=commands,
+        wallets=sorted({scope.wallet_public_id for scope in scopes}),
     )
     async with repository.session() as session:
         for scope in ordered:
@@ -355,6 +354,7 @@ async def read_exposure(
 async def drop_foreign_orders(
     repository: SQLAlchemyRepository,
     exposure: StrategyExposure,
+    own: set[StrategyInventoryScope],
     others: set[StrategyInventoryScope],
 ) -> None:
     """Remove the working orders that are known to belong to somebody else.
@@ -369,14 +369,17 @@ async def drop_foreign_orders(
 
     Args:
         repository: Repository holding orders, signals and reviews.
-        exposure: What the strategy has open. Its orders are changed in place.
-        others: Wallets and markets that the checks of other strategies cover.
+        exposure: What the strategy has open. Its commands are changed in place.
+        own: What names the strategy itself, per wallet and market.
+        others: The same of the other strategies, as far as their checks cover it.
     """
     foreign = [TradeCommand.plan_public_id.is_not(None), *map(_names, others)]
+    commands = [*exposure.commands]
     async with repository.session() as session:
-        dropped = await _matching_orders(session, exposure.orders, foreign)
-        dropped -= await _matching_orders(session, exposure.orders, [*map(_names, exposure.scopes)])
-    exposure.orders = [order for order in exposure.orders if order not in dropped]
+        dropped = await _matching_commands(session, commands, foreign)
+        dropped -= await _matching_commands(session, commands, [*map(_names, own)])
+    for command in dropped:
+        del exposure.commands[command]
 
 
 async def _record_override(

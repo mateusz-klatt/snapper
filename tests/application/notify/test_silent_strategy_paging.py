@@ -24,6 +24,8 @@ from snapper.application.notify import silent_strategy_paging as paging
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
 from snapper.application.notify.silent_strategy_paging import SilentStrategyPagingScanner
+from snapper.application.process_manager.strategy_guard import StrategyExposure
+from snapper.core.json_types import JsonObject
 from snapper.core.types import HealthStatusEnum
 from snapper.data.models import AlertEvent
 from snapper.data.models import WalletOperatorScopeGrant
@@ -600,23 +602,49 @@ async def test_a_silent_strategy_is_reported_once_for_its_order(case: _Case) -> 
     assert [page.body.split()[0] for page in pages] == ["fresh", "fresh"]
 
 
-async def test_an_order_of_a_reviewed_strategy_is_not_blamed_on_a_named_one(case: _Case) -> None:
-    """The AI review tells the sender as well as the signal does.
+@pytest.mark.parametrize(
+    "origin",
+    [_Origin(is_own_review=True), _Origin(signal="btc")],
+    ids=["reviewed-entry", "unreviewed-exit"],
+)
+async def test_an_order_of_a_reviewed_strategy_is_not_blamed_on_a_named_one(
+    case: _Case, origin: _Origin
+) -> None:
+    """A reviewed strategy is known by its AI review and by its signal.
 
     Given: A running reviewed strategy with an order, and a disabled one without
-        reviews on the same wallet and market.
+        reviews on the same wallet and market. The order opens a position with
+        an AI review, or closes one without.
     When: The notifier scans.
     Then: Nobody is paged.
     """
     await case.strategy.store()
     await case.strategy.store(name="old", enabled=False, params={})
     await case.strategy.ledger.instrument("BTC-EUR")
-    await _Origin(is_own_review=True).send(case.strategy)
+    await origin.send(case.strategy)
     notifier = case.notifier()
     await case.scan(notifier, 0)
     await case.beat(notifier, 9, LIVE_TOPICS)
     await case.scan(notifier, 9)
     assert await case.scan(notifier, 10) == []
+
+
+async def test_a_copy_with_the_same_name_does_not_take_the_order_away(case: _Case) -> None:
+    """An order that two strategies could have sent counts for both.
+
+    Given: A silent reviewed strategy with an order that only its signal names,
+        and a disabled copy without reviews that has the same strategy name.
+    When: The notifier scans.
+    Then: Both are reported.
+    """
+    await case.strategy.store()
+    await case.strategy.store(process="copy", enabled=False, params={})
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await _Origin(signal="btc").send(case.strategy)
+    notifier = case.notifier()
+    for minute in (0, 4, 5):
+        pages = await case.scan(notifier, minute)
+    assert {page.body.split()[0] for page in pages} == {"btc", "copy"}
 
 
 @pytest.mark.parametrize("fault", ["moved", "launch-without-record", "invalid-config"])
@@ -672,8 +700,8 @@ async def test_a_start_is_no_silence_but_a_crash_loop_is(case: _Case, is_heard: 
     assert len(await case.scan(notifier, 12)) == (0 if is_heard else 2)
 
 
-async def test_a_quiet_scan_clears_the_suspicion(case: _Case) -> None:
-    """Two suspicions only count when no healthy scan lies between them.
+async def test_a_heartbeat_clears_the_suspicion(case: _Case) -> None:
+    """Two suspicions only count when no heartbeat lies between them.
 
     Given: A strategy with an order that was found silent once and then heard.
     When: It is silent again.
@@ -689,3 +717,103 @@ async def test_a_quiet_scan_clears_the_suspicion(case: _Case) -> None:
     assert await case.scan(notifier, 5) == []
     assert await case.scan(notifier, 9) == []
     assert len(await case.scan(notifier, 10)) == 2
+
+
+async def test_a_heartbeat_during_the_check_prevents_the_page(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The silence is measured again after the database was read.
+
+    Given: A silent strategy with an order that one scan has found suspicious.
+    When: Its heartbeat arrives while the next scan reads what is open.
+    Then: Nobody is paged. A new silence is reported like the first one.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
+    read = paging.read_exposure
+
+    async def read_slowly(
+        repository: SQLAlchemyRepository, name: str, configs: list[JsonObject]
+    ) -> StrategyExposure:
+        """Read the exposure and let a heartbeat arrive meanwhile."""
+        exposure = await read(repository, name, configs)
+        await case.beat(notifier, 5.05, LIVE_TOPICS)
+        return exposure
+
+    with monkeypatch.context() as patched:
+        patched.setattr(paging, "read_exposure", read_slowly)
+        assert await case.scan(notifier, 5) == []
+    assert await case.scan(notifier, 9.1) == []
+    assert len(await case.scan(notifier, 10.1)) == 2
+
+
+async def test_the_second_look_waits_for_five_minutes_of_listening(case: _Case) -> None:
+    """Two scans that lie close together on the listening clock don't page early.
+
+    Given: A silent strategy with an order, found suspicious after four minutes.
+    When: The notifier handles one frame for five minutes, and scans again.
+    Then: The page comes only when it has listened for five minutes.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
+    times = iter((case.start + 4 * MINUTE, case.start + 9 * MINUTE))
+    with notifier._silent_strategy_paging_scanner.handling(lambda: next(times)):
+        assert await case.scan(notifier, 9) == []
+    assert await case.scan(notifier, 9.9) == []
+    pages = await case.scan(notifier, 10)
+    assert len(pages) == 2
+    assert "no heartbeat for 5 minutes" in pages[0].body
+
+
+async def test_a_failed_scan_keeps_the_suspicion(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A database problem can't postpone the page again and again.
+
+    Given: A silent strategy with an order that one scan has found suspicious.
+    When: One scan can't read the configs, and one can't read the recipients.
+    Then: The next scan that works pages.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.scan(notifier, 4)
+    failure = AsyncMock(side_effect=OSError("database"))
+    with monkeypatch.context() as patched:
+        patched.setattr(paging, "read_current_process_configs", failure)
+        with pytest.raises(OSError, match="database"):
+            await case.scan(notifier, 5)
+    with monkeypatch.context() as patched:
+        patched.setattr(case.people.repo, "list_users_with_permission", failure)
+        assert await case.scan(notifier, 6) == []
+    assert len(await case.scan(notifier, 7)) == 2
+
+
+async def test_the_same_client_order_id_in_another_wallet_hides_nothing(case: _Case) -> None:
+    """An order is told apart by its command, not by its client order ID.
+
+    Given: A silent strategy with an order of unknown origin, and an order of
+        an execution plan in another wallet with the same client order ID.
+    When: The notifier scans.
+    Then: The strategy is reported.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    await case.strategy.command(
+        "accepted", wallet_public_id=str(uuid7()), plan_public_id=str(uuid7())
+    )
+    notifier = case.notifier()
+    for minute in (0, 4, 5):
+        pages = await case.scan(notifier, minute)
+    assert len(pages) == 2

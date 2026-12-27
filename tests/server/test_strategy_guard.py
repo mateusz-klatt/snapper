@@ -47,8 +47,13 @@ class GuardCase:
     ledger: _Ledger
     client: AsyncClient
 
-    async def store(self, *, enabled: bool = True, name: str = "btc", **changes: object) -> None:
-        """Store the strategy, with changed parameters if given."""
+    async def store(
+        self, *, enabled: bool = True, name: str = "btc", process: str = "", **changes: object
+    ) -> None:
+        """Store the strategy, with changed parameters if given.
+
+        The process has the name of the strategy unless another one is given.
+        """
         parameters: JsonObject = {
             "name": name,
             "exchange": "kraken",
@@ -71,7 +76,7 @@ class GuardCase:
         async with self.repo.session() as session:
             session.add(
                 Setting(
-                    key=f"process_{name}",
+                    key=f"process_{process or name}",
                     value=json.dumps(config),
                     category="process",
                     session_id=str(uuid7()),
@@ -169,7 +174,7 @@ class GuardCase:
 
     async def command(self, status: str, surface: str = "strategy", **links: str) -> None:
         """Store one order command on the strategy's market, linked to its origin if given."""
-        wallet = self.ledger.scope.wallet_public_id
+        wallet = links.pop("wallet_public_id", self.ledger.scope.wallet_public_id)
         client_order_id = f"cid-{status}-{surface}"
         async with self.repo.session() as session:
             session.add(

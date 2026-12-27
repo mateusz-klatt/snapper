@@ -14,9 +14,10 @@ another five minutes.
 
 One scan alone never pages. A strategy that has just been started is silent
 until its first heartbeat, a few seconds later, and may have an order by then.
-So the next scan has to find it silent too, with no heartbeat in between. A
-start doesn't reset anything, or a strategy that crashes at every start would
-never be reported.
+So a second scan has to find it silent too, with no heartbeat in between. A
+scan that fails neither confirms nor clears anything, and neither does a
+start. Otherwise a strategy that crashes at every start would never be
+reported.
 
 Several strategies can share a wallet's market, for example one that runs and
 some that are disabled. Each one answers for its own orders and for those that
@@ -32,6 +33,7 @@ from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -66,11 +68,16 @@ from snapper.messaging.topics.builders import signal_topic
 SILENT_STRATEGY_SCAN_INTERVAL_SECONDS: Final[float] = 60.0
 """Pause between two scans."""
 
-SILENCE: Final[timedelta] = timedelta(minutes=4)
+SILENCE: Final[timedelta] = timedelta(minutes=5)
 """Time without a heartbeat after which a strategy counts as silent.
 
-The page follows a scan later, so after five to six minutes. A strategy sends
-a heartbeat every two seconds, and a container restart takes less than that.
+A strategy sends one every two seconds. A container restart takes less.
+"""
+
+FIRST_LOOK: Final[timedelta] = timedelta(minutes=4)
+"""Silence after which a scan can raise the suspicion that a page needs.
+
+One scan earlier than ``SILENCE``, so the second look doesn't delay the page.
 """
 
 PAGE_SPACING: Final[timedelta] = timedelta(minutes=15)
@@ -121,10 +128,27 @@ def _by_wallet(configs: list[JsonObject]) -> list[list[JsonObject]]:
     return list(groups.values())
 
 
+async def _order_scopes(
+    repo: SQLAlchemyRepository, name: str, configs: list[JsonObject]
+) -> set[StrategyInventoryScope]:
+    """Collect what names a strategy on its orders, per wallet and market.
+
+    A reviewed strategy closes a position without an AI review. Such an order
+    names it only through its signal.
+    """
+    scopes = await resolve_scopes(repo, name, configs)
+    names = {_parameters(config).name for config in configs}
+    return scopes | {
+        replace(scope, strategy_public_id=None, strategy_name=strategy)
+        for scope in scopes
+        for strategy in names
+    }
+
+
 async def _covered_by_others(
     repo: SQLAlchemyRepository, name: str, configs: dict[str, JsonObject]
 ) -> set[StrategyInventoryScope]:
-    """Collect the wallets and markets that the checks of all other strategies cover.
+    """Collect what names any other strategy whose own check covers its orders.
 
     A strategy that can't be checked covers nothing, so its orders count for
     everybody on the market.
@@ -133,7 +157,7 @@ async def _covered_by_others(
     for other in configs.keys() - {name}:
         try:
             live = await read_live_configs(repo, other, configs[other])
-            covered = [await resolve_scopes(repo, other, group) for group in _by_wallet(live)]
+            covered = [await _order_scopes(repo, other, group) for group in _by_wallet(live)]
         except Exception as exc:
             logger.warning("silent_strategy_paging: '{}' covers nothing: {!r}", other, exc)
             continue
@@ -286,7 +310,7 @@ class SilentStrategyPagingScanner:
             await asyncio.sleep(SILENT_STRATEGY_SCAN_INTERVAL_SECONDS)
 
     async def run_once(self, now: datetime | None = None) -> None:
-        """Page about every live strategy that two scans in a row find exposed and silent.
+        """Page about every live strategy that two scans find silent and exposed.
 
         Args:
             now: Reference time override for tests.
@@ -298,20 +322,15 @@ class SilentStrategyPagingScanner:
             return
         async with asyncio.timeout(READ_TIMEOUT_SECONDS):
             configs = await read_current_process_configs(self._repo)
-        listened = self._listening_time(reference)
         suspects: dict[str, datetime] = {}
         for name in configs:
             try:
-                findings = await self._check(self._repo, name, configs, reference)
-                if not findings:
-                    continue
-                suspects[name] = listened
-                heard = listened - findings[0].silent
-                if self._suspects.get(name, heard) > heard:
-                    for finding in findings:
-                        await self._page(finding, reference)
+                suspected = await self._check(self._repo, name, configs, reference)
             except Exception as exc:
                 logger.error("silent_strategy_paging: '{}' failed, will retry: {!r}", name, exc)
+                suspected = self._suspects.get(name)
+            if suspected is not None:
+                suspects[name] = suspected
         self._suspects = suspects
 
     async def _check(
@@ -320,41 +339,63 @@ class SilentStrategyPagingScanner:
         name: str,
         configs: dict[str, JsonObject],
         now: datetime,
-    ) -> list[_Finding]:
-        """Check one process and list one finding per wallet.
+    ) -> datetime | None:
+        """Check one process, and page once per wallet if a scan before was suspicious.
 
-        A strategy that is enabled but can't be checked is a finding as well.
-        For a disabled one the log is enough, because an old config whose wallet
-        is gone would otherwise page forever.
+        The silence is measured after every read, because a heartbeat may arrive
+        meanwhile. The result is the time of this suspicion on the listening
+        clock, or None if there is nothing to suspect.
         """
-        findings: list[_Finding] = []
+        live, problems = await self._read_problems(repo, name, configs, now)
+        silent = self._silence(live, now)
+        if not problems or silent < FIRST_LOOK:
+            return None
+        listened = self._listening_time(now)
+        heard = listened - silent
+        if self._suspects.get(name, heard) > heard:
+            enabled = bool(configs[name].get("enabled"))
+            for wallet, problem in problems.items():
+                silent = self._silence(live, now)
+                if silent >= SILENCE:
+                    await self._page(_Finding(name, problem, silent, enabled, wallet), now)
+        return listened
+
+    async def _read_problems(
+        self,
+        repo: SQLAlchemyRepository,
+        name: str,
+        configs: dict[str, JsonObject],
+        now: datetime,
+    ) -> tuple[list[JsonObject], dict[str | None, str]]:
+        """Read the live configs of a process and, if it is silent, what is open per wallet.
+
+        A strategy that is enabled but can't be read has a problem as well,
+        without a wallet. For a disabled one the log is enough, because an old
+        config whose wallet is gone would otherwise page forever.
+        """
         config = configs[name]
-        enabled = bool(config.get("enabled"))
         live = [config]
+        problems: dict[str | None, str] = {}
         try:
             async with asyncio.timeout(READ_TIMEOUT_SECONDS):
                 live = await read_live_configs(repo, name, config)
-                silent = self._silence(live, now)
-                if not live or silent < SILENCE:
-                    return []
+                if self._silence(live, now) < FIRST_LOOK:
+                    return live, {}
                 for group in _by_wallet(live):
                     exposure = await read_exposure(repo, name, group)
-                    if exposure.orders:
+                    if exposure.commands:
+                        own = await _order_scopes(repo, name, group)
                         others = await _covered_by_others(repo, name, configs)
-                        await drop_foreign_orders(repo, exposure, others)
+                        await drop_foreign_orders(repo, exposure, own, others)
                     if exposure.problem is not None:
-                        problem = f"It {exposure.problem}"
                         for wallet in exposure.wallets:
-                            findings.append(_Finding(name, problem, silent, enabled, wallet))
+                            problems[wallet] = f"It {exposure.problem}"
         except Exception as exc:
             logger.warning("silent_strategy_paging: can't check '{}': {!r}", name, exc)
-            if not enabled or not is_scoped_live(name, config):
-                return []
-            silent = self._silence(live, now)
-            if silent < SILENCE:
-                return []
-            return [_Finding(name, "What it still has open is unknown", silent, enabled, None)]
-        return findings
+            if not config.get("enabled") or not is_scoped_live(name, config):
+                return live, {}
+            return live, {None: "What it still has open is unknown"}
+        return live, problems
 
     def _silence(self, live: list[JsonObject], now: datetime) -> timedelta:
         """Measure how long the notifier has listened without hearing any launch."""
