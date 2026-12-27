@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ weitere)",
   "alerts.argument.halt.none": "keine",
   "alerts.argument.halt.none_confirmed": "keine bestätigt",
   "alerts.argument.halt.pending": "ausstehend",
   "alerts.argument.halt.unknown": "unbekannt",
   "alerts.argument.reason.ambiguous": "Mehrdeutige Antwort der Börse",
+  "alerts.argument.reason.matched": "übereinstimmend",
   "alerts.argument.reason.unknown": "Unbekannter Grund",
   "alerts.argument.side.buy": "KAUF",
   "alerts.argument.side.sell": "VERKAUF",

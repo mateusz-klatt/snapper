@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ dalších)",
   "alerts.argument.halt.none": "žádné",
   "alerts.argument.halt.none_confirmed": "žádné potvrzené",
   "alerts.argument.halt.pending": "čeká na vyřízení",
   "alerts.argument.halt.unknown": "neznámé",
   "alerts.argument.reason.ambiguous": "Nejednoznačná odpověď burzy",
+  "alerts.argument.reason.matched": "shodné",
   "alerts.argument.reason.unknown": "Neznámý důvod",
   "alerts.argument.side.buy": "NÁKUP",
   "alerts.argument.side.sell": "PRODEJ",

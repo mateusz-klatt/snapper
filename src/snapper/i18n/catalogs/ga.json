@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ eile)",
   "alerts.argument.halt.none": "ceann ar bith",
   "alerts.argument.halt.none_confirmed": "ceann ar bith deimhnithe",
   "alerts.argument.halt.pending": "ar feitheamh",
   "alerts.argument.halt.unknown": "anaithnid",
   "alerts.argument.reason.ambiguous": "Freagra débhríoch ón malartán",
+  "alerts.argument.reason.matched": "comhoiriúnaithe",
   "alerts.argument.reason.unknown": "Cúis anaithnid",
   "alerts.argument.side.buy": "CEANNACH",
   "alerts.argument.side.sell": "DÍOL",

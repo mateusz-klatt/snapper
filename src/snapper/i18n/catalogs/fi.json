@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ lisää)",
   "alerts.argument.halt.none": "ei yhtään",
   "alerts.argument.halt.none_confirmed": "ei vahvistettuja",
   "alerts.argument.halt.pending": "odottaa",
   "alerts.argument.halt.unknown": "tuntematon",
   "alerts.argument.reason.ambiguous": "Pörssin monitulkintainen vastaus",
+  "alerts.argument.reason.matched": "täsmäävä",
   "alerts.argument.reason.unknown": "Tuntematon syy",
   "alerts.argument.side.buy": "OSTO",
   "alerts.argument.side.sell": "MYYNTI",

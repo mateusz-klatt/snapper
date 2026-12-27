@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ în plus)",
   "alerts.argument.halt.none": "niciuna",
   "alerts.argument.halt.none_confirmed": "niciunul confirmat",
   "alerts.argument.halt.pending": "în așteptare",
   "alerts.argument.halt.unknown": "necunoscut",
   "alerts.argument.reason.ambiguous": "Răspuns ambiguu al bursei",
+  "alerts.argument.reason.matched": "concordant",
   "alerts.argument.reason.unknown": "Motiv necunoscut",
   "alerts.argument.side.buy": "CUMPĂRARE",
   "alerts.argument.side.sell": "VÂNZARE",

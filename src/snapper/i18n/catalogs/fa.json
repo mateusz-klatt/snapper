@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ مورد دیگر)",
   "alerts.argument.halt.none": "هیچ‌کدام",
   "alerts.argument.halt.none_confirmed": "مورد تأییدشده‌ای نیست",
   "alerts.argument.halt.pending": "در انتظار",
   "alerts.argument.halt.unknown": "نامشخص",
   "alerts.argument.reason.ambiguous": "پاسخ مبهم صرافی",
+  "alerts.argument.reason.matched": "منطبق",
   "alerts.argument.reason.unknown": "دلیل نامشخص",
   "alerts.argument.side.buy": "خرید",
   "alerts.argument.side.sell": "فروش",

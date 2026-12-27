@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(ещё +%@)",
   "alerts.argument.halt.none": "нет",
   "alerts.argument.halt.none_confirmed": "нет подтверждённых",
   "alerts.argument.halt.pending": "в ожидании",
   "alerts.argument.halt.unknown": "неизвестно",
   "alerts.argument.reason.ambiguous": "Неоднозначный ответ биржи",
+  "alerts.argument.reason.matched": "совпадает",
   "alerts.argument.reason.unknown": "Неизвестная причина",
   "alerts.argument.side.buy": "ПОКУПКА",
   "alerts.argument.side.sell": "ПРОДАЖА",

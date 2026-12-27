@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(외 +%@건)",
   "alerts.argument.halt.none": "없음",
   "alerts.argument.halt.none_confirmed": "확인된 항목 없음",
   "alerts.argument.halt.pending": "보류 중",
   "alerts.argument.halt.unknown": "알 수 없음",
   "alerts.argument.reason.ambiguous": "거래소 응답이 모호함",
+  "alerts.argument.reason.matched": "일치",
   "alerts.argument.reason.unknown": "알 수 없는 사유",
   "alerts.argument.side.buy": "매수",
   "alerts.argument.side.sell": "매도",

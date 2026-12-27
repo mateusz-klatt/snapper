@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(နောက်ထပ် +%@)",
   "alerts.argument.halt.none": "မရှိပါ",
   "alerts.argument.halt.none_confirmed": "အတည်ပြုပြီး မရှိပါ",
   "alerts.argument.halt.pending": "စောင့်ဆိုင်းဆဲ",
   "alerts.argument.halt.unknown": "မသိရပါ",
   "alerts.argument.reason.ambiguous": "အိတ်ချိန်း၏ မရှင်းလင်းသော တုံ့ပြန်ချက်",
+  "alerts.argument.reason.matched": "ကိုက်ညီသည်",
   "alerts.argument.reason.unknown": "မသိရသော အကြောင်းရင်း",
   "alerts.argument.side.buy": "ဝယ်",
   "alerts.argument.side.sell": "ရောင်း",

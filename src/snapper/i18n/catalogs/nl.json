@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ meer)",
   "alerts.argument.halt.none": "geen",
   "alerts.argument.halt.none_confirmed": "geen bevestigd",
   "alerts.argument.halt.pending": "in behandeling",
   "alerts.argument.halt.unknown": "onbekend",
   "alerts.argument.reason.ambiguous": "Dubbelzinnig antwoord van de beurs",
+  "alerts.argument.reason.matched": "overeenkomend",
   "alerts.argument.reason.unknown": "Onbekende reden",
   "alerts.argument.side.buy": "KOOP",
   "alerts.argument.side.sell": "VERKOOP",

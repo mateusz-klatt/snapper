@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(ևս +%@)",
   "alerts.argument.halt.none": "չկա",
   "alerts.argument.halt.none_confirmed": "հաստատված չկա",
   "alerts.argument.halt.pending": "սպասման մեջ",
   "alerts.argument.halt.unknown": "անհայտ",
   "alerts.argument.reason.ambiguous": "Բորսայի երկիմաստ պատասխան",
+  "alerts.argument.reason.matched": "համընկել է",
   "alerts.argument.reason.unknown": "Անհայտ պատճառ",
   "alerts.argument.side.buy": "ԳՆՈՒՄ",
   "alerts.argument.side.sell": "ՎԱՃԱՌՔ",

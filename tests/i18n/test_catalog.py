@@ -531,3 +531,47 @@ def test_halt_protection_summary_tokens_localize_in_polish(
     for token_key in expected_tokens:
         assert localized(token_key, "pl") in rendered
     assert args == snapshot
+
+
+def test_drift_matched_and_halt_remainder_localize_without_english_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drift matched reason and capped halt remainder counts localize cleanly.
+
+    Given: Portfolio drift resolved with ``matched`` and capped halt item lists.
+    When: Templates render in English, Polish, and a catalog missing ``more_count``.
+    Then: English preserves wire text, Polish localizes tokens, and missing catalog keys fall back safely.
+    """
+    drift_en = render(
+        "alerts.body.portfolio_drift_resolved_reason", "en", "Kraken", "w-1", "matched"
+    )
+    assert drift_en == "Portfolio drift resolved on Kraken for wallet w-1: matched"
+    drift_pl = render(
+        "alerts.body.portfolio_drift_resolved_reason", "pl", "Kraken", "w-1", "matched"
+    )
+    assert "zgodne" in drift_pl
+    assert "matched" not in drift_pl
+
+    halt_args = [
+        "BTC-USD stop-loss (c1) (+3 more)",
+        "(+2 more)",
+        "ETH-USD sell 1 limit (k1) (+4 more)",
+    ]
+    halt_en = render("alerts.body.live_halt_protection_known_kept", "en", *halt_args)
+    assert "(+3 more)" in halt_en
+    assert "(+2 more)" in halt_en
+    assert "(+4 more)" in halt_en
+    halt_pl = render("alerts.body.live_halt_protection_known_kept", "pl", *halt_args)
+    assert "BTC-USD stop-loss (c1) (+3 więcej)" in halt_pl
+    assert "(+2 więcej)" in halt_pl
+    assert "ETH-USD sell 1 limit (k1) (+4 więcej)" in halt_pl
+    assert "more)" not in halt_pl
+
+    orig_localized = catalog.localized
+    monkeypatch.setattr(
+        catalog,
+        "localized",
+        lambda k, lang: k if k == "alerts.argument.halt.more_count" else orig_localized(k, lang),
+    )
+    fallback_halt = render("alerts.body.live_halt_protection_known", "pl", "(+5 more)", "none")
+    assert "(+5 more)" in fallback_halt

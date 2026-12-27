@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ till)",
   "alerts.argument.halt.none": "inga",
   "alerts.argument.halt.none_confirmed": "inga bekräftade",
   "alerts.argument.halt.pending": "väntande",
   "alerts.argument.halt.unknown": "okänt",
   "alerts.argument.reason.ambiguous": "Tvetydigt svar från börsen",
+  "alerts.argument.reason.matched": "matchad",
   "alerts.argument.reason.unknown": "Okänd orsak",
   "alerts.argument.side.buy": "KÖP",
   "alerts.argument.side.sell": "FÖRSÄLJNING",

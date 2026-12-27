@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ til)",
   "alerts.argument.halt.none": "ingen",
   "alerts.argument.halt.none_confirmed": "ingen bekreftet",
   "alerts.argument.halt.pending": "venter",
   "alerts.argument.halt.unknown": "ukjent",
   "alerts.argument.reason.ambiguous": "Tvetydig svar fra børsen",
+  "alerts.argument.reason.matched": "samsvarende",
   "alerts.argument.reason.unknown": "Ukjent årsak",
   "alerts.argument.side.buy": "KJØP",
   "alerts.argument.side.sell": "SALG",

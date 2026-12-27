@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ נוספים)",
   "alerts.argument.halt.none": "אין",
   "alerts.argument.halt.none_confirmed": "אין אישורים",
   "alerts.argument.halt.pending": "בהמתנה",
   "alerts.argument.halt.unknown": "לא ידוע",
   "alerts.argument.reason.ambiguous": "תגובה דו-משמעית מהבורסה",
+  "alerts.argument.reason.matched": "תואם",
   "alerts.argument.reason.unknown": "סיבה לא ידועה",
   "alerts.argument.side.buy": "קנייה",
   "alerts.argument.side.sell": "מכירה",

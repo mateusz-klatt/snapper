@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ और)",
   "alerts.argument.halt.none": "कोई नहीं",
   "alerts.argument.halt.none_confirmed": "कोई पुष्ट नहीं",
   "alerts.argument.halt.pending": "लंबित",
   "alerts.argument.halt.unknown": "अज्ञात",
   "alerts.argument.reason.ambiguous": "एक्सचेंज से अस्पष्ट प्रतिक्रिया",
+  "alerts.argument.reason.matched": "मेल खाता है",
   "alerts.argument.reason.unknown": "अज्ञात कारण",
   "alerts.argument.side.buy": "खरीद",
   "alerts.argument.side.sell": "बिक्री",

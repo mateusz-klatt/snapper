@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ további)",
   "alerts.argument.halt.none": "nincs",
   "alerts.argument.halt.none_confirmed": "nincs megerősített",
   "alerts.argument.halt.pending": "függőben",
   "alerts.argument.halt.unknown": "ismeretlen",
   "alerts.argument.reason.ambiguous": "Nem egyértelmű tőzsdei válasz",
+  "alerts.argument.reason.matched": "egyező",
   "alerts.argument.reason.unknown": "Ismeretlen ok",
   "alerts.argument.side.buy": "VÉTEL",
   "alerts.argument.side.sell": "ELADÁS",

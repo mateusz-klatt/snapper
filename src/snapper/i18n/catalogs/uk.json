@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(ще +%@)",
   "alerts.argument.halt.none": "немає",
   "alerts.argument.halt.none_confirmed": "немає підтверджених",
   "alerts.argument.halt.pending": "очікується",
   "alerts.argument.halt.unknown": "невідомо",
   "alerts.argument.reason.ambiguous": "Неоднозначна відповідь біржі",
+  "alerts.argument.reason.matched": "збігається",
   "alerts.argument.reason.unknown": "Невідома причина",
   "alerts.argument.side.buy": "КУПІВЛЯ",
   "alerts.argument.side.sell": "ПРОДАЖ",

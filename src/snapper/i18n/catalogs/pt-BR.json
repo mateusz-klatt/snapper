@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ mais)",
   "alerts.argument.halt.none": "nenhuma",
   "alerts.argument.halt.none_confirmed": "nenhuma confirmada",
   "alerts.argument.halt.pending": "pendente",
   "alerts.argument.halt.unknown": "desconhecido",
   "alerts.argument.reason.ambiguous": "Resposta ambígua da exchange",
+  "alerts.argument.reason.matched": "correspondente",
   "alerts.argument.reason.unknown": "Motivo desconhecido",
   "alerts.argument.side.buy": "COMPRA",
   "alerts.argument.side.sell": "VENDA",

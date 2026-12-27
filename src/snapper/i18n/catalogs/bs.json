@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ više)",
   "alerts.argument.halt.none": "nema",
   "alerts.argument.halt.none_confirmed": "nijedan potvrđen",
   "alerts.argument.halt.pending": "na čekanju",
   "alerts.argument.halt.unknown": "nepoznato",
   "alerts.argument.reason.ambiguous": "Dvosmislen odgovor berze",
+  "alerts.argument.reason.matched": "usklađeno",
   "alerts.argument.reason.unknown": "Nepoznat razlog",
   "alerts.argument.side.buy": "KUPNJA",
   "alerts.argument.side.sell": "PRODAJA",

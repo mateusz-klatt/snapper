@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(vēl +%@)",
   "alerts.argument.halt.none": "nav",
   "alerts.argument.halt.none_confirmed": "nav apstiprinātu",
   "alerts.argument.halt.pending": "gaida",
   "alerts.argument.halt.unknown": "nezināms",
   "alerts.argument.reason.ambiguous": "Neviennozīmīga biržas atbilde",
+  "alerts.argument.reason.matched": "sakrīt",
   "alerts.argument.reason.unknown": "Nezināms iemesls",
   "alerts.argument.side.buy": "PIRKŠANA",
   "alerts.argument.side.sell": "PĀRDOŠANA",

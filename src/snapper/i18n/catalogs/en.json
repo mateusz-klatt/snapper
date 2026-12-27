@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ more)",
   "alerts.argument.halt.none": "none",
   "alerts.argument.halt.none_confirmed": "none confirmed",
   "alerts.argument.halt.pending": "pending",
   "alerts.argument.halt.unknown": "unknown",
   "alerts.argument.reason.ambiguous": "Ambiguous exchange response",
+  "alerts.argument.reason.matched": "matched",
   "alerts.argument.reason.unknown": "Unknown reason",
   "alerts.argument.side.buy": "BUY",
   "alerts.argument.side.sell": "SELL",

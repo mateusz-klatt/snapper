@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(dar +%@)",
   "alerts.argument.halt.none": "nėra",
   "alerts.argument.halt.none_confirmed": "nėra patvirtintų",
   "alerts.argument.halt.pending": "laukiama",
   "alerts.argument.halt.unknown": "nežinoma",
   "alerts.argument.reason.ambiguous": "Dviprasmiškas biržos atsakas",
+  "alerts.argument.reason.matched": "sutampa",
   "alerts.argument.reason.unknown": "Nežinoma priežastis",
   "alerts.argument.side.buy": "PIRKIMAS",
   "alerts.argument.side.sell": "PARDAVIMAS",

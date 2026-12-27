@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ í viðbót)",
   "alerts.argument.halt.none": "engar",
   "alerts.argument.halt.none_confirmed": "ekkert staðfest",
   "alerts.argument.halt.pending": "í bið",
   "alerts.argument.halt.unknown": "óþekkt",
   "alerts.argument.reason.ambiguous": "Óljóst svar kauphallar",
+  "alerts.argument.reason.matched": "samræmt",
   "alerts.argument.reason.unknown": "Óþekkt ástæða",
   "alerts.argument.side.buy": "KAUP",
   "alerts.argument.side.sell": "SALA",

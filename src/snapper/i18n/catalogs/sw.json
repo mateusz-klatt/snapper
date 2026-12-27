@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ zaidi)",
   "alerts.argument.halt.none": "hakuna",
   "alerts.argument.halt.none_confirmed": "hakuna iliyothibitishwa",
   "alerts.argument.halt.pending": "inasubiri",
   "alerts.argument.halt.unknown": "haijulikani",
   "alerts.argument.reason.ambiguous": "Jibu lisiloeleweka kutoka soko la ubadilishaji",
+  "alerts.argument.reason.matched": "inalingana",
   "alerts.argument.reason.unknown": "Sababu haijulikani",
   "alerts.argument.side.buy": "UNUNUZI",
   "alerts.argument.side.sell": "UUZAJI",

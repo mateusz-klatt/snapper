@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ të tjera)",
   "alerts.argument.halt.none": "asnjë",
   "alerts.argument.halt.none_confirmed": "asnjë i konfirmuar",
   "alerts.argument.halt.pending": "në pritje",
   "alerts.argument.halt.unknown": "e panjohur",
   "alerts.argument.reason.ambiguous": "Përgjigje e paqartë nga bursa",
+  "alerts.argument.reason.matched": "përputhur",
   "alerts.argument.reason.unknown": "Arsye e panjohur",
   "alerts.argument.side.buy": "BLERJE",
   "alerts.argument.side.sell": "SHITJE",

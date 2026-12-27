@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ daha)",
   "alerts.argument.halt.none": "yok",
   "alerts.argument.halt.none_confirmed": "doğrulanan yok",
   "alerts.argument.halt.pending": "beklemede",
   "alerts.argument.halt.unknown": "bilinmiyor",
   "alerts.argument.reason.ambiguous": "Borsadan belirsiz yanıt",
+  "alerts.argument.reason.matched": "eşleşti",
   "alerts.argument.reason.unknown": "Bilinmeyen neden",
   "alerts.argument.side.buy": "ALIŞ",
   "alerts.argument.side.sell": "SATIŞ",

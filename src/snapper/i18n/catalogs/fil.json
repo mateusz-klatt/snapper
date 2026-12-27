@@ -1,9 +1,11 @@
 {
+  "alerts.argument.halt.more_count": "(+%@ pa)",
   "alerts.argument.halt.none": "wala",
   "alerts.argument.halt.none_confirmed": "walang nakumpirma",
   "alerts.argument.halt.pending": "nakabinbin",
   "alerts.argument.halt.unknown": "hindi alam",
   "alerts.argument.reason.ambiguous": "Malabong tugon ng palitan",
+  "alerts.argument.reason.matched": "tugma",
   "alerts.argument.reason.unknown": "Hindi kilalang dahilan",
   "alerts.argument.side.buy": "PAGBILI",
   "alerts.argument.side.sell": "PAGBEBENTA",
