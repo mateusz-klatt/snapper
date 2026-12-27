@@ -19,6 +19,7 @@ import jwt
 import pytest
 import pytest_asyncio
 from freezegun import freeze_time
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy import update
 
@@ -122,6 +123,39 @@ async def test_replay_after_terminal_access_only_exchange_revokes_the_grant(
     assert all(row.revoked_at is not None for row in await _refresh_rows(oauth_case))
     with pytest.raises(MCPOAuthError):
         await oauth_case.harness.service.verify_access_token(narrowed.access_token)
+
+
+@pytest.mark.asyncio
+async def test_a_reused_refresh_token_is_logged_without_any_token(oauth_case: OAuthCase) -> None:
+    """The log tells why a connection ended, so nobody has to guess.
+
+    Given a rotated refresh token.
+    When it is presented again.
+    Then the grant is revoked at once and one warning names the app and the grant, but no token.
+    """
+    service = oauth_case.harness.service
+    tokens = await _tokens(oauth_case)
+    assert tokens.refresh_token is not None
+    rotated = await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    assert rotated.refresh_token is not None
+    async with oauth_case.harness.repository.session() as session:
+        client = (
+            await session.execute(select(OAuthClient).where(OAuthClient.client_id == _CLIENT_ID))
+        ).scalar_one()
+        grant = (await session.execute(select(OAuthGrant))).scalar_one()
+    lines: list[str] = []
+    sink = logger.add(lines.append, format="{level} {message}")
+    try:
+        with pytest.raises(OAuthRefreshReuseDetectedError):
+            await service.exchange_refresh_token(_refresh(tokens.refresh_token))
+    finally:
+        logger.remove(sink)
+
+    warnings = [line for line in lines if "MCP OAuth" in line]
+    assert len(warnings) == 1 and warnings[0].startswith("WARNING")
+    assert client.client_name in warnings[0] and grant.public_id in warnings[0]
+    assert tokens.refresh_token not in warnings[0] and rotated.refresh_token not in warnings[0]
+    assert await _grant_revoked(oauth_case)
 
 
 @pytest.mark.asyncio

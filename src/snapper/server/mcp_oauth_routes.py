@@ -497,6 +497,8 @@ def _protocol_error(code: str, method: str | None) -> OAuthProtocolError:
     """Map a service refusal onto an RFC 6749 token-endpoint error."""
     if code == "unsupported_grant_type":
         return OAuthProtocolError(code)
+    if code == "temporarily_unavailable":
+        return OAuthProtocolError(code, status.HTTP_503_SERVICE_UNAVAILABLE, {"Retry-After": "1"})
     error = _TOKEN_ERRORS.get(code, "invalid_grant")
     if error != "invalid_client":
         return OAuthProtocolError(error)
@@ -622,12 +624,6 @@ async def revoke(
             )
         )
     except MCPOAuthError as error:
-        if str(error) == "temporarily_unavailable":
-            raise OAuthProtocolError(
-                "temporarily_unavailable",
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                {"Retry-After": "1"},
-            ) from error
         raise _protocol_error(str(error), method) from error
     return RevocationResponse()
 

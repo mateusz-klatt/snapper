@@ -1667,6 +1667,11 @@ token or bridge entry directly.)
 - **Refresh replay revokes the grant:** Reusing a consumed refresh token
     immediately revokes the entire `oauth_grants` row and every refresh
     family attached to it (`invalid_grant`), requiring re-consent.
+    The server logs a warning with the app name and the grant ID, never a
+    token. If two transactions conflict in the database, the exchange starts
+    over once. After a second conflict the app gets
+    `503 temporarily_unavailable` with `Retry-After`, and its token stays
+    valid.
 - **Live checks and log redaction:** Every `/api/mcp` call verifies the
     client, grant, owner, operator, delegate, and scopes live without
     caching; OAuth responses set `Cache-Control: no-store`,
