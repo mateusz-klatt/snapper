@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -68,6 +69,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_dispatch import require_wallet_dispatch_guard
 from snapper.data.order_resolution_store import GuardKey
+from snapper.data.order_resolution_store import current_creates
 from snapper.data.plan_settlement_reads import lock_active_execution_plans
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import _is_current_child
@@ -200,7 +202,8 @@ def wallet_command_admission(
         )
 
         async def audit_only(session: AsyncSession) -> None:
-            """Stage the enriched cap-exemption audit row in the command's transaction."""
+            """Re-verify the exemption and stage its audit row in the command's transaction."""
+            await _verify_deferred_exemption(session, enriched.order, enriched)
             audit_cap_exemption(session, enriched)
 
         return audit_only
@@ -556,7 +559,7 @@ async def _require_exposure(
     upper_eur, bound_exempt = await _order_bound(reads, store, request, catalog, covered=covered)
     exempted_caps = [bound_exempt] if bound_exempt is not None else []
     if covered:
-        await _stage_request_exemption_audit(store, request, exempted_caps)
+        await _audit_request_exemptions(store, request, exempted_caps)
         return upper_eur
     upper_eur = max(upper_eur, await _position_mark(reads, terms, catalog))
     pending = [WalletPendingOrder(terms, upper_eur)]
@@ -579,29 +582,47 @@ async def _require_exposure(
             LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED),
         )
         exempted_caps.append(LIVE_WALLET_EXPOSURE_CAP_EXCEEDED)
-    await _stage_request_exemption_audit(store, request, exempted_caps)
+    await _audit_request_exemptions(store, request, exempted_caps)
     return upper_eur
+
+
+async def _verify_deferred_exemption(
+    session: AsyncSession,
+    order: LiveHaltOrder,
+    exemption: PendingCapExemption | None,
+    already_verified: Sequence[str] = (),
+) -> None:
+    """Re-verify a pre-transaction cap exemption inside the fenced write transaction."""
+    if exemption is None or already_verified:
+        return
+    await verify_reduction_exemption(
+        session,
+        order,
+        LiveSubmitRefusalError(exemption.caps[0]),
+    )
+
+
+async def _audit_request_exemptions(
+    store: LiveWalletStore, request: WalletSendRequest, exempted_caps: list[str]
+) -> None:
+    """Re-verify any deferred exemption under the wallet fence, then stage one audit row."""
+    await _verify_deferred_exemption(
+        store.session, _halt_order(store, request), request.cap_exemption, exempted_caps
+    )
+    await _stage_request_exemption_audit(store, request, exempted_caps)
 
 
 async def _lookup_command_attribution(
     session: AsyncSession, wallet_id: str, client_order_id: str
 ) -> tuple[str | None, str | None]:
-    """Read user and plan ids from the wallet's open live Kraken order command."""
-    row = (
-        await session.execute(
-            select(TradeCommand.user_public_id, TradeCommand.plan_public_id).where(
-                where_open_version(TradeCommand),
-                TradeCommand.wallet_public_id == wallet_id,
-                TradeCommand.exchange == ExchangeEnum.KRAKEN.value,
-                TradeCommand.mode == "live",
-                TradeCommand.command_type.in_(ORDER_COMMAND_TYPES),
-                TradeCommand.client_order_id == client_order_id,
-            )
-        )
-    ).first()
-    if row is None:
+    """Read user and plan ids from the wallet's unique live Kraken create command."""
+    matches = await current_creates(
+        session, GuardKey(wallet_id, ExchangeEnum.KRAKEN.value, client_order_id)
+    )
+    if len(matches) != 1:
         return None, None
-    return row[0], row[1]
+    command = matches[0]
+    return command.user_public_id, command.plan_public_id
 
 
 async def _stage_request_exemption_audit(
