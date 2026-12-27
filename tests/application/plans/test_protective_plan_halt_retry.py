@@ -122,7 +122,6 @@ from tests.helpers.kraken_account import margin_position
 from tests.helpers.live_admission import seed_strategy_wallet_exposure
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
-from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_event
@@ -465,9 +464,6 @@ async def fired_exit(
         monkeypatch.setattr(module, "datetime", _ExitClock)
     monkeypatch.setattr(_ExitClock, "elapsed", timedelta())
     monkeypatch.setattr(executor_base, "_LIVE_HALT_RETRY_DELAY_S", 0)
-    monkeypatch.setattr(
-        executor_base, "_LIVE_TRADING_MODE_READ_TIMEOUT_S", HALT_READ_TEST_BOUND_SECONDS
-    )
     monkeypatch.setattr(client, "find_order_by_client_id", AsyncMock(return_value=None))
     wallet = KrakenWalletAdmission(repo, client, credential)
     blocked_plan_type: str | None = getattr(request, "param", None)

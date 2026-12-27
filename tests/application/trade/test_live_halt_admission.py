@@ -51,6 +51,7 @@ from snapper.data.models import Position
 from snapper.data.models import TradeCommand
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeCommandInsertRow
+from snapper.messaging.executors import base as executor_base
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
 from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
@@ -452,12 +453,13 @@ async def test_hung_cap_check_is_refused_at_the_bound_and_named(
 
 
 def _live_check_bounds() -> list[float]:
-    """Return the bounds of the latch, the notional cap, its exemption and the wallet."""
+    """Return the bounds of the latch, the notional cap, its exemption, the wallet and the executor."""
     return [
         live_halt_admission._ADMISSION_TIMEOUT_SECONDS,
         live_notional._ADMISSION_TIMEOUT_SECONDS,
         live_cap_exemption._EXEMPTION_TIMEOUT_SECONDS,
         live_wallet_admission._ADMISSION_TIMEOUT_SECONDS,
+        executor_base._LIVE_TRADING_MODE_READ_TIMEOUT_S,
     ]
 
 
@@ -465,10 +467,10 @@ async def test_other_tests_check_live_orders_under_the_relaxed_bounds() -> None:
     """A test that does not check a bound gets the relaxed ones.
 
     Given: The root conftest's fixture for the checks of a live order.
-    When: An unmarked test reads the four bounds.
+    When: An unmarked test reads the five bounds.
     Then: Each is the relaxed test bound, so a slow machine can't change an answer.
     """
-    assert _live_check_bounds() == [HALT_READ_TEST_BOUND_SECONDS] * 4
+    assert _live_check_bounds() == [HALT_READ_TEST_BOUND_SECONDS] * 5
 
 
 @pytest.mark.halt_read_bound
@@ -476,10 +478,10 @@ async def test_production_keeps_its_bounds_for_live_orders() -> None:
     """The relaxed bounds exist in tests only.
 
     Given: A test that opts out of the relaxed bounds.
-    When: It reads the four bounds.
+    When: It reads the five bounds.
     Then: They are the short ones that a live order is checked with.
     """
-    assert _live_check_bounds() == [2.0, 5.0, 2.0, 5.0]
+    assert _live_check_bounds() == [2.0, 5.0, 2.0, 5.0, 2.0]
 
 
 async def test_missing_latch_row_refuses_every_live_order(halt_repo: SQLAlchemyRepository) -> None:

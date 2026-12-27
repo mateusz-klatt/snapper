@@ -118,6 +118,7 @@ from snapper.infrastructure.security.encryption import SettingsEncryptionService
 from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.infrastructure.symbols.mapper import CapabilityInfo
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
+from snapper.messaging.executors import base as executor_base
 from snapper.server.rate_limiting import limiter
 from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 
@@ -281,7 +282,8 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
     """Give the database checks of a live order a generous bound unless the test checks it.
 
     A slow test machine would otherwise turn a clear answer into a refusal. Production
-    keeps the bounds of the halt latch, the notional cap, its exemption and the wallet.
+    keeps the bounds of the halt latch, the notional cap, its exemption, the wallet and
+    the executor's pre-venue read checks.
     """
     if request.node.get_closest_marker("halt_read_bound") is None:
         for module, name in (
@@ -290,6 +292,7 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
             (live_notional, "_ADMISSION_TIMEOUT_SECONDS"),
             (live_wallet_admission, "_ADMISSION_TIMEOUT_SECONDS"),
             (live_cap_exemption, "_EXEMPTION_TIMEOUT_SECONDS"),
+            (executor_base, "_LIVE_TRADING_MODE_READ_TIMEOUT_S"),
         ):
             monkeypatch.setattr(module, name, HALT_READ_TEST_BOUND_SECONDS)
         for fn in (
