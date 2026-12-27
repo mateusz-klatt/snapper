@@ -83,6 +83,7 @@ from snapper.application.notify.routing import route_alert_to_devices
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.silent_strategy_paging import SilentStrategyPagingScanner
 from snapper.application.notify.stop_ended_paging import STOP_ENDED_KEY_PREFIX
 from snapper.application.notify.stop_ended_paging import StopEndedPagingScanner
 from snapper.application.notify.unmatched_fill_paging import UNMATCHED_FILL_TOPIC
@@ -414,6 +415,9 @@ class NotifySidecar(RegisterableProcess):
         self._stop_ended_paging_scanner = StopEndedPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._silent_strategy_paging_scanner = SilentStrategyPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -452,6 +456,7 @@ class NotifySidecar(RegisterableProcess):
             await self._live_loss_paging_scanner.start()
             await self._futures_keeper_paging_scanner.start()
             await self._stop_ended_paging_scanner.start()
+            await self._silent_strategy_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -537,7 +542,8 @@ class NotifySidecar(RegisterableProcess):
             f"halt={_describe_scanner_state(self._live_halt_paging_scanner)},"
             f"loss={_describe_scanner_state(self._live_loss_paging_scanner)},"
             f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)},"
-            f"stop={_describe_scanner_state(self._stop_ended_paging_scanner)}"
+            f"stop={_describe_scanner_state(self._stop_ended_paging_scanner)},"
+            f"silent={_describe_scanner_state(self._silent_strategy_paging_scanner)}"
         )
         return (
             f"running={self._running} stop={self._stop_event.is_set()} "
@@ -562,6 +568,7 @@ class NotifySidecar(RegisterableProcess):
             self._live_loss_paging_scanner.stop(),
             self._futures_keeper_paging_scanner.stop(),
             self._stop_ended_paging_scanner.stop(),
+            self._silent_strategy_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:
@@ -628,6 +635,7 @@ class NotifySidecar(RegisterableProcess):
             return
         if await self._dispatch_admin_revocation(topic, payload, now):
             return
+        self._silent_strategy_paging_scanner.observe(topic, payload, now)
         matching = self._registry.get_longest_match(topic)
         if not matching:
             return

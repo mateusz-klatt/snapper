@@ -1,0 +1,387 @@
+"""Verify the alarm for a live strategy that went silent with something open.
+
+The pages go through the real notifier into a real database, because its rules
+for storing a page decide whether a reminder can go out at all.
+"""
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
+from uuid import uuid7
+
+import pytest
+from httpx import AsyncClient
+from loguru import logger
+from sqlalchemy import update
+
+from snapper.application.notify import silent_strategy_paging as paging
+from snapper.application.notify.scope_revalidation import ScopeRevalidator
+from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.notify.silent_strategy_paging import SilentStrategyPagingScanner
+from snapper.core.types import HealthStatusEnum
+from snapper.data.models import AlertEvent
+from snapper.data.models import WalletOperatorScopeGrant
+from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.messaging.infrastructure.publisher import SequenceTracker
+from snapper.messaging.schemas.data import HeartbeatData
+from tests.application.notify import test_futures_keeper_paging as keeper
+from tests.data.test_strategy_inventory import _Ledger
+from tests.server.test_strategy_guard import GuardCase
+
+MINUTE = timedelta(minutes=1)
+LIVE_TOPICS = ["signals.kraken.BTC-EUR.live"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Case:
+    """A stored strategy, its ledger, an administrator and the wallet's owner."""
+
+    strategy: GuardCase
+    people: keeper._Case
+    admin: str
+    owner: str
+    start: datetime
+
+    def notifier(self) -> NotifySidecar:
+        """Start from nothing but the database, like a notifier after a restart."""
+        return self.people.notifier().sidecar
+
+    async def buy(self) -> None:
+        """Let the strategy buy a lot that it still holds."""
+        ledger = self.strategy.ledger
+        instrument = await ledger.instrument("BTC-EUR")
+        await ledger.fill(instrument, strategy=ledger.scope.strategy_public_id)
+
+    async def scan(self, notifier: NotifySidecar, minute: float) -> list[AlertEvent]:
+        """Scan at a minute after the start and return every page stored so far."""
+        await notifier._silent_strategy_paging_scanner.run_once(self.start + minute * MINUTE)
+        return await self.people.pages()
+
+    async def beat(self, notifier: NotifySidecar, minute: float, topics: list[str]) -> None:
+        """Send a heartbeat of a strategy named ``btc`` over the notifier's bus."""
+        data = HeartbeatData(
+            public_id=str(uuid7()),
+            timestamp=self.start,
+            session_id="strategy",
+            sequence_id=1,
+            component="strategy.btc",
+            sequence=1,
+            status=HealthStatusEnum.HEALTHY,
+            lag_ms=0,
+            meta={"output_topics": [*topics]},
+        )
+        await notifier._dispatch(
+            "system.heartbeats.strategy.btc",
+            data.model_dump_json().encode(),
+            self.start + minute * MINUTE,
+        )
+
+
+@pytest.fixture
+async def case(tmp_path: Path) -> AsyncIterator[_Case]:
+    """Provide a database with an administrator and an owner of the wallet."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{(tmp_path / 'silent.db').as_posix()}")
+    await repo.create_all()
+    ledger = _Ledger(repo)
+    people = keeper._Case(repo, wallet=ledger.scope.wallet_public_id)
+    try:
+        yield _Case(
+            strategy=GuardCase(repo, ledger, MagicMock(spec=AsyncClient)),
+            people=people,
+            admin=await people.add_user("admin"),
+            owner=await people.add_user("viewer", people.wallet),
+            start=datetime.now(UTC),
+        )
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_silence_with_a_position_pages_until_it_ends(case: _Case) -> None:
+    """The right people learn that nothing watches the position, and again later.
+
+    Given: A live strategy that holds a lot and sends no heartbeat. There is
+        also a viewer without the wallet.
+    When: The notifier scans during half an hour and is restarted in between.
+    Then: The owner and the administrator get a page after five minutes and
+        another one 15 minutes later. The restart repeats none. An owner who
+        loses the wallet doesn't get a late delivery.
+    """
+    await case.strategy.store()
+    await case.buy()
+    await case.people.add_user("viewer")
+    notifier = case.notifier()
+    assert await case.scan(notifier, 0) == []
+    assert await case.scan(notifier, 4.9) == []
+    pages = {page.user_public_id: page for page in await case.scan(notifier, 5)}
+    assert pages.keys() == {case.owner, case.admin}
+    page = pages[case.owner]
+    assert (page.alert_type, page.priority, page.is_safety_critical, page.title) == (
+        "critical_system_error",
+        "high",
+        True,
+        "Live strategy is silent",
+    )
+    assert page.body == (
+        "btc has sent no heartbeat for 5 minutes, so its stop loss may not be watched. "
+        "It holds 0.0004 BTC-EUR. "
+        "Restart the strategy, or close the position and cancel its orders by hand."
+    )
+    assert page.payload == {
+        "live_wallet_public_id": case.people.wallet,
+        "deep_link_path": "/system",
+        "body_suppressed": False,
+    }
+    restarted = case.notifier()
+    for minute in (6, 11, 19.9):
+        assert len(await case.scan(restarted, minute)) == 2
+    assert len(await case.scan(restarted, 20)) == 4
+    assert len(await case.scan(restarted, 21)) == 4
+    async with case.people.repo.session() as session:
+        await session.execute(update(WalletOperatorScopeGrant).values(known_to=case.start))
+        await session.commit()
+    for user, is_skipped in ((case.owner, True), (case.admin, False)):
+        row = await case.people.repo.get_alert_event_by_public_id(pages[user].public_id)
+        assert row is not None
+        checker = ScopeRevalidator(SequenceTracker())
+        assert await checker.should_skip_send(row, case.people.repo, case.start) is is_skipped
+
+
+async def test_only_the_heartbeat_of_the_live_strategy_counts(case: _Case) -> None:
+    """A paper twin with the same name can't hide the silence.
+
+    Given: A live strategy with a working order.
+    When: It sends heartbeats for a while. Then only a paper strategy of the
+        same name, other senders and broken frames are heard.
+    Then: The page comes five minutes after the last heartbeat of its own.
+    """
+    await case.strategy.store()
+    await case.strategy.ledger.instrument("BTC-EUR")
+    await case.strategy.command("accepted")
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.beat(notifier, 4, LIVE_TOPICS)
+    scanner = notifier._silent_strategy_paging_scanner
+    late = case.start + 8 * MINUTE
+    await case.beat(notifier, 8, ["signals.paper.BTC-EUR.btc"])
+    scanner.observe("system.heartbeats.strategy.btc", b"{", late)
+    scanner.observe("system.heartbeats.strategy.plan_executor", _bare_heartbeat(), late)
+    scanner.observe("system.heartbeats.feed.kraken", _bare_heartbeat(), late)
+    assert await case.scan(notifier, 8.9) == []
+    pages = await case.scan(notifier, 9)
+    assert len(pages) == 2
+    assert "It has 1 working order(s). " in pages[0].body
+
+
+def _bare_heartbeat() -> bytes:
+    """Build a heartbeat of a component that isn't a strategy."""
+    data = HeartbeatData(
+        public_id=str(uuid7()),
+        timestamp=datetime.now(UTC),
+        session_id="s",
+        sequence_id=1,
+        component="strategy.plan_executor",
+        sequence=1,
+        status=HealthStatusEnum.HEALTHY,
+        lag_ms=0,
+    )
+    return data.model_dump_json().encode()
+
+
+@pytest.mark.parametrize("exchange", ["kraken", "paper"])
+async def test_silence_without_exposure_is_no_alarm(case: _Case, exchange: str) -> None:
+    """A strategy that has nothing open may be silent, and so may a paper one.
+
+    Given: A live strategy without a position, or a paper one with a lot.
+    When: It is silent for ten minutes.
+    Then: Nobody is paged.
+    """
+    await case.strategy.store(exchange=exchange)
+    if exchange == "paper":
+        await case.buy()
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    assert await case.scan(notifier, 10) == []
+
+
+async def test_a_strategy_switched_off_on_purpose_reminds_once_a_day(case: _Case) -> None:
+    """An accepted risk stays visible without paging all day.
+
+    Given: A disabled live strategy that still holds a lot.
+    When: The notifier scans for more than a day.
+    Then: There is one round of pages per day.
+    """
+    await case.strategy.store(enabled=False)
+    await case.buy()
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    assert len(await case.scan(notifier, 5)) == 2
+    assert len(await case.scan(notifier, 60 * 24 + 4)) == 2
+    assert len(await case.scan(notifier, 60 * 24 + 5)) == 4
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, enabled: bool) -> None:
+    """What can't be checked counts as a problem, but not for an old config.
+
+    Given: A strategy with a running launch that has no recorded parameters.
+    When: Two scans run ten minutes apart.
+    Then: An enabled one is reported, only to the administrator, because the
+        wallet isn't known. A disabled one isn't reported.
+    """
+    await case.strategy.store(enabled=enabled)
+    await case.strategy.launch_record(None)
+    notifier = case.notifier()
+    assert await case.scan(notifier, 0) == []
+    pages = await case.scan(notifier, 10)
+    assert [page.user_public_id for page in pages] == ([case.admin] if enabled else [])
+    if enabled:
+        assert "What it still has open is unknown. " in pages[0].body
+        assert pages[0].payload is not None
+        assert pages[0].payload["reason"] == "exposure_unreadable"
+
+
+async def test_owners_only_see_their_own_wallet(case: _Case) -> None:
+    """A strategy that moves between wallets doesn't tell one owner about the other.
+
+    Given: A running launch on a wallet with a lot, while the stored config
+        already names another wallet that has nothing open.
+    When: The strategy is silent.
+    Then: Only the owner of the wallet with the lot is paged, and the admin.
+    """
+    other = str(uuid7())
+    await case.people.add_user("viewer", other)
+    await case.strategy.store(wallet_public_id=other)
+    await case.strategy.launch(wallet_public_id=case.people.wallet)
+    await case.buy()
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    pages = await case.scan(notifier, 5)
+    assert {page.user_public_id for page in pages} == {case.owner, case.admin}
+    assert {(page.payload or {})["live_wallet_public_id"] for page in pages} == {case.people.wallet}
+
+
+async def test_one_failing_recipient_does_not_stop_the_others(case: _Case) -> None:
+    """Every recipient is served independently.
+
+    Given: Two recipients, of whom the first one's page can't be stored.
+    When: The scanner pages.
+    Then: The second one is still served.
+    """
+    await case.strategy.store()
+    await case.buy()
+    emit = AsyncMock(side_effect=[RuntimeError("no"), None])
+    scanner = SilentStrategyPagingScanner(case.people.repo, emit)
+    await scanner.run_once(case.start)
+    await scanner.run_once(case.start + 5 * MINUTE)
+    assert {call.args[0]["user_public_id"] for call in emit.await_args_list} == {
+        case.admin,
+        case.owner,
+    }
+
+
+async def test_nobody_to_page_is_logged(case: _Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An alarm without a recipient leaves a trace.
+
+    Given: A silent strategy with a lot, and no recipients.
+    When: The scanner pages.
+    Then: A critical line says so.
+    """
+    await case.strategy.store()
+    await case.buy()
+    monkeypatch.setattr(
+        case.people.repo, "list_users_with_permission", AsyncMock(return_value=set())
+    )
+    monkeypatch.setattr(
+        paging, "resolve_portfolio_drift_recipient_operators", AsyncMock(return_value={})
+    )
+    lines: list[str] = []
+    handler = logger.add(lambda line: lines.append(str(line)), level="CRITICAL", format="{message}")
+    try:
+        await case.scan(case.notifier(), 0)
+        notifier = case.notifier()
+        await case.scan(notifier, 0)
+        await case.scan(notifier, 5)
+    finally:
+        logger.remove(handler)
+    assert [line.strip() for line in lines] == [
+        "silent_strategy_paging: nobody to page about 'btc'"
+    ]
+
+
+async def test_loop_survives_a_failed_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed scan is retried, and stopping works at any time.
+
+    Given: A scanner whose first scan fails.
+    When: It is stopped before the start, started, and stopped after two scans.
+    Then: The second scan has run and the loop has ended.
+    """
+    scanner = SilentStrategyPagingScanner(MagicMock(spec=Repository), AsyncMock())
+    await scanner.stop()
+    await scanner.run_once()
+    second = asyncio.Event()
+
+    async def scan() -> None:
+        """Fail once, then report the second scan."""
+        if run.await_count > 1:
+            second.set()
+            return
+        raise RuntimeError("database")
+
+    run = AsyncMock(side_effect=scan)
+    monkeypatch.setattr(scanner, "run_once", run)
+    monkeypatch.setattr(paging, "SILENT_STRATEGY_SCAN_INTERVAL_SECONDS", 0)
+    await scanner.start()
+    async with asyncio.timeout(5):
+        await second.wait()
+    await scanner.stop()
+    assert scanner._loop_task is not None
+    assert scanner._loop_task.done()
+
+
+async def test_a_failed_read_is_no_alarm_for_others(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A short database problem doesn't page about healthy or paper strategies.
+
+    Given: Exposure and launches that can't be read.
+    When: The live strategy still sends heartbeats, or the config is a paper one.
+    Then: Nobody is paged.
+    """
+    monkeypatch.setattr(paging, "read_live_configs", AsyncMock(side_effect=TimeoutError))
+    await case.strategy.store()
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    await case.beat(notifier, 9, LIVE_TOPICS)
+    assert await case.scan(notifier, 10) == []
+    stored = await paging.read_current_process_configs(case.people.repo)
+    parameters = stored["btc"]["parameters"]
+    assert isinstance(parameters, dict)
+    paper = {"btc": {**stored["btc"], "parameters": {**parameters, "exchange": "paper"}}}
+    monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=paper))
+    assert await case.scan(notifier, 30) == []
+
+
+async def test_a_broken_config_does_not_stop_the_scan(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One process that can't be judged leaves the others watched.
+
+    Given: A config without parameters next to a silent strategy with a lot.
+    When: The notifier scans.
+    Then: The strategy with the lot is paged about.
+    """
+    await case.strategy.store()
+    await case.buy()
+    stored = await paging.read_current_process_configs(case.people.repo)
+    configs = {"broken": {"enabled": True}, **stored}
+    monkeypatch.setattr(paging, "read_current_process_configs", AsyncMock(return_value=configs))
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    assert len(await case.scan(notifier, 5)) == 2

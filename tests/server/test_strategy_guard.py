@@ -45,7 +45,7 @@ class GuardCase:
     ledger: _Ledger
     client: AsyncClient
 
-    async def store(self, **changes: object) -> None:
+    async def store(self, *, enabled: bool = True, **changes: object) -> None:
         """Store the strategy, with changed parameters if given."""
         parameters: JsonObject = {
             "name": "btc",
@@ -60,7 +60,7 @@ class GuardCase:
         }
         parameters.update(json.loads(json.dumps(changes)))
         config = {
-            "enabled": True,
+            "enabled": enabled,
             "class": "a.B",
             "method": "start",
             "role": "strategy",
