@@ -1123,8 +1123,9 @@ pairs and receive candles for the converter to price them.
 
 In Kraken Spot `trade_built` mode, a supervised history worker starts alongside
 the live consumers and reconciles recent closed minutes for persisted, subscribed
-instruments: the last 719 minutes for priority symbols and the last 120 minutes
-for every other symbol. A publisher running as its own process receives no
+instruments. A regular pass covers the last 719 minutes of a priority symbol and
+the last 120 minutes of any other symbol. A sweep of the whole roster covers the
+last 719 minutes of every symbol. A publisher running as its own process receives no
 injected persistence policy; its live writes then persist every row, and the
 worker covers the whole subscribed roster to match. Each pass visits at most
 three symbols, with a five-second attempt bound and a twenty-second pass bound.
@@ -1149,7 +1150,7 @@ actually begins work. Regular passes are spaced sixty seconds apart; reconnect
 notifications coalesce and retain at least five seconds of spacing. These are
 finite source policy bounds, not additional database settings.
 
-The 719-minute priority lookback (`CatchupPolicy.priority_history_minutes`) is
+The 719-minute lookback (`CatchupPolicy.priority_history_minutes`) is
 the longest window that one native REST response returns. Minutes missed by a
 failed request or a restart can be recovered while they remain within that
 window, without a retry cursor or a backlog table. Older gaps stay outside
@@ -1167,11 +1168,15 @@ The fair slot of each regular pass cannot cover a large wildcard roster: 1,500
 nonpriority instruments need at least 1,500 passes, far beyond the 120-minute
 history window. The worker therefore starts with a sweep, and runs another after
 every reconnect notification. A sweep visits every persisted, subscribed
-symbol once, in name order, pausing three seconds
-(`CatchupPolicy.sweep_spacing_seconds`) after each attempt. Each symbol uses
-its own window ending at the latest closed minute. With 1,853 spot symbols a
-sweep takes about 95 minutes. It attempts to recover missing minutes across the
-whole roster while those minutes remain within each symbol's window. A sweep runs a
+symbol, strategy symbols first and the others in name order, pausing three seconds
+(`CatchupPolicy.sweep_spacing_seconds`) after each attempt. A symbol whose attempt
+times out, is deferred or fails for another passing reason gets one more visit
+after the roster; a refused one does not. Each symbol uses its own window of 719
+minutes ending at the latest closed minute. The window has to be this long
+because a sweep can take longer than 120 minutes: after a restart on 2026-12-27
+it needed 65 minutes for 45% of about 1,400 Spot pairs. The minutes lost in a
+restart or a reconnect stay within the window of the last symbol, even when their
+sweep has to wait for one that is still running. A sweep runs a
 regular pass before its first request and again whenever the sixty-second pass
 interval has elapsed, so the priority symbols, and a retry of a failed priority
 attempt, do not wait for the sweep to finish. All requests stay serial. Each

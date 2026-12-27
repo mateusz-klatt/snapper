@@ -1542,8 +1542,10 @@ order, then the remaining repairs in queue order. Kraken's native OHLC catchup
 supplies the missing minutes and uses the same running-strategy cache alongside
 the five configured priority symbols. Exact strategy subscriptions go ahead
 of up to five additional prefix matches, with room for fair work. Catchup
-requests stay serial and paced. During a sweep, newly known strategy symbols
-move ahead of the remaining roster. A reconnect queues a paced replay whose
+requests stay serial and paced. Every request of a sweep covers the longest
+window of one native response, 719 minutes, so the minutes lost in a restart are
+still requested for the last symbol of a sweep that takes hours. During a sweep,
+newly known strategy symbols move ahead of the remaining roster. A reconnect queues a paced replay whose
 requests cover the interrupted minute once it closes. Each pending replay
 can trigger one background cache refresh before the usual one-minute
 deadline. The sweep keeps moving while the minute is open, the refresh is in
@@ -1567,7 +1569,8 @@ usual backoff paces a stream that stays dark, and a stream waiting for its
 re-subscribe is not re-sent. In native candle mode the strategy roster is not
 refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after
-the first attempts. A regular pass gives deferred or timed-out strategy
+the first attempts, and such a roster request gets one more visit after the
+whole roster. A regular pass gives deferred or timed-out strategy
 requests one paced retry after the other selected symbols, within the same
 pass deadline. Reconnects during a replay coalesce, and the sweep advances
 the roster before another replay. One follow-up full sweep revisits symbols
