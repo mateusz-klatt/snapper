@@ -609,6 +609,67 @@ def _extract_order_status_entry(
     )
 
 
+def _cancel_reply_has_valid_envelope(
+    result: dict[str, Any],
+    cancel_status: dict[str, Any],
+    order_id: str,
+    symbol: str | None,
+) -> bool:
+    """Report whether a cancel reply envelope and ``cancelStatus`` match ``order_id``."""
+    if "result" in result and result["result"] != "success":
+        return False
+    return not _entry_identity_contradicts(
+        cancel_status,
+        expected_order_id=order_id,
+        expected_symbol=symbol,
+    )
+
+
+def _extract_cancel_inline_order(
+    result: dict[str, Any],
+    cancel_status: dict[str, Any],
+    order_id: str,
+    symbol: str | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """Validate cancel envelope and optional inline ``orderEvents`` identity.
+
+    Args:
+        result: Top-level decoded cancel reply dictionary.
+        cancel_status: Inner ``cancelStatus`` dictionary.
+        order_id: Requested Kraken Futures exchange order ID.
+        symbol: Optional expected native symbol.
+
+    Returns:
+        Tuple ``(order_data, reply_invalid)`` where ``order_data`` is a
+        validated inline order dictionary ready for conversion, ``(None, False)``
+        means no inline order payload was supplied and outer identity did not
+        contradict ``order_id``, and ``(None, True)`` means the cancel reply
+        carried a non-success result, malformed ``orderEvents``, or
+        contradictory/missing order identity.
+    """
+    if not _cancel_reply_has_valid_envelope(result, cancel_status, order_id, symbol):
+        return None, True
+    events = cancel_status.get("orderEvents")
+    if events is None or events == []:
+        return None, False
+    if not isinstance(events, list) or len(events) != 1 or not isinstance(events[0], dict):
+        return None, True
+    event = events[0]
+    if _entry_identity_contradicts(event, expected_order_id=order_id, expected_symbol=symbol):
+        return None, True
+    raw_order = event.get("order")
+    if raw_order is None or raw_order == {}:
+        return None, False
+    if not isinstance(raw_order, dict):
+        return None, True
+    if (
+        _entry_identity_contradicts(raw_order, expected_order_id=order_id, expected_symbol=symbol)
+        or _first_str_field(raw_order, ("orderId", "order_id")) != order_id
+    ):
+        return None, True
+    return raw_order, False
+
+
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
     """Report whether a list of fills starts before an order was made.
 
@@ -2288,6 +2349,26 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             return await self.get_order(order_id, symbol, expected_amount=expected_amount)
         return await self.get_order(order_id, symbol)
 
+    async def _read_back_invalid_cancel_reply(
+        self,
+        order_id: str,
+        symbol: str | None,
+        expected_amount: float | None,
+    ) -> ExchangeOrderSnapshot:
+        """Read back an order after a mismatched or malformed cancel reply."""
+        logger.warning(
+            "cancel_order: cancel reply for {} carried invalid or mismatched order identity; "
+            "reading back venue status",
+            order_id,
+        )
+        try:
+            return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
+        except Exception as exc:
+            raise AmbiguousOrderCancelError(
+                f"Cancellation reply for {order_id} had invalid or mismatched order identity "
+                f"and read-back failed"
+            ) from exc
+
     async def cancel_order(
         self,
         order_id: str,
@@ -2319,9 +2400,14 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(trade_client),
             sync_call=lambda: trade_client.cancel_order(order_id=order_id),
         )
-        cancel_status = result.get("cancelStatus", {})
+        cancel_status = result.get("cancelStatus") if isinstance(result, dict) else None
         status_str = cancel_status.get("status") if isinstance(cancel_status, dict) else None
-        if not isinstance(status_str, str) or not status_str.strip():
+        if (
+            not isinstance(result, dict)
+            or not isinstance(cancel_status, dict)
+            or not isinstance(status_str, str)
+            or not status_str.strip()
+        ):
             try:
                 return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
             except Exception:
@@ -2331,10 +2417,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                     order_id,
                 )
                 raise
-        events = cancel_status.get("orderEvents", [])
-        order_data: dict[str, Any] = {}
-        if events:
-            order_data = events[0].get("order", {})
+        order_data, reply_invalid = _extract_cancel_inline_order(
+            result, cancel_status, order_id, symbol
+        )
+        if reply_invalid:
+            return await self._read_back_invalid_cancel_reply(order_id, symbol, expected_amount)
         if order_data:
             return self._convert_sdk_order(
                 {**order_data, "status": status_str},
