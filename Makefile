@@ -190,6 +190,11 @@ GIT_DIRTY = $(if $(shell git status --porcelain -- . ":!data"),-dirty)
 IMAGE_REVISION = $(shell git rev-parse HEAD)$(GIT_DIRTY)
 IMAGE_COMMIT_TAG = $(shell git rev-parse --short=9 HEAD)$(GIT_DIRTY)
 IMAGE_BUILD_ARGS = --label org.opencontainers.image.revision=$(IMAGE_REVISION) -t $(IMAGE_NAME):$(IMAGE_TAG) -t $(IMAGE_NAME):$(IMAGE_COMMIT_TAG)
+
+# Both tags must name one image before a push. A later build of another commit
+# moves IMAGE_TAG, and going back to this commit would then publish two images as one.
+IMAGE_ID = $(shell docker image inspect --format "{{.Id}}" $(IMAGE_NAME):$(1))
+IMAGE_TAGS_AGREE = $(and $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(filter $(call IMAGE_ID,$(IMAGE_COMMIT_TAG)),$(call IMAGE_ID,$(IMAGE_TAG))))
 PYRUN := $(VENV_PY) -m
 
 PYTEST_TIMEOUT := --timeout=60
@@ -775,6 +780,7 @@ docker-migrate-prod:
 	$(DOCKER_RUN) db-seed --profile prod
 
 docker-push:
+	$(if $(IMAGE_TAGS_AGREE),,$(error $(IMAGE_NAME):$(IMAGE_COMMIT_TAG) and $(IMAGE_NAME):$(IMAGE_TAG) are not the same local image. Build this commit first))
 	docker push $(IMAGE_NAME):$(IMAGE_COMMIT_TAG)
 	docker push $(IMAGE_NAME):$(IMAGE_TAG)
 

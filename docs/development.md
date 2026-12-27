@@ -802,8 +802,9 @@ docker image inspect klattm/snapper:latest \
     --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}'
 ```
 
-`make docker-push` pushes the commit tag first and stops if that tag doesn't exist, so `latest` in the registry
-always has a named version beside it. Push from the same commit that you built.
+`make docker-push` first checks that the tag of the checked-out commit and `latest` are the same local image, and
+pushes nothing if they differ or one is missing. It then pushes the commit tag before `latest`, so `latest` in the
+registry always has a named version beside it. Push from the same commit that you built.
 
 The build ends with `docker image prune -f`, which deletes every image without a tag. An image pulled by digest has no
 tag, so give it one right after the pull:
