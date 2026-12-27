@@ -797,8 +797,10 @@ async def collect_ledger_window(
     ``KRAKEN_LEDGER_PLACEHOLDER_COUNT`` on any page also fails closed as
     ``ledger_cursor_gap`` (even when carrying an earlier exact count, closing
     mixed-generation duplicate swaps), and a budget-stopped pass that saw only
-    placeholder counts resets its resume offset to zero so a late
-    older-timestamp posting cannot hide behind a cross-pass duplicate. With the
+    placeholder counts (even if another page in that pass returned an exact
+    count) resets its resume offset, received count, and cursor candidate to
+    zero/None so a late older-timestamp posting or tied-timestamp swap cannot
+    hide behind a cross-pass duplicate. With the
     Margin observer's ``KRAKEN_LEDGER_PASS_BUDGET_POINTS`` (6) minus
     ``KRAKEN_TRADE_BALANCE_CALL_COST`` (1), two Ledgers calls fit per pass, so
     stable placeholder windows up to 99 entries drain in one pass while windows
@@ -831,17 +833,20 @@ async def collect_ledger_window(
     if request.offset > 0 and state.reported is None:
         return _outcome(state, request, forced="ledger_cursor_gap")
     resumed = request.offset > 0
+    saw_placeholder = False
     while state.points + request.call_cost <= request.budget_points:
         page = await _fetch_page(request, fetch_page, state)
         if page is None:
-            return _outcome(state, request)
+            return _outcome(state, request, single_pass_only=saw_placeholder)
         if not _record_page_count(state, page, request.page_size, resumed=resumed):
             return _outcome(state, request, forced="ledger_cursor_gap")
+        if page.count == KRAKEN_LEDGER_PLACEHOLDER_COUNT:
+            saw_placeholder = True
         _absorb_page(state.absorb, page, request)
         if len(page.entries) < request.page_size:
-            return _outcome(state, request)
+            return _outcome(state, request, single_pass_only=saw_placeholder)
     state.exhausted = True
-    return _outcome(state, request)
+    return _outcome(state, request, single_pass_only=saw_placeholder)
 
 
 def entry_in_window(entry: KrakenLedgerEntry, start: int, end: int) -> bool:
@@ -1057,6 +1062,7 @@ def _outcome(
     request: LedgerCollectRequest,
     *,
     forced: LedgerPassStatus | None = None,
+    single_pass_only: bool = False,
 ) -> LedgerWindowOutcome:
     """Project walk state into paging progress and a possible success cursor."""
     received = _received_count(state, request)
@@ -1067,7 +1073,10 @@ def _outcome(
     expected_count = state.reported
     cursor_second: int | None = None
     cursor_ids: tuple[str, ...] = ()
-    if status == "ledger_cursor_gap" or (status == "ledger_backlog" and state.reported is None):
+    reset_progress = status == "ledger_cursor_gap" or (
+        status == "ledger_backlog" and (state.reported is None or single_pass_only)
+    )
+    if reset_progress:
         next_ofs = 0
         expected_count = None
         received = 0

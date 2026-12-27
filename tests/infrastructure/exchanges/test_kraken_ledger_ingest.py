@@ -1077,6 +1077,47 @@ async def test_collect_margin_observer_budget_drains_99_and_backlogs_100() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "counts",
+    [
+        (101, KRAKEN_LEDGER_PLACEHOLDER_COUNT),
+        (KRAKEN_LEDGER_PLACEHOLDER_COUNT, 101),
+    ],
+)
+async def test_collect_mixed_fresh_full_pages_reset_backlog_progress(
+    counts: tuple[int, int],
+) -> None:
+    """Reset resume progress on backlog when a fresh pass mixes exact and placeholder counts.
+
+    Given a fresh five-point observer pass fetching two full 50-row pages whose
+        counts mix exact 101 and placeholder 250000 in either order,
+    When the pass budget stops before the terminal page,
+    Then the status is ledger_backlog with expected_count None and offset,
+        received_count, and window cursor reset to zero/None so no scalar resume
+        can miss a tied-timestamp swap on the next pass.
+    """
+    remaining_budget = KRAKEN_LEDGER_PASS_BUDGET_POINTS - KRAKEN_TRADE_BALANCE_CALL_COST
+    entries = tuple(_entry(f"M{index:03d}", _END) for index in range(100))
+    outcome = await collect_ledger_window(
+        _request(budget=remaining_budget, page_size=KRAKEN_LEDGER_PAGE_SIZE),
+        _pages(
+            KrakenLedgerPage(entries=entries[:KRAKEN_LEDGER_PAGE_SIZE], count=counts[0]),
+            KrakenLedgerPage(entries=entries[KRAKEN_LEDGER_PAGE_SIZE:], count=counts[1]),
+        ),
+    )
+    assert outcome.status == "ledger_backlog"
+    assert outcome.calls == 2
+    assert outcome.reported_count == 101
+    assert outcome.expected_count is None
+    assert outcome.next_ofs == 0
+    assert outcome.received_count == 0
+    assert outcome.window_cursor_second is None
+    assert outcome.window_cursor_ids == ()
+    assert outcome.cursor_second is None
+    assert len(outcome.entries) == 100
+
+
+@pytest.mark.asyncio
 async def test_collect_placeholder_single_pass_catches_late_insert_duplicate() -> None:
     """Detect a late older-timestamp insert within a single placeholder walk.
 
