@@ -99,10 +99,12 @@ class StrategyExposure:
         holdings: Quantity per instrument, as exact text. The wallet is named
             too when more than one is involved.
         orders: Client order IDs that have not ended.
+        wallets: Resolved IDs of the wallets that were read.
     """
 
     holdings: dict[str, str] = field(default_factory=dict)
     orders: list[str] = field(default_factory=list)
+    wallets: list[str] = field(default_factory=list)
 
     @property
     def problem(self) -> str | None:
@@ -180,8 +182,16 @@ def _is_live(name: str, config: JsonObject) -> bool:
     )
 
 
-def _is_scoped_live(name: str, config: JsonObject) -> bool:
-    """Tell a live strategy with a wallet from paper, core and unscoped configs."""
+def is_scoped_live(name: str, config: JsonObject) -> bool:
+    """Tell a live strategy with a wallet from paper, core and unscoped configs.
+
+    Args:
+        name: Process name.
+        config: Process config.
+
+    Returns:
+        Whether the config trades a wallet with real money.
+    """
     parameters = config.get("parameters")
     return (
         _is_live(name, config)
@@ -190,10 +200,18 @@ def _is_scoped_live(name: str, config: JsonObject) -> bool:
     )
 
 
-async def _live_configs(
+async def read_live_configs(
     repository: SQLAlchemyRepository, name: str, config: JsonObject
 ) -> list[JsonObject]:
     """Collect the live configs in force: the stored one and that of each running launch.
+
+    Args:
+        repository: Repository holding the process runs.
+        name: Process name.
+        config: Stored process config.
+
+    Returns:
+        Every live config among them, empty when the process isn't live.
 
     Raises:
         StrategyScopeError: A running launch doesn't say what it was started
@@ -216,13 +234,21 @@ async def _live_configs(
         if _is_live(name, launched) and not parameters.get("wallet_public_id"):
             raise StrategyScopeError("a running live launch names no wallet")
         configs.append(launched)
-    return [candidate for candidate in configs if _is_scoped_live(name, candidate)]
+    return [candidate for candidate in configs if is_scoped_live(name, candidate)]
 
 
-async def _read_exposure(
+async def read_exposure(
     repository: SQLAlchemyRepository, name: str, configs: list[JsonObject]
 ) -> StrategyExposure:
     """Read everything the live strategy still has open.
+
+    Args:
+        repository: Repository holding configs, orders and fills.
+        name: Process name.
+        configs: Live configs whose wallets and markets count.
+
+    Returns:
+        What is open.
 
     Raises:
         StrategyScopeError: The wallet or market of the strategy can't be resolved.
@@ -240,7 +266,9 @@ async def _read_exposure(
             orders.update(await _working_orders(session, scope))
     now = datetime.now(UTC)
     exposure = StrategyExposure(
-        holdings=await _short_positions(repository, scopes, now), orders=sorted(orders)
+        holdings=await _short_positions(repository, scopes, now),
+        orders=sorted(orders),
+        wallets=sorted({scope.wallet_public_id for scope in scopes}),
     )
     async with repository.session() as session:
         for scope in ordered:
@@ -303,10 +331,10 @@ async def guard_live_strategy(repository: SQLAlchemyRepository, action: Operator
             config = (await read_current_process_configs(repository)).get(action.name)
             if config is None:
                 return
-            configs = await _live_configs(repository, action.name, config)
+            configs = await read_live_configs(repository, action.name, config)
             if not configs:
                 return
-            exposure = await _read_exposure(repository, action.name, configs)
+            exposure = await read_exposure(repository, action.name, configs)
     except Exception as exc:
         logger.warning("Live strategy guard can't read '{}': {!r}", action.name, exc)
         refusal = StrategyGuardError(
