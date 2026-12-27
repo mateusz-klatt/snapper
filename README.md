@@ -320,8 +320,8 @@ the reconciliation loop to rerun.
 
 The [wallet-wide live halt](docs/operations.md#wallet-wide-live-halt) gives
 the owner one stop for every live wallet and venue. The stop commits first, then
-cancels working orders, including resting stop-loss and take-profit orders. It
-never closes a position. While latched, the live order gates admit only proven
+cancels working orders. It keeps only those proven to reduce a position, such as
+a stop-loss that the wallet covers. It never closes a position. While latched, the live order gates admit only proven
 reductions, subject to the live mode interlock and existing caps.
 
 Kraken spot exposure increases also require a [sealed loss anchor](docs/operations.md#automatic-live-loss-halt)
