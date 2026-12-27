@@ -492,7 +492,8 @@ class NotifySidecar(RegisterableProcess):
             topic, payload = await self._subscriber.recv_multipart()
             if self._stop_event.is_set():
                 return
-            await self._dispatch(topic, payload, self._clock())
+            with self._silent_strategy_paging_scanner.handling(self._clock) as received_at:
+                await self._dispatch(topic, payload, received_at)
 
     async def _join_cleanup(
         self, cleanup_task: asyncio.Task[BaseException | None]

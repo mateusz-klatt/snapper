@@ -384,7 +384,8 @@ owners of its wallet and every user with `reset:live_halt` get a safety-critical
 `critical_system_error` alert. The alert repeats every 15 minutes, or once a day
 for a strategy that is disabled. If Snapper can't read what an enabled silent
 strategy has open, only users with `reset:live_halt` are told. After a restart
-of the sidecar the five minutes start again. A position that was closed by hand
+of the sidecar the five minutes start again. Time that the sidecar spends on another
+message doesn't count as silence. A position that was closed by hand
 at the exchange can keep the alert going until its fill is booked. The identity
 is `live_wallet_silent.<process>.<wallet>.<n>`.
 

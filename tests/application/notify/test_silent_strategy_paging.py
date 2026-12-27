@@ -385,3 +385,72 @@ async def test_a_broken_config_does_not_stop_the_scan(
     notifier = case.notifier()
     await case.scan(notifier, 0)
     assert len(await case.scan(notifier, 5)) == 2
+
+
+async def test_a_busy_notifier_does_not_blame_a_healthy_strategy(
+    case: _Case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Heartbeats that wait behind a slow frame aren't silence.
+
+    Given: A live strategy with a lot. Its heartbeats queue up behind a frame
+        that the real receive loop handles for ten minutes.
+    When: The notifier scans during that frame, right after it, and once the
+        strategy has stayed silent for five minutes of listening.
+    Then: Only the real silence pages.
+    """
+    await case.strategy.store()
+    await case.buy()
+    notifier = case.notifier()
+    clock = case.start
+    monkeypatch.setattr(notifier, "_clock", lambda: clock)
+    await case.scan(notifier, 0)
+    entered, release, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow(topic: str, payload: bytes, now: datetime) -> None:
+        """Wait inside the handling of the first frame."""
+        entered.set()
+        await release.wait()
+
+    async def receive() -> tuple[str, bytes]:
+        """Hand out one frame, then report that the loop listens again."""
+        if entered.is_set():
+            drained.set()
+            await asyncio.Event().wait()
+        return "admin.user_deactivated", b"{}"
+
+    monkeypatch.setattr(notifier, "_dispatch", slow)
+    monkeypatch.setattr(notifier._subscriber, "recv_multipart", receive)
+    loop = asyncio.create_task(notifier._receive_loop())
+    try:
+        async with asyncio.timeout(5):
+            await entered.wait()
+            assert await case.scan(notifier, 10) == []
+            clock = case.start + 10 * MINUTE
+            release.set()
+            await drained.wait()
+        assert await case.scan(notifier, 10) == []
+        assert await case.scan(notifier, 14.9) == []
+        assert len(await case.scan(notifier, 15)) == 2
+    finally:
+        loop.cancel()
+        await asyncio.wait([loop])
+
+
+async def test_a_heartbeat_read_late_still_counts(case: _Case) -> None:
+    """A heartbeat that waited in the queue ends the silence when it is read.
+
+    Given: A live strategy with a lot, and a notifier that was busy for ten
+        minutes after four minutes of listening.
+    When: It reads a heartbeat of the strategy afterwards.
+    Then: The page comes five minutes after that heartbeat.
+    """
+    await case.strategy.store()
+    await case.buy()
+    notifier = case.notifier()
+    await case.scan(notifier, 0)
+    times = iter((case.start + 4 * MINUTE, case.start + 14 * MINUTE))
+    with notifier._silent_strategy_paging_scanner.handling(lambda: next(times)):
+        assert await case.scan(notifier, 13) == []
+    await case.beat(notifier, 14, LIVE_TOPICS)
+    assert await case.scan(notifier, 18.9) == []
+    assert len(await case.scan(notifier, 19)) == 2

@@ -11,9 +11,16 @@ silence it pages, then every 15 minutes, or once a day for a strategy that an
 operator has disabled. The stored pages are the only memory of what was sent,
 so a restart of the notifier doesn't repeat one. It does give every strategy
 another five minutes.
+
+The notifier handles one frame at a time, and heartbeats wait in the queue
+meanwhile. Only the time in which it was ready to receive counts as silence, so
+a slow database or push service can't make a healthy strategy look silent.
 """
 
 import asyncio
+from collections.abc import Callable
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -171,6 +178,30 @@ class SilentStrategyPagingScanner:
         self._loop_task: asyncio.Task[None] | None = None
         self._listening_since: datetime | None = None
         self._last_heard: dict[StrategyIdentity, datetime] = {}
+        self._busy_since: datetime | None = None
+        self._busy_time = timedelta()
+
+    @contextmanager
+    def handling(self, clock: Callable[[], datetime]) -> Iterator[datetime]:
+        """Keep the time in which the notifier handles a frame out of every silence.
+
+        Args:
+            clock: Source of the current time.
+
+        Yields:
+            Time of receipt.
+        """
+        received_at = clock()
+        self._busy_since = received_at
+        try:
+            yield received_at
+        finally:
+            self._busy_time += clock() - received_at
+            self._busy_since = None
+
+    def _listening_time(self, now: datetime) -> datetime:
+        """Convert a time to a clock that stands still while a frame is handled."""
+        return (self._busy_since or now) - self._busy_time
 
     def observe(self, topic: str, payload: bytes, now: datetime) -> None:
         """Remember when a strategy was heard, whatever its heartbeat reports.
@@ -189,7 +220,8 @@ class SilentStrategyPagingScanner:
             return
         if isinstance(topics, list):
             name = topic.removeprefix(_STRATEGY_TOPIC_PREFIX)
-            self._last_heard[name, frozenset(str(item) for item in topics)] = now
+            identity = name, frozenset(str(item) for item in topics)
+            self._last_heard[identity] = self._listening_time(now)
 
     async def start(self) -> None:
         """Start the scan loop."""
@@ -220,7 +252,7 @@ class SilentStrategyPagingScanner:
         """
         reference = now if now is not None else datetime.now(UTC)
         if self._listening_since is None:
-            self._listening_since = reference
+            self._listening_since = self._listening_time(reference)
         if not isinstance(self._repo, SQLAlchemyRepository):
             return
         async with asyncio.timeout(READ_TIMEOUT_SECONDS):
@@ -264,11 +296,12 @@ class SilentStrategyPagingScanner:
             await self._page(finding, now)
 
     def _silence(self, live: list[JsonObject], now: datetime) -> timedelta:
-        """Measure the time since any launch of the strategy was heard."""
-        latest = self._listening_since or now
+        """Measure how long the notifier has listened without hearing any launch."""
+        listened = self._listening_time(now)
+        latest = self._listening_since or listened
         for config in live:
             latest = max(latest, self._last_heard.get(_configured_identity(config), latest))
-        return now - latest
+        return listened - latest
 
     async def _page(self, finding: _Finding, now: datetime) -> None:
         """Page the owners of the wallet and everyone who may reset the live halt."""
