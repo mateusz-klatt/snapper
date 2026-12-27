@@ -45,6 +45,8 @@ from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from enum import Enum
+from functools import partial
 from itertools import count
 from typing import Final
 from uuid import NAMESPACE_URL
@@ -55,6 +57,7 @@ from uuid import uuid7
 from loguru import logger
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import IntegrityError
 
 from snapper.application.notify.apns_client import ApnsClientPool
 from snapper.application.notify.apns_client import ApnsDeliveryOptions
@@ -81,6 +84,7 @@ from snapper.application.notify.retry_schedule import RetryScheduleUpdate
 from snapper.application.notify.retry_schedule import persist_retry_schedule
 from snapper.application.notify.routing import allows_device_alert
 from snapper.application.notify.routing import route_alert_to_devices
+from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.base import RuleRegistry
 from snapper.application.notify.rules.registry_factory import load_default_registry
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
@@ -121,8 +125,25 @@ _DEFAULT_DELIVERY_TTL = timedelta(hours=6)
 _MAX_OUTAGE_EXPEDITE_IDS = 256
 _APNS_SEND_TIMEOUT_S = 30.0
 _MAX_ERROR_REASON_LEN = 200
+_DISPATCH_OUTAGE_RETRY_DELAYS_S: Final[tuple[float, ...]] = (
+    0.5,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    15.0,
+    15.0,
+    15.0,
+)
 _THROTTLED_RETRY_DEFAULT_S = 60.0
 _ZMQ_STREAM = "sidecar.notify"
+
+
+class _PersistStatus(Enum):
+    """Non-insert outcomes distinguishing durable commit from exhausted retries."""
+
+    ALREADY_COMMITTED = "already_committed"
+    EXHAUSTED = "exhausted"
 
 
 @dataclass(frozen=True, slots=True)
@@ -636,7 +657,7 @@ class NotifySidecar(RegisterableProcess):
             return
         for rule in matching:
             try:
-                alert_rows = await rule.evaluate(topic, payload, self._repo, now)
+                alert_rows = await self._evaluate_rule_with_outage_retry(rule, topic, payload, now)
             except Exception as exc:
                 logger.warning(
                     "sidecar: rule {rule} raised on topic={topic}: {err}",
@@ -645,8 +666,14 @@ class NotifySidecar(RegisterableProcess):
                     err=exc,
                 )
                 continue
+            if alert_rows is None:
+                continue
             for alert_row in alert_rows:
-                await self._persist_and_fanout_row(alert_row, now)
+                await self._persist_and_fanout_row(
+                    alert_row,
+                    now,
+                    on_exhausted=partial(rule.on_alert_persist_exhausted, alert_row, now),
+                )
 
     async def _dispatch_wallet_safety(self, payload: bytes, now: datetime) -> None:
         """Route internal bus safety notices through normal persistence and fanout."""
@@ -717,10 +744,28 @@ class NotifySidecar(RegisterableProcess):
             logger.warning("sidecar: {topic} handler raised: {err}", topic=topic, err=exc)
         return True
 
+    async def _insert_for_fanout(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+        on_exhausted: Callable[[], None] | None,
+    ) -> tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]] | None:
+        """Persist an alert row and notify ``on_exhausted`` only on unconfirmed exhaustion."""
+        queued = await self._insert_alert_event_with_outage_retry(alert_row, now)
+        if queued is _PersistStatus.EXHAUSTED:
+            if on_exhausted is not None:
+                on_exhausted()
+            return None
+        if queued is _PersistStatus.ALREADY_COMMITTED:
+            return None
+        return queued
+
     async def _persist_and_fanout_row(
         self,
         alert_row: AlertEventInsertRow,
         now: datetime,
+        *,
+        on_exhausted: Callable[[], None] | None = None,
     ) -> None:
         """Insert the alert row + fan out via policy routing.
 
@@ -729,15 +774,33 @@ class NotifySidecar(RegisterableProcess):
         returns no eligible devices, no delivery row is inserted and nothing
         is left ``queued``.
 
+        If post-commit read-back hits a database outage, queued pushes remain
+        recoverable via the retry loop while the live WebSocket frame is
+        skipped; if language lookup hits an outage after read-back, the live
+        frame has already been emitted and queued pushes still recover via the
+        retry loop.
+
         Args:
             alert_row: Row minted by an ``AlertRule.evaluate`` call.
             now: Entry-boundary timestamp (threaded from ``_dispatch``).
+            on_exhausted: Optional callback fired only when persistence
+                exhausts outage retries without confirming a durable commit.
         """
-        queued = await self._insert_alert_event(alert_row, now)
+        queued = await self._insert_for_fanout(alert_row, now, on_exhausted)
         if queued is None:
             return
         event_public_id, recipients, android = queued
-        event = await self._repo.get_alert_event_by_public_id(event_public_id)
+        try:
+            with database_outage_boundary():
+                event = await self._repo.get_alert_event_by_public_id(event_public_id)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; read-back deferred during database outage:"
+                " {err}",
+                pid=event_public_id,
+                err=exc,
+            )
+            return
         if event is None:
             logger.warning(
                 "sidecar: freshly inserted alert_event {pid} missing on read-back —"
@@ -748,7 +811,7 @@ class NotifySidecar(RegisterableProcess):
         await self._publish_alert_event_frame(event, now)
         if self._android is not None:
             for delivery in android:
-                await self._android.attempt_queued(delivery["public_id"], now)
+                await self._try_android_attempt_queued(event_public_id, delivery["public_id"], now)
         if not recipients:
             logger.info(
                 "sidecar: routing cascade suppressed all devices for alert_event {pid}"
@@ -759,7 +822,17 @@ class NotifySidecar(RegisterableProcess):
             )
             return
         recipient_user_pid = event["user_public_id"]
-        languages = await self._repo.get_default_languages_for_users([recipient_user_pid])
+        try:
+            with database_outage_boundary():
+                languages = await self._repo.get_default_languages_for_users([recipient_user_pid])
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; language lookup deferred during database"
+                " outage: {err}",
+                pid=event_public_id,
+                err=exc,
+            )
+            return
         user_language = languages.get(recipient_user_pid)
         expires_at = now + _DEFAULT_DELIVERY_TTL
         for device, delivery_pid in recipients:
@@ -771,7 +844,38 @@ class NotifySidecar(RegisterableProcess):
                 expires_at=expires_at,
                 created_at=now,
             )
+            await self._try_apns_attempt_delivery(event_public_id, target, now)
+
+    async def _try_android_attempt_queued(
+        self, event_public_id: str, delivery_public_id: str, now: datetime
+    ) -> None:
+        """Attempt an already-queued FCM delivery, deferring cleanly on database outage."""
+        assert self._android is not None
+        try:
+            await self._android.attempt_queued(delivery_public_id, now)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; FCM attempt {did} deferred during"
+                " database outage: {err}",
+                pid=event_public_id,
+                did=delivery_public_id,
+                err=exc,
+            )
+
+    async def _try_apns_attempt_delivery(
+        self, event_public_id: str, target: _DeliveryTarget, now: datetime
+    ) -> None:
+        """Attempt an already-queued APNs delivery, deferring cleanly on database outage."""
+        try:
             await self._attempt_delivery(target, now)
+        except DatabaseUnavailableError as exc:
+            logger.warning(
+                "sidecar: alert_event {pid} committed; APNs attempt {did} deferred during"
+                " database outage: {err}",
+                pid=event_public_id,
+                did=target.delivery_public_id,
+                err=exc,
+            )
 
     async def _publish_alert_event_frame(self, event: AlertEventRow, now: datetime) -> None:
         """Emit an ``AlertEventData`` frame onto the ZMQ bus.
@@ -815,6 +919,123 @@ class NotifySidecar(RegisterableProcess):
             }
         )
         await self._publisher.send(topic, frame)
+
+    async def _wait_outage_retry_delay(self, delay: float) -> bool:
+        """Sleep up to ``delay`` seconds unless stop is signaled first."""
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+        return not self._stop_event.is_set()
+
+    async def _evaluate_rule_with_outage_retry(
+        self,
+        rule: AlertRule,
+        topic: str,
+        payload: bytes,
+        now: datetime,
+    ) -> list[AlertEventInsertRow] | None:
+        """Retry one rule's ``evaluate`` call across transient database outages.
+
+        Only the failing rule is retried so sibling rules never evaluate or
+        page twice. Non-outage exceptions propagate unchanged to ``_dispatch``.
+        """
+        attempt = 0
+        while True:
+            try:
+                with database_outage_boundary():
+                    return await rule.evaluate(topic, payload, self._repo, now)
+            except DatabaseUnavailableError as exc:
+                if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
+                    logger.warning(
+                        "sidecar: dropped rule {rule} on topic={topic} after database outage"
+                        " retries: {err}",
+                        rule=type(rule).__name__,
+                        topic=topic,
+                        err=exc,
+                    )
+                    return None
+                delay = _DISPATCH_OUTAGE_RETRY_DELAYS_S[attempt]
+                logger.warning(
+                    "sidecar: retrying rule {rule} on topic={topic} in {delay}s after database"
+                    " outage: {err}",
+                    rule=type(rule).__name__,
+                    topic=topic,
+                    delay=delay,
+                    err=exc,
+                )
+                if not await self._wait_outage_retry_delay(delay):
+                    return None
+                attempt += 1
+
+    async def _confirm_pinned_event_committed(
+        self, pinned: AlertEventInsertRow, pinned_pid: str
+    ) -> bool:
+        """Verify whether the pinned alert identity is already committed in the database."""
+        with database_outage_boundary():
+            existing = await self._repo.get_alert_event_by_public_id(pinned_pid)
+        return (
+            existing is not None
+            and existing["user_public_id"] == pinned["user_public_id"]
+            and existing["alert_type"] == pinned["alert_type"]
+        )
+
+    async def _insert_alert_event_with_outage_retry(
+        self,
+        alert_row: AlertEventInsertRow,
+        now: datetime,
+    ) -> (
+        tuple[str, list[tuple[NotificationDeviceRow, str]], list[AlertDeliveryInsertRow]]
+        | _PersistStatus
+    ):
+        """Retry alert persistence across a short database outage without duplicating rows.
+
+        The ``public_id`` is pinned before the first attempt. Before any retry
+        after a transient outage, the sidecar checks whether that ``public_id``
+        already committed so an ambiguous disconnect cannot insert the alert
+        twice. If the first commit lands between the pre-retry check and the
+        retry insert, only an ``IntegrityError`` whose matching ``public_id``,
+        ``user_public_id``, and ``alert_type`` exist in the database is treated
+        as already committed; unrelated integrity errors propagate unchanged.
+        Exhausted retries return ``_PersistStatus.EXHAUSTED`` so callers can
+        revert in-memory suppression without affecting confirmed commits.
+        """
+        pinned: AlertEventInsertRow = alert_row.copy()
+        pinned_pid = pinned.get("public_id") or str(uuid7())
+        pinned["public_id"] = pinned_pid
+        attempt = 0
+        while True:
+            try:
+                if attempt > 0 and await self._confirm_pinned_event_committed(pinned, pinned_pid):
+                    return _PersistStatus.ALREADY_COMMITTED
+                try:
+                    with database_outage_boundary():
+                        inserted = await self._insert_alert_event(pinned, now)
+                    return _PersistStatus.ALREADY_COMMITTED if inserted is None else inserted
+                except IntegrityError:
+                    if await self._confirm_pinned_event_committed(pinned, pinned_pid):
+                        return _PersistStatus.ALREADY_COMMITTED
+                    raise
+            except DatabaseUnavailableError as exc:
+                if attempt == len(_DISPATCH_OUTAGE_RETRY_DELAYS_S):
+                    logger.warning(
+                        "sidecar: dropped alert_type={at} pid={pid} after database outage"
+                        " retries: {err}",
+                        at=pinned.get("alert_type"),
+                        pid=pinned_pid,
+                        err=exc,
+                    )
+                    return _PersistStatus.EXHAUSTED
+                delay = _DISPATCH_OUTAGE_RETRY_DELAYS_S[attempt]
+                logger.warning(
+                    "sidecar: retrying alert_type={at} pid={pid} in {delay}s after database"
+                    " outage: {err}",
+                    at=pinned.get("alert_type"),
+                    pid=pinned_pid,
+                    delay=delay,
+                    err=exc,
+                )
+                if not await self._wait_outage_retry_delay(delay):
+                    return _PersistStatus.EXHAUSTED
+                attempt += 1
 
     async def _insert_alert_event(
         self,
@@ -996,31 +1217,34 @@ class NotifySidecar(RegisterableProcess):
         if apns is None:
             return
         admission_now = self._clock()
-        if await self._cancel_if_scope_revoked(
-            target.delivery_public_id, target.event, admission_now
-        ):
-            return
-        deadline_now = self._clock() if isinstance(target, _QueuedDeliveryTarget) else admission_now
-        deadline = await self._resolve_delivery_deadline(target, deadline_now)
-        if await self._expire_if_past_deadline(
-            target.delivery_public_id,
-            target.prior_error_reason,
-            deadline,
-            deadline_now,
-        ):
-            return
-        admitted = await self._charge_delivery_attempt(target)
-        if admitted is None:
-            return
-        admitted_target, current_attempt = admitted
-        send_now = self._clock()
-        if await self._expire_if_past_deadline(
-            admitted_target.delivery_public_id,
-            admitted_target.prior_error_reason,
-            deadline,
-            send_now,
-        ):
-            return
+        with database_outage_boundary():
+            if await self._cancel_if_scope_revoked(
+                target.delivery_public_id, target.event, admission_now
+            ):
+                return
+            deadline_now = (
+                self._clock() if isinstance(target, _QueuedDeliveryTarget) else admission_now
+            )
+            deadline = await self._resolve_delivery_deadline(target, deadline_now)
+            if await self._expire_if_past_deadline(
+                target.delivery_public_id,
+                target.prior_error_reason,
+                deadline,
+                deadline_now,
+            ):
+                return
+            admitted = await self._charge_delivery_attempt(target)
+            if admitted is None:
+                return
+            admitted_target, current_attempt = admitted
+            send_now = self._clock()
+            if await self._expire_if_past_deadline(
+                admitted_target.delivery_public_id,
+                admitted_target.prior_error_reason,
+                deadline,
+                send_now,
+            ):
+                return
         await self._send_admitted_delivery(apns, admitted_target, current_attempt)
 
     async def _charge_delivery_attempt(
@@ -1055,7 +1279,13 @@ class NotifySidecar(RegisterableProcess):
         target: _DeliveryTarget,
         attempt_number: int,
     ) -> None:
-        """Build the APNs payload, execute the bounded send, and apply its result."""
+        """Build the APNs payload, execute the bounded send, and apply its result.
+
+        APNs HTTP transport stays outside ``database_outage_boundary()``; only
+        outcome persistence is wrapped so a database drop right after the send
+        defers to the retry loop (which may resend the push, collapsed via
+        ``apns-id`` / ``apns-collapse-id``) rather than crashing the worker.
+        """
         payload = _build_apns_payload(target.event, user_language=target.user_language)
         try:
             result = await asyncio.wait_for(
@@ -1074,9 +1304,11 @@ class NotifySidecar(RegisterableProcess):
                 timeout=_APNS_SEND_TIMEOUT_S,
             )
         except Exception as exc:
-            await self._handle_send_exception(target, attempt_number, exc, self._clock())
+            with database_outage_boundary():
+                await self._handle_send_exception(target, attempt_number, exc, self._clock())
             return
-        await self._apply_result(target, attempt_number, result, self._clock())
+        with database_outage_boundary():
+            await self._apply_result(target, attempt_number, result, self._clock())
 
     async def _handle_send_exception(
         self,

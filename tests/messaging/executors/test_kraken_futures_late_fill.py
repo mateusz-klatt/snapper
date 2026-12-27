@@ -665,3 +665,84 @@ async def test_late_status_of_a_closed_order_changes_nothing(venue: _Venue, stat
     await venue.reconcile(61)
     assert (venue.pending.cancel_reported_filled, venue.pending.cancel_proven_filled) == (0.5, None)
     assert executor._resume_terminal_increase(venue.pending, "ex-1", 1.5)
+
+
+@pytest.mark.parametrize(
+    ("venue_status", "venue_error", "allows_zero_fill"),
+    [
+        pytest.param("REJECTED", None, True, id="ordinary-rejected"),
+        pytest.param("TRIGGER_ACTIVATION_FAILURE", None, True, id="trigger-activation-failure"),
+        pytest.param("REJECTED", "REJECTED_AFTER_EXECUTION", False, id="rejected-after-execution"),
+    ],
+)
+async def test_rejected_or_trigger_failure_executor_reconciliation_requires_proven_fill(
+    venue: _Venue,
+    venue_status: str,
+    venue_error: str | None,
+    allows_zero_fill: bool,
+) -> None:
+    """Retain tracking on unproven or contradictory terminal fills and settle proven ones.
+
+    Given: A tracked 2.0-size Kraken Futures order with zero booked fills and raw
+        get_orders_status replies carrying ordinary REJECTED, TRIGGER_ACTIVATION_FAILURE, or
+        REJECTED with error=REJECTED_AFTER_EXECUTION.
+    When: Real BaseOrderExecutor._reconcile_disappeared_order runs with filled=None, then
+        reported filled=0.0 on a fresh tracked order, and then reported partial filled=0.5
+        (first with unavailable fills, then with available fills).
+    Then: Null filled fails the read and retains tracking without emitting expired; reported
+        0.0 settles with cum_qty=0.0 for ordinary REJECTED and TRIGGER_ACTIVATION_FAILURE but
+        fails closed and retains tracking for REJECTED_AFTER_EXECUTION; reported 0.5 enters
+        fill-gap recovery, holds terminal while fills are unavailable, and settles with 0.5
+        booked once fills arrive.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+
+    def status_reply(quantity: float, filled: float | None) -> dict[str, object]:
+        """Build a raw Kraken Futures get_orders_status reply for the tracked order."""
+        entry: dict[str, object] = {
+            "status": venue_status,
+            "order": {
+                "orderId": "ex-1",
+                "cliOrdId": "c1",
+                "symbol": "PF_XBTUSD",
+                "side": "buy",
+                "type": "limit",
+                "quantity": quantity,
+                "filled": filled,
+                "limitPrice": 100.0,
+            },
+        }
+        if venue_error is not None:
+            entry["error"] = venue_error
+        return {"result": "success", "orders": [entry]}
+
+    venue.library.get_orders_status.return_value = status_reply(2.0, None)
+    await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is True
+    assert venue.recorded == []
+    assert venue.booked == 0.0
+
+    zero_venue = _Venue()
+    zero_venue.library.get_orders_status.return_value = status_reply(2.0, 0.0)
+    await zero_venue.executor._reconcile_disappeared_order(futures, "ex-1", zero_venue.pending)
+    if allows_zero_fill:
+        assert zero_venue.tracked is False
+        assert zero_venue.booked == 0.0
+        assert zero_venue.recorded == [0.0]
+    else:
+        assert zero_venue.tracked is True
+        assert zero_venue.booked == 0.0
+        assert zero_venue.recorded == []
+
+    venue.library.get_orders_status.return_value = status_reply(1.5, 0.5)
+    venue.library.get_fills.return_value = _fills()
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is True
+    assert venue.recorded == []
+    assert venue.booked == 0.0
+
+    venue.library.get_fills.return_value = _fills(0.5)
+    assert await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is False
+    assert venue.booked == pytest.approx(0.5)
+    assert venue.recorded == [0.5]
