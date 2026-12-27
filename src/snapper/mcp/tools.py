@@ -2365,7 +2365,9 @@ def _register_pending_work_tools(
     claims_getter: Callable[[], TokenClaims],
 ) -> None:
     """Register the permission-scoped wake recovery tools."""
-    read_only = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+    read_only = ToolAnnotations(
+        read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+    )
 
     @mcp_server.tool(annotations=read_only)
     @_anticipated
