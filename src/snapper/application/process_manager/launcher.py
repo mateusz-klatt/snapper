@@ -96,6 +96,7 @@ from snapper.core.types import StopProcessStatusEnum
 from snapper.core.wallet_resolution import WalletAmbiguousError
 from snapper.core.wallet_resolution import WalletUnresolvedError
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.database_outage import DatabaseUnavailableError
 from snapper.data.database_outage import database_outage_boundary
 from snapper.data.database_outage import is_database_outage
 from snapper.data.models import Setting
@@ -1864,7 +1865,7 @@ class ProcessLauncherService:
         state = _StartAttemptState()
         try:
             await self._check_live_config_before_spawn(config)
-            state.public_id = await self._try_create_run_record(config)
+            state.public_id = await self._record_launch(config)
             logger.info(
                 f"Starting process '{config.name}' in {config.mode} mode "
                 f"(class: {config.class_path}, method: {config.method})"
@@ -1903,15 +1904,43 @@ class ProcessLauncherService:
         if config.role is ProcessRoleEnum.STRATEGY:
             await self._emit_strategy_list_snapshot()
 
-    async def _check_live_config_before_spawn(self, config: ProcessConfigModel) -> None:
-        """Reject stale or unpersisted live strategy constructor arguments."""
+    async def _record_launch(self, config: ProcessConfigModel) -> str | None:
+        """Store the run record, which a live strategy may not start without.
+
+        The live strategy guard reads from the record which wallet and markets
+        the running process looks after. A failed write counts as a database
+        outage, so that the start is retried and the strategy isn't parked.
+
+        Args:
+            config: Process configuration to start.
+
+        Returns:
+            The run's public ID, or None when another process runs unrecorded.
+
+        Raises:
+            DatabaseUnavailableError: The run of a live strategy wasn't stored.
+        """
+        public_id = await self._try_create_run_record(config)
+        if public_id is None and self._is_live_strategy(config):
+            raise DatabaseUnavailableError(
+                f"Live strategy '{config.name}' can't start: its run record wasn't stored"
+            )
+        return public_id
+
+    @staticmethod
+    def _is_live_strategy(config: ProcessConfigModel) -> bool:
+        """Return whether the process trades with real money by its own config."""
         classification = classify_strategy_process(
             raw_role=config.role,
             class_path=config.class_path,
             raw_parameters=config.parameters,
             registry_name=strategy_registry_name(config.name, config.template),
         )
-        if live_strategy_parameters(classification) is None:
+        return live_strategy_parameters(classification) is not None
+
+    async def _check_live_config_before_spawn(self, config: ProcessConfigModel) -> None:
+        """Reject stale or unpersisted live strategy constructor arguments."""
+        if not self._is_live_strategy(config):
             return
         repository = get_repository(self.settings.db_url)
         with database_outage_boundary():
