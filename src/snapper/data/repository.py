@@ -229,6 +229,7 @@ from snapper.auth.domain.permissions import HUMAN_OWNER_PERMISSIONS
 from snapper.auth.domain.permissions import ROLE_PERMISSIONS
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
+from snapper.config.android_push import CREDENTIALS_KEY as ANDROID_PUSH_CREDENTIALS_KEY
 from snapper.core.candle_identity import deterministic_candle_public_id
 from snapper.core.candle_price import candle_mark
 from snapper.core.candle_price import mark_is_stale
@@ -29336,7 +29337,9 @@ class SQLAlchemyRepository(Repository):
     async def get_settings(self, as_of: datetime, category: str | None = None) -> list[SettingRow]:
         """Retrieve active settings, optionally filtered by category."""
         async with self.session() as s:
-            query = select(Setting).where(*where_active(Setting, as_of))
+            query = select(Setting).where(
+                Setting.key != ANDROID_PUSH_CREDENTIALS_KEY, *where_active(Setting, as_of)
+            )
             if category:
                 query = query.where(Setting.category == category)
             result = await s.execute(query)
@@ -29359,7 +29362,11 @@ class SQLAlchemyRepository(Repository):
         """Retrieve a single setting by key."""
         async with self.session() as s:
             result = await s.execute(
-                select(Setting).where(Setting.key == key, *where_active(Setting, as_of))
+                select(Setting).where(
+                    Setting.key == key,
+                    Setting.key != ANDROID_PUSH_CREDENTIALS_KEY,
+                    *where_active(Setting, as_of),
+                )
             )
             setting = result.scalars().first()
             if setting is None:
@@ -29392,7 +29399,9 @@ class SQLAlchemyRepository(Repository):
         """Return distinct setting category names."""
         async with self.session() as s:
             result = await s.execute(
-                select(Setting.category).where(*where_active(Setting, as_of)).distinct()
+                select(Setting.category)
+                .where(Setting.key != ANDROID_PUSH_CREDENTIALS_KEY, *where_active(Setting, as_of))
+                .distinct()
             )
             return sorted(row[0] for row in result.fetchall())
 
@@ -49489,7 +49498,7 @@ class AndroidConfigurationStore:
     async def disable(self, expected: str | None, write: RegistrationWrite) -> None:
         """Explicitly retire the expected active configuration without reviving old IDs.
 
-        A process repeats this at every start with the same runtime file. Once the
+        A process repeats this at every start with the same private setting. Once the
         head is disabled there is nothing left to retire, so a repeated disable
         changes nothing, whatever revision it expects. An active configuration
         still needs its exact revision.
@@ -49534,20 +49543,37 @@ class AndroidConfigurationStore:
             .with_for_update()
         )
 
-    async def _activate(
+    async def check_replacement(
+        self, configuration: AndroidPushConfiguration | None, expected: str | None
+    ) -> None:
+        """Check a proposed sender against the locked head without changing any bindings.
+
+        Args:
+            configuration: Replacement public options, or None to disable.
+            expected: Current revision witnessed by the operator.
+
+        Raises:
+            AndroidConfigurationError: Stale revision, changed options or a retired ID.
+        """
+        async with self.repo.session() as session:
+            current = await self._head(session)
+            if (current.public_id if current is not None else None) != expected:
+                raise AndroidConfigurationError("android_push_configuration_changed")
+            if configuration is not None:
+                await self._same_configuration(session, current, configuration)
+
+    async def _same_configuration(
         self,
         session: AsyncSession,
+        current: AndroidPushConfigurationState | None,
         configuration: AndroidPushConfiguration,
-        expected: str | None,
-        write: RegistrationWrite,
-    ) -> None:
-        """Retire the previous head and registrations in the same transaction."""
-        current = await self._head(session)
+    ) -> bool:
+        """Accept unchanged options and fresh identities, rejecting altered or retired IDs."""
         canonical = self._canonical(configuration)
         if current is not None and current.configuration_id == configuration.configuration_id:
             if current.public_options_json != canonical:
                 raise AndroidConfigurationError("android_push_configuration_immutable")
-            return
+            return True
         previous = await session.scalar(
             select(AndroidPushConfigurationState.id)
             .where(
@@ -49557,12 +49583,29 @@ class AndroidConfigurationStore:
         )
         if previous is not None:
             raise AndroidConfigurationError("android_push_configuration_retired")
+        return False
+
+    async def _activate(
+        self,
+        session: AsyncSession,
+        configuration: AndroidPushConfiguration,
+        expected: str | None,
+        write: RegistrationWrite,
+    ) -> None:
+        """Retire the previous head and registrations in the same transaction."""
+        current = await self._head(session)
+        if await self._same_configuration(session, current, configuration):
+            return
         actual = current.public_id if current is not None else None
         if actual != expected:
             raise AndroidConfigurationError("android_push_configuration_changed")
         if current is not None:
             await self._retire(session, current, write)
-        session.add(self._version(configuration.configuration_id, canonical, "active", write))
+        session.add(
+            self._version(
+                configuration.configuration_id, self._canonical(configuration), "active", write
+            )
+        )
         await session.flush()
 
     async def _retire(

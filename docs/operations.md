@@ -344,15 +344,14 @@ one to `failed`. It recognizes a dead manager by its lock file in
 Don't delete files there while containers run. Otherwise their runs stay
 `running` after a kill.
 
-Android delivery is disabled by default. For a configured backend, inspect
-`snapper android-push-state` before changing the runtime JSON. Activation or global
-disable requires the current `expected_configuration_revision`; removing the file
-from one process only disables that process. A global disable retires bindings and
-leaves a durable disabled revision, fencing old senders. Restarting with identical
-active configuration/options is idempotent; changed public options need a new UUID.
-Do not infer device delivery from metadata availability or a provider receipt.
-See [Android push operations](android-push.md) for credential-file resolution,
-FCM-only startup, fixed expiry and validation limits.
+Android delivery defaults to off. Both the API and notification service
+read the encrypted `android_push_credentials` setting at startup. Check
+`snapper android-push-state` before changing the sender. A global disable
+retires bindings and leaves a durable disabled revision, fencing old senders.
+Restarting with identical active options is idempotent. Changed public
+options need a new configuration UUID. Verify delivery on a real device
+after deployment. See [Android push operations](android-push.md) for seed
+precedence, FCM-only startup and validation limits.
 
 
 ### Frozen event loop

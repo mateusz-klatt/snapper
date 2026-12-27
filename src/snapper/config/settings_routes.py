@@ -71,6 +71,7 @@ from snapper.auth.domain.permissions import Permission
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.ai_principal_limits import AI_PRINCIPAL_LIMIT_KEYS
 from snapper.config.ai_principal_limits import parse_ai_principal_limit
+from snapper.config.android_push import CREDENTIALS_KEY
 from snapper.config.settings import get_settings
 from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
@@ -89,7 +90,11 @@ router = APIRouter(prefix="/settings", tags=["settings"])
 
 
 def _require_general_setting(key: str) -> None:
-    """Reserve process configuration and one-shot evidence for their writers."""
+    """Reserve process configuration, push credentials and evidence for their writers."""
+    if key == CREDENTIALS_KEY:
+        raise HTTPException(
+            status_code=409, detail="Android push credentials require dedicated provisioning"
+        )
     if key.startswith(PROCESS_CONFIG_PREFIX):
         raise HTTPException(status_code=409, detail="Process settings require the process API")
     if key.startswith(
@@ -164,10 +169,8 @@ async def get_all_settings(
     Returns:
         SettingListResponse wrapping all settings matching the filter criteria.
     """
-    settings = get_settings()
-    repository = get_repository(settings.db_url)
-    processing_date = as_of or datetime.now(UTC)
-    rows = await repository.get_settings(as_of=processing_date, category=category)
+    repository = get_repository(get_settings().db_url)
+    rows = await repository.get_settings(as_of=as_of or datetime.now(UTC), category=category)
     items = [
         SettingRead(
             public_id=r["public_id"],
@@ -182,6 +185,7 @@ async def get_all_settings(
             updated_by=r["updated_by"],
         )
         for r in rows
+        if r["key"] != CREDENTIALS_KEY
     ]
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
@@ -219,10 +223,8 @@ async def get_setting_categories(
     Returns:
         Response containing sorted list of category names.
     """
-    settings = get_settings()
-    repository = get_repository(settings.db_url)
-    processing_date = as_of or datetime.now(UTC)
-    categories = await repository.get_setting_categories(as_of=processing_date)
+    repository = get_repository(get_settings().db_url)
+    categories = await repository.get_setting_categories(as_of=as_of or datetime.now(UTC))
     tracker: SequenceTracker = request.app.state.rest_tracker
     sid = tracker.session_id
     seq = tracker.next_sequence(_REST_STREAM)

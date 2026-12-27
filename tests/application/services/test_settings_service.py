@@ -26,6 +26,7 @@ from snapper.application.services.settings import get_settings_service
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.config.android_push import CREDENTIALS_KEY
 from snapper.config.app import AppSettings
 from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.config.settings import get_settings
@@ -531,12 +532,9 @@ class TestSettingsService:
         """Verify _broadcast_change rejects credential-shaped settings keys.
 
         Given: A SettingsService with a working ZMQ publisher,
-        When: _broadcast_change is called with a credential-shaped key
-            (defense in depth — credentials live in
-            wallet_credentials, never in settings),
-        Then: The publisher is NOT called and a warning is logged. Even
-            if a regression reintroduces a credential row in the
-            settings table, it never reaches the system.settings topic.
+        When: _broadcast_change is called with a credential-shaped key,
+        Then: The publisher is NOT called and a warning is logged. The
+            sender credential stays off the system.settings topic.
         """
         service = SettingsService(
             db_url="sqlite+aiosqlite:///:memory:",
@@ -547,6 +545,7 @@ class TestSettingsService:
         publisher.tracker = SequenceTracker()
         cast(Any, service)._msg_publisher = publisher
         sample_keys = (
+            CREDENTIALS_KEY,
             "kraken_api_key",
             "kraken_api_secret",
             "walutomat_private_key_pem",
@@ -780,6 +779,68 @@ class TestSettingsService:
             test_list: list[object] = [1, 2, {"item": "value"}]
             await service.update_setting("list_setting", test_list)
             assert service.get_setting("list_setting") == test_list
+
+    @pytest.mark.asyncio
+    async def test_push_credentials_excluded_before_generic_decryption(self, init_db: None) -> None:
+        """A sender-only credential must stay outside the shared settings cache.
+
+        Given: An unreadable credential alongside an ordinary push setting.
+        When: A process starts, reads a category and handles a refresh message.
+        Then: No generic path tries to decrypt the marker or exposes a private value.
+        """
+        service = SettingsService("sqlite+aiosqlite:///:memory:", "inproc://settings")
+        repo = get_repository(service.db_url)
+        async with repo.session() as session:
+            for index, key in enumerate((CREDENTIALS_KEY, "push_enabled"), start=1):
+                session.add(
+                    Setting(
+                        key=key,
+                        value="invalid-ciphertext" if key == CREDENTIALS_KEY else "true",
+                        category="push",
+                        is_encrypted=key == CREDENTIALS_KEY,
+                        timestamp=datetime.now(UTC),
+                        session_id="test-session",
+                        sequence_id=index,
+                    )
+                )
+            await session.commit()
+        with (
+            patch.object(service, "_setup_zmq_publisher"),
+            patch("snapper.application.services.settings.get_repository", return_value=repo),
+        ):
+            await service.initialize()
+            assert service.get_setting("push_enabled") is True
+            assert service.get_setting(CREDENTIALS_KEY, "missing") == "missing"
+            assert CREDENTIALS_KEY not in await service.get_all_settings()
+            assert await service.get_settings_by_category("push") == {"push_enabled": True}
+            with patch.object(repo, "get_active_setting_value") as read:
+                assert await service.get_setting_fresh(CREDENTIALS_KEY) is None
+                await service.refresh_key(CREDENTIALS_KEY)
+            read.assert_not_called()
+            assert CREDENTIALS_KEY not in await service.get_all_settings()
+
+    @pytest.mark.asyncio
+    async def test_push_credentials_reject_generic_mutations(self) -> None:
+        """Reject credentials before the generic writer can persist, log or publish them.
+
+        Given: A generic settings service.
+        When: A caller attempts to set or delete the sender credential.
+        Then: No repository call, cache update, log entry or broadcast takes place.
+        """
+        service = SettingsService("sqlite+aiosqlite:///:memory:", "inproc://settings")
+        with (
+            patch("snapper.application.services.settings.get_repository") as repository,
+            patch("snapper.application.services.settings.logger") as logger,
+            patch.object(service, "_broadcast_change") as broadcast,
+        ):
+            with pytest.raises(ValueError, match="dedicated provisioning"):
+                await service.update_setting(CREDENTIALS_KEY, "private-marker")
+            with pytest.raises(ValueError, match="dedicated provisioning"):
+                await service.delete_setting(CREDENTIALS_KEY)
+        repository.assert_not_called()
+        broadcast.assert_not_called()
+        assert not logger.mock_calls
+        assert CREDENTIALS_KEY not in await service.get_all_settings()
 
     @pytest.mark.asyncio
     async def test_get_settings_by_category_empty(self, init_db: None) -> None:
