@@ -73,8 +73,9 @@ from snapper.application.process_manager.strategy_admission import classify_proc
 from snapper.application.process_manager.strategy_admission import live_strategy_parameters
 from snapper.application.process_manager.strategy_scope import StrategyScopeError
 from snapper.application.process_manager.strategy_scope import resolve_classified_strategy_scope
-from snapper.application.trade.live_cap_exemption import pending_exemption_for
+from snapper.application.trade.live_cap_exemption import PendingCapExemption
 from snapper.application.trade.live_cap_exemption import require_live_notional_or_reduction
+from snapper.application.trade.live_cap_exemption import verify_reduction_exemption
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
 from snapper.application.trade.live_notional import LiveOrderTerms
@@ -1495,6 +1496,26 @@ def _admission_scope(row: OneshotRoundtripJournal, request: AdmissionRequest) ->
     return _scope_request(row, scoped)
 
 
+async def _verify_requested_exemptions(
+    session: AsyncSession, order: LiveHaltOrder, exempted_caps: tuple[str, ...]
+) -> None:
+    """Re-verify every deferred strategy cap exemption under the journal write lock."""
+    for cap in exempted_caps:
+        await verify_reduction_exemption(session, order, LiveSubmitRefusalError(cap))
+
+
+def _oneshot_cap_exemption(
+    order: LiveHaltOrder, exempted_caps: tuple[str, ...], notional_exempt: object
+) -> PendingCapExemption | None:
+    """Build one combined pending cap exemption from strategy and notional caps."""
+    caps = list(exempted_caps)
+    if isinstance(notional_exempt, str):
+        caps.append(notional_exempt)
+    if not caps:
+        return None
+    return PendingCapExemption(order=order, caps=tuple(dict.fromkeys(caps)))
+
+
 async def _insert_admitted_command(
     repository: SQLAlchemyRepository,
     session: AsyncSession,
@@ -1535,6 +1556,7 @@ async def _insert_admitted_command(
     reads = repository.within(session)
     try:
         await require_live_halt_admission(reads, order)
+        await _verify_requested_exemptions(session, order, request.exempted_caps)
         notional_exempt = await require_live_notional_or_reduction(
             reads,
             LiveOrderTerms(row.exchange, instrument_id, order_type, quantity, price, side),
@@ -1581,7 +1603,7 @@ async def _insert_admitted_command(
         "origin": "live",
         "submitted_notional_usd": request.submitted_notional_usd,
     }
-    exemption = pending_exemption_for(order, notional_exempt)
+    exemption = _oneshot_cap_exemption(order, request.exempted_caps, notional_exempt)
     admission = (
         wallet_command_admission(repository, command)
         if exemption is None

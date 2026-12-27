@@ -125,6 +125,7 @@ factory and only affect PostgreSQL engines.
 | -------- | ------- | ----------- |
 | `DB_POOL_SIZE` | SQLAlchemy default | Per-process pool size. |
 | `DB_MAX_OVERFLOW` | SQLAlchemy default | Per-process overflow connections. |
+| `DB_CONNECT_TIMEOUT_S` | asyncpg default | Optional PostgreSQL connection-establishment timeout in seconds (does not cancel running queries or commits). |
 
 Set them on the dedicated feed container when publisher subprocesses
 would otherwise multiply the default pool toward PostgreSQL
@@ -1308,6 +1309,8 @@ ZMQ_BROKER_XPUB=tcp://127.0.0.1:7501
 # PostgreSQL pool clamps for multi-process feed deployments
 # DB_POOL_SIZE=2
 # DB_MAX_OVERFLOW=3
+# Optional PostgreSQL connection-establishment timeout (seconds)
+# DB_CONNECT_TIMEOUT_S=10
 
 # Coordinator sharding (multi-instance trade-zmq / multi-worker uvicorn)
 SNAPPER_COORDINATOR_INSTANCE_ID=0

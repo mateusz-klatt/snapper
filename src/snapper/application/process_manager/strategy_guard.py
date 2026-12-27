@@ -9,6 +9,9 @@ A config edit takes effect at the next launch. Until then the process looks
 after the wallet and markets it was started with, so the check covers those of
 every recorded running launch as well as those of the stored config. A live
 strategy can't start without that record.
+
+Working orders are read before holdings. An order that fills during the check
+is then seen as working or as what it bought, never as neither.
 """
 
 import asyncio
@@ -170,6 +173,15 @@ async def _short_positions(
     }
 
 
+def _is_live(name: str, config: JsonObject) -> bool:
+    """Tell a live strategy from paper and core processes."""
+    parameters = classify_process_config(name, config).parameters
+    return (
+        parameters is not None
+        and parameters.get("exchange", ExchangeEnum.PAPER) != ExchangeEnum.PAPER
+    )
+
+
 def is_scoped_live(name: str, config: JsonObject) -> bool:
     """Tell a live strategy with a wallet from paper, core and unscoped configs.
 
@@ -180,10 +192,10 @@ def is_scoped_live(name: str, config: JsonObject) -> bool:
     Returns:
         Whether the config trades a wallet with real money.
     """
-    parameters = classify_process_config(name, config).parameters
+    parameters = config.get("parameters")
     return (
-        parameters is not None
-        and parameters.get("exchange", ExchangeEnum.PAPER) != ExchangeEnum.PAPER
+        _is_live(name, config)
+        and isinstance(parameters, dict)
         and bool(parameters.get("wallet_public_id"))
     )
 
@@ -202,7 +214,8 @@ async def read_live_configs(
         Every live config among them, empty when the process isn't live.
 
     Raises:
-        StrategyScopeError: A running launch doesn't say what it was started with.
+        StrategyScopeError: A running launch doesn't say what it was started
+            with, or trades live without naming its wallet.
     """
     async with repository.session() as session:
         launches = await session.scalars(
@@ -217,7 +230,10 @@ async def read_live_configs(
         parameters = (launch or {}).get("parameters")
         if not isinstance(parameters, dict):
             raise StrategyScopeError("a running launch has no recorded parameters")
-        configs.append({**config, "parameters": parameters})
+        launched: JsonObject = {**config, "parameters": parameters}
+        if _is_live(name, launched) and not parameters.get("wallet_public_id"):
+            raise StrategyScopeError("a running live launch names no wallet")
+        configs.append(launched)
     return [candidate for candidate in configs if is_scoped_live(name, candidate)]
 
 
@@ -237,26 +253,29 @@ async def read_exposure(
     Raises:
         StrategyScopeError: The wallet or market of the strategy can't be resolved.
     """
-    now = datetime.now(UTC)
     scopes: set[StrategyInventoryScope] = set()
     for config in configs:
-        resolved = await live_inventory_scopes(repository, name, config, now)
+        resolved = await live_inventory_scopes(repository, name, config, datetime.now(UTC))
         if not resolved:
             raise StrategyScopeError("wallet or market can't be resolved")
         scopes |= resolved
-    exposure = StrategyExposure(
-        holdings=await _short_positions(repository, scopes, now),
-        wallets=sorted({scope.wallet_public_id for scope in scopes}),
-    )
+    ordered = sorted(scopes, key=lambda item: (item.instrument, item.wallet_public_id))
     orders: set[str] = set()
     async with repository.session() as session:
-        for scope in sorted(scopes, key=lambda item: (item.instrument, item.wallet_public_id)):
+        for scope in ordered:
+            orders.update(await _working_orders(session, scope))
+    now = datetime.now(UTC)
+    exposure = StrategyExposure(
+        holdings=await _short_positions(repository, scopes, now),
+        orders=sorted(orders),
+        wallets=sorted({scope.wallet_public_id for scope in scopes}),
+    )
+    async with repository.session() as session:
+        for scope in ordered:
             owned = await _owned_quantity(session, scope, now)
             if owned > OWNED_INVENTORY_DUST:
                 label = _label(scopes, scope.wallet_public_id, scope.instrument)
                 exposure.holdings[label] = str(owned)
-            orders.update(await _working_orders(session, scope))
-    exposure.orders = sorted(orders)
     return exposure
 
 
