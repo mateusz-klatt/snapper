@@ -8150,7 +8150,27 @@ class TestConvertSdkOrderFillProvenance:
         auth_client._trade_client.cancel_order = MagicMock(
             return_value={"cancelStatus": {"status": "cancelled"}}
         )
-        placeholder = await auth_client.cancel_order("ord-ph", symbol="BTC-USD-PERP")
+        auth_client._trade_client.get_orders_status = MagicMock(
+            return_value={
+                "orders": [
+                    {
+                        "order": {
+                            "orderId": "ord-ph",
+                            "symbol": "PF_XBTUSD",
+                            "side": "buy",
+                            "type": "limit",
+                            "quantity": 1.0,
+                        },
+                        "status": "cancelled",
+                    }
+                ]
+            }
+        )
+        with patch(
+            "snapper.infrastructure.exchanges.implementations.kraken_futures.kraken_futures_ws_to_native",
+            return_value="BTC-USD-PERP",
+        ):
+            placeholder = await auth_client.cancel_order("ord-ph", symbol="BTC-USD-PERP")
         assert placeholder.filled_reported is False
 
         auth_client._trade_client.cancel_order = MagicMock(

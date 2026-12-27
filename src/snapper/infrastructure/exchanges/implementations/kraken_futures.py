@@ -454,6 +454,40 @@ def _symbol_field_contradicts(entry: dict[str, Any], expected_symbol: str | None
     return _normalize_futures_symbol(raw_symbol) != _normalize_futures_symbol(expected_symbol)
 
 
+def _first_str_field(payload: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    """Return the first non-empty string field present on ``payload`` among ``keys``."""
+    for key in keys:
+        raw = payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _entry_identity_contradicts(
+    entry: dict[str, Any],
+    *,
+    expected_order_id: str | None = None,
+    expected_client_order_id: str | None = None,
+    expected_symbol: str | None = None,
+) -> bool:
+    """Report whether any identity field present on ``entry`` contradicts expected values."""
+    return (
+        _id_field_contradicts(entry, ("orderId", "order_id"), expected_order_id)
+        or _id_field_contradicts(entry, ("cliOrdId", "client_order_id"), expected_client_order_id)
+        or _symbol_field_contradicts(entry, expected_symbol)
+    )
+
+
+def _outer_inner_identity_contradicts(entry: dict[str, Any], inner: dict[str, Any]) -> bool:
+    """Report whether outer status-entry identity fields disagree with the nested order dict."""
+    return _entry_identity_contradicts(
+        entry,
+        expected_order_id=_first_str_field(inner, ("orderId", "order_id")),
+        expected_client_order_id=_first_str_field(inner, ("cliOrdId", "client_order_id")),
+        expected_symbol=_first_str_field(inner, ("symbol",)),
+    )
+
+
 def _is_not_listed(
     entry: object,
     *,
@@ -467,22 +501,31 @@ def _is_not_listed(
     nested = entry.get("order")
     if nested is not None and (not isinstance(nested, dict) or bool(nested)):
         return False
-    return not (
-        _id_field_contradicts(entry, ("orderId", "order_id"), expected_order_id)
-        or _id_field_contradicts(entry, ("cliOrdId", "client_order_id"), expected_client_order_id)
-        or _symbol_field_contradicts(entry, expected_symbol)
+    return not _entry_identity_contradicts(
+        entry,
+        expected_order_id=expected_order_id,
+        expected_client_order_id=expected_client_order_id,
+        expected_symbol=expected_symbol,
     )
 
 
 def _validate_single_status_entry(
-    entry: object, order_id: str, symbol: str | None
+    entry: object,
+    order_id: str,
+    symbol: str | None,
+    expected_client_order_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Validate one single-order status entry, returning None only on valid absence."""
     if not isinstance(entry, dict):
         raise RuntimeError(
             f"Kraken Futures order-status answer for {order_id} has a non-dict entry"
         )
-    if _is_not_listed(entry, expected_order_id=order_id, expected_symbol=symbol):
+    if _is_not_listed(
+        entry,
+        expected_order_id=order_id,
+        expected_client_order_id=expected_client_order_id,
+        expected_symbol=symbol,
+    ):
         return None
     nested = entry.get("order")
     if nested is not None and not isinstance(nested, dict):
@@ -493,13 +536,32 @@ def _validate_single_status_entry(
         raise RuntimeError(
             f"Kraken Futures not-found marker for {order_id} has invalid payload or identity"
         )
+    if _entry_identity_contradicts(
+        entry,
+        expected_order_id=order_id,
+        expected_client_order_id=expected_client_order_id,
+        expected_symbol=symbol,
+    ):
+        raise RuntimeError(
+            f"Kraken Futures order-status entry for {order_id} has contradictory outer identity"
+        )
     return entry
 
 
-def _extract_dict_order_status_entry(
-    result: dict[str, Any], order_id: str, symbol: str | None
+def _extract_order_status_entry(
+    result: object,
+    order_id: str,
+    symbol: str | None,
+    expected_client_order_id: str | None = None,
 ) -> dict[str, Any] | None:
-    """Extract one validated order-status entry from a dict reply, or None on valid absence."""
+    """Extract one validated order-status entry from a reply, or None on valid absence."""
+    if not isinstance(result, dict):
+        raise RuntimeError(f"Kraken Futures order-status answer for {order_id} is not a dict")
+    if "result" in result and result["result"] != "success":
+        raise RuntimeError(
+            f"Kraken Futures order-status answer for {order_id} "
+            f"reported result={result['result']!r}"
+        )
     orders = result.get("orders")
     if not isinstance(orders, list):
         raise RuntimeError(
@@ -511,7 +573,9 @@ def _extract_dict_order_status_entry(
         raise RuntimeError(
             f"Kraken Futures order-status answer for {order_id} returned {len(orders)} entries"
         )
-    return _validate_single_status_entry(orders[0], order_id, symbol)
+    return _validate_single_status_entry(
+        orders[0], order_id, symbol, expected_client_order_id=expected_client_order_id
+    )
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
@@ -2279,6 +2343,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         symbol: str | None = None,
         *,
         expected_amount: float | None = None,
+        expected_client_order_id: str | None = None,
     ) -> ExchangeOrderSnapshot:
         """Fetch order details from Kraken Futures.
 
@@ -2287,15 +2352,17 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Args:
             order_id: Exchange order ID.
-            symbol: Native symbol (unused, kept for interface compatibility).
+            symbol: Native symbol used to validate echoed symbol identity.
             expected_amount: Optional caller-known original order size used to
                 disambiguate ``get_orders_status`` ``quantity`` semantics.
+            expected_client_order_id: Optional caller-known client order ID used
+                to reject contradictory outer or absence-marker identity.
 
         Returns:
             ExchangeOrderSnapshot with current order state.
 
         Raises:
-            RuntimeError: If API credentials are missing.
+            RuntimeError: If API credentials are missing or the reply is malformed.
             Exception: If order fetch fails.
         """
         self._require_authenticated()
@@ -2307,11 +2374,12 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(trade_client),
             sync_call=lambda: trade_client.get_orders_status(orderIds=[order_id]),
         )
-        if isinstance(result, dict):
-            entry = _extract_dict_order_status_entry(result, order_id, symbol)
-        else:
-            orders = result.get("orders", [])
-            entry = cast(dict[str, Any], orders[0])
+        entry = _extract_order_status_entry(
+            result,
+            order_id,
+            symbol,
+            expected_client_order_id=expected_client_order_id,
+        )
         if entry is not None:
             return self._convert_status_entry(entry, expected_amount=expected_amount)
         ended = (
@@ -2687,6 +2755,10 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         """
         inner = entry.get("order", {})
         if inner:
+            if not isinstance(inner, dict) or _outer_inner_identity_contradicts(entry, inner):
+                raise RuntimeError(
+                    "Kraken Futures order-status entry disagrees with its nested order identity"
+                )
             merged = {**inner, "status": entry.get("status", inner.get("status", "placed"))}
         else:
             merged = entry
@@ -2745,6 +2817,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             raise RuntimeError(
                 f"Kraken Futures order-status response lacks an 'orders' list for "
                 f"{client_order_id}: cannot answer authoritatively ({result})"
+            )
+        if "result" in result and result["result"] != "success":
+            raise RuntimeError(
+                f"Kraken Futures order-status response for {client_order_id} "
+                f"reported result={result['result']!r}"
             )
         if not orders or (
             len(orders) == 1

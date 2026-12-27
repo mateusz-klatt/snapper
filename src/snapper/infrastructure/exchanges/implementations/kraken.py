@@ -2368,12 +2368,20 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"Failed to cancel order {order_id}: {e}")
             raise
 
-    async def get_order(self, order_id: str, symbol: str | None = None) -> ExchangeOrderSnapshot:
+    async def get_order(
+        self,
+        order_id: str,
+        symbol: str | None = None,
+        *,
+        retry_rate_limit_errors: bool = True,
+    ) -> ExchangeOrderSnapshot:
         """Fetch details of a specific order.
 
         Args:
             order_id: Exchange order ID.
             symbol: Trading pair (optional).
+            retry_rate_limit_errors: Whether rate-limit errors should back off
+                and retry inside ``_with_retry``.
 
         Returns:
             Order snapshot with current status.
@@ -2390,12 +2398,17 @@ class KrakenExchangeClient(ExchangeClientBase):
                 try:
                     ccxt_symbol = native_to_ccxt(symbol)
                 except ValueError:
-                    return await self._get_order_native(order_id, symbol)
+                    return await self._get_order_native(
+                        order_id,
+                        symbol,
+                        retry_rate_limit_errors=retry_rate_limit_errors,
+                    )
             order_data = await self._with_retry(
                 self._ccxt_client.fetch_order,
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
+                retry_rate_limit_errors=retry_rate_limit_errors,
                 egress_kind="private_idempotent_read",
                 egress_operation="fetch_order",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
@@ -2405,7 +2418,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"Failed to get order {order_id}: {e}")
             raise
 
-    async def _get_order_native(self, order_id: str, symbol: str) -> ExchangeOrderSnapshot:
+    async def _get_order_native(
+        self,
+        order_id: str,
+        symbol: str,
+        *,
+        retry_rate_limit_errors: bool = True,
+    ) -> ExchangeOrderSnapshot:
         """Fetch one order via the native User REST API.
 
         Fallback for CCXT-unmapped (native-only) symbols so an order
@@ -2417,6 +2436,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         Args:
             order_id: Venue order id (txid).
             symbol: Native symbol expected on the order.
+            retry_rate_limit_errors: Whether rate-limit errors should back off
+                and retry inside ``_with_retry``.
 
         Returns:
             The converted order snapshot.
@@ -2430,6 +2451,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             user_client.get_orders_info,
             order_id,
             retry_network_errors=False,
+            retry_rate_limit_errors=retry_rate_limit_errors,
             egress_kind="private_idempotent_read",
             egress_operation="native_get_orders_info",
             egress_target=spot_sdk_proxy_target(user_client),

@@ -61,6 +61,10 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken_futures import (
+    KrakenFuturesExchangeClient,
+)
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -92,28 +96,35 @@ _TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
     "expired": ExchangeOrderStatusEnum.EXPIRED.value,
 }
 _RECONCILE_CURSORS: dict[tuple[str, str], str] = {}
-_UNAVAILABLE_LOOKUP_ERRORS: Final[tuple[type[BaseException], ...]] = (
+_TRANSPORT_CAUSE_ERRORS: Final[tuple[type[BaseException], ...]] = (
     TimeoutError,
     ConnectionError,
-    OrderNotFoundError,
-    CircuitBreakerOpenError,
-    ccxt.RequestTimeout,
-    ccxt.ExchangeNotAvailable,
-    ccxt.RateLimitExceeded,
-    ccxt.DDoSProtection,
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
     httpx.TimeoutException,
     httpx.NetworkError,
 )
+_UNAVAILABLE_LOOKUP_ERRORS: Final[tuple[type[BaseException], ...]] = (
+    *_TRANSPORT_CAUSE_ERRORS,
+    OrderNotFoundError,
+    CircuitBreakerOpenError,
+    ccxt.RequestTimeout,
+)
 """Lookup errors proving the venue was unreachable or authoritatively did not list the order.
 
-Broad library base classes such as ``ccxt.NetworkError`` (which includes
-``InvalidNonce``), ``ccxt.OrderNotFound`` (which CCXT also raises on malformed
-Kraken envelopes), and ``requests.RequestException`` (which includes response
-decoding errors) are intentionally excluded so any malformed or ambiguous reply
-keeps the unresolved order fail-closed instead of falling back to local events.
+Broad or ambiguous CCXT classes such as ``ccxt.NetworkError`` (without a
+concrete transport cause), ``ccxt.ExchangeNotAvailable``, ``ccxt.DDoSProtection``,
+``ccxt.RateLimitExceeded``, ``ccxt.OrderNotFound``, and ``requests.RequestException``
+are intentionally excluded because CCXT can raise them from malformed or
+contradictory HTTP 200 envelopes.
 """
+
+
+def _is_unavailable_lookup_error(exc: BaseException) -> bool:
+    """Return whether ``exc`` proves transport unavailability or validated absence."""
+    if isinstance(exc, _UNAVAILABLE_LOOKUP_ERRORS):
+        return True
+    return type(exc) is ccxt.NetworkError and isinstance(exc.__cause__, _TRANSPORT_CAUSE_ERRORS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,22 +309,38 @@ class LiveHaltVenueGuard:
             return
         await self._record_reconciled_cancel(episode_id, item, resolved_status)
 
+    async def _fetch_venue_order(self, item: UnresolvedVenueCancel) -> ExchangeOrderSnapshot:
+        """Query the venue for one missing target with adapter-specific strictness."""
+        if isinstance(self.client, KrakenExchangeClient):
+            return await self.client.get_order(
+                item.exchange_order_id,
+                item.instrument,
+                retry_rate_limit_errors=False,
+            )
+        if isinstance(self.client, KrakenFuturesExchangeClient):
+            return await self.client.get_order(
+                item.exchange_order_id,
+                item.instrument,
+                expected_client_order_id=item.client_order_id,
+            )
+        return await self.client.get_order(item.exchange_order_id, item.instrument)
+
     async def _lookup_terminal_venue_status(
         self, item: UnresolvedVenueCancel
     ) -> _VenueLookupOutcome:
         """Ask the venue for one missing target's status without trusting contradictions."""
         try:
             async with asyncio.timeout(self.reconcile_lookup_timeout_seconds):
-                snapshot = await self.client.get_order(item.exchange_order_id, item.instrument)
-        except _UNAVAILABLE_LOOKUP_ERRORS as exc:
-            logger.warning(
-                "[{}] Live halt could not confirm ended venue order {}: {}",
-                self.exchange,
-                item.exchange_order_id,
-                type(exc).__name__,
-            )
-            return _VenueLookupOutcome("unavailable")
+                snapshot = await self._fetch_venue_order(item)
         except Exception as exc:
+            if _is_unavailable_lookup_error(exc):
+                logger.warning(
+                    "[{}] Live halt could not confirm ended venue order {}: {}",
+                    self.exchange,
+                    item.exchange_order_id,
+                    type(exc).__name__,
+                )
+                return _VenueLookupOutcome("unavailable")
             logger.warning(
                 "[{}] Live halt ignored unexpected venue lookup error for order {}: {}",
                 self.exchange,

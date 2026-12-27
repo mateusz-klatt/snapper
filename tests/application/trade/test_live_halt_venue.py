@@ -1441,10 +1441,23 @@ async def test_reconcile_real_kraken_spot_native_contradiction_blocks_cached_fal
     [
         ccxt.OrderNotFound("ambiguous ccxt missing order"),
         ccxt.InvalidNonce("bad nonce"),
+        ccxt.ExchangeNotAvailable("ambiguous ccxt envelope error"),
+        ccxt.DDoSProtection("ambiguous ccxt ddos error"),
+        ccxt.RateLimitExceeded("ambiguous ccxt rate limit"),
+        ccxt.NetworkError("unattributed network error"),
         requests.exceptions.JSONDecodeError("bad json", "", 0),
         ValueError("Order not found"),
     ],
-    ids=["ccxt-order-not-found", "ccxt-invalid-nonce", "requests-json-decode", "bare-value-error"],
+    ids=[
+        "ccxt-order-not-found",
+        "ccxt-invalid-nonce",
+        "ccxt-exchange-not-available",
+        "ccxt-ddos-protection",
+        "ccxt-rate-limit-exceeded",
+        "ccxt-bare-network-error",
+        "requests-json-decode",
+        "bare-value-error",
+    ],
 )
 async def test_reconcile_non_allowlisted_lookup_error_blocks_cached_fallback(
     halt_repo: SQLAlchemyRepository, error: Exception
@@ -1453,10 +1466,12 @@ async def test_reconcile_non_allowlisted_lookup_error_blocks_cached_fallback(
 
     Given: An unresolved venue order with a valid post-observation ``order_terminal`` event.
     When: ``get_order`` raises a non-allowlisted exception such as raw
-        ``ccxt.OrderNotFound``, ``ccxt.InvalidNonce``, ``requests.exceptions.JSONDecodeError``,
-        or bare ``ValueError``, and later raises an allowlisted ``TimeoutError``.
+        ``ccxt.OrderNotFound``, ``ccxt.InvalidNonce``, ``ccxt.ExchangeNotAvailable``,
+        ``ccxt.DDoSProtection``, ``ccxt.RateLimitExceeded``, unattributed
+        ``ccxt.NetworkError``, ``requests.exceptions.JSONDecodeError``, or bare
+        ``ValueError``, and later raises a trusted transport error.
     Then: The non-allowlisted error leaves the order unresolved without touching
-        the cached event, while the transport timeout settles via the cache.
+        the cached event, while the transport error settles via the cache.
     """
     await set_live_mode(halt_repo, "halted")
     state = (await stop(halt_repo)).state
@@ -1492,10 +1507,118 @@ async def test_reconcile_non_allowlisted_lookup_error_blocks_cached_fallback(
             session, state.episode_id, state.latched_at
         )
 
-    client.get_order = AsyncMock(side_effect=TimeoutError("transport timeout"))
+    transport_network_error = ccxt.NetworkError("connection reset")
+    transport_network_error.__cause__ = requests.exceptions.ConnectionError("reset")
+    client.get_order = AsyncMock(side_effect=transport_network_error)
     await guard.enforce()
     async with halt_repo.session() as session:
         assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []
+
+
+async def test_reconcile_real_kraken_spot_ccxt_contradictory_http200_and_rate_limit_stay_unresolved(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Block cached fallback on real CCXT contradictory HTTP 200 and rate-limit replies.
+
+    Given: An unresolved Kraken Spot order with a valid cached ``order_terminal``
+        event and a real :class:`KrakenExchangeClient` backed by a real synchronous
+        ``ccxt.kraken`` instance whose HTTP transport is mocked offline.
+    When: QueryOrders returns HTTP 200 carrying ``EService:Unavailable`` alongside
+        ``status="open"`` for the target order, or raises ``ccxt.RateLimitExceeded``
+        under a short lookup timeout.
+    Then: Both stay unresolved without falling back to the cached terminal or
+        sleeping into a ``TimeoutError`` reclassification.
+    """
+    await set_live_mode(halt_repo, "halted")
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+
+    client = KrakenExchangeClient(api_key="test-key", api_secret="test-secret")
+    real_ccxt = ccxt.kraken({"apiKey": "test-key", "secret": "dGVzdC1zZWNyZXQ="})
+    real_ccxt.markets = {"BTC/USD": {"id": "XXBTZUSD", "symbol": "BTC/USD"}}
+    real_ccxt.markets_by_id = {"XXBTZUSD": [real_ccxt.markets["BTC/USD"]]}
+    client._ccxt_client = real_ccxt
+
+    async def _dispatch(*, sync_call: Any, **_kwargs: Any) -> Any:
+        return sync_call()
+
+    monkeypatch.setattr(client, "_dispatch_routed_rest", _dispatch)
+    monkeypatch.setattr(kraken_module, "native_to_ccxt", lambda _sym: "BTC/USD")
+    monkeypatch.setattr(
+        client,
+        "get_orders",
+        AsyncMock(return_value=[_snapshot("spot-ccxt", ExchangeOrderStatusEnum.OPEN)]),
+    )
+    monkeypatch.setattr(client, "cancel_order", AsyncMock(side_effect=TimeoutError("timeout")))
+    guard = LiveHaltVenueGuard(
+        halt_repo,
+        client,
+        "kraken",
+        HALT_WALLET,
+        SequenceTracker(),
+        reconcile_lookup_timeout_seconds=0.05,
+    )
+    await guard.enforce()
+
+    event_time = datetime.now(UTC) + timedelta(seconds=1)
+    cached = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        client_order_id="spot-ccxt",
+        exchange_order_id="venue-spot-ccxt",
+        status="canceled",
+        cum_fill_size=0.0,
+        received_at=event_time,
+        timestamp=event_time,
+        session_id=str(uuid7()),
+        sequence_id=1,
+    )
+    assert await halt_repo.insert_order_terminal_once(cached)
+
+    contradictory_http200 = json.dumps(
+        {
+            "error": ["EService:Unavailable"],
+            "result": {"venue-spot-ccxt": {"status": "open"}},
+        }
+    )
+
+    def _mock_fetch(
+        _url: str, _method: str = "GET", _headers: Any = None, _body: Any = None
+    ) -> Any:
+        real_ccxt.handle_errors(
+            200,
+            "OK",
+            _url,
+            _method,
+            {},
+            contradictory_http200,
+            json.loads(contradictory_http200),
+            {},
+            {},
+        )
+        return json.loads(contradictory_http200)
+
+    monkeypatch.setattr(real_ccxt, "fetch", _mock_fetch)
+    monkeypatch.setattr(client, "get_orders", AsyncMock(return_value=[]))
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-spot-ccxt" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    monkeypatch.setattr(
+        real_ccxt, "fetch_order", MagicMock(side_effect=ccxt.RateLimitExceeded("429"))
+    )
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-spot-ccxt" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
 
 
 async def test_reconcile_real_kraken_futures_malformed_reply_blocks_cached_fallback(
@@ -1563,6 +1686,8 @@ async def test_reconcile_real_kraken_futures_malformed_reply_blocks_cached_fallb
     )
     bad_replies: list[object] = [
         {"result": "ok"},
+        {"result": "error", "orders": []},
+        {"result": "error", "orders": [{"status": "notFound", "order": {}}]},
         {"orders": None},
         ["not-a-dict"],
         {"orders": ["bad-entry"]},
@@ -1579,10 +1704,37 @@ async def test_reconcile_real_kraken_futures_malformed_reply_blocks_cached_fallb
         {"orders": [{"status": "notFound", "order": {"orderId": "venue-fut-real"}}]},
         {"orders": [{"status": "notFound", "orderId": "other-order", "order": {}}]},
         {"orders": [{"status": "notFound", "orderId": 123, "order": {}}]},
+        {
+            "orders": [
+                {
+                    "status": "notFound",
+                    "orderId": "venue-fut-real",
+                    "cliOrdId": "other-client",
+                    "order": {},
+                }
+            ]
+        },
         {"orders": [{"status": "notFound", "symbol": "PF_ETHUSD", "order": {}}]},
         {"orders": [{"status": "notFound", "symbol": 123, "order": {}}]},
         {"orders": [{"status": "ENTERED_BOOK", "order": "bad"}]},
         {"orders": [{"status": "ENTERED_BOOK", "order": ["bad"]}]},
+        {
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "orderId": "other-order",
+                    "order": {
+                        "orderId": "venue-fut-real",
+                        "cliOrdId": "fut-real",
+                        "symbol": "PF_XBTUSD",
+                        "side": "sell",
+                        "orderType": "lmt",
+                        "size": 1.0,
+                        "filled": 0.0,
+                    },
+                }
+            ]
+        },
     ]
     for bad_reply in bad_replies:
         trade_mock.get_orders_status.return_value = bad_reply
@@ -1663,12 +1815,39 @@ async def test_reconcile_real_kraken_futures_empty_orders_list_settles_via_cache
 
     monkeypatch.setattr(client, "get_orders", AsyncMock(return_value=[]))
     trade_mock.get_orders_status.return_value = {
+        "result": "error",
+        "orders": [],
+    }
+    with pytest.raises(RuntimeError, match="result='error'"):
+        await client.find_order_by_client_id("fut-empty")
+
+    trade_mock.get_orders_status.return_value = {
+        "orders": [
+            {
+                "status": "cancelled",
+                "orderId": "other-order",
+                "order": {
+                    "orderId": "venue-fut-empty",
+                    "cliOrdId": "fut-empty",
+                    "symbol": "PF_XBTUSD",
+                    "side": "sell",
+                    "orderType": "lmt",
+                    "size": 1.0,
+                    "filled": 0.0,
+                },
+            }
+        ]
+    }
+    with pytest.raises(RuntimeError, match="nested order identity"):
+        await client.find_order_by_client_id("fut-empty")
+
+    trade_mock.get_orders_status.return_value = {
         "orders": [{"status": "notFound", "symbol": "PF_XBTUSD", "order": {}}]
     }
     with pytest.raises(OrderNotFoundError):
         await client.get_order("venue-fut-empty")
 
-    trade_mock.get_orders_status.return_value = {"orders": []}
+    trade_mock.get_orders_status.return_value = {"result": "success", "orders": []}
     await guard.enforce()
     async with halt_repo.session() as session:
         assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []
