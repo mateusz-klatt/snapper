@@ -533,7 +533,9 @@ final quantity. A reported fill that isn't booked still holds it.
 An order that Kraken calls cancelled goes through the same review if its filled
 quantity is missing or contradicts the size of the order. Such a status counts
 as a read only if the list of fills can be read as well. An empty list counts, a
-failed or unusable one doesn't.
+failed or unusable one doesn't. A list with a row that names no order may lack a
+fill: its known fills are booked, but it never ends a review. A contradictory
+quantity that is higher than what is booked holds the order like a reported fill.
 
 #### Ghost-order adoption and dispatched-command verification
 

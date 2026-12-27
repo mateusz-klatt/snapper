@@ -233,6 +233,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFill
+from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFills
 from snapper.infrastructure.exchanges.implementations.kraken_futures import total_fill_size
 from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
@@ -9496,17 +9497,20 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_name: Executor exchange.
 
         Returns:
-            The listed fills of the order, or None if the list can't be read or used.
+            The listed fills of the order, or None if the list can't be read or used,
+            or may lack a fill.
         """
         client = cast(KrakenFuturesExchangeClient, self.exchange_client)
-        fills = await self._fetch_native_order_fills(client, exchange_oid, exchange_name)
-        if fills:
+        listed = await self._fetch_native_order_fills(client, exchange_oid, exchange_name)
+        if listed is None:
+            return None
+        if listed.fills:
             async with pending.fill_lock:
                 if self.pending_orders.get(pending.request.client_order_id) is pending:
                     self._update_cancel_fill_floor(
-                        pending, reported_filled=total_fill_size(fills), proven_filled=None
+                        pending, reported_filled=total_fill_size(listed.fills), proven_filled=None
                     )
-        return fills
+        return listed.fills if listed.complete else None
 
     @staticmethod
     def _build_native_recovered_fill_update(
@@ -9550,7 +9554,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         client: KrakenFuturesExchangeClient,
         exchange_oid: str,
         exchange_name: OrderExchange,
-    ) -> list[KrakenFuturesOrderFill] | None:
+    ) -> KrakenFuturesOrderFills | None:
         """Fetch per-fill venue records for a held Kraken Futures cancel, failing closed on error."""
         try:
             fills = await client.get_order_fills(exchange_oid)
@@ -9560,9 +9564,10 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 f"{exchange_oid}: {exc}"
             )
             return None
-        if fills is None:
+        if fills is None or not fills.complete:
             logger.warning(
-                f"[{exchange_name}] Native held-cancel fills of {exchange_oid} are unusable"
+                f"[{exchange_name}] Native held-cancel fills of {exchange_oid} are "
+                f"{'unusable' if fills is None else 'incomplete'}"
             )
         return fills
 
@@ -9726,11 +9731,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if target_filled is None:
             return
-        venue_fills = await self._fetch_native_order_fills(
+        listed = await self._fetch_native_order_fills(
             self.exchange_client, exchange_oid, exchange_name
         )
-        if not venue_fills:
+        if listed is None or not listed.fills:
             return
+        venue_fills = listed.fills
         unmatched = self._select_native_unmatched_fills(
             exchange_name, exchange_oid, pending, venue_fills, target_filled
         )
@@ -10867,7 +10873,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             pending.forget_inferred_fill()
             return False
-        if self._end_needs_review(pending, snapshot) and await self._review_unproven_end(
+        if self._end_needs_review(snapshot) and await self._review_unproven_end(
             exchange_oid, pending, snapshot
         ):
             return False
@@ -10952,9 +10958,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> bool:
         """Check that the venue's fills add up to ``filled`` and are all booked by id."""
         client = cast(KrakenFuturesExchangeClient, self.exchange_client)
-        fills = await self._fetch_native_order_fills(client, exchange_oid, exchange_name) or []
-        return self._native_fills_match_total(fills, filled) and all(
-            self._has_published_exec_id(fill.fill_id, pending) for fill in fills
+        listed = await self._fetch_native_order_fills(client, exchange_oid, exchange_name)
+        return (
+            listed is not None
+            and listed.complete
+            and self._native_fills_match_total(listed.fills, filled)
+            and all(self._has_published_exec_id(fill.fill_id, pending) for fill in listed.fills)
         )
 
     def _is_unproven_native_cancel(self, snapshot: ExchangeOrderSnapshot) -> bool:
@@ -10965,25 +10974,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             and not getattr(snapshot, "filled_reported", True)
         )
 
-    def _end_needs_review(
-        self, pending: PendingOrderState, snapshot: ExchangeOrderSnapshot
-    ) -> bool:
-        """Say whether a venue read shows an end that nothing else would hold open.
+    def _end_needs_review(self, snapshot: ExchangeOrderSnapshot) -> bool:
+        """Say whether a venue read shows an end without proving the final fill.
 
         Kraken Futures can leave the filled quantity of a cancelled order empty,
         or state one that contradicts the size of the order. Such a number is no
         evidence, so the end is treated like one that is only inferred from the
-        fills. While the number is higher than what is booked, the fill
-        reconciliation holds the order instead.
-
-        Args:
-            pending: Tracked order that the venue no longer lists as open.
-            snapshot: Venue read of that order.
+        fills.
         """
-        return _is_inferred_end(snapshot) or (
-            self._is_unproven_native_cancel(snapshot)
-            and covers_fill_quantity(pending.last_seen_cum_qty, snapshot.filled)
-        )
+        return _is_inferred_end(snapshot) or self._is_unproven_native_cancel(snapshot)
 
     async def _review_unproven_end(
         self,
@@ -11016,6 +11015,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         async with pending.fill_lock:
             if self.pending_orders.get(pending.request.client_order_id) is not pending:
                 return True
+            self._update_cancel_fill_floor(
+                pending, reported_filled=snapshot.filled, proven_filled=None
+            )
             terminal = self._disappeared_terminal(exchange_oid, pending, snapshot)
             pending.remember_terminal(terminal, private_stream=False)
             await self._record_or_hold_order_terminal(
@@ -11045,13 +11047,15 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Without this a repeated cancel reply or stream frame that states no
         quantity could close the order before the deferred booking runs. An
         order that was closed during the read is left alone, so that a later
-        report can still reopen it.
+        report can still reopen it. A contradictory quantity of a Kraken Futures
+        cancel proves nothing, but it holds the order as well.
 
         Args:
             pending: Tracked order with a requested cancel or stream terminal.
             snapshot: Venue read whose filled quantity is not booked yet.
         """
-        if not getattr(snapshot, "filled_reported", True) or (
+        reported = getattr(snapshot, "filled_reported", True)
+        if not (reported or self._is_unproven_native_cancel(snapshot)) or (
             pending.confirmed_requested_cancel is None and pending.stream_terminal_pending is None
         ):
             return

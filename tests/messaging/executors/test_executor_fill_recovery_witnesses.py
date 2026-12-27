@@ -2478,15 +2478,16 @@ async def test_kraken_futures_conflicting_positive_fill_stays_held_for_readback(
         )
         await executor._handle_cancel_result(cancel, snapshot, ExchangeEnum.KRAKEN_FUTURES)
         assert pending.cancel_event_held is True
-        assert pending.cancel_reported_filled == pytest.approx(expected_observed)
-        assert pending.cancel_proven_filled is None
         assert publish_cancel.await_count == 0
     else:
         assert executor.exchange_client is not None
         executor.exchange_client.get_order = AsyncMock(return_value=snapshot)
         await executor._reconcile_disappeared_order(ExchangeEnum.KRAKEN_FUTURES, "ex-1", pending)
 
-    assert record_terminal.await_count == 0
+    recorded = [call.args[1]["cum_fill_size"] for call in record_terminal.await_args_list]
+    assert recorded == ([] if path == "cancel-event" else [None])
+    assert pending.cancel_reported_filled == pytest.approx(expected_observed)
+    assert pending.cancel_proven_filled is None
     assert ledger == []
     assert order.client_order_id in executor.pending_orders
 

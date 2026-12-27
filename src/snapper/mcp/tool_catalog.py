@@ -10,6 +10,7 @@ from snapper.auth.domain.permissions import get_effective_permissions
 from snapper.auth.domain.permissions import is_ai_review_decision_capable
 from snapper.auth.schemas.tokens import MCPOAuthAccessTokenClaims
 from snapper.auth.schemas.tokens import TokenClaims
+from snapper.mcp.oauth.scopes import SNAPPER_FUTURES
 
 type ToolVisibilityPredicate = Callable[[TokenClaims], bool]
 type ToolVisibilityRule = Permission | ToolVisibilityPredicate
@@ -47,6 +48,14 @@ def _is_history_visible(claims: TokenClaims, permission: Permission) -> bool:
     return permission in granted and (is_owner_oauth or not is_agent)
 
 
+def _is_futures_keeper_visible(claims: TokenClaims) -> bool:
+    """Admit only an OAuth login whose owner approved the scope of the futures keeper.
+
+    No permission stands for it, so no role and no long-lived token ever has it.
+    """
+    return isinstance(claims, MCPOAuthAccessTokenClaims) and SNAPPER_FUTURES in claims.scope.split()
+
+
 MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "list_instruments": Permission.READ_MARKET_DATA,
     "get_order_instrument": Permission.READ_MARKET_DATA,
@@ -68,6 +77,9 @@ MCP_TOOL_VISIBILITY_POLICY: dict[str, ToolVisibilityRule] = {
     "propose_order": Permission.PROPOSE_ORDERS,
     "list_order_proposals": Permission.PROPOSE_ORDERS,
     "withdraw_order_proposal": Permission.PROPOSE_ORDERS,
+    "get_futures_keeper": _is_futures_keeper_visible,
+    "start_futures_test": _is_futures_keeper_visible,
+    "end_futures_test": _is_futures_keeper_visible,
     "get_position_cycle": Permission.READ_POSITIONS,
     "list_ai_reviews": partial(_is_history_visible, permission=Permission.READ_SIGNALS),
     "get_ai_review_aftermath": Permission.READ_SIGNALS,

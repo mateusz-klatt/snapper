@@ -5,6 +5,8 @@ from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from itertools import chain
+from itertools import repeat
 from types import SimpleNamespace
 from typing import Any
 from typing import cast
@@ -120,6 +122,24 @@ class _Venue:
                 instrument=self.order.instrument,
                 client_order_id="c1",
                 exchange_order_id="ex-1",
+            )
+        )
+
+    async def stream(self, fill_id: str) -> None:
+        """Receive a fill of 0.5 from the private stream."""
+        await self.executor._process_execution(
+            ExecutionUpdate(
+                order_id="ex-1",
+                exec_type="trade",
+                symbol="BTC-USD-PERP",
+                side=OrderSideEnum.BUY,
+                order_type=ExchangeOrderTypeEnum.LIMIT,
+                order_status=ExchangeOrderStatusEnum.OPEN,
+                timestamp=datetime.now(UTC),
+                last_qty=0.5,
+                last_price=100.0,
+                exec_id=fill_id,
+                fee_usd_equiv=0.05,
             )
         )
 
@@ -335,22 +355,7 @@ async def test_list_without_the_streamed_fill_proves_nothing(venue: _Venue, miss
     """
     await venue.cancel()
     complete = _fills(missing, 0.5)
-    streamed = complete["fills"][1]
-    await venue.executor._process_execution(
-        ExecutionUpdate(
-            order_id="ex-1",
-            exec_type="trade",
-            symbol="BTC-USD-PERP",
-            side=OrderSideEnum.BUY,
-            order_type=ExchangeOrderTypeEnum.LIMIT,
-            order_status=ExchangeOrderStatusEnum.OPEN,
-            timestamp=datetime.now(UTC),
-            last_qty=0.5,
-            last_price=100.0,
-            exec_id=str(streamed["fill_id"]),
-            fee_usd_equiv=0.05,
-        )
-    )
+    await venue.stream("fill-1")
     assert venue.booked == 0.5
     venue.library.get_fills.return_value = _fills(missing)
     await venue.reconcile(61)
@@ -473,6 +478,25 @@ async def test_order_filled_during_the_adoption_gets_no_cancel(venue: _Venue) ->
         )
     assert (venue.recorded, venue.booked) == ([], 0)
     assert venue.pending.stream_terminal_pending is None
+
+
+async def test_empty_list_without_a_status_is_no_answer(venue: _Venue) -> None:
+    """Keep the order while Kraken says nothing about it.
+
+    Given: A cancel without a quantity, a status that can't be read, and an empty list of fills.
+    When: That lasts longer than the review, and the list then shows 1.5.
+    Then: The order was still tracked, the 1.5 is booked, and a second read closes it.
+    """
+    await venue.cancel()
+    venue.library.get_orders_status.side_effect = OSError("offline")
+    for _ in range(8):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0, True)
+    venue.library.get_orders_status.side_effect = None
+    venue.library.get_fills.return_value = _fills(1.5)
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.recorded[-1]) == (1.5, False, 1.5)
 
 
 async def test_reported_part_is_booked_while_the_status_is_unavailable(venue: _Venue) -> None:
@@ -727,18 +751,18 @@ def _unusable_fills() -> _Fills:
     return fills
 
 
-def _nameless_fills() -> _Fills:
-    """Return a list of fills whose only entry doesn't say which order it belongs to."""
-    fills = _fills(2.0)
-    fills["fills"][0]["order_id"] = None
+def _incomplete_fills(*sizes: float) -> _Fills:
+    """Return a list of fills whose last entry doesn't say which order it belongs to."""
+    fills = _fills(*sizes)
+    fills["fills"][-1]["order_id"] = None
     return fills
 
 
 @pytest.mark.parametrize("answers_first", [0, 2], ids=["never-read", "read-before"])
 @pytest.mark.parametrize(
     "outage",
-    [ConnectionRefusedError("offline"), _unusable_fills(), _nameless_fills()],
-    ids=["failed", "unusable", "nameless"],
+    [ConnectionRefusedError("offline"), _unusable_fills(), _incomplete_fills(2.0)],
+    ids=["failed", "unusable", "incomplete"],
 )
 async def test_outage_of_the_fills_alone_never_closes_the_order(
     venue: _Venue, outage: OSError | _Fills, answers_first: int
@@ -768,6 +792,45 @@ async def test_outage_of_the_fills_alone_never_closes_the_order(
     for _ in range(2):
         await venue.reconcile(61)
     assert (venue.booked, venue.tracked, len(venue.ledger)) == (2.0, False, 1)
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["cancelled", "not-listed"])
+async def test_list_that_may_lack_a_fill_books_but_closes_nothing(
+    venue: _Venue, listed: bool
+) -> None:
+    """Book the known part of an incomplete list, and wait for a complete one.
+
+    Given: A cancelled order without a filled quantity, or one that Kraken no longer lists, and
+        a list with a fill of 0.5 and another row that doesn't name its order.
+    When: The review is over, and the list then shows that row as a fill of the order.
+    Then: Until then 0.5 is booked and the order still tracked. In the end both are booked once.
+    """
+    if listed:
+        venue.library.get_orders_status.return_value = _cancelled_status(2.0, None)
+    venue.library.get_fills.return_value = _incomplete_fills(0.5, 1.5)
+    await venue.cancel()
+    for _ in range(7):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0.5, True)
+    venue.library.get_fills.return_value = _fills(0.5, 1.5)
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (2.0, False, 2)
+
+
+async def test_second_look_at_the_list_must_be_complete_too(venue: _Venue) -> None:
+    """Don't call a repeated quantity final if the list has got an unknown row meanwhile.
+
+    Given: A part of 0.5 that is booked after the first read.
+    When: The next read repeats it, but the list then shows another row without its order.
+    Then: The order stays tracked without a proven quantity.
+    """
+    await venue.cancel()
+    venue.library.get_fills.return_value = _fills(0.5)
+    await venue.reconcile(61)
+    venue.library.get_fills.side_effect = chain([_fills(0.5)], repeat(_incomplete_fills(0.5, 1.5)))
+    await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, venue.pending.cancel_proven_filled) == (0.5, True, None)
 
 
 async def test_first_empty_list_after_an_outage_does_not_close_the_order(venue: _Venue) -> None:
@@ -813,6 +876,54 @@ async def test_contradictory_quantity_that_is_booked_proves_nothing(venue: _Venu
     assert venue.recorded[-1] == 1.5
 
 
+@pytest.mark.parametrize("stated_first", [True, False], ids=["first-read", "later-read"])
+async def test_contradictory_quantity_holds_the_order_until_it_is_booked(
+    venue: _Venue, stated_first: bool
+) -> None:
+    """Keep an order once Kraken has stated more than is booked, also without proof.
+
+    Given: An empty list of fills, and a status ``CANCELLED`` that once states 0.5 as filled but
+        1.0 as the size. In the other reads the filled quantity is missing.
+    When: The review is over, and the list then shows 0.5 and 1.5.
+    Then: The order was still tracked, and both fills are booked once.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    stated, missing = _cancelled_status(1.0, 0.5), _cancelled_status(2.0, None)
+    venue.library.get_orders_status.side_effect = chain(
+        [stated] if stated_first else [missing, stated], repeat(missing)
+    )
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    for _ in range(7):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked) == (0, True)
+    venue.library.get_fills.return_value = _fills(0.5, 1.5)
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (2.0, False, 2)
+
+
+async def test_queued_fill_does_not_end_the_review(venue: _Venue) -> None:
+    """Don't close an order because a queued fill reaches a contradictory quantity.
+
+    Given: A streamed fill of 0.5 that couldn't be published yet, and a status ``CANCELLED``
+        that states 0.5 as filled but 1.0 as the size.
+    When: Reconciliation publishes it, and the list of fills shows another 1.5 a minute later.
+    Then: The order stays tracked until then, and both fills are booked once.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+    with patch.object(venue.executor, "_publish_execution", AsyncMock(return_value=False)):
+        await venue.stream("fill-0")
+    assert list(venue.pending.unpublished_fills) == ["fill-0"]
+    venue.library.get_orders_status.return_value = _cancelled_status(1.0, 0.5)
+    venue.library.get_fills.return_value = _fills(0.5)
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert (venue.booked, venue.tracked) == (0.5, True)
+    venue.library.get_fills.return_value = _fills(0.5, 1.5)
+    for _ in range(2):
+        await venue.reconcile(61)
+    assert (venue.booked, venue.tracked, len(venue.ledger)) == (2.0, False, 2)
+
+
 @pytest.mark.parametrize(
     ("quantity", "filled"), [(2.0, 0.0), (1.5, 0.5)], ids=["nothing", "partial"]
 )
@@ -854,3 +965,84 @@ async def test_restart_keeps_a_cancel_without_a_proven_quantity(
     )
     assert classification == verdict
     assert (snapshot is None) is (verdict == "unverifiable")
+
+
+@pytest.mark.parametrize(
+    ("venue_status", "venue_error", "allows_zero_fill"),
+    [
+        pytest.param("REJECTED", None, True, id="ordinary-rejected"),
+        pytest.param("TRIGGER_ACTIVATION_FAILURE", None, True, id="trigger-activation-failure"),
+        pytest.param("REJECTED", "REJECTED_AFTER_EXECUTION", False, id="rejected-after-execution"),
+    ],
+)
+async def test_rejected_or_trigger_failure_executor_reconciliation_requires_proven_fill(
+    venue: _Venue,
+    venue_status: str,
+    venue_error: str | None,
+    allows_zero_fill: bool,
+) -> None:
+    """Retain tracking on unproven or contradictory terminal fills and settle proven ones.
+
+    Given: A tracked 2.0-size Kraken Futures order with zero booked fills and raw
+        get_orders_status replies carrying ordinary REJECTED, TRIGGER_ACTIVATION_FAILURE, or
+        REJECTED with error=REJECTED_AFTER_EXECUTION.
+    When: Real BaseOrderExecutor._reconcile_disappeared_order runs with filled=None, then
+        reported filled=0.0 on a fresh tracked order, and then reported partial filled=0.5
+        (first with unavailable fills, then with available fills).
+    Then: Null filled fails the read and retains tracking without emitting expired; reported
+        0.0 settles with cum_qty=0.0 for ordinary REJECTED and TRIGGER_ACTIVATION_FAILURE but
+        fails closed and retains tracking for REJECTED_AFTER_EXECUTION; reported 0.5 enters
+        fill-gap recovery, holds terminal while fills are unavailable, and settles with 0.5
+        booked once fills arrive.
+    """
+    futures = ExchangeEnum.KRAKEN_FUTURES
+
+    def status_reply(quantity: float, filled: float | None) -> dict[str, object]:
+        """Build a raw Kraken Futures get_orders_status reply for the tracked order."""
+        entry: dict[str, object] = {
+            "status": venue_status,
+            "order": {
+                "orderId": "ex-1",
+                "cliOrdId": "c1",
+                "symbol": "PF_XBTUSD",
+                "side": "buy",
+                "type": "limit",
+                "quantity": quantity,
+                "filled": filled,
+                "limitPrice": 100.0,
+            },
+        }
+        if venue_error is not None:
+            entry["error"] = venue_error
+        return {"result": "success", "orders": [entry]}
+
+    venue.library.get_orders_status.return_value = status_reply(2.0, None)
+    await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is True
+    assert venue.recorded == []
+    assert venue.booked == 0.0
+
+    zero_venue = _Venue()
+    zero_venue.library.get_orders_status.return_value = status_reply(2.0, 0.0)
+    await zero_venue.executor._reconcile_disappeared_order(futures, "ex-1", zero_venue.pending)
+    if allows_zero_fill:
+        assert zero_venue.tracked is False
+        assert zero_venue.booked == 0.0
+        assert zero_venue.recorded == [0.0]
+    else:
+        assert zero_venue.tracked is True
+        assert zero_venue.booked == 0.0
+        assert zero_venue.recorded == []
+
+    venue.library.get_orders_status.return_value = status_reply(1.5, 0.5)
+    venue.library.get_fills.return_value = _fills()
+    assert not await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is True
+    assert venue.recorded == []
+    assert venue.booked == 0.0
+
+    venue.library.get_fills.return_value = _fills(0.5)
+    assert await venue.executor._reconcile_disappeared_order(futures, "ex-1", venue.pending)
+    assert venue.tracked is False
+    assert venue.booked == pytest.approx(0.5)
+    assert venue.recorded == [0.5]

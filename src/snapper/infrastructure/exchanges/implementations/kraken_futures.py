@@ -69,6 +69,7 @@ from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_krake
 from snapper.infrastructure.exchanges.adapters.kraken_futures import parse_kraken_futures_trade
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
+from snapper.infrastructure.exchanges.ccxt_json import with_stdlib_ccxt_json
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -208,6 +209,16 @@ _CONNECT_OWNERSHIP_LOST_MSG = "WebSocket client replaced during connect"
 _QUEUE_MAX_SIZE = 10000
 _TICK_QUEUE_MAX_SIZE = 50000
 _FUTURES_PLACED_STATUSES = frozenset(_STATUS_MAP)
+_FUTURES_ORDER_STATUS_MAP: Final[dict[str, ExchangeOrderStatusEnum]] = {
+    **_STATUS_MAP,
+    "TRIGGER_PLACED": ExchangeOrderStatusEnum.OPEN,
+    "REJECTED": ExchangeOrderStatusEnum.EXPIRED,
+    "TRIGGER_ACTIVATION_FAILURE": ExchangeOrderStatusEnum.EXPIRED,
+}
+_FUTURES_CANCEL_REFUSED_STATUSES: Final[frozenset[str]] = frozenset({"rejected"})
+_FUTURES_RECOGNIZED_CANCEL_STATUSES: Final[frozenset[str]] = (
+    frozenset(_STATUS_MAP) | _FUTURES_CANCEL_REFUSED_STATUSES | frozenset({"notFound"})
+)
 _FUTURES_REFUSED_STATUSES = frozenset(
     {
         "authenticationError",
@@ -610,9 +621,183 @@ def _extract_order_status_entry(
 
 
 def _names_its_order(row: object) -> bool:
-    """Say whether a row of a fills reply states which order it belongs to."""
+    """Say whether a row of a fills reply states which order it belongs to.
+
+    An ID with spaces around it doesn't count, because it could be the one that is
+    looked for and yet doesn't match it.
+    """
     order_id = row.get("order_id") if isinstance(row, dict) else None
-    return isinstance(order_id, str) and bool(order_id.strip())
+    return isinstance(order_id, str) and order_id != "" and order_id == order_id.strip()
+
+
+def _client_ids_contradict(*payloads: dict[str, Any]) -> bool:
+    """Report whether echoed client order IDs disagree within or across reply layers."""
+    seen: str | None = None
+    for payload in payloads:
+        for key in ("cliOrdId", "client_order_id"):
+            raw = payload.get(key)
+            if raw is None:
+                continue
+            if not isinstance(raw, str) or not raw.strip():
+                return True
+            cleaned = raw.strip()
+            if seen is None:
+                seen = cleaned
+            elif cleaned != seen:
+                return True
+    return False
+
+
+def _cancel_event_type_is_cancel(event: dict[str, Any]) -> bool:
+    """Report whether an ``orderEvents`` entry carries the documented CANCEL type."""
+    event_type = event.get("type")
+    return isinstance(event_type, str) and event_type.strip().upper() == "CANCEL"
+
+
+def _cancel_event_uid_contradicts(event: dict[str, Any], order_id: str) -> bool:
+    """Report whether a CANCEL event carries a non-matching or malformed order ``uid``."""
+    raw_uid = event.get("uid")
+    if raw_uid is None:
+        return False
+    return not isinstance(raw_uid, str) or raw_uid.strip() != order_id
+
+
+def _extract_cancel_event(
+    cancel_status: dict[str, Any],
+    order_id: str,
+    symbol: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate outer ``cancelStatus`` identity and extract a single event dict when present."""
+    if _entry_identity_contradicts(
+        cancel_status, expected_order_id=order_id, expected_symbol=symbol
+    ) or _client_ids_contradict(cancel_status):
+        return None, "contradictory outer cancelStatus identity"
+    events = cancel_status.get("orderEvents")
+    if events is None or events == []:
+        return None, None
+    if not isinstance(events, list):
+        return None, "malformed orderEvents container"
+    if len(events) != 1:
+        return None, "multi-event cancel reply requires status read-back"
+    if not isinstance(events[0], dict):
+        return None, "malformed orderEvents entry"
+    return events[0], None
+
+
+def _validate_cancel_event(
+    cancel_status: dict[str, Any],
+    event: dict[str, Any],
+    order_id: str,
+    symbol: str | None,
+) -> str | None:
+    """Validate one ``orderEvents`` entry on a cancel reply, returning a read-back reason if unusable."""
+    if _entry_identity_contradicts(
+        event, expected_order_id=order_id, expected_symbol=symbol
+    ) or _client_ids_contradict(cancel_status, event):
+        return "contradictory cancel event identity"
+    if not _cancel_event_type_is_cancel(event):
+        return "non-CANCEL order event requires status read-back"
+    if _cancel_event_uid_contradicts(event, order_id):
+        return "contradictory CANCEL event uid"
+    return None
+
+
+def _extract_cancel_inline_order(
+    cancel_status: dict[str, Any],
+    status_str: str | None,
+    order_id: str,
+    symbol: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate ``cancelStatus`` and optional inline ``orderEvents`` identity.
+
+    Args:
+        cancel_status: Inner ``cancelStatus`` dictionary.
+        status_str: Non-blank venue status string on ``cancelStatus``, or None.
+        order_id: Requested Kraken Futures exchange order ID.
+        symbol: Optional expected native symbol.
+
+    Returns:
+        Tuple ``(order_data, read_back_reason)`` where ``order_data`` is a
+        validated inline CANCEL order dict ready for conversion, ``(None, None)``
+        means no inline order payload was supplied (or status was absent) and
+        identity did not contradict ``order_id``, and ``(None, reason)`` means
+        the reply must be resolved via validated status read-back.
+    """
+    event, reason = _extract_cancel_event(cancel_status, order_id, symbol)
+    if reason is not None or event is None:
+        return None, reason
+    event_reason = _validate_cancel_event(cancel_status, event, order_id, symbol)
+    if event_reason is not None:
+        return None, event_reason
+    raw_order = event.get("order")
+    if raw_order is None or raw_order == {}:
+        return None, None
+    if not isinstance(raw_order, dict):
+        return None, "malformed inline cancel order payload"
+    if (
+        _entry_identity_contradicts(raw_order, expected_order_id=order_id, expected_symbol=symbol)
+        or _client_ids_contradict(cancel_status, event, raw_order)
+        or _first_str_field(raw_order, ("orderId", "order_id")) != order_id
+    ):
+        return None, "invalid or mismatched inline order identity"
+    if status_str is None:
+        return None, None
+    if _map_kraken_status(status_str) != ExchangeOrderStatusEnum.CANCELED:
+        return None, "non-cancelled status with inline order requires status read-back"
+    return raw_order, None
+
+
+def _validate_cancel_status_field(
+    cancel_status: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Extract a recognized ``cancelStatus.status`` or report why read-back is required."""
+    if "status" not in cancel_status:
+        return None, None
+    status_raw = cancel_status["status"]
+    if not isinstance(status_raw, str) or not status_raw.strip():
+        return None, "malformed cancelStatus status field"
+    if status_raw not in _FUTURES_RECOGNIZED_CANCEL_STATUSES:
+        return None, "unrecognized cancelStatus status field"
+    return status_raw, None
+
+
+def _validate_cancel_envelope(
+    result: object,
+) -> tuple[dict[str, Any] | None, str | None, str | None]:
+    """Validate top-level cancel reply structure and extract ``(cancelStatus, status_str, reason)``."""
+    if not isinstance(result, dict):
+        return None, None, "non-dict cancel reply"
+    if "result" in result and result["result"] != "success":
+        return None, None, "non-success top-level result"
+    if "cancelStatus" not in result:
+        return None, None, None
+    raw_status = result["cancelStatus"]
+    if not isinstance(raw_status, dict):
+        return None, None, "malformed cancelStatus payload"
+    status_str, status_reason = _validate_cancel_status_field(raw_status)
+    return raw_status, status_str, status_reason
+
+
+def _status_entry_requires_positive_fill(entry: dict[str, Any]) -> bool:
+    """Report whether an order-status entry carries Kraken's post-execution rejection code."""
+    raw_error = entry.get("error")
+    return isinstance(raw_error, str) and raw_error.strip().upper() == "REJECTED_AFTER_EXECUTION"
+
+
+def _resolve_status_entry_status(
+    entry: dict[str, Any],
+    inner: dict[str, Any] | None = None,
+) -> ExchangeOrderStatusEnum:
+    """Resolve a recognized Kraken Futures ``get_orders_status`` enum value."""
+    if "status" in entry:
+        raw_status = entry["status"]
+    elif inner is not None and "status" in inner:
+        raw_status = inner["status"]
+    else:
+        raw_status = None
+    if not isinstance(raw_status, str) or raw_status not in _FUTURES_ORDER_STATUS_MAP:
+        raise RuntimeError("Kraken Futures order-status entry carries an unrecognized venue status")
+    return _FUTURES_ORDER_STATUS_MAP[raw_status]
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
@@ -683,6 +868,21 @@ class KrakenFuturesOrderFill:
     price_decimal: str | None = None
     size_decimal: str | None = None
     fee_decimal: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class KrakenFuturesOrderFills:
+    """The fills of one order in a ``get_fills()`` reply of Kraken Futures.
+
+    Attributes:
+        fills: Validated fills of the order, oldest first.
+        complete: False if the reply also has a row that doesn't say which order it
+            belongs to. That row could be a fill of this order. The listed fills can
+            still be booked, but they don't prove how much was filled in the end.
+    """
+
+    fills: list[KrakenFuturesOrderFill]
+    complete: bool = True
 
 
 def total_fill_size(fills: list[KrakenFuturesOrderFill]) -> float:
@@ -1103,7 +1303,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         self.sandbox = sandbox
         self._api_key = api_key
         self._api_secret = api_secret
-        self._ccxt_client = cast(Any, ccxt.krakenfutures)({"sandbox": sandbox, "timeout": 30000})
+        self._ccxt_client = cast(Any, ccxt.krakenfutures)(
+            with_stdlib_ccxt_json({"sandbox": sandbox, "timeout": 30000})
+        )
         self._ccxt_client.set_sandbox_mode(sandbox)
         self._market_client: Market | None = None
         self._trade_client: Trade | None = None
@@ -2294,6 +2496,27 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             return await self.get_order(order_id, symbol, expected_amount=expected_amount)
         return await self.get_order(order_id, symbol)
 
+    async def _read_back_ambiguous_cancel(
+        self,
+        order_id: str,
+        symbol: str | None,
+        expected_amount: float | None,
+        *,
+        reason: str,
+    ) -> ExchangeOrderSnapshot:
+        """Read back an order when a cancel reply cannot be trusted inline."""
+        logger.warning(
+            "cancel_order: cancel reply for {} ({}); reading back venue status",
+            order_id,
+            reason,
+        )
+        try:
+            return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
+        except Exception as exc:
+            raise AmbiguousOrderCancelError(
+                f"Cancellation reply for {order_id} ({reason}) and read-back failed"
+            ) from exc
+
     async def cancel_order(
         self,
         order_id: str,
@@ -2325,9 +2548,27 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             target=futures_sdk_proxy_target(trade_client),
             sync_call=lambda: trade_client.cancel_order(order_id=order_id),
         )
-        cancel_status = result.get("cancelStatus", {})
-        status_str = cancel_status.get("status") if isinstance(cancel_status, dict) else None
-        if not isinstance(status_str, str) or not status_str.strip():
+        cancel_status, status_str, envelope_reason = _validate_cancel_envelope(result)
+        if envelope_reason is not None:
+            return await self._read_back_ambiguous_cancel(
+                order_id,
+                symbol,
+                expected_amount,
+                reason=envelope_reason,
+            )
+        order_data: dict[str, Any] | None = None
+        if cancel_status is not None:
+            order_data, read_back_reason = _extract_cancel_inline_order(
+                cancel_status, status_str, order_id, symbol
+            )
+            if read_back_reason is not None:
+                return await self._read_back_ambiguous_cancel(
+                    order_id,
+                    symbol,
+                    expected_amount,
+                    reason=read_back_reason,
+                )
+        if status_str is None:
             try:
                 return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
             except Exception:
@@ -2337,19 +2578,16 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                     order_id,
                 )
                 raise
-        events = cancel_status.get("orderEvents", [])
-        order_data: dict[str, Any] = {}
-        if events:
-            order_data = events[0].get("order", {})
         if order_data:
             return self._convert_sdk_order(
                 {**order_data, "status": status_str},
                 quantity_role="total",
                 expected_amount=expected_amount,
             )
-        if (
-            status_str == "notFound"
-            or _map_kraken_status(status_str) == ExchangeOrderStatusEnum.CANCELED
+        mapped_status = _map_kraken_status(status_str)
+        if status_str == "notFound" or mapped_status in (
+            ExchangeOrderStatusEnum.CANCELED,
+            ExchangeOrderStatusEnum.CLOSED,
         ):
             try:
                 return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
@@ -2505,7 +2743,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         if covers_fill_quantity(order.filled, amount):
             return replace(ended, status=ExchangeOrderStatusEnum.CLOSED)
         if (
-            _reaches_back_to_order(fills, order.client_order_id)
+            all(map(_names_its_order, fills))
+            and _reaches_back_to_order(fills, order.client_order_id)
             and time.time() - order.timestamp >= _PARTIAL_END_AFTER_S + MIN_SETTLEMENT_DELAY_SECONDS
         ):
             return replace(
@@ -2518,7 +2757,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
     supports_fill_summary: bool = True
 
-    async def get_order_fills(self, order_id: str) -> list[KrakenFuturesOrderFill] | None:
+    async def get_order_fills(self, order_id: str) -> KrakenFuturesOrderFills | None:
         """Return validated per-fill execution records for ``order_id`` from ``get_fills()``.
 
         Unlike :meth:`get_order_fill_summary`, this preserves each fill's venue
@@ -2530,23 +2769,23 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         Fails closed (returns ``None``) when the fills envelope is malformed,
         any row belonging to ``order_id`` lacks a valid ``fill_id``, valid
         timezone-aware ``fillTime``, or valid positive price/size, or duplicate
-        ``fill_id`` rows disagree on normalized venue evidence. The same holds
-        when no row belongs to ``order_id`` but one doesn't name its order: such
-        a row could be the fill, so the reply proves nothing. Fee-less items
+        ``fill_id`` rows disagree on normalized venue evidence. Fee-less items
         keep ``fee_paid=None`` and ``fee_currency=None`` without guessing.
 
         Args:
             order_id: Exchange order ID whose fills should be returned.
 
         Returns:
-            Chronologically ordered list of :class:`KrakenFuturesOrderFill`,
-            empty when a usable reply has no fill of the order, or ``None`` when
-            the reply is unusable.
+            The chronologically ordered fills, empty when a usable reply has none
+            of the order, or ``None`` when the reply is unusable.
         """
         raw_fills = await self._request_fills()
         if not isinstance(raw_fills, list):
             return None
-        return self._collect_order_fills(raw_fills, order_id)
+        fills = self._collect_order_fills(raw_fills, order_id)
+        if fills is None:
+            return None
+        return KrakenFuturesOrderFills(fills, complete=all(map(_names_its_order, raw_fills)))
 
     @classmethod
     def _collect_order_fills(
@@ -2572,8 +2811,6 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 continue
             seen_by_id[record.fill_id] = record
             row_order.append((record.timestamp, idx, record.fill_id))
-        if not seen_by_id and not all(_names_its_order(row) for row in raw_fills):
-            return None
         row_order.sort(key=lambda item: (item[0], item[1]))
         return [seen_by_id[fill_id] for _, _, fill_id in row_order]
 
@@ -2798,14 +3035,25 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 raise RuntimeError(
                     "Kraken Futures order-status entry disagrees with its nested order identity"
                 )
-            merged = {**inner, "status": entry.get("status", inner.get("status", "placed"))}
+            resolved_status = _resolve_status_entry_status(entry, inner)
+            merged = inner
         else:
+            resolved_status = _resolve_status_entry_status(entry)
             merged = entry
-        return self._convert_sdk_order(
+        snapshot = self._convert_sdk_order(
             merged,
             quantity_role="status",
             expected_amount=expected_amount,
+            resolved_status=resolved_status,
         )
+        if resolved_status == ExchangeOrderStatusEnum.EXPIRED and (
+            not snapshot.filled_reported
+            or (_status_entry_requires_positive_fill(entry) and snapshot.filled <= 0.0)
+        ):
+            raise RuntimeError(
+                "Kraken Futures terminal order-status entry lacks proven fill quantity"
+            )
+        return snapshot
 
     async def find_order_by_client_id(
         self, client_order_id: str, symbol: str | None = None
@@ -3516,6 +3764,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         *,
         quantity_role: Literal["total", "status"] = "total",
         expected_amount: float | None = None,
+        resolved_status: ExchangeOrderStatusEnum | None = None,
     ) -> ExchangeOrderSnapshot:
         """Convert a Kraken Futures SDK order dict to ExchangeOrderSnapshot.
 
@@ -3531,6 +3780,8 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 (``"status"``).
             expected_amount: Optional caller-known original order size used to
                 corroborate status-endpoint ``quantity`` payloads.
+            resolved_status: Optional pre-validated order status mapped by an
+                endpoint-specific status table.
 
         Returns:
             ExchangeOrderSnapshot with mapped fields.
@@ -3541,7 +3792,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             native_symbol = kraken_futures_ws_to_native(kraken_symbol)
         except ValueError:
             native_symbol = kraken_symbol
-        status = _map_kraken_status(data.get("status", "placed"))
+        status = (
+            resolved_status
+            if resolved_status is not None
+            else _map_kraken_status(data.get("status", "placed"))
+        )
         amount, filled, remaining, filled_reported = _resolve_sdk_order_quantities(
             data,
             context=_QuantityResolutionContext(

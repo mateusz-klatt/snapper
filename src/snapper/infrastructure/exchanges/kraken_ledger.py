@@ -111,6 +111,14 @@ class KrakenLedgerPage:
 
 
 @dataclass(frozen=True)
+class KrakenLedgerCursorPage:
+    """One native cursor page. Only the next token determines whether to continue."""
+
+    entries: tuple[KrakenLedgerEntry, ...]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True)
 class KrakenTradeLedgerRefs:
     """The precise fill quantity and linked ledger postings for one Kraken trade."""
 
@@ -273,12 +281,59 @@ def parse_ledgers_payload(payload: object) -> KrakenLedgerPage:
         KrakenLedgerPermissionMissingError: When the envelope denies ledger reads.
         ValueError: When the envelope or a row is malformed.
     """
+    result, entries = _parse_ledgers_result(payload)
+    return KrakenLedgerPage(entries=entries, count=_parse_count(result.get("count")))
+
+
+def parse_ledger_cursor_token(value: object) -> str | None:
+    """Accept an absent token or preserve a non-blank opaque token exactly.
+
+    Args:
+        value: Continuation token supplied by Kraken or passed back to it.
+
+    Returns:
+        The original token, or None without a continuation.
+
+    Raises:
+        ValueError: When a token is present but is not a non-blank string.
+    """
+    return None if value is None else _text_field(value, "cursor", allow_empty=False)
+
+
+def parse_ledgers_cursor_payload(payload: object) -> KrakenLedgerCursorPage:
+    """Parse a native Kraken Ledgers cursor page with its required null count.
+
+    Args:
+        payload: JSON object returned by Ledgers with cursor pagination enabled.
+
+    Returns:
+        Parsed entries in response order and the optional continuation token.
+
+    Raises:
+        KrakenLedgerPermissionMissingError: When the envelope denies ledger reads.
+        ValueError: When the envelope, count, a row, or the cursor is malformed.
+    """
+    result, entries = _parse_ledgers_result(payload)
+    if "count" not in result or result["count"] is not None:
+        raise ValueError("Kraken ledger cursor response must contain a null count")
+    raw_cursor = result.get("cursor")
+    next_cursor = None
+    if raw_cursor is not None:
+        cursor = _as_mapping(raw_cursor, "Kraken ledger cursor is malformed")
+        next_cursor = parse_ledger_cursor_token(cursor.get("next"))
+    return KrakenLedgerCursorPage(entries=entries, next_cursor=next_cursor)
+
+
+def _parse_ledgers_result(
+    payload: object,
+) -> tuple[dict[str, object], tuple[KrakenLedgerEntry, ...]]:
+    """Read the common Ledgers envelope and its ordered postings."""
     body = _as_mapping(payload, _MALFORMED_ENVELOPE)
     _raise_for_kraken_errors(body, _MALFORMED_ENVELOPE)
     result = _as_mapping(body.get("result"), _MALFORMED_ENVELOPE)
     ledger = _as_mapping(result.get("ledger"), _MALFORMED_ENVELOPE)
     entries = tuple(_parse_ledger_entry(ledger_id, raw) for ledger_id, raw in _ledger_items(ledger))
-    return KrakenLedgerPage(entries=entries, count=_parse_count(result.get("count")))
+    return result, entries
 
 
 def parse_kraken_private_result(payload: object) -> dict[str, object]:

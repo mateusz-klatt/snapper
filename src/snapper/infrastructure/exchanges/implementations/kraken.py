@@ -92,6 +92,7 @@ from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_ticker
 from snapper.infrastructure.exchanges.adapters.kraken import parse_kraken_trade_list
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.catalog_retry import load_market_catalog
+from snapper.infrastructure.exchanges.ccxt_json import with_stdlib_ccxt_json
 from snapper.infrastructure.exchanges.contracts import AccountBalance
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
@@ -130,12 +131,15 @@ from snapper.infrastructure.exchanges.execution_wire_receipts import is_executio
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
 from snapper.infrastructure.exchanges.kraken_ledger import parse_kraken_private_result
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledger_cursor_token
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_cursor_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledgers_payload
 from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
 from snapper.infrastructure.exchanges.kraken_ledger import read_kraken_order_fills
@@ -1057,14 +1061,16 @@ class KrakenExchangeClient(ExchangeClientBase):
         self.api_key = api_key
         self.api_secret = api_secret
         self.sandbox = sandbox
-        self._ccxt_kwargs: dict[str, object] = {
-            "apiKey": api_key,
-            "secret": api_secret,
-            "sandbox": sandbox,
-            "enableRateLimit": enable_rate_limit,
-            "timeout": 30000,
-            "rateLimit": 1000,
-        }
+        self._ccxt_kwargs = with_stdlib_ccxt_json(
+            {
+                "apiKey": api_key,
+                "secret": api_secret,
+                "sandbox": sandbox,
+                "enableRateLimit": enable_rate_limit,
+                "timeout": 30000,
+                "rateLimit": 1000,
+            }
+        )
         self._ccxt_client = cast(Any, ccxt.kraken)(dict(self._ccxt_kwargs))
         self._ledger_ccxt_client: ccxt.kraken | None = None
         self._wallet_account_id: str | None = None
@@ -2903,6 +2909,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             {"start": start, "end": end, "ofs": offset},
             "privatePostLedgers",
             parse_ledgers_payload,
+        )
+
+    async def read_venue_ledger_cursor_page(
+        self, start: int, end: int, cursor: str | None = None
+    ) -> KrakenLedgerCursorPage:
+        """Read one cursor page through the same budgeted private Ledgers client.
+
+        CCXT's private Kraken path uses nested form encoding, so pass the lowercase
+        boolean wire literal explicitly.
+
+        Args:
+            start: Exclusive Unix second at the start of the original request window.
+            end: Inclusive Unix second at the end of the original request window.
+            cursor: Previous page's opaque token, or None for the initial page.
+
+        Returns:
+            The page entries and an optional next token for the same bounds.
+
+        Raises:
+            RuntimeError: When API credentials are missing.
+            KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            ValueError: When the request token or response envelope is malformed.
+        """
+        params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
+        token = parse_ledger_cursor_token(cursor)
+        if token is not None:
+            params["cursor"] = token
+        return await self._read_private_ledger_payload(
+            self._get_ledger_ccxt_client().privatePostLedgers,
+            params,
+            "privatePostLedgers",
+            parse_ledgers_cursor_payload,
         )
 
     async def read_wallet_account_id(self) -> str:

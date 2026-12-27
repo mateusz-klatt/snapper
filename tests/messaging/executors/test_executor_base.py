@@ -99,6 +99,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFills
 from snapper.infrastructure.exchanges.implementations.paper import PaperExchangeClient
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_pool import get_egress_pool
@@ -20482,7 +20483,7 @@ async def test_restarted_review_closes_when_the_venue_cannot_answer(
         assert ("c1" in ex.pending_orders) is (exchange == "kraken_futures")
         client = cast(MagicMock, ex.exchange_client)
         client.get_order.side_effect = OrderNotFoundError("c1")
-        client.get_order_fills = AsyncMock(return_value=[])
+        client.get_order_fills = AsyncMock(return_value=KrakenFuturesOrderFills([]))
         for later in (522.0, 582.0):
             clock.monotonic.return_value = later
             await _retry_terminals(ex, exchange)
@@ -20505,7 +20506,7 @@ async def test_restarted_futures_review_keeps_its_original_end() -> None:
     events[:] = [{**events[0], "cum_fill_size": None, "timestamp": recorded_at}]
     client = cast(MagicMock, ex.exchange_client)
     client.get_order.side_effect = OrderNotFoundError("c1")
-    client.get_order_fills.return_value = []
+    client.get_order_fills.return_value = KrakenFuturesOrderFills([])
     with patch.object(base_module, "time", wraps=time_module) as clock:
         clock.monotonic.return_value = 1000.0
         await ex._recover_pending_orders("kraken_futures")
@@ -21653,7 +21654,7 @@ async def test_native_due_review_respects_the_venue_answer(answer: str) -> None:
     _terminal_poll_client(client, 0.5, 100.0)
     snapshot = client.get_order.return_value
     snapshot.remaining = 0.0
-    client.get_order_fills = AsyncMock(return_value=[])
+    client.get_order_fills = AsyncMock(return_value=KrakenFuturesOrderFills([]))
     if answer == "open":
         snapshot.status = ExchangeOrderStatusEnum.OPEN
     elif answer == "filled":

@@ -97,7 +97,7 @@ def test_flat_stores_the_request() -> None:
     """
     result = CliRunner().invoke(app, [*_FLAT, "--operator", " admin "])
     assert (result.exit_code, result.stdout) == (0, "Nothing was open.\n")
-    request = _status()["last_request"]
+    request = _status()["last_rehearsal"]
     assert isinstance(request, dict)
     assert (request["mode"], request["side"], request["size"]) == ("dry_run", None, None)
     assert str(UUID(str(request["asked_by"]))) == request["asked_by"]
@@ -115,6 +115,7 @@ def test_only_an_administrator_may_ask(operator: str) -> None:
     assert result.exit_code == 1
     assert "must be an active administrator" in result.stderr
     assert _status()["last_request"] is None
+    assert _status()["last_rehearsal"] is None
 
 
 @pytest.mark.parametrize(("flags", "mode"), [([], "dry_run"), (["--confirm-real-money"], "live")])
