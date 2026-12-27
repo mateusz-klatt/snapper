@@ -33,6 +33,7 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import VenueEventInsertRow
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
@@ -893,6 +894,112 @@ async def test_reconcile_skips_write_when_newer_open_observation_arrives_in_flig
             )
         ).all()
     assert len(cancels) == 1
+
+
+async def test_reconciles_two_event_terminal_quantity_as_closed_without_claiming_cancelled(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Resolve real two-event ``order_terminal_quantity`` as ``closed``, not ``canceled``.
+
+    Given: A protective stop-loss whose modified venue cancel timed out, followed
+        by ``insert_order_terminal_once`` writing a provisional quantity-less
+        ``order_terminal`` (``status="canceled"``) and then a confirmed cumulative
+        fill appended as ``order_terminal_quantity`` (which inherits ``"canceled"``).
+    When: ``get_order`` is unavailable across consecutive guard cycles.
+    Then: The provisional row leaves the target unresolved, and once the confirmed
+        quantity row lands the target settles with ``venue_status="closed"`` so
+        protection becomes ``known`` without falsely listing a cancelled stop.
+    """
+    await seed_position(halt_repo, 1.0)
+    kept_stop = halt_order("two-ev", quantity=0.6)
+    kept_stop.order_type = "stop-loss"
+    kept_stop.exchange_order_id = "venue-two-ev"
+    await add_rows(halt_repo, kept_stop)
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    guard, client = _venue(halt_repo)
+    client.get_orders.return_value = [
+        replace(
+            _snapshot("two-ev", ExchangeOrderStatusEnum.OPEN),
+            id="venue-two-ev",
+            type=ExchangeOrderTypeEnum.STOP_LOSS,
+            amount=0.9,
+        )
+    ]
+    client.cancel_order.side_effect = TimeoutError("venue timeout")
+    await guard.enforce()
+
+    session_id = str(uuid7())
+    t1 = datetime.now(UTC) + timedelta(seconds=1)
+    provisional = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        client_order_id="two-ev",
+        exchange_order_id="venue-two-ev",
+        status="canceled",
+        cum_fill_size=None,
+        received_at=t1,
+        timestamp=t1,
+        session_id=session_id,
+        sequence_id=1,
+    )
+    assert await halt_repo.insert_order_terminal_once(provisional)
+
+    client.get_orders.return_value = []
+    client.get_order = AsyncMock(side_effect=ValueError("Order not found"))
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert f"{HALT_WALLET}:kraken:venue-two-ev" in await unresolved_halt_orders(
+            session, state.episode_id, state.latched_at
+        )
+
+    t2 = datetime.now(UTC) + timedelta(seconds=2)
+    confirmed_qty = VenueEventInsertRow(
+        event_type="order_terminal",
+        shard_key=f"kraken.{HALT_MARKET}.live",
+        wallet_public_id=HALT_WALLET,
+        exchange="kraken",
+        instrument=HALT_MARKET,
+        mode="live",
+        client_order_id="two-ev",
+        exchange_order_id="venue-two-ev",
+        status="filled",
+        cum_fill_size=0.6,
+        received_at=t2,
+        timestamp=t2,
+        session_id=session_id,
+        sequence_id=2,
+    )
+    assert not await halt_repo.insert_order_terminal_once(confirmed_qty)
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == kept_stop.public_id)
+            .values(status="filled")
+        )
+        await session.commit()
+
+    await guard.enforce()
+    async with halt_repo.session() as session:
+        assert await unresolved_halt_orders(session, state.episode_id, state.latched_at) == []
+        protection = (await live_halt_status(session)).protection
+        latest_payload = await session.scalar(
+            select(Control.payload)
+            .where(
+                Control.client_public_id == state.episode_id,
+                Control.message_type == "live-halt-venue-cancel",
+            )
+            .order_by(Control.id.desc())
+            .limit(1)
+        )
+    assert latest_payload is not None
+    assert json.loads(latest_payload)["venue_status"] == "closed"
+    assert protection.protective_cancels_state == "known"
+    assert protection.cancelled_protective_orders == ()
 
 
 async def test_reconcile_skips_write_when_episode_resets_or_already_settled_in_flight(

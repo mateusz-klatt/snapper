@@ -73,6 +73,7 @@ RECONCILE_LOOKUPS_PER_CYCLE: Final[int] = 3
 RECONCILE_LOOKUP_TIMEOUT_SECONDS: Final[float] = 10.0
 """Per-order bound on venue status lookup so slow targets cannot starve recovery."""
 
+_TERMINAL_EVENT_TYPES: Final[tuple[str, str]] = ("order_terminal", "order_terminal_quantity")
 _TERMINAL_EVENT_TO_VENUE_STATUS: Final[dict[str, str]] = {
     "canceled": ExchangeOrderStatusEnum.CANCELED.value,
     "cancelled": ExchangeOrderStatusEnum.CANCELED.value,
@@ -217,12 +218,19 @@ class LiveHaltVenueGuard:
     async def _confirmed_terminal_event_status(
         self, session: AsyncSession, item: UnresolvedVenueCancel
     ) -> str | None:
-        """Confirm an ended order only from a post-observation proven ``order_terminal`` event."""
+        """Confirm an ended order only from proven post-observation terminal events.
+
+        Reads both ``order_terminal`` and ``order_terminal_quantity`` appended by
+        ``insert_order_terminal_once`` when confirmed cumulative quantity arrives
+        after a quantity-less terminal. Because ``order_terminal_quantity``
+        inherits the first row's status instead of proving cancellation itself, it
+        settles the audit as ``closed`` rather than ``canceled``.
+        """
         events = (
             await session.scalars(
                 select(VenueEvent)
                 .where(
-                    VenueEvent.event_type == "order_terminal",
+                    VenueEvent.event_type.in_(_TERMINAL_EVENT_TYPES),
                     VenueEvent.mode == "live",
                     VenueEvent.wallet_public_id == self.wallet_public_id,
                     VenueEvent.exchange == self.exchange,
@@ -243,8 +251,11 @@ class LiveHaltVenueGuard:
                 continue
             raw_status = (event.status or "").strip().lower()
             mapped = _TERMINAL_EVENT_TO_VENUE_STATUS.get(raw_status)
-            if mapped is not None:
-                return mapped
+            if mapped is None:
+                continue
+            if event.event_type == "order_terminal_quantity":
+                return ExchangeOrderStatusEnum.CLOSED.value
+            return mapped
         return None
 
     async def _record_reconciled_cancel(
