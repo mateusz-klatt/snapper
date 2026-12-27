@@ -15,6 +15,7 @@ import errno
 import inspect
 import socket
 from collections.abc import AsyncGenerator
+from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
@@ -1891,6 +1892,140 @@ class TestPersistOutageRetry:
 
         apns.send.assert_not_awaited()
         assert delivery_pid not in sidecar._apns_in_flight
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["apply_result", "handle_exception"])
+    async def test_post_send_apns_outcome_outage_defers_without_crashing(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, path: str
+    ) -> None:
+        """Keep the receive worker alive when DB drops right after an APNs send.
+
+        Given: A committed alert and queued APNs delivery with a live clock.
+        When: ``apns.send`` succeeds (or raises a network error) and persisting
+            the outcome hits ``ConnectionRefusedError``.
+        Then: ``_persist_and_fanout_row`` catches the classified outage, clears
+            ``_apns_in_flight``, and leaves the row for the retry loop.
+        """
+        now = datetime.now(UTC)
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        device = (await repo.list_active_notification_devices_for_user(user))[0]
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await _seed_queued_delivery(
+            repo,
+            event_public_id=event["public_id"],
+            device_public_id=device_pid,
+            user_public_id=user,
+        )
+        sidecar, apns = _make_sidecar(
+            repo,
+            send_result=MaxAttemptsExceeded() if path == "handle_exception" else None,
+            clock=lambda: now,
+        )
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event_with_outage_retry",
+            AsyncMock(return_value=(event["public_id"], [(device, delivery_pid)], [])),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", AsyncMock())
+        monkeypatch.setattr(
+            sidecar,
+            "_cancel_if_scope_revoked",
+            AsyncMock(return_value=False),
+        )
+        monkeypatch.setattr(
+            repo,
+            "get_default_languages_for_users",
+            AsyncMock(return_value={user: "en"}),
+        )
+        target_attr = "_handle_send_exception" if path == "handle_exception" else "_apply_result"
+        monkeypatch.setattr(
+            sidecar,
+            target_attr,
+            AsyncMock(side_effect=ConnectionRefusedError("postgres dropped after send")),
+        )
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), now)
+
+        apns.send.assert_awaited_once()
+        assert delivery_pid not in sidecar._apns_in_flight
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stage", ["admitted", "apply"])
+    async def test_fcm_admitted_and_apply_outage_defer_without_crashing(
+        self, repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, stage: str
+    ) -> None:
+        """Keep the receive worker alive when DB drops during FCM re-check or apply."""
+        now = datetime.now(UTC)
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        device_pid = await _seed_device(repo, user)
+        event = await _seed_alert_event(repo, user)
+        delivery_pid = await repo.insert_alert_delivery(
+            AlertDeliveryInsertRow(
+                session_id="t",
+                sequence_id=9,
+                timestamp=now,
+                alert_event_public_id=event["public_id"],
+                device_public_id=device_pid,
+                user_public_id=user,
+                status="queued",
+                attempt_count=0,
+                created_at=now,
+                expires_at=now + timedelta(hours=24),
+            )
+        )
+        fcm_row = await repo.get_delivery_by_public_id(delivery_pid)
+        assert fcm_row is not None
+        sender = MagicMock()
+
+        async def _send_calling_admitted(
+            _fid: str, _hint: object, admitted: Callable[[], Awaitable[bool]]
+        ) -> object:
+            await admitted()
+            return object()
+
+        sender.send = AsyncMock(side_effect=_send_calling_admitted)
+        real_fcm = FcmDeliveryService(repo, sender, SequenceTracker(), MagicMock())
+        monkeypatch.setattr(real_fcm, "_admitted", AsyncMock(return_value=True))
+        monkeypatch.setattr(repo, "begin_delivery_attempt", AsyncMock(return_value=1))
+        fake_target = MagicMock(firebase_installation_id="fid-1")
+        monkeypatch.setattr(
+            "snapper.application.notify.fcm_delivery.AndroidDeviceStore.delivery_target",
+            AsyncMock(return_value=fake_target),
+        )
+        if stage == "admitted":
+            real_get = repo.get_delivery_by_public_id
+            calls = 0
+
+            async def _drop_on_recheck(pid: str) -> AlertDeliveryRow | None:
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise ConnectionRefusedError("postgres dropped during admitted")
+                return await real_get(pid)
+
+            monkeypatch.setattr(repo, "get_delivery_by_public_id", _drop_on_recheck)
+        else:
+            monkeypatch.setattr(
+                real_fcm,
+                "_apply",
+                AsyncMock(side_effect=ConnectionRefusedError("postgres dropped after fcm send")),
+            )
+
+        sidecar, _ = _make_sidecar(repo, clock=lambda: now)
+        sidecar._android = real_fcm
+        monkeypatch.setattr(
+            sidecar,
+            "_insert_alert_event_with_outage_retry",
+            AsyncMock(return_value=(event["public_id"], [], [fcm_row])),
+        )
+        monkeypatch.setattr(sidecar, "_publish_alert_event_frame", AsyncMock())
+
+        await sidecar._persist_and_fanout_row(self._alert_row(), now)
+
+        sender.send.assert_awaited_once()
 
     def test_dispatch_retry_budget_covers_database_restart(self) -> None:
         """Keep total dispatch outage backoff at least 60 seconds for PG restarts."""

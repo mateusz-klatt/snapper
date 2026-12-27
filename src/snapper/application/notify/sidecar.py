@@ -1237,7 +1237,13 @@ class NotifySidecar(RegisterableProcess):
         target: _DeliveryTarget,
         attempt_number: int,
     ) -> None:
-        """Build the APNs payload, execute the bounded send, and apply its result."""
+        """Build the APNs payload, execute the bounded send, and apply its result.
+
+        APNs HTTP transport stays outside ``database_outage_boundary()``; only
+        outcome persistence is wrapped so a database drop right after the send
+        defers to the retry loop (which may resend the push, collapsed via
+        ``apns-id`` / ``apns-collapse-id``) rather than crashing the worker.
+        """
         payload = _build_apns_payload(target.event, user_language=target.user_language)
         try:
             result = await asyncio.wait_for(
@@ -1256,9 +1262,11 @@ class NotifySidecar(RegisterableProcess):
                 timeout=_APNS_SEND_TIMEOUT_S,
             )
         except Exception as exc:
-            await self._handle_send_exception(target, attempt_number, exc, self._clock())
+            with database_outage_boundary():
+                await self._handle_send_exception(target, attempt_number, exc, self._clock())
             return
-        await self._apply_result(target, attempt_number, result, self._clock())
+        with database_outage_boundary():
+            await self._apply_result(target, attempt_number, result, self._clock())
 
     async def _handle_send_exception(
         self,

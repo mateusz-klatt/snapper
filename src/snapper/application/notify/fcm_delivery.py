@@ -124,6 +124,12 @@ class FcmDeliveryService:
     async def attempt(self, row: AlertDeliveryRow, now: datetime) -> None:
         """Claim a durable attempt, then repeat binding/scope checks after OAuth acquisition.
 
+        Provider HTTP sends stay outside ``database_outage_boundary()``; only
+        database admission, re-check, and outcome writes are wrapped so a
+        transient database drop leaves the row ``queued`` for the retry loop
+        (which may resend the hint after a post-send drop) instead of crashing
+        the receive worker.
+
         Args:
             row: Queued outbox snapshot retaining its original binding and expiry.
             now: UTC boundary for checking expiry and charging the attempt.
@@ -167,18 +173,22 @@ class FcmDeliveryService:
 
         async def admitted() -> bool:
             """Reject a late OAuth completion after retirement or a terminal transition."""
-            current = await self.repo.get_delivery_by_public_id(row["public_id"])
-            fresh_event = await self.repo.get_alert_event_by_public_id(row["alert_event_public_id"])
-            return (
-                current is not None
-                and current["status"] == "queued"
-                and current["attempt_count"] == count
-                and fresh_event is not None
-                and await self._admitted(current, fresh_event)
-            )
+            with database_outage_boundary():
+                current = await self.repo.get_delivery_by_public_id(row["public_id"])
+                fresh_event = await self.repo.get_alert_event_by_public_id(
+                    row["alert_event_public_id"]
+                )
+                return (
+                    current is not None
+                    and current["status"] == "queued"
+                    and current["attempt_count"] == count
+                    and fresh_event is not None
+                    and await self._admitted(current, fresh_event)
+                )
 
         result = await self.sender.send(target.firebase_installation_id, hint, admitted)
-        await self._apply(row, count, result, self.clock())
+        with database_outage_boundary():
+            await self._apply(row, count, result, self.clock())
 
     async def _admitted(self, row: AlertDeliveryRow, event: AlertEventRow) -> bool:
         """Use current server authority and exact persisted identities before each send."""
