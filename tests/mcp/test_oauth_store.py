@@ -984,6 +984,58 @@ async def test_lost_cas_in_legacy_wrappers_restarts_cleanly_and_revokes_affected
     await repository.engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("added", "stay_connected", "is_claimed"),
+    [
+        (["offline_access"], True, True),
+        (["offline_access"], False, False),
+        ([], True, False),
+        (["offline_access", "snapper.trade"], True, False),
+    ],
+    ids=["chosen", "not-chosen", "choice-ignored", "other-scope"],
+)
+@pytest.mark.asyncio
+async def test_a_code_goes_beyond_its_request_only_by_the_owner_s_choice(
+    tmp_path: Path, added: list[str], stay_connected: bool, is_claimed: bool
+) -> None:
+    """The store itself ties the approved scopes to the request and the owner's choice.
+
+    Given a pending request for snapper.read alone.
+    When a code with more or fewer scopes than approved is linked to it.
+    Then only offline_access can be added, and only if the owner chose it.
+    """
+    repository, store = await _store(tmp_path)
+    now = datetime.now(UTC)
+    raw_request_id = TokenManager.mint_oauth_refresh_token().token
+    raw_code = TokenManager.mint_oauth_refresh_token().token
+    request = _request_row(
+        raw_request_id, public_id="00000000-0000-7000-8000-000000000201", now=now
+    )
+    request.scopes = ["snapper.read"]
+    code = _code_row(raw_code, public_id="00000000-0000-7000-8000-000000000202", now=now)
+    code.scopes = ["snapper.read", *added]
+    grant = _grant(now)
+    grant.scopes = ["snapper.read", "offline_access", "snapper.trade"]
+    await store.add_client(_client(now))
+    await store.add_grant(grant)
+    await store.add_authorization_request(request)
+
+    async with store.begin_write_transaction() as session:
+        claimed = await store.approve_authorization_request_in_tx(
+            session,
+            raw_request_id,
+            code=code,
+            resolved_at=now,
+            stay_connected=stay_connected,
+        )
+        await session.commit()
+
+    pending = await store.get_pending_authorization_request(raw_request_id, now=now)
+    linked = await store.load_authorization_code(raw_code, client_id=_CLIENT_ID)
+    assert (claimed is not None, pending is None, linked is not None) == (is_claimed,) * 3
+    await repository.engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_session_bound_store_primitives_never_commit_and_honor_caller_rollback(
     tmp_path: Path,

@@ -64,13 +64,18 @@ class OAuthAuthorizationRequestCreate:
 
 @dataclass(frozen=True, slots=True)
 class OAuthConsentApprovalCommand:
-    """Authenticated consent to an exact pending request and operator binding."""
+    """Authenticated consent to an exact pending request and operator binding.
+
+    ``stay_connected`` is the owner's own choice to add ``offline_access`` to a request
+    that left it out. It is off unless the owner turns it on.
+    """
 
     raw_request_id: str = field(repr=False)
     owner: AuthPrincipal
     operator_public_id: str | None = None
     label: str = "chatgpt"
     replace_existing_grant: bool = False
+    stay_connected: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,12 +124,19 @@ class OAuthRevocationCommand:
 
 @dataclass(frozen=True, slots=True)
 class OAuthPendingDescription:
-    """Consent-page view of one pending request, without state, redirect, or secrets."""
+    """Consent-page view of one pending request, without state, redirect, or secrets.
+
+    ``can_stay_connected`` says that the client left out ``offline_access`` although its
+    registration allows it. The owner then decides whether the connection may outlive
+    its first access token, which ends after ``access_expires_in`` seconds.
+    """
 
     client_name: str
     scopes: tuple[str, ...]
     resource: str
     expires_in: int
+    can_stay_connected: bool
+    access_expires_in: int
 
 
 @dataclass(frozen=True, slots=True)

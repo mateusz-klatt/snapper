@@ -1501,7 +1501,9 @@ in Claude.ai and ChatGPT, see their notes after the list:
     (`/oauth/authorize`). Sign in if prompted, check the client name,
     requested scopes (`snapper.read` and optionally `offline_access` and
     `snapper.account.read`),
-    and resource URL, choose the operator binding, and approve.
+    and resource URL, choose the operator binding, and approve. If the
+    assistant didn't ask for `offline_access`, the page lets you choose
+    between a short connection and one that stays.
 
 Assistant-specific notes:
 
@@ -1645,6 +1647,15 @@ token or bridge entry directly.)
     requested write scopes while `MCP_CHATGPT_READ_ONLY=true` (or when
     RFC 6749 §3.3 narrowing against the client's registered `--scope` options
     under `MCP_CHATGPT_READ_ONLY=false` dropped `snapper.read`).
+- **The connection ends after 15 minutes** — The assistant left out
+    `offline_access` when it asked for access. ChatGPT has done this when an
+    existing app was connected again. Without that scope the server issues no
+    refresh token, so the connection ends with its first access token
+    (`MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS`). Connect it again and choose
+    **Allow and stay connected** on the consent page. The page offers this
+    only if the client was registered with `--scope offline_access`. If a
+    client later refreshes without `offline_access`, the connection ends too,
+    and the server log says so.
 - **Connected, but no tools appear or tool calls fail** — Check that
     `ai_integration_enabled` is `true` (when `false`, metadata still
     returns `200`, while `/api/mcp` returns `503 feature_disabled`,
