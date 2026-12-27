@@ -18,6 +18,7 @@ from snapper.data.models import OAuthClient
 from snapper.data.models import OAuthGrant
 from snapper.data.models import OAuthRefreshToken
 from snapper.data.repository import Repository
+from snapper.mcp.oauth.scopes import OFFLINE_ACCESS
 from snapper.mcp.oauth.transaction import OAuthTransaction
 from snapper.mcp.oauth.transaction import OAuthTransactionConflictError
 
@@ -454,6 +455,7 @@ class MCPOAuthStore:
         *,
         code: OAuthAuthorizationCode,
         resolved_at: datetime,
+        stay_connected: bool = False,
     ) -> OAuthAuthorizationRequest | None:
         """Validate and claim consent/code linkage without committing or rolling back.
 
@@ -462,6 +464,8 @@ class MCPOAuthStore:
             raw_request_id: Opaque request credential; only its hash is queried.
             code: Authorization code bound to the approved request and grant.
             resolved_at: UTC instant of the terminal consent decision.
+            stay_connected: Whether the owner chose to add ``offline_access``. The request
+                keeps what the client asked for, and the code carries what was approved.
 
         Returns:
             The claimed request; None leaves invalid linkage unconsumed.
@@ -473,12 +477,15 @@ class MCPOAuthStore:
         grant = await tx.grant(code.grant_public_id, request.client_id)
         if grant is None or grant.resource != request.resource:
             return None
+        approved = set(request.scopes)
+        if stay_connected:
+            approved.add(OFFLINE_ACCESS)
         binding = (
             code.redirect_uri == request.redirect_uri
             and code.redirect_uri_provided_explicitly == request.redirect_uri_provided_explicitly
             and code.code_challenge == request.code_challenge
             and code.code_challenge_method == "S256"
-            and set(code.scopes) == set(request.scopes)
+            and set(code.scopes) == approved
             and set(code.scopes) <= set(grant.scopes)
         )
         if not binding:

@@ -251,8 +251,15 @@ class MCPOAuthService:
                 raise MCPOAuthError("invalid_request")
             self._resource(request.resource)
             scopes = self._scopes(tuple(request.scopes), client)
-            remaining = max(1, int((request.expires_at - now).total_seconds()))
-            return OAuthPendingDescription(client.client_name, scopes, request.resource, remaining)
+            return OAuthPendingDescription(
+                client_name=client.client_name,
+                scopes=scopes,
+                resource=request.resource,
+                expires_in=max(1, int((request.expires_at - now).total_seconds())),
+                can_stay_connected=OFFLINE_ACCESS not in scopes
+                and OFFLINE_ACCESS in client.allowed_scopes,
+                access_expires_in=self.config.access_token_ttl_seconds,
+            )
 
     async def approve_authorization_request(
         self, command: OAuthConsentApprovalCommand
@@ -290,13 +297,14 @@ class MCPOAuthService:
         """Commit delegate, grant, request resolution and code as one atomic consent."""
         async with self.store.begin_write_transaction() as session:
             request, client = await self._pending(OAuthTransaction(session), command.raw_request_id)
+            scopes = self._approved_scopes(request, client, stay_connected=command.stay_connected)
             identity = await self.delegate_service.resolve_oauth_delegate_in_tx(
                 session,
                 command.owner,
                 OAuthDelegateRequest(
                     client_id=client.client_id,
                     resource=request.resource,
-                    scopes=tuple(request.scopes),
+                    scopes=scopes,
                     operator_public_id=command.operator_public_id,
                     label=command.label,
                     replace_existing_grant=command.replace_existing_grant,
@@ -308,10 +316,14 @@ class MCPOAuthService:
                 raise MCPOAuthError("invalid_request")
             credential = self.token_manager.mint_oauth_refresh_token()
             code = self._build_authorization_code(
-                request, identity.grant_public_id, credential.token, now
+                request, scopes, identity.grant_public_id, credential.token, now
             )
             resolved = await self.store.approve_authorization_request_in_tx(
-                session, command.raw_request_id, code=code, resolved_at=now
+                session,
+                command.raw_request_id,
+                code=code,
+                resolved_at=now,
+                stay_connected=command.stay_connected,
             )
             if resolved is None:
                 raise MCPOAuthError("invalid_request")
@@ -320,8 +332,27 @@ class MCPOAuthService:
                 credential.token, identity.grant_public_id, request.redirect_uri, request.state
             )
 
+    def _approved_scopes(
+        self, request: OAuthAuthorizationRequest, client: OAuthClient, *, stay_connected: bool
+    ) -> tuple[str, ...]:
+        """Return the requested scopes, with ``offline_access`` only if the owner added it.
+
+        ChatGPT asked for ``offline_access`` when it was added, but left it out when it
+        reconnected. Without it there is no refresh token, so the connection ends with
+        its first access token. The registration of the client still limits the choice.
+        """
+        requested = tuple(request.scopes)
+        if not stay_connected or OFFLINE_ACCESS in requested:
+            return requested
+        return self._scopes((*requested, OFFLINE_ACCESS), client)
+
     def _build_authorization_code(
-        self, request: OAuthAuthorizationRequest, grant_id: str, raw_code: str, now: datetime
+        self,
+        request: OAuthAuthorizationRequest,
+        scopes: tuple[str, ...],
+        grant_id: str,
+        raw_code: str,
+        now: datetime,
     ) -> OAuthAuthorizationCode:
         """Build only the hash of a short-lived code linked to the exact approved request."""
         return OAuthAuthorizationCode(
@@ -332,7 +363,7 @@ class MCPOAuthService:
             redirect_uri_provided_explicitly=request.redirect_uri_provided_explicitly,
             code_challenge=request.code_challenge,
             code_challenge_method="S256",
-            scopes=list(request.scopes),
+            scopes=list(scopes),
             created_at=now,
             expires_at=now + timedelta(seconds=self.config.code_ttl_seconds),
         )
@@ -630,6 +661,13 @@ class MCPOAuthService:
                 minted.access_token, raw_refresh, minted.expires_in, scopes
             )
             await session.commit()
+            if raw_refresh is None:
+                logger.info(
+                    "MCP OAuth: client {!r} refreshed without offline_access, "
+                    "grant {} can't be renewed again",
+                    client.client_name,
+                    grant.public_id,
+                )
             return result
 
     def _successor(

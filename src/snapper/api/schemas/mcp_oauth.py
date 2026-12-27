@@ -37,6 +37,9 @@ class ConsentRequestDetail(StrictBody):
         read_only: Whether every requested scope only reads. False when the client could
             propose orders.
         expires_in: Seconds until the pending request expires.
+        can_stay_connected: Whether the client left out ``offline_access`` although its
+            registration allows it, so that the owner may add it.
+        access_expires_in: Seconds until a connection without ``offline_access`` ends.
     """
 
     client_name: str
@@ -45,6 +48,8 @@ class ConsentRequestDetail(StrictBody):
     operators: list[ConsentOperatorOption]
     read_only: bool
     expires_in: int = Field(..., ge=1)
+    can_stay_connected: bool
+    access_expires_in: int = Field(..., ge=1)
 
 
 class ConsentRequestResponse(
@@ -62,11 +67,14 @@ class ConsentApproveBody(StrictBody):
         oauth_request: Opaque pending request credential; redacted before persistence.
         operator_public_id: Selected operator, or None for the primary operator.
         replace_existing_grant: Explicit confirmation to replace an incompatible grant.
+        stay_connected: Explicit choice to add ``offline_access`` to a request that left it
+            out. Refused when the registration of the client doesn't allow it.
     """
 
     oauth_request: str = Field(..., min_length=1, max_length=512)
     operator_public_id: str | None = None
     replace_existing_grant: bool = False
+    stay_connected: bool = False
 
 
 class ConsentApproveRequest(
