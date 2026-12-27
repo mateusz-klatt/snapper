@@ -12,6 +12,7 @@ still probed exactly, over every partition.
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Final
@@ -49,6 +50,17 @@ has no absolute retry-age ceiling, so this remains an operational bound;
 the half-overlap lag warning exposes erosion before the full margin is
 spent.
 """
+
+TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL: Final = timedelta(minutes=30)
+"""Cadence at which a completed pass rewinds across :data:`TRADE_INTEGRITY_OVERLAP`.
+
+Between repeat boundaries, completed passes advance incrementally from the last
+scanned row so each tick checks only newly settled rows. Crossing a repeat
+boundary rewinds by :data:`TRADE_INTEGRITY_OVERLAP` to catch late commits
+without re-scanning six hours of trades on every pass.
+"""
+
+_OVERLAP_EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
 
 TRADE_INTEGRITY_SETTLEMENT_GRACE: Final = timedelta(minutes=5)
 """Recent interval withheld from the scan horizon for ordinary commit lag."""
@@ -840,12 +852,19 @@ def _strict_page_bound(sweep: list[Trade]) -> datetime | None:
     return max(earlier) if earlier else None
 
 
+def _overlap_due(previous_end: datetime, next_end: datetime) -> bool:
+    """Return whether ``next_end`` crossed an overlap-repeat boundary since ``previous_end``."""
+    return (next_end - _OVERLAP_EPOCH) // TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL > (
+        previous_end - _OVERLAP_EPOCH
+    ) // TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL
+
+
 def _advance_cursor(
     state: TradeIntegrityMonitorCursor,
     sweep: list[Trade],
     request: TradeIntegrityPassRequest,
 ) -> bool:
-    """Advance one page or start the next complete overlap pass.
+    """Advance one page, advance incrementally, or start the next overlap pass.
 
     A full page moves the cursor to the last scanned row and advances
     ``covered_through`` monotonically up to the greatest row timestamp
@@ -854,12 +873,13 @@ def _advance_cursor(
     every row in the page shares one timestamp, ``covered_through`` stays
     unchanged.
 
-    A partial page ends the pass, raises ``covered_through`` monotonically to
-    at least ``scan_end``, and restarts the next pass at
-    ``scan_end - TRADE_INTEGRITY_OVERLAP``. Late-commit protection is
-    unchanged because it still comes from re-reading that six-hour overlap on
-    the next pass; per-page updates make the reported coverage metric honest
-    during long passes without changing detection correctness.
+    A partial page ends the pass and raises ``covered_through`` monotonically
+    to at least ``scan_end``. When ``next_end`` crosses a
+    :data:`TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL` boundary, the next pass
+    rewinds to ``scan_end - TRADE_INTEGRITY_OVERLAP`` so late commits inside
+    the six-hour overlap are re-checked. Otherwise, the cursor advances to
+    the last scanned row (if any) so intermediate ticks read only newly
+    settled rows.
     """
     if len(sweep) >= request.sweep_limit:
         last = sweep[-1]
@@ -870,10 +890,16 @@ def _advance_cursor(
         state.scan_cursor_id = last.id
         state.updated_at = request.now
         return False
-    state.covered_through = max(state.covered_through, state.scan_end)
-    next_end = max(state.scan_end, _settled_horizon(request.now))
-    state.scan_cursor_timestamp = state.scan_end - TRADE_INTEGRITY_OVERLAP
-    state.scan_cursor_id = 0
+    previous_end = state.scan_end
+    state.covered_through = max(state.covered_through, previous_end)
+    next_end = max(previous_end, _settled_horizon(request.now))
+    if _overlap_due(previous_end, next_end):
+        state.scan_cursor_timestamp = previous_end - TRADE_INTEGRITY_OVERLAP
+        state.scan_cursor_id = 0
+    elif sweep:
+        last = sweep[-1]
+        state.scan_cursor_timestamp = last.timestamp
+        state.scan_cursor_id = last.id
     state.scan_end = next_end
     state.updated_at = request.now
     return True
@@ -915,8 +941,9 @@ async def run_trade_integrity_monitor(
     On a clean pass, ``covered_through`` advances monotonically per committed
     full page up to the strict bound below the page's last row timestamp, and
     to at least ``scan_end`` when the pass completes. Late-commit protection
-    still comes from the next pass re-reading ``TRADE_INTEGRITY_OVERLAP``, so
-    correctness is unchanged while the reported coverage lag stays honest.
+    comes from re-reading ``TRADE_INTEGRITY_OVERLAP`` at each
+    ``TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL`` boundary while intermediate
+    ticks scan only newly settled rows.
 
     Args:
         session: Open async database session owning the pass transaction.
