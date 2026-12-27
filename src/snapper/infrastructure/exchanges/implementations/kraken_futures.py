@@ -208,6 +208,10 @@ _CONNECT_OWNERSHIP_LOST_MSG = "WebSocket client replaced during connect"
 _QUEUE_MAX_SIZE = 10000
 _TICK_QUEUE_MAX_SIZE = 50000
 _FUTURES_PLACED_STATUSES = frozenset(_STATUS_MAP)
+_FUTURES_CANCEL_REFUSED_STATUSES: Final[frozenset[str]] = frozenset({"rejected"})
+_FUTURES_RECOGNIZED_CANCEL_STATUSES: Final[frozenset[str]] = (
+    frozenset(_STATUS_MAP) | _FUTURES_CANCEL_REFUSED_STATUSES | frozenset({"notFound"})
+)
 _FUTURES_REFUSED_STATUSES = frozenset(
     {
         "authenticationError",
@@ -726,6 +730,20 @@ def _extract_cancel_inline_order(
     return raw_order, None
 
 
+def _validate_cancel_status_field(
+    cancel_status: dict[str, Any],
+) -> tuple[str | None, str | None]:
+    """Extract a recognized ``cancelStatus.status`` or report why read-back is required."""
+    if "status" not in cancel_status:
+        return None, None
+    status_raw = cancel_status["status"]
+    if not isinstance(status_raw, str) or not status_raw.strip():
+        return None, "malformed cancelStatus status field"
+    if status_raw not in _FUTURES_RECOGNIZED_CANCEL_STATUSES:
+        return None, f"unrecognized cancelStatus status {status_raw!r}"
+    return status_raw, None
+
+
 def _validate_cancel_envelope(
     result: object,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
@@ -739,12 +757,26 @@ def _validate_cancel_envelope(
     raw_status = result["cancelStatus"]
     if not isinstance(raw_status, dict):
         return None, None, "malformed cancelStatus payload"
-    if "status" not in raw_status:
-        return raw_status, None, None
-    status_raw = raw_status["status"]
-    if not isinstance(status_raw, str) or not status_raw.strip():
-        return raw_status, None, "malformed cancelStatus status field"
-    return raw_status, status_raw, None
+    status_str, status_reason = _validate_cancel_status_field(raw_status)
+    return raw_status, status_str, status_reason
+
+
+def _require_status_entry_status(
+    entry: dict[str, Any],
+    inner: dict[str, Any] | None = None,
+) -> str:
+    """Require a recognized Kraken Futures venue status on an order-status entry."""
+    if "status" in entry:
+        raw_status = entry["status"]
+    elif inner is not None and "status" in inner:
+        raw_status = inner["status"]
+    else:
+        raw_status = None
+    if not isinstance(raw_status, str) or raw_status not in _STATUS_MAP:
+        raise RuntimeError(
+            f"Kraken Futures order-status entry carries unrecognized status {raw_status!r}"
+        )
+    return raw_status
 
 
 def _reaches_back_to_order(fills: list[dict[str, Any]], client_order_id: str | None) -> bool:
@@ -2964,9 +2996,11 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                 raise RuntimeError(
                     "Kraken Futures order-status entry disagrees with its nested order identity"
                 )
-            merged = {**inner, "status": entry.get("status", inner.get("status", "placed"))}
+            status_str = _require_status_entry_status(entry, inner)
+            merged = {**inner, "status": status_str}
         else:
-            merged = entry
+            status_str = _require_status_entry_status(entry)
+            merged = {**entry, "status": status_str}
         return self._convert_sdk_order(
             merged,
             quantity_role="status",
