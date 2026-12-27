@@ -19,7 +19,7 @@ from sqlalchemy import update
 
 import snapper.mcp.futures_keeper_tools as tools
 from snapper.application.futures_keeper.database import KeeperTables
-from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.services.settings import SettingsService
@@ -60,13 +60,13 @@ class _Settings(FakeSettings):
     """Settings in memory with the comparison of the real service."""
 
     @override
-    async def replace_futures_keeper_request(
+    async def replace_futures_keeper_rehearsal(
         self, value: JsonValue, expected: JsonValue, updated_by: str
     ) -> bool:
         """Store the request if the expected one is still there."""
-        if self.values.get(FUTURES_KEEPER_REQUEST) != expected:
+        if self.values.get(FUTURES_KEEPER_REHEARSAL) != expected:
             return False
-        await self.update_setting(FUTURES_KEEPER_REQUEST, value, updated_by=updated_by)
+        await self.update_setting(FUTURES_KEEPER_REHEARSAL, value, updated_by=updated_by)
         return True
 
 
@@ -178,7 +178,7 @@ async def test_a_test_is_only_asked_for_and_only_played(desk: _Desk) -> None:
     answer = await desk.call("start_futures_test", _TEST)
 
     shown = cast(JsonObject, answer["details"])
-    stored = cast(JsonObject, desk.settings.values[FUTURES_KEEPER_REQUEST])
+    stored = cast(JsonObject, desk.settings.values[FUTURES_KEEPER_REHEARSAL])
     assert answer["success"] is True
     assert (stored["mode"], stored["side"], stored["size"]) == ("dry_run", "sell", "0.005")
     assert stored["asked_by"] == desk.claims.user_public_id
@@ -196,13 +196,13 @@ async def test_a_second_test_is_refused_while_the_first_waits(desk: _Desk) -> No
     Then: Nothing is asked for a second time.
     """
     await desk.call("start_futures_test", _TEST)
-    stored = desk.settings.values[FUTURES_KEEPER_REQUEST]
+    stored = desk.settings.values[FUTURES_KEEPER_REHEARSAL]
     desk.clock.move_to("12:01")
 
     answer = await desk.call("start_futures_test", _TEST)
 
     assert answer["error_code"] == "futures_request_refused"
-    assert desk.settings.values[FUTURES_KEEPER_REQUEST] == stored
+    assert desk.settings.values[FUTURES_KEEPER_REHEARSAL] == stored
 
 
 @pytest.mark.parametrize(("round_number", "is_test"), [(7, True), (0, False)])
@@ -226,7 +226,7 @@ async def test_only_a_test_can_be_ended(desk: _Desk, round_number: int, is_test:
         assert (shown["round_number"], shown["begins_before"]) == (None, None)
     else:
         assert "belongs to the strategy" in str(answer["message"])
-        assert FUTURES_KEEPER_REQUEST not in desk.settings.values
+        assert FUTURES_KEEPER_REHEARSAL not in desk.settings.values
 
 
 @pytest.mark.parametrize("size", ["0", "-1", "NaN", "much"])
@@ -240,7 +240,7 @@ async def test_a_size_that_makes_no_sense_is_refused(desk: _Desk, size: str) -> 
     answer = await desk.call("start_futures_test", {**_TEST, "size": size})
 
     assert answer["error_code"] == "invalid_argument"
-    assert FUTURES_KEEPER_REQUEST not in desk.settings.values
+    assert FUTURES_KEEPER_REHEARSAL not in desk.settings.values
 
 
 async def test_a_write_without_an_answer_is_unknown(
@@ -257,7 +257,7 @@ async def test_a_write_without_an_answer_is_unknown(
         """Lose the connection."""
         raise ConnectionError(updated_by)
 
-    monkeypatch.setattr(desk.settings, "replace_futures_keeper_request", break_down)
+    monkeypatch.setattr(desk.settings, "replace_futures_keeper_rehearsal", break_down)
 
     answer = await desk.call("start_futures_test", _TEST)
 
@@ -288,7 +288,7 @@ async def test_the_owner_must_still_be_allowed_to_steer(desk: _Desk, change: str
     ]
 
     assert {answer["error_code"] for answer in answers} == {"futures_keeper_needs_admin"}
-    assert FUTURES_KEEPER_REQUEST not in desk.settings.values
+    assert FUTURES_KEEPER_REHEARSAL not in desk.settings.values
 
 
 async def test_no_other_login_can_use_the_tools(desk: _Desk) -> None:
@@ -350,12 +350,12 @@ async def test_the_real_settings_compare_before_they_store(tmp_path: Path) -> No
     request = tools._request(ETH, None, None, "third")
     first: JsonObject = {"asked_by": "first"}
     try:
-        assert await service.replace_futures_keeper_request(first, None, "first")
-        assert not await tables.replace_request(request, None)
-        assert await service.get_setting_fresh(FUTURES_KEEPER_REQUEST) == first
-        assert await tables.replace_request(request, first)
-        stored = await service.get_setting_fresh(FUTURES_KEEPER_REQUEST)
-        assert stored == request.model_dump(mode="json")
+        assert await service.replace_futures_keeper_rehearsal(first, None, "first")
+        assert not await tables.replace_rehearsal(request, None)
+        assert await service.get_setting_fresh(FUTURES_KEEPER_REHEARSAL) == first
+        assert await tables.replace_rehearsal(request, first)
+        stored = await service.get_setting_fresh(FUTURES_KEEPER_REHEARSAL)
+        assert stored == request.document
     finally:
         await repo.engine.dispose()
         SettingsService.clear_instance()

@@ -25,7 +25,7 @@ import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
 
-from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import AiIntegrationFlag
 from snapper.application.trade.live_halt import HaltWrite
@@ -533,10 +533,10 @@ class SettingsService:
             + (" (encrypted)" if is_encrypted else "")
         )
 
-    async def replace_futures_keeper_request(
+    async def replace_futures_keeper_rehearsal(
         self, value: JsonValue, expected: JsonValue, updated_by: str
     ) -> bool:
-        """Store a request to the futures keeper if the stored one is still the expected one.
+        """Store a rehearsal of the futures keeper if the stored one is still the expected one.
 
         The comparison runs under the lock of the write. So a request that an operator stores
         at the same moment is never lost.
@@ -557,7 +557,7 @@ class SettingsService:
             if stored != expected:
                 return None
             return {
-                "key": FUTURES_KEEPER_REQUEST,
+                "key": FUTURES_KEEPER_REHEARSAL,
                 "value": text,
                 "category": "system",
                 "description": None,
@@ -573,7 +573,7 @@ class SettingsService:
                 session,
                 Scd2UpsertSpec(
                     model=Setting,
-                    match_filters=[Setting.key == FUTURES_KEEPER_REQUEST],
+                    match_filters=[Setting.key == FUTURES_KEEPER_REHEARSAL],
                     bus_time=now,
                     decide=revision,
                     active_only=True,
@@ -582,8 +582,8 @@ class SettingsService:
             await session.commit()
         if result.outcome == "unchanged":
             return False
-        self._cache[FUTURES_KEEPER_REQUEST] = value
-        await self._broadcast_change(FUTURES_KEEPER_REQUEST, text, "system", updated_by, now=now)
+        self._cache[FUTURES_KEEPER_REHEARSAL] = value
+        await self._broadcast_change(FUTURES_KEEPER_REHEARSAL, text, "system", updated_by, now=now)
         return True
 
     async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:

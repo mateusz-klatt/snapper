@@ -1,20 +1,24 @@
 """Settings of the futures target keeper.
 
-Three settings steer the keeper:
+Four settings steer the keeper:
 
 - ``futures_keeper_switch``: ``off``, ``dry_run`` or ``on``. Everything else counts as off.
 - ``futures_keeper_targets``: which strategy each contract follows, how much and when. It is
   one JSON object with a :class:`KeeperTargetSetting` per contract.
-- ``futures_keeper_request``: the last thing that an operator asked for, a test by hand or no
-  position, as one :class:`KeeperRequest`.
+- ``futures_keeper_request``: the last thing that an operator asked for with real money, a test
+  by hand or no position, as one :class:`KeeperRequest`.
+- ``futures_keeper_rehearsal``: the same for the mode ``dry_run``. It is apart, so that a
+  rehearsal never replaces or delays anything with real money.
 
 A missing or wrong value never opens a position, and it never keeps one open: a round knows
 its own end.
 """
 
 import json
+from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import datetime
 from datetime import time
 from decimal import Decimal
@@ -37,6 +41,7 @@ from snapper.core.futures_target_keeper import KeeperPlan
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 
@@ -45,6 +50,7 @@ type KeeperSwitch = Literal["off", "dry_run", "on"]
 FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
+FUTURES_KEEPER_REHEARSAL: Final[str] = "futures_keeper_rehearsal"
 
 _STRICT: Final[ConfigDict] = ConfigDict(
     extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
@@ -96,6 +102,8 @@ class KeeperRequest(BaseModel):
         size: Size of the test. The plan can only lower it.
         asked_at: When the operator asked.
         asked_by: Who asked, for the records.
+        ends_round: Number of the one test to close, or None to close everything. The
+            strategy is heard as if nobody had asked.
     """
 
     model_config = _STRICT
@@ -106,6 +114,7 @@ class KeeperRequest(BaseModel):
     size: Decimal | None = Field(gt=0)
     asked_at: AwareDatetime
     asked_by: str = Field(min_length=1, max_length=64)
+    ends_round: int | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def _is_complete(self) -> Self:
@@ -113,13 +122,26 @@ class KeeperRequest(BaseModel):
 
         Raises:
             ValueError: The contract isn't one of the keeper's, or only one of side and size
-                is given.
+                is given, or the end of a test comes with a new one.
         """
         if self.instrument not in KEEPER_CONTRACTS:
             raise ValueError(f"{self.instrument} is not a contract of the target keeper")
         if (self.side is None) != (self.size is None):
             raise ValueError("a test needs a side and a size, and closing needs neither")
+        if self.ends_round is not None and self.side is not None:
+            raise ValueError("a request can't end one test and start another")
         return self
+
+    @property
+    def document(self) -> JsonObject:
+        """Return the form in which the request is stored.
+
+        Returns:
+            Every field, but ``ends_round`` only if it is set. So an older version can still
+            read a request of an operator.
+        """
+        left_out = {"ends_round"} if self.ends_round is None else None
+        return self.model_dump(mode="json", exclude=left_out)
 
     @property
     def round_number(self) -> int:
@@ -151,12 +173,38 @@ class KeeperInstructions:
         targets: The setting with the targets, not checked yet.
         request: The setting with the last request, not checked yet.
         obstacle: Why the platform allows no live opening order, or None.
+        rehearsal: The setting with the last request for ``dry_run``, not checked yet.
     """
 
     switch: KeeperSwitch
     targets: JsonValue
     request: JsonValue
     obstacle: str | None
+    rehearsal: JsonValue = None
+
+    def request_for(self, mode: KeeperMode) -> JsonValue:
+        """Return the last request for a mode as it is stored.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            The request, not checked yet, or None if nobody has asked for anything.
+        """
+        return self.request if mode == "live" else self.rehearsal
+
+    def seen_by(self, mode: KeeperMode) -> Self:
+        """Leave out the request that a mode doesn't look at.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            Instructions that are equal as long as nothing changes for the mode.
+        """
+        if mode == "live":
+            return replace(self, rehearsal=None)
+        return replace(self, request=None)
 
     def allows(self, mode: KeeperMode) -> bool:
         """Report whether the switch lets the keeper open positions in a mode.
@@ -253,6 +301,25 @@ def read_request(raw: JsonValue, scope: KeeperScope) -> KeeperRequest | None:
     return request if is_meant else None
 
 
+def is_ending(rounds: Iterable[KeeperRound], request: KeeperRequest) -> bool:
+    """Report whether the one test that a request ends is still open.
+
+    Args:
+        rounds: Everything the keeper has done with the contract.
+        request: A request with the number of a test.
+
+    Returns:
+        True as long as that round isn't over. A round that began after the request is
+        another one, even with the same number.
+    """
+    return any(
+        item.first.round_number == request.ends_round
+        and item.openings[0].sent_at <= request.asked_at
+        for item in rounds
+        if not item.is_over
+    )
+
+
 def choose_wish(
     rounds: Sequence[KeeperRound],
     request: KeeperRequest | None,
@@ -264,7 +331,8 @@ def choose_wish(
     A request to close ends every round that was opened before it. It also replaces what the
     strategy wanted until then, so that a second opening order can't follow. The strategy is
     heard again once it decides anew. A test by hand starts when nothing is open, and then
-    the strategy isn't heard until it is over. In all other cases the strategy decides.
+    the strategy isn't heard until it is over. A request to end one test closes only that
+    round. In all other cases the strategy decides.
 
     Args:
         rounds: Everything the keeper has done with the contract.
@@ -275,6 +343,10 @@ def choose_wish(
     Returns:
         The wish that counts, or None if nobody wants to change anything.
     """
+    if request is not None and request.ends_round is not None:
+        if is_ending(rounds, request):
+            return KeeperWish(None, request.asked_at, request.reason, request.ends_round)
+        request = None
     if request is not None and request.side is None:
         is_older = strategy is not None and strategy.decided_at <= request.asked_at
         strategy = KeeperWish(None, request.asked_at, request.reason) if is_older else strategy

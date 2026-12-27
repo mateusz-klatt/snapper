@@ -419,3 +419,59 @@ def test_settings_survive_the_database() -> None:
     stored = json.loads(request.model_dump_json())
     assert read_request(stored, scope_of()) == request
     assert read_request(stored, replace(scope_of(), mode="dry_run")) is None
+
+
+def test_end_of_a_test_leaves_the_strategy_alone() -> None:
+    """Close exactly one test, and hear the strategy as if nobody had asked.
+
+    Given: A request to end the test with a number.
+    When: That test is open, is over, or a later round has the same number, or the round
+        of the strategy is open.
+    Then: Only the open test gets the wish for no position. In all other cases the strategy
+        counts, also with a decision from before the request.
+    """
+    number = 34_201
+    request = _asked(at("9:40")).model_copy(update={"ends_round": number})
+    wish = KeeperWish(None, at("9:40"), "somebody asked for no position", number)
+    now = at("9:41")
+    assert choose_wish((_round(at("9:30"), number),), request, STRATEGY, now) == wish
+    over = _round(at("9:30"), number, finished_at=at("9:41"))
+    assert choose_wish((over,), request, STRATEGY, now) is STRATEGY
+    assert choose_wish((), request, STRATEGY, now) is STRATEGY
+    assert choose_wish((_round(at("9:35")),), request, STRATEGY, now) is STRATEGY
+    assert choose_wish((_round(at("9:41"), number),), request, STRATEGY, now) is None
+
+
+def test_only_the_end_of_a_test_has_a_new_field() -> None:
+    """Keep the requests of an operator readable for an older version.
+
+    Given: A request to close everything, and one that ends a single test.
+    When: Both are stored, and somebody asks to end one test and start another at once.
+    Then: Only the second has the number of the round. Both can be read again, and the
+        mixed request is refused.
+    """
+    everything = _asked(at("9:40"))
+    single = everything.model_copy(update={"ends_round": 7})
+    assert "ends_round" not in everything.document
+    assert single.document["ends_round"] == 7
+    for request in (everything, single):
+        assert read_request(request.document, scope_of()) == request
+    mixed = {**_asked(at("9:40"), BUY).document, "ends_round": 7}
+    with pytest.raises(ValueError, match="can't end one test and start another"):
+        read_request(mixed, scope_of())
+
+
+def test_each_mode_sees_only_its_own_request() -> None:
+    """Keep rehearsals and real money apart.
+
+    Given: Instructions with a request for each mode.
+    When: Each mode looks at them.
+    Then: It finds its own request, and a change of the other one changes nothing for it.
+    """
+    before = KeeperInstructions("on", None, "real", None, "played")
+    assert (before.request_for("live"), before.request_for("dry_run")) == ("real", "played")
+    played, real = replace(before, rehearsal="new"), replace(before, request="new")
+    assert played.seen_by("live") == before.seen_by("live")
+    assert played.seen_by("dry_run") != before.seen_by("dry_run")
+    assert real.seen_by("dry_run") == before.seen_by("dry_run")
+    assert real.seen_by("live") != before.seen_by("live")

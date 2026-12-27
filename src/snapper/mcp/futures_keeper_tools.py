@@ -210,7 +210,7 @@ def register_futures_keeper_tools(
 
         Returns:
             Envelope with ``switch`` (``off``, ``dry_run`` or ``on``), ``targets``,
-            ``last_request`` and ``contracts``. Each contract has a ``mode``: ``dry_run``
+            ``last_request`` (live), ``last_rehearsal`` and ``contracts``. Each contract has a ``mode``: ``dry_run``
             is only played, ``live`` is real money. Its ``open`` rounds show side, size and
             ``ends_at``, and ``is_test`` tells a test from the strategy.
         """
@@ -227,7 +227,7 @@ def register_futures_keeper_tools(
         It begins within five minutes or not at all: look at ``get_futures_keeper``.
 
         Refused while the switch isn't ``dry_run``, while something is open or asked for,
-        after the loss limit, and when the strategy may open a position within about an hour.
+        after the loss limit, and from 80 minutes before the strategy may open a position.
 
         Args:
             instrument: ``BTC-USD-PERP`` or ``ETH-USD-PERP``.

@@ -553,9 +553,9 @@ to `caps_enforcer_getter` at registration.
     begins within five minutes or not at all and ends after 60 minutes: see
     `get_futures_keeper`. Nothing is asked for (`futures_request_refused`) while
     the switch isn't `dry_run`, while another request waits, while a position is
-    open in the contract, after the loss limit, and from 65 minutes before the
-    strategy may open until it no longer may. `end_futures_test` never ends a
-    position of the strategy. After `futures_request_unknown` look at
+    open in the contract, after the loss limit, and from 80 minutes before the
+    strategy may open until it no longer may. `end_futures_test` ends only
+    the open test and never a position of the strategy. After `futures_request_unknown` look at
     `get_futures_keeper` before you ask again.
     They need an OAuth login with the opt-in scope `snapper.futures`. The person
     who approved the login must be an active administrator at the time of the

@@ -2254,7 +2254,7 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
-    the targets, the last request, and open positions and results per contract.
+    the targets, the last request of each mode, and open positions and results per contract.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
@@ -2272,8 +2272,8 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
     says whether the test holds something, or why not, also if the strategy opened a
     position first.
 
-The loop knows only the last request. So finish one before you ask for the next. Any
-other request after `flat`, also one for the other contract or the other mode, lets
+The loop knows only the last request of each mode. So finish one before you ask for the
+next. Any other request after `flat` in the same mode, also one for the other contract, lets
 the strategy's older decision count again. To keep it out, set the switch to `off`.
 `flat` says so when it replaces a request that isn't done yet.
 
