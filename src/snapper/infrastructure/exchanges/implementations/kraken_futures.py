@@ -509,6 +509,39 @@ def _is_not_listed(
     )
 
 
+def _validate_status_entry_identity(
+    entry: dict[str, Any],
+    nested: dict[str, Any] | None,
+    order_id: str,
+    symbol: str | None,
+    expected_client_order_id: str | None = None,
+) -> None:
+    """Validate outer and nested identity fields on a non-absence order-status entry."""
+    if _entry_identity_contradicts(
+        entry,
+        expected_order_id=order_id,
+        expected_client_order_id=expected_client_order_id,
+        expected_symbol=symbol,
+    ):
+        raise RuntimeError(
+            f"Kraken Futures order-status entry for {order_id} has contradictory outer identity"
+        )
+    if nested is not None and _entry_identity_contradicts(
+        nested,
+        expected_order_id=order_id,
+        expected_client_order_id=expected_client_order_id,
+        expected_symbol=symbol,
+    ):
+        raise RuntimeError(
+            f"Kraken Futures order-status entry for {order_id} has contradictory nested identity"
+        )
+    id_source = nested if nested else entry
+    if _first_str_field(id_source, ("orderId", "order_id")) != order_id:
+        raise RuntimeError(
+            f"Kraken Futures order-status entry for {order_id} lacks matching order identity"
+        )
+
+
 def _validate_single_status_entry(
     entry: object,
     order_id: str,
@@ -536,15 +569,13 @@ def _validate_single_status_entry(
         raise RuntimeError(
             f"Kraken Futures not-found marker for {order_id} has invalid payload or identity"
         )
-    if _entry_identity_contradicts(
+    _validate_status_entry_identity(
         entry,
-        expected_order_id=order_id,
-        expected_client_order_id=expected_client_order_id,
-        expected_symbol=symbol,
-    ):
-        raise RuntimeError(
-            f"Kraken Futures order-status entry for {order_id} has contradictory outer identity"
-        )
+        nested,
+        order_id,
+        symbol,
+        expected_client_order_id,
+    )
     return entry
 
 
@@ -2356,7 +2387,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
             expected_amount: Optional caller-known original order size used to
                 disambiguate ``get_orders_status`` ``quantity`` semantics.
             expected_client_order_id: Optional caller-known client order ID used
-                to reject contradictory outer or absence-marker identity.
+                to reject contradictory outer, nested, or absence-marker identity.
 
         Returns:
             ExchangeOrderSnapshot with current order state.
