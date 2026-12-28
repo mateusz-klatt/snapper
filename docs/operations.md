@@ -643,6 +643,62 @@ breaker so a sustained outage trips fail-fast mode. Idempotent calls
 transient submit failures in logs during connectivity incidents — that
 is the guard working as intended, not a regression.
 
+### Kraken's limit on private requests
+
+Kraken keeps a counter for each API key. Most private requests add 1 point, and a
+request for the account history adds more. The counter falls all the time. Above
+its maximum, Kraken refuses reads with `EAPI:Rate limit exceeded`. Orders and
+cancels add nothing.
+
+The Kraken Spot executor estimates this counter and waits before Kraken would
+refuse:
+
+- **Orders and cancels** never wait for the counter.
+- **The account reading before an order** is three reads. They follow each other
+    without a pause. All other reads leave room for one such reading.
+- **All other reads** keep a pause of three seconds, and six before a page of the
+    ledger. They wait longer when the counter has no room for them.
+- **The regular account reading** first waits until there is room for itself and
+    for an order. Only then does it take the wallet lock, which it holds for about
+    a second.
+
+`kraken_spot_api_levels` says how much Kraken allows a wallet's account:
+
+| Level | Maximum | Points lost per second | Account history |
+| --- | --- | --- | --- |
+| `starter` (default) | 15 | 0.33 | 2 points |
+| `intermediate` | 20 | 0.5 | 4 points |
+| `pro` | 20 | 1 | 4 points |
+
+Kraken's [developer page](https://docs.kraken.com/exchange/guides/rest/ratelimits)
+and its
+[support page](https://support.kraken.com/articles/206548367-what-are-the-api-rate-limits-)
+don't agree on the levels. Set a higher one only when Kraken has confirmed it for
+the account, for example `{"<wallet public ID>": "intermediate"}`. At `starter`, an
+order right behind another one can wait about nine seconds for its account reading,
+at `intermediate` about six.
+
+If Kraken refuses a read anyway, the executor takes the counter as full, and all
+reads wait until there is room again. It repeats a read that an order waits for
+once. The log line starts with `Kraken refused private`. If it comes back, remove
+the wallet from `kraken_spot_api_levels`, or look for another program that uses the
+same API key.
+
+The estimate knows only the requests of its own executor. Three points stay free for
+others with the same key: the tokens for private WebSockets, `live-wallet-release`,
+`scripts/check_balances.py` and `scripts/test_live_orders.py`. Don't run them in a
+loop beside a live executor, and don't give one key to two wallets.
+
+This shows on PostgreSQL how long each reading took. All of that time, an order or
+the booking of a fill has to wait for the wallet:
+
+```sql
+SELECT observed_at, (evidence ->> 'answered_at')::timestamptz - observed_at AS held
+FROM live_wallet_observations
+ORDER BY id DESC
+LIMIT 20;
+```
+
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
@@ -2691,8 +2747,9 @@ remains available to another sale. An exit of 0.9 BTC waits and can retry as
 `live_halt_reduction_unproven` when settlement releases the claim.
 
 The claim ends when wallet reconciliation closes the reservation. That
-requires two complete account snapshots that agree after the settlement delay
-and durable fills that account for Kraken's reported execution. Terminal
+requires two complete account snapshots, at least ten seconds apart, that agree
+after the settlement delay and durable fills that account for Kraken's reported
+execution. Terminal
 quantities, including an explicit zero, must agree on the market's quantity
 step. A contradiction keeps the full claim or restores it if the reservation
 already closed. The next notification scan sends a
@@ -2784,8 +2841,8 @@ account, so an order that got too old meanwhile is refused with the same code.
 
 Use [`live-wallet-release`](cli.md#live-wallet-release) for the documented
 operator release cases. The claim stays in place until two consecutive,
-unused account snapshots taken after the operator close agree on the position
-at the account that sent the order. The explicit
+unused account snapshots taken after the operator close, at least ten seconds
+apart, agree on the position at the account that sent the order. The explicit
 old-account-unreachable override releases that account's claims. Contradictory
 fills keep an ordinary release claimed and remain visible to the halt pager.
 
