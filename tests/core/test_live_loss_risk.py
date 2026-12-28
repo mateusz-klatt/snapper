@@ -266,10 +266,30 @@ def test_ledger_types() -> None:
 
     Given: Kraken's documented types and one it may add later.
     When: They are classified.
-    Then: Only trades, fees, margin, rollover and settlement are results.
+    Then: Spot and Futures trades are results, while transfers and unknown types stay reviewable.
     """
-    assert not any(map(is_funding, ("trade", "fee", "margin", "rollover", "settled")))
-    assert all(map(is_funding, ("deposit", "withdrawal", "transfer", "staking", "brand_new")))
+    results = (
+        "trade",
+        "fee",
+        "margin",
+        "rollover",
+        "settled",
+        "derivativesfuturestrade",
+        "derivativesfundingratechange",
+        "derivativesflexconversion",
+    )
+    reviewable = (
+        "deposit",
+        "withdrawal",
+        "transfer",
+        "staking",
+        "derivativestransfer",
+        "derivativescrossexchangetransfer",
+        "derivatives_new_posting",
+        "brand_new",
+    )
+    assert not any(map(is_funding, results))
+    assert all(map(is_funding, reviewable))
 
 
 def _claim(

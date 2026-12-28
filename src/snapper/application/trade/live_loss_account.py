@@ -18,11 +18,9 @@ A sample reads ``Balance``, ``TradeBalance`` and ``Balance`` again. Every spot
 fill, margin fee and margin close changes a balance, so equal balances around
 the middle call prove that all three describe one moment.
 
-``Ledgers`` (https://docs.kraken.com/api/docs/rest-api/get-ledgers) returns 50
-entries per page, newest first. Its ``count`` is documented not to be the total,
-so a walk ends only at the first page with fewer than 50 entries. It counts as
-complete only with at least ``count`` distinct entries. A short page that
-reports more than the walk holds fails closed, also if ``count`` overstates.
+``Ledgers`` (https://docs.kraken.com/api-reference/account-data/get-ledgers-info)
+returns up to 50 entries per page, newest first. The cursor for the same
+window determines advancement and completion, including after a short page.
 
 The private calls share one nonce lock with order traffic. A read is skipped
 while an order is in flight or the lock is taken, and tried again until the
@@ -60,9 +58,8 @@ from snapper.core.live_wallet_risk import spot_valuation_asset
 from snapper.data.live_wallet_store import LiveWalletStore
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
-from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PAGE_SIZE
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 
 READ_DEADLINE: Final[timedelta] = timedelta(seconds=30)
@@ -103,16 +100,18 @@ class KrakenAccountReader(Protocol):
         """
         ...
 
-    async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
-        """Read one Ledgers page, newest first.
+    async def read_venue_ledger_cursor_page(
+        self, start: int, end: int, cursor: str | None
+    ) -> KrakenLedgerCursorPage:
+        """Read one cursor page of Ledgers, newest first.
 
         Args:
             start: Window start in epoch seconds.
             end: Window end in epoch seconds.
-            offset: Entries to skip.
+            cursor: Previous page's continuation token, or None for the first page.
 
         Returns:
-            The page.
+            Entries and an optional next token for the same bounds.
         """
         ...
 
@@ -195,12 +194,20 @@ class LedgerPass:
         )
 
     def balances(self) -> list[LedgerBalance]:
-        """Project the entries onto the balances they report.
+        """Project entries onto the same Spot balances bracketed by the account read.
+
+        Kraken's derivatives-prefixed postings can report collateral wallet balances.
+        Keep the postings available for funding review and exclude their balances from
+        Spot and Earn proofs.
 
         Returns:
-            One balance per entry.
+            One balance per applicable entry.
         """
-        return [_balance(entry) for entry in self.entries]
+        return [
+            _balance(entry)
+            for entry in self.entries
+            if not entry.ledger_type.startswith("derivatives")
+        ]
 
     def internal_credits(
         self, reference: LedgerReference, current: dict[str, Decimal], marks: dict[str, AssetMark]
@@ -228,17 +235,18 @@ class LedgerPass:
             return set()
         low, high = (Decimal(str(moment.timestamp())) for moment in reference.read_between)
         previous = reference.balances
-        cut = ledger_cut(tuple(self.balances()), previous, marks, (low, high))
+        spot_balances = tuple(self.balances())
+        cut = ledger_cut(spot_balances, previous, marks, (low, high))
         if cut is None:
             return set()
-        times = Counter(Decimal(entry.ledger_time) for entry in self.entries)
+        times = Counter(entry.ledger_time for entry in spot_balances)
         tied = {moment for moment, count in times.items() if count > 1 and low <= moment <= high}
         window = [entry for entry in self.entries if Decimal(entry.ledger_time) > cut]
         groups: dict[str, list[KrakenLedgerEntry]] = {}
         for entry in window:
             if entry.refid and is_earn_move(entry.ledger_type, entry.subtype):
                 groups.setdefault(entry.refid, []).append(entry)
-        balances = tuple(_balance(entry) for entry in window)
+        balances = tuple(entry for entry in spot_balances if entry.ledger_time > cut)
         internal = set()
         for pair in groups.values():
             if len(pair) != 2 or {Decimal(entry.ledger_time) for entry in pair} & tied:
@@ -373,9 +381,7 @@ def _held(balances: dict[str, Decimal]) -> dict[str, Decimal]:
 class LedgerWalker:
     """Page through the account ledger, resuming a long walk on the next pass.
 
-    The window is frozen when a walk starts. An entry that Kraken adds later
-    shifts the older ones towards higher offsets, so a resumed walk can read an
-    entry twice but never skips one.
+    Every continuation request uses the bounds frozen at the start of the walk.
     """
 
     client: KrakenAccountReader
@@ -395,8 +401,8 @@ class LedgerWalker:
 
         Return already observed funding even if a later page fails. Only a
         completed walk may advance the cursor or explain a balance increase.
-        A walk that ends with fewer distinct entries than Kraken reported for
-        the window missed some, so it is incomplete and starts over.
+        A timeout retains the cursor. Other failures restart the walk from the
+        same boundary so a rejected continuation cannot stall future reads.
 
         Args:
             reader: Policy that yields to order traffic.
@@ -412,8 +418,10 @@ class LedgerWalker:
             for _ in range(_LEDGER_PAGES_PER_PASS):
                 if await walk.next_page(self.client, reader):
                     self._walk = None
-                    return walk.result(complete=len(walk.entries) >= walk.count)
+                    return walk.result(complete=True)
         except Exception as exc:
+            if not isinstance(exc, TimeoutError):
+                self._walk = None
             logger.warning("Live loss ledger read failed: {}", type(exc).__name__)
         return walk.result(complete=False)
 
@@ -424,22 +432,35 @@ class _Walk:
 
     started_at: datetime
     start: datetime
-    offset: int = 0
-    count: int = 0
-    """Entries Kraken reported for the window on the latest page."""
+    cursor: str | None = None
+    cursors: set[str] = field(default_factory=set)
     entries: dict[str, KrakenLedgerEntry] = field(default_factory=dict)
 
     async def next_page(self, client: KrakenAccountReader, reader: PatientReader) -> bool:
         """Read one page and return whether it was the last one."""
         start, end = int(self.start.timestamp()), int((self.started_at + CLOCK_SKEW).timestamp())
-        page = await reader.read(lambda: client.read_venue_ledger_page(start, end, self.offset))
-        self.entries.update(
-            (entry.venue_ledger_id, replace(entry, asset=client.ledger_asset(entry.asset)))
-            for entry in page.entries
+        page = await reader.read(
+            lambda: client.read_venue_ledger_cursor_page(start, end, self.cursor)
         )
-        self.offset += len(page.entries)
-        self.count = page.count
-        return len(page.entries) < KRAKEN_LEDGER_PAGE_SIZE
+        entries: dict[str, KrakenLedgerEntry] = {}
+        for entry in page.entries:
+            if not start < Decimal(entry.ledger_time) <= end:
+                raise ValueError("Kraken live loss ledger entry fell outside the requested window")
+            key = entry.venue_ledger_id
+            canonical = replace(entry, asset=client.ledger_asset(entry.asset))
+            previous = entries.get(key, self.entries.get(key))
+            if previous is not None and previous != canonical:
+                raise ValueError("Kraken live loss ledger entry changed during the walk")
+            entries[key] = canonical
+        self.entries.update(entries)
+        next_cursor = page.next_cursor
+        if next_cursor is None:
+            return True
+        if next_cursor in self.cursors:
+            raise ValueError("Kraken live loss ledger cursor repeated")
+        self.cursors.add(next_cursor)
+        self.cursor = next_cursor
+        return False
 
     def result(self, *, complete: bool) -> LedgerPass:
         """Return everything read so far."""
