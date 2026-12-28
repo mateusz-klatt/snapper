@@ -4,6 +4,7 @@ import asyncio
 import json
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -11,7 +12,9 @@ from uuid import uuid7
 
 import pytest
 from rich.text import Text
+from sqlalchemy import delete
 from sqlalchemy import select
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
@@ -23,9 +26,14 @@ from snapper.cli import live_loss
 from snapper.cli.app import app
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
 from snapper.data.models import Control
+from snapper.data.models import LiveLossAnchor
+from snapper.data.models import LiveLossFunding
+from snapper.data.models import LiveLossSample
 from snapper.data.models import Setting
 from snapper.data.models import User
+from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import where_open_setting
 from tests.application.trade.test_live_wallet_admission import _add_wallet
 from tests.helpers.kraken_account import KrakenAccount
 from tests.helpers.live_halt import HALT_WALLET
@@ -127,6 +135,108 @@ def test_cli_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     assert runner.invoke(app, [*renew, "--confirm-new-budget"]).exit_code == 1
     renewed = runner.invoke(app, [*renew, "--confirm-new-budget", review])
     assert renewed.exit_code == 0 and json.loads(renewed.stdout)[0]["loss_eur"] == "0"
+
+
+async def _rotate_past_samples(url: str) -> None:
+    """Backdate stored samples slightly and commit a real credential rotation."""
+    repo = SQLAlchemyRepository(url)
+    try:
+        async with repo.session() as session:
+            credential_id = await session.scalar(select(WalletCredential.public_id))
+            assert isinstance(credential_id, str)
+            await session.execute(
+                update(LiveLossSample).values(requested_at=datetime.now(UTC) - timedelta(seconds=2))
+            )
+            await session.commit()
+        await repo.rotate_wallet_credential(
+            credential_id, "rotated fixture", None, str(uuid7()), 1, datetime.now(UTC)
+        )
+    finally:
+        await repo.engine.dispose()
+
+
+async def _assert_rotation_refusal_and_unseal(url: str, anchor_id: str) -> None:
+    """Confirm anchor, funding, refusal audit, and halt stayed intact, then clear anchors."""
+    repo = SQLAlchemyRepository(url)
+    try:
+        async with repo.session() as session:
+            anchors = (await session.scalars(select(LiveLossAnchor.anchor_id))).all()
+            funding = (await session.scalars(select(LiveLossFunding.state))).all()
+            mode = await session.scalar(
+                select(Setting.value).where(*where_open_setting("live_trading_mode"))
+            )
+            refusals = [
+                json.loads(payload or "{}")["error"]
+                for payload in (
+                    await session.scalars(
+                        select(Control.payload).where(
+                            Control.message_type == "live-loss-funding-refused"
+                        )
+                    )
+                )
+            ]
+            assert anchors == [anchor_id]
+            assert funding == ["pending"]
+            assert mode == "halted"
+            assert refusals == ["live_loss_sample_unusable"]
+            await session.execute(delete(LiveLossAnchor))
+            await session.commit()
+    finally:
+        await repo.engine.dispose()
+
+
+async def _assert_no_anchor(url: str) -> None:
+    """Confirm the refused seal created no anchor."""
+    repo = SQLAlchemyRepository(url)
+    try:
+        async with repo.session() as session:
+            assert (await session.scalars(select(LiveLossAnchor))).all() == []
+    finally:
+        await repo.engine.dispose()
+
+
+def test_cli_refuses_sample_predating_rotated_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse CLI seal, confirm-funding, and re-anchor after rotation overtakes the sample.
+
+    Given a halted wallet whose samples predate a credential rotation,
+    When the operator invokes confirm-funding, re-anchor, and seal from the CLI,
+    Then every command exits nonzero with live_loss_sample_unusable and preserves state.
+    """
+    url = f"sqlite+aiosqlite:///{tmp_path / 'cli_rotated.db'}"
+    wallet = asyncio.run(_prepare(url, monkeypatch))
+    monkeypatch.setattr(live_loss, "get_bootstrap_settings", lambda: MagicMock(db_url=url))
+    runner = CliRunner()
+    args = ["--wallet", wallet, "--reason", "review", "--operator", "admin"]
+    review = "--confirm-no-pending-withdrawals"
+    sealed = runner.invoke(app, ["live-loss", "seal", *args, review])
+    assert sealed.exit_code == 0, sealed.output
+    anchor_id = json.loads(sealed.stdout)[0]["anchor"]["anchor_id"]
+    deposit_id = asyncio.run(_deposit(url, wallet))
+    asyncio.run(_rotate_past_samples(url))
+    confirm = runner.invoke(
+        app,
+        [
+            "live-loss",
+            "confirm-funding",
+            *args,
+            "--anchor-id",
+            anchor_id,
+            "--ledger-id",
+            deposit_id,
+        ],
+    )
+    assert confirm.exit_code == 1 and "live_loss_sample_unusable" in confirm.output
+    reanchor = runner.invoke(
+        app,
+        ["live-loss", "re-anchor", *args, "--anchor-id", anchor_id, "--confirm-new-budget", review],
+    )
+    assert reanchor.exit_code == 1 and "live_loss_sample_unusable" in reanchor.output
+    asyncio.run(_assert_rotation_refusal_and_unseal(url, anchor_id))
+    seal_refusal = runner.invoke(app, ["live-loss", "seal", *args, review])
+    assert seal_refusal.exit_code == 1 and "live_loss_sample_unusable" in seal_refusal.output
+    asyncio.run(_assert_no_anchor(url))
 
 
 @pytest.mark.parametrize("operator", ["ai_delegate", "missing"])

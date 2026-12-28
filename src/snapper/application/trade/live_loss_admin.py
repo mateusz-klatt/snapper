@@ -323,14 +323,8 @@ async def reclassify_futures_results(
         for row in pending:
             require_clock(work.clock, row.timestamp)
         wallet = LiveWalletStore(session, work.store.wallet_id)
-        try:
-            credential_since = await wallet.pin_current_credential()
-        except WalletCredentialChangedError as exc:
-            raise _unusable(
-                "The wallet has no current Kraken credential. Retry after a new sample"
-            ) from exc
         snapshot = await work.account_snapshot(wallet)
-        if snapshot.requested_at < credential_since:
+        if snapshot.requested_at < work.credential_since:
             raise _unusable("The wallet snapshot predates the current Kraken credential")
         for row in pending:
             await work.store.mark_funding_baseline(row, work.clock, actor=request.actor.name)
@@ -484,10 +478,11 @@ class _Work:
     anchor: LiveLossAnchor | None
     clock: StoreClock
     newest: LiveLossSample
+    credential_since: datetime
 
     @classmethod
     async def begin(cls, session: AsyncSession, request: LossAdminRequest) -> _Work:
-        """Take the writer lock and find the account the wallet trades on now."""
+        """Take the writer lock, pin the current credential, and load the account."""
         if request.actor.kind not in ("owner", "operator"):
             raise LiveHaltRequestError("live_loss_human_only", "Only an admin can do this")
         if not 0 < len(request.reason.strip()) <= _MAX_REASON_LENGTH:
@@ -499,17 +494,34 @@ class _Work:
         wallet_id = str(UUID(request.wallet_id))
         if wallet_id not in await live_kraken_wallet_ids(session):
             raise LiveHaltRequestError("live_loss_wallet_unknown", "No such live Kraken wallet")
+        wallet = LiveWalletStore(session, wallet_id)
+        try:
+            credential_since = await wallet.pin_current_credential()
+        except WalletCredentialChangedError as exc:
+            raise _unusable(
+                "The wallet has no current Kraken credential. Retry after a new sample"
+            ) from exc
         store = LiveLossStore(session, wallet_id)
         newest = await store.newest_sample()
         if newest is None or newest.account_id is None:
             raise _unusable("The executor has not sampled this wallet's account yet")
+        if newest.requested_at < credential_since:
+            raise _unusable("The newest sample predates the current Kraken credential")
         clock = StoreClock(datetime.now(UTC), SequenceTracker())
         account_id = newest.account_id
         if await store.has_other_account_anchor(account_id):
             raise LiveHaltRequestError(
                 "live_loss_account_shared", "This account has an open loss budget on another wallet"
             )
-        return cls(store, request, account_id, await store.anchor(account_id), clock, newest)
+        return cls(
+            store,
+            request,
+            account_id,
+            await store.anchor(account_id),
+            clock,
+            newest,
+            credential_since,
+        )
 
     async def start_budget(self, kind: AnchorKind) -> LiveLossStatus:
         """Anchor the equity of a fresh sample while the account is at rest."""
