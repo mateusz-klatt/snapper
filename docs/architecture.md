@@ -399,10 +399,11 @@ This classification exists only at the cut: after it, the anchored certificate
 still refuses any activity Snapper does not own. Owned and external rows alike
 rest on two venue premises — order ids are never reused across the account's
 instruments, and every order placed through the API carries its order id in the
-history — and an excluded venue refusal on a third: a create the venue answers
-with HTTP 4xx or `success=false` leaves no order. All three are recorded in the
-reviewed `walutomat_order_ownership_artifact.py`. It
-ships unrecorded, so every Walutomat seal refuses
+history. An excluded venue refusal needs a third premise: a create answered
+with HTTP 200, a valid `success=false` envelope, a documented definitive error
+and no contradictory order evidence leaves no order. The three premises and
+any reviewed sources are represented by `walutomat_order_ownership_artifact.py`.
+The guarantee ships unrecorded, so every Walutomat seal refuses
 `venue_ownership_guarantee_unrecorded` until a reviewed change records the
 venue's answer. Without order-finality seals, an owned order's economics that
 the venue's totals already show beyond the cut refuse the seal, while a fill or

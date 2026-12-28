@@ -97,8 +97,9 @@ def test_the_create_refusal_premise_states_what_a_refused_create_leaves() -> Non
 
     Given: The module's premise constants.
     When: The third premise is read.
-    Then: It names the HTTP 4xx and ``success=false`` answers and carries no markup.
+    Then: It names only a well-formed HTTP 200 refusal with no contradictory evidence.
     """
     assert artifact.WALUTOMAT_CREATE_REFUSAL_LEAVES_NO_ORDER_PREMISE == (
-        "A create that Walutomat answers with HTTP 4xx or with success=false leaves no order."
+        "A Walutomat create answered with HTTP 200, a valid success=false envelope, a documented definitive "
+        "error and no contradictory order evidence leaves no order."
     )
