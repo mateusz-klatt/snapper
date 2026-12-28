@@ -122,6 +122,25 @@ no terminal state is ever fabricated."""
 _EXEC_ID_BASIS_UNITS = 1e8
 _ACTIVE_ORDER_PAGE_SIZE = 100
 _ACTIVE_ORDER_MAX_PAGES = 25
+_SUBMIT_REFUSAL_CODES = frozenset(
+    {
+        "AMOUNT_MUST_BE_INTEGER",
+        "AMOUNT_TOO_SMALL",
+        "API_DISABLED",
+        "CURRENCY_NOT_SUPPORTED",
+        "INSUFFICIENT_FUNDS",
+        "INVALID_API_KEY",
+        "INVALID_ARGUMENTS",
+        "INVALID_SIGNATURE",
+        "MISSING_API_KEY",
+        "MISSING_AUTH_ROLE",
+        "MISSING_PUBLIC_KEY",
+        "MISSING_SIGNATURE",
+        "NOT_AUTHORIZED",
+        "NO_RATE_FOR_PAIR",
+    }
+)
+"""Documented Walutomat v2 errors establishing a request or order refusal."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,6 +262,99 @@ def _reject_unsupported_order_type(order_type: ExchangeOrderTypeEnum) -> None:
             "Walutomat does not support market orders; submit a limit order "
             "priced at or through the opposite side of the book"
         )
+
+
+def _submit_refusal_codes(envelope: JsonObject) -> list[str]:
+    """Read the error details from a refusal response.
+
+    Args:
+        envelope: The HTTP 200 response reporting ``success=false``.
+
+    Returns:
+        Documented refusal codes, or an empty list if the refusal is ambiguous.
+    """
+    errors = envelope.get("errors")
+    if envelope.get("result") is not None or not isinstance(errors, list) or not errors:
+        return []
+    codes: list[str] = []
+    for error in errors:
+        if not isinstance(error, dict):
+            return []
+        key = error.get("key")
+        description = error.get("description")
+        if (
+            not isinstance(key, str)
+            or key not in _SUBMIT_REFUSAL_CODES
+            or not isinstance(description, str)
+            or not description.strip()
+        ):
+            return []
+        codes.append(key)
+    return codes
+
+
+def _submitted_order_id(response: httpx.Response, request: ExchangeOrderRequest) -> str:
+    """Read the order ID or classify a signed submit whose response could not confirm it.
+
+    Args:
+        response: The HTTP response to the order submit.
+        request: The original request carrying its client order ID and symbol.
+
+    Returns:
+        The usable venue order ID from a successful HTTP 200 response.
+
+    Raises:
+        RuntimeError: If a valid HTTP 200 response confirms a documented refusal.
+        AmbiguousOrderSubmitError: If the response cannot establish the submit outcome.
+    """
+    if response.status_code != httpx.codes.OK:
+        cause: httpx.HTTPStatusError | None = None
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            cause = exc
+        raise AmbiguousOrderSubmitError(
+            client_order_id=request.client_order_id,
+            instrument=request.symbol,
+            message=f"Walutomat create_order returned HTTP {response.status_code} (order may exist)",
+        ) from cause
+
+    try:
+        envelope: JsonValue = response.json()
+    except ValueError as exc:
+        raise AmbiguousOrderSubmitError(
+            client_order_id=request.client_order_id,
+            instrument=request.symbol,
+            message="Walutomat create_order returned an unparseable body (order may exist)",
+        ) from exc
+    if (
+        not isinstance(envelope, dict)
+        or not isinstance(envelope.get("success"), bool)
+        or not isinstance(envelope.get("duplicate", False), bool)
+    ):
+        raise AmbiguousOrderSubmitError(
+            client_order_id=request.client_order_id,
+            instrument=request.symbol,
+            message="Walutomat create_order returned a malformed envelope (order may exist)",
+        )
+    if not envelope["success"]:
+        refusal_codes = _submit_refusal_codes(envelope)
+        if refusal_codes:
+            raise RuntimeError(f"ExchangeOrderSnapshot creation failed: {', '.join(refusal_codes)}")
+        raise AmbiguousOrderSubmitError(
+            client_order_id=request.client_order_id,
+            instrument=request.symbol,
+            message="Walutomat create_order returned an unconfirmed refusal (order may exist)",
+        )
+    result = envelope.get("result")
+    order_id = result.get("orderId") if isinstance(result, dict) else None
+    if not is_usable_venue_order_id(order_id) or envelope.get("errors") not in (None, []):
+        raise AmbiguousOrderSubmitError(
+            client_order_id=request.client_order_id,
+            instrument=request.symbol,
+            message="Walutomat create_order returned an invalid success response (order may exist)",
+        )
+    return order_id
 
 
 def _walutomat_exec_id(order_id: str, cumulative: float) -> str:
@@ -2555,12 +2667,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
         connection-setup errors (connection refused, connect timeout, no
         pool slot, SOCKS handshake) provably happened BEFORE the request
         left the process and re-raise plain — safe to reject. Anything
-        after send (read/write timeout, reset, protocol error, gateway
-        5xx, unparseable success body) is wrapped in
-        ``AmbiguousOrderSubmitError`` — Walutomat may have accepted the
-        order under this ``submitId``. A 4xx and an explicit
-        ``success=false`` body are authoritative venue answers and stay
-        definitive rejections.
+        after send that fails to establish the outcome is wrapped in
+        ``AmbiguousOrderSubmitError`` to preserve the original ``submitId``.
+        This includes every non-200 response and incomplete or contradictory
+        HTTP 200 responses. An HTTP 200 with a documented definitive refusal
+        confirms rejection.
 
         Args:
             request: Order parameters.
@@ -2570,7 +2681,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
 
         Raises:
             RuntimeError: If not connected or not authenticated, or the
-                venue answered ``success=false``.
+                venue confirmed a documented refusal.
             ValueError: If a limit request has no positive finite price,
                 or the request is stop-typed or market-typed —
                 Walutomat's FX market API has neither. Raised BEFORE any
@@ -2630,46 +2741,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 instrument=request.symbol,
                 message=f"Walutomat create_order transport failure (order may exist): {e}",
             ) from e
-        try:
-            response.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            if e.response.is_redirect or e.response.status_code >= 500:
-                raise AmbiguousOrderSubmitError(
-                    client_order_id=submit_id,
-                    instrument=request.symbol,
-                    message=f"Walutomat create_order HTTP error {e.response.status_code} "
-                    f"(order may exist): {e}",
-                ) from e
-            raise
-        try:
-            result = response.json()
-        except ValueError as e:
-            raise AmbiguousOrderSubmitError(
-                client_order_id=submit_id,
-                instrument=request.symbol,
-                message=f"Walutomat create_order returned unparseable body (order may exist): {e}",
-            ) from e
-        if not result.get("success"):
-            raise RuntimeError(f"ExchangeOrderSnapshot creation failed: {result}")
-        try:
-            order_id = result["result"]["orderId"]
-        except (KeyError, TypeError) as e:
-            raise AmbiguousOrderSubmitError(
-                client_order_id=submit_id,
-                instrument=request.symbol,
-                message=f"Walutomat accepted the submit but the response lacks orderId "
-                f"(order may exist): {result}",
-            ) from e
-        if not is_usable_venue_order_id(order_id):
-            raise AmbiguousOrderSubmitError(
-                client_order_id=submit_id,
-                instrument=request.symbol,
-                message=(
-                    f"Walutomat accepted the submit but returned an unusable orderId "
-                    f"{order_id!r} (order may exist): a falsy id would be misread as a "
-                    f"definitive rejection downstream"
-                ),
-            )
+        order_id = _submitted_order_id(response, request)
         logger.info(
             f"Created order {order_id}: {request.side.value} {request.amount} {request.symbol}"
         )

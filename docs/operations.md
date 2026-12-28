@@ -756,10 +756,8 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   cancelled" for ambiguous cancels emitting `OrderEventData` on
   `orders.events.*.unknown`, each with a 5-minute dedup window);
 - failures that provably happened *before* any send (circuit breaker
-  open, credentials, symbol/order-type validation) and authoritative
-  venue answers (4xx, `success=false`, exhausted 429) still reject
-  immediately on every venue — only genuine ambiguity parks. On the
-  Kraken Spot ccxt path "authoritative" means ccxt *classified* the
+  open, credentials, symbol/order-type validation) and venue replies that
+  prove refusal still reject immediately. On the Kraken Spot ccxt path "authoritative" means ccxt *classified* the
   error into a typed `ExchangeError` subclass (`InvalidOrder`,
   `InsufficientFunds`, `BadSymbol`, `PermissionDenied`, `BadRequest`,
   …); those still reject at once. An error ccxt left unclassified is
@@ -780,6 +778,12 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   and `requests` transports cannot reliably distinguish sent from
   not-sent (a connection error can fire mid-body), and a false park
   merely alerts while a false rejection could double a position.
+
+A Walutomat submit enters verification when the HTTP response is anything
+other than 200 or the response cannot establish the outcome. The original
+`submitId` stays with the command for lookup. A definitive venue refusal
+requires HTTP 200, `success=false` and a documented refusal code with
+complete error details. [Walutomat API v2](https://api.walutomat.pl/v2.0.0/v2_0_0.yaml)
 
 Walutomat verification checks active orders first. When an order filled
 during the ambiguity window and is no longer active, the adapter also

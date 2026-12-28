@@ -52,7 +52,14 @@ eligibility requires independent venue evidence.
 Walutomat limit orders require an explicit positive finite price. The adapter
 refuses omitted, zero, negative and nonfinite prices locally before authentication,
 request signing or HTTP, so the order remains definitively unsubmitted. Market and
-stop orders are also refused locally; the adapter never invents a replacement price.
+stop orders are also refused locally.
+
+For a dispatched order, the [Walutomat v2 specification](https://api.walutomat.pl/v2.0.0/v2_0_0.yaml)
+requires HTTP 200 with a valid `success` field. Snapper treats other HTTP
+statuses, malformed envelopes and unconfirmed refusals as an unknown submit
+outcome. It retains the original `submitId` for lookup. A complete HTTP 200
+reply with a usable order ID confirms acceptance. A structured HTTP 200
+reply with a documented definitive refusal confirms rejection.
 
 ## Quantity and monetary evidence
 
