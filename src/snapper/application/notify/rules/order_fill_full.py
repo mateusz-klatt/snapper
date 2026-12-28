@@ -7,6 +7,7 @@ from decimal import Decimal
 from loguru import logger
 
 from snapper.application.notify.rules.base import AlertRule
+from snapper.application.notify.rules.dedup import FULL_FILL_COMMAND_PREFIX
 from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import covers_fill_quantity
@@ -69,7 +70,7 @@ async def _quoted_price(data: ExecutionData, repo: Repository, now: datetime) ->
     return f"{price} {quote}" if quote else price
 
 
-async def _confirmed_full_quantity(data: ExecutionData, repo: Repository) -> bool:
+async def _filled_command_id(data: ExecutionData, repo: Repository) -> str | None:
     """Verify completion against the original request, independently of terminal status.
 
     A venue can close a partly filled order. The execution may also arrive before
@@ -82,13 +83,13 @@ async def _confirmed_full_quantity(data: ExecutionData, repo: Repository) -> boo
         repo: Repository of durable commands.
 
     Returns:
-        Whether a unique matching request is covered by the cumulative fill.
+        The matching command ID when the cumulative fill covers its quantity.
     """
     command = await repo.get_active_create_command_by_client_order_id(
         data.client_order_id, data.exchange
     )
     if command is None:
-        return False
+        return None
     if (
         command["client_order_id"],
         command["exchange"],
@@ -106,26 +107,26 @@ async def _confirmed_full_quantity(data: ExecutionData, repo: Repository) -> boo
         data.operator_public_id,
         data.user_public_id,
     ):
-        return False
+        return None
     if command["exchange_order_id"] not in (None, data.exchange_order_id):
-        return False
+        return None
     requested = abs(command["quantity"])
-    return (
+    if (
         math.isfinite(requested)
         and requested > 0
         and math.isfinite(data.size)
         and covers_fill_quantity(data.size, requested)
-    )
+    ):
+        return command["public_id"]
+    return None
 
 
 class OrderFillFullRule(AlertRule):
     """Notify the original author only when the full requested quantity is confirmed.
 
-    Partial fills are ignored — the alert is deliberately once-per-order
-    so iOS users get a single "filled" notification no matter how many
-    partial fills a venue delivered. ``dedup_key`` is
-    ``order_fill_full.{client_order_id}`` which makes the suppression
-    invariant explicit.
+    The sidecar claims one alert per recipient and durable command ID.
+    Venue updates can repeat a terminal status and different commands may
+    share a client order ID.
     """
 
     alert_type = "order_fill_full"
@@ -174,9 +175,10 @@ class OrderFillFullRule(AlertRule):
                 coid=data.client_order_id,
             )
             return []
-        if not await _confirmed_full_quantity(data, repo):
+        command_id = await _filled_command_id(data, repo)
+        if not command_id:
             return []
-        dedup_key = f"order_fill_full.{data.client_order_id}"
+        dedup_key = f"{FULL_FILL_COMMAND_PREFIX}{command_id}"
         if await check_dedup_window(
             repo=repo,
             user_public_id=user_public_id,
