@@ -5,14 +5,19 @@ import json
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
 from rich.text import Text
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from typer.testing import CliRunner
 
+from snapper.application.trade.live_loss_admin import LiveLossStatus
+from snapper.application.trade.live_loss_admin import LossAdminRequest
+from snapper.application.trade.live_loss_admin import wallet_loss_status
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.cli import live_loss
 from snapper.cli.app import app
@@ -202,6 +207,63 @@ def test_cli_rejects_operator_amount() -> None:
     result = CliRunner().invoke(app, args, env={"COLUMNS": "200", "NO_COLOR": "1", "TERM": "dumb"})
     rendered = " ".join(Text.from_ansi(result.output).plain.replace("│", "").split())
     assert result.exit_code == 2 and "No such option: --amount" in rendered
+
+
+def test_cli_reclassifies_results_for_verified_admin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forward the exact ledger IDs and reviewed anchor through operator authorization.
+
+    Given: A live wallet, an administrator and a delegate.
+    When: Each calls the Futures reclassification command for two ledger entries.
+    Then: Only the administrator reaches the service with the reviewed selection.
+    """
+    url = f"sqlite+aiosqlite:///{tmp_path / 'reclassify.db'}"
+    wallet = asyncio.run(_prepare(url, monkeypatch))
+    monkeypatch.setattr(live_loss, "get_bootstrap_settings", lambda: MagicMock(db_url=url))
+
+    async def current_status(
+        session: AsyncSession, request: LossAdminRequest, **_selection: object
+    ) -> LiveLossStatus:
+        """Return the wallet for which the command authorized the requested change."""
+        return await wallet_loss_status(session, request.wallet_id)
+
+    action = AsyncMock(side_effect=current_status)
+    monkeypatch.setattr(live_loss, "reclassify_futures_results", action)
+    reviewed = str(uuid7())
+    reason = "review futures results"
+    args = [
+        "live-loss",
+        "reclassify-futures-results",
+        "--wallet",
+        wallet,
+        "--reason",
+        reason,
+        "--anchor-id",
+        f" {reviewed} ",
+        "--ledger-id",
+        "futures-open",
+        "--ledger-id",
+        "futures-close",
+        "--operator",
+    ]
+    runner = CliRunner()
+    refusal = runner.invoke(app, [*args, "ai_delegate"])
+    assert refusal.exit_code == 1 and "live_loss_human_only" in refusal.output
+    action.assert_not_awaited()
+
+    result = runner.invoke(app, [*args, "admin"])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)[0]["wallet_public_id"] == wallet
+    assert action.await_count == 1 and action.await_args is not None
+    _, request = action.await_args.args
+    assert isinstance(request, LossAdminRequest)
+    assert request.wallet_id == wallet and request.reason == reason
+    assert request.actor.kind == "operator" and request.actor.transport == "cli"
+    assert action.await_args.kwargs == {
+        "anchor_id": reviewed,
+        "ledger_ids": ["futures-open", "futures-close"],
+    }
 
 
 def test_bad_wallet_and_redacted_failure(monkeypatch: pytest.MonkeyPatch) -> None:

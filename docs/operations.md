@@ -2457,11 +2457,10 @@ payment asset's running balance chain, even if a deposit left that asset
 unchanged. Freshly priced quantities allow up to one cent of EUR rounding.
 An increase with a missing or stale mark triggers an immediate ledger read,
 even below the 5 EUR threshold. These quantities must match exactly.
-A ledger position more than three minutes old invalidates a reading. Kraken
-derivatives postings provide balances for a different wallet. Spot balance
-proof excludes them. Futures trades, periodic funding and automatic
-collateral conversions are trading results. Transfers and other unknown
-postings still require funding review.
+A ledger position more than three minutes old invalidates a reading. Spot
+balance proof excludes Kraken derivatives postings. Futures trades, periodic
+funding and automatic collateral conversions are trading results. Transfers
+and other unknown postings still require funding review.
 
 Trace Kraken collateral conversions like trades. A Spot/Earn allocation,
 return or staking migration counts as internal only when both legs share a
@@ -2489,9 +2488,6 @@ allowing for the priced pending Earn credits would put the loss below the
 limit. Otherwise it counts toward the normal two-sample latch. Unpriced
 Earn credits provide zero cover. A complete walk can lack the evidence
 needed to prove a pair, so walk completeness alone does not decide the latch.
-A walk is complete only at a short page and with at least as many distinct
-entries as Kraken's reported `count`. Otherwise it starts over and coverage
-does not advance.
 Keep each `.F`, `.S`, `.M` and bonded `.B` balance separate and use its
 underlying asset's price. A suffix alone never exempts a transfer.
 Check the [Kraken ledger fields](https://support.kraken.com/articles/360001169383-how-to-interpret-ledger-history-fields)
@@ -2603,6 +2599,29 @@ anchor. Do not remove history to force a downgrade.
     reaches the limit, reset remains blocked. Only a separately approved
     re-anchor grants a new budget. Follow [Releasing the latch](#releasing-the-latch)
     for the separate owner reset. Live mode stays halted after reset.
+
+### Correcting stored Futures results
+
+Earlier versions could record derivatives results as pending external funding.
+Read `snapper live-loss status` and match the wallet, Kraken account, current
+anchor and each pending ID against the exchange ledger. An active
+administrator can run `snapper live-loss reclassify-futures-results` with
+`--wallet`, `--anchor-id`, `--operator`, `--reason` and one `--ledger-id` for
+each reviewed posting. A fresh wallet snapshot from the current credential's
+lifetime must identify the same account. The command keeps that credential
+current through the correction and refuses a write if the host clock is
+more than five seconds behind the anchor.
+
+Before applying the correction, verify the exact selection on the target
+database with a read-only check. Afterward, read the status and verify which
+pending entries remain.
+
+The command accepts `derivativesfuturestrade`, `derivativesfundingratechange`
+and `derivativesflexconversion`. It moves eligible pending entries to baseline,
+keeps their history, and records the operator, reason, anchor ID and affected
+IDs in `live-loss-derivatives-results-reclassified`. It preserves the loss
+anchor, budget and latch state. The whole selection is checked before any
+entry changes. Repeating the same correction has no further effect.
 
 ## Wallet-wide live halt
 

@@ -1,8 +1,8 @@
-"""Seal, confirm, re-anchor and show the automatic live loss halt from the shell.
+"""Manage the automatic live loss halt from the shell.
 
-The actions are the REST ones and write the same audit rows, with
-``transport=cli``. The operator must resolve to an active user whose role may
-reset the live halt, so AI, delegate and service principals are refused.
+The commands use the live loss application services and write audit rows with
+``transport=cli``. The operator must resolve to an active user with permission
+to reset the live halt.
 """
 
 import asyncio
@@ -28,6 +28,7 @@ from snapper.application.trade.live_loss_admin import audit_funding_refusal
 from snapper.application.trade.live_loss_admin import confirm_funding
 from snapper.application.trade.live_loss_admin import live_loss_status
 from snapper.application.trade.live_loss_admin import re_anchor
+from snapper.application.trade.live_loss_admin import reclassify_futures_results
 from snapper.application.trade.live_loss_admin import seal_anchor
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.permissions import has_effective_permission
@@ -185,6 +186,29 @@ def confirm(
         await audit_funding_refusal(session, request, ledger_id, reviewed, error)
 
     _change(action, wallet, reason, operator, _ChangeOptions(audit_refusal=audit))
+
+
+@live_loss_app.command("reclassify-futures-results")
+def reclassify_results(
+    wallet: _Wallet,
+    reason: Annotated[str, typer.Option(help="Reason recorded in the audit")],
+    operator: _Operator,
+    anchor_id: _Anchor,
+    ledger_id: Annotated[
+        list[str], typer.Option(help="Kraken ledger ID, once per reviewed result")
+    ],
+) -> None:
+    """Correct the classification of reviewed Futures results while preserving the loss anchor.
+
+    Args:
+        wallet: Live wallet public id.
+        reason: Reason recorded in the audit.
+        operator: Public id or username of an admin.
+        anchor_id: Anchor id shown by the status.
+        ledger_id: Reviewed Kraken ledger IDs of Futures results.
+    """
+    action = partial(reclassify_futures_results, ledger_ids=ledger_id, anchor_id=anchor_id.strip())
+    _change(action, wallet, reason, operator, _ChangeOptions())
 
 
 @live_loss_app.command(

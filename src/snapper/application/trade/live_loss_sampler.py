@@ -498,7 +498,7 @@ async def _release_paired_credits(
         for row in rows:
             if row.reference_sample_id == sample_id and row.ledger_id in paired:
                 logger.info("Live account Earn credit {} paired after all", row.ledger_id)
-                await store.release_credit(row, clock)
+                await store.mark_funding_baseline(row, clock)
 
 
 async def _reference(store: LiveLossStore, sample: LiveLossSample) -> LedgerReference:
