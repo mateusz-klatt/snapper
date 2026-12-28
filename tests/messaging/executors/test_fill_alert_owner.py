@@ -1,11 +1,13 @@
 """Verify final-fill alert ownership across the executor's serialized event boundary."""
 
+from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from snapper.application.notify.rules.order_fill_full import OrderFillFullRule
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.messaging.schemas.data import ExecutionData
 from tests.messaging.executors.test_executor_base import _kraken_fee_executor
 from tests.messaging.executors.test_executor_base import _kraken_fee_stream
@@ -51,3 +53,41 @@ async def test_fill_alert_reaches_only_the_original_order_author(
         assert row["wallet_public_id"] == _WALLET
         assert row["operator_public_id"] == _OPERATOR
         assert row["dedup_key"] == f"order_fill_full.{order.client_order_id}"
+
+
+@pytest.mark.parametrize(
+    ("venue_status", "quantity"),
+    [
+        (ExchangeOrderStatusEnum.CANCELED, 0.4),
+        (ExchangeOrderStatusEnum.CLOSED, 0.4),
+        (ExchangeOrderStatusEnum.PARTIALLY_FILLED, 0.99999999),
+    ],
+    ids=["canceled-trade", "closed-trade", "one-lot-short"],
+)
+async def test_terminal_accounting_cannot_alert_on_an_incomplete_fill(
+    venue_status: ExchangeOrderStatusEnum, quantity: float
+) -> None:
+    """Keep terminal bookkeeping separate from a full-fill notification.
+
+    Given: A tracked one-unit Spot order with an explicit author and no held cancel.
+    When: A trade is terminal by venue status or within the accounting tolerance.
+    Then: The execution retains its filled status but no full-fill alert reaches the author.
+    """
+    order = make_order(
+        exchange="kraken", instrument="BTC-EUR", mode="live", wallet_public_id=_WALLET
+    ).model_copy(update={"user_public_id": _AUTHOR, "operator_public_id": _OPERATOR})
+    executor, _, published, _ = _kraken_fee_executor(order)
+    trade = replace(
+        _kraken_fee_stream(order), order_status=venue_status, cum_qty=quantity, last_qty=quantity
+    )
+    await executor._process_execution(trade)
+
+    published.assert_awaited_once()
+    topic, fill = published.await_args_list[0].args
+    assert isinstance(fill, ExecutionData)
+    assert fill.status == "filled"
+    assert fill.size == quantity < order.quantity
+    repo = AsyncMock(spec=SQLAlchemyRepository)
+    repo.get_instrument_public_id_by_symbol.return_value = None
+    alerts = await OrderFillFullRule().evaluate(topic, fill.publish_to(topic), repo, fill.timestamp)
+    assert alerts == []
