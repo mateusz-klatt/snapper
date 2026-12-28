@@ -324,8 +324,11 @@ async def reclassify_futures_results(
             require_clock(work.clock, row.timestamp)
         wallet = LiveWalletStore(session, work.store.wallet_id)
         snapshot = await work.account_snapshot(wallet)
-        if snapshot.requested_at < work.credential_since:
-            raise _unusable("The wallet snapshot predates the current Kraken credential")
+        if snapshot.requested_at <= work.credential_since:
+            raise _unusable(
+                "The wallet snapshot does not postdate the current Kraken credential. "
+                "Restart the executor and wait for a new sample"
+            )
         for row in pending:
             await work.store.mark_funding_baseline(row, work.clock, actor=request.actor.name)
         work.audit(
@@ -499,14 +502,18 @@ class _Work:
             credential_since = await wallet.pin_current_credential()
         except WalletCredentialChangedError as exc:
             raise _unusable(
-                "The wallet has no current Kraken credential. Retry after a new sample"
+                "The wallet has no current Kraken credential. "
+                "Restart the executor after restoring the key and wait for a new sample"
             ) from exc
         store = LiveLossStore(session, wallet_id)
         newest = await store.newest_sample()
         if newest is None or newest.account_id is None:
             raise _unusable("The executor has not sampled this wallet's account yet")
-        if newest.requested_at < credential_since:
-            raise _unusable("The newest sample predates the current Kraken credential")
+        if newest.requested_at <= credential_since:
+            raise _unusable(
+                "The newest sample does not postdate the current Kraken credential. "
+                "Restart the executor and wait for a new sample"
+            )
         clock = StoreClock(datetime.now(UTC), SequenceTracker())
         account_id = newest.account_id
         if await store.has_other_account_anchor(account_id):

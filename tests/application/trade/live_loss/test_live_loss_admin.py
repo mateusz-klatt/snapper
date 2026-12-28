@@ -51,6 +51,7 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import AssetMark
+from snapper.data import repository as repository_module
 from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -64,6 +65,7 @@ from snapper.data.models import LiveWalletReservation
 from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import WalletCredential
+from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import TemporalVersionConflictError
 from snapper.data.repository import where_open_setting
@@ -1875,10 +1877,77 @@ async def test_reclassification_refuses_pre_rotation_snapshot_after_fresh_sample
     with pytest.raises(LiveHaltRequestError) as refused:
         await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
     assert refused.value.code == "live_loss_sample_unusable"
-    assert "snapshot predates" in str(refused.value)
+    assert "snapshot does not postdate" in str(refused.value)
+    assert "Restart the executor" in str(refused.value)
     after = await _status(case)
     assert after.anchor == before.anchor
     assert [row.ledger_id for row in after.pending_funding] == [result.ledger_id]
+
+
+async def test_reclassification_refuses_snapshot_at_exact_credential_timestamp(
+    wallet_case: WalletCase,
+) -> None:
+    """Require the wallet snapshot to strictly postdate the current credential revision.
+
+    Given: A fresh sample after rotation and a wallet snapshot at the exact credential timestamp.
+    When: An administrator attempts to reclassify a pending derivatives result.
+    Then: Reclassification refuses with live_loss_sample_unusable and advises restarting.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+    rotated = await _rotate_credential(case)
+    async with case.primary.session() as session:
+        observed_at = await session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .order_by(LiveWalletObservation.id.desc())
+            .limit(1)
+        )
+        assert isinstance(observed_at, datetime)
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == rotated.public_id)
+            .values(timestamp=observed_at)
+        )
+        fresh = loss_sample(case.credential.wallet_public_id)
+        fresh.requested_at = observed_at + timedelta(seconds=1)
+        session.add(fresh)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+    assert refused.value.code == "live_loss_sample_unusable"
+    assert "Restart the executor" in str(refused.value)
+    assert [row.ledger_id for row in (await _status(case)).pending_funding] == [result.ledger_id]
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_admin_actions_refuse_sample_at_exact_credential_timestamp(
+    wallet_case: WalletCase, action: str
+) -> None:
+    """Refuse equal sample and credential timestamps because equality proves no order.
+
+    Given: A halted wallet whose newest sample shares the exact credential timestamp.
+    When: The owner calls seal, re-anchor, or confirm-funding.
+    Then: The action refuses with live_loss_sample_unusable and instructs restarting the executor.
+    """
+    case = wallet_case
+    target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(requested_at=case.credential.timestamp))
+        await session.commit()
+    before = await _snapshot_admin_state(case)
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await commit_live_halt_write(
+            case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+        )
+    assert refused.value.code == "live_loss_sample_unusable"
+    assert "Restart the executor" in str(refused.value)
+    assert await _snapshot_admin_state(case) == before
 
 
 async def _prepare_admin_action(
@@ -2114,6 +2183,82 @@ async def test_pg_admin_action_pins_credential_until_commit_blocking_rotation(
             assert after.anchor.anchor_id != before_anchor_id and not after.pending_funding
         else:
             assert after.anchor.anchor_id != before_anchor_id
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_rotation_waiting_on_lock_rejects_old_key_sample_after_request_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent an old-key sample recorded during rotation lock wait from passing as proof.
+
+    Given: A PostgreSQL wallet where rotation starts and pauses before acquiring the wallet fence.
+    When: The old-key executor records a sample after the rotation request timestamp and rotation
+        then acquires the lock and commits.
+    Then: Rotation stamps a post-lock timestamp strictly past the old-key sample and every admin
+        action refuses with live_loss_sample_unusable and advises restarting the executor.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        anchor_id, deposit_id = await _prepare_admin_action(
+            case, "confirm-funding", need_fresh_sample=True
+        )
+        assert anchor_id is not None and deposit_id is not None
+        await _latch(case.primary)
+        old = case.credential
+        request_ts = datetime.now(UTC)
+        parked = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def park_first(session: AsyncSession, dialect: str, wallet_public_id: str) -> None:
+            """Pause the rotation before acquiring the wallet fence."""
+            assert wallet_public_id == old.wallet_public_id
+            if not parked.is_set():
+                parked.set()
+                await resume.wait()
+            await lock_wallet_fence(session, dialect, wallet_public_id)
+
+        monkeypatch.setattr(repository_module, "lock_wallet_fence", park_first)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            rotation = tasks.create_task(
+                case.rival.rotate_wallet_credential(
+                    old.public_id, "rotated fixture", "test", str(uuid7()), 1, request_ts
+                )
+            )
+            await parked.wait()
+            await asyncio.sleep(0.02)
+            assert await _record(case.primary, _seen("100"), old) == "valid"
+            async with case.primary.session() as session:
+                old_sample_at = await session.scalar(
+                    select(LiveLossSample.requested_at)
+                    .order_by(LiveLossSample.requested_at.desc())
+                    .limit(1)
+                )
+            assert isinstance(old_sample_at, datetime) and old_sample_at > request_ts
+            resume.set()
+        rotated = rotation.result()
+        assert rotated["timestamp"] > old_sample_at
+        before = await _snapshot_admin_state(case)
+        for action, target in (
+            ("confirm-funding", (anchor_id, deposit_id)),
+            ("re-anchor", (anchor_id, None)),
+        ):
+            with pytest.raises(LiveHaltRequestError) as refused:
+                await commit_live_halt_write(
+                    case.rival, partial(_run_admin_action, case=case, action=action, target=target)
+                )
+            assert refused.value.code == "live_loss_sample_unusable"
+            assert "Restart the executor" in str(refused.value)
+        assert await _snapshot_admin_state(case) == before
+        assert before[2] == "halted" and before[3] is True
+        async with case.primary.session() as session:
+            await session.execute(delete(LiveLossAnchor))
+            await session.commit()
+        with pytest.raises(LiveHaltRequestError) as seal_refused:
+            await commit_live_halt_write(
+                case.rival,
+                partial(_run_admin_action, case=case, action="seal", target=(None, None)),
+            )
+        assert seal_refused.value.code == "live_loss_sample_unusable"
+        assert "Restart the executor" in str(seal_refused.value)
 
 
 async def test_reclassification_refuses_if_the_credential_cannot_be_pinned(
