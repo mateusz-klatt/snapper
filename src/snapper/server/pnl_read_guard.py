@@ -15,6 +15,9 @@ too long or when its client has left. While it stands in line, it simply leaves,
 of it stays behind. Later its read is told to stop. A running database call ends at once, on
 the database server too. A calculation can't be interrupted, so it ends with its next
 database call.
+
+A read closes its own connections, because only the event loop that opened them can. When the
+server shuts down, it waits for that before it closes the others.
 """
 
 import asyncio
@@ -35,6 +38,7 @@ from typing import Final
 from fastapi import HTTPException
 from fastapi import Request
 from fastapi import status
+from loguru import logger
 from sqlalchemy.pool import StaticPool
 
 from snapper.data.repository import Repository
@@ -45,6 +49,9 @@ _TURN_SECONDS: Final[float] = 30.0
 
 _READ_SECONDS: Final[float] = 60.0
 """Longest time one read may take."""
+
+_SHUTDOWN_SECONDS: Final[float] = 10.0
+"""Longest wait of the server's shutdown for a read that still calculates."""
 
 _INTERRUPT_SECONDS: Final[float] = 0.001
 """How long the calculation may go on when the server's loop wants to run."""
@@ -135,6 +142,24 @@ async def guarded_pnl_read[R](
         stop.cancel()
 
 
+async def finish_pnl_reads() -> None:
+    """Wait at shutdown until the last read has ended and closed its connections.
+
+    Its request is gone by then and has told it to stop, but it may still calculate. The
+    server stands in line behind it like another request. If the calculation takes too long,
+    the shutdown goes on without it. The process still ends after the reading thread.
+    """
+    ticket = _LINE.join()
+    turn = asyncio.wrap_future(ticket)
+    try:
+        await asyncio.wait({turn}, timeout=_SHUTDOWN_SECONDS)
+        if not ticket.done():
+            logger.warning("A P&L read still calculates, so the shutdown goes on without it")
+    finally:
+        turn.cancel()
+        _LINE.leave(ticket)
+
+
 async def _start_in_turn[R](run: Callable[[], R], client: asyncio.Task[None]) -> Future[R]:
     """Stand in line and give the read to the thread when the turn has come.
 
@@ -174,6 +199,9 @@ async def _start_in_turn[R](run: Callable[[], R], client: asyncio.Task[None]) ->
 async def _answer_in_time[R](job: Future[R], client: asyncio.Task[None]) -> R:
     """Wait for the answer of a running read, but only for so long.
 
+    Nothing cancels the read here. It stays the thread's own until the thread has seen that
+    nobody wants it, so the next read isn't handed over before that.
+
     Args:
         job: The running read.
         client: Done when the client has left.
@@ -185,18 +213,21 @@ async def _answer_in_time[R](job: Future[R], client: asyncio.Task[None]) -> R:
         HTTPException: 400 when the read took too long, 499 when the client has left.
     """
     answer = asyncio.wrap_future(job)
-    try:
-        await _first_of(answer, client, _READ_SECONDS)
-        if not answer.done():
-            raise _refusal(
-                client,
-                status.HTTP_400_BAD_REQUEST,
-                f"Requested timeline took longer than {_READ_SECONDS:.0f} seconds. "
-                "Shorten the window or narrow the wallet scope.",
-            )
-        return answer.result()
-    finally:
-        answer.cancel()
+    answer.add_done_callback(_nobody_asks)
+    await _first_of(answer, client, _READ_SECONDS)
+    if not answer.done():
+        raise _refusal(
+            client,
+            status.HTTP_400_BAD_REQUEST,
+            f"Requested timeline took longer than {_READ_SECONDS:.0f} seconds. "
+            "Shorten the window or narrow the wallet scope.",
+        )
+    return answer.result()
+
+
+def _nobody_asks[R](answer: asyncio.Future[R]) -> None:
+    """Take note of an error, so that asyncio doesn't report one that came after the request."""
+    answer.exception()
 
 
 async def _client_left(request: Request) -> None:
@@ -259,9 +290,14 @@ def _interruptible_calculation() -> Iterator[None]:
 async def _read_until_stopped[R](
     repo: Repository, read: Callable[[Repository], Awaitable[R]], stop: Future[None]
 ) -> R:
-    """Read until the answer is there or the request cancels ``stop``."""
+    """Read until the answer is there or the request cancels ``stop``.
+
+    The request may have done that before the thread got here. Then nothing is read at all.
+    """
     stopped = asyncio.wrap_future(stop)
     async with _own_connections(repo) as own:
+        if stop.cancelled():
+            raise asyncio.CancelledError
         work = asyncio.ensure_future(read(own))
         await _first_of(work, stopped)
         work.cancel()
@@ -283,7 +319,7 @@ async def _own_connections(repo: Repository) -> AsyncIterator[Repository]:
     if not isinstance(repo, SQLAlchemyRepository):
         yield repo
         return
-    own = SQLAlchemyRepository(repo.db_url, application_name=_CONNECTION_NAME)
+    own = SQLAlchemyRepository(repo.db_url, application_name=_CONNECTION_NAME, caller_disposes=True)
     try:
         yield own
     finally:

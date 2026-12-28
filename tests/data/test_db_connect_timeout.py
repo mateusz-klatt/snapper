@@ -100,7 +100,7 @@ def test_sqlite_ignores_db_connect_timeout(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setenv("DB_CONNECT_TIMEOUT_S", "invalid")
     monkeypatch.setattr(repository_module, "create_async_engine", fake_create_async_engine)
-    monkeypatch.setattr(repository_module, "_register_sqlite_fk_pragma", lambda _engine: None)
+    monkeypatch.setattr(repository_module, "_register_sqlite_fk_pragma", MagicMock())
     monkeypatch.setattr(
         repository_module, "async_sessionmaker", lambda *args, **kwargs: MagicMock()
     )

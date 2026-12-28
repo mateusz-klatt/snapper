@@ -23,6 +23,7 @@ from unittest.mock import MagicMock
 from unittest.mock import Mock
 from unittest.mock import patch
 
+import aiosqlite
 import pytest
 from sqlalchemy import Select
 from sqlalchemy import event as _sa_event
@@ -2325,6 +2326,29 @@ async def test_dispose_repositories_includes_live_uncached_repositories() -> Non
     await dispose_repositories()
     assert dispose_called["value"] is True
     assert repo_module._repository_cache == {}
+
+
+@pytest.mark.asyncio
+async def test_dispose_repositories_leaves_an_engine_to_its_caller(tmp_path: Path) -> None:
+    """Test dispose_repositories keeps the connections of an engine its caller disposes of.
+
+    Given: Such an engine with an open connection,
+    When: dispose_repositories is called,
+    Then: The connection still works until the caller disposes of the engine.
+    """
+    own = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'own.db'}", caller_disposes=True)
+    async with own.engine.connect() as connection:
+        raw = await connection.get_raw_connection()
+        driver = raw.driver_connection
+    assert isinstance(driver, aiosqlite.Connection)
+
+    await dispose_repositories()
+
+    async with driver.execute("SELECT 7") as cursor:
+        assert await cursor.fetchone() == (7,)
+    await own.engine.dispose()
+    with pytest.raises(ValueError, match="no active connection"):
+        await driver.execute("SELECT 7")
 
 
 @pytest.mark.asyncio

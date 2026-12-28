@@ -4,6 +4,7 @@ The PostgreSQL case runs only when SNAPPER_PG_WITNESS_URL names a scratch databa
 """
 
 import asyncio
+import gc
 import os
 import sys
 import threading
@@ -21,6 +22,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi import HTTPException
+from sqlalchemy import event
 from sqlalchemy import text
 from starlette.requests import Request
 from starlette.types import Message
@@ -33,6 +35,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.server import pnl_read_guard
 from snapper.server import portfolio_timeline_routes
+from snapper.server.app import _close_databases
 from snapper.server.app import create_app
 from snapper.server.dependencies import get_repository_dependency
 from snapper.server.pnl_read_guard import guarded_pnl_read
@@ -107,6 +110,38 @@ class _Calculation:
         assert self.may_end.wait(timeout=10)
         self.ended = True
         return await self.then(repo)
+
+
+class _ConnectedCalculation(_Calculation):
+    """A calculation that keeps a database connection open, and that notes who closes it."""
+
+    def __init__(self) -> None:
+        """Start without a connection."""
+        super().__init__()
+        self.closed_by: list[str] = []
+
+    async def __call__(self, repo: Repository) -> str:
+        """Query the database, then calculate while the pool holds the connection."""
+        assert isinstance(repo, SQLAlchemyRepository)
+        event.listen(repo.engine.sync_engine, "close", self._note_the_thread)
+        async with repo.session() as session:
+            await session.execute(text("SELECT 7"))
+        return await super().__call__(repo)
+
+    def _note_the_thread(self, *_connection: object) -> None:
+        """Remember the thread that closes a connection."""
+        self.closed_by.append(threading.current_thread().name)
+
+
+async def _abandoned(read: _Calculation, database: str) -> SQLAlchemyRepository:
+    """Leave a read calculating whose request the server has cancelled."""
+    server = SQLAlchemyRepository(database)
+    serving = asyncio.create_task(guarded_pnl_read(_Client().request, server, read))
+    assert await asyncio.to_thread(read.running.wait, 10)
+    serving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+    return server
 
 
 async def _answer(_repo: Repository) -> str:
@@ -232,13 +267,14 @@ async def test_a_read_that_takes_too_long_is_stopped(monkeypatch: pytest.MonkeyP
 
 
 async def test_a_client_doesnt_wait_for_a_calculation_to_end(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """The answer about the time limit comes in time, and the read goes no further.
 
     Given: A read that calculates beyond its time and then asks the database for more.
     When: Its time is up.
-    Then: The client hears it at once. After the calculation the database call is cancelled.
+    Then: The client hears it at once. After the calculation the database call is cancelled,
+        and asyncio doesn't log that as an error nobody has looked at.
     """
     monkeypatch.setattr(pnl_read_guard, "_READ_SECONDS", 0.05)
     call = _EndlessRead()
@@ -253,6 +289,9 @@ async def test_a_client_doesnt_wait_for_a_calculation_to_end(
     calculate.may_end.set()
     assert await _the_next_read_runs()
     assert call.stopped.is_set()
+    del ended
+    gc.collect()
+    assert caplog.messages == []
 
 
 @pytest.mark.parametrize("cancels", [1, 2])
@@ -392,6 +431,32 @@ async def test_a_turn_that_comes_too_late_goes_to_the_next_one() -> None:
     assert not never.started.is_set()
 
 
+async def test_a_read_stopped_before_its_start_never_starts() -> None:
+    """The thread looks whether anybody still wants a read before it starts it.
+
+    Given: A thread that is still busy when it gets a read.
+    When: The server cancels the request before the thread comes to the read.
+    Then: The read never starts, and the thread gets the next one only after it has seen that.
+    """
+    thread, busy, never = pnl_read_guard._READING_THREAD, threading.Event(), _EndlessRead()
+    thread.submit(busy.wait, 10)
+    serving = asyncio.create_task(guarded_pnl_read(_Client().request, _NO_REPOSITORY, never))
+    async with asyncio.timeout(5):
+        while thread._work_queue.qsize() == 0:
+            await asyncio.sleep(0)
+
+    serving.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+    following = asyncio.create_task(_the_next_read_runs())
+    await asyncio.wait({following}, timeout=0.1)
+
+    assert thread._work_queue.qsize() == 1
+    busy.set()
+    assert await following
+    assert not never.started.is_set()
+
+
 async def test_a_read_that_cannot_start_gives_its_turn_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -457,6 +522,59 @@ async def test_a_read_has_its_own_connections(tmp_path: Path) -> None:
     assert own.db_url == server.db_url
     assert own.engine.pool.status().startswith("Pool size: 5  Connections in pool: 0")
     await server.engine.dispose()
+
+
+@pytest.fixture(params=["sqlite", "postgresql"])
+def database(request: pytest.FixtureRequest, tmp_path: Path) -> str:
+    """Name a database that connections of several event loops can open."""
+    if request.param == "sqlite":
+        return f"sqlite+aiosqlite:///{tmp_path / 'shutdown.db'}"
+    if not _PG_URL:
+        pytest.skip("SNAPPER_PG_WITNESS_URL is not set")
+    return _PG_URL
+
+
+async def test_the_shutdown_waits_for_a_read_that_nobody_wants(database: str) -> None:
+    """The last read closes its own connections before the server closes the others.
+
+    Given: A read that calculates with an open connection, although its request is cancelled.
+    When: The server shuts down.
+    Then: It waits for the calculation, and the read's own thread closes the connection.
+    """
+    read = _ConnectedCalculation()
+    await _abandoned(read, database)
+
+    stopping = asyncio.create_task(_close_databases())
+    await asyncio.wait({stopping}, timeout=0.1)
+
+    assert not stopping.done()
+    assert read.closed_by == []
+    read.may_end.set()
+    await stopping
+    assert read.closed_by == ["pnl-read_0"]
+
+
+async def test_the_shutdown_goes_on_without_a_read_that_takes_too_long(
+    monkeypatch: pytest.MonkeyPatch, database: str
+) -> None:
+    """Even then nobody else closes the connections of the read.
+
+    Given: A read that calculates with an open connection, although its request is cancelled.
+    When: The server shuts down and doesn't want to wait any longer.
+    Then: The shutdown ends first. Later the read's own thread closes the connection, and
+        the thread is free again.
+    """
+    monkeypatch.setattr(pnl_read_guard, "_SHUTDOWN_SECONDS", 0.05)
+    read = _ConnectedCalculation()
+    await _abandoned(read, database)
+
+    await _close_databases()
+
+    assert not read.ended
+    assert read.closed_by == []
+    read.may_end.set()
+    assert await _the_next_read_runs()
+    assert read.closed_by == ["pnl-read_0"]
 
 
 async def test_a_database_in_memory_is_read_where_it_lives() -> None:
