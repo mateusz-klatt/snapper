@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,7 +37,9 @@ from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
 from snapper.data.models import where_current_revision
 
-_DETAILS_TIMEOUT_SECONDS: Final = 0.25
+_DETAILS_TIMEOUT_SECONDS: Final = 1.0
+"""Time budget of each detail read when somebody looks at the status of a stop."""
+
 TERMINAL_VENUE_STATUSES: Final[frozenset[str]] = frozenset(
     {"canceled", "filled", "closed", "expired"}
 )
@@ -118,6 +121,15 @@ class HaltProtection:
 
 
 @dataclass(frozen=True, slots=True)
+class IncompleteHaltProtection(HaltProtection):
+    """Details of a stop when at least one of their reads failed.
+
+    Here ``unknown`` says only that Snapper couldn't look. The next read may tell more, so
+    nobody should be alarmed by a single one of these.
+    """
+
+
+@dataclass(frozen=True, slots=True)
 class UnresolvedVenueCancel:
     """One unresolved venue cancel audit row and when the order was last seen open."""
 
@@ -185,16 +197,19 @@ async def read_halt_protection(
             short interactive budget; background paging passes a wider budget.
 
     Returns:
-        Confirmed protective cancels and available live position projections.
+        Confirmed protective cancels and available live position projections, as an
+        :class:`IncompleteHaltProtection` when a read failed or took too long.
     """
     venue_coro = _detail(
         session,
+        "venue cancels",
         partial(_venue_cancels, episode_id=episode_id),
         timeout_seconds=detail_timeout_seconds,
     )
     commands_reader = _command_cancels if active else _released_command_cancels
     commands_coro = _detail(
         session,
+        "cancel commands",
         partial(commands_reader, episode_id=episode_id, latched_at=latched_at),
         timeout_seconds=detail_timeout_seconds,
     )
@@ -202,7 +217,9 @@ async def read_halt_protection(
         venue, commands, positions = await asyncio.gather(
             venue_coro,
             commands_coro,
-            _detail(session, _open_positions, timeout_seconds=detail_timeout_seconds),
+            _detail(
+                session, "open positions", _open_positions, timeout_seconds=detail_timeout_seconds
+            ),
         )
     else:
         venue, commands = await asyncio.gather(venue_coro, commands_coro)
@@ -219,22 +236,40 @@ async def read_halt_protection(
         elif not active or positions is not None:
             state = "known"
     orders = tuple(confirmed.values())
-    return HaltProtection(state, orders if orders or state == "known" else None, positions)
+    failed = venue is None or commands is None or (active and positions is None)
+    kind = IncompleteHaltProtection if failed else HaltProtection
+    return kind(state, orders if orders or state == "known" else None, positions)
 
 
 async def _detail[T](
     session: AsyncSession,
+    name: str,
     read: Callable[[AsyncSession], Awaitable[T]],
     *,
-    timeout_seconds: float = _DETAILS_TIMEOUT_SECONDS,
+    timeout_seconds: float,
 ) -> T | None:
-    """Give each optional read its own transaction so cancellation cannot poison another."""
+    """Give each optional read its own transaction so cancellation cannot poison another.
+
+    The log of a failed read says whether it was still waiting for a database connection.
+    That tells a busy connection pool from a slow query.
+    """
+    started = time.monotonic()
+    step = "waiting for a connection"
     try:
         async with AsyncSession(bind=session.bind) as isolated:
             async with asyncio.timeout(timeout_seconds):
+                await isolated.connection()
+                step = "reading"
                 return await read(isolated)
     except Exception as exc:
-        logger.warning("Live halt detail unavailable: {}", type(exc).__name__)
+        logger.warning(
+            "Live halt detail unavailable: {} failed with {} while {}, {:.0f} ms of {:.0f} ms",
+            name,
+            type(exc).__name__,
+            step,
+            (time.monotonic() - started) * 1000,
+            timeout_seconds * 1000,
+        )
         return None
 
 
@@ -348,6 +383,7 @@ async def read_kept_halt_orders(
     """
     return await _detail(
         session,
+        "kept orders",
         partial(_kept_orders, episode_id=episode_id),
         timeout_seconds=detail_timeout_seconds,
     )

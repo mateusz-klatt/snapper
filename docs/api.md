@@ -5234,7 +5234,8 @@ seal in halted mode. See [Releasing the latch](operations.md#releasing-the-latch
 The protection report remains pending or unknown until all exposed wallets
 have a successful venue inventory after the stop and protective outcomes are
 final. A failed cancel attempt can still have a confirmed cancelled target.
-The follow-up reports outstanding uncertainty after five minutes.
+The follow-up reports outstanding uncertainty after five minutes. A detail that
+Snapper couldn't read in time is also unknown. Ask for the status again then.
 
 Walutomat and Kraken Futures refuse live submits with `live_halt_unfenced_venue`.
 Cancels remain available. Restart the executor after key rotation. A revoked

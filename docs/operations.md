@@ -2588,7 +2588,10 @@ configured database.
     episode, including across restarts. It waits for final protective cancel
     outcomes and a successful post-stop inventory of open venue orders for
     every exposed wallet. After five minutes it reports available facts and
-    what remains unknown, even if the venue is unreachable. Wallet owners see
+    what remains unknown, even if the venue is unreachable. A failed database
+    read is no fact. The scanner repeats it every five seconds and sends the
+    follow-up with a gap only while the stop is active and only after five
+    minutes in a row without a complete read. Wallet owners see
     their wallets. Reset permission holders see all available details.
 
 A Kraken close can be placed as soon as the unclaimed position covers it.
@@ -2615,6 +2618,11 @@ An empty `open_positions` list means the live projection is flat.
 `null` means the projection is unavailable. `protective_cancels_state`
 distinguishes pending and unknown evidence
 from known results. Refresh status for results recorded after the follow-up.
+A detail read that fails or takes too long leaves its part unknown and never
+undoes the stop. Each read has five seconds after a stop and one second in the
+status. The log line `Live halt detail unavailable` names the read, says
+whether it was still waiting for a database connection, and shows the time it
+took.
 A venue-confirmed cancellation of the order counts even when an earlier
 cancel request failed. Open positions may be without venue protection until
 you act.

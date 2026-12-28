@@ -338,8 +338,8 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
 ) -> None:
     """Keep slow background detail reads from turning follow-up pages into unknown.
 
-    Given: A latched halt where reading open positions takes 0.35 s, exceeding
-        the interactive 0.25 s default timeout but well below the 5 s paging budget.
+    Given: A latched halt where reading open positions takes a little longer than the
+        interactive default timeout, but far less than the 5 s paging budget.
     When: ``read_halt_protection`` runs with its default budget and then
         ``LiveHaltPagingScanner`` runs at ``latched_at + 5 min``.
     Then: The default interactive read degrades to ``unknown`` while the pager
@@ -351,7 +351,7 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
     assert started is not None
 
     async def slow_positions(_session: object) -> tuple[HaltOpenPosition, ...]:
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(live_halt_protection._DETAILS_TIMEOUT_SECONDS + 0.1)
         return (HaltOpenPosition(HALT_WALLET, "BTC-USD", "long", 1.5),)
 
     monkeypatch.setattr(live_halt_protection, "_open_positions", slow_positions)

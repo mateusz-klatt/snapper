@@ -26,6 +26,7 @@ from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.application.trade.live_halt_protection import HaltKeptOrder
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_halt_protection import read_kept_halt_orders
 from snapper.application.trade.live_halt_protection import read_revoked_kept_halt_orders
@@ -544,6 +545,7 @@ class LiveHaltPagingScanner:
         self._emit_alert_row = emit_alert_row
         self._interval_seconds = interval_seconds
         self._loop_task: asyncio.Task[None] | None = None
+        self._unreadable_since: dict[str, datetime] = {}
 
     async def start(self) -> None:
         """Start the scan loop, which scans once right away."""
@@ -647,7 +649,7 @@ class LiveHaltPagingScanner:
         *,
         budget_deadline: float,
     ) -> None:
-        """Send at most one detail page once the protective cancels settle."""
+        """Send at most one detail page once there is something to report."""
         if not await self._protection_page_needed(episode, recipients):
             return
         remaining = budget_deadline - time.monotonic()
@@ -668,13 +670,9 @@ class LiveHaltPagingScanner:
                     detail_timeout_seconds=remaining,
                 ),
             )
+        if not self._worth_a_page(episode, protection, kept_orders, now):
+            return
         incomplete = protection.protective_cancels_state != "known"
-        if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
-            return
-        if not incomplete and not (
-            protection.cancelled_protective_orders or protection.open_positions or kept_orders
-        ):
-            return
         owners = await _wallet_recipients(
             self._repo, _protected_wallets(protection, kept_orders), now
         )
@@ -700,6 +698,30 @@ class LiveHaltPagingScanner:
                     now,
                     episode.latched_at,
                 )
+
+    def _worth_a_page(
+        self,
+        episode: LatchedEpisode,
+        protection: HaltProtection,
+        kept_orders: tuple[HaltKeptOrder, ...] | None,
+        now: datetime,
+    ) -> bool:
+        """Tell whether these details are what the one detail page of a stop should say.
+
+        A failed read says nothing about the orders, and the next scan reads again. The owner
+        hears of it only during a stop, once nothing complete could be read for five minutes
+        in a row. Outcomes that are read but not final yet are reported five minutes after
+        the stop, whether or not it has been released since.
+        """
+        if isinstance(protection, IncompleteHaltProtection) or kept_orders is None:
+            since = self._unreadable_since.setdefault(episode.episode_id, now)
+            return episode.active and now >= since + _FOLLOW_UP_DEADLINE
+        self._unreadable_since.pop(episode.episode_id, None)
+        if protection.protective_cancels_state != "known":
+            return now >= episode.latched_at + _FOLLOW_UP_DEADLINE
+        return bool(
+            protection.cancelled_protective_orders or protection.open_positions or kept_orders
+        )
 
     async def _page_revoked_kept_orders(self, episode: LatchedEpisode, now: datetime) -> None:
         """Page wallet owners and resetters once a kept order is to be cancelled."""
