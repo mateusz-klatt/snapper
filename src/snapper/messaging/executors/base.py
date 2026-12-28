@@ -13232,6 +13232,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             executed_at=execution.timestamp,
             wallet_public_id=original_order.wallet_public_id or self.wallet_public_id,
             operator_public_id=original_order.operator_public_id,
+            user_public_id=original_order.user_public_id,
             liquidity_role={"m": "maker", "t": "taker"}.get(
                 getattr(execution, "liquidity_ind", None) or "", "unknown"
             ),
