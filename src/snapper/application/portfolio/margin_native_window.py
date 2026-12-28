@@ -22,6 +22,7 @@ from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _FORMAT = "kraken_native_cursor_v1"
 _RECEIPT_KEYS = {"format", "scope", "logical_start_second", "resume_token", "next_token", "pages"}
+_RECEIPT_KEYS_WITH_SEEN = _RECEIPT_KEYS | {"seen_tokens"}
 _SCOPE_KEYS = {"account_id", "credential_public_id", "credential_timestamp"}
 _PAGE_KEYS = {"requested_cursor", "next_cursor", "requested_at", "completed_at", "entries"}
 _MAX_TIME_TEXT_LENGTH = 64
@@ -227,6 +228,14 @@ def _read_cursor(value: JsonValue) -> str | None:
     return _unpadded_text(value, "cursor_chain_break")
 
 
+def _validate_seen_tokens(value: JsonValue) -> None:
+    """Validate optional ``seen_tokens`` without trusting it for cursor cycles."""
+    if not isinstance(value, list):
+        raise _InvalidEvidenceError("malformed_pages_json")
+    for token in value:
+        _unpadded_text(token, "malformed_pages_json")
+
+
 def _read_payload(pages_json: str) -> _NativePayload:
     """Decode a versioned receipt envelope and validate its field shapes."""
     try:
@@ -237,7 +246,7 @@ def _read_payload(pages_json: str) -> _NativePayload:
         raise _InvalidEvidenceError("malformed_pages_json") from exc
     if isinstance(value, list):
         raise _InvalidEvidenceError("legacy_offset_receipt_not_native")
-    if not isinstance(value, dict) or value.keys() != _RECEIPT_KEYS:
+    if not isinstance(value, dict) or value.keys() not in (_RECEIPT_KEYS, _RECEIPT_KEYS_WITH_SEEN):
         raise _InvalidEvidenceError("malformed_pages_json")
     receipt_format = value["format"]
     if receipt_format != _FORMAT:
@@ -251,8 +260,10 @@ def _read_payload(pages_json: str) -> _NativePayload:
     if type(logical_start) is not int or logical_start < 0:
         raise _InvalidEvidenceError("window_bounds_mismatch")
     pages = value["pages"]
-    if not isinstance(pages, list) or not pages:
+    if not isinstance(pages, list):
         raise _InvalidEvidenceError("malformed_pages_json")
+    if "seen_tokens" in value:
+        _validate_seen_tokens(value["seen_tokens"])
     return _NativePayload(
         scope=_read_scope(value["scope"]),
         logical_start_second=logical_start,
@@ -422,6 +433,19 @@ def _validate_receipt(
         raise _InvalidEvidenceError("window_bounds_mismatch")
 
 
+def _check_empty_backlog_receipt(
+    receipt: NativeWindowReceipt, payload: _NativePayload, previous_cursor: str | None
+) -> None:
+    """Allow an empty receipt only for a linked nonterminal ``ledger_backlog`` no-op."""
+    if (
+        receipt.evidence_status != "ledger_backlog"
+        or previous_cursor is None
+        or payload.resume_token != previous_cursor
+        or payload.next_token != previous_cursor
+    ):
+        raise _InvalidEvidenceError("malformed_pages_json")
+
+
 def _chain_postings(
     receipts: list[NativeWindowReceipt], payloads: list[_NativePayload]
 ) -> _ChainPages:
@@ -441,11 +465,16 @@ def _chain_postings(
         start = payload.logical_start_second
         if (
             start != first.logical_start_second
-            or not receipt.window_start <= start <= receipt.window_end
+            or not receipt.window_start < start <= receipt.window_end
         ):
             raise _InvalidEvidenceError("window_bounds_mismatch")
+        if index < len(receipts) - 1 and receipt.evidence_status != "ledger_backlog":
+            raise _InvalidEvidenceError("nonterminal_evidence_invalid")
         if index > 0 and (previous_cursor is None or payload.resume_token != previous_cursor):
             raise _InvalidEvidenceError("cursor_chain_break")
+        if not payload.pages:
+            _check_empty_backlog_receipt(receipt, payload, previous_cursor)
+            continue
         page_batch = _read_pages(receipt, payload, requested, last_completed_at)
         if first_requested_at is None:
             first_requested_at = page_batch.first_requested_at

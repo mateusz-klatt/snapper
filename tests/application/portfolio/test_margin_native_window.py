@@ -197,7 +197,7 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
                 ),
             ],
         ),
-        evidence_status="paused",
+        evidence_status="ledger_backlog",
         started_at=_EPOCH + timedelta(seconds=202),
         completed_at=_EPOCH + timedelta(seconds=204),
     )
@@ -401,7 +401,7 @@ def test_exchange_and_mode_options_bind_the_observation() -> None:
 def test_checks_metadata_on_linked_predecessors(root: NativeWindowReceipt, reason: str) -> None:
     """Apply the frozen bounds and credential scope to every linked receipt."""
     proof = certify_native_window(
-        (_resume(root, _receipt()),),
+        (_resume(replace(root, evidence_status="ledger_backlog"), _receipt()),),
         wallet_public_id=_WALLET,
         settle_margin_seconds=Decimal("1"),
     )
@@ -452,6 +452,7 @@ def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> No
         ({"logical_start_second": 100.0}, "window_bounds_mismatch"),
         ({"logical_start_second": -1}, "window_bounds_mismatch"),
         ({"logical_start_second": 98}, "window_bounds_mismatch"),
+        ({"logical_start_second": 99}, "window_bounds_mismatch"),
         ({"logical_start_second": 201}, "window_bounds_mismatch"),
         ({"scope": []}, "credential_scope_mismatch"),
         ({"scope": {"account_id": "account-1"}}, "credential_scope_mismatch"),
@@ -465,6 +466,10 @@ def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> No
         ({"pages": [{"requested_cursor": None, "entries": []}]}, "malformed_pages_json"),
         ({"pages": [dict(_page(), reported_count=0)]}, "malformed_pages_json"),
         ({"pages": [dict(_page(), entries={})]}, "malformed_pages_json"),
+        ({"seen_tokens": "c1"}, "malformed_pages_json"),
+        ({"seen_tokens": [1]}, "malformed_pages_json"),
+        ({"seen_tokens": [""]}, "malformed_pages_json"),
+        ({"seen_tokens": [" c1"]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="not-a-timestamp")]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="1970-01-01T00:03:21")]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="1970-01-01T01:03:21+01:00")]}, "malformed_pages_json"),
@@ -561,20 +566,35 @@ def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> Non
 @pytest.mark.parametrize(
     ("root", "terminal", "reason"),
     [
-        (_receipt("root"), _receipt(), "cursor_chain_break"),
         (
-            _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+            replace(_receipt("root"), evidence_status="paused"),
+            _receipt(),
+            "nonterminal_evidence_invalid",
+        ),
+        (
+            replace(_receipt("root"), evidence_status="ledger_backlog"),
+            _receipt(),
+            "cursor_chain_break",
+        ),
+        (
+            replace(
+                _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+                evidence_status="ledger_backlog",
+            ),
             _receipt(resume_token="wrong", pages=[_page(requested="wrong")]),
             "cursor_chain_break",
         ),
         (
-            _receipt(
-                "root",
-                next_token="resume",
-                pages=[
-                    _page(next_cursor="old"),
-                    _second_page(requested="old", next_cursor="resume"),
-                ],
+            replace(
+                _receipt(
+                    "root",
+                    next_token="resume",
+                    pages=[
+                        _page(next_cursor="old"),
+                        _second_page(requested="old", next_cursor="resume"),
+                    ],
+                ),
+                evidence_status="ledger_backlog",
             ),
             replace(
                 _receipt(
@@ -594,7 +614,10 @@ def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> Non
             "cursor_cycle_detected",
         ),
         (
-            _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+            replace(
+                _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+                evidence_status="ledger_backlog",
+            ),
             _receipt(
                 resume_token="resume",
                 pages=[
@@ -700,6 +723,142 @@ def test_refuses_unsettled_earlier_stitched_chain() -> None:
 
     assert proof.certified is False
     assert proof.reason == "window_chain_not_settled"
+
+
+def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
+    """Certify initial -> empty ledger_backlog no-op -> terminal with ``seen_tokens``."""
+    initial_at = _EPOCH + timedelta(seconds=202)
+    noop_at = _EPOCH + timedelta(seconds=205)
+    terminal_at = _EPOCH + timedelta(seconds=208)
+    initial = replace(
+        _receipt(
+            "initial",
+            next_token="c1",
+            seen_tokens=[],
+            pages=[
+                _page(
+                    _entry("first"),
+                    next_cursor="c1",
+                    requested_at=initial_at.isoformat(),
+                    completed_at=(initial_at + timedelta(microseconds=50)).isoformat(),
+                )
+            ],
+        ),
+        evidence_status="ledger_backlog",
+        started_at=initial_at,
+        completed_at=initial_at + timedelta(microseconds=100),
+    )
+    noop = replace(
+        _receipt(
+            "noop",
+            resume_token="c1",
+            next_token="c1",
+            seen_tokens=["c1"],
+            pages=[],
+        ),
+        previous_observation_id="initial",
+        evidence_status="ledger_backlog",
+        started_at=noop_at,
+        completed_at=noop_at + timedelta(microseconds=100),
+    )
+    terminal = replace(
+        _receipt(
+            "terminal",
+            resume_token="c1",
+            next_token=None,
+            seen_tokens=["c1"],
+            pages=[
+                _page(
+                    _entry("second"),
+                    requested="c1",
+                    requested_at=terminal_at.isoformat(),
+                    completed_at=(terminal_at + timedelta(microseconds=50)).isoformat(),
+                )
+            ],
+        ),
+        previous_observation_id="noop",
+        evidence_status=None,
+        started_at=terminal_at,
+        completed_at=terminal_at + timedelta(microseconds=100),
+    )
+
+    proof = certify_native_window(
+        (NativeWindowChain((terminal, noop, initial), "terminal"),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
+
+    assert proof.certified is True
+    assert proof.reason is None
+    assert proof.first_requested_at == initial_at
+    assert proof.terminal_requested_at == terminal_at
+    assert [row.venue_ledger_id for row in proof.postings] == ["first", "second"]
+
+
+@pytest.mark.parametrize(
+    ("noop_status", "noop_next", "reason"),
+    [
+        ("paused", "c1", "nonterminal_evidence_invalid"),
+        ("ledger_backlog", "c2", "malformed_pages_json"),
+    ],
+)
+def test_refuses_invalid_empty_resumed_receipt(
+    noop_status: str, noop_next: str, reason: str
+) -> None:
+    """Require ``ledger_backlog`` status and matching non-null tokens for an empty receipt."""
+    initial = replace(
+        _receipt("initial", next_token="c1", pages=[_page(next_cursor="c1")]),
+        evidence_status="ledger_backlog",
+    )
+    noop = replace(
+        _receipt("noop", resume_token="c1", next_token=noop_next, pages=[]),
+        previous_observation_id="initial",
+        evidence_status=noop_status,
+    )
+    terminal = replace(
+        _receipt("terminal", resume_token=noop_next, pages=[_second_page(requested=noop_next)]),
+        previous_observation_id="noop",
+    )
+
+    proof = certify_native_window(
+        (NativeWindowChain((terminal, noop, initial), "terminal"),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
+
+    assert proof.certified is False
+    assert proof.reason == reason
+
+
+def test_refuses_empty_terminal_receipt_after_valid_initial_page() -> None:
+    """Reject a terminal receipt with no pages even when resume tokens match."""
+    initial = replace(
+        _receipt("initial", next_token="c1", pages=[_page(next_cursor="c1")]),
+        evidence_status="ledger_backlog",
+    )
+    terminal = replace(
+        _receipt("terminal", resume_token="c1", next_token="c1", pages=[]),
+        previous_observation_id="initial",
+        evidence_status=None,
+    )
+
+    proof = certify_native_window(
+        (NativeWindowChain((terminal, initial), "terminal"),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
+
+    assert proof.certified is False
+    assert proof.reason == "malformed_pages_json"
+
+
+def test_refuses_equal_wire_start_and_logical_start_empty_window() -> None:
+    """Reject ``window_start == logical_start_second`` and empty ``start == end`` windows."""
+    equal_start = replace(_receipt(logical_start_second=200), window_start=200, window_end=220)
+    empty_window = replace(_receipt(logical_start_second=200), window_start=200, window_end=200)
+
+    assert _prove(equal_start).reason == "window_bounds_mismatch"
+    assert _prove(empty_window).reason == "window_bounds_mismatch"
 
 
 def test_checks_expected_credential_and_cross_chain_credential() -> None:
