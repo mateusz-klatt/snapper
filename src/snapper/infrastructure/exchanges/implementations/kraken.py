@@ -3091,7 +3091,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             parse_ledgers_cursor_payload,
         )
 
-    async def read_wallet_account_id(self) -> str:
+    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
         """Read the account behind this client's API key.
 
         Kraken documents ``iban`` in GetApiKeyInfo as the internal IBAN of the
@@ -3099,11 +3099,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         rotated key of the same account returns the same value. The answer is
         kept for the life of the client because its key never changes.
 
+        Args:
+            queue: Whether to wait for the private REST lock on a cache miss.
+
         Returns:
             The internal account identifier.
         """
         if self._wallet_account_id is None:
-            result = await self._read_oneshot_private_result("GetApiKeyInfo", {})
+            result = await self._read_oneshot_private_result("GetApiKeyInfo", {}, queue=queue)
             account_id = result.get("iban")
             if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
                 raise ValueError("Kraken did not identify the account of this API key")

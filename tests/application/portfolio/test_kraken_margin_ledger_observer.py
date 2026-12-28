@@ -14,27 +14,33 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from ccxt import BadRequest
+from ccxt import NetworkError
 
 from snapper.application.portfolio import reconciliation_dispatch
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
+from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
 from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
 from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
+from snapper.data.venue_ledger_store import VenueLedgerNativeResume
+from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
+from snapper.data.venue_ledger_store import VenueLedgerPostingChangedError
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
 from snapper.infrastructure.exchanges.contracts import OpenPositionSnapshot
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
-from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PAGE_SIZE
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
@@ -54,6 +60,15 @@ _START = ledger_unix_second(_BOUNDARY_AT)
 _WALLET = "00000000-0000-7000-8000-000000000101"
 _SESSION = "00000000-0000-7000-8000-000000000201"
 _OBSERVATION = "00000000-0000-7000-8000-000000000301"
+_ACCOUNT = "AA00 0000 0000 0001"
+_CREDENTIAL = CredentialVersion(
+    public_id="00000000-0000-7000-8000-000000000401",
+    wallet_public_id=_WALLET,
+    exchange="kraken",
+    credential_type="api_key_secret",
+    timestamp=_BOUNDARY_AT,
+)
+_SCOPE = VenueLedgerNativeScope(_ACCOUNT, _CREDENTIAL.public_id, _CREDENTIAL.timestamp)
 _MARK = LedgerBoundaryMark(
     as_of=_BOUNDARY_AT,
     source_watermark=4,
@@ -128,6 +143,17 @@ class _Repo:
     ) -> int:
         """Remember the pass and expose it as the next stored cursor."""
         self.commits.append((tuple(entries), cursor))
+        window = _receipt(cursor)
+        native_resume = None
+        if cursor.evidence_status is not None:
+            native_resume = VenueLedgerNativeResume(
+                scope=window.scope,
+                logical_start_second=window.logical_start_second,
+                start_second=window.start_second,
+                end_second=window.end_second,
+                next_token=window.next_token,
+                seen_tokens=window.seen_tokens,
+            )
         self.cursor = VenueLedgerCursorRecord(
             wallet_public_id=cursor.wallet_public_id,
             exchange=cursor.exchange,
@@ -153,6 +179,8 @@ class _Repo:
             trade_balance_json=cursor.trade_balance_json,
             trade_balance_observed_at=cursor.trade_balance_observed_at,
             api_points_used=cursor.api_points_used,
+            native_scope=window.scope,
+            native_resume=native_resume,
         )
         return len(entries)
 
@@ -162,16 +190,28 @@ class _Reader:
 
     def __init__(
         self,
-        pages: list[KrakenLedgerPage] | None = None,
+        pages: list[KrakenLedgerCursorPage] | None = None,
         *,
+        account_id: str = _ACCOUNT,
         balance_error: Exception | None = None,
         ledger_error: Exception | None = None,
     ) -> None:
         self.pages = [] if pages is None else pages
+        self.account_id = account_id
+        self.identity_error: Exception | None = None
         self.balance_error = balance_error
         self.ledger_error = ledger_error
-        self.calls: list[tuple[int, int, int]] = []
+        self.calls: list[tuple[int, int, str | None]] = []
+        self.identity_calls = 0
         self.balance_calls = 0
+
+    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
+        """Return the wallet identity bound to this client."""
+        assert not queue
+        self.identity_calls += 1
+        if self.identity_error is not None:
+            raise self.identity_error
+        return self.account_id
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
         """Count the call, then return evidence or the configured failure."""
@@ -180,9 +220,14 @@ class _Reader:
             raise self.balance_error
         return KrakenTradeBalance(eb="1", tb="1", m="0", n="1", c="0", v="0", ml="2")
 
-    async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
-        """Record the frozen window and return the next page."""
-        self.calls.append((start, end, offset))
+    async def read_venue_ledger_cursor_page(
+        self,
+        start: int,
+        end: int,
+        cursor: str | None = None,
+    ) -> KrakenLedgerCursorPage:
+        """Record the frozen wire window and token before returning a native page."""
+        self.calls.append((start, end, cursor))
         if self.ledger_error is not None:
             raise self.ledger_error
         if not self.pages:
@@ -190,36 +235,20 @@ class _Reader:
         return self.pages.pop(0)
 
 
-class _WindowReader(_Reader):
-    """Serve newest-first pages from mutable venue data under the requested window."""
-
-    def __init__(self, entries: list[KrakenLedgerEntry]) -> None:
-        super().__init__()
-        self.entries = entries
-
-    async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
-        """Filter new postings outside the requested window and page by offset."""
-        self.calls.append((start, end, offset))
-        eligible = sorted(
-            (entry for entry in self.entries if start <= entry.ledger_second <= end),
-            key=lambda entry: (entry.ledger_second, entry.venue_ledger_id),
-            reverse=True,
-        )
-        return KrakenLedgerPage(
-            entries=tuple(eligible[offset : offset + KRAKEN_LEDGER_PAGE_SIZE]),
-            count=len(eligible),
-        )
-
-
 class _BusySecondPageReader(_Reader):
     """Raise the client's atomic busy error on the second page invocation."""
 
-    async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
+    async def read_venue_ledger_cursor_page(
+        self,
+        start: int,
+        end: int,
+        cursor: str | None = None,
+    ) -> KrakenLedgerCursorPage:
         """Return one page, then emulate an atomic lock-contention skip."""
         if self.calls:
-            self.calls.append((start, end, offset))
+            self.calls.append((start, end, cursor))
             raise PrivateRestBusyError("busy")
-        return await super().read_venue_ledger_page(start, end, offset)
+        return await super().read_venue_ledger_cursor_page(start, end, cursor)
 
 
 def _executor() -> _LedgerExecutor:
@@ -230,6 +259,7 @@ def _executor() -> _LedgerExecutor:
         executor = _LedgerExecutor()
     executor.running = True
     executor.wallet_public_id = "wallet-1"
+    executor._credential_version = replace(_CREDENTIAL, wallet_public_id="wallet-1")
     executor.repository = MagicMock(spec=SQLAlchemyRepository)
     executor.repository.record_venue_account_snapshot = AsyncMock(return_value=1)
     executor.repository.get_spot_execution_watermark = AsyncMock(
@@ -302,10 +332,15 @@ def _preset(
     )
 
 
-def _full(prefix: str, count: int) -> KrakenLedgerPage:
-    """Return one full newest page whose reported count is still unfinished."""
-    entries = tuple(_entry(f"{prefix}{index}", _END) for index in range(KRAKEN_LEDGER_PAGE_SIZE))
-    return KrakenLedgerPage(entries=entries, count=count)
+def _page(*entries: KrakenLedgerEntry, cursor: str | None = None) -> KrakenLedgerCursorPage:
+    """Return one page whose continuation is indicated only by its opaque token."""
+    return KrakenLedgerCursorPage(entries=entries, next_cursor=cursor)
+
+
+def _receipt(stored: VenueLedgerCursorWrite) -> VenueLedgerNativeWindowRead:
+    """Require the observer to use the native receipt format."""
+    assert isinstance(stored.window_read, VenueLedgerNativeWindowRead)
+    return stored.window_read
 
 
 async def _observe(
@@ -313,26 +348,36 @@ async def _observe(
     reader: _Reader,
     *,
     paused: bool | Callable[[], bool] = False,
-    boundary: LedgerBoundaryMark | None = _MARK,
     started: datetime = _PASS,
+    request: MarginLedgerObservationRequest | None = None,
 ) -> VenueLedgerCursorWrite | None:
     """Run one observation and return the cursor write when one was stored."""
+    before = len(repo.commits)
     await run_kraken_margin_ledger_observation(
-        MarginLedgerObservationRequest(
-            repository=repo,
-            client=reader,
-            wallet_public_id=_WALLET,
-            exchange="kraken",
-            mode="live",
-            boundary=boundary,
+        request
+        or replace(
+            _request(repo, reader),
             pass_started_at=started,
             paused=paused if isinstance(paused, bool) else False,
             pause_check=paused if callable(paused) else None,
         )
     )
-    if not repo.commits:
-        return None
-    return repo.commits[-1][1]
+    return repo.commits[-1][1] if len(repo.commits) > before else None
+
+
+def _request(repo: _Repo, reader: _Reader) -> MarginLedgerObservationRequest:
+    """Provide one live Kraken request with the executor's loaded credential."""
+    return MarginLedgerObservationRequest(
+        repository=repo,
+        client=reader,
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        boundary=_MARK,
+        pass_started_at=_PASS,
+        paused=False,
+        credential_revision=_CREDENTIAL,
+    )
 
 
 @pytest.mark.asyncio
@@ -359,6 +404,7 @@ async def test_observe_once_uses_the_executor_kraken_client() -> None:
     assert request.wallet_public_id == "wallet-1"
     assert request.exchange == "kraken"
     assert request.mode == "live"
+    assert request.credential_revision == executor.loaded_credential_revision()
     cast(MagicMock, executor.repository).record_venue_account_snapshot.assert_awaited_once()
 
 
@@ -548,43 +594,140 @@ async def test_observation_runs_only_for_margin_ledger_replay() -> None:
 
 @pytest.mark.asyncio
 async def test_paused_or_unbounded_passes_do_not_call_kraken() -> None:
-    """Pause, a missing boundary, and a future cursor suppress private reads.
+    """Pause, a missing boundary, and a future covered window suppress ledger reads.
 
-    Given a paused margin account, an account with no boundary, and a cursor
-        ahead of the pass,
-    When each pass runs,
-    Then none of them calls Kraken.
+    Given an operator pause, absent boundary, or future reconciliation or coverage time,
+    When the next observation is requested,
+    Then no TradeBalance or Ledgers call is made and no receipt is written.
     """
-    paused = _Reader()
-    busy_client = _bare_kraken()
-    await busy_client._private_rest_lock.acquire()
-    try:
-        await _observe(
-            _Repo("margin_ledger_replay"),
-            paused,
-            paused=busy_client.private_rest_busy,
-        )
-    finally:
-        busy_client._private_rest_lock.release()
-    unbounded = _Reader()
-    await _observe(_Repo("margin_ledger_replay"), unbounded, boundary=None)
-    ahead_repo = _Repo("margin_ledger_replay")
-    ahead_repo.cursor = _preset(second=_END + 5)
-    ahead = _Reader()
-    await _observe(ahead_repo, ahead)
-    assert paused.balance_calls == 0
-    assert unbounded.balance_calls == 0
-    assert ahead.balance_calls == 0
-    assert ahead.calls == []
+    reader = _Reader()
+    repo = _Repo("margin_ledger_replay")
+    request = _request(repo, reader)
+    await run_kraken_margin_ledger_observation(replace(request, paused=True))
+    await run_kraken_margin_ledger_observation(replace(request, boundary=None))
+    await run_kraken_margin_ledger_observation(
+        replace(request, pass_started_at=_BOUNDARY_AT - timedelta(seconds=1))
+    )
+    assert reader.identity_calls == 0
+    repo.cursor = replace(_preset(second=_END + 5), native_scope=_SCOPE)
+    await run_kraken_margin_ledger_observation(request)
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+    assert repo.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "revision",
+    [
+        None,
+        replace(_CREDENTIAL, wallet_public_id="another-wallet"),
+        replace(_CREDENTIAL, exchange="kraken_futures"),
+    ],
+)
+async def test_invalid_credential_scope_skips_private_reads(
+    revision: CredentialVersion | None,
+) -> None:
+    """The observer cannot attach ledger evidence to missing or unrelated credentials.
+
+    Given a request with an absent credential or one for a different wallet or venue,
+    When the margin observer evaluates the request,
+    Then it makes no private call and writes no receipt.
+    """
+    reader = _Reader()
+    repo = _Repo("margin_ledger_replay")
+    request = replace(_request(repo, reader), credential_revision=revision)
+    await run_kraken_margin_ledger_observation(request)
+    assert reader.identity_calls == 0
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+    assert repo.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [PrivateRestBusyError("busy"), CircuitBreakerOpenError("open"), ValueError("invalid")]
+)
+async def test_identity_read_failure_skips_balance_and_ledger(error: Exception) -> None:
+    """Without a venue identity the observer cannot write scope-bound evidence.
+
+    Given an account identity call that fails before returning a venue account,
+    When the observer attempts to establish the request scope,
+    Then it stops before TradeBalance, Ledgers, or persistence.
+    """
+    reader = _Reader()
+    reader.identity_error = error
+    repo = _Repo("margin_ledger_replay")
+    assert await _observe(repo, reader) is None
+    assert reader.identity_calls == 1
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+    assert repo.commits == []
+
+
+@pytest.mark.asyncio
+async def test_empty_identity_skips_balance_and_ledger() -> None:
+    """Whitespace cannot become the account key for persisted evidence.
+
+    Given an identity response containing only whitespace,
+    When the observer attempts to establish the account scope,
+    Then it makes no balance or ledger call and does not persist evidence.
+    """
+    reader = _Reader(account_id=" ")
+    repo = _Repo("margin_ledger_replay")
+    assert await _observe(repo, reader) is None
+    assert reader.identity_calls == 1
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_new_command_activity_while_loading_cursor_skips_identity() -> None:
+    """Recheck order activity after repository awaits.
+
+    Given an order starts while the observer awaits the saved cursor,
+    When the observer reaches its first private request,
+    Then it rechecks for trading activity and skips the identity call.
+    """
+    reader = _Reader()
+    repo = _Repo("margin_ledger_replay")
+    with patch.object(repo, "get_venue_ledger_cursor", new=AsyncMock(return_value=None)) as load:
+
+        def paused() -> bool:
+            """Start pausing once the observer has loaded the cursor."""
+            return bool(load.await_count)
+
+        assert await _observe(repo, reader, paused=paused) is None
+    load.assert_awaited_once()
+    assert reader.identity_calls == 0
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_native_scope_without_a_covered_second_starts_at_the_boundary() -> None:
+    """A scope witness alone does not let the observer skip part of a scan.
+
+    Given a stored native account scope with no confirmed second or continuation,
+    When the observer starts a new native walk,
+    Then the request begins at the original reconciliation floor.
+    """
+    reader = _Reader([_page()])
+    repo = _Repo("margin_ledger_replay")
+    repo.cursor = replace(_preset(), native_scope=_SCOPE)
+    stored = await _observe(repo, reader)
+    assert stored is not None
+    assert reader.calls == [(_START - 1, _END, None)]
+    assert stored.cursor_second == _END
 
 
 @pytest.mark.asyncio
 async def test_permission_missing_is_stored_and_not_retried() -> None:
-    """A missing ledger permission disables automatic retries.
+    """A missing ledger permission disables automatic retries on the same revision.
 
-    Given Ledgers denying permission,
-    When the pass stores that status and another pass runs days later,
-    Then the later pass makes no private call.
+    Given a Ledgers permission denial for a loaded Kraken credential revision,
+    When the observer records the denial and is invoked again with that revision,
+    Then the later pass does not read TradeBalance or Ledgers.
     """
     reader = _Reader(ledger_error=KrakenLedgerPermissionMissingError("EAPI:Invalid permissions"))
     repo = _Repo("margin_ledger_replay")
@@ -593,192 +736,310 @@ async def test_permission_missing_is_stored_and_not_retried() -> None:
     assert first.evidence_status == "ledger_permission_missing"
     assert first.cursor_second is None
     assert len(reader.calls) == 1
-    await _observe(repo, reader, started=_PASS + timedelta(days=7))
+    assert await _observe(repo, reader, started=_PASS + timedelta(days=7)) is None
     assert reader.balance_calls == 1
     assert len(reader.calls) == 1
     assert len(repo.commits) == 1
 
 
 @pytest.mark.asyncio
-async def test_pass_budget_stops_before_the_reported_count() -> None:
-    """One pass spends at most the ledger budget and records backlog.
+async def test_legacy_permission_latch_skips_without_an_identity_read() -> None:
+    """An unscoped legacy permission latch still requires an owner reset.
 
-    Given a margin account whose window count needs more pages than the budget,
-    When the observer runs,
-    Then it reads TradeBalance once and two Ledgers pages, and the cursor stays put.
+    Given an existing legacy permission latch without a native account scope,
+    When the observer starts another pass,
+    Then it skips identity, balance, and ledger reads.
     """
-    count = KRAKEN_LEDGER_PAGE_SIZE * 3
-    reader = _Reader([_full("A", count), _full("B", count)])
+    reader = _Reader()
+    repo = _Repo("margin_ledger_replay")
+    repo.cursor = _preset(status="ledger_permission_missing")
+    assert await _observe(repo, reader) is None
+    assert reader.identity_calls == 0
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+
+
+@pytest.mark.asyncio
+async def test_different_credential_may_read_after_a_native_permission_latch() -> None:
+    """An explicitly loaded new revision starts a separate walk after a denial.
+
+    Given a recorded permission denial and a different loaded credential revision,
+    When the observer reads the account with the new revision,
+    Then it starts a fresh walk without linking the denied attempt as a predecessor.
+    """
+    blocked = _Reader(ledger_error=KrakenLedgerPermissionMissingError("denied"))
+    repo = _Repo("margin_ledger_replay")
+    first = await _observe(repo, blocked)
+    assert first is not None
+    reader = _Reader([_page()])
+    revision = replace(_CREDENTIAL, timestamp=_CREDENTIAL.timestamp + timedelta(seconds=1))
+    request = replace(_request(repo, reader), credential_revision=revision)
+    result = await _observe(repo, reader, request=request)
+    assert result is not None
+    assert result.evidence_status is None
+    assert _receipt(result).scope.credential_timestamp == revision.timestamp
+    assert _receipt(result).previous_observation_id is None
+    assert _receipt(result).expected_previous_observation_id == first.observation_id
+
+
+@pytest.mark.asyncio
+async def test_pass_budget_stops_even_when_short_pages_have_tokens() -> None:
+    """Two page requests exhaust the budget even when Kraken returns short pages.
+
+    Given two short pages, both with a continuation token,
+    When the observer spends the remainder of its budget,
+    Then it saves the exact requests, responses, and next token without claiming coverage.
+    """
+    reader = _Reader([_page(_entry("A", _END), cursor="opaque A"), _page(cursor="opaque B")])
     stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert reader.balance_calls == 1
-    assert [call[2] for call in reader.calls] == [0, KRAKEN_LEDGER_PAGE_SIZE]
-    assert all(call[0] == _START and call[1] == _END for call in reader.calls)
+    assert reader.identity_calls == reader.balance_calls == 1
+    assert reader.calls == [(_START - 1, _END, None), (_START - 1, _END, "opaque A")]
     assert stored is not None
     assert stored.evidence_status == "ledger_backlog"
     assert stored.cursor_second is None
-    assert stored.api_points_used == 5
+    assert stored.api_points_used == 6
     assert stored.boundary_as_of == _BOUNDARY_AT
-    assert stored.ingested_count == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert stored.window_start == _START
-    assert stored.window_end == _END
-    assert stored.next_ofs == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert stored.expected_count == count
+    assert stored.boundary_session_id == _SESSION
+    assert stored.boundary_sequence_id == 7
+    assert stored.ingested_count == 0
+    assert stored.reported_count is None
+    assert stored.window_start is stored.window_end is stored.next_ofs is None
+    assert stored.expected_count is stored.window_cursor_second is stored.window_cursor_ids is None
+    window = _receipt(stored)
+    assert window.scope == _SCOPE
+    assert window.logical_start_second == _START
+    assert window.resume_token is window.previous_observation_id is None
+    assert window.next_token == "opaque B"
+    assert set(window.seen_tokens) == {"opaque A", "opaque B"}
+    assert [(page.requested_cursor, page.next_cursor) for page in window.pages] == [
+        (None, "opaque A"),
+        ("opaque A", "opaque B"),
+    ]
+    assert window.pages[0].entries[0]["venue_ledger_id"] == "A"
 
 
 @pytest.mark.asyncio
 async def test_three_page_window_resumes_in_a_new_observer_instance() -> None:
-    """A three-page backlog drains over two passes without recomputing its window.
+    """Restart from the saved token and old window rather than skipping to now.
 
-    Given two persisted pages and a fresh observer repository and reader,
-    When the final page arrives in a later pass,
-    Then it resumes at offset 100, reconciles all 150 rows, and clears the window.
+    Given two persisted pages with a third page remaining,
+    When a fresh observer requests the final page at a later pass time,
+    Then the native bounds are preserved and the terminal receipt links to its predecessor.
     """
-    count = KRAKEN_LEDGER_PAGE_SIZE * 3
     first_repo = _Repo("margin_ledger_replay")
-    first_reader = _Reader([_full("A", count), _full("B", count)])
+    first_reader = _Reader([_page(cursor="page B"), _page(cursor="page C")])
     first = await _observe(first_repo, first_reader)
     assert first is not None
     assert first.evidence_status == "ledger_backlog"
-    assert first.next_ofs == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert first.expected_count == count
-    assert first.ingested_count == KRAKEN_LEDGER_PAGE_SIZE * 2
     resumed_repo = _Repo("margin_ledger_replay")
     resumed_repo.cursor = first_repo.cursor
-    resumed_reader = _Reader([_full("C", count), KrakenLedgerPage(entries=(), count=count)])
-    second = await _observe(
-        resumed_repo,
-        resumed_reader,
-        started=_PASS + timedelta(minutes=4),
-    )
-    assert resumed_reader.calls == [
-        (_START, _END, KRAKEN_LEDGER_PAGE_SIZE * 2),
-        (_START, _END, count),
-    ]
+    resumed_reader = _Reader([_page(_entry("C", _END))])
+    second = await _observe(resumed_repo, resumed_reader, started=_PASS + timedelta(minutes=4))
+    assert resumed_reader.calls == [(_START - 1, _END, "page C")]
     assert second is not None
     assert second.evidence_status is None
     assert second.cursor_second == _END
-    assert second.cursor_ids is not None
-    assert len(second.cursor_ids) == count
-    assert second.ingested_count == count
-    assert second.window_start is None
-    assert second.window_end is None
-    assert second.next_ofs is None
-    assert second.expected_count is None
-    assert second.window_cursor_second is None
-    assert second.window_cursor_ids is None
-    assert first.window_read is not None
-    assert first.window_read.first_offset == 0
-    assert first.window_read.previous_observation_id is None
-    assert first.window_read.next_offset == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert second.window_read is not None
-    assert (second.window_read.start_second, second.window_read.end_second) == (_START, _END)
-    assert second.window_read.first_offset == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert second.window_read.previous_observation_id == first.observation_id
-    assert second.window_read.next_offset == count
+    assert second.cursor_ids == ("C",)
+    assert second.ingested_count == 1
+    window = _receipt(second)
+    assert (window.start_second, window.end_second) == (_START - 1, _END)
+    assert window.resume_token == "page C"
+    assert window.previous_observation_id == window.expected_previous_observation_id
+    assert window.previous_observation_id == first.observation_id
+    assert window.next_token is None
+    assert len(window.pages) == 1
+    assert window.pages[0].requested_cursor == "page C"
+    assert window.pages[0].next_cursor is None
 
 
 @pytest.mark.asyncio
-async def test_new_postings_do_not_move_a_frozen_window_between_passes() -> None:
-    """Postings newer than a frozen end wait for the next window.
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_invalid_continuation_restarts_the_same_frozen_window(rejected: bool) -> None:
+    """A cyclic or rejected token creates a gap and restarts the fixed wire interval.
 
-    Given a two-pass backlog and a posting created after its frozen end,
-    When a later observer pass resumes,
-    Then its end and count remain frozen and the new posting is not ingested.
+    Given a continuation that Kraken rejects or returns again in the response,
+    When the observer tries that continuation and the next observation runs,
+    Then the gap preserves confirmed coverage and starts the same window without a token.
     """
-    entries = [_entry(f"L{index}", _END) for index in range(KRAKEN_LEDGER_PAGE_SIZE * 2 + 1)]
-    reader = _WindowReader(entries)
     repo = _Repo("margin_ledger_replay")
-    first = await _observe(repo, reader)
+    repo.cursor = replace(_preset(second=_START, ids=("KEEP",)), native_scope=_SCOPE)
+    first = await _observe(repo, _BusySecondPageReader([_page(cursor="next")]))
     assert first is not None
-    assert first.next_ofs == KRAKEN_LEDGER_PAGE_SIZE * 2
-    reader.entries.append(_entry("NEW", _END + 300))
-    second = await _observe(repo, reader, started=_PASS + timedelta(seconds=300))
-    assert reader.calls[-1] == (_START, _END, KRAKEN_LEDGER_PAGE_SIZE * 2)
-    assert second is not None
-    assert second.evidence_status is None
-    assert second.cursor_second == _END
-    assert second.ingested_count == KRAKEN_LEDGER_PAGE_SIZE * 2 + 1
-    stored_ids = {
-        row["venue_ledger_id"] for entries_written, _ in repo.commits for row in entries_written
-    }
-    assert "NEW" not in stored_ids
-
-
-@pytest.mark.asyncio
-async def test_frozen_window_count_change_records_gap_and_restarts_at_zero() -> None:
-    """A changed count invalidates progress, not the last reconciled cursor.
-
-    Given a persisted window at offset 50 and Kraken changing its count,
-    When the resume pass runs and the following pass restarts,
-    Then the gap pass keeps the committed cursor, resets offset zero, and rereads it.
-    """
-    repo = _Repo("margin_ledger_replay")
-    repo.cursor = replace(
-        _preset(second=_START, ids=("KEEP",)),
-        window_start=_START,
-        window_end=_END,
-        next_ofs=KRAKEN_LEDGER_PAGE_SIZE,
-        expected_count=KRAKEN_LEDGER_PAGE_SIZE * 2,
-        ingested_count=KRAKEN_LEDGER_PAGE_SIZE,
-        window_cursor_second=_END,
-        window_cursor_ids=("A",),
+    invalid = _Reader(
+        [_page(_entry("BAD", _END), cursor="next")],
+        ledger_error=BadRequest("invalid cursor") if rejected else None,
     )
-    changed = _Reader([_full("B", KRAKEN_LEDGER_PAGE_SIZE * 2 + 1)])
-    gap = await _observe(repo, changed)
-    assert changed.calls == [(_START, _END, KRAKEN_LEDGER_PAGE_SIZE)]
+    gap = await _observe(repo, invalid, started=_PASS + timedelta(minutes=1))
+    assert invalid.calls == [(_START - 1, _END, "next")]
     assert gap is not None
     assert gap.evidence_status == "ledger_cursor_gap"
     assert gap.cursor_second == _START
     assert gap.cursor_ids == ("KEEP",)
-    assert gap.next_ofs == 0
-    assert gap.expected_count is None
     assert gap.ingested_count == 0
-    assert gap.window_read is not None
-    assert gap.window_read.next_offset == 0
-    assert len(gap.window_read.pages) == 1
-    page = gap.window_read.pages[0]
-    assert page.offset == KRAKEN_LEDGER_PAGE_SIZE
-    assert page.count == KRAKEN_LEDGER_PAGE_SIZE * 2 + 1
-    assert len(page.entries) == KRAKEN_LEDGER_PAGE_SIZE
-    assert page.entries[0]["venue_ledger_id"] == "B0"
-    restarted = _Reader([KrakenLedgerPage(entries=(_entry("A", _END),), count=1)])
-    await _observe(repo, restarted, started=_PASS + timedelta(minutes=4))
-    assert restarted.calls == [(_START, _END, 0)]
+    window = _receipt(gap)
+    assert window.resume_token == "next"
+    assert window.previous_observation_id == first.observation_id
+    assert window.next_token is None
+    assert window.seen_tokens == ()
+    assert [page.next_cursor for page in window.pages] == ([] if rejected else ["next"])
+    restarted = _Reader([_page()])
+    resumed = await _observe(repo, restarted, started=_PASS + timedelta(minutes=4))
+    assert restarted.calls == [(_START - 1, _END, None)]
+    assert resumed is not None
+    assert _receipt(resumed).previous_observation_id is None
+    assert _receipt(resumed).expected_previous_observation_id == gap.observation_id
 
 
 @pytest.mark.asyncio
-async def test_timed_out_ledger_request_spends_budget_and_stops_the_pass() -> None:
-    """A timeout consumes one Ledgers call and cannot trigger an unbudgeted retry.
+async def test_conflict_with_a_stored_posting_preserves_the_prior_coverage() -> None:
+    """A posting that conflicts with storage cannot certify a terminal native page.
 
-    Given TradeBalance succeeds and the first Ledgers request times out,
-    When the observer persists its pass,
-    Then three total counter points are spent and no second page is requested.
+    Given a partially saved walk whose terminal page cannot be ingested,
+    When the repository reports a posting conflict and the gap receipt is written,
+    Then the raw page is saved without entries, a continuation, or new coverage.
     """
-    reader = _Reader(ledger_error=TimeoutError("venue timeout"))
-    stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert reader.balance_calls == 1
-    assert reader.calls == [(_START, _END, 0)]
+    repo = _Repo("margin_ledger_replay")
+    repo.cursor = replace(_preset(second=_START, ids=("KEEP",)), native_scope=_SCOPE)
+    partial = await _observe(repo, _BusySecondPageReader([_page(cursor="next")]))
+    assert partial is not None
+    original_commit = repo.commit_venue_ledger_pass
+    attempts: list[VenueLedgerCursorWrite] = []
+
+    async def commit(
+        entries: Sequence[VenueLedgerInsertRow],
+        cursor: VenueLedgerCursorWrite,
+    ) -> int:
+        """Simulate a rolled-back terminal write before allowing gap evidence."""
+        attempts.append(cursor)
+        if len(attempts) == 1:
+            assert [row["venue_ledger_id"] for row in entries] == ["DIFFERENT"]
+            assert cursor.evidence_status is None
+            raise VenueLedgerPostingChangedError("conflicting ledger posting")
+        return await original_commit(entries, cursor)
+
+    reader = _Reader([_page(_entry("DIFFERENT", _END))])
+    with patch.object(repo, "commit_venue_ledger_pass", side_effect=commit):
+        gap = await _observe(repo, reader, started=_PASS + timedelta(minutes=1))
+    assert len(attempts) == 2
+    assert reader.calls == [(_START - 1, _END, "next")]
+    assert gap is not None
+    assert gap.evidence_status == "ledger_cursor_gap"
+    assert gap.cursor_second == _START
+    assert gap.cursor_ids == ("KEEP",)
+    assert gap.ingested_count == 0
+    assert repo.commits[-1][0] == ()
+    window = _receipt(gap)
+    assert window.resume_token == "next"
+    assert window.previous_observation_id == partial.observation_id
+    assert window.expected_previous_observation_id == partial.observation_id
+    assert window.next_token is None
+    assert window.pages[0].entries[0]["venue_ledger_id"] == "DIFFERENT"
+
+
+@pytest.mark.asyncio
+async def test_a_legacy_offset_cannot_start_native_coverage_mid_window() -> None:
+    """A legacy cursor restarts from the original boundary with no native token.
+
+    Given a legacy cursor and offset inside a frozen ledger interval,
+    When the native observer first reads that account,
+    Then it preserves the usable frozen end and restarts from the original boundary.
+    """
+    repo = _Repo("margin_ledger_replay")
+    repo.cursor = replace(
+        _preset(second=_START + 5, ids=("OLD",)),
+        window_start=_START + 5,
+        window_end=_END,
+        next_ofs=50,
+        expected_count=101,
+        ingested_count=50,
+        window_cursor_second=_END,
+        window_cursor_ids=("OFFSET",),
+    )
+    reader = _Reader([_page(cursor="one"), _page(cursor="two")])
+    stored = await _observe(repo, reader, started=_PASS + timedelta(minutes=1))
+    assert reader.calls == [(_START - 1, _END, None), (_START - 1, _END, "one")]
+    assert stored is not None
+    assert stored.cursor_second is None
+    assert stored.cursor_ids == ()
+    assert stored.next_ofs is None
+    assert _receipt(stored).logical_start_second == _START
+    assert _receipt(stored).previous_observation_id is None
+    assert _receipt(stored).expected_previous_observation_id == _OBSERVATION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rotate_credential", [False, True])
+async def test_scope_change_never_reuses_a_confirmed_cursor_or_token(
+    rotate_credential: bool,
+) -> None:
+    """A different identity or credential cannot inherit another scope's progress.
+
+    Given an incomplete walk followed by a venue identity or credential change,
+    When the observer collects evidence under the new scope,
+    Then it begins at the original boundary without carrying over the cursor or token.
+    """
+    repo = _Repo("margin_ledger_replay")
+    repo.cursor = replace(_preset(second=_START + 5, ids=("OLD",)), native_scope=_SCOPE)
+    first = await _observe(repo, _BusySecondPageReader([_page(cursor="old token")]))
+    assert first is not None
+    reader = _Reader(
+        [_page(cursor="fresh"), _page(cursor="remaining")],
+        account_id=_ACCOUNT if rotate_credential else "AA00 0000 0000 0002",
+    )
+    revision = replace(
+        _CREDENTIAL,
+        timestamp=_CREDENTIAL.timestamp + timedelta(seconds=int(rotate_credential)),
+    )
+    request = replace(
+        _request(repo, reader),
+        credential_revision=revision,
+        pass_started_at=_PASS + timedelta(seconds=10),
+    )
+    stored = await _observe(repo, reader, request=request)
+    assert reader.calls == [(_START - 1, _END + 10, None), (_START - 1, _END + 10, "fresh")]
     assert stored is not None
     assert stored.evidence_status == "ledger_backlog"
-    assert stored.api_points_used == 3
-    assert stored.next_ofs == 0
-    assert stored.window_read is not None
-    assert stored.window_read.pages == ()
+    assert stored.cursor_second is None
+    assert stored.cursor_ids == ()
+    window = _receipt(stored)
+    assert window.scope.account_id == reader.account_id
+    assert window.scope.credential_timestamp == revision.timestamp
+    assert window.previous_observation_id is None
+    assert window.expected_previous_observation_id == first.observation_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error", [TimeoutError("venue timeout"), NetworkError("transient failure")]
+)
+async def test_timed_out_ledger_request_spends_budget_and_stops_the_pass(error: Exception) -> None:
+    """A temporary failure charges the attempted call and leaves the window resumable.
+
+    Given a successful balance read followed by a timeout or temporary network error,
+    When the observer persists the interruption,
+    Then it charges the attempted request and leaves the window available to retry.
+    """
+    reader = _Reader(ledger_error=error)
+    stored = await _observe(_Repo("margin_ledger_replay"), reader)
+    assert reader.balance_calls == 1
+    assert reader.calls == [(_START - 1, _END, None)]
+    assert stored is not None
+    assert stored.evidence_status == "ledger_backlog"
+    assert stored.api_points_used == 4
+    assert _receipt(stored).next_token is None
+    assert _receipt(stored).pages == ()
 
 
 @pytest.mark.asyncio
 async def test_cursor_overlaps_the_boundary_second_and_keeps_the_boundary() -> None:
-    """The next pass rereads the cursor second and does not move the boundary.
+    """Reread the cutoff second while retaining the original reconciliation boundary.
 
-    Given a reconciled pass whose newest second becomes the next start,
-    When a later pass supplies a different reconciliation boundary,
-    Then the Ledgers start is that second and the stored boundary is the first one.
+    Given a confirmed cursor and a later reconciliation boundary in a new observation,
+    When the observer reads the next frozen interval,
+    Then it rereads the last confirmed second and keeps its original reconciliation boundary.
     """
     reader = _Reader(
-        [
-            KrakenLedgerPage(entries=(_entry("OLD", _END - 1), _entry("EDGE", _END)), count=2),
-            KrakenLedgerPage(entries=(_entry("EDGE", _END), _entry("NEW", _END + 20)), count=2),
-        ]
+        [_page(_entry("EDGE", _END)), _page(_entry("EDGE", _END), _entry("NEW", _END + 19))]
     )
     repo = _Repo("margin_ledger_replay")
     first = await _observe(repo, reader)
@@ -791,139 +1052,125 @@ async def test_cursor_overlaps_the_boundary_second_and_keeps_the_boundary() -> N
         session_id="00000000-0000-7000-8000-000000000299",
         sequence_id=99,
     )
-    second = await _observe(
-        repo,
-        reader,
-        boundary=later,
-        started=_PASS + timedelta(seconds=20),
+    request = replace(
+        _request(repo, reader), boundary=later, pass_started_at=_PASS + timedelta(seconds=20)
     )
-    assert reader.calls[1][0] == _END
+    second = await _observe(repo, reader, request=request)
+    assert reader.calls[1] == (_END - 1, _END + 20, None)
     assert second is not None
     assert second.boundary_as_of == _BOUNDARY_AT
     assert second.boundary_watermark == 4
     assert second.cursor_second == _END + 20
+    assert second.cursor_ids == ()
     assert {row["venue_ledger_id"] for row in repo.commits[1][0]} == {"EDGE", "NEW"}
 
 
 @pytest.mark.asyncio
-async def test_count_gap_does_not_advance_an_existing_cursor() -> None:
-    """A reconciled count mismatch stores ledger_cursor_gap and keeps the cursor.
+async def test_native_wire_overlap_is_proof_but_not_an_eligible_posting() -> None:
+    """Preserve raw overlap evidence and ingest only postings at the logical floor.
 
-    Given a cursor at an earlier second and a short page whose count does not match,
-    When the pass finishes,
-    Then the evidence status is ledger_cursor_gap and the previous cursor remains.
+    Given a wire page with one entry immediately before the logical floor,
+    When the observer persists the terminal page and its ledger entries,
+    Then the entry remains in the raw receipt without being ingested.
+    """
+    overfetch = replace(_entry("BEFORE", _START - 1), ledger_time=f"{_START - 1}.9")
+    reader = _Reader([_page(overfetch, _entry("EDGE", _START))])
+    repo = _Repo("margin_ledger_replay")
+    stored = await _observe(repo, reader)
+    assert stored is not None
+    assert stored.evidence_status is None
+    assert [row["venue_ledger_id"] for row in _receipt(stored).pages[0].entries] == [
+        "BEFORE",
+        "EDGE",
+    ]
+    assert [row["venue_ledger_id"] for row in repo.commits[0][0]] == ["EDGE"]
+
+
+@pytest.mark.asyncio
+async def test_page_outside_frozen_end_cannot_advance_an_existing_cursor() -> None:
+    """A row outside the requested cutoff invalidates that page and its coverage.
+
+    Given an existing covered cursor and a page with an entry after the frozen end,
+    When the observer validates the page,
+    Then it stores a gap and preserves the previously covered second and IDs.
     """
     repo = _Repo("margin_ledger_replay")
-    repo.cursor = _preset(second=_START, ids=("KEEP",))
-    reader = _Reader([KrakenLedgerPage(entries=(_entry("A", _END),), count=2)])
+    repo.cursor = replace(_preset(second=_START, ids=("KEEP",)), native_scope=_SCOPE)
+    reader = _Reader([_page(_entry("AFTER", _END + 1))])
     stored = await _observe(repo, reader)
     assert stored is not None
     assert stored.evidence_status == "ledger_cursor_gap"
     assert stored.cursor_second == _START
     assert stored.cursor_ids == ("KEEP",)
-    assert stored.boundary_as_of == _BOUNDARY_AT
+    assert repo.commits[0][0] == ()
+    assert _receipt(stored).pages[0].entries[0]["venue_ledger_id"] == "AFTER"
 
 
 @pytest.mark.asyncio
-async def test_backlog_without_a_cursor_starts_at_the_boundary() -> None:
-    """The first pass floors the backfill at the reconciliation boundary.
+@pytest.mark.parametrize(
+    "error", [RuntimeError("down"), KrakenLedgerPermissionMissingError("denied")]
+)
+async def test_trade_balance_failure_still_reads_ledgers(error: Exception) -> None:
+    """A TradeBalance failure does not latch a ledger-permission error.
 
-    Given no stored cursor and a window the budget cannot finish,
-    When the pass runs,
-    Then Ledgers starts at the boundary second and the cursor is not advanced.
+    Given a failed TradeBalance read and a successful terminal Ledgers page,
+    When the observer persists the pass,
+    Then it advances ledger coverage and leaves the TradeBalance evidence absent.
     """
-    count = KRAKEN_LEDGER_PAGE_SIZE * 3
-    reader = _Reader([_full("A", count), _full("B", count)])
+    reader = _Reader([_page(_entry("A", _END))], balance_error=error)
     stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert reader.calls[0][0] == _START
-    assert stored is not None
-    assert stored.cursor_second is None
-    assert stored.boundary_as_of == _BOUNDARY_AT
-    assert stored.boundary_session_id == _SESSION
-    assert stored.boundary_sequence_id == 7
-
-
-@pytest.mark.asyncio
-async def test_trade_balance_failure_still_reads_ledgers() -> None:
-    """TradeBalance failure is evidence loss, not a ledger-permission failure.
-
-    Given TradeBalance raising a runtime error and a reconcilable ledger page,
-    When the pass runs,
-    Then Ledgers is read, the cursor advances, and no trade-balance text is stored.
-    """
-    reader = _Reader(
-        [KrakenLedgerPage(entries=(_entry("A", _END),), count=1)],
-        balance_error=RuntimeError("balance down"),
-    )
-    stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert reader.calls[0][0] == _START
+    assert reader.calls == [(_START - 1, _END, None)]
     assert stored is not None
     assert stored.evidence_status is None
     assert stored.trade_balance_json is None
+    assert stored.trade_balance_observed_at is None
     assert stored.cursor_second == _END
-    assert stored.api_points_used == 3
-
-
-@pytest.mark.asyncio
-async def test_trade_balance_permission_does_not_mark_ledger_permission() -> None:
-    """Only a Ledgers permission error sets ledger_permission_missing.
-
-    Given TradeBalance denying permission and a reconcilable ledger page,
-    When the pass runs,
-    Then the evidence status stays reconciled and no backoff is stored.
-    """
-    reader = _Reader(
-        [KrakenLedgerPage(entries=(_entry("A", _END),), count=1)],
-        balance_error=KrakenLedgerPermissionMissingError("Permission denied"),
-    )
-    stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert stored is not None
-    assert stored.evidence_status is None
-    assert stored.trade_balance_json is None
-    assert len(reader.calls) == 1
+    assert stored.api_points_used == 4
 
 
 @pytest.mark.asyncio
 async def test_naive_pass_timestamp_is_rejected_before_a_private_call() -> None:
     """A naive pass clock is not used as a ledger window end.
 
-    Given a margin account and a naive pass start,
-    When observation runs,
-    Then ValueError is raised and Kraken is not called.
+    Given a pass start timestamp without a timezone,
+    When the observer tries to freeze the end time,
+    Then it raises before making a private request.
     """
     reader = _Reader()
     with pytest.raises(ValueError, match="timezone-aware"):
-        await _observe(
-            _Repo("margin_ledger_replay"),
-            reader,
-            started=datetime(2026, 11, 23, 18, 0),
-        )
+        await _observe(_Repo("margin_ledger_replay"), reader, started=datetime(2026, 11, 23, 18, 0))
+    assert reader.identity_calls == 0
     assert reader.balance_calls == 0
 
 
 @pytest.mark.asyncio
-async def test_empty_reconciled_window_advances_the_cursor_to_the_pass_end() -> None:
-    """A zero count moves the cursor to the fixed pass end.
+async def test_empty_terminal_page_advances_the_cursor_to_the_frozen_end() -> None:
+    """A terminal empty response certifies the exact fixed wire interval.
 
-    Given a margin account and an empty Ledgers page whose count is zero,
-    When the pass reconciles,
-    Then the cursor second is the pass-start second and no posting is stored.
+    Given an empty page with no continuation,
+    When the observer writes the terminal receipt,
+    Then the covered second advances to the frozen end and no posting is inserted.
     """
     repo = _Repo("margin_ledger_replay")
-    reader = _Reader([KrakenLedgerPage(entries=(), count=0)])
+    reader = _Reader([_page()])
+    before = datetime.now(UTC)
     stored = await _observe(repo, reader)
+    after = datetime.now(UTC)
     assert stored is not None
     assert stored.evidence_status is None
     assert stored.cursor_second == _END
     assert stored.cursor_ids == ()
     assert stored.ingested_count == 0
+    assert stored.reported_count is None
     assert repo.commits[0][0] == ()
-    assert stored.window_read is not None
-    assert (stored.window_read.start_second, stored.window_read.end_second) == (_START, _END)
-    assert stored.window_read.first_offset == stored.window_read.next_offset == 0
-    assert len(stored.window_read.pages) == 1
-    assert stored.window_read.pages[0].offset == stored.window_read.pages[0].count == 0
-    assert not stored.window_read.pages[0].entries
+    window = _receipt(stored)
+    assert (window.start_second, window.end_second) == (_START - 1, _END)
+    assert window.resume_token is window.next_token is None
+    assert len(window.pages) == 1
+    assert window.pages[0].requested_cursor is window.pages[0].next_cursor is None
+    assert not window.pages[0].entries
+    assert stored.trade_balance_observed_at is not None
+    assert before <= stored.trade_balance_observed_at <= window.completed_at <= after
     assert stored.trade_balance_json == (
         '{"c":"0","eb":"1","m":"0","ml":"2","n":"1","tb":"1","v":"0"}'
     )
@@ -956,12 +1203,12 @@ async def test_dispatcher_still_returns_margin_ledger_replay_not_implemented() -
 
 
 @pytest.mark.asyncio
-async def test_open_trading_circuit_before_trade_balance_spends_no_points() -> None:
-    """A circuit-open preflight refusal is not a Kraken TradeBalance charge.
+async def test_open_trading_circuit_before_trade_balance_stops_without_a_write() -> None:
+    """A circuit-open refusal before TradeBalance leaves no cursor receipt.
 
-    Given the trading breaker opens before the observation call,
-    When TradeBalance entry is refused,
-    Then observation stops without a cursor write or a Ledgers request.
+    Given a circuit breaker that refuses the TradeBalance request,
+    When the observer tries to read the balance,
+    Then it makes no ledger request and writes no cursor receipt.
     """
     reader = _Reader(balance_error=CircuitBreakerOpenError("Circuit breaker open"))
     repo = _Repo("margin_ledger_replay")
@@ -974,11 +1221,11 @@ async def test_open_trading_circuit_before_trade_balance_spends_no_points() -> N
 
 @pytest.mark.asyncio
 async def test_open_trading_circuit_before_ledger_page_spends_no_ledger_points() -> None:
-    """A circuit-open Ledgers refusal preserves progress without charging two points.
+    """A circuit-open Ledgers refusal preserves progress without a page charge.
 
-    Given TradeBalance succeeds and the trading breaker refuses the first page,
-    When observation records the interrupted window,
-    Then only TradeBalance's actual venue call contributes to the pass budget.
+    Given a successful TradeBalance read and an open breaker at the first page,
+    When the observer records the interruption,
+    Then the attempt remains pending and no ledger points are charged.
     """
     reader = _Reader(ledger_error=CircuitBreakerOpenError("Circuit breaker open"))
     stored = await _observe(_Repo("margin_ledger_replay"), reader)
@@ -986,18 +1233,18 @@ async def test_open_trading_circuit_before_ledger_page_spends_no_ledger_points()
     assert len(reader.calls) == 1
     assert stored is not None
     assert stored.evidence_status == "ledger_backlog"
-    assert stored.api_points_used == 1
-    assert stored.next_ofs == 0
+    assert stored.api_points_used == 2
+    assert _receipt(stored).next_token is None
     assert stored.cursor_second is None
 
 
 @pytest.mark.asyncio
 async def test_atomic_busy_before_trade_balance_skips_without_a_write() -> None:
-    """An atomic skip before TradeBalance spends nothing and stores no error.
+    """When TradeBalance cannot acquire the private lock no ledger is read.
 
-    Given the private lock becomes busy after the preliminary pause checks,
-    When TradeBalance entry raises PrivateRestBusyError,
-    Then observation returns without a cursor commit or a Ledgers request.
+    Given a private key that becomes busy before TradeBalance acquires its lock,
+    When the observation tries to start the balance read,
+    Then it stops before accessing Ledgers or storing a receipt.
     """
     reader = _Reader(balance_error=PrivateRestBusyError("busy"))
     repo = _Repo("margin_ledger_replay")
@@ -1010,78 +1257,85 @@ async def test_atomic_busy_before_trade_balance_skips_without_a_write() -> None:
 
 @pytest.mark.asyncio
 async def test_atomic_busy_mid_pass_spends_nothing_and_preserves_progress() -> None:
-    """An atomic mid-pass skip is a pause with no charge, gap, or cursor advance.
+    """Lock contention after a valid page preserves its token and spends no page charge.
 
-    Given one successful page and PrivateRestBusyError on the next invocation,
-    When observation persists the interrupted window,
-    Then only the successful page is charged and next_ofs remains after page one.
+    Given a valid first page and lock contention on the second request,
+    When the observer records the partial walk,
+    Then it retains the first continuation and charges only the first page.
     """
-    reader = _BusySecondPageReader([_full("A", KRAKEN_LEDGER_PAGE_SIZE * 2)])
+    reader = _BusySecondPageReader([_page(_entry("A", _END), cursor="next")])
     stored = await _observe(_Repo("margin_ledger_replay"), reader)
-    assert len(reader.calls) == 2
+    assert reader.calls == [(_START - 1, _END, None), (_START - 1, _END, "next")]
     assert stored is not None
     assert stored.evidence_status == "ledger_backlog"
-    assert stored.api_points_used == 3
-    assert stored.next_ofs == KRAKEN_LEDGER_PAGE_SIZE
-    assert stored.expected_count == KRAKEN_LEDGER_PAGE_SIZE * 2
-    assert stored.ingested_count == KRAKEN_LEDGER_PAGE_SIZE
+    assert stored.api_points_used == 4
+    assert stored.ingested_count == 0
     assert stored.cursor_second is None
+    assert _receipt(stored).next_token == "next"
 
 
 @pytest.mark.asyncio
 async def test_private_rest_busy_mid_pass_stops_before_the_next_page() -> None:
-    """A busy shared key after one page stops before another Ledgers request.
+    """Check order activity before each new paginated request.
 
-    Given private_rest_busy becomes true after the first page response,
-    When the observer considers the next page,
-    Then it records backlog with one page and spends no points on the skipped call.
+    Given new order activity immediately after the first page response,
+    When the observer considers the second page request,
+    Then it keeps the token and pauses without making the request.
     """
-    client = _bare_kraken()
-    reader = _Reader([_full("A", KRAKEN_LEDGER_PAGE_SIZE * 2)])
-    with patch.object(
-        client,
-        "private_rest_busy",
-        side_effect=[False, False, False, True],
-    ) as busy:
-        stored = await _observe(
-            _Repo("margin_ledger_replay"),
-            reader,
-            paused=client.private_rest_busy,
-        )
-    assert busy.call_count == 4
+    reader = _Reader([_page(cursor="next")])
+
+    def paused() -> bool:
+        """Start pausing after the first page response."""
+        return bool(reader.calls)
+
+    stored = await _observe(_Repo("margin_ledger_replay"), reader, paused=paused)
     assert reader.balance_calls == 1
-    assert len(reader.calls) == 1
+    assert reader.calls == [(_START - 1, _END, None)]
     assert stored is not None
     assert stored.evidence_status == "ledger_backlog"
-    assert stored.api_points_used == 3
-    assert stored.next_ofs == KRAKEN_LEDGER_PAGE_SIZE
+    assert stored.api_points_used == 4
+    assert _receipt(stored).next_token == "next"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pause_at", [0, 1, 2, 3])
-async def test_new_command_activity_pauses_subsequent_private_reads(pause_at: int) -> None:
-    """Recheck executor activity after repository awaits and between pages.
+async def test_new_command_activity_after_identity_read_does_not_read_balance() -> None:
+    """Check order activity after resolving venue identity and before fetching balance.
 
-    Given command activity beginning during setup, TradeBalance, or paging,
-    When the observer reaches its next private call,
-    Then it pauses without spending another API-counter reservation.
+    Given new order activity immediately after venue identity resolves,
+    When the observer checks whether it can read TradeBalance,
+    Then it skips the balance and ledger requests and writes no receipt.
     """
-    checks = 0
+    reader = _Reader()
 
     def paused() -> bool:
-        nonlocal checks
-        checks += 1
-        return checks > pause_at
+        """Start pausing after the account response."""
+        return reader.identity_calls > 0
 
-    reader = _Reader([_full("A", KRAKEN_LEDGER_PAGE_SIZE * 2)])
-    repo = _Repo("margin_ledger_replay")
-    stored = await _observe(repo, reader, paused=paused)
-    if pause_at < 2:
-        assert reader.balance_calls == 0
-        assert stored is None
-    else:
-        assert reader.balance_calls == 1
-        assert len(reader.calls) == pause_at - 2
-        assert stored is not None
-        assert stored.evidence_status == "ledger_backlog"
-        assert stored.api_points_used == 1 + 2 * len(reader.calls)
+    stored = await _observe(_Repo("margin_ledger_replay"), reader, paused=paused)
+    assert reader.identity_calls == 1
+    assert reader.balance_calls == 0
+    assert reader.calls == []
+    assert stored is None
+
+
+@pytest.mark.asyncio
+async def test_new_command_activity_after_trade_balance_keeps_the_pending_window() -> None:
+    """Check order activity again before reading the initial ledger page.
+
+    Given new order activity immediately after TradeBalance returns,
+    When the observer is ready to request the first ledger page,
+    Then it persists the pending window without ledger data or a page charge.
+    """
+    reader = _Reader()
+
+    def paused() -> bool:
+        """Start pausing after TradeBalance returns."""
+        return reader.balance_calls > 0
+
+    stored = await _observe(_Repo("margin_ledger_replay"), reader, paused=paused)
+    assert reader.balance_calls == 1
+    assert reader.calls == []
+    assert stored is not None
+    assert stored.evidence_status == "ledger_backlog"
+    assert stored.api_points_used == 2
+    assert _receipt(stored).pages == ()
