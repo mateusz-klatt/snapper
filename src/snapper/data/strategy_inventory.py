@@ -14,10 +14,12 @@ pairs quoted in it, and fees charged in it.
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from itertools import batched
-from itertools import groupby
+from uuid import UUID
 
 from sqlalchemy import ColumnElement
 from sqlalchemy import and_
@@ -29,7 +31,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql import Subquery
 
+from snapper.application.portfolio.fill_booking import FillWindow
 from snapper.application.portfolio.fill_booking import fill_window
+from snapper.core.ids import is_uuid7
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.models import AiReview
@@ -43,6 +47,9 @@ from snapper.data.models import TradeCommand
 from snapper.data.models import VenueEvent
 from snapper.data.repository import where_active
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
+
+_RECEIPT_TIME_MARGIN = timedelta(seconds=5, milliseconds=1)
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,8 +155,8 @@ class _RecordedFill:
     instrument: str
     movement: AssetFill
 
-    def witness_time(self, witness: VenueEvent) -> datetime | None:
-        """Return the venue's exact time if the witness describes this entire fill."""
+    def witness_window(self, witness: VenueEvent) -> FillWindow | None:
+        """Return the venue time bounds if the witness describes this entire fill."""
         execution = self.execution
         if (
             self.order.wallet_public_id != execution.wallet_public_id
@@ -176,24 +183,23 @@ class _RecordedFill:
             observed is None or Decimal(str(observed)) != recorded for observed, recorded in amounts
         ):
             return None
-        window = fill_window(
+        return fill_window(
             witness.client_order_id,
             (witness.exec_id, witness.trade_id),
             witness.payload_json,
             witness.venue_timestamp,
         )
-        return window.earliest if window.earliest == window.latest else None
 
 
-async def _witnessed_times(
+async def _witnessed_windows(
     session: AsyncSession, fills: list[_RecordedFill], as_of: datetime
-) -> dict[int, set[datetime | None]]:
+) -> dict[int, set[FillWindow | None]]:
     """Read candidate witnesses in the executions' own wallet and order scope.
 
     Keep contradictory candidates so they prevent reordering. Batch the
     execution IDs to stay below both database drivers' parameter limits.
     """
-    times: dict[int, set[datetime | None]] = defaultdict(set)
+    windows: dict[int, set[FillWindow | None]] = defaultdict(set)
     for batch in batched(fills, 500, strict=False):
         by_id = {fill.execution.id: fill for fill in batch}
         candidates = await session.execute(
@@ -221,17 +227,77 @@ async def _witnessed_times(
             )
         )
         for execution_id, witness in candidates:
-            times[execution_id].add(by_id[execution_id].witness_time(witness))
-    return times
+            windows[execution_id].add(by_id[execution_id].witness_window(witness))
+    return windows
+
+
+def _receipt_window(execution: Execution) -> FillWindow:
+    """Bound a fill by the immutable execution UUID minted when the row is inserted.
+
+    The receipt clock may differ from the venue's by five seconds. The extra
+    millisecond covers the precision of UUID7. Execution time columns can carry
+    an order's opening time on corrective fills and do not bound receipt.
+    A reported time after the receipt bound is inconsistent, so it leaves the
+    time window open rather than supplying a different bound.
+    """
+    execution_id = execution.public_id
+    if not is_uuid7(execution_id):
+        return FillWindow()
+    try:
+        receipt = _UNIX_EPOCH + timedelta(milliseconds=UUID(execution_id).time)
+        latest = receipt + _RECEIPT_TIME_MARGIN
+    except OverflowError:
+        return FillWindow()
+    reported_time = max(execution.timestamp, execution.executed_at or execution.timestamp)
+    return FillWindow() if reported_time > latest else FillWindow(latest=latest)
+
+
+def _movement_window(fill: _RecordedFill, candidates: set[FillWindow | None] | None) -> FillWindow:
+    """Use receipt time only in the absence of a witness, and leave disputes open."""
+    if candidates is None:
+        return _receipt_window(fill.execution)
+    if len(candidates) != 1:
+        return FillWindow()
+    return next(iter(candidates)) or FillWindow()
+
+
+@dataclass(frozen=True, slots=True)
+class _TimedMovement:
+    """A movement, its booking position and its proven venue time bounds."""
+
+    booking_index: int
+    movement: AssetFill
+    window: FillWindow
+
+
+def _order_disjoint_windows(movements: list[_TimedMovement]) -> list[AssetFill]:
+    """Order disjoint time windows, preserving booking order within overlaps.
+
+    An overlapping chain is kept together even when only some pairs directly
+    overlap. Moving a fill across the chain can change the clipped balance
+    by crossing a debit and credit whose relative order is unknown.
+    """
+    chronologically = sorted(movements, key=lambda fill: fill.window.earliest)
+    group: list[_TimedMovement] = []
+    ordered: list[AssetFill] = []
+    latest = chronologically[0].window.earliest
+    for fill in chronologically:
+        if fill.window.earliest > latest:
+            ordered.extend(item.movement for item in sorted(group, key=lambda x: x.booking_index))
+            group.clear()
+        group.append(fill)
+        latest = max(latest, fill.window.latest)
+    ordered.extend(item.movement for item in sorted(group, key=lambda x: x.booking_index))
+    return ordered
 
 
 async def _venue_ordered_movements(
     session: AsyncSession, fills: list[_RecordedFill], as_of: datetime
 ) -> list[AssetFill]:
-    """Use Kraken venue order only where every relevant movement is proven.
+    """Use Kraken venue order where the time windows establish it.
 
-    Credits and debits tied at one venue time may change the clipped running
-    balance. All uncertainty keeps the established booking order.
+    Only credits of the strategy and all debits can affect the result. If
+    they are all of one sign, their relative order cannot change the balance.
     """
     relevant = [
         fill
@@ -241,21 +307,15 @@ async def _venue_ordered_movements(
     fallback = [fill.movement for fill in relevant]
     if len({fill.change > 0 for fill in fallback}) < 2:
         return fallback
-    times = await _witnessed_times(session, relevant, as_of)
-    ordered: list[tuple[datetime, AssetFill]] = []
-    for fill in relevant:
-        witnessed = times.get(fill.execution.id, set())
-        if len(witnessed) != 1:
-            return fallback
-        moment = next(iter(witnessed))
-        if moment is None:
-            return fallback
-        ordered.append((moment, fill.movement))
-    ordered.sort(key=lambda item: item[0])
-    for _, tied in groupby(ordered, key=lambda item: item[0]):
-        if len({fill.change > 0 for _, fill in tied}) > 1:
-            return fallback
-    return [fill for _, fill in ordered]
+    windows = await _witnessed_windows(session, relevant, as_of)
+    return _order_disjoint_windows(
+        [
+            _TimedMovement(
+                index, fill.movement, _movement_window(fill, windows.get(fill.execution.id))
+            )
+            for index, fill in enumerate(relevant)
+        ]
+    )
 
 
 def _rank_versions(model: type[Instrument] | type[Symbol]) -> Subquery:

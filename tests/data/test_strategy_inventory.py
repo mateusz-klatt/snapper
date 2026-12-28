@@ -1,11 +1,14 @@
 """Tests for the durable proof of what a strategy still holds."""
 
+import json
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from uuid import UUID
+from uuid import uuid4
 from uuid import uuid7
 
 import pytest
@@ -39,6 +42,11 @@ def _btc(side: str, size: str, *, own: bool = False, fee: str = "0") -> AssetFil
 def _eth_btc(side: str, btc: str) -> AssetFill:
     """Build a fill on a pair quoted in the held asset."""
     return AssetFill(side, Decimal(1), Decimal(btc), Decimal(0), False, False)
+
+
+def _receipt_id(milliseconds: int) -> str:
+    """Build a UUID7 with the booking time in its millisecond field."""
+    return str(UUID(int=(milliseconds << 80) | (7 << 76) | (2 << 62) | 1))
 
 
 @pytest.mark.parametrize(
@@ -78,6 +86,7 @@ class _Ledger:
         self.repo = repo
         self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), exchange, "BTC-EUR")
         self.sequence = 0
+        self.execution_receipt: tuple[str, datetime] | None = None
 
     def stamp(self) -> dict[str, str | int | datetime]:
         """Return the provenance columns shared by temporal rows."""
@@ -174,7 +183,9 @@ class _Ledger:
         self.sequence += 1
         client_order_id = f"cid-{self.sequence}"
         wallet = self.scope.wallet_public_id
-        order_id, execution_id = str(uuid7()), str(uuid7())
+        order_id = str(uuid7())
+        execution_id, reported_at = self.execution_receipt or (str(uuid7()), _AT)
+        order_time = min(_AT, reported_at)
         async with self.repo.session() as session:
             if strategy is not None:
                 review = self.review(strategy, instrument_id)
@@ -208,13 +219,13 @@ class _Ledger:
                     mode="live",
                     client_order_id=client_order_id,
                     exchange_order_id=f"venue-{client_order_id}",
-                    created_at=_AT,
+                    created_at=order_time,
                     side=side,
                     order_type="market",
                     size=0.0004,
                     filled_size=0.0004,
                     status="filled",
-                    **self.stamp(),
+                    **(self.stamp() | {"timestamp": order_time}),
                 )
             )
             session.add(
@@ -234,7 +245,7 @@ class _Ledger:
                     fee_asset=fee[1],
                     size_decimal=size_decimal,
                     numeric_provenance="venue_raw",
-                    **self.stamp(),
+                    **(self.stamp() | {"timestamp": reported_at}),
                 )
             )
             await session.commit()
@@ -433,6 +444,81 @@ async def test_unproven_kraken_chronology_keeps_booking_order(
                 sell, next_second, received_at=datetime.now(UTC) + timedelta(days=1)
             )
         assert await ledger.owned() == _LOT
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("evidence", "expected"),
+    [
+        ("receipt_before", Decimal(0)),
+        ("unsupported_id", _LOT),
+        ("out_of_range_id", _LOT),
+        ("inconsistent_receipt", _LOT),
+        ("durable_window", Decimal(0)),
+        ("conflicting_witness", _LOT),
+    ],
+)
+async def test_historical_sell_only_blocks_reordering_if_it_can_overlap(
+    tmp_path: Path, evidence: str, expected: Decimal
+) -> None:
+    """Use a genuine upper bound to separate a legacy sale from a late buy.
+
+    Given: A historical sale and a second sale booked before the buy it follows,
+    When: The historical sale has or lacks a proven disjoint time window,
+    Then: The later exact pair can be corrected only with disjoint evidence.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'history.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        btc = await ledger.instrument("BTC-EUR")
+        before = _AT - timedelta(minutes=1)
+        receipt_id = _receipt_id(int(before.timestamp()) * 1000)
+        if evidence in {"unsupported_id", "durable_window"}:
+            receipt_id = str(uuid4())
+        elif evidence == "out_of_range_id":
+            receipt_id = _receipt_id((1 << 48) - 1)
+        reported_at = _AT if evidence == "inconsistent_receipt" else before
+        ledger.execution_receipt = (receipt_id, reported_at)
+        historical_sell = await ledger.fill(btc, "sell")
+        ledger.execution_receipt = None
+        sell = await ledger.fill(btc, "sell")
+        buy = await ledger.fill(btc, strategy=ledger.scope.strategy_public_id)
+        await ledger.witness(buy, _AT)
+        await ledger.witness(sell, _AT + timedelta(seconds=1))
+        if evidence == "durable_window":
+            await ledger.witness(
+                historical_sell, _AT, payload_json=json.dumps([{"executed_by": before.isoformat()}])
+            )
+        elif evidence == "conflicting_witness":
+            await ledger.witness(historical_sell, before, fill_size=0.0001)
+        assert await ledger.owned() == expected
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_overlap_preserves_booking_order_in_its_own_time_window(tmp_path: Path) -> None:
+    """Correct a disjoint later pair while keeping mixed earlier fills in booking order."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'cohorts.db'}")
+    await repo.create_all()
+    try:
+        ledger = _Ledger(repo)
+        btc = await ledger.instrument("BTC-EUR")
+        own = ledger.scope.strategy_public_id
+        early_buy = await ledger.fill(btc, strategy=own)
+        receipt_id = _receipt_id(int(_AT.timestamp()) * 1000 - 5001)
+        ledger.execution_receipt = (receipt_id, _AT - timedelta(seconds=5))
+        await ledger.fill(btc, "sell")
+        ledger.execution_receipt = None
+        later_sell = await ledger.fill(btc, "sell")
+        later_buy = await ledger.fill(btc, strategy=own)
+        await ledger.witness(early_buy, _AT)
+        await ledger.witness(later_sell, _AT + timedelta(seconds=21))
+        await ledger.witness(later_buy, _AT + timedelta(seconds=20))
+        assert await ledger.owned() == 0
     finally:
         await repo.engine.dispose()
 
