@@ -163,6 +163,7 @@ def _timing() -> CutTimingInput:
     """Build a safe cut at exact fractional account-read and settle boundaries."""
     settled = _EPOCH + timedelta(seconds=201, microseconds=250_000)
     return CutTimingInput(
+        wire_start_second=99,
         wire_end_second=200,
         last_account_read_completed_at=_EPOCH + timedelta(seconds=200),
         balance_started_at=_EPOCH + timedelta(seconds=199, microseconds=250_000),
@@ -254,7 +255,11 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
     assert proof.reason is None
     assert (proof.wallet_public_id, proof.exchange, proof.mode) == (_WALLET, "kraken", "live")
     assert proof.scope == _SCOPE
-    assert (proof.logical_start_second, proof.wire_end_second) == (100, 220)
+    assert (
+        proof.wire_start_second,
+        proof.logical_start_second,
+        proof.wire_end_second,
+    ) == (99, 100, 220)
     assert proof.chain_terminal_ids == ("drained", "overlap")
     assert proof.terminal_observation_id == "overlap"
     assert proof.first_requested_at == overlap_first
@@ -316,13 +321,14 @@ def test_refuses_unprovable_receipt_links(
     assert proof.certified is False
     assert proof.reason == reason
     assert proof.scope is None
+    assert proof.wire_start_second is None
     assert proof.logical_start_second is None
     assert proof.wire_end_second is None
     assert proof.terminal_observation_id is None
     assert proof.first_requested_at is None
     assert proof.terminal_requested_at is None
     assert proof.chain_terminal_ids == proof.postings == proof.overfetch_postings == ()
-    assert proof.missing_stored_ids == ()
+    assert proof.overlap_mismatch_ids == proof.missing_stored_ids == ()
 
 
 @pytest.mark.parametrize(
@@ -891,6 +897,159 @@ def test_refuses_equal_wire_start_and_logical_start_empty_window() -> None:
     assert _prove(empty_window).reason == "window_bounds_mismatch"
 
 
+def test_refuses_resumed_chain_with_early_root_and_just_below_margin() -> None:
+    """Reject a resumed chain whose root predates ``window_end + margin``."""
+    margin = Decimal("5")
+    early_at = _EPOCH + timedelta(seconds=204, microseconds=999_999)
+    late_at = _EPOCH + timedelta(seconds=210)
+    root = replace(
+        _receipt(
+            "root",
+            next_token="c1",
+            pages=[
+                _page(
+                    next_cursor="c1",
+                    requested_at=early_at.isoformat(),
+                    completed_at=(early_at + timedelta(microseconds=50)).isoformat(),
+                )
+            ],
+        ),
+        evidence_status="ledger_backlog",
+        started_at=early_at,
+        completed_at=early_at + timedelta(microseconds=100),
+    )
+    terminal = replace(
+        _receipt(
+            "terminal",
+            resume_token="c1",
+            pages=[
+                _page(
+                    requested="c1",
+                    requested_at=late_at.isoformat(),
+                    completed_at=(late_at + timedelta(microseconds=50)).isoformat(),
+                )
+            ],
+        ),
+        started_at=late_at,
+        completed_at=late_at + timedelta(microseconds=100),
+    )
+
+    proof = certify_native_window(
+        (_resume(root, terminal),), wallet_public_id=_WALLET, settle_margin_seconds=margin
+    )
+
+    assert proof.certified is False
+    assert proof.reason == "window_chain_not_settled"
+
+
+@pytest.mark.parametrize(
+    ("in_a", "in_b", "expected_ids"),
+    [
+        ([_entry("x", ledger_time_text="170")], [], ("x",)),
+        ([], [_entry("x", ledger_time_text="170")], ("x",)),
+    ],
+)
+def test_refuses_disagreeing_overlapping_chains(
+    in_a: list[JsonValue], in_b: list[JsonValue], expected_ids: tuple[str, ...]
+) -> None:
+    """Reject any pair of chains whose posting IDs differ inside their overlap."""
+    read_a = _EPOCH + timedelta(seconds=300)
+    read_b = _EPOCH + timedelta(seconds=400)
+    chain_a = _chain(
+        replace(
+            _receipt(
+                "chain-a",
+                pages=[
+                    _page(
+                        *in_a,
+                        requested_at=read_a.isoformat(),
+                        completed_at=(read_a + timedelta(seconds=1)).isoformat(),
+                    )
+                ],
+            ),
+            window_start=99,
+            window_end=200,
+            started_at=read_a,
+            completed_at=read_a + timedelta(seconds=1),
+        )
+    )
+    chain_b = _chain(
+        replace(
+            _receipt(
+                "chain-b",
+                logical_start_second=150,
+                pages=[
+                    _page(
+                        *in_b,
+                        requested_at=read_b.isoformat(),
+                        completed_at=(read_b + timedelta(seconds=1)).isoformat(),
+                    )
+                ],
+            ),
+            window_start=149,
+            window_end=260,
+            started_at=read_b,
+            completed_at=read_b + timedelta(seconds=1),
+        )
+    )
+
+    proof = certify_native_window(
+        (chain_a, chain_b), wallet_public_id=_WALLET, settle_margin_seconds=Decimal("5")
+    )
+
+    assert proof.certified is False
+    assert proof.reason == "window_chain_overlap_mismatch"
+    assert proof.overlap_mismatch_ids == expected_ids
+
+
+def test_checks_nonadjacent_overlap_and_disjoint_pairs_across_three_chains() -> None:
+    """Compare every overlapping pair across three chains while skipping disjoint pairs."""
+    read_at = _EPOCH + timedelta(seconds=400)
+
+    def _window(name: str, start: int, end: int, *entries: JsonValue) -> NativeWindowChain:
+        return _chain(
+            replace(
+                _receipt(
+                    name,
+                    logical_start_second=start + 1,
+                    pages=[
+                        _page(
+                            *entries,
+                            requested_at=read_at.isoformat(),
+                            completed_at=(read_at + timedelta(seconds=1)).isoformat(),
+                        )
+                    ],
+                ),
+                window_start=start,
+                window_end=end,
+                started_at=read_at,
+                completed_at=read_at + timedelta(seconds=1),
+            )
+        )
+
+    chain_a = _window("A", 99, 180, _entry("shared-ac", ledger_time_text="170"))
+    chain_b = _window("B", 149, 220, _entry("shared-ac", ledger_time_text="170"))
+    chain_c_ok = _window("C", 180, 260, _entry("late", ledger_time_text="250"))
+    chain_c_bad = _window("C", 160, 260)
+
+    ok_proof = certify_native_window(
+        (chain_a, chain_b, chain_c_ok),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("5"),
+    )
+    bad_proof = certify_native_window(
+        (chain_a, chain_b, chain_c_bad),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("5"),
+    )
+
+    assert ok_proof.certified is True
+    assert ok_proof.overlap_mismatch_ids == ()
+    assert bad_proof.certified is False
+    assert bad_proof.reason == "window_chain_overlap_mismatch"
+    assert bad_proof.overlap_mismatch_ids == ("shared-ac",)
+
+
 def test_checks_expected_credential_and_cross_chain_credential() -> None:
     """Refuse otherwise complete coverage under a different credential identity."""
     first = _chain(_receipt("first"))
@@ -1187,6 +1346,9 @@ def test_applies_the_posting_type_subtype_allowlist(
         replace(_timing(), settle_margin_seconds=Decimal("sNaN")),
         replace(_timing(), settle_margin_seconds=Decimal("Infinity")),
         replace(_timing(), settle_margin_seconds=Decimal("-0.0001")),
+        replace(_timing(), wire_start_second=-1),
+        replace(_timing(), wire_start_second=200),
+        replace(_timing(), wire_start_second=True),
         replace(_timing(), wire_end_second=-1),
         replace(_timing(), wire_end_second=True),
         replace(_timing(), watermark_before=True),
@@ -1241,6 +1403,32 @@ def test_rejects_invalid_timing_inputs_first(timing: CutTimingInput) -> None:
             replace(_timing(), settle_margin_seconds=Decimal("1.25000000000000000000000000001")),
             "cut_window_not_settled",
         ),
+        (
+            replace(
+                _timing(),
+                wire_start_second=199,
+                wire_end_second=260,
+                last_account_read_completed_at=_EPOCH + timedelta(seconds=252),
+                balance_started_at=_EPOCH + timedelta(seconds=251),
+                first_requested_at=_EPOCH + timedelta(seconds=400),
+                terminal_requested_at=_EPOCH + timedelta(seconds=400),
+                settle_margin_seconds=Decimal("60"),
+            ),
+            "cut_band_outside_window",
+        ),
+        (
+            replace(
+                _timing(),
+                wire_start_second=199,
+                wire_end_second=260,
+                last_account_read_completed_at=_EPOCH + timedelta(seconds=259),
+                balance_started_at=_EPOCH + timedelta(seconds=259),
+                first_requested_at=_EPOCH + timedelta(seconds=400),
+                terminal_requested_at=_EPOCH + timedelta(seconds=400),
+                settle_margin_seconds=Decimal("60"),
+            ),
+            "cut_band_outside_window",
+        ),
         (_timing(), None),
     ],
 )
@@ -1292,13 +1480,20 @@ def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
     )
     pre_epoch = replace(
         _timing(),
-        wire_end_second=0,
+        wire_start_second=0,
+        wire_end_second=1,
         last_account_read_completed_at=_EPOCH - timedelta(microseconds=1),
         balance_started_at=_EPOCH - timedelta(microseconds=1),
-        first_requested_at=_EPOCH,
-        terminal_requested_at=_EPOCH,
+        first_requested_at=_EPOCH + timedelta(seconds=1),
+        terminal_requested_at=_EPOCH + timedelta(seconds=1),
         settle_margin_seconds=Decimal("0"),
         posting_times_text=("-0.000002", "0.000001"),
+    )
+    just_inside_epoch = replace(
+        pre_epoch,
+        last_account_read_completed_at=_EPOCH + timedelta(microseconds=1),
+        balance_started_at=_EPOCH + timedelta(microseconds=1),
+        posting_times_text=("-0.000002", "0.000000"),
     )
 
     assert check_cut_timing(far_timing) == "cut_not_quiescent"
@@ -1308,4 +1503,5 @@ def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
         )
         == "cut_window_before_balance"
     )
-    assert check_cut_timing(pre_epoch) is None
+    assert check_cut_timing(pre_epoch) == "cut_band_outside_window"
+    assert check_cut_timing(just_inside_epoch) is None

@@ -1,4 +1,10 @@
-"""Prove native Kraken ledger coverage and check a quiet-band closing cut."""
+"""Prove native Kraken ledger coverage and check a quiet-band closing cut.
+
+This module validates receipt envelopes, cursor chains, page clocks, cross-chain
+overlap membership, and quiet-band timing. It does not parse numeric posting
+amounts, fees, or balances (such as ``"NaN"``); exact numeric validation belongs
+in ``margin_cash_certificate`` and ``margin_cash_replay``.
+"""
 
 import json
 import re
@@ -92,6 +98,7 @@ class NativeWindowProof:
     exchange: str
     mode: str
     scope: NativeLedgerScope | None = None
+    wire_start_second: int | None = None
     logical_start_second: int | None = None
     wire_end_second: int | None = None
     terminal_observation_id: str | None = None
@@ -102,6 +109,7 @@ class NativeWindowProof:
     overfetch_postings: tuple[VenueLedgerEntryRecord, ...] = ()
     duplicate_ids: tuple[str, ...] = ()
     conflicting_ids: tuple[str, ...] = ()
+    overlap_mismatch_ids: tuple[str, ...] = ()
     missing_stored_ids: tuple[str, ...] = ()
     flexline_ids: tuple[str, ...] = ()
     unsupported_ids: tuple[str, ...] = ()
@@ -111,11 +119,13 @@ class NativeWindowProof:
 class CutTimingInput:
     """Supply account-read times, page request clocks, and local prefix evidence.
 
-    Callers pass the closing chain's initial and terminal ``pages[].requested_at``
-    clocks from ``NativeWindowProof``. ``certify_native_window`` independently
-    checks settlement on every stitched chain against its own ``wire_end_second``.
+    Callers pass ``wire_start_second``, ``wire_end_second``, and the closing
+    chain's ``pages[].requested_at`` clocks from ``NativeWindowProof``.
+    ``certify_native_window`` independently checks settlement on every stitched
+    chain against its own ``wire_end_second``.
     """
 
+    wire_start_second: int
     wire_end_second: int
     last_account_read_completed_at: datetime
     balance_started_at: datetime
@@ -542,11 +552,17 @@ def _signature(row: VenueLedgerEntryRecord) -> _PostingSignature:
 
 
 def _posting_reason(
-    conflicts: set[str], missing_stored: tuple[str, ...], flexline: set[str], unsupported: set[str]
+    conflicts: set[str],
+    overlap_mismatches: tuple[str, ...],
+    missing_stored: tuple[str, ...],
+    flexline: set[str],
+    unsupported: set[str],
 ) -> str | None:
-    """Prioritize version conflicts and missing stored rows over posting types."""
+    """Prioritize conflicts, overlap gaps, and missing stored rows over posting types."""
     if conflicts:
         return "source_version_conflict"
+    if overlap_mismatches:
+        return "window_chain_overlap_mismatch"
     if missing_stored:
         return "stored_posting_missing"
     if flexline:
@@ -554,6 +570,31 @@ def _posting_reason(
     if unsupported:
         return "unsupported_posting"
     return None
+
+
+def _window_ids(rows: tuple[VenueLedgerEntryRecord, ...], start: Decimal, end: Decimal) -> set[str]:
+    """Return posting IDs from one chain whose exact time lies in ``(start, end]``."""
+    ids: set[str] = set()
+    for row in rows:
+        stamp = _posting_time(row.ledger_time_text)
+        assert stamp is not None
+        if start < stamp <= end:
+            ids.add(row.venue_ledger_id)
+    return ids
+
+
+def _chain_overlap_mismatches(windows: list[_ChainEvidence]) -> tuple[str, ...]:
+    """Return sorted posting IDs that disagree inside any overlapping wire pair."""
+    mismatches: set[str] = set()
+    for index, left in enumerate(windows):
+        for right in windows[index + 1 :]:
+            start = Decimal(max(left.terminal.window_start, right.terminal.window_start))
+            end = Decimal(min(left.terminal.window_end, right.terminal.window_end))
+            if start < end:
+                mismatches.update(
+                    _window_ids(left.postings, start, end) ^ _window_ids(right.postings, start, end)
+                )
+    return tuple(sorted(mismatches))
 
 
 def _collect_stored(
@@ -582,6 +623,7 @@ def _diagnose_postings(
     proof: NativeWindowProof,
     rows: list[VenueLedgerEntryRecord],
     stored_entries: Sequence[VenueLedgerEntryRecord],
+    overlap_mismatches: tuple[str, ...],
 ) -> NativeWindowProof:
     """Deduplicate by ledger ID, cross-check stored rows, and split overfetch."""
     assert proof.logical_start_second is not None and proof.wire_end_second is not None
@@ -618,7 +660,7 @@ def _diagnose_postings(
         else:
             overfetch_ids.add(ledger_id)
     missing_stored = tuple(ledger_id for ledger_id in required_ids if ledger_id not in first)
-    reason = _posting_reason(conflicts, missing_stored, flexline, unsupported)
+    reason = _posting_reason(conflicts, overlap_mismatches, missing_stored, flexline, unsupported)
     return replace(
         proof,
         certified=reason is None,
@@ -629,6 +671,7 @@ def _diagnose_postings(
         ),
         duplicate_ids=tuple(ledger_id for ledger_id in first if ledger_id in duplicates),
         conflicting_ids=tuple(ledger_id for ledger_id in first if ledger_id in conflicts),
+        overlap_mismatch_ids=overlap_mismatches,
         missing_stored_ids=missing_stored,
         flexline_ids=tuple(ledger_id for ledger_id in first if ledger_id in flexline),
         unsupported_ids=tuple(ledger_id for ledger_id in first if ledger_id in unsupported),
@@ -673,6 +716,7 @@ def _stitch_chains(
     covered = replace(
         proof,
         scope=scope,
+        wire_start_second=min(window.terminal.window_start for window in windows),
         logical_start_second=windows[0].logical_start_second,
         wire_end_second=terminal.window_end,
         terminal_observation_id=terminal.observation_id,
@@ -680,7 +724,7 @@ def _stitch_chains(
         terminal_requested_at=closing.terminal_requested_at,
         chain_terminal_ids=tuple(window.terminal.observation_id for window in windows),
     )
-    return _diagnose_postings(covered, postings, stored_entries)
+    return _diagnose_postings(covered, postings, stored_entries, _chain_overlap_mismatches(windows))
 
 
 def certify_native_window(
@@ -690,7 +734,12 @@ def certify_native_window(
     settle_margin_seconds: Decimal,
     **options: Unpack[_NativeWindowOptions],
 ) -> NativeWindowProof:
-    """Certify settled, ordered, scope-bound Kraken receipt chains and postings."""
+    """Certify settled, ordered, scope-bound Kraken receipt chains and postings.
+
+    Reconciliation callers must pass ``expected_scope`` to bind the chains to
+    the loaded credential revision; omitting it only checks agreement across
+    the supplied chains.
+    """
     proof = NativeWindowProof(
         False,
         None,
@@ -734,8 +783,9 @@ def _valid_timing(timing: CutTimingInput) -> bool:
         and timing.balance_started_at <= timing.last_account_read_completed_at
         and timing.first_requested_at <= timing.terminal_requested_at
         and _valid_settle_margin(timing.settle_margin_seconds)
+        and type(timing.wire_start_second) is int
         and type(timing.wire_end_second) is int
-        and timing.wire_end_second >= 0
+        and 0 <= timing.wire_start_second < timing.wire_end_second
         and type(timing.watermark_before) is int
         and type(timing.watermark_after) is int
     )
@@ -777,6 +827,8 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
 
     balance = _decimal_seconds(timing.balance_started_at - _UNIX_EPOCH)
     context = Context(prec=_MAX_TIME_TEXT_LENGTH + 18)
+    if context.subtract(balance, margin) <= Decimal(timing.wire_start_second):
+        return "cut_band_outside_window"
     for text in timing.posting_times_text:
         stamp = _posting_time(text)
         if stamp is None:
