@@ -22,6 +22,7 @@ from loguru import logger
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.application.updaters.symbols.stored_catalog import load_stored_catalog
 from snapper.config.settings import AppSettings
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
@@ -125,6 +126,7 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
                 now = datetime.now(UTC)
                 if not self._enter_locked_update(session, now):
                     return
+                load_stored_catalog(session, ExchangeEnum.KRAKEN_EQUITIES)
                 validated_contracts: list[KrakenEquitiesInstrumentSchema] = []
                 for raw_contract in symbols:
                     try:

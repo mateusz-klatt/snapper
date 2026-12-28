@@ -736,7 +736,11 @@ Business logic:
   `market_cache.py` (in-process 1m candle cache and pair-stat snapshots)
   and `market_persist_policy.py` (runtime policy deciding which
   market-data streams are persisted to DB versus cache-only)
-- **Updaters** (`updaters/`) — Data updates (symbols, historical)
+- **Updaters** (`updaters/`) — Data updates (symbols, historical). A symbol
+  update writes to the database in a worker thread, so the API keeps
+  answering. The three Kraken updaters first read what is stored
+  (`symbols/stored_catalog.py`) and leave every unchanged row alone,
+  without a query or a row lock of its own
 - **Risk** (`risk/`) — Risk defaults and sizing models
 - **Portfolio** (`portfolio/`) — Signed long/short portfolio accounting
 - **Retention** (`retention/`) — Periodic archive-and-purge scheduler

@@ -32,6 +32,7 @@ from sqlalchemy.orm import Session as SyncSession
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.application.updaters.symbols.stored_catalog import load_stored_catalog
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
 from snapper.core.types import AliasChannelEnum
@@ -168,6 +169,7 @@ class KrakenFuturesSymbolUpdaterService(SymbolUpdaterService[KrakenFuturesExchan
                 now = datetime.now(UTC)
                 if not self._enter_locked_update(session, now):
                     return
+                load_stored_catalog(session, ExchangeEnum.KRAKEN_FUTURES)
                 observed_at = self._last_fetch_observed_at or now
                 validated_schemas: list[KrakenFuturesInstrumentSchema] = []
                 for raw_instrument in symbols:

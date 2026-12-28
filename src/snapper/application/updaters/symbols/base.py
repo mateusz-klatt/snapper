@@ -32,6 +32,9 @@ from sqlalchemy.pool import StaticPool
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
+from snapper.application.updaters.symbols.stored_catalog import keep_unchanged_spec
+from snapper.application.updaters.symbols.stored_catalog import upsert_unless_stored
+from snapper.application.updaters.symbols.stored_catalog import write_observations
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -56,7 +59,6 @@ from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import close_and_insert_sync
 from snapper.data.repository import get_repository
-from snapper.data.repository import upsert_scd2_sync
 from snapper.data.repository import where_active_now
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
@@ -282,7 +284,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=Symbol,
@@ -290,6 +292,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            native_symbol,
         )
         assert result.row is not None
         return str(result.row.public_id)
@@ -334,7 +337,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=SymbolAlias,
@@ -346,6 +349,9 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
+            channel,
         )
         return result.outcome
 
@@ -401,7 +407,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=SymbolExchangeCapability,
@@ -412,6 +418,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
         )
         return result.outcome
 
@@ -452,7 +460,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=Instrument,
@@ -463,6 +471,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
         )
         assert result.row is not None
         return str(result.row.public_id)
@@ -783,6 +793,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 max_funding_rate=resolved_max_funding_rate,
             )
 
+        if keep_unchanged_spec(session, instrument_public_id, _build_from_locked):
+            return
         DatabaseRepository.revise_instrument_spec_from_locked_sync(
             session=session,
             instrument_public_id=instrument_public_id,
@@ -1153,7 +1165,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return True
 
     def _finalize_locked_update(self, session: Any, now: datetime) -> None:
-        """Write the last-update timestamp inside the locked transaction for managed runs."""
+        """Write what the run has noted, and for managed runs the last-update timestamp."""
+        write_observations(session, self._tracker)
         if self._in_managed_run:
             self._set_last_update_timestamp_sync(session, now)
             self._last_update_committed_timestamp = True
