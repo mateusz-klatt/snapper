@@ -1,5 +1,6 @@
 """Prove FX diagnostics preserve actual response bytes and repository requests."""
 
+import asyncio
 import inspect
 import json
 from collections.abc import Awaitable
@@ -7,6 +8,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Literal
 from typing import cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -64,7 +66,10 @@ def _repo() -> _FxRepo:
 
 
 async def _response(handler: _Handler, repo: _FxRepo) -> PnlSeriesResponse | PnlTimelineResponse:
-    """Call an actual route with fixed evidence and fresh deterministic provenance."""
+    """Call an actual route with fixed evidence and fresh deterministic provenance.
+
+    The client stays connected, so its channel never delivers anything.
+    """
     app = FastAPI()
     app.state.rest_tracker = SequenceTracker()
     request = Request(
@@ -74,7 +79,8 @@ async def _response(handler: _Handler, repo: _FxRepo) -> PnlSeriesResponse | Pnl
             "path": "/request-path-private-sentinel",
             "headers": [],
             "app": app,
-        }
+        },
+        receive=AsyncMock(side_effect=asyncio.Event().wait),
     )
     principal = AuthPrincipal(username="username-private-sentinel", role=UserRole.AUDITOR)
     return await handler(
