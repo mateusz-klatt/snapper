@@ -1,21 +1,30 @@
 """Read what a Kraken Spot account holds, as the raw material of one cash cut.
 
 The cash comparison needs the account at one moment: every balance in Kraken's own
-words, and proof that no margin position, open order or credit is involved. The
-stored account snapshot can't serve for this. It keeps converted numbers under
-Snapper's names, and says nothing about open orders.
+words, and proof that no margin position and no open order is involved. The stored
+account snapshot can't serve for this. It keeps converted numbers under Snapper's
+names, and says nothing about open orders.
 
 One attempt reads strictly one thing after the other: which account the key belongs
 to, the local execution watermark, the extended balances, the trade balance, the open
-margin positions, the open orders, and the watermark again. No read waits for a busy
-connection, so an order is never held up. The first read that fails ends the attempt
-with a reason, and nothing half read is kept.
+margin positions, the open orders, and the watermark again. The first read that fails
+ends the attempt with a reason, and nothing half read is kept.
+
+Every attempt belongs to one key. The client has to prove that it uses the expected
+revision of a live Spot key, and the watermark is read for exactly that wallet.
+
+Trading goes first. A read starts only while no order and no other private call needs
+the connection, and the pauses between the reads hold nobody up. Kraken takes the
+requests of a key one at a time, though. So an order that arrives while a read is
+under way waits for that one answer, as it does behind every other background read.
+An attempt that takes too long gives up.
 
 A capture proves nothing alone, because something can move between two reads. The
 ledger has to show that nothing was posted in that time
 (:func:`~snapper.application.portfolio.margin_native_window.check_cut_timing`).
 """
 
+import asyncio
 import json
 import re
 from collections.abc import Awaitable
@@ -23,6 +32,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import Protocol
 
@@ -30,6 +40,7 @@ from loguru import logger
 
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.config.credentials import CredentialVersion
+from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
@@ -38,16 +49,28 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 
 _AMOUNT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+_TIME_LIMIT = timedelta(seconds=45)
+"""Longest attempt. Beside the loss guard and frequent orders, none took over 37 in a simulation."""
+_LOOK_AGAIN_SECONDS = 0.25
+_wait = asyncio.sleep
 
 
 class MarginCutReader(Protocol):
     """Background reads with one Kraken key. The executor's client provides them."""
 
+    def execution_client_selection(self) -> ExecutionClientSelection | None:
+        """Name the wallet and the credential revision that the client really uses.
+
+        Returns:
+            The selection, or None when the client can't prove it.
+        """
+        ...
+
     async def read_wallet_account_id(self, *, queue: bool = True) -> str:
         """Name the account that the key belongs to.
 
         Args:
-            queue: Whether the read may wait for a busy connection.
+            queue: Whether the read may wait in line for a busy connection.
 
         Returns:
             Kraken's internal account identifier.
@@ -55,7 +78,7 @@ class MarginCutReader(Protocol):
         ...
 
     async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
-        """Read one reply about the account without waiting for a busy connection.
+        """Read one reply about the account, or give up if the connection is busy.
 
         Args:
             reply: Name of the private endpoint.
@@ -66,10 +89,30 @@ class MarginCutReader(Protocol):
         ...
 
     async def read_trade_balance(self) -> KrakenTradeBalance:
-        """Read the margin summary without waiting for a busy connection.
+        """Read the margin summary, or give up if the connection is busy.
 
         Returns:
             Amounts in Kraken's own words.
+        """
+        ...
+
+
+class ExecutionWatermarks(Protocol):
+    """Reads how far the local executions of one account reach."""
+
+    async def get_spot_execution_watermark(
+        self, wallet_public_id: str, exchange: str, mode: str, as_of: datetime
+    ) -> tuple[int, datetime]:
+        """Read the highest committed execution sequence of one account.
+
+        Args:
+            wallet_public_id: Wallet of the account.
+            exchange: Venue of the account.
+            mode: Live or paper.
+            as_of: Moment that is handed back with the answer.
+
+        Returns:
+            The sequence, zero without executions, and the given moment.
         """
         ...
 
@@ -81,15 +124,17 @@ def _now() -> datetime:
 
 @dataclass(frozen=True, slots=True)
 class MarginCutRequest:
-    """Whose account to read, with which client, and how to ask for the watermark.
+    """Whose account to read, with which client, and when to stand back.
 
-    ``read_watermark`` returns the highest local execution sequence of the same
-    account, or None when it can't be read.
+    ``credential`` is the revision that the caller expects. ``busy`` tells whether an
+    order or another private call needs the connection.
     """
 
     client: MarginCutReader
+    executions: ExecutionWatermarks
     credential: CredentialVersion
-    read_watermark: Callable[[], Awaitable[int | None]]
+    busy: Callable[[], bool]
+    time_limit: timedelta = _TIME_LIMIT
     clock: Callable[[], datetime] = _now
 
 
@@ -108,7 +153,7 @@ class MarginCutCapture:
     """One complete reading of one account, all from the same attempt.
 
     ``started_at`` was taken before the balances were asked for, ``completed_at``
-    after the last answer about the account. The three proofs are true only if every
+    after the last answer about the account. The three findings are true only if every
     row says so in a form that is understood.
     """
 
@@ -160,8 +205,12 @@ class MarginCutCapture:
         )
 
     @property
-    def liabilities_absent(self) -> bool:
-        """Tell whether the account owed nothing.
+    def credit_absent(self) -> bool:
+        """Tell whether the balances show neither a debt nor a line of credit.
+
+        This is not yet the proof that the account owes nothing. The money of a
+        Flexline loan can lie in the ordinary balance, and this reply doesn't say so.
+        Only the account's ledger can rule such a loan out.
 
         Returns:
             True if no balance was negative and no credit was granted or used.
@@ -169,10 +218,7 @@ class MarginCutCapture:
         return all(
             isinstance(row, dict)
             and _plain(row.get("balance"))
-            and all(
-                row.get(field) is None or _zero(row.get(field))
-                for field in ("credit", "credit_used")
-            )
+            and all(_zero(row[field]) for field in ("credit", "credit_used") if field in row)
             for row in self.balances().values()
         )
 
@@ -193,37 +239,76 @@ async def _finish[ResultT](read: Awaitable[ResultT], reason: str) -> ResultT:
     """Wait for one read and give its failure a stable name."""
     try:
         return await read
-    except (PrivateRestBusyError, CircuitBreakerOpenError) as exc:
+    except PrivateRestBusyError:
+        raise
+    except CircuitBreakerOpenError as exc:
         raise _EndedError("account_reads_paused") from exc
     except Exception as exc:
         logger.warning("Kraken cut capture ended: {} ({})", reason, type(exc).__name__)
         raise _EndedError(reason) from exc
 
 
-async def _watermark(request: MarginCutRequest) -> int:
-    """Read the highest local execution sequence, which may be zero."""
-    value = await _finish(request.read_watermark(), "watermark_unavailable")
-    if value is None:
-        raise _EndedError("watermark_unavailable")
+async def _read[ResultT](
+    request: MarginCutRequest, call: Callable[[], Awaitable[ResultT]], reason: str
+) -> ResultT:
+    """Send one read as soon as nobody else needs the connection."""
+    while True:
+        if not request.busy():
+            try:
+                return await _finish(call(), reason)
+            except PrivateRestBusyError:
+                logger.debug("Kraken cut capture yields to another private call")
+        await _wait(_LOOK_AGAIN_SECONDS)
+
+
+def _selection(request: MarginCutRequest) -> ExecutionClientSelection:
+    """Require that the client uses the expected revision of a live Spot key."""
+    selection = request.client.execution_client_selection()
+    expected = request.credential
+    if selection is None or (
+        selection.exchange,
+        selection.mode,
+        selection.wallet_public_id,
+        selection.credential_public_id,
+        selection.credential_timestamp,
+    ) != ("kraken", "live", expected.wallet_public_id, expected.public_id, expected.timestamp):
+        raise _EndedError("credential_scope_mismatch")
+    return selection
+
+
+async def _watermark(request: MarginCutRequest, selection: ExecutionClientSelection) -> int:
+    """Read how far the executions of exactly the selected account reach."""
+    value, _ = await _finish(
+        request.executions.get_spot_execution_watermark(
+            selection.wallet_public_id, selection.exchange, selection.mode, _now()
+        ),
+        "watermark_unavailable",
+    )
     return value
 
 
 async def _capture(request: MarginCutRequest) -> MarginCutCapture:
     """Read everything once, in the documented order."""
-    client, credential = request.client, request.credential
-    if credential.exchange != "kraken" or credential.timestamp.utcoffset() is None:
-        raise _EndedError("credential_scope_mismatch")
-    account_id = await _finish(
-        client.read_wallet_account_id(queue=False), "account_identity_unavailable"
+    client, credential, selection = request.client, request.credential, _selection(request)
+    account_id = await _read(
+        request,
+        lambda: client.read_wallet_account_id(queue=False),
+        "account_identity_unavailable",
     )
-    watermark_before = await _watermark(request)
+    watermark_before = await _watermark(request, selection)
     started_at = request.clock()
-    balances = await _finish(client.read_account_reply("BalanceEx"), "balances_unavailable")
-    trade_balance = await _finish(client.read_trade_balance(), "trade_balance_unavailable")
-    positions = await _finish(client.read_account_reply("OpenPositions"), "positions_unavailable")
-    orders = await _finish(client.read_account_reply("OpenOrders"), "open_orders_unavailable")
+    balances = await _read(
+        request, lambda: client.read_account_reply("BalanceEx"), "balances_unavailable"
+    )
+    trade_balance = await _read(request, client.read_trade_balance, "trade_balance_unavailable")
+    positions = await _read(
+        request, lambda: client.read_account_reply("OpenPositions"), "positions_unavailable"
+    )
+    orders = await _read(
+        request, lambda: client.read_account_reply("OpenOrders"), "open_orders_unavailable"
+    )
     completed_at = request.clock()
-    watermark_after = await _watermark(request)
+    watermark_after = await _watermark(request, selection)
     open_orders = orders.get("open")
     if not isinstance(open_orders, dict):
         raise _EndedError("open_orders_unavailable")
@@ -245,13 +330,16 @@ async def capture_margin_cut(request: MarginCutRequest) -> MarginCutResult:
     """Read one account for a cash cut, or say why this attempt has to be repeated.
 
     Args:
-        request: Client, credential revision, watermark read and clock of the attempt.
+        request: Client, expected credential revision, watermarks, and when to stand back.
 
     Returns:
-        The complete capture, or a reason. ``account_reads_paused`` means that an order
-        or another private read had the connection.
+        The complete capture, or a reason. ``time_limit_reached`` means that the
+        connection was needed elsewhere for too long, or that an answer didn't come.
     """
     try:
-        return MarginCutResult(await _capture(request), None)
+        async with asyncio.timeout(request.time_limit.total_seconds()):
+            return MarginCutResult(await _capture(request), None)
     except _EndedError as exc:
         return MarginCutResult(None, str(exc))
+    except TimeoutError:
+        return MarginCutResult(None, "time_limit_reached")

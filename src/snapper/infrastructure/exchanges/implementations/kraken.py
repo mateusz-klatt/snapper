@@ -3359,7 +3359,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         """Read one reply about the account in the background, as Kraken sent it.
 
         The ledger comparison follows raw asset codes and exact texts, which the
-        converting readers don't keep. The read never queues, so no order waits for it.
+        converting readers don't keep. The read gives up instead of getting in line
+        behind another private call. An order that arrives while the read is under
+        way waits for its answer, because Kraken needs the requests of a key in order.
 
         Args:
             reply: Name of the private endpoint.
