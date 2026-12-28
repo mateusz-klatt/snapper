@@ -388,7 +388,8 @@ async def test_ledger_read_skips_an_unlocked_lock_with_a_waiter() -> None:
 
     await client._private_rest_lock.acquire()
     released = False
-    waiter = asyncio.create_task(client._run_private_rest(waiting_trade, operation="waiting_trade"))
+    turn = client._private_turn("waiting_trade")
+    waiter = asyncio.create_task(client._run_private_rest(waiting_trade, turn=turn))
     try:
         await asyncio.sleep(0)
         assert client._private_rest_waiters == 1

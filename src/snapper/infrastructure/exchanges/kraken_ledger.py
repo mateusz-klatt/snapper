@@ -1,7 +1,9 @@
 """Kraken spot ledger and trade-balance parsing, paging, and pass budget.
 
-Ledgers calls cost 2 Kraken API-counter points. TradeBalance costs 1. One
-account-observer pass may spend at most ``KRAKEN_LEDGER_PASS_BUDGET_POINTS``.
+Ledgers calls cost 2 Kraken API-counter points at the lowest account level.
+TradeBalance costs 1. One account-observer pass may spend at most
+``KRAKEN_LEDGER_PASS_BUDGET_POINTS`` by these costs. The Kraken client counts
+every request once more and waits when its own estimate has no room.
 Paging keeps ``end`` fixed and reconciles unique ledger ids with Kraken's
 ``count``. Full pages may carry Kraken's ``KRAKEN_LEDGER_PLACEHOLDER_COUNT``
 instead of an exact total, so the exact count is recorded only from a

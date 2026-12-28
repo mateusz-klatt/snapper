@@ -1,4 +1,7 @@
-"""Share the real Kraken connector between a run and the loss guard, at its real spacing."""
+"""Share the real Kraken connector between a run and the loss guard.
+
+Its requests keep their real spacing and Kraken's lowest limit on requests.
+"""
 
 import asyncio
 import base64
@@ -8,6 +11,7 @@ import time
 from collections.abc import AsyncIterator
 from collections.abc import Callable
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime
 from datetime import timedelta
 from typing import Final
@@ -30,6 +34,8 @@ from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import SAMPLE_INTERVAL
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.kraken_call_counter import STARTER
+from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from tests.application.oneshot_roundtrip.support import NOW
 from tests.application.oneshot_roundtrip.support import Poll
 from tests.application.oneshot_roundtrip.support import journal
@@ -122,6 +128,8 @@ def connector(monkeypatch: pytest.MonkeyPatch) -> Iterator[KrakenExchangeClient]
         monkeypatch.setattr(module, name, getattr(module, name) / _SPEED)
     client = KrakenExchangeClient("key", base64.b64encode(b"secret").decode())
     client._get_ledger_ccxt_client().rateLimit /= _SPEED
+    limit = replace(STARTER, fall_per_second=STARTER.fall_per_second * _SPEED)
+    client._call_counter = KrakenCallCounter(limit)
     yield client
     client._shutdown_rest_pool()
 

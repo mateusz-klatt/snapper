@@ -65,9 +65,10 @@ _ACCOUNT_READ_LIMIT = 25.0
 _FEE_READ_LIMIT = 35.0
 """Seconds for two account or three fee requests.
 
-One Kraken client sends its private requests three seconds apart, and six
-before a ledger page. Other readers of the executor may hold the connection
-first and take turns with this one.
+One Kraken client sends these requests three seconds apart, and six before a
+ledger page. They wait longer when Kraken's call counter has no room for them.
+Other readers of the executor may hold the connection first and take turns with
+this one.
 """
 VENUE_INCIDENTS = frozenset({"open-order", "fee-asset", "margin"})
 _INCIDENTS = VENUE_INCIDENTS

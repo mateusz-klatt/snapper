@@ -453,11 +453,13 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 "a row for exchange='kraken', or inject self._credentials "
                 "directly in tests before calling start()."
             )
-        return KrakenExchangeClient(
+        client = KrakenExchangeClient(
             api_key=self._credentials["api_key"],
             api_secret=self._credentials["api_secret"],
             repository=repository,
         )
+        client.use_api_level(self.settings.kraken_spot_api_levels.get(self.wallet_public_id))
+        return client
 
     def _get_exchange_name(self) -> OrderExchange:
         """Get exchange identifier.

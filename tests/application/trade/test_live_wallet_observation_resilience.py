@@ -141,10 +141,10 @@ async def test_unsent_operator_release_recovers_after_corrupt_observation_and_tw
         await session.commit()
     assert released["basis"] == "operator"
 
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     first_post_release_id = await _newest_observation_id(wallet_case)
-    await wallet_case.refresh_after(2)
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(11)
 
     if bad_evidence is not None:
         await _corrupt_observation(wallet_case, first_post_release_id, evidence=bad_evidence)
@@ -208,8 +208,8 @@ async def test_corrupt_observation_breaks_pair_keeps_exit_claim_and_recovers_aft
     assert (usd_release["basis"], usd_release["venue"]) == ("operator", "absent")
     assert (eur_release["basis"], eur_release["venue"]) == ("operator", "absent")
 
-    await wallet_case.refresh_after(2)
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(11)
     corrupt_id = await _newest_observation_id(wallet_case)
     await _corrupt_observation(
         wallet_case,
@@ -217,7 +217,7 @@ async def test_corrupt_observation_breaks_pair_keeps_exit_claim_and_recovers_aft
         evidence=bad_evidence,
         account_id=bad_account_id,
     )
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
 
     assert await _release_statuses(wallet_case) == {
         released_usd_sell.client_order_id: False,
@@ -239,14 +239,14 @@ async def test_corrupt_observation_breaks_pair_keeps_exit_claim_and_recovers_aft
     assert wallet_case.venue.create_order.await_count == prior_sends
 
     wallet_case.venue.balances["XXBT"] = "0.3"
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     assert await _release_statuses(wallet_case) == {
         released_usd_sell.client_order_id: False,
         released_eur_sell.client_order_id: False,
     }
 
     history_before_confirm = await _observation_history(wallet_case)
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     assert await _release_statuses(wallet_case) == {
         released_usd_sell.client_order_id: True,
         released_eur_sell.client_order_id: True,
@@ -290,8 +290,8 @@ async def test_account_mismatch_after_corrupt_observation_withholds_release_conf
         await wallet_case.gate().release(session, unsent_buy.client_order_id)
         await session.commit()
 
-    await wallet_case.refresh_after(2)
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(11)
     corrupt_id = await _newest_observation_id(wallet_case)
     await _corrupt_observation(wallet_case, corrupt_id, evidence={"corrupt": True})
 
@@ -299,27 +299,27 @@ async def test_account_mismatch_after_corrupt_observation_withholds_release_conf
     other.balances = {"XXBT": "0.3", "ZEUR": "500"}
     moved = replace(wallet_case, venue=other, client=other.client(monkeypatch))
 
-    _Clock.offset += timedelta(seconds=2)
+    _Clock.offset += timedelta(seconds=11)
     await moved.gate().refresh()
     assert await _release_statuses(wallet_case) == {
         sent_sell.client_order_id: False,
         unsent_buy.client_order_id: False,
     }
 
-    _Clock.offset += timedelta(seconds=2)
+    _Clock.offset += timedelta(seconds=11)
     await moved.gate().refresh()
     assert await _release_statuses(wallet_case) == {
         sent_sell.client_order_id: False,
         unsent_buy.client_order_id: True,
     }
 
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     assert await _release_statuses(wallet_case) == {
         sent_sell.client_order_id: False,
         unsent_buy.client_order_id: True,
     }
 
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     assert await _release_statuses(wallet_case) == {
         sent_sell.client_order_id: True,
         unsent_buy.client_order_id: True,
@@ -379,11 +379,11 @@ async def test_contradictory_fills_and_latest_corrupt_evidence_stay_enforced(
         await wallet_case.gate().release(session, unstated_conflict.client_order_id)
         await session.commit()
 
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
     corrupt_id = await _newest_observation_id(wallet_case)
     await _corrupt_observation(wallet_case, corrupt_id, evidence={"corrupt": True})
-    await wallet_case.refresh_after(2)
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(11)
 
     assert await _release_statuses(wallet_case) == {
         oversized.client_order_id: True,
@@ -444,7 +444,7 @@ async def test_database_errors_during_release_confirmation_are_not_masked(
     async with wallet_case.primary.live_wallet_writer(queued_buy.wallet_public_id) as session:
         await wallet_case.gate().release(session, queued_buy.client_order_id)
         await session.commit()
-    await wallet_case.refresh_after(2)
+    await wallet_case.refresh_after(11)
 
     closed_calls: list[bool] = []
 

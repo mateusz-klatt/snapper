@@ -413,7 +413,7 @@ async def test_loss_block_defers_a_contested_exit(
     await _store_cash_position(case, 1.0)
     external = case.request(0.6, OrderSideEnum.SELL)
     case.venue.open["MANUAL"] = raw_order(external) | {"cl_ord_id": None}
-    await case.refresh_after(1)
+    await case.refresh_after(11)
     exit_order = case.request(0.7, OrderSideEnum.SELL)
     if boundary == "send":
         await case.command(exit_order)

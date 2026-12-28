@@ -10,8 +10,10 @@ that is not closed. A reservation moves forward only:
 3. Settled. One complete account snapshot was requested at least the settlement
     delay after that report was received. Only the executed quantity counts.
 4. Closed. A second, consecutive snapshot agrees with the previous one, so the
-    positions alone carry the fill. One pair of snapshots closes at most one
-    filled reservation, and no snapshot of that pair serves another close.
+    positions alone carry the fill. At least ten seconds lie between the last
+    answer of the first and the first request of the second. One pair of
+    snapshots closes at most one filled reservation, and no snapshot of that
+    pair serves another close.
 
 The executed quantity is counted in addition to the positions, so a fill can
 count twice for a while. It can only refuse an order, never admit one.
@@ -54,6 +56,14 @@ LIVE_WALLET_EXPOSURE_CAP_EXCEEDED = "live_wallet_exposure_cap_exceeded"
 LIVE_WALLET_EXPOSURE_UNVERIFIABLE = "live_wallet_exposure_unverifiable"
 LIVE_WALLET_EXIT_NOT_COVERED = "live_wallet_exit_not_covered"
 LIVE_SPOT_FINANCING_CONFLICT = "live_spot_financing_conflict"
+
+SNAPSHOT_PAIR_GAP = timedelta(seconds=10)
+"""Shortest time from the last answer of a snapshot to the request of the one that confirms it.
+
+The snapshot before an order is read within about a second, so it can follow
+another one almost at once. Kraken could then give the same outdated answer
+twice, and the pair would prove no more than one snapshot.
+"""
 
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
@@ -634,6 +644,57 @@ class WalletSnapshot:
     account_id: str
     evidence: WalletEvidence
     spent: bool = False
+    answered_at: datetime | None = None
+    """When the last answer arrived. Snapshots from before 2027 don't know it."""
+
+    def document(self) -> JsonObject:
+        """Serialize the evidence and the time of the last answer.
+
+        Returns:
+            The evidence document. Earlier readers ignore the additional time.
+        """
+        document = self.evidence.document()
+        if self.answered_at is not None:
+            document["answered_at"] = self.answered_at.isoformat()
+        return document
+
+    @classmethod
+    def from_document(
+        cls, requested_at: datetime, account_id: str, document: JsonObject, *, spent: bool = False
+    ) -> WalletSnapshot:
+        """Decode a persisted snapshot and refuse any malformed part.
+
+        Args:
+            requested_at: When its first venue read began.
+            account_id: Kraken account it was read from.
+            document: Value written by :meth:`document`.
+            spent: Whether it has already closed a filled reservation.
+
+        Returns:
+            The validated snapshot.
+        """
+        evidence = WalletEvidence.from_document(document)
+        answered = document.get("answered_at")
+        answered_at = None if answered is None else datetime.fromisoformat(str(answered))
+        return cls(requested_at, account_id, evidence, spent, answered_at)
+
+    def can_confirm(self, previous: WalletSnapshot) -> bool:
+        """Tell whether enough time has passed since the previous snapshot.
+
+        A snapshot without the time of its last answer was read with a pause of
+        three seconds before each request. That was enough, so what such a pair
+        has closed or released stays so.
+
+        Args:
+            previous: The snapshot taken immediately before.
+
+        Returns:
+            Whether equal evidence in both proves more than one of them.
+        """
+        return (
+            previous.answered_at is None
+            or self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
+        )
 
 
 @dataclass(frozen=True)
@@ -727,7 +788,10 @@ class WalletReservation:
             return "settled"
         if previous is None or previous.account_id != account or previous.requested_at < earliest:
             return None
-        return "closed" if current.evidence.agrees(previous.evidence, self.terms) else None
+        confirmed = current.can_confirm(previous) and current.evidence.agrees(
+            previous.evidence, self.terms
+        )
+        return "closed" if confirmed else None
 
 
 @dataclass(frozen=True)

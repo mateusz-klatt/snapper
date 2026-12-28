@@ -36,8 +36,10 @@ from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from contextvars import ContextVar
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -54,6 +56,7 @@ from typing import cast
 
 import ccxt
 import requests
+from ccxt.base.exchange import Exchange as CcxtExchange
 from kraken.exceptions import KrakenDeadlineElapsedError
 from kraken.spot import SpotWSClient
 from kraken.spot import Trade
@@ -128,6 +131,10 @@ from snapper.infrastructure.exchanges.execution_wire_receipts import (
     install_private_execution_wire_capture,
 )
 from snapper.infrastructure.exchanges.execution_wire_receipts import is_execution_control_message
+from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
+from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
+from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
+from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
@@ -218,10 +225,43 @@ _QUEUED_LEDGER_READ: Final[ContextVar[bool]] = ContextVar(
     default=False,
 )
 """Mark the budgeted reads an order decision waits for. They queue for the nonce lock."""
+_ACCOUNT_READING: Final[ContextVar[bool]] = ContextVar(
+    "kraken_account_reading",
+    default=False,
+)
+"""Mark the reads that an order waits for at the wallet fence. They follow without a pause."""
+_CCXT_READ_COST: Final[int] = 3
+_CCXT_LEDGERS_COST: Final[int] = 6
 
 
 class PrivateRestBusyError(RuntimeError):
     """A budgeted private read skipped rather than queue for the nonce lock."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PrivateTurn:
+    """What one private request waits for before it may take the nonce lock.
+
+    Attributes:
+        operation: Stable operation name for contention logs.
+        points: What the request adds to Kraken's call counter.
+        ceiling: Highest estimate of that counter right after it.
+        paced: CCXT client whose pause the request keeps, if any.
+        pause_ms: That pause, counted from the start of the client's last request.
+    """
+
+    operation: str
+    points: int
+    ceiling: float
+    paced: CcxtExchange | None = None
+    pause_ms: float = 0.0
+
+    def pause_left(self) -> float:
+        """Return how many seconds of the client's pause are left, at most the whole pause."""
+        if self.paced is None:
+            return 0.0
+        passed_ms = _wall_clock_ms() - self.paced.lastRestRequestTimestamp
+        return min(self.pause_ms, max(0.0, self.pause_ms - passed_ms)) / 1000
 
 
 def _kraken_time_nonce() -> int:
@@ -276,6 +316,12 @@ _STOP_ORDER_TYPES = frozenset(
     {ExchangeOrderTypeEnum.STOP_LOSS, ExchangeOrderTypeEnum.STOP_LOSS_LIMIT}
 )
 _retry_sleep = asyncio.sleep
+_turn_sleep = asyncio.sleep
+
+
+def _wall_clock_ms() -> float:
+    """Return the time on the clock that CCXT stamps its requests with."""
+    return time.time() * 1000
 
 
 def _require_stop_price(request: ExchangeOrderRequest) -> float:
@@ -1033,6 +1079,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     _trade_candle_fold_since: float | None = None
     """Monotonic start of the current trade builder, or None before the first."""
 
+    _private_rest_waiters: int = 0
+    """Private requests that wait for their turn. Background reads stand back meanwhile."""
+
     def __init__(
         self,
         api_key: str | None = None,
@@ -1077,8 +1126,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         self._ws_client: SpotWSClient | None = None
         self._ws_connect_lock: asyncio.Lock = asyncio.Lock()
         self._private_rest_lock: asyncio.Lock = asyncio.Lock()
+        self._call_counter = KrakenCallCounter(call_limit(None))
         self._private_rest_holder: str | None = None
-        self._private_rest_waiters = 0
         self._ws_connected = False
         self._trade_client: Trade | None = None
         self._user_client: User | None = None
@@ -1133,14 +1182,17 @@ class KrakenExchangeClient(ExchangeClientBase):
         """Build the dedicated short-timeout CCXT ledger client on first use.
 
         Constructor options mirror the main client except for the 10-second
-        socket timeout. Both clients use the same nonce function and private
-        REST lock; egress scopes proxies on this client's own session.
+        socket timeout and the pause between requests. CCXT would sleep that
+        pause inside the nonce lock, so :meth:`_enter_private_rest` keeps it
+        instead. Both clients use the same nonce function and private REST lock;
+        egress scopes proxies on this client's own session.
         """
         client = self._ledger_ccxt_client
         if client is not None:
             return client
         kwargs = dict(self._ccxt_kwargs)
         kwargs["timeout"] = _LEDGER_READ_TIMEOUT_MS
+        kwargs["enableRateLimit"] = False
         client = ccxt.kraken(kwargs)
         client.nonce = _kraken_time_nonce
         self._ledger_ccxt_client = client
@@ -1165,6 +1217,44 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _private_rest_contended(self) -> bool:
         """Return whether the lock is held or any private caller is already queued."""
         return self._private_rest_lock.locked() or self._private_rest_waiters > 0
+
+    @contextlib.contextmanager
+    def account_reading(self) -> Iterator[None]:
+        """Let the reads of one account reading for an order follow each other at once.
+
+        Kraken allows short bursts, so these reads skip the pause that every
+        other read keeps. They may also use the room in Kraken's call counter
+        that the other reads leave free for them. Use it for the reading under
+        the wallet fence only, because an order waits behind that fence.
+
+        Yields:
+            Nothing.
+        """
+        token = _ACCOUNT_READING.set(True)
+        try:
+            yield
+        finally:
+            _ACCOUNT_READING.reset(token)
+
+    async def wait_for_account_reading(self) -> None:
+        """Wait until a background account reading leaves room for the one of an order.
+
+        Call it before taking the wallet fence. An order that arrives during
+        the reading waits for the fence, and then needs the same room itself.
+        Readers that yield to a busy connection stand back in the meantime.
+        """
+        counter = self._call_counter
+        ceiling = counter.limit.order_ceiling
+        while delay := counter.seconds_until_room(2 * ACCOUNT_READING, ceiling):
+            await self._queue_as_private_caller(_turn_sleep(delay))
+
+    def use_api_level(self, level: str | None) -> None:
+        """Count private requests by the limits of the account's confirmed Kraken level.
+
+        Args:
+            level: The level, or None while nobody has confirmed one.
+        """
+        self._call_counter = KrakenCallCounter(call_limit(level))
 
     def execution_api_route(self) -> ExecutionApiRoute | None:
         """Prove the actual production read/write and constructed WebSocket endpoints.
@@ -1215,8 +1305,43 @@ class KrakenExchangeClient(ExchangeClientBase):
         if kind == "public_read":
             return await self._dispatch_blocking(routed_call)
         return await self._run_private_rest(
-            lambda: self._dispatch_blocking(routed_call), operation=operation
+            lambda: self._dispatch_blocking(routed_call),
+            turn=self._private_turn(operation, kind, target),
         )
+
+    def _private_turn(
+        self,
+        operation: str,
+        kind: KrakenRestOperationKind | None = None,
+        target: RestProxyTarget | None = None,
+    ) -> _PrivateTurn:
+        """Work out what one private request has to wait for.
+
+        Orders and cancels wait for nothing but the lock. Reads through CCXT
+        keep the pause that CCXT itself has always put between them, because
+        order lookups and retries count on that time. The reads of an
+        :meth:`account_reading` don't.
+
+        Args:
+            operation: Stable operation name.
+            kind: Routing classification, if the call has one.
+            target: External client of the call, if it is known.
+
+        Returns:
+            Counter points, their ceiling and the pause of this request.
+        """
+        limit = self._call_counter.limit
+        if kind == "private_mutation":
+            return _PrivateTurn(operation, 0, limit.order_ceiling)
+        points = limit.points(operation)
+        if _ACCOUNT_READING.get():
+            return _PrivateTurn(operation, points, limit.order_ceiling)
+        client = None if target is None else target.client
+        if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
+            return _PrivateTurn(operation, points, limit.read_ceiling)
+        cost = _CCXT_LEDGERS_COST if operation == "privatePostLedgers" else _CCXT_READ_COST
+        pause_ms = client.rateLimit * cost
+        return _PrivateTurn(operation, points, limit.read_ceiling, client, pause_ms)
 
     async def connect(self) -> None:
         """Establish REST connection to Kraken exchange.
@@ -2509,7 +2634,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             except ValueError:
                 return await self._find_order_by_client_id_native(client_order_id, symbol)
         params = {"clientOrderId": client_order_id}
-        for fetch in (self._ccxt_client.fetch_open_orders, self._ccxt_client.fetch_closed_orders):
+        for fetch, key in (
+            (self._ccxt_client.fetch_open_orders, "open"),
+            (self._ccxt_client.fetch_closed_orders, "closed"),
+        ):
             orders = await self._with_retry(
                 fetch,
                 ccxt_symbol,
@@ -2518,7 +2646,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 params,
                 retry_network_errors=False,
                 egress_kind="private_idempotent_read",
-                egress_operation="find_order_by_client_id",
+                egress_operation=f"find_order_by_client_id_{key}",
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
             if not isinstance(orders, list):
@@ -3318,18 +3446,29 @@ class KrakenExchangeClient(ExchangeClientBase):
         An order or its proof waits for these reads, so they queue for the
         lock like the order itself. The caller limits the time. While one is
         queued, background readers see a busy connection and stand back.
+
+        If Kraken refuses such a read because of too many requests, it is sent
+        once more. The refusal has filled the call counter, so the second try
+        waits until there is room again.
         """
         method = f"privatePost{operation}"
-        client = self._get_ledger_ccxt_client()
+        read = partial(
+            self._read_private_ledger_payload,
+            getattr(self._get_ledger_ccxt_client(), method),
+            params,
+            method,
+            parse_kraken_private_result,
+            egress_kind="private_direct_read",
+        )
         token = _QUEUED_LEDGER_READ.set(queue)
         try:
-            return await self._read_private_ledger_payload(
-                getattr(client, method),
-                params,
-                method,
-                parse_kraken_private_result,
-                egress_kind="private_direct_read",
-            )
+            try:
+                return await read()
+            except ccxt.NetworkError as exc:
+                if not queue or not is_call_limit_refusal(exc):
+                    raise
+            logger.warning(f"Kraken refused {method} for too many requests, sending it once more")
+            return await read()
         finally:
             _QUEUED_LEDGER_READ.reset(token)
 
@@ -5203,8 +5342,54 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.debug("Initialized native Kraken User REST API client")
         return self._user_client
 
+    def _seconds_until_turn(self, turn: _PrivateTurn) -> float:
+        """Return how long a request still waits for its pause and for Kraken's call counter."""
+        room = self._call_counter.seconds_until_room(turn.points, turn.ceiling)
+        return max(room, turn.pause_left())
+
+    async def _queue_as_private_caller(self, waiting: Awaitable[object]) -> None:
+        """Wait for something while background readers see a busy connection."""
+        self._private_rest_waiters += 1
+        try:
+            await waiting
+        finally:
+            self._private_rest_waiters -= 1
+
+    async def _enter_private_rest(self, turn: _PrivateTurn) -> float:
+        """Take the nonce lock at a moment when the request may go out.
+
+        The pause of a CCXT client and the wait for room in Kraken's call
+        counter pass without the lock. So a request that has to wait never
+        holds up an order, which waits for neither. Both are checked again
+        under the lock, because another request may have gone out meanwhile.
+
+        Args:
+            turn: What the request has to wait for.
+
+        Returns:
+            Seconds spent queueing for the lock itself.
+
+        Raises:
+            PrivateRestBusyError: If a background read would have to queue.
+        """
+        skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
+        queued_seconds = 0.0
+        while True:
+            if skips and self._private_rest_contended():
+                raise PrivateRestBusyError("Kraken private REST lock is busy")
+            if delay := self._seconds_until_turn(turn):
+                await self._queue_as_private_caller(_turn_sleep(delay))
+                continue
+            queue_started = monotonic()
+            await self._queue_as_private_caller(self._private_rest_lock.acquire())
+            queued_seconds += monotonic() - queue_started
+            if not self._seconds_until_turn(turn):
+                self._call_counter.add(turn.points)
+                return queued_seconds
+            self._private_rest_lock.release()
+
     async def _run_private_rest[ResultT](
-        self, invoke: Callable[[], Awaitable[ResultT]], *, operation: str
+        self, invoke: Callable[[], Awaitable[ResultT]], *, turn: _PrivateTurn
     ) -> ResultT:
         """Run one private invocation under the per-instance nonce lock.
 
@@ -5231,7 +5416,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Args:
             invoke: Factory for the coroutine or future performing one call.
-            operation: Stable waiting operation name for contention logs.
+            turn: Operation name of the call and what it waits for.
 
         Returns:
             Result returned by the private invocation.
@@ -5242,23 +5427,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if _IN_PRIVATE_REST.get():
             raise RuntimeError("nested Kraken private REST call would deadlock the nonce lock")
-        skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
-        if skips and self._private_rest_contended():
-            raise PrivateRestBusyError("Kraken private REST lock is busy")
-        wait_started = monotonic()
         holder = self._private_rest_holder
-        self._private_rest_waiters += 1
-        try:
-            await self._private_rest_lock.acquire()
-        finally:
-            self._private_rest_waiters -= 1
-        wait_seconds = monotonic() - wait_started
-        self._private_rest_holder = operation
+        wait_seconds = await self._enter_private_rest(turn)
+        self._private_rest_holder = turn.operation
         try:
             if wait_seconds >= _PRIVATE_REST_LOCK_WAIT_WARN_S:
                 logger.warning(
                     f"Kraken private REST nonce lock waited {wait_seconds:.3f}s "
-                    f"for {operation}; holder at wait start: {holder or 'unknown'}"
+                    f"for {turn.operation}; holder at wait start: {holder or 'unknown'}"
                 )
             token = _IN_PRIVATE_REST.set(True)
             try:
@@ -5275,6 +5451,8 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _release_private_rest_lock[ResultT](self, invocation: asyncio.Future[ResultT]) -> None:
         """Clear the holder and release after dispatch, consuming orphan outcomes.
 
+        A refusal because of too many requests also fills the call counter.
+
         Args:
             invocation: Completed private invocation holding the lock.
 
@@ -5282,7 +5460,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             None.
         """
         with contextlib.suppress(asyncio.CancelledError):
-            invocation.exception()
+            if is_call_limit_refusal(invocation.exception()):
+                self._call_counter.fill()
         self._private_rest_holder = None
         self._private_rest_lock.release()
 
@@ -5444,7 +5623,11 @@ class KrakenExchangeClient(ExchangeClientBase):
                 return await func(*args, **kwargs)
             return await self._run_private_rest(
                 lambda: func(*args, **kwargs),
-                operation=egress_operation or cast(str, getattr(func, "__name__", "unknown")),
+                turn=self._private_turn(
+                    egress_operation or cast(str, getattr(func, "__name__", "unknown")),
+                    egress_kind,
+                    egress_target,
+                ),
             )
         if egress_kind is not None:
             if egress_operation is None or egress_target is None:
@@ -5457,7 +5640,9 @@ class KrakenExchangeClient(ExchangeClientBase):
             )
         return await self._run_private_rest(
             lambda: self._dispatch_blocking(func, *args, **kwargs),
-            operation=egress_operation or cast(str, getattr(func, "__name__", "unknown")),
+            turn=self._private_turn(
+                egress_operation or cast(str, getattr(func, "__name__", "unknown"))
+            ),
         )
 
     @staticmethod

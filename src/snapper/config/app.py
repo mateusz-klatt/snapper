@@ -655,6 +655,21 @@ class AppSettings:
         return self._get_db_setting("kraken_equities_realtime_wallet_public_id", "")
 
     @property
+    def kraken_spot_api_levels(self) -> dict[str, str]:
+        """Return the confirmed Kraken API level of each Spot account.
+
+        Kraken allows an account more private requests at a higher level. A
+        wallet without an entry counts as the lowest level, ``starter``.
+
+        Returns:
+            ``intermediate`` or ``pro`` by wallet public ID.
+        """
+        levels: object = self._get_db_setting("kraken_spot_api_levels", None)
+        if not isinstance(levels, dict):
+            return {}
+        return {str(wallet): str(level) for wallet, level in levels.items()}
+
+    @property
     def instruments(self) -> dict[str, list[str]]:
         """Return configured trading instruments per exchange.
 

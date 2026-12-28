@@ -219,6 +219,27 @@ class TestAppSettingsKrakenEquitiesRealtimeWs:
         assert settings.kraken_equities_realtime_wallet_public_id == "wallet-1"
 
 
+@pytest.mark.parametrize(
+    ("stored", "levels"),
+    [
+        ({}, {}),
+        ({"kraken_spot_api_levels": "pro"}, {}),
+        ({"kraken_spot_api_levels": {"wallet-1": "pro"}}, {"wallet-1": "pro"}),
+        ({"kraken_spot_api_levels": {"wallet-1": ["pro"]}}, {"wallet-1": "['pro']"}),
+    ],
+)
+def test_kraken_spot_api_levels(stored: dict[str, object], levels: dict[str, str]) -> None:
+    """Read the confirmed Kraken levels, and none from a setting of another shape.
+
+    Given: No setting, a text, a level by wallet or a wrong level.
+    When: The settings are read.
+    Then: Only an object gives levels, always as text by wallet.
+    """
+    bootstrap = BootstrapSettingsLoader(DB_URL="sqlite:///:memory:")
+    settings = AppSettings(bootstrap, settings_service=MockSettingsService(stored))
+    assert settings.kraken_spot_api_levels == levels
+
+
 class TestAppSettingsAuthProperties:
     """Tests for AppSettings authentication property accessors."""
 

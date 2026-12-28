@@ -149,7 +149,7 @@ async def test_new_order_beside_a_foreign_order_needs_an_untouched_holding(
     """
     case = two_assets
     case.venue.open["HAND"] = _by_hand(case, pair)
-    await case.refresh_after(1)
+    await case.refresh_after(11)
     buy = await case.other_buy(0.1, "SOL")
 
     refused = [_sale(case, "ETH"), buy]
@@ -172,12 +172,12 @@ async def test_stop_lets_the_exit_of_an_untouched_holding_through(two_assets: Wa
     case = two_assets
     await _store_cash_position(case, 0.3)
     case.venue.open["HAND"] = _by_hand(case, "ETH-EUR")
-    await case.refresh_after(1)
+    await case.refresh_after(11)
     await _stop(case.rival)
     await case.command(_sale(case, "BTC", 0.1))
 
     case.venue.open["HAND"] = _by_hand(case, "BTC-USD")
-    await case.refresh_after(1)
+    await case.refresh_after(11)
     with pytest.raises(CapsViolationError, match=LIVE_HALT_REDUCTION_UNPROVEN):
         await case.command(_sale(case, "BTC", 0.1))
 
