@@ -5,6 +5,7 @@ mappings to the database.
 """
 
 import asyncio
+import contextlib
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import Callable
@@ -106,17 +107,16 @@ async def _finish_catalog_work[T](work: asyncio.Future[T]) -> T:
     Only the state of the operation ends the wait. An operation can also raise
     ``CancelledError`` itself, so the error alone doesn't say who was cancelled.
     """
-    cancellation: asyncio.CancelledError | None = None
-    while not work.done():
-        try:
-            await asyncio.wait({work})
-        except asyncio.CancelledError as exc:
-            cancellation = cancellation or exc
-    if cancellation is None:
-        return work.result()
-    if not work.cancelled() and (error := work.exception()) is not None:
-        logger.warning("Catalog update failed during cancellation: {}", type(error).__name__)
-    raise cancellation
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled() and (error := work.exception()) is not None:
+            logger.warning("Catalog update failed during cancellation: {}", type(error).__name__)
+        raise
+    return work.result()
 
 
 def _works_in_any_thread(engine: SyncEngine) -> bool:

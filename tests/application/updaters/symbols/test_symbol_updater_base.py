@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 import zmq
 import zmq.asyncio
+from loguru import logger
 from sqlalchemy import create_engine
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -1001,6 +1002,28 @@ async def test_catalog_work_reports_the_callers_cancellation_when_both_are_cance
     work.cancel("operation cancelled")
     with pytest.raises(asyncio.CancelledError, match="caller stopped"):
         await waiting
+
+
+async def test_catalog_work_logs_an_error_that_the_cancellation_hides() -> None:
+    """Leave a trace of a failed operation whose caller has been stopped.
+
+    Given: A caller that waits for a catalog operation,
+    When: The caller is cancelled and the operation fails after that,
+    Then: The join raises the cancellation and logs the kind of the error.
+    """
+    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    waiting = asyncio.create_task(_finish_catalog_work(work))
+    await asyncio.sleep(0)
+    await _deliver_task_cancellation(waiting, "caller stopped")
+    work.set_exception(RuntimeError("catalog commit failed"))
+    logged: list[str] = []
+    sink = logger.add(logged.append, format="{level}: {message}")
+    try:
+        with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+            await waiting
+    finally:
+        logger.remove(sink)
+    assert logged == ["WARNING: Catalog update failed during cancellation: RuntimeError\n"]
 
 
 @pytest.mark.parametrize("outcome", ["committed", "skipped", "failed"])
