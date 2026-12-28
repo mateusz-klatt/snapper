@@ -2640,7 +2640,9 @@ configured database.
     reconciliation cycle (60 seconds). It cancels an open order that no working
     Snapper command explains. **This includes orders placed by hand at the
     venue.** A cancel sent more than 90 seconds ago whose order is still open
-    counts as failed and is retried.
+    counts as failed and is retried. Walutomat cancels confirmed orders as
+    pages arrive. A failed page leaves inventory incomplete and provides no
+    evidence about missing orders.
 5. Every owner of an active live wallet and every user with `reset:live_halt`
     gets a safety-critical `live_halt_latched` alert on the next notification scan.
     The first alert reports that cancels are pending and position details are

@@ -11,7 +11,9 @@ guard records the failure and the sweep retries it.
 """
 
 import asyncio
+from collections.abc import AsyncGenerator
 from collections.abc import Sequence
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -65,6 +67,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import kraken_futures_ws_to_native
 from snapper.messaging.infrastructure.publisher import SequenceTracker
@@ -267,13 +270,23 @@ class LiveHaltVenueGuard:
         async with self.repository.session() as session:
             state = await read_live_halt(session)
         if state.latched and state.latched_at is not None and state.episode_id is not None:
-            open_orders = await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
-            for order in open_orders:
-                await self._enforce_order(order, state, state.episode_id)
-            await self._reconcile_unresolved_cancels(
-                state.episode_id, {order.id for order in open_orders}
-            )
+            open_order_ids: set[str] = set()
+            async with aclosing(self._open_orders()) as orders:
+                async for order in orders:
+                    await self._enforce_order(order, state, state.episode_id)
+                    open_order_ids.add(order.id)
+            await self._reconcile_unresolved_cancels(state.episode_id, open_order_ids)
             await self._record_inventory(state.episode_id)
+
+    async def _open_orders(self) -> AsyncGenerator[ExchangeOrderSnapshot]:
+        """Yield orders from the venue, with a paginated scan for Walutomat."""
+        if isinstance(self.client, WalutomatExchangeClient):
+            async with aclosing(self.client.iter_open_orders()) as orders:
+                async for order in orders:
+                    yield order
+        else:
+            for order in await self.client.get_orders(status=ExchangeOrderStatusEnum.OPEN):
+                yield order
 
     async def _reconcile_unresolved_cancels(
         self, episode_id: str, open_order_ids: set[str]
@@ -439,6 +452,10 @@ class LiveHaltVenueGuard:
     async def _record_inventory(self, episode_id: str) -> None:
         """Mark the first completed inventory only after processing all its orders."""
         async with self.repository.session() as session:
+            await reserve_live_halt_write(session)
+            current = await read_live_halt(session)
+            if not current.latched or current.episode_id != episode_id:
+                return
             seen = await session.scalar(
                 select(Control.id)
                 .where(
