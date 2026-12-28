@@ -254,26 +254,28 @@ async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, ena
         assert pages[0].payload["reason"] == "exposure_unreadable"
 
 
-async def test_a_task_with_an_unusual_run_record_is_no_silent_strategy(case: _Case) -> None:
+@pytest.mark.parametrize("role", ["task", "strategy"])
+async def test_only_a_strategy_has_to_record_what_it_was_started_with(
+    case: _Case, role: str
+) -> None:
     """A task isn't reported as a strategy that can't be read.
 
-    Given: An enabled task whose killed run still counts as running. Its
-        command line tool recorded the parameters without the usual wrapper.
-    When: The notifier scans for ten minutes.
-    Then: Nobody is paged and no warning is logged.
+    Given: A task whose killed run still counts as running, recorded without
+        the usual wrapper around its parameters. The process was a task when
+        that run started, or still a strategy.
+    When: The notifier scans.
+    Then: Only the run of the strategy is logged as unreadable.
     """
     await case.strategy.store_process("btc", role="task", parameters={"days_back": 30})
-    await case.strategy.launch_record({"symbols": [], "days_back": 30})
+    await case.strategy.launch_record({"symbols": [], "days_back": 30}, role=role)
     lines: list[str] = []
     handler = logger.add(lambda line: lines.append(str(line)), level="WARNING", format="{message}")
     try:
-        notifier = case.notifier()
-        await case.scan(notifier, 0)
-        assert await case.scan(notifier, 9) == []
-        assert await case.scan(notifier, 10) == []
+        assert await case.scan(case.notifier(), 0) == []
     finally:
         logger.remove(handler)
-    assert lines == []
+    warnings = [line.split(":")[1].strip() for line in lines]
+    assert warnings == ([] if role == "task" else ["can't check 'btc'"])
 
 
 async def test_owners_only_see_their_own_wallet(case: _Case) -> None:

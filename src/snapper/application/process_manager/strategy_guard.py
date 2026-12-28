@@ -41,6 +41,7 @@ from snapper.application.process_manager.strategy_scope import StrategyScopeErro
 from snapper.core.json_types import JsonObject
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import ProcessRoleEnum
 from snapper.core.types import ProcessRunStatusEnum
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.models import AiReview
@@ -258,7 +259,8 @@ async def read_live_configs(
     """Collect the live configs in force: the stored one and that of each running launch.
 
     Only a strategy has to say what it was started with. A task may record its
-    run in any shape, and it holds nothing.
+    run in any shape, and it holds nothing. A run counts as one of a strategy if
+    the stored config is a strategy now, or was one when the run started.
 
     Args:
         repository: Repository holding the process runs.
@@ -273,8 +275,8 @@ async def read_live_configs(
             was started with, or trades live without naming its wallet.
     """
     async with repository.session() as session:
-        launches = await session.scalars(
-            select(ProcessRun.parameters).where(
+        launches = await session.execute(
+            select(ProcessRun.role, ProcessRun.parameters).where(
                 ProcessRun.process_name == name,
                 ProcessRun.status == ProcessRunStatusEnum.RUNNING.value,
                 where_current_revision(ProcessRun.known_to),
@@ -282,10 +284,10 @@ async def read_live_configs(
         )
     is_strategy = classify_process_config(name, config).treat_as_strategy
     configs = [config]
-    for launch in launches:
+    for role, launch in launches:
         parameters = (launch or {}).get("parameters")
         if not isinstance(parameters, dict):
-            if is_strategy:
+            if is_strategy or role == ProcessRoleEnum.STRATEGY.value:
                 raise StrategyScopeError("a running launch has no recorded parameters")
             continue
         launched: JsonObject = {**config, "parameters": parameters}

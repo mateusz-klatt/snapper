@@ -103,7 +103,11 @@ class GuardCase:
         await self.launch_record({"mode": "process", "parameters": parameters}, status)
 
     async def launch_record(
-        self, parameters: JsonObject | None, status: str = "running", name: str = "btc"
+        self,
+        parameters: JsonObject | None,
+        status: str = "running",
+        name: str = "btc",
+        role: str = "strategy",
     ) -> None:
         """Record a launch with exactly these run parameters."""
         async with self.repo.session() as session:
@@ -111,7 +115,7 @@ class GuardCase:
                 ProcessRun(
                     public_id=str(uuid7()),
                     process_name=name,
-                    role="strategy",
+                    role=role,
                     lifecycle="long_running",
                     status=status,
                     parameters=parameters,
