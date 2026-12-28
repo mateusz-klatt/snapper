@@ -1528,8 +1528,51 @@ def _position_evidence_fields(position: OpenPositionSnapshot) -> dict[str, float
     return fields
 
 
+def _use_exact_fill_delta(
+    execution: ExecutionUpdate, previous: float, exchange: OrderExchange, oneshot: bool | None
+) -> bool:
+    """Preserve cash-journal arithmetic and prove an ordinary Kraken fill before opting in.
+
+    The Spot stream supplies the last quantity as decimal text but its cumulative
+    is normally a float. Compare the reported quantity with the full movement
+    from this specific watermark before converting the difference back to a
+    float. Even a one-quantum gap belongs to more than this fill.
+
+    Args:
+        execution: Venue frame carrying the incremental quantity.
+        previous: Published or durable cumulative, according to the caller.
+        exchange: Venue of the tracked order.
+        oneshot: Whether a cash journal owns this order, or None while unknown.
+
+    Returns:
+        Whether decimal subtraction applies to this watermark.
+    """
+    if oneshot is not False:
+        return True
+    quantity_text = getattr(execution, "last_qty_decimal", None)
+    if (
+        exchange != ExchangeEnum.KRAKEN
+        or not isinstance(quantity_text, str)
+        or not is_positive_finite(execution.last_qty)
+        or not is_positive_finite(execution.cum_qty)
+    ):
+        return False
+    cumulative_text = getattr(execution, "cum_qty_decimal", None)
+    try:
+        quantity = Decimal(quantity_text)
+        cumulative = Decimal(str(execution.cum_qty))
+        return (
+            quantity.is_finite()
+            and float(quantity) == execution.last_qty
+            and (cumulative_text is None or Decimal(cumulative_text) == cumulative)
+            and cumulative - Decimal(str(previous)) == quantity
+        )
+    except InvalidOperation:
+        return False
+
+
 def _fill_delta(cumulative: float, previous: float, exact: bool) -> float:
-    """Subtract the journaled cash quantities before converting to storage floats."""
+    """Subtract exact quantities before converting to storage floats when warranted."""
     if exact:
         return float(Decimal(str(cumulative)) - Decimal(str(previous)))
     return cumulative - previous
@@ -12979,7 +13022,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             prev_cum: Previously seen cumulative quantity for this order.
             tracked: True when the order has a pending entry whose
                 committed cumulative advances on successful publish.
-            exact: Use decimal deltas when the order may belong to a one-shot journal.
+            exact: Use decimal deltas for a possible one-shot journal or a proven Spot fill.
 
         Returns:
             Tuple of (cum_qty, delta_size, delta_price, avg_price).
@@ -13203,7 +13246,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             execution,
             prev_cum,
             tracked=pending is not None,
-            exact=pending is not None and pending.oneshot is not False,
+            exact=pending is not None
+            and _use_exact_fill_delta(execution, prev_cum, exchange_name, pending.oneshot),
         )
         expected_qty = abs(float(original_order.quantity))
         status = (
@@ -14068,7 +14112,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 _fill_delta(
                     fill.size,
                     durable_holder.last_recorded_cum_qty,
-                    durable_holder.oneshot is not False,
+                    _use_exact_fill_delta(
+                        execution,
+                        durable_holder.last_recorded_cum_qty,
+                        fill.exchange,
+                        durable_holder.oneshot,
+                    ),
                 ),
             )
         elif execution.last_qty is not None:
