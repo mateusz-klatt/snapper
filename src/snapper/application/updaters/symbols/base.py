@@ -33,9 +33,10 @@ from sqlalchemy.util import asbool
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
-from snapper.application.updaters.symbols.stored_catalog import keep_unchanged_spec
+from snapper.application.updaters.symbols.stored_catalog import SpecRevision
+from snapper.application.updaters.symbols.stored_catalog import revise_spec_at_the_end
+from snapper.application.updaters.symbols.stored_catalog import revise_waiting_specs
 from snapper.application.updaters.symbols.stored_catalog import upsert_unless_stored
-from snapper.application.updaters.symbols.stored_catalog import write_observations
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -717,6 +718,9 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Merge spec fields into InstrumentSpec (sync).
 
+        An update that has read the stored rows of its venue does this at its end, for all
+        instruments together. Without them it happens at once.
+
         Reads the existing spec and treats venue metadata as one atomic block.
         Omitting ``metadata`` carries the entire existing block forward without
         refreshing its observation time. Supplying it replaces every metadata
@@ -800,14 +804,13 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 max_funding_rate=resolved_max_funding_rate,
             )
 
-        if keep_unchanged_spec(session, instrument_public_id, _build_from_locked):
-            return
-        DatabaseRepository.revise_instrument_spec_from_locked_sync(
-            session=session,
-            instrument_public_id=instrument_public_id,
-            provenance=(session_id, sequence_id, now),
-            resolve_spec=_build_from_locked,
-            active_only=True,
+        revise_spec_at_the_end(
+            session,
+            SpecRevision(
+                instrument_public_id=instrument_public_id,
+                provenance=(session_id, sequence_id, now),
+                resolve_spec=_build_from_locked,
+            ),
         )
 
     @staticmethod
@@ -1172,8 +1175,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return True
 
     def _finalize_locked_update(self, session: Any, now: datetime) -> None:
-        """Write what the run has noted, and for managed runs the last-update timestamp."""
-        write_observations(session, self._tracker)
+        """Write the waiting specifications, and for managed runs the last-update timestamp."""
+        revise_waiting_specs(session)
         if self._in_managed_run:
             self._set_last_update_timestamp_sync(session, now)
             self._last_update_committed_timestamp = True

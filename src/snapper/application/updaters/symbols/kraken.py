@@ -1940,10 +1940,10 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         try:
             with self.repository.get_session() as session:
                 processed_symbol_public_ids: set[str] = set()
-                now = datetime.now(UTC)
-                if not self._enter_locked_update(session, now):
+                if not self._enter_locked_update(session, datetime.now(UTC)):
                     return
-                load_stored_catalog(session, ExchangeEnum.KRAKEN)
+                now = datetime.now(UTC)
+                load_stored_catalog(session, ExchangeEnum.KRAKEN, now)
                 resolved_records = [
                     self._preserve_tokenized_alias_owner(session, raw_symbol_data, now)
                     for raw_symbol_data in records

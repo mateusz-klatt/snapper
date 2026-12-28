@@ -11,30 +11,41 @@ without a query and without a lock. Everything else goes through the locked look
 which decides on what it finds there. So a stored row can spare work, but it never
 leads to a write.
 
+Specifications are different. An unchanged one still gets a new observation. That
+belongs to one version, and other writers replace versions without the catalog lock.
+So all specifications wait for the end of the update. One statement then locks them,
+and each is compared with the version that is open at that time.
+
 The rows belong to the updater's session. A version that this run closes is closed
 here as well, because both are the same object.
 """
 
 from collections.abc import Callable
 from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import datetime
 from itertools import batched
+from itertools import zip_longest
 from typing import Any
 from typing import Final
 from typing import cast
 
+from loguru import logger
 from sqlalchemy import ColumnElement
-from sqlalchemy import Select
 from sqlalchemy import and_
+from sqlalchemy import func
 from sqlalchemy import insert
+from sqlalchemy import literal
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.orm import Session as SyncSession
 
 from snapper.core.types import ExchangeEnum
+from snapper.data.instrument_spec_observation_spans import SpecObservationSpanTarget
 from snapper.data.instrument_spec_observation_spans import SpecVersionKey
 from snapper.data.instrument_spec_observation_spans import decide_observation_span_write
 from snapper.data.instrument_spec_observation_spans import span_row_from_orm
@@ -49,56 +60,81 @@ from snapper.data.models import SymbolAlias
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import TemporalMixin
 from snapper.data.models import is_open_ended_version
+from snapper.data.repository import DatabaseRepository
 from snapper.data.repository import InstrumentSpecInput
 from snapper.data.repository import Scd2UpsertOutcome
 from snapper.data.repository import Scd2UpsertSpec
 from snapper.data.repository import _instrument_spec_values_equal
+from snapper.data.repository import _spec_span_target
 from snapper.data.repository import upsert_scd2_sync
 from snapper.data.repository import where_open_version
 from snapper.data.repository_types import InstrumentSpecObservationSpanRow
-from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _SESSION_KEY: Final = "stored_symbol_catalog"
-_SPANS_PER_UPDATE: Final = 1_000
+_SPECS_PER_STATEMENT: Final = 1_000
 
 _NATURAL_KEYS: Final[Mapping[type[TemporalMixin], tuple[str, ...]]] = {
     Symbol: ("native_symbol",),
     SymbolAlias: ("symbol_public_id", "exchange", "channel"),
     SymbolExchangeCapability: ("symbol_public_id", "exchange"),
     Instrument: ("symbol_public_id", "exchange"),
-    InstrumentSpec: ("instrument_public_id",),
     InstrumentOrderCapability: ("instrument_public_id", "exchange"),
 }
 """Columns that name the one open row of an entity, in the order of its lookup key."""
 
 
 @dataclass(frozen=True)
+class SpecRevision:
+    """What the venue says about one instrument, to be compared with what is stored.
+
+    Attributes:
+        instrument_public_id: Instrument of the specification.
+        provenance: Session, sequence number and business time of the write.
+        resolve_spec: Builds the wanted specification from the stored one.
+    """
+
+    instrument_public_id: str
+    provenance: tuple[str, int, datetime]
+    resolve_spec: Callable[[InstrumentSpec | None], InstrumentSpecInput]
+
+    def write(self, session: SyncSession) -> None:
+        """Compare and write this specification on its own, under its lock."""
+        DatabaseRepository.revise_instrument_spec_from_locked_sync(
+            session,
+            self.instrument_public_id,
+            self.provenance,
+            self.resolve_spec,
+            active_only=True,
+        )
+
+
+@dataclass(frozen=True)
 class _StoredCatalog:
-    """Open rows of one venue, and what this run has seen unchanged.
+    """Open rows of one venue, and the specifications that wait for the end.
 
     Attributes:
         rows: Open rows by model and natural key.
         aliases: Open aliases by channel and venue string.
         rollover_rates: Open spot margin rollover rates by instrument.
-        spans: Latest observation span of each open specification.
-        extended: Ids of the spans to extend, by the time of the observation.
-        reopened: Specifications that need a new span, with the time of the observation.
+        revisions: What the venue has said about each instrument, in its order.
     """
 
-    rows: dict[tuple[type[object], tuple[str, ...]], TemporalMixin]
-    aliases: dict[tuple[str, str], SymbolAlias]
-    rollover_rates: dict[str, list[FundingRate]]
-    spans: dict[SpecVersionKey, InstrumentSpecObservationSpanRow]
-    extended: dict[datetime, set[int]] = field(default_factory=dict)
-    reopened: list[tuple[InstrumentSpec, datetime]] = field(default_factory=list)
+    rows: dict[tuple[type[object], tuple[str, ...]], TemporalMixin] = field(default_factory=dict)
+    aliases: dict[tuple[str, str], SymbolAlias] = field(default_factory=dict)
+    rollover_rates: dict[str, list[FundingRate]] = field(default_factory=dict)
+    revisions: dict[str, list[SpecRevision]] = field(default_factory=dict)
 
 
-def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum) -> None:
+def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum, now: datetime) -> None:
     """Read the open rows of one venue. Call it once, right after the catalog lock.
+
+    Nothing is read if a row of the venue starts or ends after the time of the update.
+    The open row is then not what the locked lookup finds, and that one has to decide.
 
     Args:
         session: The updater transaction's session.
         exchange: Venue whose catalog is updated.
+        now: Business time of the update.
     """
     listed = select(SymbolExchangeCapability.symbol_public_id).where(
         SymbolExchangeCapability.exchange == exchange,
@@ -115,7 +151,12 @@ def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum) -> None:
         InstrumentSpec: InstrumentSpec.instrument_public_id.in_(traded),
         InstrumentOrderCapability: InstrumentOrderCapability.exchange == exchange,
     }
-    catalog = _StoredCatalog({}, {}, {}, _latest_spans(session, traded))
+    if _reaches_beyond(session, of_venue, now):
+        logger.warning(
+            "Stored rows of {} start or end after this update, looking up every row", exchange
+        )
+        return
+    catalog = _StoredCatalog()
     for model, columns in _NATURAL_KEYS.items():
         stored = select(model).where(where_open_version(model), of_venue[model])
         for row in session.execute(stored).scalars().all():
@@ -124,6 +165,7 @@ def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum) -> None:
                 catalog.aliases[row.channel, row.exchange_symbol] = row
     rates = select(FundingRate).where(
         where_open_version(FundingRate),
+        FundingRate.instrument_public_id.in_(traded),
         FundingRate.exchange == exchange,
         FundingRate.rate_type == "spot_margin_rollover",
     )
@@ -132,33 +174,24 @@ def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum) -> None:
     session.info[_SESSION_KEY] = catalog
 
 
-def _latest_spans(
-    session: SyncSession, instruments: Select[str]
-) -> dict[SpecVersionKey, InstrumentSpecObservationSpanRow]:
-    """Read the latest observation span of each open specification."""
-    latest_last = (
-        select(InstrumentSpecObservationSpan)
-        .join(
-            InstrumentSpec,
-            and_(
-                InstrumentSpecObservationSpan.instrument_public_id
-                == InstrumentSpec.instrument_public_id,
-                InstrumentSpecObservationSpan.spec_public_id == InstrumentSpec.public_id,
-                InstrumentSpecObservationSpan.spec_timestamp == InstrumentSpec.timestamp,
-            ),
-        )
+def _reaches_beyond(
+    session: SyncSession, of_venue: Mapping[type[TemporalMixin], ColumnElement[bool]], now: datetime
+) -> bool:
+    """Tell whether a stored row starts or ends after this time.
+
+    The margin rates aren't asked, because their table is large and has no index for this.
+    They change together with the specification of their instrument, which is asked.
+    """
+    later = [
+        select(model.timestamp)
         .where(
-            where_open_version(InstrumentSpec),
-            InstrumentSpec.instrument_public_id.in_(instruments),
+            of_this_venue,
+            or_(model.timestamp > now, and_(model.known_to > now, ~where_open_version(model))),
         )
-        .order_by(InstrumentSpecObservationSpan.last_observed_at, InstrumentSpecObservationSpan.id)
-    )
-    return {
-        (span.instrument_public_id, span.spec_public_id, span.spec_timestamp): span_row_from_orm(
-            span
-        )
-        for span in session.execute(latest_last).scalars().all()
-    }
+        .exists()
+        for model, of_this_venue in of_venue.items()
+    ]
+    return session.execute(select(literal(True)).where(or_(*later))).first() is not None
 
 
 def _catalog_of(session: Any) -> _StoredCatalog | None:
@@ -166,15 +199,6 @@ def _catalog_of(session: Any) -> _StoredCatalog | None:
     info = getattr(session, "info", None)
     catalog = info.get(_SESSION_KEY) if isinstance(info, dict) else None
     return cast(_StoredCatalog | None, catalog)
-
-
-def _open_row[RowT: Base](session: Any, model: type[RowT], key: tuple[str, ...]) -> RowT | None:
-    """Return a stored row that no write of this run has closed."""
-    catalog = _catalog_of(session)
-    row = catalog.rows.get((model, key)) if catalog is not None else None
-    if row is None or not is_open_ended_version(row.known_to):
-        return None
-    return cast(RowT, row)
 
 
 def upsert_unless_stored[RowT: Base](
@@ -190,91 +214,173 @@ def upsert_unless_stored[RowT: Base](
     Returns:
         ``unchanged`` with the stored row, or the outcome of the locked upsert.
     """
-    stored = _open_row(session, spec.model, key)
-    if stored is not None and spec.decide(stored) is None:
-        return Scd2UpsertOutcome(outcome="unchanged", row=stored)
+    catalog = _catalog_of(session)
+    row = catalog.rows.get((spec.model, key)) if catalog is not None else None
+    if row is not None and is_open_ended_version(row.known_to):
+        stored = cast(RowT, row)
+        if spec.decide(stored) is None:
+            return Scd2UpsertOutcome(outcome="unchanged", row=stored)
     return upsert_scd2_sync(session, spec)
 
 
-def keep_unchanged_spec(
-    session: Any,
-    instrument_public_id: str,
-    resolve_spec: Callable[[InstrumentSpec | None], InstrumentSpecInput],
-) -> bool:
-    """Leave a specification alone that already says what the venue says.
+def revise_spec_at_the_end(session: Any, revision: SpecRevision) -> None:
+    """Let a specification wait for :func:`revise_waiting_specs`.
 
-    Its observation is noted and written by :func:`write_observations`.
+    It is written at once if nothing was read for this session.
 
     Args:
         session: The updater transaction's session.
-        instrument_public_id: Instrument of the specification.
-        resolve_spec: Builds the wanted specification from the stored one.
-
-    Returns:
-        False when the locked revision has to decide, because nothing is stored or a
-        value differs.
+        revision: What the venue says about one instrument.
     """
     catalog = _catalog_of(session)
-    stored = _open_row(session, InstrumentSpec, (instrument_public_id,))
-    if catalog is None or stored is None:
-        return False
-    wanted = resolve_spec(stored)
-    if not _instrument_spec_values_equal(stored, asdict(wanted)):
-        return False
-    if wanted.spec_observed_at is None:
-        return True
-    span = catalog.spans.get((instrument_public_id, stored.public_id, stored.timestamp))
-    write = decide_observation_span_write(span, wanted.spec_observed_at)
-    if write == "insert":
-        catalog.reopened.append((stored, wanted.spec_observed_at))
-    elif span is not None and write == "extend":
-        catalog.extended.setdefault(wanted.spec_observed_at, set()).add(span["id"])
-    return True
+    if catalog is None:
+        revision.write(session)
+    else:
+        catalog.revisions.setdefault(revision.instrument_public_id, []).append(revision)
 
 
-def write_observations(session: Any, tracker: SequenceTracker) -> None:
-    """Store when the unchanged specifications were seen, in as few statements as possible.
+def revise_waiting_specs(session: Any) -> None:
+    """Compare and write all specifications of this update, in few statements.
 
-    One statement extends many spans, so they share its sequence number. A span that
-    somebody else has extended further in the meantime keeps its later time.
+    A venue may list an instrument more than once. Each time gets a turn of its own, so
+    that it finds what the one before has written.
 
     Args:
         session: The updater transaction's session.
-        tracker: The updater's provenance counters.
     """
     catalog = _catalog_of(session)
     if catalog is None:
         return
-    if catalog.reopened:
-        new_spans = [
-            {
-                "instrument_public_id": spec.instrument_public_id,
-                "spec_public_id": spec.public_id,
-                "spec_timestamp": spec.timestamp,
-                "spec_version": spec.spec_version,
-                "first_observed_at": observed_at,
-                "last_observed_at": observed_at,
-                "session_id": tracker.session_id,
-                "sequence_id": tracker.next_sequence("specs"),
-            }
-            for spec, observed_at in catalog.reopened
-        ]
-        session.execute(insert(InstrumentSpecObservationSpan), new_spans)
-    for observed_at, spans in catalog.extended.items():
-        for batch in batched(sorted(spans), _SPANS_PER_UPDATE, strict=False):
-            session.execute(
-                update(InstrumentSpecObservationSpan)
-                .where(
-                    InstrumentSpecObservationSpan.id.in_(batch),
-                    InstrumentSpecObservationSpan.last_observed_at < observed_at,
-                )
-                .values(
-                    last_observed_at=observed_at,
-                    session_id=tracker.session_id,
-                    sequence_id=tracker.next_sequence("specs"),
-                )
-                .execution_options(synchronize_session=False)
+    for turn in zip_longest(*catalog.revisions.values()):
+        revisions = [revision for revision in turn if revision is not None]
+        for batch in batched(revisions, _SPECS_PER_STATEMENT, strict=False):
+            _revise_specs(session, batch)
+
+
+def _revise_specs(session: SyncSession, revisions: Sequence[SpecRevision]) -> None:
+    """Lock the open specifications of different instruments, and write what differs.
+
+    A version that somebody replaces while this waits for its lock is missing in the
+    answer, and so is one that never existed. Those are then looked up on their own, like
+    everything that differs.
+    """
+    open_specs = (
+        select(InstrumentSpec)
+        .where(
+            where_open_version(InstrumentSpec),
+            InstrumentSpec.instrument_public_id.in_(
+                [revision.instrument_public_id for revision in revisions]
+            ),
+        )
+        .order_by(InstrumentSpec.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    found = session.execute(open_specs).scalars().all()
+    stored = {spec.instrument_public_id: spec for spec in found}
+    seen: list[SpecObservationSpanTarget] = []
+    for revision in revisions:
+        spec = stored.get(revision.instrument_public_id)
+        if spec is None or not _instrument_spec_values_equal(
+            spec, asdict(wanted := revision.resolve_spec(spec))
+        ):
+            revision.write(session)
+        elif wanted.spec_observed_at is not None:
+            session_id, sequence_id, _ = revision.provenance
+            seen.append(_spec_span_target(spec, wanted.spec_observed_at, session_id, sequence_id))
+    if seen:
+        _record_observations(session, seen)
+
+
+def _record_observations(session: SyncSession, seen: Sequence[SpecObservationSpanTarget]) -> None:
+    """Store when these open and locked specifications were seen.
+
+    One statement extends all spans that end at the same time, so they share the sequence
+    number of the last one.
+    """
+    latest = _latest_spans(session, [target.instrument_public_id for target in seen])
+    opened: list[SpecObservationSpanTarget] = []
+    extended: dict[datetime, dict[int, SpecObservationSpanTarget]] = {}
+    for target in seen:
+        span = latest.get(
+            (target.instrument_public_id, target.spec_public_id, target.spec_timestamp)
+        )
+        write = decide_observation_span_write(span, target.observed_at)
+        if write == "insert":
+            opened.append(target)
+        elif span is not None and write == "extend":
+            extended.setdefault(target.observed_at, {})[span["id"]] = target
+    if opened:
+        session.execute(
+            insert(InstrumentSpecObservationSpan),
+            [
+                {
+                    "instrument_public_id": target.instrument_public_id,
+                    "spec_public_id": target.spec_public_id,
+                    "spec_timestamp": target.spec_timestamp,
+                    "spec_version": target.spec_version,
+                    "first_observed_at": target.observed_at,
+                    "last_observed_at": target.observed_at,
+                    "session_id": target.session_id,
+                    "sequence_id": target.sequence_id,
+                }
+                for target in opened
+            ],
+        )
+    for observed_at, targets in extended.items():
+        last = max(targets.values(), key=lambda target: target.sequence_id)
+        session.execute(
+            update(InstrumentSpecObservationSpan)
+            .where(InstrumentSpecObservationSpan.id.in_(targets))
+            .values(
+                last_observed_at=observed_at,
+                session_id=last.session_id,
+                sequence_id=last.sequence_id,
             )
+            .execution_options(synchronize_session=False)
+        )
+
+
+def _latest_spans(
+    session: SyncSession, instruments: Sequence[str]
+) -> dict[SpecVersionKey, InstrumentSpecObservationSpanRow]:
+    """Read the latest observation span of each of these instruments' open specification."""
+    age = func.row_number().over(
+        partition_by=InstrumentSpec.id,
+        order_by=(
+            InstrumentSpecObservationSpan.last_observed_at.desc(),
+            InstrumentSpecObservationSpan.id.desc(),
+        ),
+    )
+    by_age = (
+        select(InstrumentSpecObservationSpan.id, age.label("age"))
+        .join(
+            InstrumentSpec,
+            and_(
+                InstrumentSpecObservationSpan.instrument_public_id
+                == InstrumentSpec.instrument_public_id,
+                InstrumentSpecObservationSpan.spec_public_id == InstrumentSpec.public_id,
+                InstrumentSpecObservationSpan.spec_timestamp == InstrumentSpec.timestamp,
+            ),
+        )
+        .where(
+            where_open_version(InstrumentSpec),
+            InstrumentSpec.instrument_public_id.in_(instruments),
+        )
+        .subquery()
+    )
+    latest = (
+        select(InstrumentSpecObservationSpan)
+        .join(by_age, by_age.c.id == InstrumentSpecObservationSpan.id)
+        .where(by_age.c.age == 1)
+        .with_for_update(of=InstrumentSpecObservationSpan)
+        .execution_options(populate_existing=True)
+    )
+    spans = [span_row_from_orm(span) for span in session.execute(latest).scalars().all()]
+    return {
+        (span["instrument_public_id"], span["spec_public_id"], span["spec_timestamp"]): span
+        for span in spans
+    }
 
 
 def another_symbol_may_hold(
