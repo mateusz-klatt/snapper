@@ -65,6 +65,7 @@ Example:
 """
 
 import asyncio
+import contextlib
 import json as json_mod
 import logging
 import os
@@ -72,6 +73,7 @@ import signal
 import threading
 import time
 from collections.abc import Callable
+from collections.abc import Iterator
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
@@ -636,13 +638,32 @@ def feed(
     asyncio.run(run_feed())
 
 
-def _shutdown_event() -> asyncio.Event:
-    """Return an event that SIGINT and SIGTERM set from now on."""
+@contextlib.contextmanager
+def _shutdown_event() -> Iterator[asyncio.Event]:
+    """Yield an event that SIGINT and SIGTERM set while the context is active.
+
+    Registers handlers on the running event loop when supported, and falls back
+    to :func:`signal.signal` with
+    :meth:`asyncio.AbstractEventLoop.call_soon_threadsafe` when the loop raises
+    ``NotImplementedError`` (native Windows), restoring prior handlers on exit.
+    """
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop_event.set)
-    return stop_event
+
+    def _request_stop(_signum: int, _frame: Any) -> None:
+        loop.call_soon_threadsafe(stop_event.set)
+
+    restored: list[tuple[signal.Signals, Any]] = []
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop_event.set)
+            except NotImplementedError:
+                restored.append((sig, signal.signal(sig, _request_stop)))
+        yield stop_event
+    finally:
+        for sig, previous in restored:
+            signal.signal(sig, previous)
 
 
 async def _await_shutdown_signal() -> None:
@@ -653,7 +674,8 @@ async def _await_shutdown_signal() -> None:
     ``docker stop`` (SIGTERM) unwinds its ``finally`` block and tears
     down its child publisher subprocesses cleanly.
     """
-    await _shutdown_event().wait()
+    with _shutdown_event() as stop_event:
+        await stop_event.wait()
 
 
 async def _await_feed_shutdown_or_failure(launcher: ProcessLauncherService) -> str | None:
@@ -3327,48 +3349,50 @@ def notify() -> None:
     """
 
     async def _run() -> None:
-        stop_requested = _shutdown_event()
-        bootstrap = get_bootstrap_settings()
-        repo = get_repository(bootstrap.db_url)
-        settings_svc = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
-        async with android_runtime_context(repo) as android_runtime:
-            apns_config = load_apns_config(settings_svc) if android_runtime.apns_enabled else None
-            apns_pool = build_apns_client_pool(apns_config) if apns_config is not None else None
-            apns_topic = apns_config.topic if apns_config is not None else ""
+        with _shutdown_event() as stop_requested:
+            bootstrap = get_bootstrap_settings()
+            repo = get_repository(bootstrap.db_url)
+            settings_svc = await get_settings_service(bootstrap.db_url, bootstrap.zmq_broker_xsub)
+            async with android_runtime_context(repo) as android_runtime:
+                apns_config = (
+                    load_apns_config(settings_svc) if android_runtime.apns_enabled else None
+                )
+                apns_pool = build_apns_client_pool(apns_config) if apns_config is not None else None
+                apns_topic = apns_config.topic if apns_config is not None else ""
 
-            zmq_ctx = zmq.asyncio.Context()
-            sub_sock = zmq_ctx.socket(zmq.SUB)
-            apply_hwm(sub_sock, rcvhwm=HWM_ORDER_FLOW)
-            broker_addr = bootstrap.zmq_broker_xpub
-            sub_sock.connect(broker_addr)
-            subscriber = ValidatedSubscriber(sub_sock)
-            pub_sock = zmq_ctx.socket(zmq.PUB)
-            apply_hwm(pub_sock, sndhwm=HWM_AUDIT)
-            pub_sock.connect(bootstrap.zmq_broker_xsub)
-            tracker = SequenceTracker()
-            publisher = MessagePublisher(ValidatedPublisher(pub_sock), tracker)
+                zmq_ctx = zmq.asyncio.Context()
+                sub_sock = zmq_ctx.socket(zmq.SUB)
+                apply_hwm(sub_sock, rcvhwm=HWM_ORDER_FLOW)
+                broker_addr = bootstrap.zmq_broker_xpub
+                sub_sock.connect(broker_addr)
+                subscriber = ValidatedSubscriber(sub_sock)
+                pub_sock = zmq_ctx.socket(zmq.PUB)
+                apply_hwm(pub_sock, sndhwm=HWM_AUDIT)
+                pub_sock.connect(bootstrap.zmq_broker_xsub)
+                tracker = SequenceTracker()
+                publisher = MessagePublisher(ValidatedPublisher(pub_sock), tracker)
 
-            sidecar = NotifySidecar(
-                subscriber=subscriber,
-                repo=repo,
-                apns=apns_pool,
-                apns_topic=apns_topic,
-                tracker=tracker,
-                publisher=publisher,
-                push_beta_provider=lambda: parse_push_beta_config(
-                    settings_svc.get_setting(PUSH_BETA_SETTING_KEY)
-                ),
-            )
-            if android_runtime.sender is not None:
-                sidecar.configure_android(android_runtime.sender)
-            typer.echo(f"snapper-notify: connected to {broker_addr}; topic={apns_topic}")
-            stopper = asyncio.create_task(_stop_sidecar_after(stop_requested, sidecar))
-            try:
-                await sidecar.start()
-            finally:
-                stopper.cancel()
-                await sidecar.stop()
-                zmq_ctx.destroy(linger=_NOTIFY_LINGER_MS)
+                sidecar = NotifySidecar(
+                    subscriber=subscriber,
+                    repo=repo,
+                    apns=apns_pool,
+                    apns_topic=apns_topic,
+                    tracker=tracker,
+                    publisher=publisher,
+                    push_beta_provider=lambda: parse_push_beta_config(
+                        settings_svc.get_setting(PUSH_BETA_SETTING_KEY)
+                    ),
+                )
+                if android_runtime.sender is not None:
+                    sidecar.configure_android(android_runtime.sender)
+                typer.echo(f"snapper-notify: connected to {broker_addr}; topic={apns_topic}")
+                stopper = asyncio.create_task(_stop_sidecar_after(stop_requested, sidecar))
+                try:
+                    await sidecar.start()
+                finally:
+                    stopper.cancel()
+                    await sidecar.stop()
+                    zmq_ctx.destroy(linger=_NOTIFY_LINGER_MS)
 
     asyncio.run(_run())
 
