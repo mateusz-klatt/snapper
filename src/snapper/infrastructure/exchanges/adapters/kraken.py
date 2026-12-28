@@ -373,7 +373,7 @@ def _parse_execution_fees(
 def _execution_validation_data(data: dict[str, Any]) -> dict[str, Any]:
     """Normalize decimal strings only in the copy passed to schema validation."""
     validation_data = data.copy()
-    for field in ("last_qty", "last_price", "fee_usd_equiv"):
+    for field in ("last_qty", "last_price", "cost", "fee_usd_equiv"):
         raw_value = validation_data.get(field)
         if isinstance(raw_value, str | Decimal):
             validation_data[field] = float(raw_value)
@@ -395,11 +395,17 @@ def _execution_validation_data(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _raw_execution_decimal(data: dict[str, Any], field: str) -> str | None:
-    """Retain exact text, Decimal or integer operands without promoting float mirrors."""
+    """Retain exact text, Decimal or integer operands without promoting float mirrors.
+
+    A small ``Decimal`` is written out in full, because its default text would
+    turn ``0.0000008`` into ``8E-7``, which plain decimal readers refuse.
+    """
     value = data.get(field)
+    if isinstance(value, Decimal):
+        return format(value, "f")
     if isinstance(value, bool):
         return None
-    return str(value) if isinstance(value, str | Decimal | int) else None
+    return str(value) if isinstance(value, str | int) else None
 
 
 def parse_kraken_execution(data: dict[str, Any]) -> ExecutionUpdate:
@@ -456,6 +462,7 @@ def parse_kraken_execution(data: dict[str, Any]) -> ExecutionUpdate:
         last_qty_decimal=_raw_execution_decimal(data, "last_qty"),
         last_price_decimal=_raw_execution_decimal(data, "last_price"),
         fee_usd_equiv_decimal=_raw_execution_decimal(data, "fee_usd_equiv"),
+        counter_amount_decimal=_raw_execution_decimal(data, "cost"),
         reason=schema.reason,
     )
 

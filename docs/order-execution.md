@@ -262,10 +262,11 @@ See [operator recovery](operations.md#automatic-live-loss-halt).
 ## Fee currency on Kraken spot sells
 
 Kraken charges a spot sell in the sold asset by default, so selling a whole
-position leaves nothing to pay the fee with. Snapper therefore requests a
-quote-currency fee (`fciq`) on every unleveraged spot sell, whether it comes
-from the trading engine, a plan or the owner. Kraken can override this
-preference.
+position leaves nothing to pay the fee with. With leverage, Kraken would take
+the fee from coins that don't belong to the position, and the position's P&L
+would stay incomplete. Snapper therefore requests a quote-currency fee (`fciq`)
+on every spot sell, with or without leverage, whether it comes from the trading
+engine, a plan or the owner. Kraken can override this preference.
 
 For every spot order, including manual, plan and one-shot orders, Snapper books
 a streamed quote fee in the quote currency. It uses the USD equivalent when

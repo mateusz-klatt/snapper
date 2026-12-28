@@ -11453,8 +11453,22 @@ class TestTradeBuiltInBandResets:
             """
             return await anext(stream)
 
+        queue = client._trade_built_candle_queue
+        read_queue = queue.get
+        read_started = asyncio.Event()
+
+        async def _observe_read() -> TradeCandleItem:
+            """Signal that the consumer has reached the empty queue read.
+
+            Returns:
+                The item subsequently returned by the real queue read.
+            """
+            read_started.set()
+            return await read_queue()
+
+        monkeypatch.setattr(queue, "get", _observe_read)
         waiting = asyncio.create_task(_first())
-        await asyncio.sleep(0.02)
+        await read_started.wait()
 
         client._reset_trade_candle_epoch_for_feed_break()
         mark = TradeCandleMark(through=_MINUTE_M, generation=1, produced_at=_TICK_NOW)

@@ -451,6 +451,21 @@ class SubscriptionHealthTracker:
             active_minute=active_minute,
         )
 
+    def pending_attempt(self, channel: str, symbol: str) -> _SymbolEntry | None:
+        """Return the pending entry by identity so an ACK cannot cross a replay.
+
+        Args:
+            channel: Tracker channel key.
+            symbol: Wire-format symbol or product id.
+
+        Returns:
+            The same entry within its ACK window, until replacement, failure or confirmation.
+        """
+        entry = self._entries.get((channel, symbol))
+        if entry is None or entry.status != "pending":
+            return None
+        return entry if time.monotonic() - entry.requested_at < self.ack_timeout_s else None
+
     def live_since(self, channel: str, symbol: str) -> float | None:
         """Return when a stream's current live stretch began, if it is live.
 
@@ -519,6 +534,7 @@ class SubscriptionHealthTracker:
         *,
         dark_recovery_enabled: bool = True,
         venue_time: datetime | None = None,
+        continuous_since: float | None = None,
     ) -> None:
         """Mark a subscription as confirmed by ACK.
 
@@ -543,6 +559,8 @@ class SubscriptionHealthTracker:
                 Spot wildcard ticker universe) that have no per-symbol
                 subscription to re-issue, so dark auto-recovery skips them.
             venue_time: When the venue sent the ACK, by its own clock, if it said so.
+            continuous_since: Previous live start when a correlated duplicate proves
+                the original stream survived a dark recovery. Retain its venue answer.
 
         Returns:
             None.
@@ -570,7 +588,9 @@ class SubscriptionHealthTracker:
         if entry.quarantined:
             entry.ever_confirmed = True
             return
-        if not entry.is_live():
+        if continuous_since is not None:
+            entry.live_since = continuous_since
+        elif not entry.is_live():
             entry.live_since = time.time()
             entry.answer = None
         entry.answer = answer or entry.answer

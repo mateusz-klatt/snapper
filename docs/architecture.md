@@ -1319,41 +1319,51 @@ financing cost remains unavailable until native posting evidence is supported;
 `margin_ledger_replay` retains its error-only dispatch.
 
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
-private `Ledgers` and `TradeBalance` evidence on the same 240 second
-account-observer cycle. Reads use the executor's existing Kraken client, private
-REST lock, nonce and call counter. Each pass makes at most two `Ledgers` requests
-(counted as 3 points each at Kraken's lowest level, 4 at the others) and one
-`TradeBalance` request (1 point), including requests that time out.
-Observation skips when an order submit is in flight or `private_rest_busy()` is
-true at pass start or before a page; a resting pending order alone does not
-pause it. Postings are appended to `venue_ledger_entries`, idempotent on
-`(wallet_public_id, exchange, mode, venue_ledger_id)`. `venue_ledger_cursors`
-stores the cursor (the maximum ledger second and the ids at that second), the
-reconciliation boundary the backfill started from (`as_of`, source watermark,
-session, and sequence), the latest `TradeBalance` evidence (`eb`, `tb`, `m`,
-`n`, `c`, `v`, `ml`), and the latest evidence status. A pass that cannot drain
-its window also persists `window_start`, `window_end`, `next_ofs`, and
-`expected_count`, plus the newest-second cursor candidate. Later passes and
-process restarts resume that same window by `ofs`; postings after its frozen
-end do not shift it. Only a fully drained window whose received rows reconcile
-with `expected_count` advances the cursor and clears the frozen state. A count
-change during a frozen window records `ledger_cursor_gap` and restarts that
-window at offset zero without advancing the cursor. A missing Query Ledger
-Entries permission records `ledger_permission_missing` and disables automatic
-ledger retries until an owner resets that account's cursor evidence after
-granting permission. Rate-limit and network errors also receive no hidden
-retries inside a pass; normal executor reads retain their existing retry policy.
-The same transaction also appends a receipt to `venue_ledger_window_observations`.
-It retains the original bounds, resume offsets, the previous receipt ID on a
-resume, the collector's status and counts,
-and each parsed response's offset, count and postings before collector filtering.
-This keeps empty responses distinct from attempts without a parsed response and
-preserves repeated ledger IDs and their contents across pages and passes. A receipt
-records a read attempt. A missing predecessor, including one from before migration
-0090, leaves a gap in the proof. A separate account cut and independent
-completeness proof are required for reconciliation. The observer retains about
-360 receipts per day for a wallet that runs every cycle, including retried
-pages. There is no automatic expiration.
+private `Ledgers` and `TradeBalance` evidence on the same 240-second
+account-observer cycle. Reads use the executor's Kraken client, private REST
+lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
+even when the Kraken account ID is cached, one point for `TradeBalance`, and
+budget for at most two `Ledgers` pages. The shared per-key limiter charges
+actual calls and applies the configured Kraken account tier. Observation
+gives order submissions and busy private REST work priority. An open resting
+order alone does not pause collection.
+
+Postings append to `venue_ledger_entries` with uniqueness on
+`(wallet_public_id, exchange, mode, venue_ledger_id)`. A confirmed
+`venue_ledger_cursors` checkpoint advances to the frozen window's end only
+after a valid page without a continuation token. Each new window ends 60 seconds
+before the observer's pass start, rounded down to a whole second. This delay
+gives recent postings time to become visible and is a local observation policy.
+The observer defers reads until that cutoff
+reaches the original reconciliation boundary or the end of a frozen window
+it needs to resume. Stage 1 must wait for a later settled receipt whose end
+covers the cutoff it needs to prove. The next window includes the last confirmed
+second. The collector reads one extra lower second when needed
+because Kraken's native `Ledgers` start is exclusive. It retains this overfetch
+in the receipt but excludes it from newly accepted postings.
+
+A resumed pass reuses the same bounds and opaque token for the same Kraken
+account and loaded credential revision. An invalid or repeated token,
+inconsistent page, or changed stored posting on any native pass records
+`ledger_cursor_gap` and restarts the fixed window while preserving confirmed
+coverage. Unfinished legacy offset walks restart at the original reconciliation
+boundary. A different account or credential rebuilds coverage from that boundary.
+`ledger_permission_missing` stops automatic retries for the denied credential
+revision. A new revision may retry a native denial. Legacy unscoped denials
+still require the owner to reset the cursor evidence after granting permission.
+
+The same transaction appends a receipt to `venue_ledger_window_observations`.
+It records the fixed bounds, credential scope, request and response tokens, the
+predecessor when resuming, each parsed page's request and completion times, and
+its postings before filtering. The native receipt's received count describes
+accepted postings in the terminal pass and is zero on other passes. The receipt
+format distinguishes a terminal empty page from a pass that received no page.
+It preserves conflicting and repeated IDs for independent checks. The stored
+`TradeBalance` time comes from the response. The mutable checkpoint and these
+ledger receipts are inputs to a separate cut and completeness proof. They cannot
+establish account reconciliation on their own. Retained receipts have no
+automatic expiration.
+
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
 refusal. Dispatch of `margin_ledger_replay` stays `error` /
@@ -1580,9 +1590,12 @@ a silent trade stream after the stale threshold of 5 minutes when the symbol is
 one of those same symbols and its stream delivered trades in at least 48 of
 the 60 minutes before the silence; every other trade stream, including a listed
 one that is quiet, new or never streamed, waits 30 minutes, for which a long
-silence is normal. A replayed subscription keeps that history, and a fresh
-subscribe starts it over. The
-usual backoff paces a stream that stays dark, and a stream waiting for its
+silence is normal. A replayed subscription keeps that activity history, and
+a fresh subscribe starts it over. A timely `Already subscribed` reply to
+the first Spot trade probe preserves the candle builder's history when the
+connection, symbol and request ID all match. Until confirmation, the stream
+cannot supply flat candles. The usual backoff paces a stream that stays dark,
+and a stream waiting for its
 re-subscribe is not re-sent. In native candle mode the strategy roster is not
 refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after

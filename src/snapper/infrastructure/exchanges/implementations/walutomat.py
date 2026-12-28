@@ -36,6 +36,7 @@ import contextlib
 import math
 import time
 from collections import deque
+from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -43,8 +44,10 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
+from itertools import pairwise
 from typing import Any
 from typing import Final
+from typing import cast
 from urllib.parse import urlencode
 
 import httpx
@@ -53,6 +56,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from loguru import logger
 
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.core.numeric import is_positive_finite
 from snapper.core.types import ExchangeEnum
 from snapper.data.repository import Repository
@@ -115,6 +120,79 @@ _DISAPPEARED_RETRY_MAX = 10
 Escalation is a single CRITICAL log — the retry itself never stops and
 no terminal state is ever fabricated."""
 _EXEC_ID_BASIS_UNITS = 1e8
+_ACTIVE_ORDER_PAGE_SIZE = 100
+_ACTIVE_ORDER_MAX_PAGES = 25
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveOrderCursor:
+    """Keep the submitted instant for comparisons and the wire cursor for requests."""
+
+    instant: datetime
+    wire: str
+
+
+type _ActiveOrderIdentity = tuple[datetime, JsonValue, JsonValue, JsonValue]
+
+
+def _active_order_cursor(value: JsonValue | None) -> _ActiveOrderCursor:
+    """Read an offset-aware submit time without changing the venue cursor spelling."""
+    if not isinstance(value, str):
+        raise ValueError("Walutomat active order is missing submitTs")
+    try:
+        instant = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("Walutomat active order has invalid submitTs") from exc
+    if instant.tzinfo is None:
+        raise ValueError("Walutomat active order submitTs has no timezone")
+    return _ActiveOrderCursor(instant, value)
+
+
+def _active_order_id(row: JsonObject) -> str:
+    """Reject rows whose order identity cannot be tracked across pages."""
+    order_id = row.get("orderId")
+    if not is_usable_venue_order_id(order_id):
+        raise ValueError("Walutomat active order has no usable orderId")
+    return order_id
+
+
+def _confirmed_active_order_prefix(
+    rows: list[JsonObject],
+    order_ids: list[str],
+    older_than: _ActiveOrderCursor | None,
+    observed_orders: dict[str, _ActiveOrderIdentity],
+) -> tuple[int, _ActiveOrderCursor | None]:
+    """Validate progress and defer a possibly truncated oldest timestamp group.
+
+    The exclusive cursor has no order-id tie breaker. A full page establishes
+    completeness only through the last timestamp with a strictly older row
+    below it. The next request includes the entire deferred oldest group.
+    """
+    if older_than is None and len(rows) < _ACTIVE_ORDER_PAGE_SIZE:
+        return len(rows), None
+    timestamps = [_active_order_cursor(row.get("submitTs")) for row in rows]
+    if any(left.instant < right.instant for left, right in pairwise(timestamps)):
+        raise ValueError("Walutomat active orders are not sorted by descending submitTs")
+    if older_than is not None and timestamps and timestamps[0].instant >= older_than.instant:
+        raise ValueError("Walutomat active orders did not advance beyond the exclusive cursor")
+    for row, order_id, timestamp in zip(rows, order_ids, timestamps, strict=True):
+        identity = (
+            timestamp.instant,
+            row.get("currencyPair"),
+            row.get("buySell"),
+            row.get("submitId"),
+        )
+        if observed_orders.setdefault(order_id, identity) != identity:
+            raise ValueError("Walutomat active order changed identity across pages")
+    if len(rows) < _ACTIVE_ORDER_PAGE_SIZE:
+        return len(rows), None
+    oldest = timestamps[-1].instant
+    boundary = next(
+        (i for i in range(len(rows) - 2, -1, -1) if timestamps[i].instant > oldest), None
+    )
+    if boundary is None:
+        raise RuntimeError("Walutomat active orders filled a page with one submitTs")
+    return boundary + 1, timestamps[boundary]
 
 
 def _bounded_order_field(value: float, decimal_places: int) -> str:
@@ -2800,12 +2878,12 @@ class WalutomatExchangeClient(ExchangeClientBase):
 
         Walutomat echoes the submit ``submitId`` as ``client_order_id``
         on active order details, so an active hit is authoritative:
-        the order exists and can be adopted as ACCEPTED. A fast-filled
-        order leaves that endpoint, but ``account/history`` positively
-        proves it when two opposite-signed ``MARKET_FX`` currency legs
-        carry the submit id and order id. History absence proves
-        nothing: an accepted-then-cancelled zero-fill order has no fill
-        legs, so every miss still raises and parks UNKNOWN.
+        the order exists and can be adopted as ACCEPTED as soon as the
+        scan reaches a confirmed match. A fast-filled order leaves that
+        endpoint, but ``account/history`` positively proves it when two
+        opposite-signed ``MARKET_FX`` currency legs carry the submit id
+        and order id. History absence proves nothing: an accepted-then-cancelled
+        zero-fill order has no fill legs, so every miss still raises and parks UNKNOWN.
 
         Args:
             client_order_id: Submit id sent with the original order.
@@ -2819,12 +2897,15 @@ class WalutomatExchangeClient(ExchangeClientBase):
         Raises:
             NotImplementedError: When the active set contains no match
                 and absence cannot be proven authoritatively.
-            Exception: If the active-order query fails.
+            Exception: If the active-order query fails before confirming a match.
         """
-        orders = await self.get_orders(symbol=symbol)
-        for order in orders:
-            if order.client_order_id == client_order_id:
-                return order
+        async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
+            async for order_data in rows:
+                order = self._parse_walutomat_order(order_data)
+                if order.client_order_id == client_order_id and (
+                    not symbol or order.symbol == symbol
+                ):
+                    return order
         if symbol is not None:
             history_tip = await self.read_account_history_tip(200)
             if history_tip is not None:
@@ -2904,7 +2985,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         status: ExchangeOrderStatusEnum | None = None,
         limit: int | None = None,
     ) -> list[ExchangeOrderSnapshot]:
-        """Get list of active orders.
+        """Get active orders, paging the venue's descending submit-time list.
 
         Args:
             symbol: Filter by trading pair.
@@ -2915,29 +2996,81 @@ class WalutomatExchangeClient(ExchangeClientBase):
             List of order snapshots.
 
         Raises:
-            RuntimeError: If not connected or not authenticated.
+            RuntimeError: If not connected or authenticated, or the read cannot
+                be completed within the venue's cursor and page bounds.
+            ValueError: If page timestamps or order identities are inconsistent.
         """
+        orders: list[ExchangeOrderSnapshot] = []
+        async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
+            async for order_data in rows:
+                order = self._parse_walutomat_order(order_data)
+                if symbol and order.symbol != symbol:
+                    continue
+                if status and order.status != status:
+                    continue
+                orders.append(order)
+                if limit and len(orders) >= limit:
+                    break
+        return orders
+
+    async def iter_open_orders(self) -> AsyncGenerator[ExchangeOrderSnapshot]:
+        """Yield confirmed open orders before requesting the next venue page.
+
+        A later page may still fail. Consumers may act on yielded orders, but
+        only normal exhaustion establishes a complete scan.
+
+        Yields:
+            Open orders from the confirmed prefix of each page, newest first.
+        """
+        async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
+            async for row in rows:
+                order = self._parse_walutomat_order(row)
+                if order.status == ExchangeOrderStatusEnum.OPEN:
+                    yield order
+
+    async def _confirmed_active_orders(self) -> AsyncGenerator[JsonObject]:
+        """Yield only the established prefix of each signed active-order page."""
         client = self._require_authenticated()
-        endpoint = "/api/v2.0.0/market_fx/orders/active"
-        headers = self._get_auth_headers(endpoint, "")
-        url = f"{self.api_base_url}/market_fx/orders/active"
+        cursor: _ActiveOrderCursor | None = None
+        confirmed_ids: set[str] = set()
+        observed_orders: dict[str, _ActiveOrderIdentity] = {}
+        for _ in range(_ACTIVE_ORDER_MAX_PAGES):
+            rows = await self._read_active_order_page(client, cursor)
+            order_ids = [_active_order_id(row) for row in rows]
+            page_ids = set(order_ids)
+            if len(page_ids) != len(order_ids) or confirmed_ids & page_ids:
+                raise ValueError("Walutomat active orders returned a duplicate orderId")
+            count, cursor = _confirmed_active_order_prefix(rows, order_ids, cursor, observed_orders)
+            confirmed_ids.update(order_ids[:count])
+            for row in rows[:count]:
+                yield row
+            if cursor is None:
+                return
+        raise RuntimeError("Walutomat active-order scan exceeded its page limit")
+
+    async def _read_active_order_page(
+        self, client: httpx.AsyncClient, cursor: _ActiveOrderCursor | None
+    ) -> list[JsonObject]:
+        """Fetch one paced page, signing the exact encoded query sent to the venue."""
+        params: dict[str, int | str] = {"itemLimit": _ACTIVE_ORDER_PAGE_SIZE}
+        if cursor is not None:
+            params["olderThan"] = cursor.wire
+        query = urlencode(params)
+        endpoint = f"/api/v2.0.0/market_fx/orders/active?{query}"
+        url = f"{self.api_base_url}/market_fx/orders/active?{query}"
         await self._acquire_rest_slot()
+        headers = self._get_auth_headers(endpoint, "")
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if not result.get("success"):
-            raise RuntimeError(f"Failed to fetch orders: {result}")
-        orders = []
-        for order_data in result["result"]:
-            order = self._parse_walutomat_order(order_data)
-            if symbol and order.symbol != symbol:
-                continue
-            if status and order.status != status:
-                continue
-            orders.append(order)
-            if limit and len(orders) >= limit:
-                break
-        return orders
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise RuntimeError("Failed to fetch orders: Walutomat envelope did not report success")
+        rows = result.get("result")
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise ValueError("Walutomat active-order result is not a list of orders")
+        if len(rows) > _ACTIVE_ORDER_PAGE_SIZE:
+            raise ValueError("Walutomat active-order page exceeded the requested size")
+        return cast(list[JsonObject], rows)
 
     async def get_balance(self, currency: str | None = None) -> dict[str, AccountBalance]:
         """Get account balances.
