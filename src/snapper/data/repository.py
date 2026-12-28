@@ -19669,6 +19669,11 @@ class SQLAlchemyRepository(Repository):
             )
 
     @staticmethod
+    def _portfolio_pnl_anchor_predicate() -> ColumnElement[bool]:
+        """Return the fixed anchor-kind predicate shared with partial index 0091."""
+        return PortfolioPnlPoint.point_kind == literal("anchor", literal_execute=True)
+
+    @staticmethod
     async def _read_current_portfolio_pnl_anchor(
         s: AsyncSession,
         wallet_public_id: str,
@@ -19683,7 +19688,7 @@ class SQLAlchemyRepository(Repository):
                         PortfolioPnlPoint.wallet_public_id == wallet_public_id,
                         PortfolioPnlPoint.mode == mode,
                         PortfolioPnlPoint.valuation_ccy == valuation_ccy,
-                        PortfolioPnlPoint.point_kind == "anchor",
+                        SQLAlchemyRepository._portfolio_pnl_anchor_predicate(),
                         PortfolioPnlPoint.known_to == KNOWN_TO_MAX,
                     )
                 )
@@ -19721,7 +19726,7 @@ class SQLAlchemyRepository(Repository):
             PortfolioPnlPoint.wallet_public_id == normalized_wallet_public_id,
             PortfolioPnlPoint.mode == mode,
             PortfolioPnlPoint.valuation_ccy == normalized_ccy,
-            PortfolioPnlPoint.point_kind == "anchor",
+            self._portfolio_pnl_anchor_predicate(),
             *where_active(PortfolioPnlPoint, as_of),
         )
         async with self.session() as s:
