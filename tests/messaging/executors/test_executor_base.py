@@ -717,16 +717,21 @@ async def test_every_spot_sell_on_kraken_asks_for_quote_fees(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("leverage", [None, 3])
-async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
+@pytest.mark.parametrize(("leverage", "reduce_only"), [(None, False), (3, False), (2, True)])
+async def test_kraken_engine_sell_wire_flags(leverage: int | None, reduce_only: bool) -> None:
     """Check the venue parameters after both spot submission paths.
 
-    Given: A leveraged or cash engine sell,
+    Given: A cash sell, a sell that opens a short, or one that closes a leveraged long,
     When: The executor submits via CCXT or Kraken's native fallback,
-    Then: Both sells carry fciq and leverage reaches both routes.
+    Then: Every sell carries fciq, and leverage and reduce-only reach both routes.
     """
     order = make_order(
-        exchange="kraken", side="sell", strategy_id="engine-sell", mode="live", leverage=leverage
+        exchange="kraken",
+        side="sell",
+        strategy_id="engine-sell",
+        mode="live",
+        leverage=leverage,
+        reduce_only=reduce_only,
     )
     executor = MergedDummyExecutor()
     client = KrakenExchangeClient(api_key="key", api_secret="secret")
@@ -752,6 +757,8 @@ async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
     assert ccxt_params["oflags"] == native_params["oflags"] == "fciq"
     assert ccxt_params.get("leverage") == leverage
     assert native_params.get("leverage") == (str(leverage) if leverage else None)
+    assert ccxt_params.get("reduceOnly", False) is reduce_only
+    assert native_params.get("reduce_only") == ("true" if reduce_only else None)
 
 
 @pytest.mark.asyncio
