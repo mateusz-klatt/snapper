@@ -30,6 +30,11 @@ from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
 
 _ENTRY_CONFLICT = ("wallet_public_id", "exchange", "mode", "venue_ledger_id")
+_NATIVE_FORMAT = "kraken_native_cursor_v1"
+
+
+class VenueLedgerPostingChangedError(ValueError):
+    """A posting in a native window contradicts an earlier stored version."""
 
 
 def _canonical_wallet(wallet_public_id: str) -> str:
@@ -89,6 +94,55 @@ class VenueLedgerWindowRead:
     previous_observation_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class VenueLedgerNativeScope:
+    """Venue account and credential revision that own a native read."""
+
+    account_id: str
+    credential_public_id: str
+    credential_timestamp: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class VenueLedgerNativePageRead:
+    """One parsed page and its opaque request and continuation tokens."""
+
+    requested_cursor: str | None
+    next_cursor: str | None
+    entries: Sequence[VenueLedgerInsertRow]
+    requested_at: datetime
+    completed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class VenueLedgerNativeWindowRead:
+    """Native pages read in one pass and the receipt used to start that pass."""
+
+    start_second: int
+    end_second: int
+    logical_start_second: int
+    completed_at: datetime
+    scope: VenueLedgerNativeScope
+    resume_token: str | None
+    next_token: str | None
+    pages: tuple[VenueLedgerNativePageRead, ...]
+    previous_observation_id: str | None = None
+    expected_previous_observation_id: str | None = None
+    seen_tokens: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class VenueLedgerNativeResume:
+    """Frozen scope, bounds, and continuation of a durable native window."""
+
+    scope: VenueLedgerNativeScope
+    logical_start_second: int
+    start_second: int
+    end_second: int
+    next_token: str | None
+    seen_tokens: tuple[str, ...]
+
+
 @dataclass(frozen=True)
 class VenueLedgerCursorWrite:
     """Cursor, frozen-window progress, and latest pass evidence for one account.
@@ -121,7 +175,7 @@ class VenueLedgerCursorWrite:
     trade_balance_json: str | None
     trade_balance_observed_at: datetime | None
     api_points_used: int
-    window_read: VenueLedgerWindowRead | None = None
+    window_read: VenueLedgerWindowRead | VenueLedgerNativeWindowRead | None = None
 
 
 @dataclass(frozen=True)
@@ -152,6 +206,8 @@ class VenueLedgerCursorRecord:
     trade_balance_json: str | None
     trade_balance_observed_at: datetime | None
     api_points_used: int
+    native_resume: VenueLedgerNativeResume | None = None
+    native_scope: VenueLedgerNativeScope | None = None
 
 
 @dataclass(frozen=True)
@@ -224,13 +280,92 @@ async def write_ledger_pass(
         wallet_public_id=_canonical_wallet(cursor.wallet_public_id),
         observation_id=str(UUID(cursor.observation_id)),
     )
-    if canonical_cursor.window_read is not None and not await _save_window_observation(
-        session, dialect, canonical_cursor, canonical_cursor.window_read
+    window = canonical_cursor.window_read
+    if isinstance(window, VenueLedgerNativeWindowRead):
+        return await _write_native_pass(session, dialect, canonical_entries, canonical_cursor)
+    if window is not None and not await _save_window_observation(
+        session, dialect, canonical_cursor, window
     ):
         return 0
     inserted = await _insert_entries(session, dialect, canonical_entries)
     await _save_cursor(session, canonical_cursor)
     return inserted
+
+
+async def _write_native_pass(
+    session: AsyncSession,
+    dialect: str,
+    entries: Sequence[VenueLedgerInsertRow],
+    cursor: VenueLedgerCursorWrite,
+) -> int:
+    """Commit a receipt only if it still extends the cursor the reader saw."""
+    window = cursor.window_read
+    assert isinstance(window, VenueLedgerNativeWindowRead)
+    if cursor.evidence_status is None and (
+        window.next_token is not None
+        or not window.pages
+        or window.pages[-1].next_cursor is not None
+    ):
+        raise ValueError("Completed venue ledger window requires a terminal page")
+    if not await _save_window_observation(session, dialect, cursor, window):
+        return 0
+    query = _cursor_select(cursor.wallet_public_id, cursor.exchange, cursor.mode)
+    if dialect == "postgresql":
+        query = query.with_for_update()
+    existing = await session.scalar(query)
+    expected = window.expected_previous_observation_id
+    if (None if existing is None else existing.observation_id) != (
+        None if expected is None else str(UUID(expected))
+    ):
+        raise ValueError("Stale venue ledger cursor")
+    if entries:
+        await _check_native_posting_versions(session, cursor, entries)
+    inserted = await _insert_entries(session, dialect, entries)
+    if existing is None:
+        session.add(_new_cursor(cursor))
+    else:
+        _apply_cursor_progress(existing, cursor)
+    await session.flush()
+    return inserted
+
+
+async def _check_native_posting_versions(
+    session: AsyncSession, cursor: VenueLedgerCursorWrite, entries: Sequence[VenueLedgerInsertRow]
+) -> None:
+    """Reject conflicting provider fields before a native pass publishes progress."""
+    incoming = {entry["venue_ledger_id"]: entry for entry in entries}
+    stored = await session.scalars(
+        select(VenueLedgerEntry).where(
+            VenueLedgerEntry.wallet_public_id == cursor.wallet_public_id,
+            VenueLedgerEntry.exchange == cursor.exchange,
+            VenueLedgerEntry.mode == cursor.mode,
+            VenueLedgerEntry.venue_ledger_id.in_(tuple(incoming)),
+        )
+    )
+    for row in stored:
+        entry = incoming[row.venue_ledger_id]
+        if (
+            row.refid,
+            row.ledger_time_text,
+            row.ledger_type,
+            row.subtype,
+            row.aclass,
+            row.asset,
+            row.amount_text,
+            row.fee_text,
+            row.balance_text,
+        ) != (
+            entry["refid"],
+            entry["ledger_time_text"],
+            entry["ledger_type"],
+            entry["subtype"],
+            entry["aclass"],
+            entry["asset"],
+            entry["amount_text"],
+            entry["fee_text"],
+            entry["balance_text"],
+        ):
+            raise VenueLedgerPostingChangedError("Stored Kraken ledger posting changed")
 
 
 def _observed_postings(
@@ -253,21 +388,27 @@ async def _save_window_observation(
     session: AsyncSession,
     dialect: str,
     cursor: VenueLedgerCursorWrite,
-    window: VenueLedgerWindowRead,
+    window: VenueLedgerWindowRead | VenueLedgerNativeWindowRead,
 ) -> bool:
     """Persist a receipt or ignore a retry before it can move the cursor.
 
     A receipt identifies the parsed window reads. Cursor decisions and TradeBalance
     belong to the initial write and are left as-is on a repeat receipt.
     """
-    pages = [
-        {
-            "offset": page.offset,
-            "count": page.count,
-            "entries": _observed_postings(page.entries, cursor),
-        }
-        for page in window.pages
-    ]
+    first_offset, next_offset = 0, 0
+    page_evidence: object
+    if isinstance(window, VenueLedgerNativeWindowRead):
+        page_evidence = _native_page_evidence(cursor, window)
+    else:
+        first_offset, next_offset = window.first_offset, window.next_offset
+        page_evidence = [
+            {
+                "offset": page.offset,
+                "count": page.count,
+                "entries": _observed_postings(page.entries, cursor),
+            }
+            for page in window.pages
+        ]
     values = {
         "observation_id": cursor.observation_id,
         "wallet_public_id": cursor.wallet_public_id,
@@ -275,8 +416,8 @@ async def _save_window_observation(
         "mode": cursor.mode,
         "window_start": window.start_second,
         "window_end": window.end_second,
-        "first_offset": window.first_offset,
-        "next_offset": window.next_offset,
+        "first_offset": first_offset,
+        "next_offset": next_offset,
         "previous_observation_id": (
             str(UUID(window.previous_observation_id))
             if window.previous_observation_id is not None
@@ -287,7 +428,7 @@ async def _save_window_observation(
         "evidence_status": cursor.evidence_status,
         "started_at": cursor.pass_started_at,
         "completed_at": window.completed_at,
-        "pages_json": json.dumps(pages, sort_keys=True, separators=(",", ":")),
+        "pages_json": json.dumps(page_evidence, sort_keys=True, separators=(",", ":")),
     }
     insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
     insert = (
@@ -302,6 +443,35 @@ async def _save_window_observation(
     if await session.scalar(same) is None:
         raise ValueError("Conflicting venue ledger observation")
     return False
+
+
+def _native_page_evidence(
+    cursor: VenueLedgerCursorWrite, window: VenueLedgerNativeWindowRead
+) -> dict[str, object]:
+    """Encode native evidence independently of the legacy offset receipt fields."""
+    scope = window.scope
+    return {
+        "format": _NATIVE_FORMAT,
+        "scope": {
+            "account_id": scope.account_id,
+            "credential_public_id": scope.credential_public_id,
+            "credential_timestamp": scope.credential_timestamp.isoformat(),
+        },
+        "logical_start_second": window.logical_start_second,
+        "resume_token": window.resume_token,
+        "next_token": window.next_token,
+        "seen_tokens": window.seen_tokens,
+        "pages": [
+            {
+                "requested_cursor": page.requested_cursor,
+                "next_cursor": page.next_cursor,
+                "requested_at": page.requested_at.isoformat(),
+                "completed_at": page.completed_at.isoformat(),
+                "entries": _observed_postings(page.entries, cursor),
+            }
+            for page in window.pages
+        ],
+    }
 
 
 async def fetch_ledger_cursor(
@@ -324,7 +494,59 @@ async def fetch_ledger_cursor(
     row = await session.scalar(_cursor_select(_canonical_wallet(wallet_public_id), exchange, mode))
     if row is None:
         return None
-    return _cursor_record(row)
+    receipt = await session.get(VenueLedgerWindowObservation, row.observation_id)
+    native = None
+    if receipt is not None and (receipt.wallet_public_id, receipt.exchange, receipt.mode) == (
+        row.wallet_public_id,
+        row.exchange,
+        row.mode,
+    ):
+        native = _native_resume(receipt)
+    return replace(
+        _cursor_record(row),
+        native_resume=native if row.evidence_status is not None else None,
+        native_scope=None if native is None else native.scope,
+    )
+
+
+def _native_resume(receipt: VenueLedgerWindowObservation) -> VenueLedgerNativeResume | None:
+    """Restore native scope and bounds, including terminal and restarted windows."""
+    evidence: object = json.loads(receipt.pages_json)
+    if not isinstance(evidence, dict) or evidence.get("format") != _NATIVE_FORMAT:
+        return None
+    token: object = evidence.get("next_token")
+    fields: object = evidence.get("scope")
+    start: object = evidence.get("logical_start_second")
+    seen: object = evidence.get("seen_tokens", [])
+    if (
+        not isinstance(fields, dict)
+        or type(start) is not int
+        or not receipt.window_start <= start <= receipt.window_end
+        or (token is not None and (not isinstance(token, str) or not token.strip()))
+        or not isinstance(seen, list)
+        or not all(isinstance(item, str) and item.strip() for item in seen)
+    ):
+        raise ValueError("Malformed native venue ledger receipt")
+    account: object = fields.get("account_id")
+    credential: object = fields.get("credential_public_id")
+    timestamp: object = fields.get("credential_timestamp")
+    if (
+        not isinstance(account, str)
+        or not isinstance(credential, str)
+        or not isinstance(timestamp, str)
+    ):
+        raise ValueError("Malformed native venue ledger scope")
+    revision = datetime.fromisoformat(timestamp)
+    if not account.strip() or not credential.strip() or revision.utcoffset() is None:
+        raise ValueError("Malformed native venue ledger scope")
+    return VenueLedgerNativeResume(
+        VenueLedgerNativeScope(account, credential, revision),
+        start,
+        receipt.window_start,
+        receipt.window_end,
+        token,
+        tuple(seen),
+    )
 
 
 async def fetch_ledger_entries(

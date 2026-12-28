@@ -37,6 +37,10 @@ from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_alias_transfer import AliasClaims
 from snapper.application.updaters.symbols.kraken_alias_transfer import KrakenAliasWrite
 from snapper.application.updaters.symbols.kraken_alias_transfer import retire_transferred_alias
+from snapper.application.updaters.symbols.stored_catalog import forget_rollover_rates
+from snapper.application.updaters.symbols.stored_catalog import load_stored_catalog
+from snapper.application.updaters.symbols.stored_catalog import stored_rollover_rates
+from snapper.application.updaters.symbols.stored_catalog import upsert_unless_stored
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.application.updaters.symbols.types import KrakenSymbolRecord
 from snapper.config.settings import AppSettings
@@ -53,7 +57,6 @@ from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import Symbol
 from snapper.data.models import SymbolAlias
 from snapper.data.repository import Scd2UpsertSpec
-from snapper.data.repository import upsert_scd2_sync
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_rest_egress import ccxt_proxy_target
 from snapper.infrastructure.exchanges.tokenized_spec_provenance import TOKENIZED_MAX_DECIMALS
@@ -1686,7 +1689,7 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
                 "sequence_id": self._tracker.next_sequence("order_capabilities"),
             }
 
-        upsert_scd2_sync(
+        upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=InstrumentOrderCapability,
@@ -1694,6 +1697,8 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
                 bus_time=now,
                 decide=_decide,
             ),
+            instrument_public_id,
+            ExchangeEnum.KRAKEN,
         )
 
     @staticmethod
@@ -1787,6 +1792,8 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         Returns:
             Number of rows deactivated.
         """
+        if stored_rollover_rates(session, instrument_public_id) == []:
+            return 0
         stmt = select(FundingRate).where(
             FundingRate.instrument_public_id == instrument_public_id,
             FundingRate.exchange == ExchangeEnum.KRAKEN,
@@ -1827,10 +1834,18 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
             now: Current UTC timestamp for the SCD2 temporal envelope.
         """
         sid = self._tracker.session_id
+        seeded = {
+            stored.direction
+            for stored in stored_rollover_rates(session, instrument_public_id) or ()
+            if stored.effective_from == SPOT_ROLLOVER_RATES_EPOCH
+        }
         for direction, rate in (
             ("long", _SPOT_ROLLOVER_RATE_LONG),
             ("short", _SPOT_ROLLOVER_RATE_SHORT),
         ):
+            if direction in seeded:
+                continue
+            forget_rollover_rates(session, instrument_public_id)
             obj = FundingRate(
                 instrument_public_id=instrument_public_id,
                 exchange=ExchangeEnum.KRAKEN,
@@ -1893,6 +1908,14 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         return symbol_ids_by_native
 
     async def _update_database(self, symbols: list[dict[str, Any]]) -> None:
+        """Persist the fetched catalog through the shared catalog I/O boundary.
+
+        Args:
+            symbols: Raw symbol data received from the exchange.
+        """
+        await self._run_catalog_io(lambda: self._persist_catalog(symbols))
+
+    def _persist_catalog(self, symbols: list[dict[str, Any]]) -> None:
         """Persist symbol catalog and alias rows to the database.
 
         Each REST symbol produces one symbol row, up to three alias rows
@@ -1919,9 +1942,10 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         try:
             with self.repository.get_session() as session:
                 processed_symbol_public_ids: set[str] = set()
-                now = datetime.now(UTC)
-                if not self._enter_locked_update(session, now):
+                if not self._enter_locked_update(session, datetime.now(UTC)):
                     return
+                now = datetime.now(UTC)
+                load_stored_catalog(session, ExchangeEnum.KRAKEN, now)
                 resolved_records = [
                     self._preserve_tokenized_alias_owner(session, raw_symbol_data, now)
                     for raw_symbol_data in records

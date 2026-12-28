@@ -29,6 +29,7 @@ from snapper.application.trade.live_halt import reserve_live_halt_write
 from snapper.application.trade.live_loss_gate import exposure_block
 from snapper.core.json_types import JsonObject
 from snapper.core.live_loss_risk import CLOCK_SKEW
+from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
 from snapper.core.live_loss_risk import LIVE_LOSS_ANCHOR_MISSING
 from snapper.core.live_loss_risk import SEAL_MAX_AGE
 from snapper.core.live_loss_risk import AnchorKind
@@ -37,6 +38,7 @@ from snapper.core.live_loss_risk import adjusted_anchor_eur
 from snapper.core.live_loss_risk import confirmation_floor_eur
 from snapper.core.live_loss_risk import funding_value_eur
 from snapper.core.live_loss_risk import outage_stage
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_loss_store import StoreClock
 from snapper.data.live_loss_store import funding_claim
@@ -47,6 +49,7 @@ from snapper.data.live_loss_store import sample_holdings
 from snapper.data.live_loss_store import sample_prices
 from snapper.data.live_loss_store import sample_read_window
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
@@ -275,6 +278,70 @@ async def confirm_funding(
     )
 
 
+async def reclassify_futures_results(
+    session: AsyncSession,
+    request: LossAdminRequest,
+    ledger_ids: Collection[str],
+    *,
+    anchor_id: str,
+) -> LiveLossStatus:
+    """Release stored derivatives results under the account's existing loss budget.
+
+    Args:
+        session: Caller-owned session for the audit and funding revisions.
+        request: Wallet, reason and authenticated operator.
+        ledger_ids: Exact Kraken ledger entries reviewed by the operator.
+        anchor_id: The current anchor the operator reviewed.
+
+    Returns:
+        The account status after any reclassification.
+
+    Raises:
+        LiveHaltRequestError: When the identity, anchor or selected entries cannot be verified.
+    """
+    work = await _Work.begin(session, request)
+    anchor = _require_anchor(work.anchor, anchor_id)
+    ids = sorted(set(ledger_ids))
+    entries = await work.store.current_wallet_funding(anchor.account_id, ids)
+    if not ids or len(ids) != len(ledger_ids) or len(entries) != len(ids):
+        raise LiveHaltRequestError(
+            "live_loss_funding_unknown",
+            "Name each reviewed ledger entry once for this wallet and account",
+        )
+    if any(
+        row.entry_type not in DERIVATIVES_LEDGER_RESULT_TYPES
+        or (row.state != "pending" and (row.state != "baseline" or row.actor is None))
+        for row in entries
+    ):
+        raise LiveHaltRequestError(
+            "live_loss_funding_not_derivatives_result",
+            "Select pending derivatives results or results already reclassified by an operator",
+        )
+    pending = [row for row in entries if row.state == "pending"]
+    if pending:
+        require_clock(work.clock, anchor.timestamp)
+        for row in pending:
+            require_clock(work.clock, row.timestamp)
+        wallet = LiveWalletStore(session, work.store.wallet_id)
+        try:
+            credential_since = await wallet.pin_current_credential()
+        except WalletCredentialChangedError as exc:
+            raise _unusable(
+                "The wallet has no current Kraken credential. Retry after a new sample"
+            ) from exc
+        snapshot = await work.account_snapshot(wallet)
+        if snapshot.requested_at < credential_since:
+            raise _unusable("The wallet snapshot predates the current Kraken credential")
+        for row in pending:
+            await work.store.mark_funding_baseline(row, work.clock, actor=request.actor.name)
+        work.audit(
+            "live-loss-derivatives-results-reclassified",
+            {"anchor_id": anchor.anchor_id, "ledger_ids": [row.ledger_id for row in pending]},
+        )
+        await session.flush()
+    return await wallet_loss_status(session, work.store.wallet_id)
+
+
 async def audit_funding_refusal(
     session: AsyncSession,
     request: LossAdminRequest,
@@ -492,12 +559,7 @@ class _Work:
     async def _require_rest(self, sample: LiveLossSample) -> None:
         """Refuse while an order works, a send is unresolved or the records are behind."""
         wallet = LiveWalletStore(self.store.session, self.store.wallet_id)
-        try:
-            snapshot = await wallet.fresh_snapshot()
-        except ValueError as exc:
-            raise _unusable("The wallet's own account snapshot is missing or stale") from exc
-        if snapshot.account_id != self.account_id:
-            raise _unusable("The wallet snapshot and the sample name different Kraken accounts")
+        snapshot = await self.account_snapshot(wallet)
         unresolved = any(item.send is not None for item in (await wallet.reservations()).values())
         if (
             snapshot.evidence.shows_open_orders
@@ -507,6 +569,16 @@ class _Work:
             raise LiveHaltRequestError(
                 "live_loss_orders_unresolved", "Wait until no order works and every send is settled"
             )
+
+    async def account_snapshot(self, wallet: LiveWalletStore) -> WalletSnapshot:
+        """Require current wallet evidence that identifies the same Kraken account."""
+        try:
+            snapshot = await wallet.fresh_snapshot()
+        except ValueError as exc:
+            raise _unusable("The wallet's own account snapshot is missing or stale") from exc
+        if snapshot.account_id != self.account_id:
+            raise _unusable("The wallet snapshot and the sample name different Kraken accounts")
+        return snapshot
 
     def audit(self, message_type: str, document: JsonObject) -> None:
         """Add one control audit row about this wallet and account."""

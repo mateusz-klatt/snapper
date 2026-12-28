@@ -2,6 +2,7 @@
 
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from unittest.mock import patch
 
@@ -475,6 +476,7 @@ def test_parse_kraken_execution_valid() -> None:
         "cum_cost": 22500.0,
         "last_qty": "0.500000000000000005",
         "last_price": "45000.000000000000000005",
+        "cost": "22500.000000000000000005",
         "fees": [
             {"asset": "USD", "qty": "22.500000000000000005"},
             {"asset": "EUR", "qty": 0.01},
@@ -495,7 +497,39 @@ def test_parse_kraken_execution_valid() -> None:
     assert result.fees[0].quantity == pytest.approx(22.5)
     assert result.last_qty_decimal == "0.500000000000000005"
     assert result.last_price_decimal == "45000.000000000000000005"
+    assert result.cost == pytest.approx(22500.0)
+    assert result.counter_amount_decimal == "22500.000000000000000005"
     assert result.fees[0].quantity_decimal == "22.500000000000000005"
+
+
+def test_parse_kraken_execution_writes_small_amounts_out_in_full() -> None:
+    """Keep small exact amounts as plain decimal text.
+
+    Given: A tiny fill whose amounts the private decoder delivers as decimals,
+    When: The execution adapter keeps their text,
+    Then: No amount is stored in scientific notation.
+    """
+    raw_data: dict[str, Any] = {
+        "order_id": "OQCLSE-BW3P3-BUCMWZ",
+        "exec_type": "trade",
+        "symbol": "BTC/USD",
+        "side": "buy",
+        "order_type": "limit",
+        "order_status": "partially_filled",
+        "timestamp": "2024-12-22T10:00:00.000000Z",
+        "last_qty": Decimal("0.00000005"),
+        "last_price": Decimal("10.0"),
+        "cost": Decimal("0.0000005"),
+        "fees": [{"asset": "BTC", "qty": Decimal("0.0000000002")}],
+    }
+
+    result = parse_kraken_execution(raw_data)
+
+    assert result.last_qty_decimal == "0.00000005"
+    assert result.last_price_decimal == "10.0"
+    assert result.counter_amount_decimal == "0.0000005"
+    assert result.fees is not None
+    assert result.fees[0].quantity_decimal == "0.0000000002"
 
 
 def test_parse_kraken_execution_timestamp_normalizes_to_exact_utc_milliseconds() -> None:

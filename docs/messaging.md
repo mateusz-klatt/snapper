@@ -399,9 +399,18 @@ private `AlertEventData` payload. The client fetches authorized details in the
 foreground; see [Android push](android-push.md). Existing WebSocket payloads and APNs
 content remain unchanged.
 
+The full-fill rule checks wallet, operator, author, instrument, side and
+available venue identity before requiring a single matching command. It uses
+`order_fill_full.command.<command_public_id>` for deduplication. During an
+upgrade, stop the old publishers and notification consumers together and
+check for historical full-fill alerts before starting the new versions.
+The command key cannot identify an older alert keyed only by client order ID.
+If such rows exist, assess replay separately. Suppressing all uses of a client
+order ID could hide a different order.
+
 | Topic | Description |
 | ----- | ----------- |
-| `alerts.<user_public_id>.order_fill_full` | Order filled in full |
+| `alerts.<user_public_id>.order_fill_full` | The cumulative fill covers the quantity on a matching create or submit command. A terminal partial fill retains its author on the execution event and produces no full-fill alert. The sidecar records the alert and its deliveries once per recipient and command ID, even on a terminal replay. |
 | `alerts.<user_public_id>.order_rejected` | The venue or a Snapper safety check rejected the order (safety-critical). A live order without a user that could reduce a position (including a Kraken Spot cash buy whose base is the wallet's settlement currency) notifies the wallet's owners, or the users with `read:system_status` when it has none, at most once every 15 minutes per wallet and instrument. A refusal that may still be retried counts separately, so it never hides a final one. The same alert covers a live strategy close that the coordinator refused before an order existed |
 | `alerts.<user_public_id>.order_unknown` | Order submit (`OrderData`) or cancel (`OrderEventData`) outcome ambiguous — non-terminal UNKNOWN pending venue verification (safety-critical; user-scoped, with `read:system_status` recipient fan-out for strategy orders) |
 | `alerts.<user_public_id>.position_stop_loss_fired` | Stop-loss fired on an open position |
@@ -1404,11 +1413,14 @@ Key properties:
     are queued. An empty window is never forward-filled in this mode; the empty
     window that has just ended is queued for the same repair while the symbol
     traded within the forward-fill horizon, and older or later empties are not.
-    The trade-built 1m plane holds the same line on its own side: when a stream
-    awaits its replay or is claimed for dark recovery, the trade builder forgets
-    the symbol's history, so the first minute that streams again, which may lack
-    earlier trades, is withheld exactly as after a cold start and left for the
-    native catchup to insert. A minute that begins after Kraken's answer to the
+    The trade builder forgets a symbol's history on replay. During a Spot
+    recovery probe it keeps that history in reserve. Only a timely
+    `Already subscribed` reply to the first probe on the same connection,
+    for the same symbol and request ID, restores it. A minute closed while
+    confirmation is pending is left for native catchup. A new subscription or
+    a trade before confirmation starts a fresh stream. The builder withholds
+    its first partial minute as it would after a cold start.
+    A minute that begins after Kraken's answer to the
     subscription lacks nothing, so the first trade of a pair that was quiet until
     then gets its candle. Kraken's own time in the answer counts, not the local
     clock, and only if the builder is older than the answer. The minute that was open when

@@ -22,6 +22,7 @@ from loguru import logger
 from snapper.application.process_manager.process_parameters import SymbolUpdaterParameters
 from snapper.application.process_manager.registry import register_process
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.application.updaters.symbols.stored_catalog import load_stored_catalog
 from snapper.config.settings import AppSettings
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import AssetTypeEnum
@@ -98,6 +99,14 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
         return "kraken_equities_symbols_last_update"
 
     async def _update_database(self, symbols: list[dict[str, Any]]) -> None:
+        """Persist the fetched catalog through the shared catalog I/O boundary.
+
+        Args:
+            symbols: Raw symbol data received from the exchange.
+        """
+        await self._run_catalog_io(lambda: self._persist_catalog(symbols))
+
+    def _persist_catalog(self, symbols: list[dict[str, Any]]) -> None:
         """Persist Kraken Equities symbol catalog to the database.
 
         Each tradable contract produces one symbol row, one WS alias,
@@ -114,9 +123,10 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
         try:
             with self.repository.get_session() as session:
                 processed_symbol_public_ids: set[str] = set()
-                now = datetime.now(UTC)
-                if not self._enter_locked_update(session, now):
+                if not self._enter_locked_update(session, datetime.now(UTC)):
                     return
+                now = datetime.now(UTC)
+                load_stored_catalog(session, ExchangeEnum.KRAKEN_EQUITIES, now)
                 validated_contracts: list[KrakenEquitiesInstrumentSchema] = []
                 for raw_contract in symbols:
                     try:

@@ -84,17 +84,11 @@ INFLOW_TOLERANCE_EUR: Final[Decimal] = Decimal(5)
 DUST_EUR: Final[Decimal] = Decimal("0.50")
 _MATCH_TOLERANCE_EUR: Final[Decimal] = Decimal("0.01")
 
-TRADING_LEDGER_TYPES: Final[frozenset[str]] = frozenset(
-    {
-        "trade",
-        "fee",
-        "margin",
-        "rollover",
-        "settled",
-        "derivativesfuturestrade",
-        "derivativesfundingratechange",
-        "derivativesflexconversion",
-    }
+DERIVATIVES_LEDGER_RESULT_TYPES: Final[frozenset[str]] = frozenset(
+    {"derivativesfuturestrade", "derivativesfundingratechange", "derivativesflexconversion"}
+)
+TRADING_LEDGER_TYPES: Final[frozenset[str]] = (
+    frozenset({"trade", "fee", "margin", "rollover", "settled"}) | DERIVATIVES_LEDGER_RESULT_TYPES
 )
 """Trading results that never count as funding."""
 

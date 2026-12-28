@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 from uuid import uuid7
@@ -16,6 +17,7 @@ from snapper.application.notify.live_halt_paging import LIVE_HALT_ALERT_TYPE
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.notify.scope_revalidation import _detail_wallets
 from snapper.application.notify.scope_revalidation import _skip_wallet_detail
+from snapper.application.trade import live_halt_protection
 from snapper.application.trade.live_halt import HaltWrite
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import latch_live_halt
@@ -37,11 +39,13 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import AlertEventRow
 from snapper.messaging.infrastructure.publisher import SequenceTracker
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
 from tests.helpers.live_halt import add_rows
 from tests.helpers.live_halt import halt_order
+from tests.helpers.live_halt import relax_timeout_defaults
 from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
 from tests.helpers.live_halt import stop
@@ -497,3 +501,66 @@ async def test_scope_revalidation_guards_kept_orders_wallet_payload(
     assert await _skip_wallet_detail(alert, halt_repo, _detail_wallets(payload)) is True
     assert await _skip_wallet_detail(alert, halt_repo, None) is True
     assert LiveHaltActor("owner", "o", "rest").kind == "owner"
+
+
+def test_paging_detail_timeouts_are_relaxed_by_default() -> None:
+    """Extend the relaxed paging detail timeouts across all notify test modules.
+
+    Given: A normal notify test without ``@pytest.mark.halt_read_bound``.
+    When: ``relax_halt_paging_read_bounds`` runs before the test body.
+    Then: The pager pass budget and the keyword-only defaults of
+        ``read_halt_protection`` and ``read_kept_halt_orders`` are raised to
+        ``HALT_READ_TEST_BOUND_SECONDS``.
+    """
+    assert live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS == HALT_READ_TEST_BOUND_SECONDS
+    for reader in (read_halt_protection, read_kept_halt_orders):
+        assert reader.__kwdefaults__ is not None
+        assert reader.__kwdefaults__["detail_timeout_seconds"] == HALT_READ_TEST_BOUND_SECONDS
+
+
+@pytest.mark.halt_read_bound
+def test_paging_detail_timeouts_preserve_production_bounds_when_marked() -> None:
+    """Retain production detail timeouts when a test opts into ``halt_read_bound``.
+
+    Given: A notify test decorated with ``@pytest.mark.halt_read_bound``.
+    When: ``relax_halt_paging_read_bounds`` runs before the test body.
+    Then: The pager pass budget stays at ``5.0`` seconds and both detail
+        readers retain the production interactive default.
+    """
+    assert live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS == 5.0
+    for reader in (read_halt_protection, read_kept_halt_orders):
+        assert reader.__kwdefaults__ is not None
+        assert (
+            reader.__kwdefaults__["detail_timeout_seconds"]
+            == live_halt_protection._DETAILS_TIMEOUT_SECONDS
+        )
+
+
+def test_relax_timeout_defaults_fails_clearly_when_target_is_renamed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail loudly if a relaxed timeout default or attribute is renamed.
+
+    Given: A callable whose timeout keyword-only default was renamed and a
+        module object missing the expected timeout attribute.
+    When: ``relax_timeout_defaults`` attempts to relax each target.
+    Then: An AssertionError names the missing keyword default or attribute
+        instead of silently writing a dead entry.
+    """
+
+    def renamed_reader(*, renamed_timeout: float = 1.0) -> float:
+        return renamed_timeout
+
+    with pytest.raises(AssertionError, match="detail_timeout_seconds"):
+        relax_timeout_defaults(
+            monkeypatch,
+            kwarg_defaults=((renamed_reader, "detail_timeout_seconds"),),
+        )
+    assert renamed_reader.__kwdefaults__ == {"renamed_timeout": 1.0}
+
+    fake_module = SimpleNamespace(_OTHER_TIMEOUT=5.0)
+    with pytest.raises(AssertionError, match="_PROTECTION_DETAIL_TIMEOUT_SECONDS"):
+        relax_timeout_defaults(
+            monkeypatch,
+            module_attrs=((fake_module, "_PROTECTION_DETAIL_TIMEOUT_SECONDS"),),
+        )

@@ -50,7 +50,6 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.i18n.catalog import resolve_alert_strings
-from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
@@ -61,22 +60,6 @@ from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
 
 _USERS = {"user-a": "operator-a", "user-b": None}
-
-
-@pytest.fixture(autouse=True)
-def relax_halt_paging_read_bounds(
-    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Keep slow fixture database reads from obscuring the paging behavior under test."""
-    if request.node.get_closest_marker("halt_read_bound") is not None:
-        return
-    assert read_halt_protection.__kwdefaults__ is not None
-    monkeypatch.setitem(
-        read_halt_protection.__kwdefaults__, "detail_timeout_seconds", HALT_READ_TEST_BOUND_SECONDS
-    )
-    monkeypatch.setattr(
-        live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
-    )
 
 
 @pytest.fixture
@@ -444,11 +427,20 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
         await asyncio.Event().wait()
         return None
 
+    async def hang_kept(_session: object, _episode_id: str) -> object:
+        await asyncio.Event().wait()
+        return None
+
+    contradicted_reader = AsyncMock(return_value=())
+    revoked_reader = AsyncMock(return_value=())
     monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 0.25)
     monkeypatch.setattr(live_halt_paging, "latched_episodes", AsyncMock(return_value=episodes))
+    monkeypatch.setattr(live_halt_paging, "contradicted_orders", contradicted_reader)
+    monkeypatch.setattr(live_halt_paging, "read_revoked_kept_halt_orders", revoked_reader)
     monkeypatch.setattr(live_halt_protection, "_venue_cancels", hang_venue)
     monkeypatch.setattr(live_halt_protection, "_command_cancels", hang_commands)
     monkeypatch.setattr(live_halt_protection, "_open_positions", hang_positions)
+    monkeypatch.setattr(live_halt_protection, "_kept_orders", hang_kept)
 
     emit = AsyncMock()
     scanner = _scanner(halt_repo, monkeypatch, emit)
@@ -459,6 +451,8 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     assert seen_episodes == ["ep-active"]
     assert elapsed < 0.75
     assert emit.await_count == 6
+    assert contradicted_reader.await_count == 1
+    assert revoked_reader.await_count == len(episodes)
 
 
 async def test_protection_reads_skip_already_paged_episodes_and_retry_on_dedup_error(
