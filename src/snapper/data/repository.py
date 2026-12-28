@@ -23720,8 +23720,14 @@ class SQLAlchemyRepository(Repository):
             await self._verify_portfolio_pnl_sample_scope_anchor(s, canonical)
             actual = await self._read_pnl_correction(s, key)
             self._guard_pnl_correction_revision(key, actual, expected)
-            frontier = start_correction_frontier(key, request, actual)
-            peak = await self._read_pnl_correction_peak(s, canonical, frontier.window_start)
+            if request.derives_prior_peak:
+                peak = await self._read_pnl_correction_peak(
+                    s, canonical, request.effective_window_start(actual)
+                )
+                frontier = start_correction_frontier(key, replace(request, prior_peak=peak), actual)
+            else:
+                frontier = start_correction_frontier(key, request, actual)
+                peak = await self._read_pnl_correction_peak(s, canonical, frontier.window_start)
             if peak != frontier.prior_peak:
                 raise PortfolioPnlCorrectionConflictError(
                     "P&L correction initial causal peak changed"
@@ -23988,6 +23994,73 @@ class SQLAlchemyRepository(Repository):
                 minutes.add(edit.point_time)
         return minutes
 
+    @staticmethod
+    def _active_complete_pnl_sample_peak_stmt(
+        query: PortfolioPnlSampleQuery,
+        *,
+        before: datetime,
+        after: datetime | None = None,
+    ) -> Select[float | None]:
+        """Build an index-ordered top-1 causal peak lookup over active complete samples.
+
+        Literals for ``known_to``, ``point_kind``, ``valuation_status``, and ``LIMIT 1``
+        plus explicit ``IS NOT NULL`` filters on ``cash_usd`` and ``position_value_usd``
+        allow PostgreSQL generic prepared plans to match
+        ``ix_portfolio_pnl_points_active_peak`` directly while preserving exact
+        ``MAX(cash_usd + position_value_usd)`` semantics for empty sets, negative
+        equities, and nullable columns.
+
+        Args:
+            query: Exact sample scope, epoch, calculation version, and reconciliation gate.
+            before: Exclusive upper bound on ``point_time``.
+            after: Optional exclusive lower bound on ``point_time``.
+
+        Returns:
+            Single-column ``Select`` returning the maximum complete-sample equity or no row.
+        """
+        equity = PortfolioPnlPoint.cash_usd + PortfolioPnlPoint.position_value_usd
+        filters: list[ColumnElement[bool]] = [
+            PortfolioPnlPoint.known_to == _active_known_to_literal(),
+            PortfolioPnlPoint.point_kind == literal("sample", literal_execute=True),
+            PortfolioPnlPoint.valuation_status == literal("complete", literal_execute=True),
+            PortfolioPnlPoint.cash_usd.is_not(None),
+            PortfolioPnlPoint.position_value_usd.is_not(None),
+            PortfolioPnlPoint.wallet_public_id
+            == normalize_portfolio_pnl_wallet_public_id(query.wallet_public_id),
+            PortfolioPnlPoint.mode == query.mode,
+            PortfolioPnlPoint.valuation_ccy
+            == normalize_portfolio_pnl_valuation_ccy(query.valuation_ccy),
+            PortfolioPnlPoint.epoch_public_id == query.epoch_public_id,
+            PortfolioPnlPoint.calc_version == query.calc_version,
+            PortfolioPnlPoint.point_time < before,
+        ]
+        if after is not None:
+            filters.append(PortfolioPnlPoint.point_time > after)
+        if query.require_reconciled:
+            point = PortfolioPnlPoint
+            frontier = PortfolioPnlCorrectionFrontier
+            filters.append(
+                ~exists()
+                .where(
+                    frontier.wallet_public_id == point.wallet_public_id,
+                    frontier.mode == point.mode,
+                    frontier.valuation_ccy == point.valuation_ccy,
+                    frontier.epoch_public_id == point.epoch_public_id,
+                    frontier.calc_version == point.calc_version,
+                    or_(
+                        frontier.next_minute <= point.point_time,
+                        frontier.repair_from <= point.point_time,
+                    ),
+                )
+                .correlate(point)
+            )
+        return (
+            select(equity)
+            .where(*filters)
+            .order_by(equity.desc().nulls_last(), PortfolioPnlPoint.point_time.desc())
+            .limit(literal(1, literal_execute=True))
+        )
+
     async def _read_pnl_correction_peak(
         self, s: AsyncSession, scope: PortfolioPnlSampleScope, before: datetime
     ) -> float | None:
@@ -24013,13 +24086,10 @@ class SQLAlchemyRepository(Repository):
             PNL_SAMPLE_CALC_VERSION,
         )
         result = await s.execute(
-            select(
-                func.max(PortfolioPnlPoint.cash_usd + PortfolioPnlPoint.position_value_usd)
-            ).where(
-                *self._portfolio_pnl_sample_query_filters(query),
-                PortfolioPnlPoint.valuation_status == "complete",
-                PortfolioPnlPoint.point_time > scope.anchor_point_time,
-                PortfolioPnlPoint.point_time < before,
+            self._active_complete_pnl_sample_peak_stmt(
+                query,
+                before=before,
+                after=scope.anchor_point_time,
             )
         )
         return result.scalar()
@@ -24191,13 +24261,7 @@ class SQLAlchemyRepository(Repository):
         never borrow a later minute's higher equity. Callers re-check finiteness
         app-side; ``None`` means no complete sample precedes ``before``.
         """
-        stmt = select(
-            func.max(PortfolioPnlPoint.cash_usd + PortfolioPnlPoint.position_value_usd)
-        ).where(
-            *self._portfolio_pnl_sample_query_filters(query),
-            PortfolioPnlPoint.valuation_status == "complete",
-            PortfolioPnlPoint.point_time < before,
-        )
+        stmt = self._active_complete_pnl_sample_peak_stmt(query, before=before)
         async with self.session() as s:
             return (await s.execute(stmt)).scalar()
 
