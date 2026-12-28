@@ -30,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy import update
 from sqlalchemy.orm import Session as SyncSession
 
+from snapper.application.updaters.symbols.stored_catalog import another_symbol_may_hold
 from snapper.core.types import AliasChannelEnum
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import Symbol
@@ -147,6 +148,10 @@ def retire_transferred_alias(session: SyncSession, write: KrakenAliasWrite) -> b
         ValueError: When another symbol holds the string and the move is not
             in :data:`KRAKEN_ALIAS_TRANSFERS`.
     """
+    if not another_symbol_may_hold(
+        session, write.channel, write.exchange_symbol, write.symbol_public_id
+    ):
+        return False
     holder = session.execute(
         select(SymbolAlias.id, SymbolAlias.symbol_public_id).where(
             SymbolAlias.exchange == ExchangeEnum.KRAKEN,

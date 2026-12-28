@@ -34,6 +34,10 @@ from sqlalchemy.util import asbool
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
+from snapper.application.updaters.symbols.stored_catalog import SpecRevision
+from snapper.application.updaters.symbols.stored_catalog import revise_spec_at_the_end
+from snapper.application.updaters.symbols.stored_catalog import revise_waiting_specs
+from snapper.application.updaters.symbols.stored_catalog import upsert_unless_stored
 from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.config.settings import AppSettings
 from snapper.config.settings import get_settings
@@ -58,7 +62,6 @@ from snapper.data.repository import begin_scd2_write
 from snapper.data.repository import close_and_insert
 from snapper.data.repository import close_and_insert_sync
 from snapper.data.repository import get_repository
-from snapper.data.repository import upsert_scd2_sync
 from snapper.data.repository import where_active_now
 from snapper.infrastructure.exchanges.base import ExchangeClientBase
 from snapper.infrastructure.network.egress_pool import ensure_maintenance_egress_pool
@@ -289,7 +292,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=Symbol,
@@ -297,6 +300,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            native_symbol,
         )
         assert result.row is not None
         return str(result.row.public_id)
@@ -341,7 +345,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=SymbolAlias,
@@ -353,6 +357,9 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
+            channel,
         )
         return result.outcome
 
@@ -408,7 +415,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=SymbolExchangeCapability,
@@ -419,6 +426,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
         )
         return result.outcome
 
@@ -459,7 +468,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 "sequence_id": sequence_id,
             }
 
-        result = upsert_scd2_sync(
+        result = upsert_unless_stored(
             session,
             Scd2UpsertSpec(
                 model=Instrument,
@@ -470,6 +479,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 bus_time=now,
                 decide=_decide,
             ),
+            symbol_public_id,
+            exchange,
         )
         assert result.row is not None
         return str(result.row.public_id)
@@ -707,6 +718,9 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
     ) -> None:
         """Merge spec fields into InstrumentSpec (sync).
 
+        An update that has read the stored rows of its venue does this at its end, for all
+        instruments together. Without them it happens at once.
+
         Reads the existing spec and treats venue metadata as one atomic block.
         Omitting ``metadata`` carries the entire existing block forward without
         refreshing its observation time. Supplying it replaces every metadata
@@ -790,12 +804,13 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 max_funding_rate=resolved_max_funding_rate,
             )
 
-        DatabaseRepository.revise_instrument_spec_from_locked_sync(
-            session=session,
-            instrument_public_id=instrument_public_id,
-            provenance=(session_id, sequence_id, now),
-            resolve_spec=_build_from_locked,
-            active_only=True,
+        revise_spec_at_the_end(
+            session,
+            SpecRevision(
+                instrument_public_id=instrument_public_id,
+                provenance=(session_id, sequence_id, now),
+                resolve_spec=_build_from_locked,
+            ),
         )
 
     @staticmethod
@@ -1160,7 +1175,8 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         return True
 
     def _finalize_locked_update(self, session: Any, now: datetime) -> None:
-        """Write the last-update timestamp inside the locked transaction for managed runs."""
+        """Write the waiting specifications, and for managed runs the last-update timestamp."""
+        revise_waiting_specs(session)
         if self._in_managed_run:
             self._set_last_update_timestamp_sync(session, now)
             self._last_update_committed_timestamp = True

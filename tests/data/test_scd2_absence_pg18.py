@@ -4,6 +4,9 @@ import asyncio
 import os
 import threading
 from collections.abc import AsyncIterator
+from collections.abc import Mapping
+from contextlib import asynccontextmanager
+from dataclasses import fields
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -22,12 +25,15 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session as SyncSession
 
+from snapper.application.updaters.symbols import kraken
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.application.updaters.symbols.types import InstrumentMetadataInput
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import Instrument
 from snapper.data.models import InstrumentOrderCapability
 from snapper.data.models import InstrumentSpec
+from snapper.data.models import InstrumentSpecObservationSpan
 from snapper.data.models import InstrumentUnderlyingMapping
 from snapper.data.models import MarketSnapshot
 from snapper.data.models import Operator
@@ -1410,6 +1416,170 @@ async def test_pg18_revise_instrument_serializes_with_symbol_updater_advisory_lo
     assert revised_id > 0
     active = await _assert_single_active(async_repo, Instrument, Instrument.public_id == inst_1)
     assert active[0].symbol_public_id == sym_3
+
+
+def _kraken_pair(observed_at: datetime) -> dict[str, object]:
+    """Describe BTC-USD as the Kraken updater gets it from the venue."""
+    return {
+        "native_symbol": "BTC-USD",
+        "base_currency": "BTC",
+        "quote_currency": "USD",
+        "kraken_websocket_symbol": "BTC/USD",
+        "kraken_rest_symbol": "XXBTZUSD",
+        "ccxt_symbol": "BTC/USD",
+        "metadata": InstrumentMetadataInput(
+            tick_size=0.1,
+            lot_size=0.00000001,
+            min_order_size=0.0001,
+            max_order_size=None,
+            cost_decimals=5,
+            qty_decimals=8,
+            margin_initial=None,
+            position_limit_long=None,
+            position_limit_short=None,
+            status="online",
+            contract_size=None,
+            quantity_unit="base_asset",
+            spec_source="kraken",
+            spec_version="1",
+            spec_observed_at=observed_at,
+            unit_certified=False,
+        ),
+    }
+
+
+@asynccontextmanager
+async def _update_before_its_end(
+    updater: kraken.KrakenSymbolUpdaterService,
+    pair: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[threading.Event]:
+    """Keep an update open right before its end until the event is set."""
+    reached = asyncio.Event()
+    may_end = threading.Event()
+    loop = asyncio.get_running_loop()
+    finalize = updater._finalize_locked_update
+
+    def wait_to_end(session: SyncSession, now: datetime) -> None:
+        """Say that everything else is done, and end when the test wants it."""
+        loop.call_soon_threadsafe(reached.set)
+        assert may_end.wait(_WAIT_TIMEOUT_S)
+        finalize(session, now)
+
+    monkeypatch.setattr(updater, "_finalize_locked_update", wait_to_end)
+    running = asyncio.create_task(updater._update_database([pair]))
+    try:
+        await asyncio.wait_for(reached.wait(), timeout=_WAIT_TIMEOUT_S)
+        yield may_end
+    finally:
+        may_end.set()
+        await running
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reads_first", [True, False])
+async def test_pg18_an_unchanged_symbol_update_keeps_no_signal_waiting(
+    pg_repos: tuple[SQLAlchemyRepository, DatabaseRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    reads_first: bool,
+) -> None:
+    """Take no row lock on an instrument that a symbol update leaves as it is.
+
+    Given: A Kraken pair stored 13 hours ago, and an update that finds it unchanged and is
+        still open. Its specification needs a new observation span after that time.
+    When: The trader looks up the instrument for a signal, which needs the row lock.
+    Then: It gets the instrument at once if the update has read the stored rows first. If the
+        update has looked up every row, the trader has to wait for its end.
+    """
+    async_repo, sync_repo = pg_repos
+    updater = kraken.KrakenSymbolUpdaterService(update_threshold_hours=1, force=True)
+    updater.repository = sync_repo
+    now = datetime.now(UTC)
+    await updater._update_database([_kraken_pair(now - timedelta(hours=13))])
+    async with async_repo.session() as session:
+        stored = (await session.execute(select(Instrument))).scalar_one()
+    if not reads_first:
+        monkeypatch.setattr(kraken, "load_stored_catalog", lambda *_arguments: None)
+    found: str | None = None
+    async with _update_before_its_end(updater, _kraken_pair(now), monkeypatch):
+        try:
+            async with asyncio.timeout(2.0):
+                _, found = await async_repo.ensure_instrument(
+                    stored.symbol_public_id, "kraken", _session_uuid("signal"), 1, datetime.now(UTC)
+                )
+        except TimeoutError:
+            assert not reads_first
+    assert found == (str(stored.public_id) if reads_first else None)
+    async with async_repo.session() as session:
+        spans = (await session.execute(select(InstrumentSpecObservationSpan))).scalars().all()
+        assert len(spans) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commits_first", [True, False])
+async def test_pg18_a_specification_replaced_during_an_update_is_compared_again(
+    pg_repos: tuple[SQLAlchemyRepository, DatabaseRepository],
+    monkeypatch: pytest.MonkeyPatch,
+    commits_first: bool,
+) -> None:
+    """Give the observation of an update to the specification that is open at its end.
+
+    Given: A Kraken pair stored 13 hours ago, and an update that finds it unchanged.
+    When: Another writer, which doesn't take the catalog lock, stores another tick size. It
+        commits before the update compares the specification, or while that waits for the lock.
+    Then: The venue's tick size is stored again, and only that version has the new observation.
+    """
+    async_repo, sync_repo = pg_repos
+    updater = kraken.KrakenSymbolUpdaterService(update_threshold_hours=1, force=True)
+    updater.repository = sync_repo
+    now = datetime.now(UTC)
+    await updater._update_database([_kraken_pair(now - timedelta(hours=13))])
+    async with async_repo.session() as session:
+        instrument = (await session.execute(select(Instrument.public_id))).scalar_one()
+
+    def coarser(stored: InstrumentSpec | None) -> Mapping[str, object]:
+        """Describe the stored specification with another tick size."""
+        values = {field.name: getattr(stored, field.name) for field in fields(InstrumentSpecInput)}
+        return {
+            **values,
+            "instrument_public_id": instrument,
+            "session_id": _session_uuid("other-writer"),
+            "sequence_id": 1,
+            "tick_size": 0.5,
+        }
+
+    async with (
+        _update_before_its_end(updater, _kraken_pair(now), monkeypatch) as may_end,
+        async_repo.session() as session,
+    ):
+        await begin_scd2_write(session)
+        replaced = await upsert_scd2(
+            session,
+            Scd2UpsertSpec(
+                model=InstrumentSpec,
+                match_filters=[InstrumentSpec.instrument_public_id == instrument],
+                bus_time=datetime.now(UTC),
+                decide=coarser,
+            ),
+        )
+        assert replaced.outcome == "updated"
+        if not commits_first:
+            may_end.set()
+            await _wait_for_blocked_lock(async_repo, "instrument_specs")
+        await session.commit()
+
+    async with async_repo.session() as session:
+        versions = (
+            (await session.execute(select(InstrumentSpec).order_by(InstrumentSpec.id)))
+            .scalars()
+            .all()
+        )
+        assert [version.tick_size for version in versions] == [0.1, 0.5, 0.1]
+        assert [version.known_to == KNOWN_TO_MAX for version in versions] == [False, False, True]
+        spans = (await session.execute(select(InstrumentSpecObservationSpan))).scalars().all()
+        assert [span.spec_timestamp for span in spans if span.last_observed_at >= now] == [
+            versions[-1].timestamp
+        ]
 
 
 @pytest.mark.asyncio
