@@ -2102,6 +2102,41 @@ class SpotReconciliationAnchorRow(TypedDict):
     source_watermark_captured_at: datetime
 
 
+class MarginCashCutRow(TypedDict):
+    """Immutable observation and execution boundary for one certified Kraken cash cut."""
+
+    public_id: str
+    wallet_public_id: str
+    exchange: str
+    mode: str
+    method_config_public_id: str
+    method_config_revision_id: int
+    opening_generation_public_id: str
+    account_scope: str
+    credential_public_id: str
+    credential_timestamp: datetime
+    venue_account_state_public_id: str
+    venue_account_observation_id: int
+    terminal_receipt_id: str
+    cutoff_text: str
+    source_watermark: int
+    source_chain_tip: str
+    balances_json: str
+    is_opening: bool
+
+
+class MarginCashCertificateRow(TypedDict):
+    """Immutable link between two certified cash cuts and one native ledger manifest."""
+
+    public_id: str
+    opening_cut_public_id: str
+    closing_cut_public_id: str
+    method_config_public_id: str
+    native_manifest_ref: str
+    evaluation_status: Literal["matched", "mismatched"]
+    authoritative_until: datetime
+
+
 class PortfolioReconciliationEvaluationRow(TypedDict):
     """One raw portfolio reconciliation evaluation supplied to the repository.
 
@@ -2122,6 +2157,7 @@ class PortfolioReconciliationEvaluationRow(TypedDict):
     source_watermark_kind: str | None
     source_watermark: int | None
     source_chain_tip: NotRequired[str | None]
+    margin_certificate_public_id: NotRequired[str | None]
     anchor_public_id: str | None
     expected_json: str | None
     actual_json: str | None
