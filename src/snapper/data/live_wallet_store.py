@@ -95,7 +95,16 @@ class LiveWalletStore(WalletInventory):
             raise ValueError("No active live Kraken wallet")
         return store
 
-    async def _require_credential(self, credential: CredentialVersion) -> None:
+    async def pin_current_credential(self) -> datetime:
+        """Keep the active credential in place and return when its revision began.
+
+        Read the reservations table first to follow the same lock order as
+        :meth:`open` and credential rotation.
+        """
+        await self.session.execute(select(LiveWalletReservation.wallet_id).limit(1))
+        return await self._require_credential(None)
+
+    async def _require_credential(self, credential: CredentialVersion | None) -> datetime:
         """Pin the matching revision until the guarded transaction ends.
 
         A send checks its credential before taking the shared halt lock. A
@@ -103,19 +112,18 @@ class LiveWalletStore(WalletInventory):
         both readers pin the same revision without a lock cycle, while an
         update that retires the revision still has to wait.
         """
-        matching = await self.session.scalar(
-            select(WalletCredential.public_id)
-            .where(
-                *_kraken_credential(self.wallet_id),
+        query = select(WalletCredential.timestamp).where(*_kraken_credential(self.wallet_id))
+        if credential is not None:
+            query = query.where(
                 WalletCredential.public_id == credential.public_id,
                 WalletCredential.timestamp == credential.timestamp,
             )
-            .with_for_update(read=True)
-        )
+        matching = await self.session.scalar(query.with_for_update(read=True))
         if matching is None:
             raise WalletCredentialChangedError(
                 "Kraken wallet credential changed or is missing. Restart the executor."
             )
+        return matching
 
     async def setting(self, key: str) -> str:
         """Read a committed live policy within the admission transaction.

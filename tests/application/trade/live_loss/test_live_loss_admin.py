@@ -53,6 +53,7 @@ from snapper.core.live_loss_risk import AssetMark
 from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.models import Control
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
@@ -1770,14 +1771,14 @@ async def test_reclassification_requires_exact_unique_ids_on_the_reviewed_wallet
     assert states == ["pending"] * 3
 
 
-async def test_reclassification_rolls_back_if_one_revision_cannot_be_written(
+async def test_reclassification_refuses_a_batch_with_a_future_revision(
     wallet_case: WalletCase,
 ) -> None:
-    """Keep the batch and its audit atomic when the temporal writer refuses one row.
+    """Refuse the entire batch if one selected row fails the temporal check.
 
     Given: Two admissible derivatives entries, with one version stamped ahead of this host.
-    When: The administrator selects both entries in one correction.
-    Then: The whole transaction rolls back without a completed correction audit.
+    When: The administrator requests a correction for both entries.
+    Then: The check refuses without changing any revisions or recording a correction audit.
     """
     case = wallet_case
     await case.observation("0")
@@ -1797,7 +1798,10 @@ async def test_reclassification_rolls_back_if_one_revision_cannot_be_written(
     assert states == ["pending", "pending"]
 
 
-@pytest.mark.parametrize("snapshot", ["missing", "stale", "different-account"])
+@pytest.mark.parametrize(
+    "snapshot",
+    ["missing", "stale", "different-account", "rotated-credential", "pre-rotation-snapshot"],
+)
 async def test_reclassification_requires_a_fresh_snapshot_of_the_same_account(
     wallet_case: WalletCase, snapshot: str
 ) -> None:
@@ -1820,9 +1824,15 @@ async def test_reclassification_requires_a_fresh_snapshot_of_the_same_account(
                     observed_at=datetime.now(UTC) - timedelta(minutes=5)
                 )
             )
-        else:
+        elif snapshot == "different-account":
             await session.execute(update(LiveWalletObservation).values(account_id=ACCOUNT_B))
         await session.commit()
+    if snapshot == "rotated-credential":
+        await case.primary.rotate_wallet_credential(
+            case.credential.public_id, "rotated fixture", None, str(uuid7()), 1, datetime.now(UTC)
+        )
+    elif snapshot == "pre-rotation-snapshot":
+        await _rotate_credential(case)
     before = await _status(case)
     assert before.anchor is not None
     with pytest.raises(LiveHaltRequestError) as refused:
@@ -1831,6 +1841,34 @@ async def test_reclassification_requires_a_fresh_snapshot_of_the_same_account(
     after = await _status(case)
     assert after.anchor == before.anchor
     assert [row.ledger_id for row in after.pending_funding] == [result.ledger_id]
+
+
+async def test_reclassification_refuses_if_the_credential_cannot_be_pinned(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the pending result if the credential disappears after the wallet check.
+
+    Given: A verified observation and a pending derivatives result.
+    When: The credential pin finds no current revision after the initial wallet read.
+    Then: The correction refuses without settling the result or creating an audit.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    pin = AsyncMock(side_effect=WalletCredentialChangedError("Credential is gone"))
+    monkeypatch.setattr(LiveWalletStore, "pin_current_credential", pin)
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+    assert refused.value.code == "live_loss_sample_unusable"
+    pin.assert_awaited_once()
+    assert (await _status(case)).pending_funding == before.pending_funding
+    async with case.primary.session() as session:
+        assert await session.scalar(select(func.count()).select_from(Control)) == 0
 
 
 async def test_reclassification_requires_a_human_actor_and_the_current_anchor(
@@ -1862,6 +1900,87 @@ async def test_reclassification_requires_a_human_actor_and_the_current_anchor(
         await _reclassify(case, str(uuid7()), [result.ledger_id])
     assert anchor_refused.value.code == "live_loss_anchor_mismatch"
     assert (await _status(case)).pending_funding == before.pending_funding
+
+
+async def test_reclassification_refuses_an_anchor_ahead_of_the_admin_clock(
+    wallet_case: WalletCase,
+) -> None:
+    """Keep the funding gate closed if the correction would predate its anchor.
+
+    Given: A pending derivatives result and a reviewed anchor stamped a minute ahead.
+    When: An administrator attempts to reclassify the result.
+    Then: The pending version, exposure block and audit remain intact.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    revisions = select(
+        LiveLossFunding.id,
+        LiveLossFunding.state,
+        LiveLossFunding.timestamp,
+        LiveLossFunding.known_to,
+    ).where(LiveLossFunding.ledger_id == result.ledger_id)
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.execute(
+            update(LiveLossAnchor).values(timestamp=datetime.now(UTC) + timedelta(minutes=1))
+        )
+        await session.commit()
+        original_revision = (await session.execute(revisions)).one()
+    before = await _status(case)
+    assert before.anchor is not None
+    assert before.exposure_block == "live_loss_funding_unconfirmed"
+    with pytest.raises(LiveLossClockError):
+        await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+    after = await _status(case)
+    assert after.anchor == before.anchor and after.pending_funding == before.pending_funding
+    assert after.exposure_block == before.exposure_block
+    async with case.primary.session() as session:
+        assert (await session.execute(revisions)).one() == original_revision
+        assert await session.scalar(select(func.count()).select_from(Control)) == 0
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_reclassification_pins_the_credential_until_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the observation's credential current while committing the correction.
+
+    Given: A verified account observation and a pending derivatives result.
+    When: An administrator reclassifies the result before committing that transaction.
+    Then: Another reader can share the credential, and rotation must wait for the commit.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        await case.observation("0")
+        result = _pending_result(case, "candidate")
+        async with case.primary.session() as session:
+            session.add(result)
+            await session.commit()
+        before = await _status(case)
+        assert before.anchor is not None
+        credential_id = case.credential.public_id
+        query = select(WalletCredential.public_id).where(
+            WalletCredential.public_id == credential_id
+        )
+        exclusive = query.with_for_update(nowait=True)
+        async with case.primary.session() as writer:
+            corrected = await reclassify_futures_results(
+                writer, _request(case), [result.ledger_id], anchor_id=before.anchor.anchor_id
+            )
+            assert not corrected.pending_funding
+            async with case.rival.session() as other:
+                assert (
+                    await other.scalar(query.with_for_update(read=True, nowait=True))
+                    == credential_id
+                )
+                with pytest.raises(DBAPIError) as blocked:
+                    await other.scalar(exclusive)
+                assert getattr(blocked.value.orig, "sqlstate", None) == "55P03"
+            await writer.commit()
+        async with case.rival.session() as other:
+            assert await other.scalar(exclusive) == credential_id
+        after = await _status(case)
+        assert after.anchor == before.anchor and not after.pending_funding
 
 
 async def test_lagging_admin_clock_is_unavailable(wallet_case: WalletCase) -> None:

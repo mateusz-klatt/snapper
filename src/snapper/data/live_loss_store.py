@@ -8,7 +8,8 @@ never interleave.
 Funding is scoped to the Kraken account and ledger ID, matching the unique
 index and each version's lookup key. Pending funding must be visible to the
 wallet guarding the account even if another wallet originally observed it.
-The recorded wallet is provenance for the funding, never its lookup scope.
+The operator correction also verifies the recorded wallet as provenance
+before it changes the classification of an explicitly reviewed result.
 """
 
 from collections.abc import Collection

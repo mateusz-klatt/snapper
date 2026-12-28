@@ -12933,7 +12933,7 @@ the operator actually runs on, so we keep the full pack.
   per page on cold reads."""
 
 
-def _register_sqlite_fk_pragma(engine: Any) -> None:
+def _register_sqlite_fk_pragma(engine: Any, *, track: bool = True) -> None:
     """Register per-connection SQLite PRAGMAs for foreign keys + write tuning.
 
     SQLite disables foreign-key enforcement by default; this event
@@ -12949,6 +12949,7 @@ def _register_sqlite_fk_pragma(engine: Any) -> None:
 
     Args:
         engine: Sync or async-sync SQLAlchemy engine to register on.
+        track: Whether :func:`dispose_repositories` closes the connections.
     """
     if not isinstance(engine, SyncEngine):
         return
@@ -12956,7 +12957,7 @@ def _register_sqlite_fk_pragma(engine: Any) -> None:
     @event.listens_for(engine, "connect")
     def _set_sqlite_pragmas(dbapi_connection: Any, _connection_record: Any) -> None:
         driver_connection = getattr(dbapi_connection, "driver_connection", None)
-        if driver_connection is not None and hasattr(driver_connection, "close"):
+        if track and driver_connection is not None and hasattr(driver_connection, "close"):
             _live_aiosqlite_connections[id(driver_connection)] = cast(
                 _ClosableConnection, driver_connection
             )
@@ -13228,7 +13229,9 @@ class SQLAlchemyRepository(Repository):
         session_factory: Async session factory.
     """
 
-    def __init__(self, db_url: str, *, application_name: str | None = None) -> None:
+    def __init__(
+        self, db_url: str, *, application_name: str | None = None, caller_disposes: bool = False
+    ) -> None:
         """Initialize repository with database URL.
 
         Named connections select startup settings from the URL's scheme, so
@@ -13273,6 +13276,9 @@ class SQLAlchemyRepository(Repository):
                 (e.g., 'sqlite+aiosqlite:///./data/db.sqlite').
             application_name: Optional printable ASCII name of at most 63 bytes
                 sent when opening each PostgreSQL connection.
+            caller_disposes: Whether the caller disposes of the engine itself. A connection
+                belongs to the event loop that opened it, so an engine of another loop than
+                the server's needs this. :func:`dispose_repositories` then leaves it alone.
         """
         if application_name is not None and (
             len(application_name) > 63
@@ -13314,12 +13320,18 @@ class SQLAlchemyRepository(Repository):
             db_url, connect_args=connect_args, **engine_kwargs
         )
         if is_sqlite:
-            _register_sqlite_fk_pragma(self.engine.sync_engine)
+            _register_sqlite_fk_pragma(self.engine.sync_engine, track=not caller_disposes)
         self.session_factory = async_sessionmaker(
             self.engine, expire_on_commit=False, class_=AsyncSession
         )
         self._portfolio_reconciliation_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._spot_asset_precision_evidence_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._register_for_disposal(by_caller=caller_disposes)
+
+    def _register_for_disposal(self, *, by_caller: bool) -> None:
+        """Let :func:`dispose_repositories` find this engine, unless its caller disposes of it."""
+        if by_caller:
+            return
         _live_sqlalchemy_repositories.add(self)
         with suppress(TypeError):
             _live_sqlalchemy_engines.add(self.engine)

@@ -1,11 +1,13 @@
 """Exercise timing through actual handlers, services and pure core construction."""
 
+import asyncio
 import json
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import Literal
 from typing import cast
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import FastAPI
@@ -184,7 +186,8 @@ async def test_actual_handler_and_service_stage_wiring(
     app = FastAPI()
     app.state.rest_tracker = SequenceTracker()
     request = Request(
-        {"type": "http", "method": "GET", "path": "/not-logged", "headers": [], "app": app}
+        {"type": "http", "method": "GET", "path": "/not-logged", "headers": [], "app": app},
+        receive=AsyncMock(side_effect=asyncio.Event().wait),
     )
     principal = AuthPrincipal(username="private-username-sentinel", role=UserRole.AUDITOR)
     handler = (

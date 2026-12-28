@@ -2286,13 +2286,15 @@ and anchor before changing anything. Use the existing `snapper stop-live-trading
 
 The following are independent examples. Replace the placeholders with reviewed
 IDs. The operator must be an active administrator. Each change writes an audit
-record. A confirmation returns a new anchor ID. Repeat `--ledger-id` once
-per reviewed entry. Snapper computes the EUR adjustment from the stored
-Kraken ledger entry and price evidence.
+record. Repeat `--ledger-id` once per reviewed entry. Use `confirm-funding`
+for genuine deposits or withdrawals. Snapper computes the EUR adjustment from
+the stored Kraken ledger entry and price evidence. Confirmation returns a new
+anchor ID.
 
 ```shell
 snapper live-loss seal --wallet WALLET_UUID --operator NAME --reason "Opening equity verified" --confirm-no-pending-withdrawals
 snapper live-loss confirm-funding --wallet WALLET_UUID --operator NAME --reason "Deposit settled" --anchor-id ANCHOR_UUID --ledger-id LEDGER_ID
+snapper live-loss reclassify-futures-results --wallet WALLET_UUID --operator NAME --reason "Futures results verified" --anchor-id ANCHOR_UUID --ledger-id LEDGER_ID
 snapper live-loss re-anchor --wallet WALLET_UUID --operator NAME --reason "New budget approved" --anchor-id ANCHOR_UUID --confirm-new-budget --confirm-no-pending-withdrawals
 ```
 
@@ -2308,6 +2310,12 @@ confirming the entry. A funding confirmation refused because the CLI operator
 is missing or lacks administrator permission writes a
 `live-loss-funding-refused` audit. See
 [Confirming ledger funding](operations.md#confirming-ledger-funding).
+
+Use `reclassify-futures-results` for reviewed Futures trades, periodic funding
+and automatic collateral conversions that an earlier version recorded as
+pending external funding. The correction preserves the anchor, loss budget and
+latch. See [Correcting stored Futures results](operations.md#correcting-stored-futures-results)
+for the preflight and audit checks.
 
 A replacement wallet on the same Kraken account remains blocked while the old
 wallet's anchor is open. An active human administrator can close that budget

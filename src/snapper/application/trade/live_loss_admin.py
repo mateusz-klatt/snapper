@@ -49,6 +49,7 @@ from snapper.data.live_loss_store import sample_holdings
 from snapper.data.live_loss_store import sample_prices
 from snapper.data.live_loss_store import sample_read_window
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.data.live_wallet_store import WalletCredentialChangedError
 from snapper.data.live_wallet_store import live_kraken_wallet_ids
 from snapper.data.models import LiveLossAnchor
 from snapper.data.models import LiveLossFunding
@@ -318,7 +319,19 @@ async def reclassify_futures_results(
         )
     pending = [row for row in entries if row.state == "pending"]
     if pending:
-        await work.account_snapshot(LiveWalletStore(session, work.store.wallet_id))
+        require_clock(work.clock, anchor.timestamp)
+        for row in pending:
+            require_clock(work.clock, row.timestamp)
+        wallet = LiveWalletStore(session, work.store.wallet_id)
+        try:
+            credential_since = await wallet.pin_current_credential()
+        except WalletCredentialChangedError as exc:
+            raise _unusable(
+                "The wallet has no current Kraken credential. Retry after a new sample"
+            ) from exc
+        snapshot = await work.account_snapshot(wallet)
+        if snapshot.requested_at < credential_since:
+            raise _unusable("The wallet snapshot predates the current Kraken credential")
         for row in pending:
             await work.store.mark_funding_baseline(row, work.clock, actor=request.actor.name)
         work.audit(

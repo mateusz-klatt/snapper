@@ -2547,7 +2547,14 @@ Read `snapper live-loss status` and match the wallet, Kraken account, current
 anchor and each pending ID against the exchange ledger. An active
 administrator can run `snapper live-loss reclassify-futures-results` with
 `--wallet`, `--anchor-id`, `--operator`, `--reason` and one `--ledger-id` for
-each reviewed posting. A fresh wallet snapshot must identify the same account.
+each reviewed posting. A fresh wallet snapshot from the current credential's
+lifetime must identify the same account. The command keeps that credential
+current through the correction and refuses a write if the host clock is
+more than five seconds behind the anchor.
+
+Before applying the correction, verify the exact selection on the target
+database with a read-only check. Afterward, read the status and verify which
+pending entries remain.
 
 The command accepts `derivativesfuturestrade`, `derivativesfundingratechange`
 and `derivativesflexconversion`. It moves eligible pending entries to baseline,

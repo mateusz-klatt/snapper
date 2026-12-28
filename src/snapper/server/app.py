@@ -280,6 +280,7 @@ from snapper.server.operator_routes import router as operator_router
 from snapper.server.order_proposal_routes import router as order_proposal_router
 from snapper.server.order_routes import router as order_router
 from snapper.server.paired_execution_routes import router as paired_execution_router
+from snapper.server.pnl_read_guard import finish_pnl_reads
 from snapper.server.portfolio_timeline_routes import router as portfolio_timeline_router
 from snapper.server.position_cycle_routes import router as position_cycle_router
 from snapper.server.position_display import build_position_payloads
@@ -414,6 +415,12 @@ def _shutdown_user_service_publisher(app: FastAPI) -> None:
     shutdown_audit_publisher(publisher, context)
     app.state.user_service_publisher = None
     app.state.user_service_publisher_context = None
+
+
+async def _close_databases() -> None:
+    """Let the last P&L read close its own connections, then close the server's."""
+    await finish_pnl_reads()
+    await dispose_repositories()
 
 
 def _clear_runtime_singletons() -> None:
@@ -1520,7 +1527,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         get_ai_review_service().set_shard_ownership(None)
         _shutdown_user_service_publisher(app)
         _clear_runtime_singletons()
-        await dispose_repositories()
+        await _close_databases()
         logger.info("Application shutdown complete")
 
 
