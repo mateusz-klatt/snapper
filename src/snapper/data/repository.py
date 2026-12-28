@@ -49865,6 +49865,10 @@ class AndroidDeviceStore:
         )
 
 
+class _AndroidConfigurationHistoryError(AndroidConfigurationError):
+    """The proposed ID appeared in history after a different or absent head was read."""
+
+
 class AndroidConfigurationStore:
     """Persisted predecessor CAS prevents stale processes from reactivating a project."""
 
@@ -49897,11 +49901,26 @@ class AndroidConfigurationStore:
         expected: str | None,
         write: RegistrationWrite,
     ) -> None:
-        """Activate once at composition startup, refusing stale or retired identities."""
+        """Accept a concurrent startup only if its committed head has identical public options.
+
+        A peer can commit between the head and history reads, or before our insert.
+        Recheck both races in a fresh session without retrying the write.
+
+        Args:
+            configuration: Public identity and options of the local sender.
+            expected: Revision observed before the proposed change.
+            write: Provenance for a new head.
+
+        Raises:
+            AndroidConfigurationError: Stale revision, changed options or a retired ID.
+        """
         try:
             async with self.repo.session() as session:
                 await self._activate(session, configuration, expected, write)
                 await session.commit()
+        except _AndroidConfigurationHistoryError:
+            if not await self.matches(configuration):
+                raise
         except IntegrityError:
             if not await self.matches(configuration):
                 raise AndroidConfigurationError("android_push_configuration_changed") from None
@@ -49993,7 +50012,7 @@ class AndroidConfigurationStore:
             .limit(1)
         )
         if previous is not None:
-            raise AndroidConfigurationError("android_push_configuration_retired")
+            raise _AndroidConfigurationHistoryError("android_push_configuration_retired")
         return False
 
     async def _activate(
