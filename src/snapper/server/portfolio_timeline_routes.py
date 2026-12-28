@@ -26,6 +26,10 @@ of money truth, so it stays on the trade plane; a read-granted caller looking at
 a scope that has no anchor yet gets the honest no-anchor response rather than a
 silently created one. Splitting the two is what keeps this endpoint on the read
 plane without letting a read grant author the ledger's starting point.
+
+Both endpoints read through :func:`guarded_pnl_read`: on a thread of their own, one
+read at a time and only for so long. The server's event loop, which orders and
+heartbeats share, stays free however long the window is.
 """
 
 from collections.abc import Sequence
@@ -79,6 +83,7 @@ from snapper.application.portfolio.pnl_timeline_service import PnlSeriesReadPoli
 from snapper.application.portfolio.pnl_timeline_service import PnlSignalMarker
 from snapper.application.portfolio.pnl_timeline_service import PnlTimelineMarker
 from snapper.application.portfolio.pnl_timeline_service import PnlWalletSeriesResult
+from snapper.application.portfolio.pnl_timeline_service import PnlWalletTimelineResult
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_series
 from snapper.application.portfolio.pnl_timeline_service import build_wallet_pnl_timeline
 from snapper.auth.client_compatibility import is_legacy_ios_client
@@ -92,6 +97,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository_types import PnlTimelineAppliedAnnulment
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server.dependencies import get_repository_dependency
+from snapper.server.pnl_read_guard import guarded_pnl_read
 from snapper.server.scoping import resolve_readable_wallets
 from snapper.server.scoping import resolve_tradable_wallets
 
@@ -126,6 +132,12 @@ _PNL_TIMELINE_STREAM: Final[str] = "rest.portfolio_pnl_timeline"
 _INTERNAL_ERROR_DETAIL: Final[str] = "Failed to build P&L series"
 
 _INTERNAL_TIMELINE_ERROR_DETAIL: Final[str] = "Failed to build P&L timeline"
+
+_BAD_REQUEST_DESCRIPTION: Final[str] = (
+    "Missing or invalid scope/window/horizon parameters, or a read that took too long"
+)
+
+_BUSY_DESCRIPTION: Final[str] = "Another P&L read is still running"
 
 _LEGACY_IOS_PNL_REASONS: Final[dict[PnlIncompletenessReason, PnlIncompletenessReason]] = {
     "instrument_sum_unrepresentable": "instrument_reconciliation_failed",
@@ -363,6 +375,17 @@ async def _validate_timeline_request(
     )
 
 
+def _read_policy(validated: _ValidatedTimelineRequest) -> PnlSeriesReadPolicy:
+    """State what a public read of this validated request may do and disclose."""
+    return PnlSeriesReadPolicy(
+        allow_anchor_creation=validated.allow_anchor_creation,
+        current_truth=validated.current_truth,
+        current_truth_horizon=validated.current_truth,
+        carry_valuation=carry_valuation_enabled(),
+        public_read=True,
+    )
+
+
 def _point_payload(
     point: PnlTimelinePoint,
     overlay: PnlPointEquityOverlay,
@@ -552,8 +575,9 @@ def _marker_data(marker: PnlTimelineMarker) -> PnlTimelineMarkerData:
     "/pnl/series",
     dependencies=[Depends(set_client_contract_response_headers)],
     responses={
-        400: {"description": "Missing or invalid scope/window/horizon parameters"},
+        400: {"description": _BAD_REQUEST_DESCRIPTION},
         500: {"description": _INTERNAL_ERROR_DETAIL},
+        503: {"description": _BUSY_DESCRIPTION},
     },
 )
 @observe_pnl_read("series")
@@ -627,9 +651,13 @@ async def get_pnl_series(
         as_of,
         valuation_ccy,
     )
-    try:
-        result = await build_wallet_pnl_series(
-            repo,
+
+    async def read(
+        reader: Repository,
+    ) -> tuple[PnlWalletSeriesResult, list[PnlTimelinePointData]]:
+        """Rebuild the series and its transport points in the guarded read."""
+        series = await build_wallet_pnl_series(
+            reader,
             validated.wallet_public_id,
             validated.mode,
             validated.window_from,
@@ -637,14 +665,13 @@ async def get_pnl_series(
             validated.granularity,
             validated.as_of,
             validated.valuation_ccy,
-            policy=PnlSeriesReadPolicy(
-                allow_anchor_creation=validated.allow_anchor_creation,
-                current_truth=validated.current_truth,
-                current_truth_horizon=validated.current_truth,
-                carry_valuation=carry_valuation_enabled(),
-                public_read=True,
-            ),
+            policy=_read_policy(validated),
         )
+        legacy_ios = is_legacy_ios_client(request.headers.get("user-agent", ""))
+        return series, _point_data(series, legacy_ios=legacy_ios)
+
+    try:
+        result, points = await guarded_pnl_read(request, repo, read)
         tracker: SequenceTracker = request.app.state.rest_tracker
         sid = tracker.session_id
         seq = tracker.next_sequence(_PNL_SERIES_STREAM)
@@ -675,9 +702,7 @@ async def get_pnl_series(
             calc_version=PNL_TIMELINE_CALC_VERSION,
             equity_coverage=_coverage_data(result.equity_coverage),
             execution_history=_execution_history_data(result.applied_annulments),
-            points=_point_data(
-                result, legacy_ios=is_legacy_ios_client(request.headers.get("user-agent", ""))
-            ),
+            points=points,
         )
         return PnlSeriesResponse(
             public_id=str(uuid7()),
@@ -686,6 +711,8 @@ async def get_pnl_series(
             sequence_id=seq,
             payload=payload,
         )
+    except HTTPException:
+        raise
     except PnlTimelineWorkBudgetError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -702,8 +729,9 @@ async def get_pnl_series(
 @router.get(
     "/pnl/timeline",
     responses={
-        400: {"description": "Missing or invalid scope/window/horizon parameters"},
+        400: {"description": _BAD_REQUEST_DESCRIPTION},
         500: {"description": _INTERNAL_TIMELINE_ERROR_DETAIL},
+        503: {"description": _BUSY_DESCRIPTION},
     },
 )
 @observe_pnl_read("timeline")
@@ -773,9 +801,13 @@ async def get_pnl_timeline(
         as_of,
         valuation_ccy,
     )
-    try:
-        result = await build_wallet_pnl_timeline(
-            repo,
+
+    async def read(
+        reader: Repository,
+    ) -> tuple[PnlWalletTimelineResult, list[PnlTimelinePointData]]:
+        """Rebuild the timeline and its transport points in the guarded read."""
+        timeline = await build_wallet_pnl_timeline(
+            reader,
             validated.wallet_public_id,
             validated.mode,
             validated.window_from,
@@ -783,14 +815,12 @@ async def get_pnl_timeline(
             validated.granularity,
             validated.as_of,
             validated.valuation_ccy,
-            policy=PnlSeriesReadPolicy(
-                allow_anchor_creation=validated.allow_anchor_creation,
-                current_truth=validated.current_truth,
-                current_truth_horizon=validated.current_truth,
-                carry_valuation=carry_valuation_enabled(),
-                public_read=True,
-            ),
+            policy=_read_policy(validated),
         )
+        return timeline, _point_data(timeline.series)
+
+    try:
+        result, points = await guarded_pnl_read(request, repo, read)
         tracker: SequenceTracker = request.app.state.rest_tracker
         sid = tracker.session_id
         seq = tracker.next_sequence(_PNL_TIMELINE_STREAM)
@@ -821,7 +851,7 @@ async def get_pnl_timeline(
             calc_version=PNL_TIMELINE_CALC_VERSION,
             equity_coverage=_coverage_data(result.series.equity_coverage),
             execution_history=_execution_history_data(result.applied_annulments),
-            points=_point_data(result.series),
+            points=points,
             marker_limit=result.marker_limit,
             markers_truncated=result.markers_truncated,
             markers=[_marker_data(marker) for marker in result.markers],
@@ -833,6 +863,8 @@ async def get_pnl_timeline(
             sequence_id=seq,
             payload=payload,
         )
+    except HTTPException:
+        raise
     except PnlTimelineWorkBudgetError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

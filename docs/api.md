@@ -1855,6 +1855,11 @@ markers.
 Invalid or excessive windows return 400. Both routes return 403 for a wallet
 outside the caller's permission-derived accessible set.
 
+The server computes one P&L read at a time, beside its event loop. A request that
+waits longer than 30 seconds for the read in front returns 503 and can be sent again.
+A read that takes longer than 60 seconds is stopped and returns 400 with the advice
+to shorten the window. Closing the connection stops the read as well.
+
 For Live requests, omit both `to` and `as_of`. The server captures one UTC
 instant and uses it as both the inclusive end and the knowledge horizon, so
 browser clock skew cannot place the requested end after its own horizon. The

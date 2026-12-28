@@ -1035,7 +1035,7 @@ logging failure leaves the handler result unchanged.
 
 | Field | Measured interval |
 | --- | --- |
-| `handler_ms` | Handler execution after dependency resolution and before response serialization and transfer |
+| `handler_ms` | Handler execution after dependency resolution and before response serialization and transfer; includes up to 30 seconds of waiting for the P&L read in front |
 | `series_ms` | Inclusive series service execution |
 | `prefix_ms` | Shared evidence preload for a timeline request |
 | `fx_ms` | Inclusive FX loading and resolution |
