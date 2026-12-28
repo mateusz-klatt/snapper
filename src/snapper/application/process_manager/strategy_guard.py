@@ -257,6 +257,9 @@ async def read_live_configs(
 ) -> list[JsonObject]:
     """Collect the live configs in force: the stored one and that of each running launch.
 
+    Only a strategy has to say what it was started with. A task may record its
+    run in any shape, and it holds nothing.
+
     Args:
         repository: Repository holding the process runs.
         name: Process name.
@@ -266,8 +269,8 @@ async def read_live_configs(
         Every live config among them, empty when the process isn't live.
 
     Raises:
-        StrategyScopeError: A running launch doesn't say what it was started
-            with, or trades live without naming its wallet.
+        StrategyScopeError: A running launch of a strategy doesn't say what it
+            was started with, or trades live without naming its wallet.
     """
     async with repository.session() as session:
         launches = await session.scalars(
@@ -277,11 +280,14 @@ async def read_live_configs(
                 where_current_revision(ProcessRun.known_to),
             )
         )
+    is_strategy = classify_process_config(name, config).treat_as_strategy
     configs = [config]
     for launch in launches:
         parameters = (launch or {}).get("parameters")
         if not isinstance(parameters, dict):
-            raise StrategyScopeError("a running launch has no recorded parameters")
+            if is_strategy:
+                raise StrategyScopeError("a running launch has no recorded parameters")
+            continue
         launched: JsonObject = {**config, "parameters": parameters}
         if _is_live(name, launched) and not parameters.get("wallet_public_id"):
             raise StrategyScopeError("a running live launch names no wallet")

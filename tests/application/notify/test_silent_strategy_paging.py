@@ -254,6 +254,28 @@ async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, ena
         assert pages[0].payload["reason"] == "exposure_unreadable"
 
 
+async def test_a_task_with_an_unusual_run_record_is_no_silent_strategy(case: _Case) -> None:
+    """A task isn't reported as a strategy that can't be read.
+
+    Given: An enabled task whose killed run still counts as running. Its
+        command line tool recorded the parameters without the usual wrapper.
+    When: The notifier scans for ten minutes.
+    Then: Nobody is paged and no warning is logged.
+    """
+    await case.strategy.store_process("btc", role="task", parameters={"days_back": 30})
+    await case.strategy.launch_record({"symbols": [], "days_back": 30})
+    lines: list[str] = []
+    handler = logger.add(lambda line: lines.append(str(line)), level="WARNING", format="{message}")
+    try:
+        notifier = case.notifier()
+        await case.scan(notifier, 0)
+        assert await case.scan(notifier, 9) == []
+        assert await case.scan(notifier, 10) == []
+    finally:
+        logger.remove(handler)
+    assert lines == []
+
+
 async def test_owners_only_see_their_own_wallet(case: _Case) -> None:
     """A strategy that moves between wallets doesn't tell one owner about the other.
 
