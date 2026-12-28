@@ -504,7 +504,7 @@ async def test_pg_rotation_rechecks_the_current_revision_after_waiting_for_the_w
             original["public_id"], "winner", None, SESSION, 3, later
         )
         resume.set()
-    current = await pg_repository.get_active_credential(exchange, WALLET, later)
+    current = await pg_repository.get_active_credential(exchange, WALLET, winner["timestamp"])
     assert current is not None and current["public_id"] == winner["public_id"]
 
 

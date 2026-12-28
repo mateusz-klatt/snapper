@@ -115,7 +115,7 @@ async def test_backdated_rotation_cannot_reopen_a_closed_credential(
             original["public_id"], "stale", None, SESSION, 3, earlier
         )
     previous = await repository.get_active_credential(exchange, WALLET, earlier)
-    current = await repository.get_active_credential(exchange, WALLET, later)
+    current = await repository.get_active_credential(exchange, WALLET, winner["timestamp"])
     assert previous is not None and previous["public_id"] == original["public_id"]
     assert current is not None and current["public_id"] == winner["public_id"]
 
