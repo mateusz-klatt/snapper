@@ -468,8 +468,9 @@ def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> No
         ({"pages": [dict(_page(), entries={})]}, "malformed_pages_json"),
         ({"seen_tokens": "c1"}, "malformed_pages_json"),
         ({"seen_tokens": [1]}, "malformed_pages_json"),
+        ({"seen_tokens": [None]}, "malformed_pages_json"),
         ({"seen_tokens": [""]}, "malformed_pages_json"),
-        ({"seen_tokens": [" c1"]}, "malformed_pages_json"),
+        ({"seen_tokens": ["   "]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="not-a-timestamp")]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="1970-01-01T00:03:21")]}, "malformed_pages_json"),
         ({"pages": [_page(requested_at="1970-01-01T01:03:21+01:00")]}, "malformed_pages_json"),
@@ -536,6 +537,7 @@ def test_refuses_invalid_schema(fields: JsonObject, reason: str) -> None:
     [
         ({"resume_token": "unlinked"}, "incomplete_window_start"),
         ({"resume_token": ""}, "cursor_chain_break"),
+        ({"resume_token": "   "}, "cursor_chain_break"),
         ({"next_token": 10}, "cursor_chain_break"),
         ({"next_token": "right "}, "cursor_chain_break"),
         ({"pages": [_page(requested="unlinked")]}, "cursor_chain_break"),
@@ -726,19 +728,20 @@ def test_refuses_unsettled_earlier_stitched_chain() -> None:
 
 
 def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
-    """Certify initial -> empty ledger_backlog no-op -> terminal with ``seen_tokens``."""
+    """Certify initial -> empty ledger_backlog no-op -> terminal with opaque cursor spaces."""
+    cursor = "cursor: next "
     initial_at = _EPOCH + timedelta(seconds=202)
     noop_at = _EPOCH + timedelta(seconds=205)
     terminal_at = _EPOCH + timedelta(seconds=208)
     initial = replace(
         _receipt(
             "initial",
-            next_token="c1",
+            next_token=cursor,
             seen_tokens=[],
             pages=[
                 _page(
                     _entry("first"),
-                    next_cursor="c1",
+                    next_cursor=cursor,
                     requested_at=initial_at.isoformat(),
                     completed_at=(initial_at + timedelta(microseconds=50)).isoformat(),
                 )
@@ -751,9 +754,9 @@ def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
     noop = replace(
         _receipt(
             "noop",
-            resume_token="c1",
-            next_token="c1",
-            seen_tokens=["c1"],
+            resume_token=cursor,
+            next_token=cursor,
+            seen_tokens=[cursor],
             pages=[],
         ),
         previous_observation_id="initial",
@@ -764,13 +767,33 @@ def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
     terminal = replace(
         _receipt(
             "terminal",
-            resume_token="c1",
+            resume_token=cursor,
             next_token=None,
-            seen_tokens=["c1"],
+            seen_tokens=[cursor],
             pages=[
                 _page(
                     _entry("second"),
-                    requested="c1",
+                    requested=cursor,
+                    requested_at=terminal_at.isoformat(),
+                    completed_at=(terminal_at + timedelta(microseconds=50)).isoformat(),
+                )
+            ],
+        ),
+        previous_observation_id="noop",
+        evidence_status=None,
+        started_at=terminal_at,
+        completed_at=terminal_at + timedelta(microseconds=100),
+    )
+    trimmed = replace(
+        _receipt(
+            "terminal",
+            resume_token=cursor.strip(),
+            next_token=None,
+            seen_tokens=[cursor.strip()],
+            pages=[
+                _page(
+                    _entry("second"),
+                    requested=cursor.strip(),
                     requested_at=terminal_at.isoformat(),
                     completed_at=(terminal_at + timedelta(microseconds=50)).isoformat(),
                 )
@@ -787,12 +810,19 @@ def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
         wallet_public_id=_WALLET,
         settle_margin_seconds=Decimal("1"),
     )
+    mismatched = certify_native_window(
+        (NativeWindowChain((trimmed, noop, initial), "terminal"),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
 
     assert proof.certified is True
     assert proof.reason is None
     assert proof.first_requested_at == initial_at
     assert proof.terminal_requested_at == terminal_at
     assert [row.venue_ledger_id for row in proof.postings] == ["first", "second"]
+    assert mismatched.certified is False
+    assert mismatched.reason == "cursor_chain_break"
 
 
 @pytest.mark.parametrize(

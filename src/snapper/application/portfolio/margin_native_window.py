@@ -19,6 +19,7 @@ from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledger_cursor_token
 
 _FORMAT = "kraken_native_cursor_v1"
 _RECEIPT_KEYS = {"format", "scope", "logical_start_second", "resume_token", "next_token", "pages"}
@@ -222,10 +223,11 @@ def _read_scope(value: JsonValue) -> NativeLedgerScope:
 
 
 def _read_cursor(value: JsonValue) -> str | None:
-    """Accept a null cursor or an opaque, nonempty string."""
-    if value is None:
-        return None
-    return _unpadded_text(value, "cursor_chain_break")
+    """Accept a null cursor or preserve a non-blank opaque token verbatim."""
+    try:
+        return parse_ledger_cursor_token(value)
+    except ValueError as exc:
+        raise _InvalidEvidenceError("cursor_chain_break") from exc
 
 
 def _validate_seen_tokens(value: JsonValue) -> None:
@@ -233,7 +235,12 @@ def _validate_seen_tokens(value: JsonValue) -> None:
     if not isinstance(value, list):
         raise _InvalidEvidenceError("malformed_pages_json")
     for token in value:
-        _unpadded_text(token, "malformed_pages_json")
+        try:
+            parsed = parse_ledger_cursor_token(token)
+        except ValueError as exc:
+            raise _InvalidEvidenceError("malformed_pages_json") from exc
+        if parsed is None:
+            raise _InvalidEvidenceError("malformed_pages_json")
 
 
 def _read_payload(pages_json: str) -> _NativePayload:
