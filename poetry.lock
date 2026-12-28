@@ -5708,14 +5708,14 @@ filelock = ">=3.16.1"
 
 [[package]]
 name = "python-dotenv"
-version = "1.2.4"
+version = "1.2.5"
 description = "Read key-value pairs from a .env file and set them as environment variables"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "python_dotenv-1.2.4-py3-none-any.whl", hash = "sha256:42269a8a5b3fd54ffa6f3d84b18abed50064717576b4ecf03dc4a55d8aa04fdc"},
-    {file = "python_dotenv-1.2.4.tar.gz", hash = "sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0"},
+    {file = "python_dotenv-1.2.5-py3-none-any.whl", hash = "sha256:073c49d7fb901a4825ab4a42bb8c4b18e1a13b7b920344888a6f40dc1f9ae300"},
+    {file = "python_dotenv-1.2.5.tar.gz", hash = "sha256:1167a9181eac99aaee333b23145ef2c9c4f616bb079738aa7f4ccd2bbcaac245"},
 ]
 
 [package.extras]
@@ -7307,14 +7307,14 @@ files = [
 
 [[package]]
 name = "types-pyyaml"
-version = "6.0.12.20261223"
+version = "6.0.12.20261226"
 description = "Typing stubs for PyYAML"
 optional = false
 python-versions = ">=3.10"
 groups = ["dev"]
 files = [
-    {file = "types_pyyaml-6.0.12.20261223-py3-none-any.whl", hash = "sha256:44e1b677c9ef8ef5aec744fcba218e7dc44e3d950ada971fdcbe447f617b46be"},
-    {file = "types_pyyaml-6.0.12.20261223.tar.gz", hash = "sha256:f5aaa733554cdeaa0095d8a4681ac931c11b5966a0f97341f99c94e4a6f4e640"},
+    {file = "types_pyyaml-6.0.12.20261226-py3-none-any.whl", hash = "sha256:2d7464f60c2ebd63502e8498f3d5dd04c5eb36b22bf2610855ca9a73ed5809c3"},
+    {file = "types_pyyaml-6.0.12.20261226.tar.gz", hash = "sha256:bc72ae110960900c6538e9c1e734d8a79f322479984ed85a1dbd4e0198da20b1"},
 ]
 
 [[package]]
@@ -8318,4 +8318,4 @@ test = ["pytest"]
 [metadata]
 lock-version = "2.1"
 python-versions = "^3.14"
-content-hash = "94ede8e3d3e558093a686bb5b19556d137e1e1645a283e07498afddc036a3d4f"
+content-hash = "319b77f9f1b8cb7d10da7a2dccd9cd4e56bec6be2204e8e7c83ce51c9a73af43"
