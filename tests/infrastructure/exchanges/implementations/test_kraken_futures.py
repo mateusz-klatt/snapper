@@ -2571,36 +2571,77 @@ class TestOrderMethods:
         cancel_call.assert_called_once_with(order_id="ord-123")
 
     @pytest.mark.asyncio
-    async def test_cancel_order_without_status_reraises_read_back_failure(
-        self, auth_client: KrakenFuturesExchangeClient
+    @pytest.mark.parametrize(
+        "cancel_reply",
+        [
+            pytest.param({"cancelStatus": {}}, id="missing-status"),
+            pytest.param({"result": "success", "cancelStatus": {}}, id="success-missing-status"),
+            pytest.param({}, id="missing-cancel-status"),
+            pytest.param(
+                {
+                    "result": "success",
+                    "cancelStatus": {
+                        "orderEvents": [
+                            {
+                                "type": "CANCEL",
+                                "uid": "ord-123",
+                                "order": {
+                                    "orderId": "ord-123",
+                                    "symbol": "PF_XBTUSD",
+                                    "side": "buy",
+                                    "type": "limit",
+                                    "quantity": 1.0,
+                                    "filled": 0.0,
+                                },
+                            }
+                        ]
+                    },
+                },
+                id="success-missing-status-with-matching-cancel-event",
+            ),
+        ],
+    )
+    async def test_cancel_order_without_status_raises_ambiguous_on_read_back_failure(
+        self, auth_client: KrakenFuturesExchangeClient, cancel_reply: dict[str, object]
     ) -> None:
-        """Propagate a failed read-back instead of fabricating cancellation.
+        """Classify a failed read-back after a status-free cancel reply as ambiguous.
 
-        Given: A cancel reply with no status and a failing get_order read-back.
-        When: cancel_order is called.
-        Then: The original exception is raised with one warning and one cancel dispatch.
+        Given: A status-free cancel reply after cancel dispatch and a failing get_order read-back.
+        When: cancel_order is called with expected_amount.
+        Then: AmbiguousOrderCancelError is raised preserving the underlying cause, with one
+            warning, one read-back carrying expected_amount, and one cancel dispatch.
         """
         assert auth_client._trade_client is not None
-        cancel_call = MagicMock(return_value={"cancelStatus": {}})
+        cancel_call = MagicMock(return_value=cancel_reply)
         auth_client._trade_client.cancel_order = cancel_call
         read_error = ValueError("read-back failed")
+        symbol_map = {"PF_XBTUSD": "BTC-USD-PERP"}
         with (
+            patch(
+                "snapper.infrastructure.exchanges.implementations.kraken_futures."
+                "kraken_futures_ws_to_native",
+                side_effect=lambda raw: symbol_map[raw],
+            ),
             patch.object(
                 auth_client, "get_order", new_callable=AsyncMock, side_effect=read_error
             ) as read_back,
             patch(
                 "snapper.infrastructure.exchanges.implementations.kraken_futures.logger.warning"
             ) as warning,
-            pytest.raises(ValueError, match="read-back failed") as exc_info,
+            pytest.raises(
+                AmbiguousOrderCancelError,
+                match=r"Cancellation reply for ord-123 \(cancel reply carried no status\) "
+                r"and read-back failed",
+            ) as exc_info,
         ):
-            await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP")
-        assert exc_info.value is read_error
-        read_back.assert_awaited_once_with("ord-123", "BTC-USD-PERP")
+            await auth_client.cancel_order("ord-123", symbol="BTC-USD-PERP", expected_amount=2.0)
+        assert exc_info.value.__cause__ is read_error
+        read_back.assert_awaited_once_with("ord-123", "BTC-USD-PERP", expected_amount=2.0)
         cancel_call.assert_called_once_with(order_id="ord-123")
         warning.assert_called_once_with(
-            "cancel_order: cancel sent but reply carried no status, "
-            "and the read-back failed for {}",
+            "cancel_order: cancel reply for {} ({}); reading back venue status",
             "ord-123",
+            "cancel reply carried no status",
         )
 
     @pytest.mark.asyncio

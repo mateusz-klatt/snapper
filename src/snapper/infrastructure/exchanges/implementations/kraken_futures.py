@@ -2537,7 +2537,9 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
 
         Raises:
             RuntimeError: If API credentials are missing.
-            Exception: If cancellation or a required read-back fails.
+            AmbiguousOrderCancelError: If the cancel outcome cannot be established
+                inline and read-back fails.
+            Exception: If cancel dispatch itself fails.
         """
         self._require_authenticated()
         self._record_rest_call()
@@ -2569,15 +2571,12 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
                     reason=read_back_reason,
                 )
         if status_str is None:
-            try:
-                return await self._read_back_cancelled_order(order_id, symbol, expected_amount)
-            except Exception:
-                logger.warning(
-                    "cancel_order: cancel sent but reply carried no status, "
-                    "and the read-back failed for {}",
-                    order_id,
-                )
-                raise
+            return await self._read_back_ambiguous_cancel(
+                order_id,
+                symbol,
+                expected_amount,
+                reason="cancel reply carried no status",
+            )
         if order_data:
             return self._convert_sdk_order(
                 {**order_data, "status": status_str},
