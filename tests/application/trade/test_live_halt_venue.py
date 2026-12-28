@@ -29,6 +29,7 @@ from snapper.application.trade.live_halt import reset_live_halt
 from snapper.application.trade.live_halt_protection import unresolved_halt_orders
 from snapper.application.trade.live_halt_sweep import live_halt_status
 from snapper.application.trade.live_halt_venue import LiveHaltVenueGuard
+from snapper.core.json_types import JsonObject
 from snapper.data.live_halt_store import latest_order_decisions
 from snapper.data.models import Control
 from snapper.data.models import LiveHaltLatch
@@ -45,10 +46,12 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
+from snapper.infrastructure.exchanges.implementations import walutomat as walutomat_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
+from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.helpers.live_halt import HALT_INSTRUMENT
 from tests.helpers.live_halt import HALT_MARKET
@@ -103,6 +106,51 @@ def _venue(
     )
     guard = LiveHaltVenueGuard(repository, client, "kraken", HALT_WALLET, SequenceTracker())
     return guard, client
+
+
+def _walutomat_venue(
+    repository: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> tuple[LiveHaltVenueGuard, WalutomatExchangeClient, AsyncMock]:
+    """Use the real active-order pager with synthetic venue responses."""
+    client = WalutomatExchangeClient()
+    cancel = AsyncMock(return_value=_snapshot("done", ExchangeOrderStatusEnum.CANCELED))
+    monkeypatch.setattr(walutomat_module, "_ACTIVE_ORDER_PAGE_SIZE", 3)
+    monkeypatch.setattr(client, "_require_authenticated", MagicMock())
+    monkeypatch.setattr(client, "cancel_order", cancel)
+    guard = LiveHaltVenueGuard(repository, client, "walutomat", HALT_WALLET, SequenceTracker())
+    return guard, client, cancel
+
+
+def _walutomat_order(order_id: str, minute: int, status: str = "ACTIVE") -> JsonObject:
+    """Build a synthetic order in a known submit-time group."""
+    return {
+        "orderId": order_id,
+        "submitId": f"submit-{order_id}",
+        "submitTs": f"2026-12-28T11:{minute:02d}:00Z",
+        "currencyPair": "USDPLN",
+        "buySell": "BUY",
+        "limitPrice": "4.2",
+        "volume": "1.0",
+        "status": status,
+        "boughtAmount": "0",
+    }
+
+
+async def _walutomat_inventory_audits(
+    repository: SQLAlchemyRepository, episode_id: str
+) -> list[Control]:
+    """Read target and completion evidence for one inventory episode."""
+    async with repository.session() as session:
+        return list(
+            await session.scalars(
+                select(Control)
+                .where(
+                    Control.client_public_id == episode_id,
+                    Control.message_type.in_(("live-halt-venue-cancel", "live-halt-inventory")),
+                )
+                .order_by(Control.id)
+            )
+        )
 
 
 async def _age(repository: SQLAlchemyRepository, minutes: int) -> None:
@@ -168,6 +216,152 @@ async def test_orders_without_a_working_command_are_cancelled(
     assert [row.outcome for row in audits] == ["ok", "error", "ok"]
     assert audits[1].detail == "RuntimeError: venue down"
     assert json.loads(audits[0].payload or "{}")["client_order_id"] == "probe"
+
+
+@pytest.mark.parametrize("later_page_fails", [True, False])
+async def test_walutomat_cancels_the_confirmed_prefix_before_the_next_page(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, later_page_fails: bool
+) -> None:
+    """Act on proven orders immediately and require exhaustion to use absence.
+
+    Given: A full first page and a prior unresolved cancel missing from it.
+    When: The next page fails or confirms the deferred time group.
+    Then: The first open order is cancelled before reading the next page.
+        Only a completed scan resolves the missing order and records completion.
+    """
+    state = (await stop(halt_repo)).state
+    assert state.episode_id and state.latched_at
+    async with halt_repo.session() as session:
+        audit_live_halt(
+            session,
+            "live-halt-venue-cancel",
+            {
+                "episode_id": state.episode_id,
+                "exchange": "walutomat",
+                "instrument": "USD-PLN",
+                "exchange_order_id": "missing",
+                "client_order_id": "submit-missing",
+                "wallet_public_id": HALT_WALLET,
+                "order_type": "limit",
+                "reduce_only": False,
+                "venue_status": None,
+                "error": "TimeoutError: remote",
+            },
+            HaltWrite(SYSTEM_ACTOR, datetime.now(UTC), SequenceTracker()),
+        )
+        await session.commit()
+    guard, client, cancel = _walutomat_venue(halt_repo, monkeypatch)
+    lookup = AsyncMock(
+        return_value=replace(
+            _snapshot("submit-missing", ExchangeOrderStatusEnum.CANCELED),
+            id="missing",
+            symbol="USD-PLN",
+        )
+    )
+    monkeypatch.setattr(client, "get_order", lookup)
+
+    async def read_page(_client: object, cursor: object | None) -> list[JsonObject]:
+        if cursor is None:
+            return [
+                _walutomat_order("first", 3),
+                _walutomat_order("closed", 2, "CLOSED"),
+                _walutomat_order("deferred", 1),
+            ]
+        cancel.assert_awaited_once_with("first", "USD-PLN")
+        if later_page_fails:
+            raise TimeoutError("later page failed")
+        return [_walutomat_order("deferred", 1), _walutomat_order("tied", 1)]
+
+    monkeypatch.setattr(client, "_read_active_order_page", read_page)
+    if later_page_fails:
+        with pytest.raises(TimeoutError, match="later page failed"):
+            await guard.enforce()
+        lookup.assert_not_awaited()
+        assert [call.args[0] for call in cancel.await_args_list] == ["first"]
+    else:
+        await guard.enforce()
+        lookup.assert_awaited_once_with("missing", "USD-PLN")
+        assert [call.args[0] for call in cancel.await_args_list] == ["first", "deferred", "tied"]
+
+    audits = await _walutomat_inventory_audits(halt_repo, state.episode_id)
+    assert audits[1].outcome == "ok"
+    assert json.loads(audits[1].payload or "{}")["exchange_order_id"] == "first"
+    assert sum(audit.message_type == "live-halt-inventory" for audit in audits) == (
+        0 if later_page_fails else 1
+    )
+    async with halt_repo.session() as session:
+        unresolved = await unresolved_halt_orders(session, state.episode_id, state.latched_at)
+    assert unresolved == ([f"{HALT_WALLET}:walutomat:missing"] if later_page_fails else [])
+
+
+@pytest.mark.parametrize("relatch", [False, True])
+async def test_walutomat_scan_cannot_finish_the_episode_after_reset(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, relatch: bool
+) -> None:
+    """A reset between pages prevents further cancels and inventory completion.
+
+    Given: A latched wallet with a confirmed order and an order deferred to a later page.
+    When: An operator resets or replaces the episode while the next page is fetched.
+    Then: The earlier cancel remains audited and the old scan cannot complete either episode.
+    """
+    await set_live_mode(halt_repo, "halted")
+    episode = (await stop(halt_repo)).state.episode_id
+    assert episode
+    guard, client, cancel = _walutomat_venue(halt_repo, monkeypatch)
+
+    async def read_page(_client: object, cursor: object | None) -> list[JsonObject]:
+        if cursor is None:
+            return [
+                _walutomat_order("first", 3),
+                _walutomat_order("closed", 2, "CLOSED"),
+                _walutomat_order("deferred", 1),
+            ]
+        async with halt_repo.session() as session:
+            await reset_live_halt(session, "reviewed", OWNER_ACTOR, episode_id=episode)
+            await session.commit()
+        if relatch:
+            assert (await stop(halt_repo)).state.episode_id != episode
+        return [_walutomat_order("deferred", 1)]
+
+    monkeypatch.setattr(client, "_read_active_order_page", read_page)
+    await guard.enforce()
+
+    cancel.assert_awaited_once_with("first", "USD-PLN")
+    assert [row.message_type for row in await _walutomat_inventory_audits(halt_repo, episode)] == [
+        "live-halt-venue-cancel"
+    ]
+
+
+async def test_interrupted_walutomat_enforcement_closes_the_scan(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Close the paused pager when the guard is cancelled between reads.
+
+    Given: A Walutomat pager paused after yielding a confirmed open order.
+    When: Cancellation interrupts enforcement before the pager resumes.
+    Then: The guard closes the pager and propagates the cancellation.
+    """
+    episode = (await stop(halt_repo)).state.episode_id
+    assert episode
+    guard, client, cancel = _walutomat_venue(halt_repo, monkeypatch)
+    closed = asyncio.Event()
+
+    async def active_orders() -> AsyncIterator[JsonObject]:
+        try:
+            yield _walutomat_order("open", 1)
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(client, "_confirmed_active_orders", active_orders)
+    monkeypatch.setattr(
+        LiveHaltVenueGuard, "_enforce_order", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await guard.enforce()
+
+    assert closed.is_set()
+    cancel.assert_not_awaited()
+    assert await _walutomat_inventory_audits(halt_repo, episode) == []
 
 
 async def test_admitted_reductions_and_other_wallets_are_left_alone(

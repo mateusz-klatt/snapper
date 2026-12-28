@@ -13,6 +13,7 @@ from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from urllib.parse import parse_qs
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -22,6 +23,7 @@ from loguru import logger
 
 import snapper.infrastructure.exchanges.implementations.walutomat as walutomat_mod
 from snapper.application.portfolio.spot_anchor_witness import decode_execution_cumulative
+from snapper.core.json_types import JsonObject
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -525,6 +527,299 @@ async def test_get_orders_filters_and_limit(monkeypatch: pytest.MonkeyPatch) -> 
     orders = await client.get_orders(symbol="EUR-PLN", limit=1)
     assert len(orders) == 1
     assert orders[0].symbol == "EUR-PLN"
+
+
+def _active_order_row(
+    order_id: str,
+    submit_ts: str | None,
+    *,
+    pair: str = "USDPLN",
+    status: str = "ACTIVE",
+) -> JsonObject:
+    """Build a synthetic order with an independently controlled page timestamp."""
+    return {
+        "orderId": order_id,
+        "submitId": f"submit-{order_id}",
+        "submitTs": submit_ts,
+        "currencyPair": pair,
+        "buySell": "BUY",
+        "limitPrice": "4.2",
+        "volume": "1.0",
+        "status": status,
+        "boughtAmount": "0",
+    }
+
+
+def _stub_active_orders(
+    monkeypatch: pytest.MonkeyPatch, responses: list[StubResponse | Exception], page_size: int = 3
+) -> tuple[WalutomatExchangeClient, StubAsyncClient]:
+    """Use small synthetic pages on a connected client without network transport."""
+    monkeypatch.setattr(walutomat_mod, "_ACTIVE_ORDER_PAGE_SIZE", page_size)
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    stub = StubAsyncClient(get_responses=responses)
+    client._http_client = cast(httpx.AsyncClient, stub)
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    return client, stub
+
+
+@pytest.mark.asyncio
+async def test_get_orders_carries_oldest_group_and_limits_after_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Find a matching order hidden behind a timestamp tie on the first page.
+
+    Given: The oldest timestamp group spans a boundary after unrelated rows,
+    When: Only one matching active order is requested,
+    Then: The deferred group is re-read and the exact encoded query is signed
+        after admission to the REST rate limit on each page.
+    """
+    cursor = "2026-07-30T12:03:00.123456+01:00"
+    oldest = "2026-07-30T11:02:00Z"
+    deferred = _active_order_row("deferred", oldest)
+    first = [
+        _active_order_row("newest", "2026-07-30T11:05:00Z"),
+        _active_order_row("wrong-status", "2026-07-30T11:04:00Z", pair="EURPLN", status="CLOSED"),
+        _active_order_row("cursor", cursor),
+        deferred,
+    ]
+    second = [deferred, _active_order_row("hidden", oldest, pair="EURPLN")]
+    client, stub = _stub_active_orders(
+        monkeypatch,
+        [StubResponse({"success": True, "result": page}) for page in (first, second)],
+        page_size=4,
+    )
+    actions: list[str] = []
+
+    async def acquire() -> None:
+        actions.append("acquire")
+
+    def sign(endpoint: str, body: str) -> dict[str, str]:
+        assert body == ""
+        actions.append(endpoint)
+        return {"signed": endpoint}
+
+    monkeypatch.setattr(client, "_acquire_rest_slot", acquire)
+    monkeypatch.setattr(client, "_get_auth_headers", sign)
+
+    orders = await client.get_orders(symbol="EUR-PLN", status=ExchangeOrderStatusEnum.OPEN, limit=1)
+
+    assert [order.id for order in orders] == ["hidden"]
+    path = "/api/v2.0.0/market_fx/orders/active"
+    first_path = f"{path}?itemLimit=4"
+    second_path = f"{first_path}&olderThan=2026-07-30T12%3A03%3A00.123456%2B01%3A00"
+    assert actions == ["acquire", first_path, "acquire", second_path]
+    for (url, request), endpoint in zip(stub.get_calls, (first_path, second_path), strict=True):
+        parsed = urlsplit(url)
+        assert f"{parsed.path}?{parsed.query}" == endpoint
+        assert request["headers"] == {"signed": endpoint}
+
+
+@pytest.mark.asyncio
+async def test_find_order_by_client_id_finds_order_on_later_active_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolve a submitId through the complete active-order scan.
+
+    Given: The active order is older than the beginning of the active list,
+    When: The client checks its submitId,
+    Then: The active snapshot is returned without consulting account history.
+    """
+    tail = _active_order_row("tail", "2026-07-30T11:01:00Z")
+    first = [
+        _active_order_row("new", "2026-07-30T11:03:00Z"),
+        _active_order_row("boundary", "2026-07-30T11:02:00Z"),
+        tail,
+    ]
+    second = [tail, _active_order_row("wanted", "2026-07-30T11:00:00Z", pair="EURPLN")]
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": page}) for page in (first, second)]
+    )
+    history = AsyncMock()
+    monkeypatch.setattr(client, "read_account_history_tip", history)
+
+    order = await client.find_order_by_client_id("submit-wanted", "EUR-PLN")
+
+    assert order is not None
+    assert order.id == "wanted"
+    assert len(stub.get_calls) == 2
+    history.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_get_orders_accepts_empty_tail_after_active_orders_disappear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use a complete empty tail without returning a now-inactive deferred order.
+
+    Given: The oldest order is on a full page and leaves the active set before
+        it can be re-read,
+    When: The next page is empty,
+    Then: The scan returns only the confirmed prefix.
+    """
+    page = [
+        _active_order_row("confirmed", "2026-07-30T11:02:00Z"),
+        _active_order_row("disappeared", "2026-07-30T11:01:00Z"),
+    ]
+    client, stub = _stub_active_orders(
+        monkeypatch,
+        [StubResponse({"success": True, "result": rows}) for rows in (page, [])],
+        page_size=2,
+    )
+
+    orders = await client.get_orders(limit=0)
+
+    assert [order.id for order in orders] == ["confirmed"]
+    assert len(stub.get_calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("timestamps", "error", "reason"),
+    [
+        (("2026-07-30T11:02:00Z",) * 2, RuntimeError, "filled a page with one submitTs"),
+        ((None, "2026-07-30T11:01:00Z"), ValueError, "missing submitTs"),
+        (("invalid", "2026-07-30T11:01:00Z"), ValueError, "invalid submitTs"),
+        (("2026-07-30T11:02:00", "2026-07-30T11:01:00Z"), ValueError, "has no timezone"),
+        (("2026-07-30T11:01:00Z", "2026-07-30T11:02:00Z"), ValueError, "not sorted"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_orders_refuses_unusable_full_page_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+    timestamps: tuple[str | None, str | None],
+    error: type[Exception],
+    reason: str,
+) -> None:
+    """Reject a full page whose order cannot establish a safe next cursor.
+
+    Given: A full page without a proven descending boundary,
+    When: The active-order list is requested,
+    Then: The read fails without reporting a partial list.
+    """
+    page = [_active_order_row(str(i), timestamp) for i, timestamp in enumerate(timestamps)]
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": page})], page_size=2
+    )
+
+    with pytest.raises(error, match=reason):
+        await client.get_orders()
+
+    assert len(stub.get_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("later_reply", "error", "reason"),
+    [
+        (
+            httpx.ConnectTimeout("later request failed"),
+            httpx.ConnectTimeout,
+            "later request failed",
+        ),
+        (
+            [_active_order_row("newer", "2026-07-30T11:04:00Z")],
+            ValueError,
+            "did not advance beyond the exclusive cursor",
+        ),
+        (
+            [_active_order_row("first", "2026-07-30T11:00:00Z")],
+            ValueError,
+            "duplicate orderId",
+        ),
+        (
+            [_active_order_row("deferred", "2026-07-30T11:00:00Z")],
+            ValueError,
+            "changed identity across pages",
+        ),
+        (
+            [_active_order_row("deferred", "2026-07-30T11:01:00Z", pair="EURPLN")],
+            ValueError,
+            "changed identity across pages",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_orders_does_not_return_partial_results_after_later_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    later_reply: list[JsonObject] | Exception,
+    error: type[Exception],
+    reason: str,
+) -> None:
+    """Keep later transport or cursor inconsistency visible to the caller.
+
+    Given: One confirmed prefix and a contradictory or unavailable next page,
+    When: The active-order list is requested without a limit,
+    Then: The partial prefix is not returned as the active set.
+    """
+    first = [
+        _active_order_row("first", "2026-07-30T11:03:00Z"),
+        _active_order_row("deferred", "2026-07-30T11:01:00Z"),
+    ]
+    second = (
+        later_reply
+        if isinstance(later_reply, Exception)
+        else StubResponse({"success": True, "result": later_reply})
+    )
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": first}), second], page_size=2
+    )
+
+    with pytest.raises(error, match=reason):
+        await client.get_orders()
+
+    assert len(stub.get_calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_get_orders_refuses_to_exceed_page_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bound the number of active-order requests.
+
+    Given: The only permitted page is full and has a usable boundary,
+    When: The complete list is requested,
+    Then: The walk refuses to return only the confirmed prefix.
+    """
+    page = [
+        _active_order_row("first", "2026-07-30T11:02:00Z"),
+        _active_order_row("second", "2026-07-30T11:01:00Z"),
+    ]
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": page})], page_size=2
+    )
+    monkeypatch.setattr(walutomat_mod, "_ACTIVE_ORDER_MAX_PAGES", 1)
+
+    with pytest.raises(RuntimeError, match="exceeded its page limit"):
+        await client.get_orders(limit=0)
+
+    assert len(stub.get_calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("payload", "error", "reason"),
+    [
+        ([], RuntimeError, "did not report success"),
+        ({"success": True, "result": {}}, ValueError, "not a list of orders"),
+        ({"success": True, "result": [None]}, ValueError, "not a list of orders"),
+        ({"success": True, "result": [{"orderId": ""}]}, ValueError, "no usable orderId"),
+        (
+            {"success": True, "result": [{"orderId": "same"}, {"orderId": "same"}]},
+            ValueError,
+            "duplicate orderId",
+        ),
+        ({"success": True, "result": [{}, {}, {}, {}]}, ValueError, "exceeded the requested size"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_orders_rejects_malformed_pages(
+    monkeypatch: pytest.MonkeyPatch, payload: object, error: type[Exception], reason: str
+) -> None:
+    """Refuse malformed active-order data before exposing it as a valid list.
+
+    Given: A response with an invalid envelope, page, or order identity,
+    When: Active orders are requested,
+    Then: The response is rejected.
+    """
+    client, _ = _stub_active_orders(monkeypatch, [StubResponse(payload)])
+
+    with pytest.raises(error, match=reason):
+        await client.get_orders()
 
 
 @pytest.mark.asyncio
@@ -1706,37 +2001,65 @@ def _make_order_snapshot(
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_returns_active_match() -> None:
-    """Active Walutomat submitId match resolves as venue-confirmed found.
+@pytest.mark.parametrize("symbol,order_id", [("EUR-PLN", "ord-hit"), (None, "ord-usd")])
+async def test_find_order_by_client_id_returns_confirmed_match_before_later_page_failure(
+    monkeypatch: pytest.MonkeyPatch, symbol: str | None, order_id: str
+) -> None:
+    """A confirmed prefix can prove a match before the next page is available.
 
-    Given: The active-order scan returns orders including one whose
-        client_order_id matches the requested submitId,
-    When: find_order_by_client_id is called,
-    Then: The matching snapshot is returned and the optional symbol
-        narrows the active scan.
+    Given: The first page confirms two orders with the requested submitId
+        on different pairs, and the next page would time out,
+    When: The client scans for the submitId with or without a symbol,
+    Then: It returns the first applicable match and skips the next request.
     """
-    client = WalutomatExchangeClient()
-    match = _make_order_snapshot(order_id="ord-hit", client_order_id="cid-hit")
-    calls: list[tuple[str | None, ExchangeOrderStatusEnum | None, int | None]] = []
+    other_pair = _active_order_row("ord-usd", "2026-07-30T11:03:00Z")
+    other_pair["submitId"] = "submit-ord-hit"
+    page = [
+        other_pair,
+        _active_order_row("ord-hit", "2026-07-30T11:02:00Z", pair="EURPLN"),
+        _active_order_row("tail", "2026-07-30T11:01:00Z"),
+    ]
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": page}), httpx.ConnectTimeout("down")]
+    )
+    history = AsyncMock()
+    monkeypatch.setattr(client, "read_account_history_tip", history)
 
-    async def _mock_get_orders(
-        symbol: str | None = None,
-        status: ExchangeOrderStatusEnum | None = None,
-        limit: int | None = None,
-    ) -> list[ExchangeOrderSnapshot]:
-        calls.append((symbol, status, limit))
-        return [_make_order_snapshot(order_id="ord-other", client_order_id="cid-other"), match]
+    found = await client.find_order_by_client_id("submit-ord-hit", symbol)
 
-    client.get_orders = _mock_get_orders
-
-    found = await client.find_order_by_client_id("cid-hit", "EUR-PLN")
-
-    assert found is match
-    assert calls == [("EUR-PLN", None, None)]
+    assert found is not None
+    assert found.id == order_id
+    assert len(stub.get_calls) == 1
+    history.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_miss_is_not_authoritative() -> None:
+async def test_find_order_by_client_id_rejects_malformed_row_before_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An invalid order snapshot before the match keeps the lookup unresolved.
+
+    Given: The first row lacks a required field and precedes a matching row,
+    When: The client scans for the matching submitId,
+    Then: The malformed row aborts the lookup before the match is returned.
+    """
+    malformed = _active_order_row("broken", "2026-07-30T11:03:00Z")
+    del malformed["buySell"]
+    page = [malformed, _active_order_row("wanted", "2026-07-30T11:02:00Z", pair="EURPLN")]
+    client, _ = _stub_active_orders(monkeypatch, [StubResponse({"success": True, "result": page})])
+    history = AsyncMock()
+    monkeypatch.setattr(client, "read_account_history_tip", history)
+
+    with pytest.raises(KeyError, match="buySell"):
+        await client.find_order_by_client_id("submit-wanted", "EUR-PLN")
+
+    history.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_find_order_by_client_id_miss_is_not_authoritative(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Active Walutomat submitId miss keeps UNKNOWN rather than returning None.
 
     Given: The active-order scan succeeds but contains no matching
@@ -1746,25 +2069,25 @@ async def test_find_order_by_client_id_miss_is_not_authoritative() -> None:
         cannot prove the order was not fast-filled or otherwise
         terminal.
     """
-    client = WalutomatExchangeClient()
-
-    async def _mock_get_orders(
-        symbol: str | None = None,
-        status: ExchangeOrderStatusEnum | None = None,
-        limit: int | None = None,
-    ) -> list[ExchangeOrderSnapshot]:
-        _ = (symbol, status, limit)
-        return [_make_order_snapshot(order_id="ord-other", client_order_id="cid-other")]
-
-    client.get_orders = _mock_get_orders
+    page = [_active_order_row("other", "2026-07-30T11:03:00Z", pair="EURPLN")]
+    client, _ = _stub_active_orders(monkeypatch, [StubResponse({"success": True, "result": page})])
     client.read_account_history_tip = AsyncMock(return_value=None)
 
     with pytest.raises(NotImplementedError, match="cannot authoritatively verify absence"):
         await client.find_order_by_client_id("cid-missing", "EUR-PLN")
 
 
+@pytest.fixture
+def client_without_active_orders(monkeypatch: pytest.MonkeyPatch) -> WalutomatExchangeClient:
+    """Use a connected client whose entire active-order list is empty."""
+    client, _ = _stub_active_orders(monkeypatch, [StubResponse({"success": True, "result": []})])
+    return client
+
+
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_resolves_positive_history_fill() -> None:
+async def test_find_order_by_client_id_resolves_positive_history_fill(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """History proves an order exists and has traded, but not completeness.
 
     Given: No active order and two opposite-signed MARKET_FX history legs
@@ -1772,8 +2095,7 @@ async def test_find_order_by_client_id_resolves_positive_history_fill() -> None:
     When: The adapter verifies the ambiguous submit by client id,
     Then: It returns an OPEN snapshot carrying the observed fill-so-far.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     client.read_account_history_tip = AsyncMock(
         return_value=VenueAccountHistoryTip(
             item_id=11,
@@ -1817,7 +2139,9 @@ async def test_find_order_by_client_id_resolves_positive_history_fill() -> None:
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_excludes_foreign_submit_id_legs() -> None:
+async def test_find_order_by_client_id_excludes_foreign_submit_id_legs(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """Every aggregated history leg must carry the requested submit id.
 
     Given: One leg carries the requested submit id while the opposite
@@ -1825,8 +2149,7 @@ async def test_find_order_by_client_id_excludes_foreign_submit_id_legs() -> None
     When: The adapter verifies the ambiguous submit,
     Then: It refuses to combine the unrelated legs and stays UNKNOWN.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     client.read_account_history_tip = AsyncMock(
         return_value=VenueAccountHistoryTip(
             item_id=14,
@@ -1863,7 +2186,9 @@ async def test_find_order_by_client_id_excludes_foreign_submit_id_legs() -> None
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_multiple_order_ids_stay_unknown() -> None:
+async def test_find_order_by_client_id_multiple_order_ids_stay_unknown(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """Multiple venue orders for one submit id are ambiguous and must park.
 
     Given: Two complete fill-leg pairs share the requested submit id
@@ -1871,8 +2196,7 @@ async def test_find_order_by_client_id_multiple_order_ids_stay_unknown() -> None
     When: The adapter verifies the ambiguous submit,
     Then: It refuses arbitrary selection and stays UNKNOWN.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     client.read_account_history_tip = AsyncMock(
         return_value=VenueAccountHistoryTip(
             item_id=18,
@@ -1904,15 +2228,16 @@ async def test_find_order_by_client_id_multiple_order_ids_stay_unknown() -> None
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_zero_fill_history_stays_unknown() -> None:
+async def test_find_order_by_client_id_zero_fill_history_stays_unknown(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """A submit-id history row without fill legs cannot prove placement outcome.
 
     Given: No active order and only a zero-amount cancellation history row,
     When: The adapter verifies the ambiguous submit by client id,
     Then: It raises could-not-verify so the executor continues parking UNKNOWN.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     client.read_account_history_tip = AsyncMock(
         return_value=VenueAccountHistoryTip(
             item_id=12,
@@ -1938,7 +2263,9 @@ async def test_find_order_by_client_id_zero_fill_history_stays_unknown() -> None
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_same_signed_legs_prove_no_fill() -> None:
+async def test_find_order_by_client_id_same_signed_legs_prove_no_fill(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """Same-signed MARKET_FX legs are not an exchange and cannot prove a fill.
 
     Given: History carries the submit id on two MARKET_FX legs of one order
@@ -1948,8 +2275,7 @@ async def test_find_order_by_client_id_same_signed_legs_prove_no_fill() -> None:
         inferring a fill from legs that never crossed would convert a safe
         UNKNOWN into a fabricated terminal state.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     client.read_account_history_tip = AsyncMock(
         return_value=VenueAccountHistoryTip(
             item_id=21,
@@ -1986,7 +2312,9 @@ async def test_find_order_by_client_id_same_signed_legs_prove_no_fill() -> None:
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_without_symbol_never_reads_history() -> None:
+async def test_find_order_by_client_id_without_symbol_never_reads_history(
+    client_without_active_orders: WalutomatExchangeClient,
+) -> None:
     """An unsymbolled verification cannot name the legs, so it must not guess.
 
     Given: The active-order scan misses and no symbol was supplied,
@@ -1995,8 +2323,7 @@ async def test_find_order_by_client_id_without_symbol_never_reads_history() -> N
         the base and quote currencies that decide which legs constitute a
         fill are only derivable from the symbol.
     """
-    client = WalutomatExchangeClient()
-    client.get_orders = AsyncMock(return_value=[])
+    client = client_without_active_orders
     history_tip = AsyncMock()
     client.read_account_history_tip = history_tip
 
@@ -2007,27 +2334,32 @@ async def test_find_order_by_client_id_without_symbol_never_reads_history() -> N
 
 
 @pytest.mark.asyncio
-async def test_find_order_by_client_id_query_failure_propagates() -> None:
-    """Walutomat active-order query failure remains could-not-verify.
+@pytest.mark.parametrize("submit_id", ["submit-missing", "submit-deferred"])
+async def test_find_order_by_client_id_query_failure_propagates_without_confirmed_match(
+    monkeypatch: pytest.MonkeyPatch, submit_id: str
+) -> None:
+    """Failed pagination leaves absent IDs and unconfirmed boundary matches unresolved.
 
-    Given: The active-order query raises a transport error,
+    Given: The first page confirms no match and the next page times out,
     When: find_order_by_client_id is called,
-    Then: The error propagates instead of being converted to absence.
+    Then: The error propagates whether the submitId is missing or deferred.
     """
-    client = WalutomatExchangeClient()
-
-    async def _failing_get_orders(
-        symbol: str | None = None,
-        status: ExchangeOrderStatusEnum | None = None,
-        limit: int | None = None,
-    ) -> list[ExchangeOrderSnapshot]:
-        _ = (symbol, status, limit)
-        raise httpx.ConnectTimeout("down")
-
-    client.get_orders = _failing_get_orders
+    page = [
+        _active_order_row("new", "2026-07-30T11:03:00Z", pair="EURPLN"),
+        _active_order_row("boundary", "2026-07-30T11:02:00Z", pair="EURPLN"),
+        _active_order_row("deferred", "2026-07-30T11:01:00Z", pair="EURPLN"),
+    ]
+    client, stub = _stub_active_orders(
+        monkeypatch, [StubResponse({"success": True, "result": page}), httpx.ConnectTimeout("down")]
+    )
+    history = AsyncMock()
+    monkeypatch.setattr(client, "read_account_history_tip", history)
 
     with pytest.raises(httpx.ConnectTimeout):
-        await client.find_order_by_client_id("cid-transport", "EUR-PLN")
+        await client.find_order_by_client_id(submit_id, "EUR-PLN")
+
+    assert len(stub.get_calls) == 2
+    history.assert_not_awaited()
 
 
 def _build_polling_client(
