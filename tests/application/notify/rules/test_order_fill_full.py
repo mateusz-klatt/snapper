@@ -59,14 +59,88 @@ def _execution(status: str = "filled", user: str | None = "user-1") -> bytes:
     return data.to_json().encode("utf-8")
 
 
+def _command_repo(symbol: str = "BTC-USD") -> MagicMock:
+    """Return one durable create command for the tracked order."""
+    repo = MagicMock()
+    repo.get_active_create_command_by_client_order_id = AsyncMock(
+        return_value={
+            "client_order_id": "coid-abc",
+            "instrument": symbol,
+            "exchange": "kraken",
+            "side": "buy",
+            "wallet_public_id": "wallet-1",
+            "operator_public_id": "op-1",
+            "user_public_id": "user-1",
+            "exchange_order_id": None,
+            "quantity": 0.1,
+        }
+    )
+    return repo
+
+
 class TestOrderFillFullRule:
     """Fire-on-FILLED, drop partials, dedup-aware, no-user-id guard."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("key", "changed"),
+        [
+            ("quantity", 0.2),
+            ("quantity", 0.0),
+            ("quantity", float("nan")),
+            ("quantity", float("inf")),
+            ("client_order_id", "another"),
+            ("wallet_public_id", "another"),
+            ("operator_public_id", "another"),
+            ("user_public_id", "another"),
+            ("exchange", "another"),
+            ("side", "sell"),
+            ("instrument", "ETH-EUR"),
+            ("exchange_order_id", "another"),
+        ],
+    )
+    async def test_unconfirmed_fill_does_not_notify(self, key: str, changed: str | float) -> None:
+        """A terminal event needs matching provenance and the whole requested quantity.
+
+        Given: A final execution and a command with conflicting terms or scope.
+        When: The notification rule checks the original command.
+        Then: No alert or price lookup follows.
+        """
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value[key] = changed
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed", _execution(), repo, _now()
+        )
+
+        assert rows == []
+        repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
+            "coid-abc", "kraken"
+        )
+        repo.get_instrument_public_id_by_symbol.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_missing_command_does_not_notify(self) -> None:
+        """An unknown requested quantity cannot prove completion.
+
+        Given: A final execution without a durable create or submit command.
+        When: The rule checks the order identity.
+        Then: It leaves the user unnotified.
+        """
+        repo = _command_repo()
+        repo.get_active_create_command_by_client_order_id.return_value = None
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed", _execution(), repo, _now()
+        )
+
+        assert rows == []
 
     @pytest.mark.asyncio
     async def test_fires_on_full_fill(self) -> None:
         """Happy path — FILLED emits one row with ``order_fill_full`` alert_type."""
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-1")
         repo.get_instrument_symbol_refs = AsyncMock(return_value=[_reference("USD")])
@@ -121,7 +195,7 @@ class TestOrderFillFullRule:
         """
         data = ExecutionData.model_validate_json(_execution())
         data = data.model_copy(update={"instrument": symbol, "price": price})
-        repo = MagicMock()
+        repo = _command_repo(symbol)
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value=instrument_id)
         repo.get_instrument_symbol_refs = AsyncMock(return_value=[_reference(quote, symbol)])
@@ -167,7 +241,7 @@ class TestOrderFillFullRule:
             "symbol": [{**original, "native_symbol": "OTHER"}],
             "venue": [{**original, "instrument_exchange": "paper"}],
         }
-        repo = MagicMock()
+        repo = _command_repo()
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-1")
         repo.get_instrument_symbol_refs = AsyncMock(return_value=scenarios[scenario])
@@ -187,7 +261,7 @@ class TestOrderFillFullRule:
         previous["valid_to"] = _now()
         current = _reference("USD")
         current["valid_from"] = _now()
-        repo = MagicMock()
+        repo = _command_repo()
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
         repo.get_instrument_public_id_by_symbol = AsyncMock(return_value="instrument-1")
         repo.get_instrument_symbol_refs = AsyncMock(return_value=[previous, current])
@@ -203,7 +277,7 @@ class TestOrderFillFullRule:
         """Given a timezone-free event, no historical currency proof is invented."""
         data = ExecutionData.model_validate_json(_execution())
         data = data.model_copy(update={"executed_at": data.executed_at.replace(tzinfo=None)})
-        repo = MagicMock()
+        repo = _command_repo()
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
 
         rows = await OrderFillFullRule().evaluate(
@@ -215,10 +289,29 @@ class TestOrderFillFullRule:
         repo.get_instrument_symbol_refs.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_roundoff_in_cumulative_size_allows_a_complete_fill(self) -> None:
+        """Accept float roundoff without rounding a missing lot into a fill.
+
+        Given: A command for 0.1 and a cumulative value one float below it.
+        When: A terminal execution matches the command and its scope.
+        Then: The author receives a full-fill alert.
+        """
+        repo = _command_repo()
+        repo.get_instrument_public_id_by_symbol = AsyncMock(return_value=None)
+        event = ExecutionData.model_validate_json(_execution())
+        event = event.model_copy(update={"size": 0.09999999999999999})
+
+        rows = await OrderFillFullRule().evaluate(
+            "orders.events.kraken.BTC-USD.executed", event.to_json().encode(), repo, _now()
+        )
+
+        assert [row["user_public_id"] for row in rows] == ["user-1"]
+
+    @pytest.mark.asyncio
     async def test_ignored_on_partial(self) -> None:
         """Partial fills never fire (only final FILLED emits)."""
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
 
         rows = await rule.evaluate(
             "orders.events.kraken.BTC-USD.executed",
@@ -233,7 +326,7 @@ class TestOrderFillFullRule:
     async def test_ignores_non_executed_topic(self) -> None:
         """Rule skips events whose topic does not end with ``.executed``."""
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
 
         rows = await rule.evaluate(
             "orders.events.kraken.BTC-USD.rejected",
@@ -248,7 +341,7 @@ class TestOrderFillFullRule:
     async def test_drops_alert_when_user_public_id_missing(self) -> None:
         """No user_public_id → silent drop (cannot page a no-op scope)."""
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
 
         rows = await rule.evaluate(
             "orders.events.kraken.BTC-USD.executed",
@@ -263,7 +356,7 @@ class TestOrderFillFullRule:
     async def test_malformed_payload_silently_dropped(self) -> None:
         """Invalid JSON / wrong schema yields [] without raising."""
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
 
         rows = await rule.evaluate(
             "orders.events.kraken.BTC-USD.executed",
@@ -287,7 +380,7 @@ class TestOrderFillFullRule:
             exchange="kraken",
         )
         rule = OrderFillFullRule()
-        repo = MagicMock()
+        repo = _command_repo()
 
         rows = await rule.evaluate(
             "orders.events.kraken.BTC-USD.executed",
@@ -303,7 +396,7 @@ class TestOrderFillFullRule:
         """A pre-existing alert_event inside the dedup window suppresses the fire."""
         rule = OrderFillFullRule()
         rule.suppression_window_seconds = 300
-        repo = MagicMock()
+        repo = _command_repo()
         repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[{"public_id": "prior"}])
 
         rows = await rule.evaluate(

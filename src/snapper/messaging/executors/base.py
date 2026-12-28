@@ -13181,10 +13181,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange_name: Exchange name.
             record_only: Anchor a deferred stream fill to the durable cumulative.
 
-        A terminal venue status can end accounting with only a partial
-        execution. Only address a full-fill notification when the cumulative
-        quantity covers the original order, allowing for float roundoff.
-
         ``last_seen_cum_qty`` is deliberately NOT advanced here: it is
         COMMITTED state, advanced by :meth:`_book_correlated_fill` only
         after the publish succeeded, under the order's ``fill_lock``. A
@@ -13236,11 +13232,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             executed_at=execution.timestamp,
             wallet_public_id=original_order.wallet_public_id or self.wallet_public_id,
             operator_public_id=original_order.operator_public_id,
-            user_public_id=(
-                original_order.user_public_id
-                if status != FillStatusEnum.FILLED or covers_fill_quantity(cum_qty, expected_qty)
-                else None
-            ),
+            user_public_id=original_order.user_public_id,
             liquidity_role={"m": "maker", "t": "taker"}.get(
                 getattr(execution, "liquidity_ind", None) or "", "unknown"
             ),
