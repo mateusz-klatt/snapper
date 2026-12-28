@@ -105,7 +105,11 @@ the lock. Migration `0093` adds the PostgreSQL partial B-tree index
 `ix_portfolio_pnl_points_active_peak` on active, complete sample rows with
 non-null `cash_usd` and `position_value_usd`, ordered by descending total
 equity and descending `point_time` so generic prepared top-1 causal peak
-lookups avoid full table scans. The evidence set includes rows from other
+lookups avoid full table scans. Plain `CREATE INDEX` blocks concurrent writes
+to `portfolio_pnl_points` while the index builds; stopped-service releases
+already stop P&L writers beforehand, whereas running `make docker-migrate-prod`
+against a live stack delays P&L sample writes for the duration of the build.
+The evidence set includes rows from other
 epochs or calculation versions occupying the same wallet/mode/currency
 minutes. Each observation retains the original internal row ID and payload:
 SCD2 replacements reuse public IDs, so neither a public ID nor identical
