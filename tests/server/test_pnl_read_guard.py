@@ -9,6 +9,7 @@ import sys
 import threading
 from collections.abc import Awaitable
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
 from typing import cast
@@ -19,7 +20,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi import HTTPException
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from starlette.requests import Request
 from starlette.types import Message
 
@@ -38,14 +38,14 @@ from snapper.server.pnl_read_guard import guarded_pnl_read
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _WALLET = "00000000-0000-7000-8000-000000000801"
 _NO_REPOSITORY = cast(Repository, object())
+_LABEL: ContextVar[str] = ContextVar("label", default="unset")
 
 
 class _Client:
-    """One client connection that a test can close, and the server it talks to."""
+    """One client connection that a test can close."""
 
-    def __init__(self, app: FastAPI | None = None) -> None:
-        """Open a connection to ``app``, or to a server of its own."""
-        self.app = app or FastAPI()
+    def __init__(self) -> None:
+        """Open a connection."""
         self._gone = asyncio.Event()
         self._loop = asyncio.get_running_loop()
         self._sent_request = False
@@ -62,26 +62,10 @@ class _Client:
         """Close the connection, from whatever thread."""
         self._loop.call_soon_threadsafe(self._gone.set)
 
-    def leave_and_block(self) -> None:
-        """Close the connection and block the calling thread until the server has noticed."""
-
-        async def notice() -> None:
-            """Give the server's loop a few turns to pass the news on."""
-            self._gone.set()
-            for _ in range(20):
-                await asyncio.sleep(0)
-
-        asyncio.run_coroutine_threadsafe(notice(), self._loop).result(timeout=10)
-
     @property
     def request(self) -> Request:
         """Return the request as an endpoint sees it."""
-        return Request({"type": "http", "method": "GET", "app": self.app}, self.receive)
-
-    @property
-    def slot_is_free(self) -> bool:
-        """Tell whether another read could start on this server."""
-        return not cast(asyncio.Lock, self.app.state.pnl_read_slot).locked()
+        return Request({"type": "http", "method": "GET"}, self.receive)
 
 
 class _EndlessRead:
@@ -104,9 +88,32 @@ class _EndlessRead:
         return "never"
 
 
+class _Calculation:
+    """A read that nothing can interrupt until the test lets it end."""
+
+    def __init__(self, then: Callable[[Repository], Awaitable[str]] | None = None) -> None:
+        """Go on with ``then`` after the calculation, or answer."""
+        self.then = then or _answer
+        self.running = threading.Event()
+        self.may_end = threading.Event()
+        self.ended = False
+
+    async def __call__(self, repo: Repository) -> str:
+        """Occupy the thread, without a single await."""
+        self.running.set()
+        assert self.may_end.wait(timeout=10)
+        self.ended = True
+        return await self.then(repo)
+
+
 async def _answer(_repo: Repository) -> str:
     """Read something that is there at once."""
     return "answer"
+
+
+async def _the_next_read_runs() -> bool:
+    """Tell whether another client gets its answer, once the thread is free."""
+    return await guarded_pnl_read(_Client().request, _NO_REPOSITORY, _answer) == "answer"
 
 
 async def test_a_long_calculation_leaves_the_servers_loop_free() -> None:
@@ -116,15 +123,10 @@ async def test_a_long_calculation_leaves_the_servers_loop_free() -> None:
     When: It runs in a guarded read.
     Then: The other task runs, so the calculation ends and its answer arrives.
     """
-    heartbeat = threading.Event()
+    calculate = _Calculation()
+    asyncio.get_running_loop().call_later(0.01, calculate.may_end.set)
 
-    async def calculate(_repo: Repository) -> bool:
-        """Occupy this thread, without a single await, until the heartbeat."""
-        return heartbeat.wait(timeout=10)
-
-    asyncio.get_running_loop().call_later(0.01, heartbeat.set)
-
-    assert await guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate) is True
+    assert await guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate) == "answer"
 
 
 async def test_the_servers_loop_interrupts_a_calculation_sooner() -> None:
@@ -147,6 +149,25 @@ async def test_the_servers_loop_interrupts_a_calculation_sooner() -> None:
     assert sys.getswitchinterval() == usual
 
 
+async def test_a_read_keeps_the_context_of_its_request() -> None:
+    """Timing records and log labels of a request reach its read.
+
+    Given: A request that has set a context variable.
+    When: Its guarded read looks at it.
+    Then: It sees the value of the request, although it runs on another thread.
+    """
+
+    async def label(_repo: Repository) -> str:
+        """Return the value that applies in the read."""
+        return _LABEL.get()
+
+    token = _LABEL.set("this request")
+    try:
+        assert await guarded_pnl_read(_Client().request, _NO_REPOSITORY, label) == "this request"
+    finally:
+        _LABEL.reset(token)
+
+
 async def test_a_left_client_stops_its_read() -> None:
     """Nobody computes an answer for a client that has closed the connection.
 
@@ -161,8 +182,27 @@ async def test_a_left_client_stops_its_read() -> None:
         await guarded_pnl_read(client.request, _NO_REPOSITORY, read)
 
     assert ended.value.status_code == 499
+    assert await _the_next_read_runs()
     assert read.stopped.is_set()
-    assert client.slot_is_free
+
+
+async def test_a_client_that_left_before_its_turn_gets_no_answer() -> None:
+    """Turn and closed connection may arrive at the same moment.
+
+    Given: A client that has already closed the connection.
+    When: Its read gets the thread at once.
+    Then: The read comes no further than its first database call.
+    """
+    client = _Client()
+    client.leave()
+    read = _EndlessRead()
+
+    with pytest.raises(HTTPException) as ended:
+        await guarded_pnl_read(client.request, _NO_REPOSITORY, read)
+
+    assert ended.value.status_code == 499
+    assert await _the_next_read_runs()
+    assert read.stopped.is_set() == read.started.is_set()
 
 
 async def test_a_read_that_takes_too_long_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,150 +213,111 @@ async def test_a_read_that_takes_too_long_is_stopped(monkeypatch: pytest.MonkeyP
     Then: It is cancelled, the answer asks for a shorter window, and the next read can start.
     """
     monkeypatch.setattr(pnl_read_guard, "_READ_SECONDS", 0.05)
-    client = _Client()
     read = _EndlessRead()
 
     with pytest.raises(HTTPException) as ended:
-        await guarded_pnl_read(client.request, _NO_REPOSITORY, read)
+        await guarded_pnl_read(_Client().request, _NO_REPOSITORY, read)
 
     assert ended.value.status_code == 400
     assert ended.value.detail == (
         "Requested timeline took longer than 0 seconds. "
         "Shorten the window or narrow the wallet scope."
     )
+    monkeypatch.undo()
+    assert await _the_next_read_runs()
     assert read.stopped.is_set()
-    assert client.slot_is_free
 
 
-async def test_a_calculation_ends_with_its_next_database_call() -> None:
-    """A stopped read can't go on to the database.
+async def test_a_client_doesnt_wait_for_a_calculation_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer about the time limit comes in time, and the read goes no further.
 
-    Given: A read that is calculating while its client leaves.
-    When: The calculation is over and the read asks the database for more.
-    Then: That call is cancelled.
+    Given: A read that calculates beyond its time and then asks the database for more.
+    When: Its time is up.
+    Then: The client hears it at once. After the calculation the database call is cancelled.
     """
-    client = _Client()
+    monkeypatch.setattr(pnl_read_guard, "_READ_SECONDS", 0.05)
     call = _EndlessRead()
-
-    async def calculate(repo: Repository) -> str:
-        """Calculate until the server has seen the client leave, then read on."""
-        client.leave_and_block()
-        return await call(repo)
+    calculate = _Calculation(then=call)
 
     with pytest.raises(HTTPException) as ended:
-        await guarded_pnl_read(client.request, _NO_REPOSITORY, calculate)
+        await guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate)
 
-    assert ended.value.status_code == 499
+    assert ended.value.status_code == 400
+    assert not calculate.ended
+    monkeypatch.undo()
+    calculate.may_end.set()
+    assert await _the_next_read_runs()
     assert call.stopped.is_set()
 
 
-@pytest.mark.parametrize("answers", [False, True])
-async def test_a_stopped_read_may_end_in_its_own_way(answers: bool) -> None:
-    """What a read does after the stop is no error of the server.
+@pytest.mark.parametrize("cancels", [1, 2])
+async def test_the_next_read_waits_for_the_thread_and_not_for_the_request(cancels: int) -> None:
+    """However a request ends, two reads never calculate at the same time.
 
-    Given: A read whose client leaves while it is calculating.
-    When: It still finishes its answer, or stumbles over the stopped database call.
-    Then: The answer is served. The error isn't, because a client would only try again.
+    Given: A read that calculates, so nothing can interrupt it.
+    When: The server cancels its request, once or twice, and another client asks.
+    Then: The other read starts only after the calculation has ended. Until then the loop
+        may still interrupt the calculation after one millisecond.
     """
-    client = _Client()
+    usual = sys.getswitchinterval()
+    calculate, second = _Calculation(), _EndlessRead()
+    serving = asyncio.create_task(guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate))
+    assert await asyncio.to_thread(calculate.running.wait, 10)
 
-    async def calculate(_repo: Repository) -> str:
-        """Calculate past the stop, then end without waiting for anything."""
-        client.leave_and_block()
-        if not answers:
-            raise SQLAlchemyError("connection is closed")
-        return "answer"
-
-    serving = guarded_pnl_read(client.request, _NO_REPOSITORY, calculate)
-    if answers:
-        assert await serving == "answer"
-        return
-    with pytest.raises(HTTPException) as ended:
-        await serving
-    assert ended.value.status_code == 499
-
-
-async def test_reads_take_turns() -> None:
-    """Two clients never compute at the same time.
-
-    Given: Two clients of one server, the first with a read that is still running.
-    When: The second one asks too.
-    Then: Its read starts only after the first has ended, and both get their answer.
-    """
-    app = FastAPI()
-    order: list[str] = []
-    second_waits = threading.Event()
-
-    async def first(_repo: Repository) -> str:
-        """Go on until the second client has had time to push in."""
-        order.append("first starts")
-        assert await asyncio.to_thread(second_waits.wait, 10)
-        order.append("first ends")
-        return "first"
-
-    async def second(_repo: Repository) -> str:
-        """Note when this read got its turn."""
-        order.append("second starts")
-        return "second"
-
-    asyncio.get_running_loop().call_later(0.1, second_waits.set)
-    answers = await asyncio.gather(
-        guarded_pnl_read(_Client(app).request, _NO_REPOSITORY, first),
-        guarded_pnl_read(_Client(app).request, _NO_REPOSITORY, second),
-    )
-
-    assert answers == ["first", "second"]
-    assert order == ["first starts", "first ends", "second starts"]
-
-
-@pytest.mark.parametrize(("leaves", "status_code"), [(False, 503), (True, 499)])
-async def test_waiting_for_a_turn_has_an_end(
-    monkeypatch: pytest.MonkeyPatch, leaves: bool, status_code: int
-) -> None:
-    """A client that gets no turn in time is told so and takes nothing with it.
-
-    Given: A read that doesn't end, and a second client behind it.
-    When: The second client's patience or the server's is over.
-    Then: Its read never starts. After the first read, a third one runs as usual.
-    """
-    monkeypatch.setattr(pnl_read_guard, "_TURN_SECONDS", 0.05 if not leaves else 10.0)
-    app = FastAPI()
-    front, behind = _Client(app), _Client(app)
-    endless, never = _EndlessRead(), _EndlessRead()
-    running = asyncio.create_task(guarded_pnl_read(front.request, _NO_REPOSITORY, endless))
-    assert await asyncio.to_thread(endless.started.wait, 10)
-    if leaves:
-        behind.leave()
-
-    with pytest.raises(HTTPException) as refused:
-        await guarded_pnl_read(behind.request, _NO_REPOSITORY, never)
-
-    assert refused.value.status_code == status_code
-    assert not never.started.is_set()
-    front.leave()
-    with pytest.raises(HTTPException):
-        await running
-    assert await guarded_pnl_read(_Client(app).request, _NO_REPOSITORY, _answer) == "answer"
-
-
-async def test_a_stopping_server_takes_its_read_along() -> None:
-    """A shutdown doesn't leave a read behind.
-
-    Given: A read that waits for the database.
-    When: The server cancels the request.
-    Then: The database call is cancelled before the request ends.
-    """
-    client = _Client()
-    read = _EndlessRead()
-    serving = asyncio.create_task(guarded_pnl_read(client.request, _NO_REPOSITORY, read))
-    assert await asyncio.to_thread(read.started.wait, 10)
-
-    serving.cancel()
+    for _ in range(cancels):
+        serving.cancel()
+        await asyncio.sleep(0)
     with pytest.raises(asyncio.CancelledError):
         await serving
+    behind = _Client()
+    waiting = asyncio.create_task(guarded_pnl_read(behind.request, _NO_REPOSITORY, second))
 
-    assert read.stopped.is_set()
-    assert client.slot_is_free
+    assert not await asyncio.to_thread(second.started.wait, 0.1)
+    assert sys.getswitchinterval() < usual
+    calculate.may_end.set()
+    assert await asyncio.to_thread(second.started.wait, 10)
+    assert calculate.ended
+    behind.leave()
+    with pytest.raises(HTTPException):
+        await waiting
+    assert await _the_next_read_runs()
+    assert sys.getswitchinterval() == usual
+
+
+@pytest.mark.parametrize("ending", ["patience", "client", "server"])
+async def test_waiting_for_a_turn_has_an_end(monkeypatch: pytest.MonkeyPatch, ending: str) -> None:
+    """A request that gives up in the queue takes nobody else's turn.
+
+    Given: A read that calculates, a second request behind it and a third one behind that.
+    When: The second one's patience is over, its client leaves or the server cancels it.
+    Then: Its read never starts. The third one still waits for the first and then runs.
+    """
+    monkeypatch.setattr(pnl_read_guard, "_TURN_SECONDS", 0.05 if ending == "patience" else 10.0)
+    calculate, never = _Calculation(), _EndlessRead()
+    front = asyncio.create_task(guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate))
+    assert await asyncio.to_thread(calculate.running.wait, 10)
+    behind = _Client()
+    second = asyncio.create_task(guarded_pnl_read(behind.request, _NO_REPOSITORY, never))
+    await asyncio.sleep(0)
+    monkeypatch.setattr(pnl_read_guard, "_TURN_SECONDS", 10.0)
+    third = asyncio.create_task(_the_next_read_runs())
+    await asyncio.sleep(0)
+
+    if ending == "client":
+        behind.leave()
+    if ending == "server":
+        second.cancel()
+    [outcome] = await asyncio.gather(second, return_exceptions=True)
+
+    expected = {"patience": 503, "client": 499, "server": None}[ending]
+    assert getattr(outcome, "status_code", None) == expected
+    assert not third.done()
+    calculate.may_end.set()
+    assert await front == "answer"
+    assert await third
+    assert not never.started.is_set()
 
 
 async def test_an_error_of_the_read_arrives_unchanged() -> None:
@@ -326,7 +327,6 @@ async def test_an_error_of_the_read_arrives_unchanged() -> None:
     When: It runs in a guarded read.
     Then: The caller gets the same exception and the next read can start.
     """
-    client = _Client()
     problem = ValueError("no such wallet")
 
     async def fail(_repo: Repository) -> None:
@@ -334,10 +334,10 @@ async def test_an_error_of_the_read_arrives_unchanged() -> None:
         raise problem
 
     with pytest.raises(ValueError, match="no such wallet") as raised:
-        await guarded_pnl_read(client.request, _NO_REPOSITORY, fail)
+        await guarded_pnl_read(_Client().request, _NO_REPOSITORY, fail)
 
     assert raised.value is problem
-    assert client.slot_is_free
+    assert await _the_next_read_runs()
 
 
 async def test_a_read_has_its_own_connections(tmp_path: Path) -> None:
@@ -364,6 +364,27 @@ async def test_a_read_has_its_own_connections(tmp_path: Path) -> None:
     assert own.engine is not server.engine
     assert own.db_url == server.db_url
     assert own.engine.pool.status().startswith("Pool size: 5  Connections in pool: 0")
+    await server.engine.dispose()
+
+
+async def test_a_database_in_memory_is_read_where_it_lives() -> None:
+    """A database that exists in one connection only is still found.
+
+    Given: A repository whose tables are in memory.
+    When: A guarded read queries one of them.
+    Then: The rows are there, because the read uses the connection of the server.
+    """
+    server = SQLAlchemyRepository("sqlite+aiosqlite:///:memory:")
+    async with server.engine.begin() as connection:
+        await connection.execute(text("CREATE TABLE wallets AS SELECT 7 AS id"))
+
+    async def query(repo: Repository) -> int:
+        """Read the table through the repository of the guard."""
+        assert isinstance(repo, SQLAlchemyRepository)
+        async with repo.session() as session:
+            return int((await session.execute(text("SELECT id FROM wallets"))).scalar_one())
+
+    assert await guarded_pnl_read(_Client().request, server, query) == 7
     await server.engine.dispose()
 
 
@@ -435,7 +456,7 @@ async def test_both_endpoints_stop_when_the_browser_leaves(
         """Wait for the database."""
         return await read(repo)
 
-    client = _Client(_server(monkeypatch, kind, build))
+    client = _Client()
     read.on_start = client.leave
     sent: list[Message] = []
 
@@ -458,10 +479,11 @@ async def test_both_endpoints_stop_when_the_browser_leaves(
         "server": ("test", 80),
         "state": {},
     }
-    await client.app(scope, client.receive, send)
+    await _server(monkeypatch, kind, build)(scope, client.receive, send)
 
-    assert read.stopped.is_set()
     assert sent[0]["status"] == 499
+    assert await _the_next_read_runs()
+    assert read.stopped.is_set()
 
 
 @pytest.mark.skipif(not _PG_URL, reason="SNAPPER_PG_WITNESS_URL is not set")
@@ -470,7 +492,7 @@ async def test_postgresql_stops_the_statement_too() -> None:
 
     Given: A guarded read that runs a statement of thirty seconds.
     When: The client leaves.
-    Then: PostgreSQL has ended the statement when the request ends.
+    Then: The request ends at once, and PostgreSQL ends the statement within seconds.
     """
     server = SQLAlchemyRepository(_PG_URL)
     client = _Client()
@@ -499,7 +521,9 @@ async def test_postgresql_stops_the_statement_too() -> None:
         async with asyncio.timeout(5):
             with pytest.raises(HTTPException) as ended:
                 await serving
+            while await active():
+                await asyncio.sleep(0.02)
         assert ended.value.status_code == 499
-        assert await active() == 0
+        assert await _the_next_read_runs()
     finally:
         await server.engine.dispose()
