@@ -671,6 +671,30 @@ class LiveLossStore:
             )
         ) is not None
 
+    async def current_wallet_funding(
+        self, account_id: str, ledger_ids: Sequence[str]
+    ) -> Sequence[LiveLossFunding]:
+        """Find the wallet's current revisions for the selected ledger entries.
+
+        Args:
+            account_id: Account identity reported by Kraken.
+            ledger_ids: Ledger entries under operator review.
+
+        Returns:
+            Matching revisions in ledger ID order.
+        """
+        rows = await self.session.scalars(
+            select(LiveLossFunding)
+            .where(
+                LiveLossFunding.wallet_id == self.wallet_id,
+                LiveLossFunding.account_id == account_id,
+                LiveLossFunding.ledger_id.in_(ledger_ids),
+                where_current_revision(LiveLossFunding.known_to),
+            )
+            .order_by(LiveLossFunding.ledger_id)
+        )
+        return rows.all()
+
     async def known_ledger_ids(self, account_id: str, ledger_ids: Iterable[str]) -> set[str]:
         """Find the ledger entries that are already stored.
 
@@ -819,14 +843,20 @@ class LiveLossStore:
         for row in pending:
             await self._revise_funding(row, clock, {"state": "baseline"})
 
-    async def release_credit(self, row: LiveLossFunding, clock: StoreClock) -> None:
-        """Turn a pending Earn credit into baseline once a complete walk pairs it.
+    async def mark_funding_baseline(
+        self, row: LiveLossFunding, clock: StoreClock, *, actor: str | None = None
+    ) -> None:
+        """Version a pending posting as baseline after its classification is resolved.
 
         Args:
-            row: Pending credit.
-            clock: Sample time and provenance.
+            row: Pending posting that requires no adjustment to the anchor.
+            clock: Event time and provenance.
+            actor: Operator attribution for a manual derivatives correction.
         """
-        await self._revise_funding(row, clock, {"state": "baseline"})
+        changes = {"state": "baseline"}
+        if actor is not None:
+            changes["actor"] = actor
+        await self._revise_funding(row, clock, changes)
 
     async def raise_credit_value(
         self, row: LiveLossFunding, value: Decimal, clock: StoreClock
