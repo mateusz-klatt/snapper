@@ -92,8 +92,13 @@ class _Scans:
         return _follow_ups(self.emit)
 
     def gaps(self) -> list[str]:
-        """List the pages about a lasting gap in the details."""
+        """List the pages about a gap in the details."""
         return _follow_ups(self.emit, "protection_gap")
+
+    def recipients(self, kind: str) -> list[str]:
+        """List who got one kind of follow-up page."""
+        rows = [call.args[0] for call in self.emit.await_args_list]
+        return [row["user_public_id"] for row in rows if str(row["dedup_key"]).endswith(f".{kind}")]
 
 
 @pytest.fixture
@@ -189,26 +194,181 @@ async def test_the_details_still_go_out_after_a_page_about_a_gap(
     assert all("BTC-USD long 1.5" in page and "(exit-1)" in page for page in scans.details())
 
 
-async def test_a_release_during_the_read_silences_a_gap(
-    halt_repo: SQLAlchemyRepository, scans: _Scans
+@pytest.mark.parametrize(
+    ("details", "kept_orders"),
+    [
+        (IncompleteHaltProtection(), None),
+        (_POSITION, None),
+        (HaltProtection("pending"), None),
+        (_POSITION, (_KEPT,)),
+        (HaltProtection("pending", None, _POSITION.open_positions), ()),
+    ],
+)
+async def test_a_release_during_the_read_discards_what_was_read(
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    details: HaltProtection,
+    kept_orders: tuple[HaltKeptOrder, ...] | None,
 ) -> None:
-    """Ask again whether the stop is active before alarming anybody about a gap.
+    """Never report orders and positions of the time after a release as those of the stop.
 
-    Given: An active stop whose details couldn't be read for five minutes.
-    When: The owner releases it while the scanner waits for the next failing read.
-    Then: Nobody gets a page about the gap.
+    Given: An active stop whose details have been due for a while.
+    When: The owner releases it while the scanner reads them.
+    Then: This scan reports nothing. The next one reads what a released stop has left, and
+        both recipients get that.
     """
+    order = HaltProtectiveCancel(HALT_WALLET, "kraken", "BTC-USD", "stop-1", "v-1", "stop", True)
     episode = await _latch(halt_repo)
     await scans.run(0, IncompleteHaltProtection(), None)
+    modes: list[object] = []
 
-    async def released_meanwhile(*_arguments: object, **_options: object) -> HaltProtection:
-        """Fail after the owner has released the stop."""
-        await _release(halt_repo, episode)
-        return IncompleteHaltProtection()
+    async def read(*_arguments: object, **options: object) -> HaltProtection:
+        """Release the stop during the first read."""
+        modes.append(options["active"])
+        if options["active"]:
+            await _release(halt_repo, episode)
+            return details
+        return HaltProtection("known", (order,))
 
-    await scans.run(5, released_meanwhile, None)
-
+    await scans.run(5, read, kept_orders)
     assert scans.gaps() == scans.details() == []
+
+    await scans.run(6, read, ())
+    assert modes == [True, False]
+    assert scans.gaps() == []
+    assert len(scans.details()) == 2
+    assert all("(stop-1)" in page and "long" not in page for page in scans.details())
+
+
+@pytest.mark.parametrize(
+    ("owner", "lookup"),
+    [
+        (live_halt_paging, "resolve_portfolio_drift_recipient_operators"),
+        (SQLAlchemyRepository, "list_users_with_permission"),
+        (live_halt_paging, "check_dedup_since"),
+    ],
+)
+async def test_the_latch_is_the_last_thing_read_before_a_page(
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    monkeypatch: pytest.MonkeyPatch,
+    owner: object,
+    lookup: str,
+) -> None:
+    """Notice a release up to the moment in which a page goes out.
+
+    Given: An active stop whose details have a gap that has lasted for five minutes.
+    When: The owner releases it during one of the lookups that come before the page of
+        user-b, up to the check whether that page exists.
+    Then: user-b gets no page.
+    """
+    episode = await _latch(halt_repo)
+    await scans.run(0, _POSITION, None)
+    answer = getattr(owner, lookup)
+    last = {"user_public_id": "user-b", "dedup_key": f"live_halt.{episode}.protection_gap"}
+    released: list[str] = []
+
+    async def answer_after_release(*arguments: object, **options: object) -> object:
+        """Release the stop first, once the lookup is the last one of its kind."""
+        if not released and all(options.get(name, value) == value for name, value in last.items()):
+            released.append(episode)
+            await _release(halt_repo, episode)
+        return await answer(*arguments, **options)
+
+    monkeypatch.setattr(owner, lookup, answer_after_release)
+    await scans.run(5, _POSITION, None)
+
+    assert released == [episode]
+    assert "user-b" not in scans.recipients("protection_gap")
+    assert scans.details() == []
+
+
+@pytest.mark.parametrize("details", [HaltProtection("pending"), HaltProtection("unknown")])
+async def test_a_failed_read_delays_no_open_cancel(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, details: HaltProtection
+) -> None:
+    """Report a cancel without a final outcome five minutes after the stop.
+
+    Given: An active stop, and a cancel without a final outcome in every read.
+    When: The read of the kept orders fails for the first time once five minutes are over.
+    Then: Both recipients hear of the cancel in that scan. The page calls the rest unknown.
+    """
+    await _latch(halt_repo)
+    await scans.run(-6, details, ())
+    assert scans.gaps() == scans.details() == []
+
+    await scans.run(-4, details, None)
+
+    assert len(scans.gaps()) == 2
+    assert all("Kept reducing orders: unknown." in page for page in scans.gaps())
+    assert scans.details() == []
+
+
+async def test_a_late_page_about_a_gap_cannot_replace_the_details_on_a_phone(
+    halt_repo: SQLAlchemyRepository, scans: _Scans
+) -> None:
+    """Keep the two pages in different threads, because a phone shows one per thread.
+
+    Given: A stop with a page about a gap and then the page with its details.
+    When: The two are compared.
+    Then: They have different thread keys. The details share theirs with the first page.
+    """
+    await _latch(halt_repo)
+    await scans.run(0, IncompleteHaltProtection(), None)
+    await scans.run(5, IncompleteHaltProtection(), None)
+    await scans.run(6, _POSITION, ())
+
+    rows = [call.args[0] for call in scans.emit.await_args_list]
+    threads = {str(row["dedup_key"]).rsplit(".", 1)[-1]: row["thread_key"] for row in rows}
+    first, gap, details = (row for row in rows if row["user_public_id"] == "user-a")
+    assert len(threads) == 3
+    assert first["thread_key"] == details["thread_key"] != gap["thread_key"]
+
+
+async def test_a_gap_is_no_news_for_who_already_has_the_details(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tell nobody that the details are unknown after they have had them.
+
+    Given: An active stop with a position of one user, who got the page with the details.
+        The other user had nothing to see.
+    When: The reads then fail for five minutes.
+    Then: Only the other user hears of the gap.
+    """
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    await _latch(halt_repo)
+    await scans.run(0, _POSITION, ())
+    assert len(scans.details()) == 1
+
+    await scans.run(1, IncompleteHaltProtection(), None)
+    await scans.run(6, IncompleteHaltProtection(), None)
+
+    assert len(scans.details()) == 1
+    assert scans.recipients("protection_gap") == ["user-b"]
+
+
+async def test_a_complete_read_without_findings_ends_a_gap_silently(
+    halt_repo: SQLAlchemyRepository, scans: _Scans
+) -> None:
+    """Send no page that only says that all is well.
+
+    Given: An active stop, and a page saying that its details can't be read.
+    When: The reads work again and show nothing to report.
+    Then: No further page goes out.
+    """
+    await _latch(halt_repo)
+    await scans.run(0, IncompleteHaltProtection(), None)
+    await scans.run(5, IncompleteHaltProtection(), None)
+    pages = scans.emit.await_count
+    assert len(scans.gaps()) == 2
+
+    await scans.run(6, _NOTHING, ())
+
+    assert scans.emit.await_count == pages
 
 
 @pytest.mark.parametrize(
@@ -229,23 +389,21 @@ async def test_a_released_stop_reports_an_open_cancel_despite_a_gap(
 ) -> None:
     """Keep what is known about a cancel when another part can't be read.
 
-    Given: A released stop, and a read of its details that keeps failing.
+    Given: A stop that was released before its details could be reported, and a read of
+        them that keeps failing.
     When: The other reads show a cancel without a final outcome, or nothing of note.
-    Then: After five minutes both recipients hear of the open cancel. A gap alone is silent
-        and doesn't even look up who may see what.
+    Then: Both recipients hear of the open cancel, once. A gap alone is silent and doesn't
+        even look up who may see what.
     """
     await _release(halt_repo, await _latch(halt_repo))
     users = AsyncMock(return_value=[])
     with patch.object(halt_repo, "list_users_with_permission", users):
         await scans.run(0, details, kept_orders)
-        await scans.run(4, details, kept_orders)
-        assert scans.gaps() == []
-
         await scans.run(5, details, kept_orders)
 
     assert len(scans.gaps()) == pages
     assert scans.details() == []
-    assert users.await_count == (1 if pages else 0)
+    assert (users.await_count > 0) is (pages > 0)
 
 
 async def test_a_released_stop_tells_only_the_owner_what_is_known(
