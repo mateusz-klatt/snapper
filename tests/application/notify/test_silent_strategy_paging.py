@@ -254,6 +254,30 @@ async def test_an_unreadable_strategy_is_reported_while_enabled(case: _Case, ena
         assert pages[0].payload["reason"] == "exposure_unreadable"
 
 
+@pytest.mark.parametrize("role", ["task", "strategy"])
+async def test_only_a_strategy_has_to_record_what_it_was_started_with(
+    case: _Case, role: str
+) -> None:
+    """A task isn't reported as a strategy that can't be read.
+
+    Given: A task whose killed run still counts as running, recorded without
+        the usual wrapper around its parameters. The process was a task when
+        that run started, or still a strategy.
+    When: The notifier scans.
+    Then: Only the run of the strategy is logged as unreadable.
+    """
+    await case.strategy.store_process("btc", role="task", parameters={"days_back": 30})
+    await case.strategy.launch_record({"symbols": [], "days_back": 30}, role=role)
+    lines: list[str] = []
+    handler = logger.add(lambda line: lines.append(str(line)), level="WARNING", format="{message}")
+    try:
+        assert await case.scan(case.notifier(), 0) == []
+    finally:
+        logger.remove(handler)
+    warnings = [line.split(":")[1].strip() for line in lines]
+    assert warnings == ([] if role == "task" else ["can't check 'btc'"])
+
+
 async def test_owners_only_see_their_own_wallet(case: _Case) -> None:
     """A strategy that moves between wallets doesn't tell one owner about the other.
 

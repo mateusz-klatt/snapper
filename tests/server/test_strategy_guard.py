@@ -66,17 +66,25 @@ class GuardCase:
             "params": {"ai_review_strategy_public_id": self.ledger.scope.strategy_public_id},
         }
         parameters.update(json.loads(json.dumps(changes)))
+        await self.store_process(
+            process or name, enabled=enabled, role="strategy", parameters=parameters
+        )
+
+    async def store_process(
+        self, name: str, *, role: str, parameters: JsonObject, enabled: bool = True
+    ) -> None:
+        """Store a process of any role."""
         config = {
             "enabled": enabled,
             "class": "a.B",
             "method": "start",
-            "role": "strategy",
+            "role": role,
             "parameters": parameters,
         }
         async with self.repo.session() as session:
             session.add(
                 Setting(
-                    key=f"process_{process or name}",
+                    key=f"process_{name}",
                     value=json.dumps(config),
                     category="process",
                     session_id=str(uuid7()),
@@ -95,7 +103,11 @@ class GuardCase:
         await self.launch_record({"mode": "process", "parameters": parameters}, status)
 
     async def launch_record(
-        self, parameters: JsonObject | None, status: str = "running", name: str = "btc"
+        self,
+        parameters: JsonObject | None,
+        status: str = "running",
+        name: str = "btc",
+        role: str = "strategy",
     ) -> None:
         """Record a launch with exactly these run parameters."""
         async with self.repo.session() as session:
@@ -103,7 +115,7 @@ class GuardCase:
                 ProcessRun(
                     public_id=str(uuid7()),
                     process_name=name,
-                    role="strategy",
+                    role=role,
                     lifecycle="long_running",
                     status=status,
                     parameters=parameters,
