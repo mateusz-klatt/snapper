@@ -739,8 +739,9 @@ Business logic:
 - **Updaters** (`updaters/`) — Data updates (symbols, historical). A symbol
   update writes to the database in a worker thread, so the API keeps
   answering. The three Kraken updaters first read what is stored
-  (`symbols/stored_catalog.py`) and leave every unchanged row alone,
-  without a query or a row lock of its own
+  (`symbols/stored_catalog.py`). They leave an unchanged row alone, without
+  a query or a row lock of its own, and compare all specifications in one
+  step at the end
 - **Risk** (`risk/`) — Risk defaults and sizing models
 - **Portfolio** (`portfolio/`) — Signed long/short portfolio accounting
 - **Retention** (`retention/`) — Periodic archive-and-purge scheduler
