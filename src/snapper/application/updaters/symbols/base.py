@@ -4,11 +4,14 @@ Provides common functionality for fetching and persisting exchange symbol
 mappings to the database.
 """
 
+import asyncio
+import contextlib
 from abc import ABC
 from abc import abstractmethod
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
+from contextvars import copy_context
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -23,7 +26,11 @@ from loguru import logger
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy import update
+from sqlalchemy.engine import Engine as SyncEngine
 from sqlalchemy.orm import Session as SyncSession
+from sqlalchemy.pool import SingletonThreadPool
+from sqlalchemy.pool import StaticPool
+from sqlalchemy.util import asbool
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
@@ -91,6 +98,35 @@ _POOLED_SYMBOL_EXCHANGES = frozenset(
 )
 
 
+async def _finish_catalog_work[T](work: asyncio.Future[T]) -> T:
+    """Keep the operation owned until it settles, even if its caller is stopping.
+
+    Only the state of the operation ends the wait. An operation can also raise
+    ``CancelledError`` itself, so the error alone doesn't say who was cancelled.
+    """
+    try:
+        await asyncio.wait({work})
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({work})
+        if not work.cancelled() and (error := work.exception()) is not None:
+            logger.warning("Catalog update failed during cancellation: {}", type(error).__name__)
+        raise
+    return work.result()
+
+
+def _works_in_any_thread(engine: SyncEngine) -> bool:
+    """Tell whether a pooled connection may move between threads.
+
+    An in-memory SQLite database lives in a single connection. A SQLite URL can also
+    ask for the thread check that SQLAlchemy turns off for files.
+    """
+    if isinstance(engine.pool, (SingletonThreadPool, StaticPool)):
+        return False
+    return not asbool(engine.url.query.get("check_same_thread", False))
+
+
 class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
     """Base service for updating exchange symbol mappings in the database."""
 
@@ -106,6 +142,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         self.context: zmq.asyncio.Context | None = None
         self._tracker: SequenceTracker = SequenceTracker()
         self.msg_publisher: MessagePublisher | None = None
+        self._catalog_io_lock = asyncio.Lock()
         self.update_threshold_hours = update_threshold_hours
         self.force = force
         self._in_managed_run = False
@@ -135,6 +172,22 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         Args:
             symbols: List of symbol dictionaries from the exchange.
         """
+
+    async def _run_catalog_io[ResultT](self, operation: Callable[[], ResultT]) -> ResultT:
+        """Run blocking database work away from the owner loop when its engine allows it.
+
+        Open the session inside the operation, so the session and its transaction
+        belong to the worker. Connections that are bound to one thread stay on the
+        owner loop, including SQLite memory databases.
+        This instance's operations take turns so they cannot race on alias claims
+        or the provenance tracker while a worker is still running.
+        """
+        async with self._catalog_io_lock:
+            engine = getattr(self.repository, "engine", None)
+            if not isinstance(engine, SyncEngine) or not _works_in_any_thread(engine):
+                return operation()
+            work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, operation)
+            return await _finish_catalog_work(work)
 
     def _setup_zmq(self) -> None:
         """Initialize ZMQ context and publisher socket for cache invalidation."""
@@ -1128,6 +1181,23 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         logger.info(f"Fetched {len(symbols)} symbols from exchange")
         return symbols
 
+    async def _write_and_publish(self, symbols: list[dict[str, Any]]) -> None:
+        """Commit symbol changes and publish their cache notification on the owner loop."""
+        self._in_managed_run = True
+        self._last_update_skipped = False
+        self._last_update_committed_timestamp = False
+        try:
+            await self._update_database(symbols)
+        finally:
+            self._in_managed_run = False
+        if self._last_update_skipped:
+            logger.info("Skipping update after catalog lock re-check")
+            return
+        await self.broadcast_cache_invalidation()
+        if not self._last_update_committed_timestamp:
+            await self._set_last_update_timestamp(datetime.now(UTC))
+        logger.info("Symbol mapping update completed successfully")
+
     async def start(self) -> None:
         """Execute the symbol mapping update process."""
         setting_key = self._get_setting_key()
@@ -1142,7 +1212,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             self.settings = get_settings_with_service(settings_service)
             logger.info("AppSettings service initialized with database access")
-            if not self.should_update():
+            if not await self._run_catalog_io(self.should_update):
                 logger.info("Skipping update")
                 return
             self._setup_zmq()
@@ -1153,20 +1223,7 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
             logger.info(f"Exchange client connected: {type(client).__name__}")
             try:
                 symbols = await self._fetch_symbols(client)
-                self._in_managed_run = True
-                self._last_update_skipped = False
-                self._last_update_committed_timestamp = False
-                try:
-                    await self._update_database(symbols)
-                finally:
-                    self._in_managed_run = False
-                if self._last_update_skipped:
-                    logger.info("Skipping update after catalog lock re-check")
-                    return
-                await self.broadcast_cache_invalidation()
-                if not self._last_update_committed_timestamp:
-                    await self._set_last_update_timestamp(datetime.now(UTC))
-                logger.info("Symbol mapping update completed successfully")
+                await _finish_catalog_work(asyncio.create_task(self._write_and_publish(symbols)))
             finally:
                 await client.disconnect()
                 logger.info("Exchange client disconnected")

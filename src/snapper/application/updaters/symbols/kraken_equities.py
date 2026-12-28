@@ -98,6 +98,14 @@ class KrakenEquitiesSymbolUpdaterService(SymbolUpdaterService[KrakenEquitiesExch
         return "kraken_equities_symbols_last_update"
 
     async def _update_database(self, symbols: list[dict[str, Any]]) -> None:
+        """Persist the fetched catalog through the shared catalog I/O boundary.
+
+        Args:
+            symbols: Raw symbol data received from the exchange.
+        """
+        await self._run_catalog_io(lambda: self._persist_catalog(symbols))
+
+    def _persist_catalog(self, symbols: list[dict[str, Any]]) -> None:
         """Persist Kraken Equities symbol catalog to the database.
 
         Each tradable contract produces one symbol row, one WS alias,

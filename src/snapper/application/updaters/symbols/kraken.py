@@ -1893,6 +1893,14 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         return symbol_ids_by_native
 
     async def _update_database(self, symbols: list[dict[str, Any]]) -> None:
+        """Persist the fetched catalog through the shared catalog I/O boundary.
+
+        Args:
+            symbols: Raw symbol data received from the exchange.
+        """
+        await self._run_catalog_io(lambda: self._persist_catalog(symbols))
+
+    def _persist_catalog(self, symbols: list[dict[str, Any]]) -> None:
         """Persist symbol catalog and alias rows to the database.
 
         Each REST symbol produces one symbol row, up to three alias rows
