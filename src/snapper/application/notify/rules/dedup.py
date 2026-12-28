@@ -1,20 +1,10 @@
-"""Rule-side dedup helper — queries the ``ix_alert_events_dedup`` window.
+"""Rule-side checks for alert suppression and shared deduplication keys.
 
-Each ``AlertRule`` minting an ``AlertEventInsertRow`` stamps a
-``dedup_key`` scoped to the logical event (e.g.
-``f"order_fill_full.{client_order_id}"``). Before returning the row,
-the rule asks ``check_dedup_window`` whether an earlier alert sharing
-that key was already emitted inside the rule's configured suppression
-window; a hit drops the duplicate silently so that replay loops and
-outbox drains cannot page the user twice for the same underlying
-event.
-
-Defence in depth: the ``alert_events`` table's ``ix_alert_events_dedup``
-index is intentionally non-unique (see ``src/snapper/data/models.py``
-line ~2443) because pre-insert deduplication belongs at the rule
-boundary, not inside the write path. Any duplicate that slips through
-(e.g. after sidecar restart mid-burst) is caught on the downstream
-replay via this helper.
+An alert rule can check the recipient and logical event key against an
+earlier time window before preparing an alert. The notification sidecar
+also claims selected keys atomically when it writes the alert and its
+deliveries. A full fill uses the durable create or submit command ID so
+a terminal replay cannot queue another push for the same order.
 """
 
 from datetime import datetime
@@ -22,6 +12,9 @@ from datetime import timedelta
 from typing import Final
 
 from snapper.data.repository import Repository
+
+FULL_FILL_COMMAND_PREFIX: Final[str] = "order_fill_full.command."
+"""Identify a filled command across repeated terminal execution events."""
 
 REFUSED_REDUCTION_WINDOW_SECONDS: Final[int] = 900
 """Spacing between pages while retries of one close keep being refused.

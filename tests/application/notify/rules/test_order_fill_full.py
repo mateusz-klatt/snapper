@@ -3,6 +3,7 @@
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -65,6 +66,7 @@ def _command_repo(symbol: str = "BTC-USD") -> MagicMock:
     repo.get_active_create_command_by_client_order_id = AsyncMock(
         return_value={
             "client_order_id": "coid-abc",
+            "public_id": "command-123",
             "instrument": symbol,
             "exchange": "kraken",
             "side": "buy",
@@ -115,7 +117,7 @@ class TestOrderFillFullRule:
 
         assert rows == []
         repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
-            "coid-abc", "kraken"
+            "coid-abc", "kraken", fill_alert_scope=ANY
         )
         repo.get_instrument_public_id_by_symbol.assert_not_called()
 
@@ -154,7 +156,7 @@ class TestOrderFillFullRule:
 
         assert len(rows) == 1
         assert rows[0]["alert_type"] == "order_fill_full"
-        assert rows[0]["dedup_key"] == "order_fill_full.coid-abc"
+        assert rows[0]["dedup_key"] == "order_fill_full.command.command-123"
         assert "BTC-USD" in rows[0]["body"]
         payload = rows[0]["payload"]
         assert payload is not None

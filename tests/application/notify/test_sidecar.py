@@ -841,6 +841,58 @@ class TestDispatchFlow:
         apns.send.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_terminal_replay_is_persisted_and_routed_once(
+        self, repo: SQLAlchemyRepository
+    ) -> None:
+        """A terminal replay after restart cannot queue a second full-fill push.
+
+        Given: A user with one registered device and a full-fill rule result.
+        When: Another sidecar sees the same command and then a distinct order.
+        Then: Each command has one alert, one web frame and one device send.
+        """
+        user = "019dbb34-f439-77bd-afa8-ee5321d60307"
+        await _seed_user(repo, user)
+        await _seed_device(repo, user)
+        first, first_apns = _make_sidecar(repo, clock=lambda: _ts())
+        second, second_apns = _make_sidecar(repo, clock=lambda: _ts())
+        rule = _SingleRowRule(user_public_id=user)
+        (row,) = await rule.evaluate("test.executed", b"{}", repo, _ts())
+        row["dedup_key"] = "order_fill_full.command.first"
+
+        await first._persist_and_fanout_row(row.copy(), _ts())
+        await second._persist_and_fanout_row(row.copy(), _ts())
+        history = await repo.list_recent_alerts_for_user(user, limit=10, before=None)
+        assert len(history) == 1
+        first_apns.send.assert_awaited_once()
+        second_apns.send.assert_not_awaited()
+        assert len(cast("_FakeMessagePublisher", first._publisher).sends) == 1
+        assert cast("_FakeMessagePublisher", second._publisher).sends == []
+
+        row["dedup_key"] = "order_fill_full.command.second"
+        await second._persist_and_fanout_row(row, _ts())
+        history = await repo.list_recent_alerts_for_user(user, limit=10, before=None)
+        assert {item["dedup_key"] for item in history} == {
+            "order_fill_full.command.first",
+            "order_fill_full.command.second",
+        }
+        second_apns.send.assert_awaited_once()
+        assert len(cast("_FakeMessagePublisher", second._publisher).sends) == 1
+        async with repo.session() as session:
+            deliveries = await session.scalars(
+                select(AlertDelivery.alert_event_public_id).where(
+                    AlertDelivery.user_public_id == user, AlertDelivery.known_to == KNOWN_TO_MAX
+                )
+            )
+            assert sorted(deliveries) == sorted(event["public_id"] for event in history)
+
+        other = "019dbb34-f439-77bd-afa8-ee5321d60308"
+        await _seed_user(repo, other)
+        row["user_public_id"] = other
+        await second._persist_and_fanout_row(row, _ts())
+        assert len(await repo.list_recent_alerts_for_user(other, limit=10, before=None)) == 1
+        second_apns.send.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_dispatch_publishes_alert_event_frame_before_apns(
         self, repo: SQLAlchemyRepository
     ) -> None:
