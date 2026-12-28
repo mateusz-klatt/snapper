@@ -13,6 +13,7 @@ from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_sweep import CancelOutcome
 from snapper.application.trade.live_halt_sweep import LiveHaltCancelResult
 from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
@@ -134,6 +135,22 @@ def test_cli_reports_flat_position_projection(monkeypatch: pytest.MonkeyPatch) -
     assert result.exit_code == 0
     assert "Open positions: none" in result.output
     assert "Open positions: unknown" not in result.output
+    assert "could not be read" not in result.output
+
+
+def test_cli_says_when_details_could_not_be_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explain an unknown outcome that only comes from a failed read.
+
+    Given: A committed stop whose details could not be read.
+    When: The operator runs the stop command.
+    Then: The command succeeds and says that the stop is set and some details are missing.
+    """
+    report = LiveHaltSweepReport(_STATE, False, (), protection=IncompleteHaltProtection())
+    _patch_cli_dependencies(monkeypatch, AsyncMock(return_value=report))
+    result = CliRunner().invoke(app, _ARGS)
+    assert result.exit_code == 0
+    assert "Some details could not be read. The stop itself is set." in result.output
+    assert "Open positions: unknown" in result.output
 
 
 def test_cli_shows_confirmed_protection_and_positions(monkeypatch: pytest.MonkeyPatch) -> None:

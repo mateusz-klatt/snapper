@@ -44,6 +44,7 @@ from snapper.application.trade.live_halt_keep import KeepEpisodeContext
 from snapper.application.trade.live_halt_keep import decide_working_orders
 from snapper.application.trade.live_halt_keep import record_order_decisions
 from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_loss_watch import watch_live_loss
 from snapper.core.json_types import JsonObject
@@ -68,6 +69,12 @@ BACKGROUND_RETRY_DELAY: Final[timedelta] = timedelta(seconds=30)
 """Pause before the background sweep retries a refused cancel.
 
 An explicit stop retries at once.
+"""
+
+_STOP_DETAILS_TIMEOUT_SECONDS: Final[float] = 5.0
+"""Time budget of each detail read after an explicit stop.
+
+The stop is committed by then and nothing waits for these reads but its answer.
 """
 
 _SWEEPER: Final[LiveHaltActor] = LiveHaltActor("system", "live halt sweeper", "system")
@@ -148,7 +155,9 @@ async def stop_live_trading(
     """Commit the latch and its audit, then sweep working live orders.
 
     Owns every session it uses. The latch is committed before the sweep
-    starts, so a sweep failure is reported and never undoes the stop.
+    starts, so a sweep failure is reported and never undoes the stop. The
+    details are read last, when the sweep has released the writer lock. If
+    that fails, the result of the sweep stays.
 
     Args:
         repository: Repository for the configured database.
@@ -171,7 +180,22 @@ async def stop_live_trading(
             results=(),
             sweep_error=type(exc).__name__,
         )
-    return replace(report, already_latched=latch.already_latched)
+    protection = await _protection_after_sweep(repository, report.state)
+    return replace(report, already_latched=latch.already_latched, protection=protection)
+
+
+async def _protection_after_sweep(repository: Repository, state: LiveHaltState) -> HaltProtection:
+    """Look up the details for the answer to an explicit stop, whatever goes wrong."""
+    if not state.latched:
+        return HaltProtection()
+    try:
+        async with repository.session() as session:
+            return await read_halt_protection(
+                session, *_episode(state), detail_timeout_seconds=_STOP_DETAILS_TIMEOUT_SECONDS
+            )
+    except Exception as exc:
+        logger.warning("Live halt details unavailable after the stop: {}", type(exc).__name__)
+        return IncompleteHaltProtection()
 
 
 async def sweep_live_halt(
@@ -190,8 +214,8 @@ async def sweep_live_halt(
         retry_after: Minimum age of a refused cancel before it is retried.
 
     Returns:
-        The latch state and one result per working order slated for cancel.
-        Results are empty when the latch is not set.
+        The latch state and one result per working order slated for cancel,
+        without the protection details. Results are empty when the latch is not set.
     """
     pre_state, decisions = await _decide_before_lock(repository)
     if not pre_state.latched:
@@ -203,7 +227,7 @@ async def sweep_live_halt(
         if not state.latched:
             return LiveHaltSweepReport(state=state, already_latched=False, results=())
         write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
-        episode_id, latched_at = _episode(state)
+        episode_id, _ = _episode(state)
         orders = await _episode_orders(session, state)
         locked_previous = await latest_order_decisions(session, episode_id)
         if episode_id != pre_episode_id:
@@ -220,10 +244,7 @@ async def sweep_live_halt(
             audit_live_halt(session, "live-halt-sweep", _sweep_document(state, results), write)
         if changed or any(r.outcome in ("requested", "unrequested") for r in results):
             await session.commit()
-        protection = await read_halt_protection(session, episode_id, latched_at)
-        return LiveHaltSweepReport(
-            state=state, already_latched=True, results=tuple(results), protection=protection
-        )
+        return LiveHaltSweepReport(state=state, already_latched=True, results=tuple(results))
 
 
 async def _decide_before_lock(
@@ -357,10 +378,19 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     Returns:
         The current state. Results are empty when the latch is not set.
     """
+    report = await _cancel_status(session)
+    if not report.state.latched:
+        return report
+    protection = await read_halt_protection(session, *_episode(report.state))
+    return replace(report, protection=protection)
+
+
+async def _cancel_status(session: AsyncSession) -> LiveHaltSweepReport:
+    """Read the latch and the cancels only, which is all the background sweep needs."""
     state = await read_live_halt(session)
     if not state.latched:
         return LiveHaltSweepReport(state=state, already_latched=False, results=())
-    episode_id, latched_at = _episode(state)
+    episode_id, _ = _episode(state)
     decisions = await latest_order_decisions(session, episode_id)
     results = tuple(
         order.result()
@@ -369,10 +399,7 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
         or decisions.get(order.target.public_id) is None
         or decisions[order.target.public_id].decision == "cancel"
     )
-    protection = await read_halt_protection(session, episode_id, latched_at)
-    return LiveHaltSweepReport(
-        state=state, already_latched=True, results=results, protection=protection
-    )
+    return LiveHaltSweepReport(state=state, already_latched=True, results=results)
 
 
 def _episode(state: LiveHaltState) -> tuple[str, datetime]:
@@ -580,7 +607,7 @@ class LiveHaltSweeper:
         waited for its venue id is not stranded.
         """
         async with self._repository.session() as session:
-            report = await live_halt_status(session)
+            report = await _cancel_status(session)
             has_working = (
                 bool(await working_live_orders(session, report.state.episode_id))
                 if report.state.latched and report.state.episode_id is not None
