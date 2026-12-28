@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.implementations.kraken import _optional_position_text
 from snapper.infrastructure.exchanges.implementations.kraken import _parse_native_position_entry
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 
@@ -447,6 +448,48 @@ async def test_account_read_behind_an_order_queues_while_the_sampler_stands_back
     assert not client.private_rest_busy()
     assert kr._BUDGETED_LEDGER_READ.get() is False
     assert kr._QUEUED_LEDGER_READ.get() is False
+    client._shutdown_rest_pool()
+
+
+@pytest.mark.parametrize("reply", ["BalanceEx", "OpenPositions", "OpenOrders"])
+async def test_account_reply_comes_back_as_kraken_sent_it(reply: KrakenAccountReply) -> None:
+    """Read an account reply from its own endpoint without converting anything.
+
+    Given: An endpoint that CCXT knows and a text that a float would shorten.
+    When: The background read runs.
+    Then: The result object is unchanged and the endpoint was called once.
+    """
+    client = _real_ledger_client(_ledger_body())
+    rows = {"XXBT": {"balance": "0.1234567890", "hold_trade": "0.0000000000"}}
+    endpoint = AsyncMock(return_value={"error": [], "result": rows})
+    name = f"privatePost{reply}"
+    assert callable(getattr(ccxt.kraken(), name))
+    with patch.object(client._get_ledger_ccxt_client(), name, endpoint, create=True):
+        assert await client.read_account_reply(reply) == rows
+    endpoint.assert_awaited_once_with({})
+    client._shutdown_rest_pool()
+
+
+async def test_account_reply_never_queues_before_an_order() -> None:
+    """Give up at once while another private call has the connection.
+
+    Given: A private call in flight.
+    When: The background read is asked for.
+    Then: It stops without calling Kraken and leaves nobody waiting.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock()
+    await client._private_rest_lock.acquire()
+    with (
+        patch.object(
+            client._get_ledger_ccxt_client(), "privatePostBalanceEx", endpoint, create=True
+        ),
+        pytest.raises(PrivateRestBusyError),
+    ):
+        await client.read_account_reply("BalanceEx")
+    client._private_rest_lock.release()
+    endpoint.assert_not_awaited()
+    assert not client.private_rest_busy()
     client._shutdown_rest_pool()
 
 
