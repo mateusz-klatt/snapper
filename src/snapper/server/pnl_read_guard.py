@@ -6,18 +6,21 @@ no order, no heartbeat, no candle. The server therefore has one reading thread. 
 guarded read runs there, with its own event loop and its own database connections. While
 it calculates, Python lets the shared loop interrupt it sooner than usual.
 
-One thread also means one read at a time. The next read waits in the thread's queue, and
-nothing a request does can let it in early: the thread takes it when the read in front has
-really ended.
+One thread also means one read at a time. The requests stand in line for it, and only the
+first one hands its read to the thread. It stays first until that read has really ended, so
+nothing that happens to a request can let the next one in early.
 
 A request doesn't wait forever. It gives up when its turn doesn't come, when its read takes
-too long or when its client has left. Its read is then told to stop. A running database call
-ends at once, on the database server too. A calculation can't be interrupted, so it ends with
-its next database call.
+too long or when its client has left. While it stands in line, it simply leaves, and nothing
+of it stays behind. Later its read is told to stop. A running database call ends at once, on
+the database server too. A calculation can't be interrupted, so it ends with its next
+database call.
 """
 
 import asyncio
 import sys
+import threading
+from collections import deque
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
@@ -55,7 +58,48 @@ _CONNECTION_NAME: Final[str] = "snapper:pnl-read"
 _READING_THREAD: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
     max_workers=1, thread_name_prefix="pnl-read"
 )
-"""The one thread of this process that reads P&L, with the queue of the waiting reads."""
+"""The one thread of this process that reads P&L. It only knows the read of the first in line."""
+
+
+class _Line:
+    """The requests that want the reading thread, in the order they came.
+
+    The first one has the turn and keeps it until its ticket leaves the line. A request that
+    gives up takes its ticket out itself, on the server's loop. The ticket of a read that has
+    started leaves when that read has ended, on the reading thread.
+    """
+
+    def __init__(self) -> None:
+        """Start with nobody in line."""
+        self._lock = threading.Lock()
+        self._tickets: deque[Future[None]] = deque()
+
+    def join(self) -> Future[None]:
+        """Stand at the end of the line.
+
+        Returns:
+            A ticket, done as soon as it is the first one.
+        """
+        ticket: Future[None] = Future()
+        with self._lock:
+            self._tickets.append(ticket)
+            self._call_the_first()
+        return ticket
+
+    def leave(self, ticket: Future[None]) -> None:
+        """Take a ticket out, wherever it stands, and call whoever is first then."""
+        with self._lock:
+            self._tickets.remove(ticket)
+            self._call_the_first()
+
+    def _call_the_first(self) -> None:
+        """Tell the first one that it has the turn, unless it knows."""
+        if self._tickets and not self._tickets[0].done():
+            self._tickets[0].set_result(None)
+
+
+_LINE: Final[_Line] = _Line()
+"""The line in front of the reading thread."""
 
 
 async def guarded_pnl_read[R](
@@ -80,19 +124,68 @@ async def guarded_pnl_read[R](
     """
     if isinstance(repo, SQLAlchemyRepository) and isinstance(repo.engine.pool, StaticPool):
         return await read(repo)
-    started: Future[None] = Future()
+    context = copy_context()
     stop: Future[None] = Future()
-    job = _READING_THREAD.submit(copy_context().run, _run, repo, read, started, stop)
-    answer = asyncio.wrap_future(job)
     client = asyncio.create_task(_client_left(request))
     try:
-        await _first_of(asyncio.wrap_future(started), client, _TURN_SECONDS)
-        if job.cancel():
+        job = await _start_in_turn(lambda: context.run(_run, repo, read, stop), client)
+        return await _answer_in_time(job, client)
+    finally:
+        client.cancel()
+        stop.cancel()
+
+
+async def _start_in_turn[R](run: Callable[[], R], client: asyncio.Task[None]) -> Future[R]:
+    """Stand in line and give the read to the thread when the turn has come.
+
+    Until then only this request knows the read. From then on the ticket belongs to the read
+    and leaves the line when it has ended, whatever happens to the request.
+
+    Args:
+        run: The read, as the thread runs it.
+        client: Done when the client has left.
+
+    Returns:
+        The running read.
+
+    Raises:
+        HTTPException: 503 when the read in front didn't end in time, 499 when the client
+            has left.
+    """
+    ticket = _LINE.join()
+    turn = asyncio.wrap_future(ticket)
+    try:
+        await _first_of(turn, client, _TURN_SECONDS)
+        if client.done() or not ticket.done():
             raise _refusal(
                 client,
                 status.HTTP_503_SERVICE_UNAVAILABLE,
                 "Another P&L read is still running. Try again in a moment.",
             )
+        job = _READING_THREAD.submit(run)
+    except BaseException:
+        turn.cancel()
+        _LINE.leave(ticket)
+        raise
+    job.add_done_callback(lambda _: _LINE.leave(ticket))
+    return job
+
+
+async def _answer_in_time[R](job: Future[R], client: asyncio.Task[None]) -> R:
+    """Wait for the answer of a running read, but only for so long.
+
+    Args:
+        job: The running read.
+        client: Done when the client has left.
+
+    Returns:
+        The answer.
+
+    Raises:
+        HTTPException: 400 when the read took too long, 499 when the client has left.
+    """
+    answer = asyncio.wrap_future(job)
+    try:
         await _first_of(answer, client, _READ_SECONDS)
         if not answer.done():
             raise _refusal(
@@ -103,10 +196,7 @@ async def guarded_pnl_read[R](
             )
         return answer.result()
     finally:
-        client.cancel()
         answer.cancel()
-        job.cancel()
-        stop.cancel()
 
 
 async def _client_left(request: Request) -> None:
@@ -130,18 +220,12 @@ def _refusal(client: asyncio.Task[None], status_code: int, detail: str) -> HTTPE
     return HTTPException(status_code, detail)
 
 
-def _run[R](
-    repo: Repository,
-    read: Callable[[Repository], Awaitable[R]],
-    started: Future[None],
-    stop: Future[None],
-) -> R:
+def _run[R](repo: Repository, read: Callable[[Repository], Awaitable[R]], stop: Future[None]) -> R:
     """Run one read on the reading thread, with an event loop of its own.
 
     Args:
         repo: Repository of the request.
         read: The read to run.
-        started: Told that the read has its turn.
         stop: Cancelled by the request when it no longer wants the answer.
 
     Returns:
@@ -150,7 +234,6 @@ def _run[R](
     Raises:
         asyncio.CancelledError: When the read was stopped.
     """
-    started.set_result(None)
     with _interruptible_calculation():
         return asyncio.run(_read_until_stopped(repo, read, stop))
 

@@ -7,8 +7,10 @@ import asyncio
 import os
 import sys
 import threading
+import weakref
 from collections.abc import Awaitable
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Literal
@@ -39,6 +41,7 @@ _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
 _WALLET = "00000000-0000-7000-8000-000000000801"
 _NO_REPOSITORY = cast(Repository, object())
 _LABEL: ContextVar[str] = ContextVar("label", default="unset")
+_HELD: ContextVar[object] = ContextVar("held")
 
 
 class _Client:
@@ -190,8 +193,8 @@ async def test_a_client_that_left_before_its_turn_gets_no_answer() -> None:
     """Turn and closed connection may arrive at the same moment.
 
     Given: A client that has already closed the connection.
-    When: Its read gets the thread at once.
-    Then: The read comes no further than its first database call.
+    When: Its turn comes at once.
+    Then: The read never starts, and the next one can.
     """
     client = _Client()
     client.leave()
@@ -202,7 +205,7 @@ async def test_a_client_that_left_before_its_turn_gets_no_answer() -> None:
 
     assert ended.value.status_code == 499
     assert await _the_next_read_runs()
-    assert read.stopped.is_set() == read.started.is_set()
+    assert not read.started.is_set()
 
 
 async def test_a_read_that_takes_too_long_is_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -318,6 +321,95 @@ async def test_waiting_for_a_turn_has_an_end(monkeypatch: pytest.MonkeyPatch, en
     assert await front == "answer"
     assert await third
     assert not never.started.is_set()
+
+
+@pytest.mark.parametrize("front_left", [False, True])
+async def test_a_request_that_gave_up_leaves_nothing_behind(
+    monkeypatch: pytest.MonkeyPatch, front_left: bool
+) -> None:
+    """The thread never knows a read whose turn hasn't come.
+
+    Given: A read that calculates, whether or not its client has left, and a request behind it.
+    When: The patience of the request behind is over.
+    Then: Its read and its context variables are gone while the first one still calculates.
+    """
+    calculate, first = _Calculation(), _Client()
+    front = asyncio.create_task(guarded_pnl_read(first.request, _NO_REPOSITORY, calculate))
+    assert await asyncio.to_thread(calculate.running.wait, 10)
+    if front_left:
+        first.leave()
+        with pytest.raises(HTTPException):
+            await front
+    monkeypatch.setattr(pnl_read_guard, "_TURN_SECONDS", 0.05)
+
+    async def give_up() -> tuple[int, weakref.ref[_EndlessRead]]:
+        """Ask for a read that a context variable refers to as well."""
+        read = _EndlessRead()
+        _HELD.set(read)
+        status_code = 0
+        try:
+            await guarded_pnl_read(_Client().request, _NO_REPOSITORY, read)
+        except HTTPException as refused:
+            status_code = refused.status_code
+        return status_code, weakref.ref(read)
+
+    status_code, read = await asyncio.create_task(give_up())
+
+    assert status_code == 503
+    async with asyncio.timeout(5):
+        while read() is not None:
+            await asyncio.sleep(0)
+    assert not calculate.ended
+    monkeypatch.undo()
+    calculate.may_end.set()
+    assert await _the_next_read_runs()
+    await asyncio.wait({front})
+
+
+async def test_a_turn_that_comes_too_late_goes_to_the_next_one() -> None:
+    """A request may end in the very moment its turn comes.
+
+    Given: A read that calculates, a second request behind it and a third one behind that.
+    When: The first read ends, and the server cancels the second request before the loop
+        could tell it about its turn.
+    Then: Its read never starts, and the third one runs.
+    """
+    calculate, never = _Calculation(), _EndlessRead()
+    front = asyncio.create_task(guarded_pnl_read(_Client().request, _NO_REPOSITORY, calculate))
+    assert await asyncio.to_thread(calculate.running.wait, 10)
+    second = asyncio.create_task(guarded_pnl_read(_Client().request, _NO_REPOSITORY, never))
+    third = asyncio.create_task(_the_next_read_runs())
+    await asyncio.sleep(0)
+
+    calculate.may_end.set()
+    pnl_read_guard._READING_THREAD.submit(lambda: None).result(timeout=10)
+    second.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await second
+    assert await third
+    assert await front == "answer"
+    assert not never.started.is_set()
+
+
+async def test_a_read_that_cannot_start_gives_its_turn_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One failed start doesn't block the reads that follow.
+
+    Given: A thread that takes no more work.
+    When: A guarded read wants to start there.
+    Then: The error arrives, and the next read runs as soon as the thread takes work again.
+    """
+    closed = ThreadPoolExecutor(max_workers=1)
+    closed.shutdown()
+
+    with monkeypatch.context() as broken:
+        broken.setattr(pnl_read_guard, "_READING_THREAD", closed)
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            await guarded_pnl_read(_Client().request, _NO_REPOSITORY, _answer)
+
+    assert await _the_next_read_runs()
 
 
 async def test_an_error_of_the_read_arrives_unchanged() -> None:
