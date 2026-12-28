@@ -50,6 +50,7 @@ _ANSWERS: Final[dict[str, dict[str, object]]] = {
     "Balance": {},
     "TradeBalance": dict.fromkeys(("eb", "tb", "m", "n", "c", "v", "e", "mf"), "0"),
     "Ledgers": {"ledger": {}, "count": 0},
+    "GetApiKeyInfo": {"iban": "AA11 N84G WOW6 WQ7Z"},
 }
 
 
@@ -64,13 +65,14 @@ class _Venue:
     """
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, limit: CallLimit = _LOWEST) -> None:
-        """Build the client and put the clock under all its waits."""
+        """Build a client that knows its account and put the clock under all its waits."""
         self.now = 0.0
         self.sent: list[tuple[float, str]] = []
         self.refused: list[str] = []
         self._order = itertools.count()
         self._due: list[tuple[float, int, asyncio.Future[None]]] = []
         self.client = KrakenExchangeClient("key", base64.b64encode(b"secret").decode())
+        self.client._wallet_account_id = "account"
         self.client._call_counter = KrakenCallCounter(limit, lambda: self.now)
         monkeypatch.setattr(kr, "_turn_sleep", self.sleep)
         monkeypatch.setattr(kr, "_wall_clock_ms", self._milliseconds)
@@ -423,6 +425,27 @@ async def test_background_account_reading_leaves_room_for_the_next_order(venue: 
     await venue.finish(venue.read_for_order())
     await venue.finish(venue.read_for_order())
     assert venue.now - started == pytest.approx(6 * _ROUND_TRIP_S)
+
+
+async def test_first_account_reading_also_finds_room_for_the_account(venue: _Venue) -> None:
+    """The first reading of a client also asks which account its key belongs to.
+
+    Given: A client that has just started and doesn't know its account.
+    When: The regular reading waits for its turn, and an order comes right behind it.
+    Then: The reading waits for one point more, and all seven requests go out without a pause.
+    """
+    venue.client._wallet_account_id = None
+    assert not venue.client.has_room_for_account_reading()
+    await venue.finish(venue.client.wait_for_account_reading())
+    assert venue.now == pytest.approx(4 * _POINT_S)
+    assert venue.client.has_room_for_account_reading()
+    started = venue.now
+    with venue.client.account_reading():
+        assert await venue.finish(venue.client.read_wallet_account_id()) == "AA11 N84G WOW6 WQ7Z"
+    await venue.finish(venue.read_for_order())
+    await venue.finish(venue.read_for_order())
+    assert venue.endpoints() == ["GetApiKeyInfo", *_ORDER_READS, *_ORDER_READS]
+    assert venue.now - started == pytest.approx(7 * _ROUND_TRIP_S)
 
 
 async def test_room_for_an_account_reading_stays_until_it_is_used(rested: _Venue) -> None:

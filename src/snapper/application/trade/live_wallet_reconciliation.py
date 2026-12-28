@@ -493,7 +493,6 @@ class KrakenWalletAdmission:
         previous = await self._previous_unspent_snapshot(store)
         if not snapshot.can_confirm(previous):
             previous = None
-        snapshot = replace(snapshot, first_half_only=previous is None)
         snapshot = replace(snapshot, spent=await self._settle(store, snapshot, previous))
         store.record_snapshot(requested_at, snapshot)
         await store.session.flush()

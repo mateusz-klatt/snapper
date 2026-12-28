@@ -58,7 +58,7 @@ def test_confirmed_levels_have_the_limits_that_kraken_names(
 def test_unconfirmed_level_counts_as_the_lowest(
     monkeypatch: pytest.MonkeyPatch, level: str | None, warnings: int
 ) -> None:
-    """Use the lowest documented limits while nobody has confirmed a level.
+    """Use limits that are enough for the lowest level while nobody has confirmed one.
 
     Given: No level, the lowest level by its name, or a text that names no level.
     When: The limits are looked up.
@@ -68,7 +68,7 @@ def test_unconfirmed_level_counts_as_the_lowest(
     messages: list[str] = []
     sink = logger.add(messages.append, format="{message}")
     try:
-        assert call_limit(level) == CallLimit(15, 0.33, 2)
+        assert call_limit(level) == CallLimit(15, 0.33, 3)
     finally:
         logger.remove(sink)
     assert len(messages) == warnings
@@ -80,10 +80,10 @@ def test_unconfirmed_level_counts_as_the_lowest(
         ("privatePostOpenOrders", 1),
         ("privatePostBalance", 1),
         ("find_order_by_client_id_open", 1),
-        ("find_order_by_client_id_closed", 2),
-        ("native_find_order_by_client_id_closed", 2),
-        ("privatePostClosedOrders", 2),
-        ("privatePostLedgers", 2),
+        ("find_order_by_client_id_closed", 3),
+        ("native_find_order_by_client_id_closed", 3),
+        ("privatePostClosedOrders", 3),
+        ("privatePostLedgers", 3),
     ],
 )
 def test_history_requests_cost_more(operation: str, points: int) -> None:
@@ -91,9 +91,67 @@ def test_history_requests_cost_more(operation: str, points: int) -> None:
 
     Given: The operation names of the Kraken client.
     When: Their points are looked up at the lowest level.
-    Then: Ledger and closed orders cost 2 points, every other read costs 1.
+    Then: Ledger and closed orders cost 3 points, every other read costs 1.
     """
     assert _LOWEST.points(operation) == points
+
+
+@pytest.mark.parametrize(
+    ("level", "kraken"),
+    [
+        ("starter", CallLimit(15, 0.33, 2)),
+        ("starter", CallLimit(20, 0.5, 4)),
+        ("intermediate", CallLimit(20, 0.5, 2)),
+        ("intermediate", CallLimit(20, 0.5, 4)),
+        ("pro", CallLimit(20, 1, 2)),
+        ("pro", CallLimit(20, 1, 4)),
+    ],
+)
+@pytest.mark.parametrize(
+    "series",
+    [
+        ("privatePostLedgers",),
+        ("find_order_by_client_id_open", "find_order_by_client_id_closed"),
+        ("privatePostBalance", "privatePostTradeBalance", "privatePostLedgers"),
+    ],
+)
+def test_estimate_is_enough_for_both_pages_of_kraken(
+    monkeypatch: pytest.MonkeyPatch,
+    clock: _Clock,
+    level: str,
+    kraken: CallLimit,
+    series: tuple[str, ...],
+) -> None:
+    """Keep the real counter below its maximum, whichever page of Kraken is right.
+
+    Given: Kraken's own counter as its developer guide (2 points for the history) or its
+        support page (4 points) describes it. The support page starts at the second level.
+    When: A thousand requests go out as early as the estimate allows, with a long rest before
+        every hundredth one. An order reads the account after every seventh one.
+    Then: The three points for requests that nobody counts stay free the whole time.
+    """
+    monkeypatch.setattr(kraken_call_counter, "STARTER", _LOWEST)
+    limit = call_limit(level)
+    counter = KrakenCallCounter(limit, clock)
+    real = 0.0
+
+    def send(operation: str, ceiling: float, rest: float = 0) -> None:
+        """Wait as the client does, and let Kraken count the request."""
+        nonlocal real
+        clock.now += rest
+        wait = counter.seconds_until_room(limit.points(operation), ceiling)
+        clock.now += wait
+        counter.add(limit.points(operation))
+        real = max(0.0, real - (rest + wait) * kraken.fall_per_second)
+        real += kraken.points(operation)
+        assert real <= kraken.maximum - 3 + 1e-6
+
+    for number in range(1000):
+        rest = 600 if number % 100 == 0 else 0
+        send(series[number % len(series)], limit.read_ceiling, rest)
+        if number % 7 == 0:
+            for _ in range(ACCOUNT_READING):
+                send("privatePostOpenOrders", limit.order_ceiling)
 
 
 def test_background_reads_leave_room_for_one_account_reading() -> None:

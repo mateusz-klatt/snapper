@@ -661,23 +661,25 @@ refuse:
 - **The regular account reading** first waits until there is room for itself and
     for an order. Only then does it take the wallet lock. If orders have used the
     room in the meantime, it gives the lock back and waits again. So it holds the
-    lock for about a second, unless Kraken refuses one of its reads.
+    lock for about a second. Only if Kraken refuses one of its reads does it wait
+    under the lock, for at most 25 seconds.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
 | Level | Maximum | Points lost per second | Account history |
 | --- | --- | --- | --- |
-| `starter` (default) | 15 | 0.33 | 2 points |
+| `starter` (default) | 15 | 0.33 | 3 points |
 | `intermediate` | 20 | 0.5 | 4 points |
 | `pro` | 20 | 1 | 4 points |
 
 Kraken's [developer page](https://docs.kraken.com/exchange/guides/rest/ratelimits)
 and its
 [support page](https://support.kraken.com/articles/206548367-what-are-the-api-rate-limits-)
-don't agree on the levels. Set a higher one only when Kraken has confirmed it for
-the account, for example `{"<wallet public ID>": "intermediate"}`. At `starter`, an
-order right behind another one can wait about nine seconds for its account reading,
-at `intermediate` about six.
+don't agree: the first one says 2 points for the account history, the second one 4.
+The default is enough for the lowest level on both pages. Set a higher one only when
+Kraken has confirmed it for the account, for example
+`{"<wallet public ID>": "intermediate"}`. At `starter`, an order right behind another
+one can wait about nine seconds for its account reading, at `intermediate` about six.
 
 If Kraken refuses a read anyway, the executor takes the counter as full, and all
 reads wait until there is room again. It repeats a read that an order waits for

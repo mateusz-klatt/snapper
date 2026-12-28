@@ -1,18 +1,23 @@
 """Check when the wallet is read, and which two readings may confirm each other (#1155)."""
 
+import asyncio
+import contextlib
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from datetime import tzinfo
-from itertools import pairwise
 from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
 
+from snapper.application.trade import live_wallet_reconciliation
+from snapper.core.json_types import JsonObject
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.models import LiveWalletObservation
 from snapper.infrastructure.exchanges.implementations import kraken as kr
@@ -76,36 +81,40 @@ async def _released(wallet_case: WalletCase) -> bool:
         return confirmed
 
 
-async def _released_by_an_earlier_version(wallet_case: WalletCase, since: int) -> bool:
-    """Apply the rule of earlier versions: two unspent neighbors with equal evidence are enough.
+@contextlib.contextmanager
+def _earlier_version(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Let Snapper store and pair readings as it did before answers had a time.
 
-    Args:
-        wallet_case: Wallet with one released order.
-        since: Number of readings from before the release.
+    It stores the evidence and the mark for a spent reading and knows nothing
+    else. Any two readings in a row without that mark are a pair.
     """
-    rows = (await _observations(wallet_case))[since:]
-    return any(
-        not first.spent
-        and not second.spent
-        and first.evidence is not None
-        and second.evidence is not None
-        and WalletEvidence.from_document(first.evidence)
-        == WalletEvidence.from_document(second.evidence)
-        for first, second in pairwise(rows)
-    )
+
+    def decode(
+        requested_at: datetime, account_id: str, document: JsonObject, *, spent: bool = False
+    ) -> WalletSnapshot:
+        """Take the evidence and the mark from a row, and nothing else."""
+        return WalletSnapshot(
+            requested_at, account_id, WalletEvidence.from_document(document), spent
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WalletSnapshot, "from_document", staticmethod(decode))
+        patch.setattr(WalletSnapshot, "document", lambda self: self.evidence.document())
+        patch.setattr(WalletSnapshot, "stored_as_spent", property(lambda self: self.spent))
+        patch.setattr(WalletSnapshot, "can_confirm", lambda self, previous: previous is not None)
+        yield
 
 
-async def _store_as_an_earlier_version(wallet_case: WalletCase, ids: slice) -> None:
-    """Take out of some readings, the oldest first, what earlier versions don't store."""
-    chosen = {row.id for row in (await _observations(wallet_case))[ids]}
-    async with wallet_case.primary.session() as session:
-        for row in await session.scalars(
-            select(LiveWalletObservation).where(LiveWalletObservation.id.in_(chosen))
-        ):
-            assert row.evidence is not None
-            row.spent = row.spent and "first_half_only" not in row.evidence
-            row.evidence = WalletEvidence.from_document(row.evidence).document()
-        await session.commit()
+async def _fill_a_buy(wallet_case: WalletCase) -> str:
+    """Fill an order, let its settlement delay pass, and return its client ID."""
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    txid = await wallet_case.place(request)
+    wallet_case.venue.finish(txid, "0.2")
+    wallet_case.venue.balances["XXBT"] = "0.2"
+    await wallet_case.refresh_after(11)
+    _Clock.offset += timedelta(seconds=50)
+    return request.client_order_id
 
 
 async def _release_a_queued_buy(wallet_case: WalletCase) -> None:
@@ -130,19 +139,14 @@ async def test_fill_closes_only_with_ten_seconds_between_two_readings(
         answer of the first.
     Then: The reservation closes only in the second case.
     """
-    await wallet_case.observation("0")
-    request = wallet_case.request(0.2)
-    txid = await wallet_case.place(request)
-    wallet_case.venue.finish(txid, "0.2")
-    wallet_case.venue.balances["XXBT"] = "0.2"
-    await wallet_case.refresh_after(11)
-    _Clock.offset += timedelta(seconds=61)
+    order = await _fill_a_buy(wallet_case)
+    _Clock.offset += timedelta(seconds=11)
     asked = _Clock.offset
     await wallet_case.gate().refresh()
-    assert "settled" in await wallet_case.facts(request.client_order_id)
+    assert "settled" in await wallet_case.facts(order)
     _Clock.offset = asked + timedelta(seconds=seconds)
     await wallet_case.gate().refresh()
-    assert ("closed" in await wallet_case.facts(request.client_order_id)) is closed
+    assert ("closed" in await wallet_case.facts(order)) is closed
     assert reads
 
 
@@ -155,18 +159,15 @@ async def test_release_is_confirmed_by_two_readings_ten_seconds_apart(
     Given: An order that an operator released before it was sent, and one reading after that.
     When: A second reading follows, and a third one a second later.
     Then: The release is confirmed only by a second reading ten seconds after the first, and
-        the quick third one changes nothing. An earlier version of Snapper would come to the
-        same result after a rollback.
+        the quick third one changes nothing.
     """
     await _release_a_queued_buy(wallet_case)
-    since = len(await _observations(wallet_case))
     await wallet_case.refresh_after(11)
     _Clock.offset += timedelta(seconds=seconds)
     await wallet_case.gate().refresh()
     assert await _released(wallet_case) is confirmed
     await wallet_case.refresh_after(1)
     assert await _released(wallet_case) is confirmed
-    assert await _released_by_an_earlier_version(wallet_case, since) is confirmed
 
 
 async def test_reading_that_came_too_soon_can_be_confirmed_by_the_next(
@@ -176,37 +177,36 @@ async def test_reading_that_came_too_soon_can_be_confirmed_by_the_next(
 
     Given: A release, one reading after it, and a second one a second later.
     When: The next regular reading follows.
-    Then: It confirms the quick one before it. An earlier version would wait for one more.
+    Then: It confirms the quick one before it.
     """
     await _release_a_queued_buy(wallet_case)
-    since = len(await _observations(wallet_case))
     await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(1)
     assert not await _released(wallet_case)
     await wallet_case.refresh_after(60)
     assert await _released(wallet_case)
-    assert not await _released_by_an_earlier_version(wallet_case, since)
-    await wallet_case.refresh_after(60)
-    assert await _released_by_an_earlier_version(wallet_case, since)
 
 
-async def test_release_accepted_before_the_rule_stays_accepted(wallet_case: WalletCase) -> None:
+async def test_release_accepted_before_the_rule_stays_accepted(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An update of Snapper doesn't put a finished release in doubt.
 
-    Given: A release with two readings two seconds apart. The present version doesn't take
-        them as a confirmation.
-    When: The same readings look as an earlier version stored them.
-    Then: The release counts as confirmed, as it did when they were stored.
+    Given: A release that an earlier version confirmed with two readings two seconds apart.
+    When: The present version looks at the same rows.
+    Then: The release still counts as confirmed.
     """
     await _release_a_queued_buy(wallet_case)
-    await wallet_case.refresh_after(11)
-    await wallet_case.refresh_after(2)
-    assert not await _released(wallet_case)
-    await _store_as_an_earlier_version(wallet_case, slice(-2, None))
+    with _earlier_version(monkeypatch):
+        await wallet_case.refresh_after(11)
+        await wallet_case.refresh_after(2)
+        assert await _released(wallet_case)
     assert await _released(wallet_case)
 
 
-async def test_release_across_an_update_needs_two_new_readings(wallet_case: WalletCase) -> None:
+async def test_release_across_an_update_needs_two_new_readings(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Nobody knows how long ago an earlier version got its last answer.
 
     Given: A release, and one reading of an earlier version after it.
@@ -215,15 +215,17 @@ async def test_release_across_an_update_needs_two_new_readings(wallet_case: Wall
         release.
     """
     await _release_a_queued_buy(wallet_case)
-    await wallet_case.refresh_after(11)
-    await _store_as_an_earlier_version(wallet_case, slice(-1, None))
+    with _earlier_version(monkeypatch):
+        await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(30)
     assert not await _released(wallet_case)
     await wallet_case.refresh_after(11)
     assert await _released(wallet_case)
 
 
-async def test_fill_across_an_update_closes_with_two_new_readings(wallet_case: WalletCase) -> None:
+async def test_fill_across_an_update_closes_with_two_new_readings(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A filled order follows the same rule across an update.
 
     Given: A filled order whose settlement delay is over, and an agreeing reading of an
@@ -231,30 +233,101 @@ async def test_fill_across_an_update_closes_with_two_new_readings(wallet_case: W
     When: The present version reads the account twice.
     Then: Only the second of its readings closes the reservation, and only that one is spent.
     """
-    await wallet_case.observation("0")
-    request = wallet_case.request(0.2)
-    txid = await wallet_case.place(request)
-    wallet_case.venue.finish(txid, "0.2")
-    wallet_case.venue.balances["XXBT"] = "0.2"
-    await wallet_case.refresh_after(11)
-    await wallet_case.refresh_after(61)
-    await _store_as_an_earlier_version(wallet_case, slice(-1, None))
+    order = await _fill_a_buy(wallet_case)
+    with _earlier_version(monkeypatch):
+        await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(30)
-    assert "closed" not in await wallet_case.facts(request.client_order_id)
+    assert "closed" not in await wallet_case.facts(order)
     await wallet_case.refresh_after(11)
-    assert "closed" in await wallet_case.facts(request.client_order_id)
+    assert "closed" in await wallet_case.facts(order)
     *_, first, second = await _observations(wallet_case)
     assert first.evidence is not None
     assert second.evidence is not None
-    assert "first_half_only" in first.evidence
-    assert "first_half_only" not in second.evidence
-    assert second.spent
+    assert (first.evidence["closed_fill"], second.evidence["closed_fill"]) == (False, True)
 
 
-async def test_damaged_time_breaks_the_pair_and_nothing_else(wallet_case: WalletCase) -> None:
+async def test_release_after_a_rollback_needs_two_readings_of_the_earlier_version(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The earlier version doesn't check the time, so it never gets half a pair from this one.
+
+    Given: A release that two readings of the present version have confirmed.
+    When: An earlier version takes over and reads the account one second later, and again.
+    Then: For the earlier version, the release is open until its own two readings agree. The
+        present version keeps its confirmation all the time.
+    """
+    await _release_a_queued_buy(wallet_case)
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(11)
+    assert await _released(wallet_case)
+    with _earlier_version(monkeypatch):
+        assert not await _released(wallet_case)
+        await wallet_case.refresh_after(1)
+        assert not await _released(wallet_case)
+        await wallet_case.refresh_after(9)
+        assert await _released(wallet_case)
+    assert await _released(wallet_case)
+
+
+async def test_fill_after_a_rollback_closes_with_two_readings_of_the_earlier_version(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filled order stays reserved across a rollback until the earlier version has a pair.
+
+    Given: A filled order whose settlement delay is over, and an agreeing reading of the
+        present version.
+    When: An earlier version takes over and reads the account one second later, and again.
+    Then: Only its second reading closes the reservation.
+    """
+    order = await _fill_a_buy(wallet_case)
+    await wallet_case.refresh_after(11)
+    assert "settled" in await wallet_case.facts(order)
+    with _earlier_version(monkeypatch):
+        await wallet_case.refresh_after(1)
+        assert "closed" not in await wallet_case.facts(order)
+        await wallet_case.refresh_after(9)
+    assert "closed" in await wallet_case.facts(order)
+
+
+@pytest.mark.parametrize(("seconds", "confirmed"), [(9, False), (10, True)])
+async def test_second_update_checks_the_time_across_the_rollback(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, seconds: int, confirmed: bool
+) -> None:
+    """A reading of an earlier version can confirm one of this version if its time proves it.
+
+    Given: A release, one reading of the present version, and one of an earlier version after
+        a rollback.
+    When: The present version is back and looks at both, then reads the account twice.
+    Then: The pair counts only with ten seconds in between. Otherwise the two new readings
+        confirm the release.
+    """
+    await _release_a_queued_buy(wallet_case)
+    await wallet_case.refresh_after(11)
+    with _earlier_version(monkeypatch):
+        await wallet_case.refresh_after(seconds)
+        assert not await _released(wallet_case)
+    assert await _released(wallet_case) is confirmed
+    await wallet_case.refresh_after(30)
+    assert await _released(wallet_case) is confirmed
+    await wallet_case.refresh_after(10)
+    assert await _released(wallet_case)
+
+
+@pytest.mark.parametrize(
+    ("damage", "spent"),
+    [
+        ({"answered_at": "2026-12-28T12:00:00"}, True),
+        ({"closed_fill": None}, True),
+        ({}, False),
+    ],
+)
+async def test_damaged_reading_breaks_the_pair_and_nothing_else(
+    wallet_case: WalletCase, damage: JsonObject, spent: bool
+) -> None:
     """One damaged reading delays a release, but never stops the wallet.
 
-    Given: A release, and one reading after it whose time has lost its time zone.
+    Given: A release, and one reading after it whose time has lost its time zone, or whose
+        marks contradict each other.
     When: The account is read again and again.
     Then: Every reading is stored. The damaged one confirms nothing, the two after it do.
     """
@@ -266,7 +339,7 @@ async def test_damaged_time_breaks_the_pair_and_nothing_else(wallet_case: Wallet
         await session.execute(
             update(LiveWalletObservation)
             .where(LiveWalletObservation.id == damaged.id)
-            .values(evidence=damaged.evidence | {"answered_at": "2026-12-28T12:00:00"})
+            .values(evidence=damaged.evidence | damage, spent=spent)
         )
         await session.commit()
     await wallet_case.refresh_after(30)
@@ -396,3 +469,35 @@ async def test_regular_reading_goes_back_when_an_order_took_its_room(
     assert waits == [0, 0]
     assert [operation for operation, _ in reads] == ["OpenOrders", "Balance", "OpenPositions"]
     assert len(await _observations(wallet_case)) == stored + 1
+
+
+async def test_reading_that_kraken_holds_up_gives_the_wallet_back(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a refusal the reads wait under the wallet lock, but never longer than the limit.
+
+    Given: A regular reading whose second read waits for room again and again.
+    When: The limit of one account reading is over.
+    Then: The attempt is stored as failed, and somebody else can take the wallet.
+    """
+    assert live_wallet_reconciliation._VENUE_READ_TIMEOUT_S == 25
+    await wallet_case.observation("0")
+    answer = wallet_case.client._read_oneshot_private_result
+
+    async def hold_up(
+        operation: str, params: dict[str, object], *, queue: bool = True
+    ) -> dict[str, object]:
+        """Let the balances wait for room that never comes."""
+        if operation == "Balance":
+            await asyncio.Event().wait()
+        return await answer(operation, params, queue=queue)
+
+    monkeypatch.setattr(wallet_case.client, "_read_oneshot_private_result", hold_up)
+    monkeypatch.setattr(live_wallet_reconciliation, "_VENUE_READ_TIMEOUT_S", 0.05)
+    async with asyncio.timeout(20):
+        await wallet_case.gate().refresh()
+        async with wallet_case.rival.live_wallet_writer(
+            wallet_case.credential.wallet_public_id
+        ) as session:
+            await session.commit()
+    assert (await _observations(wallet_case))[-1].evidence is None

@@ -637,9 +637,7 @@ class WalletSnapshot:
     """A complete read of one Kraken account, dated by when it was requested.
 
     ``spent`` marks a snapshot that already closed a filled reservation. It
-    cannot be half of another pair. ``first_half_only`` marks one that cannot
-    confirm the snapshot before it, see :meth:`can_confirm`. The snapshot after
-    it can still confirm it.
+    cannot be half of another pair.
     """
 
     requested_at: datetime
@@ -648,10 +646,22 @@ class WalletSnapshot:
     spent: bool = False
     answered_at: datetime | None = None
     """When the last answer arrived. Snapshots of earlier versions don't know it."""
-    first_half_only: bool = False
+
+    @property
+    def stored_as_spent(self) -> bool:
+        """Tell whether earlier versions of Snapper have to leave this snapshot out of a pair.
+
+        They would accept any two agreeing snapshots in a row, however little
+        time lies between them. So they may only pair the ones they took.
+
+        Returns:
+            Whether the snapshot is spent, or was taken by a version that stores
+            the time of the last answer.
+        """
+        return self.spent or self.answered_at is not None
 
     def document(self) -> JsonObject:
-        """Serialize the evidence, the time of the last answer and the part in a pair.
+        """Serialize the evidence, the time of the last answer and whether it is spent.
 
         Returns:
             The evidence document. Earlier versions ignore everything but the evidence.
@@ -659,8 +669,7 @@ class WalletSnapshot:
         document = self.evidence.document()
         if self.answered_at is not None:
             document["answered_at"] = self.answered_at.isoformat()
-        if self.first_half_only:
-            document["first_half_only"] = True
+            document["closed_fill"] = self.spent
         return document
 
     @classmethod
@@ -673,53 +682,51 @@ class WalletSnapshot:
             requested_at: When its first venue read began.
             account_id: Kraken account it was read from.
             document: Value written by :meth:`document`.
-            spent: Whether the stored row counts as spent. Earlier versions of
-                Snapper know no other mark, so a snapshot that can only be the
-                first half of a pair is stored as spent as well.
+            spent: The mark stored beside the document, see :attr:`stored_as_spent`.
+                If the document has the time of the last answer, it also says
+                whether the snapshot is really spent.
 
         Returns:
             The validated snapshot.
 
         Raises:
+            KeyError: If only one of the two parts that earlier versions don't
+                store is there, or any other part is missing.
             ValueError: If the time of the last answer has no time zone or lies
-                before the first request, or any other part is malformed.
+                before the first request, if the two marks contradict each
+                other, or if any other part is malformed.
         """
         evidence = WalletEvidence.from_document(document)
-        first_half_only = document.get("first_half_only") is True
-        answered_at = None
-        if "answered_at" in document:
-            answered_at = datetime.fromisoformat(str(document["answered_at"]))
-            if answered_at.utcoffset() is None or answered_at < requested_at:
-                raise ValueError("Wallet snapshot has an impossible time of its last answer")
-        return cls(
-            requested_at,
-            account_id,
-            evidence,
-            spent and not first_half_only,
-            answered_at,
-            first_half_only,
-        )
+        if not document.keys() & {"answered_at", "closed_fill"}:
+            return cls(requested_at, account_id, evidence, spent)
+        answered_at = datetime.fromisoformat(str(document["answered_at"]))
+        if answered_at.utcoffset() is None or answered_at < requested_at:
+            raise ValueError("Wallet snapshot has an impossible time of its last answer")
+        closed_fill = document["closed_fill"]
+        if not isinstance(closed_fill, bool) or not spent:
+            raise ValueError("Wallet snapshot has contradictory marks")
+        return cls(requested_at, account_id, evidence, closed_fill, answered_at)
 
     def can_confirm(self, previous: WalletSnapshot | None) -> bool:
         """Tell whether enough time has provably passed since the previous snapshot.
 
-        The answer is worked out once, when this snapshot is stored. A pair
-        that an earlier version of Snapper stored keeps what it has confirmed.
+        Earlier versions of Snapper did not store when the last answer arrived.
+        Two of their snapshots keep what they have confirmed. Nobody knows how
+        much time lies between one of them and a later one of this version.
 
         Args:
             previous: The snapshot taken immediately before, or None when that
                 read failed, never happened or already closed another filled
-                reservation. An earlier version of Snapper did not store when
-                the last answer arrived, so nobody knows the time in between.
+                reservation.
 
         Returns:
             Whether equal evidence in both proves more than one of them.
         """
-        return (
-            previous is not None
-            and previous.answered_at is not None
-            and self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
-        )
+        if previous is None:
+            return False
+        if previous.answered_at is None:
+            return self.answered_at is None
+        return self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
 
 
 @dataclass(frozen=True)

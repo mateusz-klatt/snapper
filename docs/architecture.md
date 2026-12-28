@@ -1317,8 +1317,8 @@ Kraken spot accounts whose active method is `margin_ledger_replay` persist
 private `Ledgers` and `TradeBalance` evidence on the same 240 second
 account-observer cycle. Reads use the executor's existing Kraken client, private
 REST lock, nonce and call counter. Each pass makes at most two `Ledgers` requests
-(2 points each at Kraken's lowest level, 4 at the others) and one `TradeBalance`
-request (1 point), including requests that time out.
+(counted as 3 points each at Kraken's lowest level, 4 at the others) and one
+`TradeBalance` request (1 point), including requests that time out.
 Observation skips when an order submit is in flight or `private_rest_busy()` is
 true at pass start or before a page; a resting pending order alone does not
 pause it. Postings are appended to `venue_ledger_entries`, idempotent on

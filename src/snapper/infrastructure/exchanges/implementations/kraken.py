@@ -1245,20 +1245,32 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         counter = self._call_counter
         ceiling = counter.limit.order_ceiling
-        while delay := counter.seconds_until_room(2 * ACCOUNT_READING, ceiling):
+        while delay := counter.seconds_until_room(
+            self._account_reading_points() + ACCOUNT_READING, ceiling
+        ):
             await self._queue_as_private_caller(_turn_sleep(delay))
 
     def has_room_for_account_reading(self) -> bool:
         """Tell whether an account reading that starts now waits for no room in the counter.
 
         Ask this under the wallet fence. The other reads leave the room for one
-        account reading free, so nobody but Kraken can take it back.
+        account reading free, so nobody but Kraken can take it back. Only the
+        first one of a client needs a point more, which another read may take.
 
         Returns:
-            Whether Kraken's call counter has room for its three reads.
+            Whether Kraken's call counter has room for all of its reads.
         """
         counter = self._call_counter
-        return not counter.seconds_until_room(ACCOUNT_READING, counter.limit.order_ceiling)
+        return not counter.seconds_until_room(
+            self._account_reading_points(), counter.limit.order_ceiling
+        )
+
+    def _account_reading_points(self) -> int:
+        """Return what the next account reading adds to Kraken's call counter.
+
+        The first one of a client also asks which account its key belongs to.
+        """
+        return ACCOUNT_READING if self._wallet_account_id else ACCOUNT_READING + 1
 
     def use_api_level(self, level: str | None) -> None:
         """Count private requests by the limits of the account's confirmed Kraken level.

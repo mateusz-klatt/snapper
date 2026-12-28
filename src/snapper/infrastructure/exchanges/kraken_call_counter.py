@@ -14,11 +14,14 @@ which disagreed on 28 December 2026:
   lists two levels, with the numbers of intermediate and pro. A request for the
   account history adds 4 points.
 
-Every other read adds 1 point on both pages. Snapper counts with the starter
-level until somebody has confirmed a higher one for the wallet, and uses the
-higher cost of the history for the higher levels. That stays below the limits of
-the lowest level on either page. It would be too low if Kraken combined the
-starter maximum with 4 points for the history, which neither page says.
+Every other read adds 1 point on both pages. For a confirmed level Snapper uses
+the 4 points. Until somebody has confirmed one for the wallet, nobody knows which
+page is right, so the estimate has to be enough for the lowest level of both. It
+uses the starter limits with 3 points for the history. That is more than the
+first page says. If the second page is right, the real counter stays below four
+thirds of the estimate, because it also falls faster. So it reaches at most 16 of
+its 20 points. A Kraken with the starter limits and 4 points would refuse some
+reads, but neither page describes that.
 
 The estimate knows only the requests of its own client. The token requests of
 private WebSockets, other processes with the same key and operator scripts are
@@ -101,7 +104,7 @@ class CallLimit:
         return self.history_points if operation in _HISTORY_OPERATIONS else 1
 
 
-STARTER: Final[CallLimit] = CallLimit(maximum=15, fall_per_second=0.33, history_points=2)
+STARTER: Final[CallLimit] = CallLimit(maximum=15, fall_per_second=0.33, history_points=3)
 _CONFIRMED: Final[Mapping[str, CallLimit]] = MappingProxyType(
     {
         "intermediate": CallLimit(maximum=20, fall_per_second=0.5, history_points=4),
@@ -117,7 +120,7 @@ def call_limit(level: str | None) -> CallLimit:
         level: Confirmed Kraken level of the account, or None if nobody has confirmed one.
 
     Returns:
-        Its limits, or those of the starter level when the level is unknown.
+        Its limits, or careful ones for the lowest level when the level is unknown.
     """
     limit = _CONFIRMED.get(level or "")
     if limit is None and level not in (None, "starter"):

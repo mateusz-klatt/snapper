@@ -423,6 +423,6 @@ def _release_confirmed(
         previous.account_id == current.account_id
         and (reservation.send is None or current.account_id == reservation.send.account_id)
         and min(previous.requested_at, current.requested_at) > closed_at
-        and not current.first_half_only
+        and current.can_confirm(previous)
         and previous.evidence.agrees(current.evidence, reservation.terms)
     )
