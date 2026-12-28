@@ -2386,9 +2386,10 @@ under the halt writer lock and discards results from a superseded key.
 ### Funding and outages
 
 The ledger reader normally runs every second sample, overlapping 30 minutes
-and deduplicating by ledger ID. A full page requires another page. Only a
-complete walk advances coverage. The overlap starts from the earlier of
-the last complete read and the last valid sample, even after a long outage.
+and deduplicating by ledger ID. It follows Kraken's cursor even on a short
+page. Only a valid terminal page advances coverage. The overlap starts from
+the earlier of the last complete read and the last valid sample, even after a
+long outage.
 Gross increases above 5 EUR require matching ledger balances for the changed
 assets. Trace every grown balance, including EUR sale proceeds, back to
 the last valid sample. Each trade credit needs a matching debit on the
@@ -2396,7 +2397,11 @@ payment asset's running balance chain, even if a deposit left that asset
 unchanged. Freshly priced quantities allow up to one cent of EUR rounding.
 An increase with a missing or stale mark triggers an immediate ledger read,
 even below the 5 EUR threshold. These quantities must match exactly.
-A ledger position more than three minutes old invalidates a reading.
+A ledger position more than three minutes old invalidates a reading. Kraken
+derivatives postings provide balances for a different wallet. Spot balance
+proof excludes them. Futures trades, periodic funding and automatic
+collateral conversions are trading results. Transfers and other unknown
+postings still require funding review.
 
 Trace Kraken collateral conversions like trades. A Spot/Earn allocation,
 return or staking migration counts as internal only when both legs share a
