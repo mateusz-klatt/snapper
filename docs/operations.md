@@ -2584,15 +2584,18 @@ configured database.
 5. Every owner of an active live wallet and every user with `reset:live_halt`
     gets a safety-critical `live_halt_latched` alert on the next notification scan.
     The first alert reports that cancels are pending and position details are
-    unknown. The scanner sends at most one follow-up per recipient and
-    episode, including across restarts. It waits for final protective cancel
-    outcomes and a successful post-stop inventory of open venue orders for
-    every exposed wallet. After five minutes it reports available facts and
-    what remains unknown, even if the venue is unreachable. A failed database
-    read is no fact. The scanner repeats it every five seconds and sends the
-    follow-up with a gap only while the stop is active and only after five
-    minutes in a row without a complete read. Wallet owners see
-    their wallets. Reset permission holders see all available details.
+    unknown. The scanner sends at most one follow-up with all details per
+    recipient and episode, including across restarts. It waits for final
+    protective cancel outcomes and a successful post-stop inventory of open
+    venue orders for every exposed wallet. After five minutes it reports
+    available facts and what remains unknown, even if the venue is
+    unreachable. A failed database read is no fact, so the scanner repeats it
+    every five seconds. After five minutes in a row without a complete read, it
+    sends one page with what it knows and calls the rest unknown. For a
+    released stop it does so only if there is something to report. The
+    follow-up with all details still comes once the reads work again. Wallet
+    owners see their wallets. Reset permission holders see all available
+    details.
 
 A Kraken close can be placed as soon as the unclaimed position covers it.
 When the wallet reserves a proven reduction under the latch, it records the

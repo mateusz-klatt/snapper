@@ -500,6 +500,18 @@ def _scoped_kept_orders(
     return tuple(row for row in kept_orders if row.wallet_public_id in wallets)
 
 
+def _unresolved(protection: HaltProtection) -> bool:
+    """Tell whether what could be read leaves the outcome of a cancel open."""
+    if isinstance(protection, IncompleteHaltProtection):
+        return protection.unresolved_cancels
+    return protection.protective_cancels_state != "known"
+
+
+def _has_rows(protection: HaltProtection, kept_orders: tuple[HaltKeptOrder, ...] | None) -> bool:
+    """Tell whether there is an order or a position to show."""
+    return bool(protection.cancelled_protective_orders or protection.open_positions or kept_orders)
+
+
 async def _wallet_recipients(
     repo: Repository, wallets: set[str], now: datetime
 ) -> dict[str, set[str]]:
@@ -654,7 +666,10 @@ class LiveHaltPagingScanner:
         *,
         budget_deadline: float,
     ) -> None:
-        """Send at most one detail page once there is something to report."""
+        """Send one page with all details, and before that one about a lasting gap in them.
+
+        The two pages have different keys, so the details still go out after a gap.
+        """
         if not await self._protection_page_needed(episode, recipients):
             return
         remaining = budget_deadline - time.monotonic()
@@ -675,9 +690,12 @@ class LiveHaltPagingScanner:
                     detail_timeout_seconds=remaining,
                 ),
             )
-        if not self._worth_a_page(episode, protection, kept_orders, now):
+        gap = isinstance(protection, IncompleteHaltProtection) or kept_orders is None
+        if not self._details_due(episode, protection, now, gap=gap):
             return
-        incomplete = protection.protective_cancels_state != "known" or kept_orders is None
+        concerns_all = _unresolved(protection) or (gap and await self._still_active(episode))
+        if not (concerns_all or _has_rows(protection, kept_orders)):
+            return
         owners = await _wallet_recipients(
             self._repo, _protected_wallets(protection, kept_orders), now
         )
@@ -690,43 +708,36 @@ class LiveHaltPagingScanner:
                 allowed = {wallet for wallet, users in owners.items() if user in users}
                 visible = _scoped_protection(protection, allowed)
                 visible_kept = _scoped_kept_orders(kept_orders, allowed)
-            if (
-                incomplete
-                or visible.cancelled_protective_orders
-                or visible.open_positions
-                or visible_kept
-            ):
-                await self._page(
-                    build_live_halt_alert_row(
-                        episode, user, operator, visible, kept_orders=visible_kept
-                    ),
-                    now,
-                    episode.latched_at,
+            if concerns_all or _has_rows(visible, visible_kept):
+                row = build_live_halt_alert_row(
+                    episode, user, operator, visible, kept_orders=visible_kept
                 )
+                if gap:
+                    row["dedup_key"] = f"{row['dedup_key']}_gap"
+                await self._page(row, now, episode.latched_at)
 
-    def _worth_a_page(
-        self,
-        episode: LatchedEpisode,
-        protection: HaltProtection,
-        kept_orders: tuple[HaltKeptOrder, ...] | None,
-        now: datetime,
+    def _details_due(
+        self, episode: LatchedEpisode, protection: HaltProtection, now: datetime, *, gap: bool
     ) -> bool:
-        """Tell whether these details are what the one detail page of a stop should say.
+        """Tell whether it is time to report these details.
 
-        A failed read says nothing about the orders, and the next scan reads again. The owner
-        hears of it only during a stop, once nothing complete could be read for five minutes
-        in a row. Outcomes that are read but not final yet are reported five minutes after
-        the stop, whether or not it has been released since.
+        A failed read says nothing about the orders, and the next scan reads again. So a gap
+        waits until nothing complete could be read for five minutes in a row. Outcomes that
+        are read but not final yet wait until five minutes after the stop.
         """
-        if isinstance(protection, IncompleteHaltProtection) or kept_orders is None:
+        if gap:
             since = self._unreadable_since.setdefault(episode.episode_id, now)
-            return episode.active and now >= since + _FOLLOW_UP_DEADLINE
+            return now >= since + _FOLLOW_UP_DEADLINE
         self._unreadable_since.pop(episode.episode_id, None)
-        if protection.protective_cancels_state != "known":
-            return now >= episode.latched_at + _FOLLOW_UP_DEADLINE
-        return bool(
-            protection.cancelled_protective_orders or protection.open_positions or kept_orders
-        )
+        return not _unresolved(protection) or now >= episode.latched_at + _FOLLOW_UP_DEADLINE
+
+    async def _still_active(self, episode: LatchedEpisode) -> bool:
+        """Read the latch again, because a release may have come while the details were read."""
+        if not episode.active:
+            return False
+        async with self._repo.session() as session:
+            episodes = await latched_episodes(session, episode.latched_at)
+        return any(row.active and row.episode_id == episode.episode_id for row in episodes)
 
     async def _page_revoked_kept_orders(self, episode: LatchedEpisode, now: datetime) -> None:
         """Page wallet owners and resetters once a kept order is to be cancelled."""

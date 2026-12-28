@@ -120,6 +120,42 @@ async def test_one_failed_read_makes_the_details_incomplete(
     assert line.startswith(expected)
 
 
+@pytest.mark.parametrize(
+    "works",
+    [
+        ("_venue_cancels", True),
+        ("_venue_cancels", False),
+        ("_command_cancels", True),
+        ("_released_command_cancels", False),
+    ],
+)
+@pytest.mark.parametrize(("pending", "unknown"), [(True, False), (False, True), (False, False)])
+async def test_incomplete_details_keep_what_one_read_knows_of_a_cancel(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+    works: tuple[str, bool],
+    pending: bool,
+    unknown: bool,
+) -> None:
+    """Tell an outcome that is known to be open from one that nobody could read.
+
+    Given: An active or released stop, and only one of the two reads about its cancels works.
+    When: That read shows a cancel that is pending, unknown, or none at all.
+    Then: The details are incomplete, and say whether a cancel is known to be open.
+    """
+    episode, latched_at = await _stopped(halt_repo)
+    for name in ("_venue_cancels", "_command_cancels", "_released_command_cancels"):
+        monkeypatch.setattr(live_halt_protection, name, AsyncMock(side_effect=OSError))
+    evidence = live_halt_protection._CancelEvidence({}, set(), pending, unknown)
+    monkeypatch.setattr(live_halt_protection, works[0], AsyncMock(return_value=evidence))
+
+    async with halt_repo.session() as session:
+        details = await read_halt_protection(session, episode, latched_at, active=works[1])
+
+    assert isinstance(details, IncompleteHaltProtection)
+    assert details.unresolved_cancels is (pending or unknown)
+
+
 async def test_the_log_tells_a_busy_pool_from_a_slow_query(
     halt_repo: SQLAlchemyRepository, detail_log: list[str]
 ) -> None:

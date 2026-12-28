@@ -126,7 +126,13 @@ class IncompleteHaltProtection(HaltProtection):
 
     Here ``unknown`` says only that Snapper couldn't look. The next read may tell more, so
     nobody should be alarmed by a single one of these.
+
+    Attributes:
+        unresolved_cancels: Whether a read that did work shows a cancel without a final
+            outcome.
     """
+
+    unresolved_cancels: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,9 +242,10 @@ async def read_halt_protection(
         elif not active or positions is not None:
             state = "known"
     orders = tuple(confirmed.values())
-    failed = venue is None or commands is None or (active and positions is None)
-    kind = IncompleteHaltProtection if failed else HaltProtection
-    return kind(state, orders if orders or state == "known" else None, positions)
+    shown = orders if orders or state == "known" else None
+    if venue is None or commands is None or (active and positions is None):
+        return IncompleteHaltProtection(state, shown, positions, _show_open_cancel(venue, commands))
+    return HaltProtection(state, shown, positions)
 
 
 async def _detail[T](
@@ -329,6 +336,11 @@ class _CancelEvidence:
     wallets: set[str]
     pending: bool
     unknown: bool
+
+
+def _show_open_cancel(*reads: _CancelEvidence | None) -> bool:
+    """Return whether any read that worked shows a cancel without a final outcome."""
+    return any(read is not None and (read.pending or read.unknown) for read in reads)
 
 
 def _is_kept(order: TradeCommand, decisions: dict[str, StoredOrderDecision]) -> bool:
