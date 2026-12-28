@@ -12,11 +12,17 @@ import itertools
 import time
 from collections.abc import Awaitable
 from collections.abc import Callable
+from datetime import UTC
+from datetime import datetime
 from typing import Final
 
 import ccxt
 import pytest
 
+from snapper.application.portfolio import margin_cut_capture
+from snapper.application.portfolio.margin_cut_capture import MarginCutRequest
+from snapper.application.portfolio.margin_cut_capture import capture_margin_cut
+from snapper.config.credentials import CredentialVersion
 from snapper.infrastructure.exchanges.implementations import kraken as kr
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
@@ -33,6 +39,20 @@ _POINT_S: Final = 1 / 0.33
 """Seconds in which the counter of the lowest level loses one point."""
 _ROUND_TRIP_S: Final = 0.2
 _ORDER_READS: Final = ["OpenOrders", "Balance", "OpenPositions"]
+_CAPTURE_READS: Final = [
+    "GetApiKeyInfo",
+    "BalanceEx",
+    "TradeBalance",
+    "OpenPositions",
+    "OpenOrders",
+]
+_CREDENTIAL: Final = CredentialVersion(
+    public_id="22222222-2222-4222-8222-222222222222",
+    wallet_public_id="11111111-1111-4111-8111-111111111111",
+    exchange="kraken",
+    credential_type="api_key_secret",
+    timestamp=datetime(2026, 12, 1, tzinfo=UTC),
+)
 _REFUSAL: Final = 'kraken {"error":["EAPI:Rate limit exceeded"]}'
 _CANCELED: Final[dict[str, object]] = {
     "id": "O1",
@@ -48,6 +68,7 @@ _ANSWERS: Final[dict[str, dict[str, object]]] = {
     "OpenOrders": {"open": {}},
     "OpenPositions": {},
     "Balance": {},
+    "BalanceEx": {"ZEUR": {"balance": "41.9475", "hold_trade": "0.0000"}},
     "TradeBalance": dict.fromkeys(("eb", "tb", "m", "n", "c", "v", "e", "mf"), "0"),
     "Ledgers": {"ledger": {}, "count": 0},
     "GetApiKeyInfo": {"iban": "AA11 N84G WOW6 WQ7Z"},
@@ -467,6 +488,78 @@ async def test_regular_reading_leaves_the_last_room_to_a_second_order(venue: _Ve
     assert venue.now - started == pytest.approx(3 * _ROUND_TRIP_S)
     await venue.finish(venue.client.wait_for_account_reading())
     assert venue.client.has_room_for_account_reading()
+
+
+class _Executions:
+    """An account without local executions."""
+
+    async def get_spot_execution_watermark(
+        self, wallet_public_id: str, exchange: str, mode: str, as_of: datetime
+    ) -> tuple[int, datetime]:
+        """Return the start of the history."""
+        del wallet_public_id, exchange, mode
+        return 0, as_of
+
+
+@pytest.fixture
+def capture(rested: _Venue, monkeypatch: pytest.MonkeyPatch) -> MarginCutRequest:
+    """Ask for one account capture with the key of the client under test."""
+    monkeypatch.setattr(margin_cut_capture, "_wait", rested.sleep)
+    client = rested.client
+    client._wallet_account_id = None
+    client.bind_execution_identity(_CREDENTIAL.wallet_public_id, _CREDENTIAL)
+    return MarginCutRequest(client, _Executions(), _CREDENTIAL, client.private_rest_busy)
+
+
+async def test_an_order_overtakes_an_account_capture(
+    rested: _Venue, capture: MarginCutRequest
+) -> None:
+    """An order waits for one answer of a capture at most, and never for its pauses.
+
+    Given: A capture whose second request is under way.
+    When: An order reads the account.
+    Then: Its reads follow that one answer at once, and the capture finishes behind them.
+    """
+    work = asyncio.create_task(capture_margin_cut(capture))
+    while rested.endpoints() != _CAPTURE_READS[:2]:
+        await rested.pass_time(_ROUND_TRIP_S / 2)
+    arrived = rested.now
+    await rested.finish(rested.read_for_order())
+    assert rested.now - arrived <= 4 * _ROUND_TRIP_S
+    result = await rested.finish(work)
+    assert (result.reason, result.capture is not None) == (None, True)
+    assert rested.endpoints() == [*_CAPTURE_READS[:2], *_ORDER_READS, *_CAPTURE_READS[2:]]
+
+
+async def test_an_account_capture_takes_turns_with_the_loss_guard(
+    rested: _Venue, capture: MarginCutRequest
+) -> None:
+    """Two background readers don't lock each other out.
+
+    Given: The loss guard, which has just begun to read balances and totals.
+    When: A capture starts, and the guard tries again as soon as the capture pauses.
+    Then: The capture waits for the guard's request, and both get all their answers.
+    """
+
+    async def sample() -> None:
+        """Read like the loss guard, which looks again four times a second."""
+        for read in (rested.client.read_account_balances, rested.client.read_trade_balance) * 2:
+            while True:
+                with contextlib.suppress(PrivateRestBusyError):
+                    await read()
+                    break
+                await rested.sleep(0.25)
+
+    guard = asyncio.create_task(sample())
+    await rested.pass_time(_ROUND_TRIP_S / 2)
+    started = rested.now
+    result = await rested.finish(capture_margin_cut(capture))
+    assert result.capture is not None
+    assert rested.now - started < 45
+    await rested.finish(guard)
+    assert sorted(rested.endpoints()) == sorted(
+        [*_CAPTURE_READS, "Balance", "TradeBalance", "Balance", "TradeBalance"]
+    )
 
 
 async def test_room_for_an_order_stays_until_it_is_used(rested: _Venue) -> None:

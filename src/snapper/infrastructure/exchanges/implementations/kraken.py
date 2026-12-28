@@ -140,6 +140,7 @@ from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_r
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
@@ -3353,6 +3354,27 @@ class KrakenExchangeClient(ExchangeClientBase):
                 raise ValueError("Nonfinite Kraken balance")
             balances[asset] = Decimal(str(raw_amount))
         return balances
+
+    async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
+        """Read one reply about the account in the background, as Kraken sent it.
+
+        The ledger comparison follows raw asset codes and exact texts, which the
+        converting readers don't keep. The read gives up instead of getting in line
+        behind another private call. An order that arrives while the read is under
+        way waits for its answer, because Kraken needs the requests of a key in order.
+
+        Args:
+            reply: Name of the private endpoint.
+
+        Returns:
+            The result object of the reply.
+
+        Raises:
+            PrivateRestBusyError: When another private call holds the connection.
+            KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
+            ValueError: When Kraken returned an error or the result is malformed.
+        """
+        return await self._read_oneshot_private_result(reply, {}, queue=False)
 
     def ledger_asset(self, asset: str) -> str:
         """Decode the asset of a ledger entry like the asset of a balance.

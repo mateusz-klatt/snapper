@@ -231,27 +231,70 @@ async def test_concurrent_first_activations_have_one_winner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["same", "changed", "replacement"])
+async def test_first_activation_commits_between_head_and_identity_reads(
+    repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """Only an identical startup may accept a head committed between two reads.
+
+    Given: The first read finds no configuration.
+    When: Another process activates the proposed ID before the history check.
+    Then: Identical startup succeeds, but changed options and stale replacement fail.
+    """
+    store = AndroidConfigurationStore(repo)
+    winner = AndroidConfigurationStore(repo)
+    configuration = _configuration()
+    original = store._head
+
+    async def overtaken(session: AsyncSession) -> AndroidPushConfigurationState | None:
+        """Commit the other process's decision before this one checks the ID history."""
+        current = await original(session)
+        if current is None:
+            await winner.activate(configuration, None, _write())
+        return current
+
+    monkeypatch.setattr(store, "_head", overtaken)
+    if operation == "same":
+        await store.activate(configuration, None, _write(1))
+    elif operation == "changed":
+        changed = configuration.model_copy(update={"api_key": "different-public-key"})
+        with pytest.raises(AndroidConfigurationError, match="configuration_retired"):
+            await store.activate(changed, None, _write(1))
+    else:
+        with pytest.raises(AndroidConfigurationError, match="configuration_retired"):
+            await store.check_replacement(configuration, None)
+    assert await winner.matches(configuration)
+    async with repo.session() as session:
+        assert len((await session.scalars(select(AndroidPushConfigurationState))).all()) == 1
+
+
+@pytest.mark.asyncio
 async def test_same_first_activation_race_is_idempotent(
     repo: SQLAlchemyRepository,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two identical process startups converge on one public-options head and both succeed."""
+    """Two identical process startups converge on one public-options head.
+
+    Given: Both processes complete their history checks before either inserts a head.
+    When: Both try to store the same configuration.
+    Then: Both succeed and exactly one configuration row remains.
+    """
     store = AndroidConfigurationStore(repo)
     configuration = _configuration()
-    original = store._head
+    original = store._same_configuration
     barrier = asyncio.Barrier(2)
-    reads = 0
 
-    async def aligned(session: AsyncSession) -> AndroidPushConfigurationState | None:
-        """Align only the initial reads, not the losing transaction's idempotency reread."""
-        nonlocal reads
-        current = await original(session)
-        reads += 1
-        if reads <= 2:
-            await barrier.wait()
-        return current
+    async def aligned(
+        session: AsyncSession,
+        current: AndroidPushConfigurationState | None,
+        proposed: AndroidPushConfiguration,
+    ) -> bool:
+        """Let both processes finish the history read before either inserts the first head."""
+        same = await original(session, current, proposed)
+        await barrier.wait()
+        return same
 
-    monkeypatch.setattr(store, "_head", aligned)
+    monkeypatch.setattr(store, "_same_configuration", aligned)
     await asyncio.gather(
         store.activate(configuration, None, _write()), store.activate(configuration, None, _write())
     )

@@ -93,6 +93,13 @@ but the revision check fails, the process keeps the explicit APNs choice.
 An unreadable decision leaves APNs enabled with its normal startup requirements.
 A local failure leaves the shared head and bindings unchanged.
 
+The API and notifier can start together with the same sender. If one
+process activates it while the other is checking its history, the second
+process reads the committed configuration again. It accepts the existing
+activation only when the configuration ID and all public options match.
+This does not change the revision required for a replacement or allow a
+retired ID to be reused.
+
 To rotate a key, change public options or recover from a broken sender:
 
 1. Run `snapper android-push-state`. Save the current `setting_id` and copy

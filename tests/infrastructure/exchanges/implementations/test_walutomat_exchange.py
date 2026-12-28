@@ -24,6 +24,7 @@ from loguru import logger
 import snapper.infrastructure.exchanges.implementations.walutomat as walutomat_mod
 from snapper.application.portfolio.spot_anchor_witness import decode_execution_cumulative
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
@@ -4907,18 +4908,31 @@ async def test_subscribe_instruments_propagates_error(
 
 
 @pytest.mark.asyncio
-async def test_create_order_failure_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify create_order raises on API failure.
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_create_order_failure_raises(
+    monkeypatch: pytest.MonkeyPatch, duplicate: bool
+) -> None:
+    """Classify a documented business refusal even when it is a replay.
 
-    Given: A connected client with API returning failure,
-    When: create_order() is called,
-    Then: RuntimeError is raised.
+    Given: An HTTP 200 response reporting insufficient funds.
+    When: The client interprets a first or replayed refusal.
+    Then: A definitive error carries the refusal code after one POST.
     """
     client = WalutomatExchangeClient(
         api_key="key",
         private_key_data=_generate_private_key_pem(),
     )
-    stub_client = StubAsyncClient(post_responses=[StubResponse({"success": False, "error": "bad"})])
+    stub_client = StubAsyncClient(
+        post_responses=[
+            StubResponse(
+                {
+                    "success": False,
+                    "duplicate": duplicate,
+                    "errors": [{"key": "INSUFFICIENT_FUNDS", "description": "Insufficient funds"}],
+                }
+            )
+        ]
+    )
     client._http_client = cast(httpx.AsyncClient, stub_client)
     monkeypatch.setattr(client, "_get_auth_headers", lambda *_args, **_kwargs: {"X-API-Key": "key"})
     request = ExchangeOrderRequest(
@@ -4929,8 +4943,12 @@ async def test_create_order_failure_raises(monkeypatch: pytest.MonkeyPatch) -> N
         client_order_id="coid-create-order-failure-raises",
         price=4.2,
     )
-    with pytest.raises(RuntimeError):
+    with pytest.raises(
+        RuntimeError, match="ExchangeOrderSnapshot creation failed: INSUFFICIENT_FUNDS"
+    ) as error:
         await client.create_order(request)
+    assert type(error.value) is RuntimeError
+    assert len(stub_client.post_calls) == 1
 
 
 @pytest.mark.asyncio
@@ -6420,8 +6438,8 @@ class TestWalutomatAmbiguousSubmitClassification:
     """Exception taxonomy pins for Walutomat create_order.
 
     Connection-setup failures provably happened before the request left
-    the process and stay plain; post-send transport failures, gateway
-    5xx, and unusable success bodies wrap as ambiguous because the
+    the process and stay plain; post-send transport failures, non-200
+    responses, and invalid HTTP 200 envelopes wrap as ambiguous because the
     venue may have accepted the order under the submitId.
     """
 
@@ -6488,34 +6506,36 @@ class TestWalutomatAmbiguousSubmitClassification:
         assert exc_info.value.client_order_id == "amb-w1"
         assert exc_info.value.instrument == "EUR-PLN"
 
-    @pytest.mark.asyncio
-    async def test_gateway_5xx_is_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A 5xx response wraps as ambiguous.
+    @pytest.mark.parametrize("status", [201, 202, 204, 307, 400, 429, 502])
+    async def test_non_200_response_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        """Preserve submit correlation for every response outside exact HTTP 200.
 
-        Given: The venue answering 502 (a gateway may have forwarded
-            the request to the backend before failing),
-        When: create_order is called,
-        Then: AmbiguousOrderSubmitError surfaces carrying the caller's
-            correlation id, never a fabricated or empty one.
+        Given: A non-200 response containing what looks like a valid refusal.
+        When: The client interprets the response.
+        Then: It preserves the original submit ID and any HTTPStatusError without retrying.
         """
-        client = self._client(monkeypatch, [cast(Any, _StatusErrorResponse(502))])
-        submit_request = self._request()
-        with pytest.raises(AmbiguousOrderSubmitError) as exc_info:
-            await client.create_order(submit_request)
-        assert exc_info.value.client_order_id == "amb-w1"
-
-    @pytest.mark.asyncio
-    async def test_client_4xx_is_not_wrapped(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A 4xx response keeps its native HTTPStatusError type.
-
-        Given: The venue answering 400 (an authoritative rejection),
-        When: create_order is called,
-        Then: The plain HTTPStatusError propagates (safe to reject).
-        """
-        client = self._client(monkeypatch, [cast(Any, _StatusErrorResponse(400))])
-        submit_request = self._request()
-        with pytest.raises(httpx.HTTPStatusError):
-            await client.create_order(submit_request)
+        response = httpx.Response(
+            status,
+            json={
+                "success": False,
+                "errors": [{"key": "INSUFFICIENT_FUNDS", "description": "Synthetic body"}],
+            },
+            request=httpx.Request("POST", "https://example.test/market_fx/orders"),
+        )
+        client = self._client(monkeypatch, [response])
+        with pytest.raises(AmbiguousOrderSubmitError, match=f"HTTP {status}") as error:
+            await client.create_order(self._request())
+        assert error.value.client_order_id == "amb-w1"
+        assert error.value.instrument == "EUR-PLN"
+        assert "Synthetic body" not in str(error.value)
+        if response.is_success:
+            assert error.value.__cause__ is None
+        else:
+            assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+            assert error.value.__cause__.response is response
+        assert len(cast(StubAsyncClient, client._http_client).post_calls) == 1
 
     @pytest.mark.parametrize("status", [307, 400])
     async def test_cancel_redirect_is_ambiguous(
@@ -6532,18 +6552,77 @@ class TestWalutomatAmbiguousSubmitClassification:
         with pytest.raises(expected):
             await client.cancel_order("order-1", "EUR-PLN")
 
-    async def test_submit_redirect_is_ambiguous(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Preserve submit correlation when the redirect leaves the outcome unclear.
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            None,
+            [],
+            {},
+            {"success": 1, "result": {"orderId": "order-1"}},
+            {"success": "false"},
+            {"success": False},
+            {"success": False, "errors": []},
+            {"success": False, "errors": ["INSUFFICIENT_FUNDS"]},
+            {"success": False, "errors": [{"description": "Insufficient funds"}]},
+            {"success": False, "errors": [{"key": "INSUFFICIENT_FUNDS", "description": 42}]},
+            {"success": False, "errors": [{"key": "INSUFFICIENT_FUNDS", "description": " "}]},
+            {"success": False, "errors": [{"key": "OTHER", "description": "Synthetic body"}]},
+            {
+                "success": False,
+                "errors": [{"key": "UNRECOGNIZED", "description": "Synthetic body"}],
+            },
+            {
+                "success": False,
+                "duplicate": True,
+                "errors": [{"key": "INSUFFICIENT_FUNDS", "description": "Insufficient funds"}],
+                "result": {"orderId": "order-1"},
+            },
+            {"success": True, "duplicate": "true", "result": {"orderId": "order-1"}},
+            {"success": True, "duplicate": True, "result": {}},
+            {
+                "success": True,
+                "errors": [{"key": "INSUFFICIENT_FUNDS", "description": "Insufficient funds"}],
+                "result": {"orderId": "order-1"},
+            },
+        ],
+    )
+    async def test_malformed_200_response_is_ambiguous(
+        self, monkeypatch: pytest.MonkeyPatch, envelope: JsonValue
+    ) -> None:
+        """Park the submit when a decoded HTTP 200 does not establish its outcome.
 
-        Given: A signed submit that receives a 307 response.
+        Given: An incomplete or contradictory envelope, or an unspecified refusal.
         When: The client interprets the response.
-        Then: An ambiguous submit is raised with the original client order ID.
+        Then: The ambiguous error retains the original ID and the order is not logged.
         """
-        client = self._client(monkeypatch, [_StatusErrorResponse(307)])
+        client = self._client(monkeypatch, [StubResponse(envelope)])
+        log_order = AsyncMock()
+        monkeypatch.setattr(client, "_log_order_to_db", log_order)
         with pytest.raises(AmbiguousOrderSubmitError) as error:
             await client.create_order(self._request())
         assert error.value.client_order_id == "amb-w1"
-        assert isinstance(error.value.__cause__, httpx.HTTPStatusError)
+        assert error.value.instrument == "EUR-PLN"
+        assert not error.value.venue_answered
+        assert "Synthetic body" not in str(error.value)
+        log_order.assert_not_awaited()
+
+    async def test_duplicate_success_preserves_order_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Accept a replay that confirms the original venue order ID.
+
+        Given: A replayed HTTP 200 success response with a usable order ID.
+        When: The client interprets the response.
+        Then: The snapshot retains both the venue and client order IDs.
+        """
+        response = StubResponse(
+            {"success": True, "duplicate": True, "result": {"orderId": "order-1"}}
+        )
+        client = self._client(monkeypatch, [response])
+        monkeypatch.setattr(client, "_log_order_to_db", AsyncMock(return_value=None))
+        order = await client.create_order(self._request())
+        assert order.id == "order-1"
+        assert order.client_order_id == "amb-w1"
 
     @pytest.mark.asyncio
     async def test_unparseable_success_body_is_wrapped(
@@ -6562,6 +6641,7 @@ class TestWalutomatAmbiguousSubmitClassification:
         with pytest.raises(AmbiguousOrderSubmitError) as exc_info:
             await client.create_order(submit_request)
         assert exc_info.value.client_order_id == "amb-w1"
+        assert isinstance(exc_info.value.__cause__, ValueError)
 
     @pytest.mark.asyncio
     async def test_success_without_order_id_is_wrapped(

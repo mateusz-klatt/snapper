@@ -427,13 +427,8 @@ def test_uuid7_fits_the_walutomat_submit_id_ceiling() -> None:
     Pinned as a test rather than a runtime guard deliberately. The
     ceiling is exactly 36 and uuid7 is exactly 36 — zero headroom — and
     ``trade_commands.client_order_id`` is ``String(64)``, so the column
-    would not catch an over-length id. A runtime format check in the
-    adapter would be dead code (uuid7 cannot violate it) needing a
-    hand-written test to satisfy the 100% coverage floor, and its only
-    effect would be to move an already-correct failure earlier: an
-    over-length submitId draws a venue 4xx that the adapter re-raises
-    plain as a definitive rejection. This test costs nothing at runtime
-    and fails the moment the id shape changes.
+    would not catch an over-length id. This test fails if the id shape
+    changes, before an invalid id can reach the venue.
     """
     minted = str(uuid7())
     assert len(minted) <= 36

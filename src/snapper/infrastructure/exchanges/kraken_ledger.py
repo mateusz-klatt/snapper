@@ -58,9 +58,11 @@ type KrakenPrivateLookupOperation = Literal[
     "QueryTrades",
     "QueryLedgers",
     "Balance",
+    "BalanceEx",
     "OpenPositions",
     "GetApiKeyInfo",
 ]
+type KrakenAccountReply = Literal["BalanceEx", "OpenPositions", "OpenOrders"]
 type KrakenPrivateLookup = Callable[
     [KrakenPrivateLookupOperation, dict[str, object]], Awaitable[dict[str, object]]
 ]
