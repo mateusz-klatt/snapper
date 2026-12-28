@@ -739,6 +739,19 @@ def certify_native_window(
     Reconciliation callers must pass ``expected_scope`` to bind the chains to
     the loaded credential revision; omitting it only checks agreement across
     the supplied chains.
+
+    Args:
+        chains: Ordered native receipt chains whose wire windows overlap.
+        wallet_public_id: Expected Kraken wallet UUID.
+        settle_margin_seconds: Finite, nonnegative settle margin checked
+            against every stitched chain's initial page request clock.
+        **options: Optional ``exchange``, ``mode``, ``expected_scope``, and
+            ``stored_entries`` cross-check inputs.
+
+    Returns:
+        NativeWindowProof with certification status, refusal reason when
+        unprovable, wire bounds, page request clocks, covered postings,
+        lower-overfetch postings, and diagnostic ID tuples.
     """
     proof = NativeWindowProof(
         False,
@@ -811,6 +824,14 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
     ``wire_end_second`` is the exact inclusive upper bound of Kraken's native
     ``(start, end]`` wire window, so ``last_account_read_completed_at`` is
     compared at microsecond precision rather than floored to a whole second.
+
+    Args:
+        timing: Account-read clocks, native window bounds, initial and terminal
+            page request clocks, settle margin, watermarks, and posting times.
+
+    Returns:
+        Refusal reason string if the cut is unsafe, or None when the window
+        settled and remained quiescent across the required band.
     """
     if not _valid_timing(timing):
         return "invalid_cut_timing"

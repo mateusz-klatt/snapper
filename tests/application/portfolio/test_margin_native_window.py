@@ -177,7 +177,12 @@ def _timing() -> CutTimingInput:
 
 
 def test_stitches_caller_order_and_keeps_source_provenance() -> None:
-    """Use linked page order and report the closing chain's page request clocks."""
+    """Use linked page order and report the closing chain's page request clocks.
+
+    Given: Out-of-order resumed receipts plus an overlapping settled closing chain.
+    When: certify_native_window validates and stitches the chains.
+    Then: It certifies coverage in page order with closing clocks and provenance.
+    """
     root = replace(
         _receipt(
             "root",
@@ -272,7 +277,12 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
 
 
 def test_accepts_equal_wire_ends_and_independent_cursor_tokens() -> None:
-    """Reset cursor history for complete chains with valid overlap."""
+    """Reset cursor history for complete chains with valid overlap.
+
+    Given: Two complete overlapping chains that reuse the same opaque cursor token.
+    When: certify_native_window certifies both chains together.
+    Then: Both certify cleanly with independent cursor tracking and empty postings.
+    """
     pages = [_page(next_cursor="same"), _second_page(requested="same")]
     chains = (_chain(_receipt("first", pages=pages)), _chain(_receipt("second", pages=pages)))
 
@@ -313,7 +323,12 @@ def test_accepts_equal_wire_ends_and_independent_cursor_tokens() -> None:
 def test_refuses_unprovable_receipt_links(
     chains: tuple[NativeWindowChain, ...], wallet_id: str, reason: str
 ) -> None:
-    """Report each linking failure without supplying partial coverage."""
+    """Report each linking failure without supplying partial coverage.
+
+    Given: Empty chains, invalid wallet UUID, duplicate IDs, missing predecessor, or cycles.
+    When: certify_native_window attempts to walk the chains.
+    Then: It returns certified False with the named reason and cleared output fields.
+    """
     proof = certify_native_window(
         chains, wallet_public_id=wallet_id, settle_margin_seconds=Decimal("1")
     )
@@ -336,7 +351,12 @@ def test_refuses_unprovable_receipt_links(
     [cast(Decimal, "1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-0.01")],
 )
 def test_refuses_invalid_settle_margin_on_certify(margin: Decimal) -> None:
-    """Fail closed before reading chains when the caller passes an invalid margin."""
+    """Fail closed before reading chains when the caller passes an invalid margin.
+
+    Given: Non-Decimal, NaN, infinite, or negative settle_margin_seconds values.
+    When: certify_native_window validates its arguments.
+    Then: It returns certified False with reason invalid_cut_timing.
+    """
     proof = _prove(_receipt(), settle_margin_seconds=margin)
 
     assert proof.certified is False
@@ -367,12 +387,22 @@ def test_refuses_invalid_settle_margin_on_certify(margin: Decimal) -> None:
 def test_validates_observation_scope_bounds_and_status(
     receipt: NativeWindowReceipt, reason: str
 ) -> None:
-    """Reject inconsistent wallet, metadata, or terminal reconciliation."""
+    """Reject inconsistent wallet, metadata, or terminal reconciliation.
+
+    Given: Receipts with mismatched scope, bad bounds, naive clocks, or non-null status.
+    When: certify_native_window validates the observation envelope.
+    Then: It returns certified False with the matching refusal reason.
+    """
     assert _prove(receipt).reason == reason
 
 
 def test_exchange_and_mode_options_bind_the_observation() -> None:
-    """Permit the requested mode and require Kraken even for matching exchange strings."""
+    """Permit the requested mode and require Kraken even for matching exchange strings.
+
+    Given: Paper-mode Kraken receipts and non-Kraken receipts matching the exchange option.
+    When: certify_native_window validates both with explicit exchange and mode options.
+    Then: Kraken paper certifies while non-Kraken fails with observation_scope_mismatch.
+    """
     simulated = certify_native_window(
         (_chain(replace(_receipt(), mode="paper")),),
         wallet_public_id=_WALLET,
@@ -405,7 +435,12 @@ def test_exchange_and_mode_options_bind_the_observation() -> None:
     ],
 )
 def test_checks_metadata_on_linked_predecessors(root: NativeWindowReceipt, reason: str) -> None:
-    """Apply the frozen bounds and credential scope to every linked receipt."""
+    """Apply the frozen bounds and credential scope to every linked receipt.
+
+    Given: A resumed chain whose root disagrees in bounds, logical start, scope, or mode.
+    When: certify_native_window walks the predecessor links.
+    Then: It refuses with the specific mismatch reason.
+    """
     proof = certify_native_window(
         (_resume(replace(root, evidence_status="ledger_backlog"), _receipt()),),
         wallet_public_id=_WALLET,
@@ -443,7 +478,12 @@ def test_checks_metadata_on_linked_predecessors(root: NativeWindowReceipt, reaso
     ],
 )
 def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> None:
-    """Distinguish legacy lists and reject ambiguous or invalid JSON."""
+    """Distinguish legacy lists and reject ambiguous or invalid JSON.
+
+    Given: Legacy arrays, non-objects, malformed JSON, duplicate keys, or NaN tokens.
+    When: certify_native_window decodes pages_json.
+    Then: It rejects legacy lists as non-native and all other cases as malformed.
+    """
     assert _prove(replace(_receipt(), pages_json=value)).reason == reason
 
 
@@ -534,7 +574,12 @@ def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> No
     ],
 )
 def test_refuses_invalid_schema(fields: JsonObject, reason: str) -> None:
-    """Require the exact native field shapes and integer logical bounds."""
+    """Require the exact native field shapes and integer logical bounds.
+
+    Given: Payloads with wrong format, extra keys, bad bounds, bad scope, or invalid clocks.
+    When: certify_native_window parses the receipt payload.
+    Then: It returns certified False with the expected schema refusal reason.
+    """
     assert _prove(_receipt(**fields)).reason == reason
 
 
@@ -567,7 +612,12 @@ def test_refuses_invalid_schema(fields: JsonObject, reason: str) -> None:
     ],
 )
 def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> None:
-    """Reject broken, opaque, or unfinished pagination evidence."""
+    """Reject broken, opaque, or unfinished pagination evidence.
+
+    Given: Unlinked resume tokens, blank cursors, broken page links, or cursor cycles.
+    When: certify_native_window checks page continuity inside a receipt.
+    Then: It fails closed with the expected continuity refusal reason.
+    """
     assert _prove(_receipt(**fields)).reason == reason
 
 
@@ -643,7 +693,12 @@ def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> Non
 def test_requires_native_resume_continuity(
     root: NativeWindowReceipt, terminal: NativeWindowReceipt, reason: str
 ) -> None:
-    """Reject broken resume tokens, cross-receipt cycles, and regressed page clocks."""
+    """Reject broken resume tokens, cross-receipt cycles, and regressed page clocks.
+
+    Given: Resumed receipt pairs with bad status, wrong tokens, cycles, or regressed clocks.
+    When: certify_native_window stitches the resumed receipt sequence.
+    Then: It returns certified False with the corresponding refusal reason.
+    """
     assert (
         certify_native_window(
             (_resume(root, terminal),),
@@ -659,7 +714,12 @@ def test_requires_native_resume_continuity(
     [(201, 202, "window_chain_gap"), (150, 199, "window_chain_order_invalid")],
 )
 def test_rejects_bad_stitching(start: int, end: int, reason: str) -> None:
-    """Check the supplied chain order and every adjacent overlap."""
+    """Check the supplied chain order and every adjacent overlap.
+
+    Given: A pair of chains leaving a logical gap or regressing wire_end_second.
+    When: certify_native_window stitches the chains in caller order.
+    Then: It refuses with window_chain_gap or window_chain_order_invalid.
+    """
     previous = _chain(_receipt("previous"))
     settled_at = _EPOCH + timedelta(seconds=end + 1)
     current = _chain(
@@ -688,7 +748,12 @@ def test_rejects_bad_stitching(start: int, end: int, reason: str) -> None:
 
 
 def test_refuses_unsettled_earlier_stitched_chain() -> None:
-    """Check settlement against each stitched chain's own wire end."""
+    """Check settlement against each stitched chain's own wire end.
+
+    Given: Two stitched chains where the earlier chain was requested before its end plus margin.
+    When: certify_native_window verifies settlement per chain.
+    Then: It refuses with window_chain_not_settled even though the later chain settled.
+    """
     early_at = _EPOCH + timedelta(seconds=120)
     earlier = _chain(
         replace(
@@ -734,7 +799,12 @@ def test_refuses_unsettled_earlier_stitched_chain() -> None:
 
 
 def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
-    """Certify initial -> empty ledger_backlog no-op -> terminal with opaque cursor spaces."""
+    """Certify initial -> empty ledger_backlog no-op -> terminal with opaque cursor spaces.
+
+    Given: An initial receipt, an empty ledger_backlog no-op, and a terminal receipt carrying trailing-space cursors and seen_tokens.
+    When: certify_native_window runs with both exact and trimmed terminal cursors.
+    Then: Exact opaque cursors certify using initial and terminal clocks; trimmed tokens refuse.
+    """
     cursor = "cursor: next "
     initial_at = _EPOCH + timedelta(seconds=202)
     noop_at = _EPOCH + timedelta(seconds=205)
@@ -841,7 +911,12 @@ def test_accepts_writer_seen_tokens_and_linked_empty_backlog_noop() -> None:
 def test_refuses_invalid_empty_resumed_receipt(
     noop_status: str, noop_next: str, reason: str
 ) -> None:
-    """Require ``ledger_backlog`` status and matching non-null tokens for an empty receipt."""
+    """Require ``ledger_backlog`` status and matching non-null tokens for an empty receipt.
+
+    Given: A resumed empty receipt with non-backlog status or differing next_token.
+    When: certify_native_window walks the receipt chain.
+    Then: It fails closed with the expected refusal reason.
+    """
     initial = replace(
         _receipt("initial", next_token="c1", pages=[_page(next_cursor="c1")]),
         evidence_status="ledger_backlog",
@@ -867,7 +942,12 @@ def test_refuses_invalid_empty_resumed_receipt(
 
 
 def test_refuses_empty_terminal_receipt_after_valid_initial_page() -> None:
-    """Reject a terminal receipt with no pages even when resume tokens match."""
+    """Reject a terminal receipt with no pages even when resume tokens match.
+
+    Given: A valid initial ledger_backlog receipt followed by an empty terminal receipt.
+    When: certify_native_window validates the resumed chain.
+    Then: It refuses with malformed_pages_json.
+    """
     initial = replace(
         _receipt("initial", next_token="c1", pages=[_page(next_cursor="c1")]),
         evidence_status="ledger_backlog",
@@ -889,7 +969,12 @@ def test_refuses_empty_terminal_receipt_after_valid_initial_page() -> None:
 
 
 def test_refuses_equal_wire_start_and_logical_start_empty_window() -> None:
-    """Reject ``window_start == logical_start_second`` and empty ``start == end`` windows."""
+    """Reject ``window_start == logical_start_second`` and empty ``start == end`` windows.
+
+    Given: Receipts where logical_start_second equals window_start or window_start equals window_end.
+    When: certify_native_window validates the logical bounds.
+    Then: Both cases fail with window_bounds_mismatch.
+    """
     equal_start = replace(_receipt(logical_start_second=200), window_start=200, window_end=220)
     empty_window = replace(_receipt(logical_start_second=200), window_start=200, window_end=200)
 
@@ -898,7 +983,12 @@ def test_refuses_equal_wire_start_and_logical_start_empty_window() -> None:
 
 
 def test_refuses_resumed_chain_with_early_root_and_just_below_margin() -> None:
-    """Reject a resumed chain whose root predates ``window_end + margin``."""
+    """Reject a resumed chain whose root predates ``window_end + margin``.
+
+    Given: A resumed chain with root requested 1 microsecond before window_end plus margin and a settled terminal.
+    When: certify_native_window checks settlement on the chain.
+    Then: It returns certified False with window_chain_not_settled.
+    """
     margin = Decimal("5")
     early_at = _EPOCH + timedelta(seconds=204, microseconds=999_999)
     late_at = _EPOCH + timedelta(seconds=210)
@@ -952,7 +1042,12 @@ def test_refuses_resumed_chain_with_early_root_and_just_below_margin() -> None:
 def test_refuses_disagreeing_overlapping_chains(
     in_a: list[JsonValue], in_b: list[JsonValue], expected_ids: tuple[str, ...]
 ) -> None:
-    """Reject any pair of chains whose posting IDs differ inside their overlap."""
+    """Reject any pair of chains whose posting IDs differ inside their overlap.
+
+    Given: Two overlapping settled chains where only one chain contains posting x inside the intersection.
+    When: certify_native_window compares overlap membership in both directions.
+    Then: Both fail with window_chain_overlap_mismatch naming x.
+    """
     read_a = _EPOCH + timedelta(seconds=300)
     read_b = _EPOCH + timedelta(seconds=400)
     chain_a = _chain(
@@ -1003,7 +1098,12 @@ def test_refuses_disagreeing_overlapping_chains(
 
 
 def test_checks_nonadjacent_overlap_and_disjoint_pairs_across_three_chains() -> None:
-    """Compare every overlapping pair across three chains while skipping disjoint pairs."""
+    """Compare every overlapping pair across three chains while skipping disjoint pairs.
+
+    Given: Three settled chains forming both disjoint and non-adjacent overlapping wire pairs.
+    When: certify_native_window certifies matching and disagreeing third-chain variants.
+    Then: Disjoint chains certify while a non-adjacent disagreement refuses with shared-ac.
+    """
     read_at = _EPOCH + timedelta(seconds=400)
 
     def _window(name: str, start: int, end: int, *entries: JsonValue) -> NativeWindowChain:
@@ -1051,7 +1151,12 @@ def test_checks_nonadjacent_overlap_and_disjoint_pairs_across_three_chains() -> 
 
 
 def test_checks_expected_credential_and_cross_chain_credential() -> None:
-    """Refuse otherwise complete coverage under a different credential identity."""
+    """Refuse otherwise complete coverage under a different credential identity.
+
+    Given: A chain conflicting with expected_scope and two chains with differing credentials.
+    When: certify_native_window checks credential binding.
+    Then: Both fail with credential_scope_mismatch.
+    """
     first = _chain(_receipt("first"))
     second = _chain(_receipt("second", scope=_scope(credential_public_id="new revision")))
 
@@ -1085,7 +1190,12 @@ def test_checks_expected_credential_and_cross_chain_credential() -> None:
     ],
 )
 def test_rejects_malformed_posting_fields(entry: JsonValue) -> None:
-    """Reject extra, missing, non-string, padded, and malformed wire fields."""
+    """Reject extra, missing, non-string, padded, and malformed wire fields.
+
+    Given: Posting objects with extra or missing keys, bad types, padding, or bad timestamps.
+    When: certify_native_window parses each posting entry.
+    Then: It rejects them with malformed_pages_json.
+    """
     assert _prove(_receipt(pages=[_page(entry)])).reason == "malformed_pages_json"
 
 
@@ -1106,14 +1216,24 @@ def test_rejects_malformed_posting_fields(entry: JsonValue) -> None:
 def test_uses_native_exclusive_start_and_inclusive_end_window(
     stamp: str, reason: str | None
 ) -> None:
-    """Match Kraken's native ``(start, end]`` decimal window at both edges."""
+    """Match Kraken's native ``(start, end]`` decimal window at both edges.
+
+    Given: Postings at exact window_start, inside the window, at window_end, and past window_end.
+    When: certify_native_window checks wire interval membership.
+    Then: Only stamps strictly above window_start and at or below window_end are accepted.
+    """
     proof = _prove(_receipt(pages=[_page(_entry(ledger_time_text=stamp))]))
 
     assert proof.reason == reason
 
 
 def test_separates_lower_overfetch_from_coverage_and_still_detects_conflict() -> None:
-    """Retain lower-overfetch rows without counting them as replay coverage."""
+    """Retain lower-overfetch rows without counting them as replay coverage.
+
+    Given: A deposit in (window_start, logical_start_second) and a covered trade at logical_start_second.
+    When: certify_native_window runs against matching and mutated stored_entries.
+    Then: Clean runs expose the deposit only in overfetch_postings; mutations flag conflict.
+    """
     overfetch_deposit = _entry(
         "prior-deposit", ledger_time_text="99.5", ledger_type="deposit", subtype=""
     )
@@ -1152,7 +1272,12 @@ def test_separates_lower_overfetch_from_coverage_and_still_detects_conflict() ->
 
 
 def test_refuses_missing_stored_posting_in_covered_interval() -> None:
-    """Fail closed when a stored posting in ``[logical_start, wire_end]`` is absent."""
+    """Fail closed when a stored posting in ``[logical_start, wire_end]`` is absent.
+
+    Given: Same-scope stored rows missing from receipts or carrying unparseable times.
+    When: certify_native_window runs over clean and Flexline chains.
+    Then: It returns stored_posting_missing with priority over flexline_posting_unsupported.
+    """
     chain = _chain(_receipt(pages=[_page(_entry("posting"))]))
     missing = replace(_stored(), venue_ledger_id="missing-row", ledger_time_text="150")
     bad_time = replace(_stored(), venue_ledger_id="bad-time", ledger_time_text="not-a-decimal")
@@ -1181,7 +1306,12 @@ def test_refuses_missing_stored_posting_in_covered_interval() -> None:
 
 
 def test_deduplicates_across_chains_in_first_seen_order() -> None:
-    """Preserve the first posting provenance independently of replay order."""
+    """Preserve the first posting provenance independently of replay order.
+
+    Given: Two overlapping chains carrying identical postings in repeated orders.
+    When: certify_native_window deduplicates the combined rows.
+    Then: First-seen order and originating observation IDs are preserved with duplicate_ids.
+    """
     first = _chain(_receipt("first", pages=[_page(_entry("later-repeat"), _entry("posting"))]))
     second = _chain(
         _receipt(
@@ -1217,7 +1347,12 @@ def test_deduplicates_across_chains_in_first_seen_order() -> None:
     ],
 )
 def test_compares_all_nine_source_strings_verbatim(changed_field: JsonObject) -> None:
-    """Flag even numerically equivalent time and amount text as conflicting versions."""
+    """Flag even numerically equivalent time and amount text as conflicting versions.
+
+    Given: Stored and observed postings differing in any one of the nine immutable string fields.
+    When: certify_native_window compares verbatim signatures.
+    Then: It refuses with source_version_conflict and names the posting ID.
+    """
     chain = _chain(_receipt(pages=[_page(_entry(**changed_field))]))
 
     proof = certify_native_window(
@@ -1234,7 +1369,12 @@ def test_compares_all_nine_source_strings_verbatim(changed_field: JsonObject) ->
 
 
 def test_ignores_out_of_scope_stored_rows_and_retains_all_same_scope_versions() -> None:
-    """Compare every stored version for the requested wallet, exchange and mode."""
+    """Compare every stored version for the requested wallet, exchange and mode.
+
+    Given: Out-of-scope altered stored rows alongside an in-scope conflicting stored row.
+    When: certify_native_window filters stored_entries by wallet, exchange, and mode.
+    Then: Out-of-scope rows are ignored while in-scope conflicts refuse.
+    """
     chain = _chain(_receipt(pages=[_page(_entry())]))
     changed = replace(_stored(), amount_text="2")
     other_scope = (
@@ -1262,7 +1402,12 @@ def test_ignores_out_of_scope_stored_rows_and_retains_all_same_scope_versions() 
 
 
 def test_prioritizes_conflict_and_classifies_discarded_versions() -> None:
-    """Report all diagnostics even when one posting has multiple versions."""
+    """Report all diagnostics even when one posting has multiple versions.
+
+    Given: Overlapping chains where one posting ID appears as both trade and repeated Flexline.
+    When: certify_native_window diagnoses conflicts and posting types.
+    Then: It prioritizes source_version_conflict while populating all diagnostic ID tuples.
+    """
     flexline = _entry("posting", ledger_type="flexlineinterest", subtype="")
     original = _entry()
     first = _chain(_receipt("first", pages=[_page(original)]))
@@ -1280,7 +1425,12 @@ def test_prioritizes_conflict_and_classifies_discarded_versions() -> None:
 
 
 def test_reports_duplicates_of_a_conflicting_version() -> None:
-    """Track a repeat even when the repeated version was absent from the first-seen copy."""
+    """Track a repeat even when the repeated version was absent from the first-seen copy.
+
+    Given: One original posting followed by two identical mutated copies sharing its ID.
+    When: certify_native_window checks versions and duplicates.
+    Then: Both duplicate_ids and conflicting_ids report the posting ID.
+    """
     changed = _entry(amount_text="2")
     proof = _prove(_receipt(pages=[_page(_entry(), changed, changed)]))
 
@@ -1290,7 +1440,12 @@ def test_reports_duplicates_of_a_conflicting_version() -> None:
 
 @pytest.mark.parametrize("kind", ["flexlinetransfer", "flexlineinterest"])
 def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None:
-    """Keep both diagnostic lists even when the flexline reason takes priority."""
+    """Keep both diagnostic lists even when the flexline reason takes priority.
+
+    Given: Both a deposit posting and a flexlinetransfer or flexlineinterest posting.
+    When: certify_native_window classifies posting types.
+    Then: It reports flexline_posting_unsupported while listing both IDs in unsupported_ids.
+    """
     deposit = _entry("deposit", ledger_type="deposit", subtype="")
     flexline = _entry("flexline", ledger_type=kind, subtype="")
     proof = _prove(_receipt(pages=[_page(deposit, flexline)]))
@@ -1316,7 +1471,12 @@ def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None
 def test_applies_the_posting_type_subtype_allowlist(
     ledger_type: str, subtype: str, reason: str | None
 ) -> None:
-    """Apply the supported posting pairs without normalizing type or subtype."""
+    """Apply the supported posting pairs without normalizing type or subtype.
+
+    Given: Postings covering supported and unsupported (ledger_type, subtype) pairs.
+    When: certify_native_window checks the allowlist.
+    Then: Only exact allowlisted pairs certify; all others return unsupported_posting.
+    """
     proof = _prove(_receipt(pages=[_page(_entry(ledger_type=ledger_type, subtype=subtype))]))
 
     assert proof.reason == reason
@@ -1356,7 +1516,12 @@ def test_applies_the_posting_type_subtype_allowlist(
     ],
 )
 def test_rejects_invalid_timing_inputs_first(timing: CutTimingInput) -> None:
-    """Require timezone-aware reads and finite, nonnegative timing inputs."""
+    """Require timezone-aware reads and finite, nonnegative timing inputs.
+
+    Given: CutTimingInput values with naive clocks, reversed pairs, bad margins, or invalid ints.
+    When: check_cut_timing validates the inputs before arithmetic.
+    Then: Every invalid input returns invalid_cut_timing.
+    """
     assert check_cut_timing(timing) == "invalid_cut_timing"
 
 
@@ -1435,7 +1600,12 @@ def test_rejects_invalid_timing_inputs_first(timing: CutTimingInput) -> None:
 def test_closing_cut_gate_order_and_exact_settle_boundary(
     timing: CutTimingInput, reason: str | None
 ) -> None:
-    """Evaluate the watermark before coverage and require the exact settling margin."""
+    """Evaluate the watermark before coverage and require the exact settling margin.
+
+    Given: CutTimingInput cases exercising watermark, read completion, settle margin, and lower bound.
+    When: check_cut_timing evaluates the cut gates in order.
+    Then: Each unsafe case returns its exact refusal reason and safe cuts return None.
+    """
     assert check_cut_timing(timing) == reason
 
 
@@ -1455,14 +1625,24 @@ def test_closing_cut_gate_order_and_exact_settle_boundary(
 def test_quiet_band_includes_start_and_exact_wire_end(
     stamps: tuple[str, ...], reason: str | None
 ) -> None:
-    """Use exact closed upper bound ``wire_end_second`` and return first refusal."""
+    """Use exact closed upper bound ``wire_end_second`` and return first refusal.
+
+    Given: Posting timestamps around the quiet band edges and invalid strings under Decimal prec 3.
+    When: check_cut_timing evaluates the quiet band.
+    Then: Postings at or inside the closed upper bound refuse and out-of-band stamps pass.
+    """
     with localcontext() as context:
         context.prec = 3
         assert check_cut_timing(replace(_timing(), posting_times_text=stamps)) == reason
 
 
 def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
-    """Compare remote dates and pre-epoch reads at exact microsecond precision."""
+    """Compare remote dates and pre-epoch reads at exact microsecond precision.
+
+    Given: Far-future timezone-offset reads and pre-epoch/near-epoch timing inputs.
+    When: check_cut_timing compares timestamps at microsecond precision.
+    Then: Far-future boundaries and pre-epoch quiet-band edges return exact outcomes.
+    """
     far_end = datetime(9999, 12, 31, 23, 59, 57, tzinfo=UTC)
     offset = timezone(timedelta(hours=-2))
     delta = far_end - _EPOCH
