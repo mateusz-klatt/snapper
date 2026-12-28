@@ -640,6 +640,40 @@ async def test_catalog_io_retains_owner_thread_for_in_memory_sqlite(
         repository.engine.dispose()
 
 
+@pytest.mark.parametrize(
+    ("query", "stays"),
+    [("?check_same_thread=true", True), ("?check_same_thread=false", False), ("", False)],
+)
+async def test_catalog_io_respects_the_thread_check_of_a_sqlite_file(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+    tmp_path: Path,
+    query: str,
+    stays: bool,
+) -> None:
+    """Never hand a connection to another thread when its URL forbids that.
+
+    Given: A SQLite file whose pooled connection was opened on the owner thread,
+    When: The updater reads the catalog and the URL sets the thread check or not,
+    Then: A checked connection is used on its own thread, any other one in the worker.
+    """
+    repository = DatabaseRepository(f"sqlite:///{tmp_path / 'catalog.db'}{query}")
+    repository.create_all()
+    updater = updater_factory(1, True)
+    updater.repository = repository
+
+    def read_catalog() -> tuple[int, str | None]:
+        """Read an existing table and identify the thread that owns the session."""
+        with repository.get_session() as session:
+            return get_ident(), session.scalar(select(Setting.key))
+
+    try:
+        thread, setting = await updater._run_catalog_io(read_catalog)
+    finally:
+        repository.engine.dispose()
+    assert setting is None
+    assert (thread == get_ident()) is stays
+
+
 @pytest.mark.asyncio
 async def test_start_skips_update_when_not_needed(
     updater_factory: Callable[[int, bool], DummySymbolUpdater],
@@ -931,6 +965,42 @@ async def test_catalog_work_propagates_workers_own_cancellation() -> None:
     work.cancel("worker cancelled")
     with pytest.raises(asyncio.CancelledError, match="worker cancelled"):
         await _finish_catalog_work(work)
+
+
+async def test_catalog_work_ends_with_a_cancellation_error_of_the_operation() -> None:
+    """Never wait forever for an operation that raises a cancellation itself.
+
+    Given: A catalog operation that raises ``CancelledError`` in the worker, so its
+        future is done but not cancelled,
+    When: The symbol updater waits for that future,
+    Then: The join raises this error.
+    """
+
+    def operation() -> None:
+        """End like an operation whose driver was interrupted."""
+        raise asyncio.CancelledError("raised by the operation")
+
+    work = asyncio.get_running_loop().run_in_executor(None, operation)
+    with pytest.raises(asyncio.CancelledError, match="raised by the operation"):
+        await _finish_catalog_work(work)
+    assert work.done() and not work.cancelled()
+
+
+async def test_catalog_work_reports_the_callers_cancellation_when_both_are_cancelled() -> None:
+    """Tell the caller that it was stopped, whatever became of the operation.
+
+    Given: A caller that waits for a catalog operation,
+    When: The caller is cancelled first and the operation right after it,
+    Then: The join raises the cancellation of the caller.
+    """
+    work: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    waiting = asyncio.create_task(_finish_catalog_work(work))
+    await asyncio.sleep(0)
+    await _deliver_task_cancellation(waiting, "caller stopped")
+    assert not waiting.done()
+    work.cancel("operation cancelled")
+    with pytest.raises(asyncio.CancelledError, match="caller stopped"):
+        await waiting
 
 
 @pytest.mark.parametrize("outcome", ["committed", "skipped", "failed"])

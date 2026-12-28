@@ -29,6 +29,7 @@ from sqlalchemy.engine import Engine as SyncEngine
 from sqlalchemy.orm import Session as SyncSession
 from sqlalchemy.pool import SingletonThreadPool
 from sqlalchemy.pool import StaticPool
+from sqlalchemy.util import asbool
 
 from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.services.settings import get_settings_service
@@ -97,25 +98,33 @@ _POOLED_SYMBOL_EXCHANGES = frozenset(
 
 
 async def _finish_catalog_work[T](work: asyncio.Future[T]) -> T:
-    """Keep the operation owned until it settles, even if its caller is stopping."""
+    """Keep the operation owned until it settles, even if its caller is stopping.
+
+    Only the state of the operation ends the wait. An operation can also raise
+    ``CancelledError`` itself, so the error alone doesn't say who was cancelled.
+    """
     cancellation: asyncio.CancelledError | None = None
-    while True:
+    while not work.done():
         try:
-            result = await asyncio.shield(work)
+            await asyncio.wait({work})
         except asyncio.CancelledError as exc:
-            if work.cancelled():
-                raise
-            if cancellation is None:
-                cancellation = exc
-        except Exception as exc:
-            if cancellation is None:
-                raise
-            logger.warning("Catalog update failed during cancellation: {}", type(exc).__name__)
-            raise cancellation from None
-        else:
-            if cancellation is not None:
-                raise cancellation
-            return result
+            cancellation = cancellation or exc
+    if cancellation is None:
+        return work.result()
+    if not work.cancelled() and (error := work.exception()) is not None:
+        logger.warning("Catalog update failed during cancellation: {}", type(error).__name__)
+    raise cancellation
+
+
+def _works_in_any_thread(engine: SyncEngine) -> bool:
+    """Tell whether a pooled connection may move between threads.
+
+    An in-memory SQLite database lives in a single connection. A SQLite URL can also
+    ask for the thread check that SQLAlchemy turns off for files.
+    """
+    if isinstance(engine.pool, (SingletonThreadPool, StaticPool)):
+        return False
+    return not asbool(engine.url.query.get("check_same_thread", False))
 
 
 class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
@@ -165,19 +174,17 @@ class SymbolUpdaterService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
 
     async def _run_catalog_io[ResultT](self, operation: Callable[[], ResultT]) -> ResultT:
-        """Run blocking database work away from the owner loop when its pool allows it.
+        """Run blocking database work away from the owner loop when its engine allows it.
 
         Open the session inside the operation, so the session and its transaction
-        belong to the worker. Per-thread and shared single-connection pools keep
-        their original execution thread, including SQLite memory databases.
+        belong to the worker. Connections that are bound to one thread stay on the
+        owner loop, including SQLite memory databases.
         This instance's operations take turns so they cannot race on alias claims
         or the provenance tracker while a worker is still running.
         """
         async with self._catalog_io_lock:
             engine = getattr(self.repository, "engine", None)
-            if not isinstance(engine, SyncEngine) or isinstance(
-                engine.pool, (SingletonThreadPool, StaticPool)
-            ):
+            if not isinstance(engine, SyncEngine) or not _works_in_any_thread(engine):
                 return operation()
             work = asyncio.get_running_loop().run_in_executor(None, copy_context().run, operation)
             return await _finish_catalog_work(work)
