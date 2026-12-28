@@ -49,6 +49,7 @@ from snapper.data.models import TradeProjectionCheckpoint
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.i18n.catalog import resolve_alert_strings
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
@@ -870,6 +871,142 @@ def test_revoked_and_contradicted_alert_bodies_cap_at_500_chars() -> None:
     )
     assert len(contradicted_row["body"]) == 500
     assert contradicted_row["body"].endswith("…")
+
+
+def test_live_halt_alert_builders_emit_matching_en_and_pl_catalog_keys() -> None:
+    """Every live_halt_paging alert builder round-trips EN and localizes in PL.
+
+    Given: Initial halt, protection follow-up, revoked kept-order, and contradicted-order rows.
+    When: ``resolve_alert_strings`` resolves each row in English and Polish.
+    Then: English matches the stored fallback strings and Polish renders distinct localized copy.
+    """
+    episode = LatchedEpisode(
+        "ep-loc", "test", "system", "watchdog", datetime(2026, 12, 27, tzinfo=UTC), True
+    )
+    cancel_item = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-EUR", "c-1", None, "stop-loss", True
+    )
+    pos_item = HaltOpenPosition(HALT_WALLET, "BTC-EUR", "long", 1.5)
+    kept_item = HaltKeptOrder(
+        HALT_WALLET, "kraken", "BTC-EUR", "k-1", None, "limit", "sell", 0.5, True, "reducing"
+    )
+    rows: list[AlertEventInsertRow] = [
+        live_halt_paging.build_live_halt_alert_row(episode, "user-a", "operator-a"),
+        live_halt_paging.build_live_halt_alert_row(
+            episode, "user-a", "operator-a", HaltProtection("known", (), ())
+        ),
+        live_halt_paging.build_live_halt_alert_row(
+            episode,
+            "user-a",
+            "operator-a",
+            HaltProtection("known", (cancel_item,), (pos_item,)),
+            kept_orders=(kept_item,),
+        ),
+        live_halt_paging.build_live_halt_alert_row(
+            episode, "user-a", "operator-a", HaltProtection("pending", None, None)
+        ),
+        live_halt_paging.build_live_halt_alert_row(
+            episode,
+            "user-a",
+            "operator-a",
+            HaltProtection("unknown", None, ()),
+            kept_orders=(kept_item,),
+        ),
+        live_halt_paging.build_live_halt_alert_row(
+            episode,
+            "user-a",
+            "operator-a",
+            HaltProtection("pending", (cancel_item,), (pos_item,)),
+        ),
+        live_halt_paging.build_live_halt_alert_row(
+            episode,
+            "user-a",
+            "operator-a",
+            HaltProtection("unknown", (cancel_item,), None),
+            kept_orders=(kept_item,),
+        ),
+        live_halt_paging.build_revoked_kept_order_alert_row(
+            episode,
+            HaltRevokedKeptOrder(
+                "cmd-ro",
+                HALT_WALLET,
+                "kraken",
+                "BTC-EUR",
+                "cid-ro",
+                None,
+                "stop-loss",
+                True,
+                "cash_cover_vanished",
+            ),
+            "user-a",
+            "operator-a",
+        ),
+        live_halt_paging.build_revoked_kept_order_alert_row(
+            episode,
+            HaltRevokedKeptOrder(
+                "cmd-plain",
+                HALT_WALLET,
+                "kraken",
+                "BTC-EUR",
+                None,
+                "ex-plain",
+                "limit",
+                False,
+                "venue_attribute_mismatch",
+            ),
+            "user-a",
+            "operator-a",
+        ),
+        live_halt_paging.build_contradicted_order_alert_row(
+            ContradictedOrder(HALT_WALLET, "coid-1", Decimal("0.5"), None, Decimal("0.2")),
+            "user-a",
+            "operator-a",
+        ),
+        live_halt_paging.build_contradicted_order_alert_row(
+            ContradictedOrder(
+                HALT_WALLET, "coid-2", Decimal("0.5"), Decimal("0.5"), Decimal("0.2")
+            ),
+            "user-a",
+            "operator-a",
+        ),
+        live_halt_paging.build_contradicted_order_alert_row(
+            ContradictedOrder(HALT_WALLET, "coid-3", Decimal("NaN"), None, Decimal("0.2")),
+            "user-a",
+            "operator-a",
+        ),
+    ]
+    for row in rows:
+        assert resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title != row["title"]
+        assert pl_body != row["body"]
+
+    many_positions = tuple(
+        HaltOpenPosition(HALT_WALLET, f"ASSET{i:02d}-EUR", "long", float(i + 1)) for i in range(25)
+    )
+    capped_row = live_halt_paging.build_live_halt_alert_row(
+        episode,
+        "user-a",
+        "operator-a",
+        HaltProtection("known", (), many_positions),
+    )
+    assert len(capped_row["body"]) <= 500
+    assert resolve_alert_strings(
+        payload=capped_row["payload"],
+        fallback_title=capped_row["title"],
+        fallback_body=capped_row["body"],
+        user_language="en",
+    ) == (capped_row["title"], capped_row["body"])
 
 
 @pytest.mark.parametrize("kind", ["order", "order_skewed_bus_time", "position"])

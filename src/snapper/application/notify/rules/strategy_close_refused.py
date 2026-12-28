@@ -17,6 +17,7 @@ from snapper.application.notify.rules.base import AlertRule
 from snapper.application.notify.rules.rejection_audience import RefusedReduction
 from snapper.application.notify.rules.rejection_audience import resolve_reduction_audience
 from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
 from snapper.data.order_resolution_admission import EXIT_RETRYABLE_CODES
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -106,6 +107,45 @@ def _body(page: StrategyCloseRefusedPage) -> str:
     )
 
 
+def _loc_fields(page: StrategyCloseRefusedPage) -> JsonObject:
+    """Return localization keys and positional arguments for one refused close."""
+    if page.paired_leg == "waiting":
+        return {
+            "title_loc_key": "alerts.title.strategy_close_refused",
+            "body_loc_key": "alerts.body.strategy_close_pair_waiting",
+            "body_loc_args": [page.strategy_name, page.instrument, page.exchange, page.reason],
+        }
+    if page.paired_leg == "manual":
+        return {
+            "title_loc_key": "alerts.title.strategy_close_refused",
+            "body_loc_key": "alerts.body.strategy_close_pair_manual",
+            "body_loc_args": [page.strategy_name, page.instrument, page.exchange, page.reason],
+        }
+    if page.stop is not None:
+        stop_args: list[JsonValue] = [
+            page.strategy_name.replace("_", " "),
+            page.instrument,
+            page.exchange,
+            page.reason,
+        ]
+        if page.stop == "waiting":
+            return {
+                "title_loc_key": "alerts.title.strategy_stop_waiting",
+                "body_loc_key": "alerts.body.strategy_stop_waiting",
+                "body_loc_args": stop_args,
+            }
+        return {
+            "title_loc_key": "alerts.title.strategy_stop_ended",
+            "body_loc_key": "alerts.body.strategy_stop_ended",
+            "body_loc_args": stop_args,
+        }
+    return {
+        "title_loc_key": "alerts.title.strategy_close_refused",
+        "body_loc_key": "alerts.body.strategy_close_refused",
+        "body_loc_args": [page.strategy_name, page.instrument, page.exchange, page.reason],
+    }
+
+
 class StrategyCloseRefusedRule(AlertRule):
     """Tell the wallet's owners that a live position could not be closed.
 
@@ -159,7 +199,11 @@ class StrategyCloseRefusedRule(AlertRule):
             repo,
             now,
         )
-        details: JsonObject = {"reason": page.reason, "body_suppressed": False}
+        details: JsonObject = {
+            "reason": page.reason,
+            "body_suppressed": False,
+            **_loc_fields(page),
+        }
         if page.plan_public_id:
             details["plan_public_id"] = page.plan_public_id
         return [

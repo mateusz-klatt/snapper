@@ -120,8 +120,26 @@ class TestOrderUnknownRule:
         assert row["title"] == "Order needs a manual check"
         assert "Check the order at the exchange" in row["body"]
         assert "verification pending" not in row["body"]
-        assert row["payload"] is not None
-        assert "body_loc_key" not in row["payload"]
+        payload = row["payload"]
+        assert payload is not None
+        assert payload["title_loc_key"] == "alerts.title.order_manual_check"
+        assert payload["body_loc_key"] == "alerts.body.order_manual_check"
+        assert payload["body_loc_args"] == ["BUY", "0.2", "BTC-USD", "kraken"]
+        assert resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=payload,
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title == "Zlecenie wymaga ręcznego sprawdzenia"
+        assert "Sprawdź zlecenie bezpośrednio na giełdzie." in pl_body
+        assert "weryfikac" not in pl_body.casefold()
         assert row["is_safety_critical"] is True
         assert row["dedup_key"] == "order_unknown.row_conflict.coid-unk"
 
@@ -411,16 +429,31 @@ class TestOrderUnknownRule:
         assert payload["reason"] == "redirect; read-back failed: timeout"
         assert payload["error"] is None
         assert payload["body_suppressed"] is False
-        assert "title_loc_key" not in payload
-        assert "body_loc_key" not in payload
+        assert payload["title_loc_key"] == "alerts.title.order_cancel_unknown"
+        assert payload["body_loc_key"] == "alerts.body.order_cancel_unknown"
+        assert payload["body_loc_args"] == [
+            "EUR-PLN",
+            "ex-cancel-1",
+            "redirect; read-back failed: timeout",
+        ]
+        en_title, en_body = resolve_alert_strings(
+            payload=payload,
+            fallback_title="Fallback unused",
+            fallback_body="Fallback unused",
+            user_language="en",
+        )
+        assert en_title == row["title"]
+        assert en_body.casefold() == row["body"].casefold()
         title, body = resolve_alert_strings(
             payload=payload,
             fallback_title=row["title"],
             fallback_body=row["body"],
             user_language="pl",
         )
-        assert title == row["title"]
-        assert body == row["body"]
+        assert title == "Stan anulowania zlecenia nieznany"
+        assert "EUR-PLN" in body
+        assert "ex-cancel-1" in body
+        assert "redirect; read-back failed: timeout" in body
 
     @pytest.mark.asyncio
     async def test_cancel_unknown_fans_out_to_admins_when_unscoped(self) -> None:

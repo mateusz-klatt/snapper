@@ -34,6 +34,7 @@ from snapper.data.models import ExecutionPlan
 from snapper.data.models import User
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
+from snapper.i18n.catalog import resolve_alert_strings
 from snapper.messaging.infrastructure.publisher import MessagePublisher
 from tests.application.notify.test_recovery_refusal_paging import ADMIN
 from tests.application.notify.test_recovery_refusal_paging import OTHER_OWNER
@@ -171,7 +172,24 @@ async def test_dropped_stop_ended_frame_is_paged_from_db_once(
         "reason": "plan_failed",
         "plan_public_id": plan_id,
         "body_suppressed": False,
+        "title_loc_key": "alerts.title.strategy_stop_ended",
+        "body_loc_key": "alerts.body.strategy_stop_ended_durable",
+        "body_loc_args": ["bracket", "BTC-USD", "kraken"],
     }
+    assert resolve_alert_strings(
+        payload=alert.payload,
+        fallback_title=alert.title,
+        fallback_body=alert.body,
+        user_language="en",
+    ) == (alert.title, alert.body)
+    pl_title, pl_body = resolve_alert_strings(
+        payload=alert.payload,
+        fallback_title=alert.title,
+        fallback_body=alert.body,
+        user_language="pl",
+    )
+    assert pl_title == "Zlecenie stop zakończone"
+    assert "BTC-USD" in pl_body
 
 
 @pytest.mark.asyncio

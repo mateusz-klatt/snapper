@@ -130,6 +130,11 @@ class OrderUnknownRule(AlertRule):
             return None
         order_ref = data.client_order_id or data.exchange_order_id
         reason_text = data.reason or "ambiguous venue response"
+        cancel_args: list[JsonValue] = [
+            data.instrument,
+            data.exchange_order_id,
+            reason_text,
+        ]
         body = (
             f"Cancel {data.instrument} ({data.exchange_order_id}) state UNKNOWN: {reason_text}"
             f" — venue verification pending, do not assume the order is cancelled"
@@ -146,11 +151,20 @@ class OrderUnknownRule(AlertRule):
                 "reason": data.reason,
                 "error": None,
                 "body_suppressed": False,
+                "title_loc_key": "alerts.title.order_cancel_unknown",
+                "body_loc_key": "alerts.body.order_cancel_unknown",
+                "body_loc_args": cancel_args,
             },
         )
 
     def _row_conflict_content(self, data: OrderData) -> _UnknownAlertContent:
         """Say that the exchange has an order that contradicts our own record."""
+        conflict_args: list[JsonValue] = [
+            data.side.upper(),
+            str(data.size),
+            data.instrument,
+            data.exchange,
+        ]
         return _UnknownAlertContent(
             dedup_key=f"order_unknown.row_conflict.{data.client_order_id}",
             thread_key=f"{self.thread_key_prefix}.{data.client_order_id}",
@@ -166,6 +180,9 @@ class OrderUnknownRule(AlertRule):
                 "reason": data.reason,
                 "error": data.error,
                 "body_suppressed": False,
+                "title_loc_key": "alerts.title.order_manual_check",
+                "body_loc_key": "alerts.body.order_manual_check",
+                "body_loc_args": conflict_args,
             },
         )
 

@@ -107,6 +107,17 @@ def build_live_halt_alert_row(
     """
     details = _protection_payload(protection or HaltProtection("pending"), kept_orders=kept_orders)
     follow_up = protection is not None
+    if protection is not None:
+        body, loc_fields = _protection_content(protection, kept_orders=kept_orders)
+    else:
+        body = (
+            "The live halt was latched. Working live orders are being cancelled. "
+            "Protective cancel outcomes are pending. Open positions are unknown."
+        )
+        loc_fields = {
+            "title_loc_key": "alerts.title.live_trading_stopped",
+            "body_loc_key": "alerts.body.live_trading_stopped",
+        }
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -115,19 +126,13 @@ def build_live_halt_alert_row(
         priority="high",
         is_safety_critical=True,
         title="Live halt protection update" if follow_up else "Live trading stopped",
-        body=(
-            _protection_body(protection, kept_orders=kept_orders)
-            if protection is not None
-            else (
-                "The live halt was latched. Working live orders are being cancelled. "
-                "Protective cancel outcomes are pending. Open positions are unknown."
-            )
-        ),
+        body=body,
         payload={
             "episode_id": episode.episode_id,
             "latched_at": episode.latched_at.isoformat(),
             "body_suppressed": False,
             **details,
+            **loc_fields,
         },
         dedup_key=_dedup_key(episode, follow_up=follow_up),
         thread_key=f"snapper.live_halt.{episode.episode_id}",
@@ -157,6 +162,11 @@ def build_revoked_kept_order_alert_row(
     """
     order_id = order.client_order_id or order.exchange_order_id
     modifier = " reduce-only" if order.reduce_only else ""
+    body_loc_key = (
+        "alerts.body.live_halt_kept_reduce_only_cancelled"
+        if order.reduce_only
+        else "alerts.body.live_halt_kept_order_cancelled"
+    )
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -179,6 +189,14 @@ def build_revoked_kept_order_alert_row(
             "instrument": order.instrument,
             "reason_code": order.reason,
             "body_suppressed": False,
+            "title_loc_key": "alerts.title.live_halt_kept_order_cancelled",
+            "body_loc_key": body_loc_key,
+            "body_loc_args": [
+                order.instrument,
+                order.order_type,
+                str(order_id),
+                order.reason,
+            ],
         },
         dedup_key=f"live_halt.kept_cancelled.{episode.episode_id}.{order.command_public_id}",
         thread_key=f"snapper.live_halt.{episode.episode_id}",
@@ -201,13 +219,26 @@ def build_contradicted_order_alert_row(
     Returns:
         The alert row for the normal persistence and delivery path.
     """
-    cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
-    report = (
-        f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
-        f"but its fill events show {order.shown}.{cumulative}"
-        if order.reported.is_finite()
-        else f"Order {order.client_order_id} has an unusable terminal execution total."
-    )
+    if order.reported.is_finite():
+        cumulative = "" if order.stated is None else f" The recorded cumulative is {order.stated}."
+        report = (
+            f"Kraken reported {order.reported} executed for order {order.client_order_id}, "
+            f"but its fill events show {order.shown}.{cumulative}"
+        )
+        body_loc_args: list[JsonValue] = [
+            str(order.reported),
+            order.client_order_id,
+            str(order.shown),
+        ]
+        if order.stated is None:
+            body_loc_key = "alerts.body.live_wallet_exits_held_back"
+        else:
+            body_loc_key = "alerts.body.live_wallet_exits_held_back_stated"
+            body_loc_args.append(str(order.stated))
+    else:
+        report = f"Order {order.client_order_id} has an unusable terminal execution total."
+        body_loc_key = "alerts.body.live_wallet_exits_held_back_unusable"
+        body_loc_args = [order.client_order_id]
     return AlertEventInsertRow(
         user_public_id=user_public_id,
         operator_public_id=operator_public_id,
@@ -228,6 +259,9 @@ def build_contradicted_order_alert_row(
             "shown": str(order.shown),
             "severity": "ERROR",
             "body_suppressed": False,
+            "title_loc_key": "alerts.title.live_wallet_exits_held_back",
+            "body_loc_key": body_loc_key,
+            "body_loc_args": body_loc_args,
         },
         dedup_key=f"live_halt.contradicted.{order.wallet_public_id}.{order.client_order_id}",
         thread_key=f"snapper.order.{order.client_order_id}",
@@ -313,11 +347,37 @@ def _render_protection_summary(
     return summary
 
 
-def _protection_body(
+def _protection_loc_payload(
+    orders: str | None,
+    positions: str,
+    kept: str | None,
+    state: str,
+) -> JsonObject:
+    """Build localization keys and positional arguments for a halt protection page."""
+    if state == "known":
+        base = "alerts.body.live_halt_protection_known"
+        args: list[JsonValue] = [orders if orders is not None else "none confirmed", positions]
+    elif orders is None:
+        base = "alerts.body.live_halt_protection_incomplete"
+        args = [state, positions]
+    else:
+        base = "alerts.body.live_halt_protection_partial"
+        args = [orders, state, positions]
+    if kept is not None:
+        base = f"{base}_kept"
+        args.append(kept)
+    return {
+        "title_loc_key": "alerts.title.live_halt_protection_update",
+        "body_loc_key": base,
+        "body_loc_args": args,
+    }
+
+
+def _protection_content(
     protection: HaltProtection,
     *,
     kept_orders: tuple[HaltKeptOrder, ...] | None = None,
-) -> str:
+) -> tuple[str, JsonObject]:
     """Summarize confirmed cancels, kept reducing orders and projected positions."""
     order_items = tuple(
         f"{order.instrument} {order.order_type}"
@@ -338,14 +398,24 @@ def _protection_body(
     state = protection.protective_cancels_state
     has_orders = bool(order_items)
     empty_positions = "unknown" if protection.open_positions is None else "none"
+    orders_full = ", ".join(order_items)
+    positions_full = ", ".join(position_items) or empty_positions
     kept_full = ", ".join(kept_items) if kept_items else None
     full = _render_protection_summary(
-        _orders_clause(", ".join(order_items), state, has_orders=has_orders),
-        ", ".join(position_items) or empty_positions,
+        _orders_clause(orders_full, state, has_orders=has_orders),
+        positions_full,
         kept_full,
     )
     if len(full) <= _ALERT_BODY_MAX_CHARS:
-        return full
+        return (
+            full,
+            _protection_loc_payload(
+                orders_full if has_orders else None,
+                positions_full,
+                kept_full,
+                state,
+            ),
+        )
     fixed = _render_protection_summary(
         _orders_clause("", state, has_orders=has_orders),
         "" if position_items else empty_positions,
@@ -368,13 +438,34 @@ def _protection_body(
         text = _format_capped_items(items, share)
         rendered[name] = text
         remaining = max(0, remaining - len(text))
-    return _cap_alert_body(
-        _render_protection_summary(
-            _orders_clause(rendered.get("orders", ""), state, has_orders=has_orders),
-            rendered.get("positions", empty_positions),
-            rendered.get("kept"),
-        )
+    capped_orders = rendered.get("orders", "")
+    capped_positions = rendered.get("positions", empty_positions)
+    capped_kept = rendered.get("kept")
+    return (
+        _cap_alert_body(
+            _render_protection_summary(
+                _orders_clause(capped_orders, state, has_orders=has_orders),
+                capped_positions,
+                capped_kept,
+            )
+        ),
+        _protection_loc_payload(
+            capped_orders if has_orders else None,
+            capped_positions,
+            capped_kept,
+            state,
+        ),
     )
+
+
+def _protection_body(
+    protection: HaltProtection,
+    *,
+    kept_orders: tuple[HaltKeptOrder, ...] | None = None,
+) -> str:
+    """Return the English fallback protection summary string."""
+    body, _ = _protection_content(protection, kept_orders=kept_orders)
+    return body
 
 
 def _protected_wallets(

@@ -21,6 +21,7 @@ alert-history responses based on ``user.default_language``.
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Final
 
@@ -49,6 +50,21 @@ _REASON_KEYS: Final[dict[str, str]] = {
     "unknown reason": "alerts.argument.reason.unknown",
     "ambiguous venue response": "alerts.argument.reason.ambiguous",
 }
+_HALT_SUMMARY_KEYS: Final[dict[str, str]] = {
+    "none": "alerts.argument.halt.none",
+    "none confirmed": "alerts.argument.halt.none_confirmed",
+    "pending": "alerts.argument.halt.pending",
+    "unknown": "alerts.argument.halt.unknown",
+}
+_HALT_LIST_SLOTS: Final[dict[str, frozenset[int]]] = {
+    "alerts.body.live_halt_protection_known": frozenset({0, 1}),
+    "alerts.body.live_halt_protection_known_kept": frozenset({0, 1, 2}),
+    "alerts.body.live_halt_protection_incomplete": frozenset({1}),
+    "alerts.body.live_halt_protection_incomplete_kept": frozenset({1, 2}),
+    "alerts.body.live_halt_protection_partial": frozenset({0, 2}),
+    "alerts.body.live_halt_protection_partial_kept": frozenset({0, 2, 3}),
+}
+_HALT_REMAINDER_RE: Final[re.Pattern[str]] = re.compile(r"^(?:(.*) )?\(\+(\d+) more\)$", re.DOTALL)
 _ARGUMENT_KEYS: Final[dict[str, dict[int, dict[str, str]]]] = {
     "alerts.body.order_fill_full": {0: _SIDE_KEYS},
     "alerts.body.order_fill_full_quoted": {0: _SIDE_KEYS},
@@ -56,6 +72,35 @@ _ARGUMENT_KEYS: Final[dict[str, dict[int, dict[str, str]]]] = {
     "alerts.body.margin_warning": {0: _SIDE_KEYS, 3: _REASON_KEYS},
     "alerts.body.order_unknown": {0: _SIDE_KEYS, 3: _REASON_KEYS},
     "alerts.body.order_unknown_unresolved": {0: _SIDE_KEYS, 3: _REASON_KEYS},
+    "alerts.body.order_cancel_unknown": {2: _REASON_KEYS},
+    "alerts.body.order_manual_check": {0: _SIDE_KEYS},
+    "alerts.body.portfolio_drift_resolved_reason": {
+        2: {"matched": "alerts.argument.reason.matched"}
+    },
+    "alerts.body.live_halt_protection_known": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_known_kept": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_incomplete": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_incomplete_kept": {
+        0: _HALT_SUMMARY_KEYS,
+        1: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_partial": {
+        1: _HALT_SUMMARY_KEYS,
+        2: _HALT_SUMMARY_KEYS,
+    },
+    "alerts.body.live_halt_protection_partial_kept": {
+        1: _HALT_SUMMARY_KEYS,
+        2: _HALT_SUMMARY_KEYS,
+    },
     "alerts.body.critical_system_error": {
         2: {
             "healthy": "alerts.argument.status.healthy",
@@ -166,6 +211,19 @@ def render(key: str, language: str, *args: object) -> str:
     return render_template(template, _localized_arguments(key, language, args))
 
 
+def _localize_halt_remainder(value: str, language: str) -> str:
+    """Localize a trailing or standalone ``(+N more)`` remainder in a halt list slot."""
+    match = _HALT_REMAINDER_RE.match(value)
+    if match is None:
+        return value
+    prefix, count = match.group(1), match.group(2)
+    more_template = localized("alerts.argument.halt.more_count", language)
+    if more_template == "alerts.argument.halt.more_count":
+        return value
+    more = render_template(more_template, [count])
+    return f"{prefix} {more}" if prefix is not None else more
+
+
 def _localized_arguments(key: str, language: str, args: tuple[object, ...]) -> list[object]:
     """Translate known application values without changing persisted arguments.
 
@@ -179,6 +237,9 @@ def _localized_arguments(key: str, language: str, args: tuple[object, ...]) -> l
         values localized. Unknown values and identifiers remain verbatim.
     """
     translated = list(args)
+    for index in _HALT_LIST_SLOTS.get(key, ()):
+        if index < len(translated):
+            translated[index] = _localize_halt_remainder(str(translated[index]), language)
     for index, token_keys in _ARGUMENT_KEYS.get(key, {}).items():
         if index >= len(args):
             continue

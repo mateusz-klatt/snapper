@@ -16,9 +16,12 @@ from pydantic import ValidationError
 from snapper.api.schemas.base import StrictDataSchema
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
+from snapper.application.notify.live_wallet_paging import _stalled_fill_alert
 from snapper.application.notify.live_wallet_paging import build_wallet_safety_alert_rows
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
+from snapper.data.live_wallet_fills import StalledWalletFill
 from snapper.data.live_wallet_store import LiveWalletStore
+from snapper.i18n.catalog import resolve_alert_strings
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.messaging.executors import kraken as kraken_executor
 from snapper.messaging.executors.base import PendingOrderState
@@ -346,6 +349,7 @@ async def test_unsent_page_has_its_own_text_and_identity(
 
     [unsent] = await build_wallet_safety_alert_rows(repo, notice)
     [unstored] = await build_wallet_safety_alert_rows(repo, _notice("order-1", unsent=False))
+    [credential] = await build_wallet_safety_alert_rows(repo, _notice(None, unsent=False))
 
     assert unsent["title"] == "Unsent Kraken order still blocks wallet room"
     for part in ("order-1", "never sent", "more than 10 minutes", "live-wallet-release"):
@@ -358,8 +362,35 @@ async def test_unsent_page_has_its_own_text_and_identity(
         "body_suppressed": False,
         "client_order_id": "order-1",
         "deep_link_path": "/orders/order-1",
+        "title_loc_key": "alerts.title.live_wallet_unsent_order",
+        "body_loc_key": "alerts.body.live_wallet_unsent_order",
+        "body_loc_args": ["order-1"],
     }
     assert unstored["title"] == "Kraken order ID could not be stored"
+    stalled = _stalled_fill_alert(
+        StalledWalletFill(
+            wallet_id=notice.wallet_public_id,
+            client_id="order-2",
+            instrument="BTC-EUR",
+            reported_at=datetime(2026, 12, 27, 12, 0, tzinfo=UTC),
+        ),
+        "user-1",
+    )
+    for row in (unsent, unstored, credential, stalled):
+        assert resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="en",
+        ) == (row["title"], row["body"])
+        pl_title, pl_body = resolve_alert_strings(
+            payload=row["payload"],
+            fallback_title=row["title"],
+            fallback_body=row["body"],
+            user_language="pl",
+        )
+        assert pl_title != row["title"]
+        assert pl_body != row["body"]
 
 
 @pytest.mark.parametrize("client_order_id", [None, "order-1"])

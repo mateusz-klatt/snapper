@@ -81,7 +81,13 @@ def _outage_page(outage: LiveLossOutage) -> _Page:
             f"Wallet {outage.wallet_id} has no valid equity sample for 2 minutes. New exposure is "
             "blocked. After 15 minutes live trading stops if the account may hold exposure."
         ),
-        {"live_wallet_public_id": outage.wallet_id, "sample_id": outage.sample_id},
+        {
+            "live_wallet_public_id": outage.wallet_id,
+            "sample_id": outage.sample_id,
+            "title_loc_key": "alerts.title.live_loss_equity_unknown",
+            "body_loc_key": "alerts.body.live_loss_equity_unknown",
+            "body_loc_args": [outage.wallet_id],
+        },
     )
 
 
@@ -97,7 +103,18 @@ def _funding_page(entry: LiveLossFunding) -> _Page:
             f"{entry.asset}. New exposure is blocked until an admin confirms its EUR amount. "
             "After 15 minutes live trading stops if the account may hold exposure."
         ),
-        {"live_wallet_public_id": entry.wallet_id, "ledger_id": entry.ledger_id},
+        {
+            "live_wallet_public_id": entry.wallet_id,
+            "ledger_id": entry.ledger_id,
+            "title_loc_key": "alerts.title.live_loss_funding_unconfirmed",
+            "body_loc_key": "alerts.body.live_loss_funding_unconfirmed",
+            "body_loc_args": [
+                entry.ledger_id,
+                entry.entry_type,
+                str(entry.amount),
+                entry.asset,
+            ],
+        },
     )
 
 
