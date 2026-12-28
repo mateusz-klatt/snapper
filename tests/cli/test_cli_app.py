@@ -2,6 +2,7 @@
 
 import asyncio
 import builtins
+import contextlib
 import importlib
 import os
 import signal
@@ -4495,7 +4496,9 @@ class TestNotifyCommand:
 
         fake_ctx = MagicMock()
         monkeypatch.setattr(app_module.zmq.asyncio, "Context", lambda: fake_ctx)
-        monkeypatch.setattr(app_module, "_shutdown_event", asyncio.Event)
+        monkeypatch.setattr(
+            app_module, "_shutdown_event", lambda: contextlib.nullcontext(asyncio.Event())
+        )
 
         result = cli_runner.invoke(app_module.app, ["notify"])
 
@@ -4528,10 +4531,10 @@ class TestNotifyCommand:
                 calls.append("stop")
                 self._stopped.set()
 
-        def requested_already() -> asyncio.Event:
+        def requested_already() -> contextlib.AbstractContextManager[asyncio.Event]:
             event = asyncio.Event()
             event.set()
-            return event
+            return contextlib.nullcontext(event)
 
         bootstrap = SimpleNamespace(
             db_url="sqlite+aiosqlite:///:memory:",
@@ -4560,6 +4563,13 @@ class TestNotifyCommand:
         assert "snapper-notify: stopping" in result.output
         assert calls == ["start", "stop", "returned", "stop"]
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason=(
+            "Popen.send_signal refuses SIGINT and terminates on SIGTERM without invoking "
+            "Python signal handlers on Windows"
+        ),
+    )
     @pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
     def test_notify_process_ends_on_a_signal(self, name: str) -> None:
         """``docker stop`` ends the notifier at once, not with a kill after 30 seconds.
@@ -6362,6 +6372,39 @@ def test_await_shutdown_signal_returns_when_signalled(
         await app_module._await_shutdown_signal()
 
     asyncio.run(_drive())
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["SIGINT", "SIGTERM"])
+def test_await_shutdown_signal_falls_back_when_loop_lacks_signal_handlers(
+    monkeypatch: pytest.MonkeyPatch, sig: signal.Signals
+) -> None:
+    """``_await_shutdown_signal`` falls back to ``signal.signal`` on ``NotImplementedError``.
+
+    Given: the running loop's ``add_signal_handler`` raises ``NotImplementedError``,
+    When: ``_await_shutdown_signal`` is awaited and ``sig`` is raised,
+    Then: it completes via ``call_soon_threadsafe`` and restores prior signal handlers.
+    """
+    previous_sigint = signal.getsignal(signal.SIGINT)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    async def _drive() -> None:
+        loop = asyncio.get_running_loop()
+
+        def _unsupported(_sig: int, _callback: Callable[[], None]) -> None:
+            raise NotImplementedError
+
+        monkeypatch.setattr(loop, "add_signal_handler", _unsupported)
+        before = signal.getsignal(sig)
+        waiter = asyncio.create_task(app_module._await_shutdown_signal())
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        assert signal.getsignal(sig) != before
+        signal.raise_signal(sig)
+        await asyncio.wait_for(waiter, timeout=5.0)
+
+    asyncio.run(_drive())
+    assert signal.getsignal(signal.SIGINT) == previous_sigint
+    assert signal.getsignal(signal.SIGTERM) == previous_sigterm
 
 
 class TestPolygonRepairSplitsCommand:
