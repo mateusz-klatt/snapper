@@ -2593,11 +2593,12 @@ configured database.
     every five seconds. It sends one page about such a gap, with what it knows:
     after five minutes in a row without a complete read, or five minutes after
     the stop if a cancel has no final outcome. For a released stop it does so
-    only if there is something to report. Once the reads work again, the
-    follow-up with all details still comes. If they show nothing to report, no
-    further page is sent. If the stop is released during a scan, the scanner
-    drops what it has read and looks again. Wallet owners see their wallets.
-    Reset permission holders see all available details.
+    only if there is something to report. Recipients who already have all
+    details don't get it. Once the reads work again, the follow-up with all
+    details still comes. If they show nothing to report, no further page is
+    sent. If the stop is released during a scan, the scanner drops what it has
+    read and looks again. Wallet owners see their wallets. Reset permission
+    holders see all available details.
 
 A Kraken close can be placed as soon as the unclaimed position covers it.
 When the wallet reserves a proven reduction under the latch, it records the

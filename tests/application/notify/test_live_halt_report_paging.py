@@ -6,6 +6,7 @@ from datetime import datetime
 from datetime import timedelta
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
 from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
+from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.notify.test_live_halt_paging import _latch
 from tests.application.notify.test_live_halt_paging import _scanner
@@ -325,30 +327,88 @@ async def test_a_late_page_about_a_gap_cannot_replace_the_details_on_a_phone(
     assert first["thread_key"] == details["thread_key"] != gap["thread_key"]
 
 
+@pytest.mark.parametrize("lookup_fails", [False, True])
 async def test_a_gap_is_no_news_for_who_already_has_the_details(
-    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    monkeypatch: pytest.MonkeyPatch,
+    lookup_fails: bool,
 ) -> None:
     """Tell nobody that the details are unknown after they have had them.
 
-    Given: An active stop with a position of one user, who got the page with the details.
-        The other user had nothing to see.
-    When: The reads then fail for five minutes.
-    Then: Only the other user hears of the gap.
+    Given: An active stop with a position of user-a, who got the page with the details.
+        user-b had nothing to see.
+    When: The reads then fail for five minutes, perhaps with the one that shows whether
+        user-a has the details.
+    Then: Only user-b hears of the gap.
     """
-    monkeypatch.setattr(
-        live_halt_paging,
-        "resolve_portfolio_drift_recipient_operators",
-        AsyncMock(return_value={"user-a": "operator-a"}),
-    )
+    names = AsyncMock(return_value={"user-a": "operator-a"})
+    monkeypatch.setattr(live_halt_paging, "resolve_portfolio_drift_recipient_operators", names)
     await _latch(halt_repo)
     await scans.run(0, _POSITION, ())
-    assert len(scans.details()) == 1
-
+    assert scans.recipients("protection") == ["user-a"]
     await scans.run(1, IncompleteHaltProtection(), None)
+    look_up = live_halt_paging.check_dedup_since
+
+    async def look_up_or_fail(
+        *, repo: Repository, user_public_id: str, dedup_key: str, since: datetime
+    ) -> bool:
+        """Fail for the details of user-a, like a database that is busy for a moment."""
+        if lookup_fails and user_public_id == "user-a" and dedup_key.endswith(".protection"):
+            raise TimeoutError
+        return await look_up(
+            repo=repo, user_public_id=user_public_id, dedup_key=dedup_key, since=since
+        )
+
+    monkeypatch.setattr(live_halt_paging, "check_dedup_since", look_up_or_fail)
     await scans.run(6, IncompleteHaltProtection(), None)
 
-    assert len(scans.details()) == 1
     assert scans.recipients("protection_gap") == ["user-b"]
+    assert scans.recipients("protection") == ["user-a"]
+
+
+@pytest.mark.parametrize(
+    ("user_a_has_the_details", "slow"),
+    [(False, "user-b"), (True, "user-a"), (True, "user-b")],
+)
+async def test_a_slow_look_at_sent_pages_keeps_the_details_from_nobody(
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    monkeypatch: pytest.MonkeyPatch,
+    user_a_has_the_details: bool,
+    slow: str,
+) -> None:
+    """Count only the reads of details against their time limit.
+
+    Given: An open cancel that is overdue, and user-b, who has no page with details yet.
+        To look up the pages of one user takes longer than all reads of a scan may take.
+    When: One scan runs.
+    Then: Both users have the details.
+    """
+    names = AsyncMock(return_value={"user-a": "operator-a"})
+    monkeypatch.setattr(live_halt_paging, "resolve_portfolio_drift_recipient_operators", names)
+    await _latch(halt_repo)
+    if user_a_has_the_details:
+        await scans.run(0, _POSITION, ())
+        assert scans.recipients("protection") == ["user-a"]
+    clock = SimpleNamespace(now=0.0)
+    look_up = live_halt_paging.check_dedup_since
+
+    async def look_up_slowly(
+        *, repo: Repository, user_public_id: str, dedup_key: str, since: datetime
+    ) -> bool:
+        """Let the scanner's clock run on while one user's pages are looked up."""
+        if user_public_id == slow:
+            clock.now += live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS + 1.0
+        return await look_up(
+            repo=repo, user_public_id=user_public_id, dedup_key=dedup_key, since=since
+        )
+
+    monkeypatch.setattr(live_halt_paging, "check_dedup_since", look_up_slowly)
+    monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    await scans.run(1, HaltProtection("pending"), ())
+
+    assert scans.recipients("protection") == ["user-a", "user-b"]
 
 
 async def test_a_complete_read_without_findings_ends_a_gap_silently(
