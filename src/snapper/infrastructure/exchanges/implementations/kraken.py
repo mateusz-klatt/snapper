@@ -38,6 +38,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
@@ -140,6 +141,10 @@ from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_r
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
+from snapper.infrastructure.exchanges.kraken_instrument_feed import ScopedKrakenCatalogSnapshot
+from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_kraken_instrument_frame
+from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_scoped_rest_catalog
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
@@ -1174,12 +1179,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         self._execution_queue: asyncio.Queue[ExecutionUpdate] = asyncio.Queue(
             maxsize=_QUEUE_MAX_SIZE
         )
-        self._raw_instrument_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
-            maxsize=_QUEUE_MAX_SIZE
-        )
-        self._instrument_queue: asyncio.Queue[InstrumentPairDescriptor] = asyncio.Queue(
-            maxsize=_QUEUE_MAX_SIZE
-        )
+        self._init_instrument_streams()
         self._raw_ticker_capture: dict[str, dict[str, Any]] | None = None
         self._subscription_cache: dict[tuple[str, frozenset[str], str], SubscriptionRequest] = {}
         self._circuit_failures = 0
@@ -1187,6 +1187,20 @@ class KrakenExchangeClient(ExchangeClientBase):
         self._max_failures = 5
         self._circuit_timeout = 60.0
         self._rest_egress_proxy_lock = threading.RLock()
+
+    def _init_instrument_streams(self) -> None:
+        """Initialise bounded instrument queues and envelope overflow/epoch state."""
+        self._raw_instrument_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
+            maxsize=_QUEUE_MAX_SIZE
+        )
+        self._instrument_queue: asyncio.Queue[InstrumentPairDescriptor] = asyncio.Queue(
+            maxsize=_QUEUE_MAX_SIZE
+        )
+        self._instrument_envelope_queue: asyncio.Queue[KrakenInstrumentFrame] = asyncio.Queue(
+            maxsize=_QUEUE_MAX_SIZE
+        )
+        self._instrument_envelope_overflows: int = 0
+        self._instrument_reconnect_epoch: int = 0
 
     def get_ccxt_client(self) -> Any:
         """Get the underlying CCXT client instance.
@@ -1456,6 +1470,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         if not client:
             return
         self._reset_trade_candle_epoch_for_feed_break()
+        self._instrument_reconnect_epoch += 1
         was_connected = self._ws_connected
         try:
             async with asyncio.timeout(self._WS_CLOSE_TIMEOUT_SECONDS):
@@ -4080,6 +4095,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._trade_built_candle_builder.update_count > 0
         ):
             self._reset_trade_candle_epoch_for_feed_break()
+        self._instrument_reconnect_epoch += 1
         if not self._trade_built_candles_enabled:
             self._trade_candle_fold_since = time.monotonic()
         self._trade_built_candles_enabled = True
@@ -4670,6 +4686,90 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"WebSocket instrument subscription error: {e}")
             raise
 
+    async def subscribe_instrument_envelopes(
+        self,
+        *,
+        req_id: int | None = None,
+        include_tokenized_assets: bool = False,
+    ) -> AsyncIterator[KrakenInstrumentFrame]:
+        """Yield intact Kraken WS v2 ``instrument`` frames preserving snapshot boundaries.
+
+        Args:
+            req_id: Optional Kraken request identifier for subscription ack correlation.
+            include_tokenized_assets: Whether to request tokenized assets on the stream.
+
+        Yields:
+            Decoded :class:`KrakenInstrumentFrame` envelopes with explicit frame type,
+            assets, pairs, reconnect epoch, and prior overflow count.
+        """
+        await self._ensure_ws_connected()
+        assert self._ws_client is not None, _WS_CLIENT_CONNECTED_MSG
+        async with self._ws_client as ws:
+            params = KrakenInstrumentSubscribeParamsSchema(
+                snapshot=True,
+                include_tokenized_assets=include_tokenized_assets,
+            ).as_params()
+            await ws.subscribe(params=params, req_id=req_id)
+            while not hasattr(ws, "exception_occur") or not ws.exception_occur:
+                try:
+                    yield await asyncio.wait_for(
+                        self._instrument_envelope_queue.get(),
+                        timeout=0.1,
+                    )
+                except TimeoutError:
+                    await asyncio.sleep(0.01)
+
+    async def fetch_scoped_catalog(
+        self,
+        *,
+        pairs: Sequence[str],
+        assets: Sequence[str],
+    ) -> ScopedKrakenCatalogSnapshot:
+        """Query only specified Spot pairs and assets via existing routed REST egress.
+
+        Args:
+            pairs: Candidate Kraken Spot pair identifiers to verify.
+            assets: Candidate Kraken Spot asset codes to verify.
+
+        Returns:
+            Decoded :class:`ScopedKrakenCatalogSnapshot` without polling full tickers.
+        """
+        observed_at = datetime.now(UTC)
+        clean_pairs = tuple(dict.fromkeys(p.strip() for p in pairs if p.strip()))
+        clean_assets = tuple(dict.fromkeys(a.strip() for a in assets if a.strip()))
+        pairs_result: dict[str, object] = {}
+        assets_result: dict[str, object] = {}
+        target = ccxt_proxy_target(self._ccxt_client)
+        if clean_pairs:
+            pair_param = ",".join(clean_pairs)
+            pair_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_asset_pairs",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssetPairs({"pair": pair_param}),
+            )
+            raw_pairs = pair_response.get("result") if isinstance(pair_response, dict) else None
+            if isinstance(raw_pairs, dict):
+                pairs_result = raw_pairs
+        if clean_assets:
+            asset_param = ",".join(clean_assets)
+            asset_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_assets",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssets({"asset": asset_param}),
+            )
+            raw_assets = asset_response.get("result") if isinstance(asset_response, dict) else None
+            if isinstance(raw_assets, dict):
+                assets_result = raw_assets
+        return parse_scoped_rest_catalog(
+            assets_result=assets_result,
+            pairs_result=pairs_result,
+            observed_at=observed_at,
+            queried_pairs=clean_pairs,
+            queried_assets=clean_assets,
+        )
+
     async def _on_message(self, message: dict[str, Any] | list[Any]) -> None:
         """Route incoming WebSocket messages to appropriate handlers.
 
@@ -5196,12 +5296,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         await self._execution_queue.put(update)
 
     async def _handle_instrument_data(self, message_dict: dict[str, Any]) -> None:
-        """Parse and enqueue instrument pair data.
+        """Parse and enqueue instrument pair data and intact instrument envelopes.
 
         Args:
             message_dict: Full WebSocket message with instrument data.
         """
         try:
+            self._enqueue_instrument_envelope(message_dict)
             data = message_dict.get("data")
             if data is None:
                 return
@@ -5213,6 +5314,24 @@ class KrakenExchangeClient(ExchangeClientBase):
                 await self._process_instrument_pair(pair_dict)
         except Exception as e:
             logger.warning(f"Failed to process instrument data: {e}")
+
+    def _enqueue_instrument_envelope(self, message_dict: dict[str, Any]) -> None:
+        """Preserve snapshot/update boundaries and track explicit queue overflows."""
+        frame = parse_kraken_instrument_frame(
+            message_dict,
+            reconnect_epoch=self._instrument_reconnect_epoch,
+            overflow_count_before=self._instrument_envelope_overflows,
+        )
+        if frame is None:
+            return
+        try:
+            self._instrument_envelope_queue.put_nowait(frame)
+        except asyncio.QueueFull:
+            self._instrument_envelope_overflows += 1
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._instrument_envelope_queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                self._instrument_envelope_queue.put_nowait(frame)
 
     async def _process_instrument_pair(self, pair_dict: dict[str, Any]) -> None:
         """Validate and enqueue a single instrument pair.
@@ -5299,6 +5418,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 raised, re-raised after teardown.
         """
         self._reset_trade_candle_epoch_for_feed_break()
+        self._instrument_reconnect_epoch += 1
         client = SpotWSClient(
             key=self.api_key or "",
             secret=self.api_secret or "",
