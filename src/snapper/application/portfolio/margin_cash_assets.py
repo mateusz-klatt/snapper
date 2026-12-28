@@ -206,12 +206,7 @@ def _field(row: JsonValue, name: str, reason: str) -> JsonValue:
 
 def _amount(value: JsonValue, reason: str, pattern: re.Pattern[str] = _AMOUNT) -> str:
     """Accept only a plain decimal text. A JSON number has already lost its digits."""
-    if (
-        not isinstance(value, str)
-        or len(value) > _MAX_TEXT
-        or pattern.fullmatch(value) is None
-        or _decimals(value) > _MAX_DECIMALS
-    ):
+    if not isinstance(value, str) or len(value) > _MAX_TEXT or pattern.fullmatch(value) is None:
         raise _RefusedError(reason)
     return value
 

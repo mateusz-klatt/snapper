@@ -298,6 +298,7 @@ def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
         _Execution(fee_asset="XRP", fee_decimal="0.00000001"),
         _Execution("XRP-BTC", "buy", "5", "0.0000123456", "0.0000000001", "BTC"),
         _Execution("EUR-XRP", "sell", "5.0001", "4.88145", "0.0195", "EUR"),
+        _Execution(size_decimal="123456789012", counter_amount_decimal="123456789012.34565"),
     ],
     ids=[
         "purchase on a half",
@@ -310,6 +311,7 @@ def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
         "fee in the traded asset",
         "nothing to round in bitcoin",
         "nothing to round in traded euros",
+        "purchase with more digits than a float holds",
     ],
 )
 def test_settled_amounts_are_accepted(execution: _Execution) -> None:
