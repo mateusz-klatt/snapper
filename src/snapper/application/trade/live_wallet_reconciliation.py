@@ -220,11 +220,11 @@ class KrakenWalletAdmission:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
 
     async def _observe_with_room(self) -> dict[str, WalletSend] | None:
-        """Snapshot the account unless its reads would wait under the wallet fence.
+        """Snapshot the account unless an order needs the room in Kraken's call counter.
 
         Returns:
             The sends that are still in doubt, or None without a snapshot when
-            Kraken's call counter has no room for it now.
+            the counter has no room for this one and for the reading of an order.
         """
         async with self.repository.live_wallet_writer(self._wallet_id) as session:
             if not self.client.has_room_for_account_reading():

@@ -448,23 +448,40 @@ async def test_first_account_reading_also_finds_room_for_the_account(venue: _Ven
     assert venue.now - started == pytest.approx(7 * _ROUND_TRIP_S)
 
 
-async def test_room_for_an_account_reading_stays_until_it_is_used(rested: _Venue) -> None:
-    """Whoever sees room for an account reading can use it without a wait.
+async def test_regular_reading_leaves_the_last_room_to_a_second_order(venue: _Venue) -> None:
+    """A regular reading that comes between two orders never makes the second one wait.
 
-    Given: A counter with one point too many, and five background reads that wait for room.
-    When: The point has fallen, and the account is read.
-    Then: Only then there is room. The three requests follow each other at once, and after
-        them there is no room for more.
+    Given: A regular reading that has found room, and an order that reads the account before it.
+    When: The regular reading asks for its room again, and the second order comes.
+    Then: The regular reading has to wait, although its own three reads would fit. So the second
+        order reads the account at once, and the regular reading finds new room later.
+    """
+    await venue.finish(venue.client.wait_for_account_reading())
+    assert venue.client.has_room_for_account_reading()
+    await venue.finish(venue.read_for_order())
+    counter = venue.client._call_counter
+    assert not counter.seconds_until_room(ACCOUNT_READING, _LOWEST.order_ceiling)
+    assert not venue.client.has_room_for_account_reading()
+    started = venue.now
+    await venue.finish(venue.read_for_order())
+    assert venue.now - started == pytest.approx(3 * _ROUND_TRIP_S)
+    await venue.finish(venue.client.wait_for_account_reading())
+    assert venue.client.has_room_for_account_reading()
+
+
+async def test_room_for_an_order_stays_until_it_is_used(rested: _Venue) -> None:
+    """No background read takes the room that an order needs.
+
+    Given: A counter with one point too many for an order, and five background reads that wait.
+    When: The point has fallen, and an order reads the account.
+    Then: Its three requests follow each other at once.
     """
     rested.client._call_counter.add(round(_LOWEST.read_ceiling) + 1)
     background = [asyncio.create_task(rested.read_unpaced()) for _ in range(5)]
-    assert not rested.client.has_room_for_account_reading()
     await rested.pass_time(_POINT_S)
-    assert rested.client.has_room_for_account_reading()
     started = rested.now
     await rested.finish(rested.read_for_order())
     assert rested.now - started == pytest.approx(3 * _ROUND_TRIP_S)
-    assert not rested.client.has_room_for_account_reading()
     await rested.finish(asyncio.gather(*background))
 
 

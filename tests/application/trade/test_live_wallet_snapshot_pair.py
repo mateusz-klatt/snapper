@@ -21,6 +21,9 @@ from snapper.core.live_wallet_risk import WalletSnapshot
 from snapper.data.live_wallet_inventory import operator_releases
 from snapper.data.models import LiveWalletObservation
 from snapper.infrastructure.exchanges.implementations import kraken as kr
+from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
+from snapper.infrastructure.exchanges.kraken_call_counter import STARTER
+from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from tests.application.trade.test_live_wallet_admission import WalletCase
 from tests.application.trade.test_live_wallet_admission import _Clock
 from tests.application.trade.test_live_wallet_admission import wallet_case as _wallet_case
@@ -442,31 +445,42 @@ async def test_reading_before_an_order_skips_the_pause(
 async def test_regular_reading_goes_back_when_an_order_took_its_room(
     wallet_case: WalletCase, reads: list[tuple[str, bool]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The regular reading never waits for Kraken's counter while it holds the wallet.
+    """The regular reading leaves the room for one reading to the next order.
 
-    Given: Room in the counter, which is gone when the regular reading gets the wallet.
-    When: The regular reading runs.
-    Then: It gives the wallet back without a request, waits for new room, and reads the
-        account the second time.
+    Given: A counter at Kraken's lowest level with room for two readings of the account, and an
+        order that uses one of them while the regular reading waits for the wallet.
+    When: The regular reading gets the wallet.
+    Then: It gives the wallet back without a request, although its own reads would fit. It
+        waits until there is room for two again, and then reads the account.
     """
     await wallet_case.observation("0")
     reads.clear()
     stored = len(await _observations(wallet_case))
-    waits: list[int] = []
-    room = iter([False, True])
+    waits: list[float] = []
+    counter = KrakenCallCounter(STARTER, lambda: sum(waits))
+    wait_for_room = wallet_case.client.wait_for_account_reading
 
-    async def wait_for_room() -> None:
+    async def sleep(seconds: float) -> None:
         """Take the wallet in another process, which is possible only outside the lock."""
         async with wallet_case.rival.live_wallet_writer(
             wallet_case.credential.wallet_public_id
         ) as session:
             await session.commit()
-        waits.append(len(reads))
+        assert not reads
+        waits.append(seconds)
 
-    monkeypatch.setattr(wallet_case.client, "wait_for_account_reading", wait_for_room)
-    monkeypatch.setattr(wallet_case.client, "has_room_for_account_reading", lambda: next(room))
+    async def wait_behind_an_order() -> None:
+        """Let an order read the account between the first wait and the lock."""
+        await wait_for_room()
+        if len(waits) == 1:
+            counter.add(ACCOUNT_READING)
+
+    monkeypatch.setattr(kr, "_turn_sleep", sleep)
+    monkeypatch.setattr(wallet_case.client, "_call_counter", counter)
+    monkeypatch.setattr(wallet_case.client, "wait_for_account_reading", wait_behind_an_order)
     await wallet_case.gate().refresh()
-    assert waits == [0, 0]
+    three_points = pytest.approx(ACCOUNT_READING / STARTER.fall_per_second)
+    assert waits == [three_points, three_points]
     assert [operation for operation, _ in reads] == ["OpenOrders", "Balance", "OpenPositions"]
     assert len(await _observations(wallet_case)) == stored + 1
 
