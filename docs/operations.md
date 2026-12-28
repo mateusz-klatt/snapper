@@ -757,10 +757,10 @@ unavailable proof, or conflicting material — the executor parks the order, rec
   `orders.events.*.unknown`, each with a 5-minute dedup window);
 - failures that provably happened *before* any send (circuit breaker
   open, credentials, symbol/order-type validation) and venue replies that
-  prove refusal still reject immediately. On the Kraken Spot ccxt path "authoritative" means ccxt *classified* the
-  error into a typed `ExchangeError` subclass (`InvalidOrder`,
-  `InsufficientFunds`, `BadSymbol`, `PermissionDenied`, `BadRequest`,
-  …); those still reject at once. An error ccxt left unclassified is
+  prove refusal still reject immediately. The Kraken Spot ccxt path treats
+  a typed `ExchangeError` subclass as a definitive refusal, such as
+  `InvalidOrder`, `InsufficientFunds`, `BadSymbol`, `PermissionDenied`, or
+  `BadRequest`. An error ccxt left unclassified is
   matched on runtime TYPE, never on the venue's error text — Kraken
   documents no duplicate-`cl_ord_id` error and ccxt maps none, so the
   wire text for the motivating case is unknown and a string match would
