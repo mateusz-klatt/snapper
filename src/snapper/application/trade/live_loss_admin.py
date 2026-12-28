@@ -324,10 +324,10 @@ async def reclassify_futures_results(
             require_clock(work.clock, row.timestamp)
         wallet = LiveWalletStore(session, work.store.wallet_id)
         snapshot = await work.account_snapshot(wallet)
-        if snapshot.requested_at <= work.credential_since:
+        if snapshot.requested_at <= work.credential_since + CLOCK_SKEW:
             raise _unusable(
-                "The wallet snapshot does not postdate the current Kraken credential. "
-                "Restart the executor and wait for a new sample"
+                "The wallet snapshot does not postdate the current Kraken credential beyond "
+                "clock skew. Restart the executor and wait for a new sample"
             )
         for row in pending:
             await work.store.mark_funding_baseline(row, work.clock, actor=request.actor.name)
@@ -509,10 +509,10 @@ class _Work:
         newest = await store.newest_sample()
         if newest is None or newest.account_id is None:
             raise _unusable("The executor has not sampled this wallet's account yet")
-        if newest.requested_at <= credential_since:
+        if newest.requested_at <= credential_since + CLOCK_SKEW:
             raise _unusable(
-                "The newest sample does not postdate the current Kraken credential. "
-                "Restart the executor and wait for a new sample"
+                "The newest sample does not postdate the current Kraken credential beyond "
+                "clock skew. Restart the executor and wait for a new sample"
             )
         clock = StoreClock(datetime.now(UTC), SequenceTracker())
         account_id = newest.account_id

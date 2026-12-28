@@ -47,7 +47,7 @@ async def _prepare(url: str, monkeypatch: pytest.MonkeyPatch) -> str:
     repo = SQLAlchemyRepository(url)
     try:
         await repo.create_all()
-        cred = await _add_wallet(repo, "loss")
+        cred = await _add_wallet(repo, "loss", age=timedelta(minutes=1))
         await set_live_mode(repo, "halted")
         now = datetime.now(UTC)
         async with repo.session() as session:

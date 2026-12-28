@@ -49,6 +49,7 @@ from snapper.auth.dependencies import get_current_user
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import AssetMark
 from snapper.data import repository as repository_module
@@ -390,7 +391,9 @@ async def test_second_wallet_cannot_seal_against_an_open_account_budget(
     """
     case = wallet_case
     await case.observation("0")
-    duplicate = await _add_wallet(case.primary, "other wallet on the anchored account")
+    duplicate = await _add_wallet(
+        case.primary, "other wallet on the anchored account", age=timedelta(minutes=1)
+    )
     await case.set_value("live_trading_mode", "halted")
     async with case.primary.session() as session:
         await session.execute(
@@ -692,7 +695,7 @@ async def test_owner_reset_closes_orphaned_budget(wallet_case: WalletCase, moved
                 .values(known_to=datetime.now(UTC))
             )
         await session.commit()
-    replacement = await _add_wallet(case.primary, "replacement")
+    replacement = await _add_wallet(case.primary, "replacement", age=timedelta(minutes=1))
     await KrakenWalletAdmission(case.primary, case.client, replacement).refresh()
     entry = _entry(funding.ledger_id, amount="20", balance="40")
     seen = _seen("40", entry)
@@ -1868,7 +1871,7 @@ async def test_reclassification_refuses_pre_rotation_snapshot_after_fresh_sample
         await session.commit()
     rotated = await _rotate_credential(case)
     fresh = loss_sample(case.credential.wallet_public_id)
-    fresh.requested_at = rotated.timestamp + timedelta(seconds=1)
+    fresh.requested_at = rotated.timestamp + CLOCK_SKEW + timedelta(seconds=1)
     async with case.primary.session() as session:
         session.add(fresh)
         await session.commit()
@@ -1913,7 +1916,7 @@ async def test_reclassification_refuses_snapshot_at_exact_credential_timestamp(
             .values(timestamp=observed_at)
         )
         fresh = loss_sample(case.credential.wallet_public_id)
-        fresh.requested_at = observed_at + timedelta(seconds=1)
+        fresh.requested_at = observed_at + CLOCK_SKEW + timedelta(seconds=1)
         session.add(fresh)
         await session.commit()
     before = await _status(case)
@@ -1948,6 +1951,124 @@ async def test_admin_actions_refuse_sample_at_exact_credential_timestamp(
     assert refused.value.code == "live_loss_sample_unusable"
     assert "Restart the executor" in str(refused.value)
     assert await _snapshot_admin_state(case) == before
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+@pytest.mark.parametrize(
+    ("offset", "allowed"),
+    [
+        (timedelta(seconds=3), False),
+        (CLOCK_SKEW, False),
+        (CLOCK_SKEW + timedelta(seconds=1), True),
+    ],
+)
+async def test_admin_actions_enforce_clock_skew_after_rotation(
+    wallet_case: WalletCase, action: str, offset: timedelta, allowed: bool
+) -> None:
+    """Exclude the full five-second clock-skew window after a credential revision starts.
+
+    Given: A halted wallet whose current credential started ten seconds ago.
+    When: The newest sample is stamped 3s, 5s, or 6s after the credential timestamp and the owner
+        invokes seal, re-anchor, or confirm-funding.
+    Then: Samples at or inside the 5s skew window refuse with live_loss_sample_unusable while the
+        sample beyond 5s succeeds.
+    """
+    case = wallet_case
+    target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    credential_at = datetime.now(UTC) - timedelta(seconds=10)
+    sample_at = credential_at + offset
+    async with case.primary.session() as session:
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == case.credential.public_id)
+            .values(timestamp=credential_at)
+        )
+        newest_id = await session.scalar(
+            select(LiveLossSample.id).order_by(LiveLossSample.id.desc()).limit(1)
+        )
+        await session.execute(
+            update(LiveLossSample)
+            .where(LiveLossSample.id == newest_id)
+            .values(requested_at=sample_at, timestamp=sample_at)
+        )
+        if action == "confirm-funding":
+            await session.execute(
+                update(LiveLossFunding).values(detected_at=sample_at - timedelta(seconds=1))
+            )
+        await session.commit()
+    before = await _snapshot_admin_state(case)
+    if allowed:
+        result = await commit_live_halt_write(
+            case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+        )
+        assert result.anchor is not None
+        assert await _snapshot_admin_state(case) != before
+    else:
+        with pytest.raises(LiveHaltRequestError) as refused:
+            await commit_live_halt_write(
+                case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+            )
+        assert refused.value.code == "live_loss_sample_unusable"
+        assert "clock skew" in str(refused.value)
+        assert "Restart the executor" in str(refused.value)
+        assert await _snapshot_admin_state(case) == before
+
+
+@pytest.mark.parametrize(
+    ("offset", "allowed"),
+    [
+        (timedelta(seconds=3), False),
+        (CLOCK_SKEW, False),
+        (CLOCK_SKEW + timedelta(seconds=1), True),
+    ],
+)
+async def test_reclassification_enforces_snapshot_clock_skew_window(
+    wallet_case: WalletCase, offset: timedelta, allowed: bool
+) -> None:
+    """Exclude the full five-second clock-skew window for reclassification wallet snapshots.
+
+    Given: A pending derivatives result and a fresh sample strictly beyond the credential skew
+        window, paired with a wallet snapshot stamped 3s, 5s, or 6s after the credential timestamp.
+    When: An administrator attempts to reclassify the pending result.
+    Then: Snapshots at or inside the 5s window refuse with live_loss_sample_unusable while the
+        snapshot beyond 5s releases the result.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+        observed_at = await session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .order_by(LiveWalletObservation.id.desc())
+            .limit(1)
+        )
+        assert isinstance(observed_at, datetime)
+        credential_at = observed_at - offset
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == case.credential.public_id)
+            .values(timestamp=credential_at)
+        )
+        fresh = loss_sample(case.credential.wallet_public_id)
+        fresh.requested_at = credential_at + CLOCK_SKEW + timedelta(seconds=1)
+        session.add(fresh)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    if allowed:
+        after = await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+        assert not after.pending_funding
+    else:
+        with pytest.raises(LiveHaltRequestError) as refused:
+            await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+        assert refused.value.code == "live_loss_sample_unusable"
+        assert "clock skew" in str(refused.value)
+        assert "Restart the executor" in str(refused.value)
+        assert [row.ledger_id for row in (await _status(case)).pending_funding] == [
+            result.ledger_id
+        ]
 
 
 async def _prepare_admin_action(
