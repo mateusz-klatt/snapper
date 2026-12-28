@@ -399,6 +399,15 @@ private `AlertEventData` payload. The client fetches authorized details in the
 foreground; see [Android push](android-push.md). Existing WebSocket payloads and APNs
 content remain unchanged.
 
+The full-fill rule checks wallet, operator, author, instrument, side and
+available venue identity before requiring a single matching command. It uses
+`order_fill_full.command.<command_public_id>` for deduplication. During an
+upgrade, stop the old publishers and notification consumers together and
+check for historical full-fill alerts before starting the new versions.
+The command key cannot identify an older alert keyed only by client order ID.
+If such rows exist, assess replay separately. Suppressing all uses of a client
+order ID could hide a different order.
+
 | Topic | Description |
 | ----- | ----------- |
 | `alerts.<user_public_id>.order_fill_full` | The cumulative fill covers the quantity on a matching create or submit command. A terminal partial fill retains its author on the execution event and produces no full-fill alert. The sidecar records the alert and its deliveries once per recipient and command ID, even on a terminal replay. |

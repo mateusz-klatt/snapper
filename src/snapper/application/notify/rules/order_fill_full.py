@@ -12,6 +12,7 @@ from snapper.application.notify.rules.dedup import check_dedup_window
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import covers_fill_quantity
 from snapper.core.types import FillStatusEnum
+from snapper.data.repository import FillAlertScope
 from snapper.data.repository import Repository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import InstrumentSymbolRefRow
@@ -70,7 +71,9 @@ async def _quoted_price(data: ExecutionData, repo: Repository, now: datetime) ->
     return f"{price} {quote}" if quote else price
 
 
-async def _filled_command_id(data: ExecutionData, repo: Repository) -> str | None:
+async def _filled_command_id(
+    data: ExecutionData, repo: Repository, user_public_id: str
+) -> str | None:
     """Verify completion against the original request, independently of terminal status.
 
     A venue can close a partly filled order. The execution may also arrive before
@@ -81,12 +84,22 @@ async def _filled_command_id(data: ExecutionData, repo: Repository) -> str | Non
     Args:
         data: Terminal execution carrying the original author.
         repo: Repository of durable commands.
+        user_public_id: Verified nonempty author of this execution.
 
     Returns:
         The matching command ID when the cumulative fill covers its quantity.
     """
     command = await repo.get_active_create_command_by_client_order_id(
-        data.client_order_id, data.exchange
+        data.client_order_id,
+        data.exchange,
+        fill_alert_scope=FillAlertScope(
+            wallet_public_id=data.wallet_public_id,
+            operator_public_id=data.operator_public_id,
+            user_public_id=user_public_id,
+            instrument=data.instrument,
+            side=data.side,
+            exchange_order_id=data.exchange_order_id,
+        ),
     )
     if command is None:
         return None
@@ -175,7 +188,7 @@ class OrderFillFullRule(AlertRule):
                 coid=data.client_order_id,
             )
             return []
-        command_id = await _filled_command_id(data, repo)
+        command_id = await _filled_command_id(data, repo, user_public_id)
         if not command_id:
             return []
         dedup_key = f"{FULL_FILL_COMMAND_PREFIX}{command_id}"

@@ -3,6 +3,7 @@
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
@@ -116,7 +117,7 @@ class TestOrderFillFullRule:
 
         assert rows == []
         repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
-            "coid-abc", "kraken"
+            "coid-abc", "kraken", fill_alert_scope=ANY
         )
         repo.get_instrument_public_id_by_symbol.assert_not_called()
 

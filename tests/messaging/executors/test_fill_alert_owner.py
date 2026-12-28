@@ -1,6 +1,7 @@
 """Verify final-fill alert ownership across the executor's serialized event boundary."""
 
 from dataclasses import replace
+from unittest.mock import ANY
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 
@@ -141,7 +142,7 @@ async def test_partial_then_final_alerts_the_original_author_once() -> None:
         recipients.append([row["user_public_id"] for row in alerts])
     assert recipients == [[], [_AUTHOR]]
     repo.get_active_create_command_by_client_order_id.assert_awaited_once_with(
-        order.client_order_id, "kraken"
+        order.client_order_id, "kraken", fill_alert_scope=ANY
     )
 
 

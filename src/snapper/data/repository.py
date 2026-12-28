@@ -669,6 +669,7 @@ __all__ = [
     "Repository",
     "SQLAlchemyRepository",
     "DatabaseRepository",
+    "FillAlertScope",
     "OrderIdentityScope",
     "InstrumentSpecInput",
     "ScopeGrantConflictError",
@@ -2013,6 +2014,18 @@ type _SymbolValidityInterval = tuple[str, datetime, datetime]
 
 
 @dataclass(frozen=True, slots=True)
+class FillAlertScope:
+    """Identity carried by a terminal execution, independent of order status."""
+
+    wallet_public_id: str
+    operator_public_id: str | None
+    user_public_id: str
+    instrument: str
+    side: str
+    exchange_order_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class OrderIdentityScope:
     """Scoped identity for matching an existing active Order row or its fills."""
 
@@ -2206,6 +2219,36 @@ def _cancel_order_scope(
         _scope_identity(Order.wallet_public_id.expression, dialect)
         == _scope_value(scope["wallet_public_id"]),
         instrument,
+    )
+
+
+def _fill_alert_scope(
+    scope: FillAlertScope | None, dialect: str
+) -> tuple[ColumnElement[bool], ...]:
+    """Narrow a client ID to the execution scope before checking uniqueness.
+
+    An order can fill before its venue ID reaches the command. Do not remove
+    such a candidate from the ambiguity check. If the event has no venue ID,
+    all commands in the same scope remain candidates.
+    """
+    if scope is None:
+        return ()
+    terms = (
+        _scope_identity(TradeCommand.wallet_public_id.expression, dialect)
+        == _scope_value(scope.wallet_public_id),
+        TradeCommand.operator_public_id == scope.operator_public_id,
+        TradeCommand.user_public_id == scope.user_public_id,
+        TradeCommand.instrument == scope.instrument,
+        TradeCommand.side == scope.side,
+    )
+    if scope.exchange_order_id is None:
+        return terms
+    return (
+        *terms,
+        or_(
+            TradeCommand.exchange_order_id.is_(None),
+            TradeCommand.exchange_order_id == scope.exchange_order_id,
+        ),
     )
 
 
@@ -9732,10 +9775,13 @@ class Repository(ABC):
         exchange: str,
         *,
         scope: TradeCommandRow | None = None,
+        fill_alert_scope: FillAlertScope | None = None,
     ) -> TradeCommandRow | None:
         """Resolve durable CREATE lineage or fail closed for unsupported storage.
 
         Args:
+            fill_alert_scope: Optional recipient and order identity for full-fill alerts.
+                An ambiguous alert lookup returns no command.
             scope: Optional command whose wallet, mode and market must match.
             client_order_id: Actual execution client identifier.
             exchange: Actual executor venue.
@@ -31312,6 +31358,7 @@ class SQLAlchemyRepository(Repository):
         exchange: str,
         *,
         scope: TradeCommandRow | None = None,
+        fill_alert_scope: FillAlertScope | None = None,
     ) -> TradeCommandRow | None:
         """Strict create/submit command lookup for executor adoption sweeps.
 
@@ -31325,6 +31372,8 @@ class SQLAlchemyRepository(Repository):
         guessing.
 
         Args:
+            fill_alert_scope: Optional recipient and order identity for full-fill alerts.
+                An ambiguous alert lookup returns no command.
             scope: Optional command whose wallet, mode and market must match.
             client_order_id: The venue client id observed on the order.
             exchange: The executor's exchange name.
@@ -31339,6 +31388,7 @@ class SQLAlchemyRepository(Repository):
         async with self.session() as s:
             result = await s.execute(
                 select(TradeCommand).where(
+                    *_fill_alert_scope(fill_alert_scope, self.dialect_name),
                     *_create_scope(scope, self.dialect_name),
                     TradeCommand.client_order_id == client_order_id,
                     TradeCommand.exchange == exchange,
@@ -31347,7 +31397,7 @@ class SQLAlchemyRepository(Repository):
                 )
             )
             rows = result.scalars().all()
-            if not rows:
+            if not rows or (fill_alert_scope is not None and len(rows) > 1):
                 return None
             if len(rows) > 1:
                 raise RuntimeError(
