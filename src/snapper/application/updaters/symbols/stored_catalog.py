@@ -119,13 +119,14 @@ class _StoredCatalog:
     Attributes:
         rows: Open rows by model and natural key.
         aliases: Open aliases by channel and venue string.
-        rollover_rates: Open spot margin rollover rates by instrument.
+        rollover_rates: Open spot margin rollover rates by instrument, or None if this
+            run has added some.
         revisions: What the venue has said about each instrument, in its order.
     """
 
     rows: dict[tuple[type[object], tuple[str, ...]], TemporalMixin] = field(default_factory=dict)
     aliases: dict[tuple[str, str], SymbolAlias] = field(default_factory=dict)
-    rollover_rates: dict[str, list[FundingRate]] = field(default_factory=dict)
+    rollover_rates: dict[str, list[FundingRate] | None] = field(default_factory=dict)
     revisions: dict[str, list[SpecRevision]] = field(default_factory=dict)
 
 
@@ -173,8 +174,10 @@ def load_stored_catalog(session: SyncSession, exchange: ExchangeEnum, now: datet
         FundingRate.exchange == exchange,
         FundingRate.rate_type == "spot_margin_rollover",
     )
+    by_instrument: dict[str, list[FundingRate]] = {}
     for rate in session.execute(rates).scalars().all():
-        catalog.rollover_rates.setdefault(rate.instrument_public_id, []).append(rate)
+        by_instrument.setdefault(rate.instrument_public_id, []).append(rate)
+    catalog.rollover_rates.update(by_instrument)
     session.info[_SESSION_KEY] = catalog
 
 
@@ -424,10 +427,23 @@ def stored_rollover_rates(session: Any, instrument_public_id: str) -> list[Fundi
         instrument_public_id: Instrument to look up.
 
     Returns:
-        The stored rates that this run has not closed, or None when nothing was read.
+        The stored rates that this run has not closed. None when nothing was read or this
+        run has added some, so the caller has to look them up.
     """
     catalog = _catalog_of(session)
-    if catalog is None:
+    rates = catalog.rollover_rates.get(instrument_public_id, []) if catalog is not None else None
+    if rates is None:
         return None
-    rates = catalog.rollover_rates.get(instrument_public_id, [])
     return [rate for rate in rates if is_open_ended_version(rate.known_to)]
+
+
+def forget_rollover_rates(session: Any, instrument_public_id: str) -> None:
+    """Let the rates of an instrument be looked up, because this run is adding some.
+
+    Args:
+        session: The updater transaction's session.
+        instrument_public_id: Instrument that gets new rates.
+    """
+    catalog = _catalog_of(session)
+    if catalog is not None:
+        catalog.rollover_rates[instrument_public_id] = None

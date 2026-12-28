@@ -331,7 +331,8 @@ async def test_updates_end_as_if_every_row_had_been_looked_up(
     ]
     history += [(changed, 15), (changed, 17), (first, 18), (first, 19), (twice, 33), (twice, 34)]
     before, after = _first_product(first), _first_product(changed)
-    history += [(_in_turn(first, after), 48), (_in_turn(after, before), 49), (first, 50)]
+    history += [(_in_turn(first, after), 48), (_in_turn(first, after), 49)]
+    history += [(_in_turn(after, before), 50), (first, 51)]
     for catalog, hours in history:
         observed_at = _START + timedelta(hours=hours)
         await _run(quick, catalog, observed_at)

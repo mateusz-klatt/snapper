@@ -37,6 +37,7 @@ from snapper.application.updaters.symbols.base import SymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_alias_transfer import AliasClaims
 from snapper.application.updaters.symbols.kraken_alias_transfer import KrakenAliasWrite
 from snapper.application.updaters.symbols.kraken_alias_transfer import retire_transferred_alias
+from snapper.application.updaters.symbols.stored_catalog import forget_rollover_rates
 from snapper.application.updaters.symbols.stored_catalog import load_stored_catalog
 from snapper.application.updaters.symbols.stored_catalog import stored_rollover_rates
 from snapper.application.updaters.symbols.stored_catalog import upsert_unless_stored
@@ -1844,6 +1845,7 @@ class KrakenSymbolUpdaterService(SymbolUpdaterService[KrakenExchangeClient]):
         ):
             if direction in seeded:
                 continue
+            forget_rollover_rates(session, instrument_public_id)
             obj = FundingRate(
                 instrument_public_id=instrument_public_id,
                 exchange=ExchangeEnum.KRAKEN,
