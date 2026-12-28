@@ -516,6 +516,20 @@ async def test_an_attempt_ends_after_its_time_limit(hangs: bool) -> None:
     assert (result.capture, result.reason) == (None, "time_limit_reached")
 
 
+async def test_a_balance_reply_without_rows_proves_nothing() -> None:
+    """Take no row as no answer, not as a clean account.
+
+    Given: An empty balance reply, no open order and no margin position.
+    When: One attempt runs.
+    Then: Neither orders nor credit count as absent.
+    """
+    account = _Account()
+    account.replies["BalanceEx"] = {}
+    capture = await _captured(account)
+    assert (capture.order_ids, capture.position_ids) == ((), ())
+    assert (capture.open_orders_absent, capture.credit_absent) == (False, False)
+
+
 async def test_an_order_reply_without_a_list_is_no_proof() -> None:
     """Never read a missing list as an empty one.
 

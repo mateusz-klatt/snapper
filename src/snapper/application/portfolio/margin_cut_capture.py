@@ -155,7 +155,7 @@ class MarginCutCapture:
 
     ``started_at`` was taken before the balances were asked for, ``completed_at``
     after the last answer about the account. The three findings are true only if every
-    row says so in a form that is understood.
+    row says so in a form that is understood. A reply without any row proves nothing.
     """
 
     wallet_public_id: str
@@ -200,9 +200,11 @@ class MarginCutCapture:
         Returns:
             True if Kraken listed no order and held no balance back for one.
         """
-        return not self.order_ids and all(
-            isinstance(row, dict) and _zero(row.get("hold_trade"))
-            for row in self.balances().values()
+        rows = self.balances()
+        return (
+            bool(rows)
+            and not self.order_ids
+            and all(isinstance(row, dict) and _zero(row.get("hold_trade")) for row in rows.values())
         )
 
     @property
@@ -216,11 +218,12 @@ class MarginCutCapture:
         Returns:
             True if no balance was negative and no credit was granted or used.
         """
-        return all(
+        rows = self.balances()
+        return bool(rows) and all(
             isinstance(row, dict)
             and _plain(row.get("balance"))
             and all(_zero(row[field]) for field in ("credit", "credit_used") if field in row)
-            for row in self.balances().values()
+            for row in rows.values()
         )
 
 
