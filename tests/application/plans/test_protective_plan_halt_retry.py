@@ -557,7 +557,7 @@ async def _settle_sibling(fired: _FiredExit) -> None:
     assert fired.sibling_client_id is not None
     _ExitClock.elapsed = timedelta(seconds=120)
     await fired.wallet.refresh()
-    _ExitClock.elapsed += timedelta(seconds=1)
+    _ExitClock.elapsed += timedelta(seconds=11)
     await fired.wallet.refresh()
     async with fired.repo.session() as session:
         store = LiveWalletStore(session, HALT_WALLET)

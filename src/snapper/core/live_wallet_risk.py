@@ -10,8 +10,10 @@ that is not closed. A reservation moves forward only:
 3. Settled. One complete account snapshot was requested at least the settlement
     delay after that report was received. Only the executed quantity counts.
 4. Closed. A second, consecutive snapshot agrees with the previous one, so the
-    positions alone carry the fill. One pair of snapshots closes at most one
-    filled reservation, and no snapshot of that pair serves another close.
+    positions alone carry the fill. At least ten seconds lie between the last
+    answer of the first and the first request of the second. One pair of
+    snapshots closes at most one filled reservation, and no snapshot of that
+    pair serves another close.
 
 The executed quantity is counted in addition to the positions, so a fill can
 count twice for a while. It can only refuse an order, never admit one.
@@ -54,6 +56,14 @@ LIVE_WALLET_EXPOSURE_CAP_EXCEEDED = "live_wallet_exposure_cap_exceeded"
 LIVE_WALLET_EXPOSURE_UNVERIFIABLE = "live_wallet_exposure_unverifiable"
 LIVE_WALLET_EXIT_NOT_COVERED = "live_wallet_exit_not_covered"
 LIVE_SPOT_FINANCING_CONFLICT = "live_spot_financing_conflict"
+
+SNAPSHOT_PAIR_GAP = timedelta(seconds=10)
+"""Shortest time from the last answer of a snapshot to the request of the one that confirms it.
+
+The snapshot before an order is read within about a second, so it can follow
+another one almost at once. Kraken could then give the same outdated answer
+twice, and the pair would prove no more than one snapshot.
+"""
 
 SETTLEMENT_CURRENCY = "EUR"
 """The currency exposure is measured in. Holding it is not exposure."""
@@ -634,6 +644,89 @@ class WalletSnapshot:
     account_id: str
     evidence: WalletEvidence
     spent: bool = False
+    answered_at: datetime | None = None
+    """When the last answer arrived. Snapshots of earlier versions don't know it."""
+
+    @property
+    def stored_as_spent(self) -> bool:
+        """Tell whether earlier versions of Snapper have to leave this snapshot out of a pair.
+
+        They would accept any two agreeing snapshots in a row, however little
+        time lies between them. So they may only pair the ones they took.
+
+        Returns:
+            Whether the snapshot is spent, or was taken by a version that stores
+            the time of the last answer.
+        """
+        return self.spent or self.answered_at is not None
+
+    def document(self) -> JsonObject:
+        """Serialize the evidence, the time of the last answer and whether it is spent.
+
+        Returns:
+            The evidence document. Earlier versions ignore everything but the evidence.
+        """
+        document = self.evidence.document()
+        if self.answered_at is not None:
+            document["answered_at"] = self.answered_at.isoformat()
+            document["closed_fill"] = self.spent
+        return document
+
+    @classmethod
+    def from_document(
+        cls, requested_at: datetime, account_id: str, document: JsonObject, *, spent: bool = False
+    ) -> WalletSnapshot:
+        """Decode a persisted snapshot and refuse any malformed part.
+
+        Args:
+            requested_at: When its first venue read began.
+            account_id: Kraken account it was read from.
+            document: Value written by :meth:`document`.
+            spent: The mark stored beside the document, see :attr:`stored_as_spent`.
+                If the document has the time of the last answer, it also says
+                whether the snapshot is really spent.
+
+        Returns:
+            The validated snapshot.
+
+        Raises:
+            KeyError: If only one of the two parts that earlier versions don't
+                store is there, or any other part is missing.
+            ValueError: If the time of the last answer has no time zone or lies
+                before the first request, if the two marks contradict each
+                other, or if any other part is malformed.
+        """
+        evidence = WalletEvidence.from_document(document)
+        if not document.keys() & {"answered_at", "closed_fill"}:
+            return cls(requested_at, account_id, evidence, spent)
+        answered_at = datetime.fromisoformat(str(document["answered_at"]))
+        if answered_at.utcoffset() is None or answered_at < requested_at:
+            raise ValueError("Wallet snapshot has an impossible time of its last answer")
+        closed_fill = document["closed_fill"]
+        if not isinstance(closed_fill, bool) or not spent:
+            raise ValueError("Wallet snapshot has contradictory marks")
+        return cls(requested_at, account_id, evidence, closed_fill, answered_at)
+
+    def can_confirm(self, previous: WalletSnapshot | None) -> bool:
+        """Tell whether enough time has provably passed since the previous snapshot.
+
+        Earlier versions of Snapper did not store when the last answer arrived.
+        Two of their snapshots keep what they have confirmed. Nobody knows how
+        much time lies between one of them and a later one of this version.
+
+        Args:
+            previous: The snapshot taken immediately before, or None when that
+                read failed, never happened or already closed another filled
+                reservation.
+
+        Returns:
+            Whether equal evidence in both proves more than one of them.
+        """
+        if previous is None:
+            return False
+        if previous.answered_at is None:
+            return self.answered_at is None
+        return self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
 
 
 @dataclass(frozen=True)
@@ -707,8 +800,8 @@ class WalletReservation:
 
         Args:
             previous: The read immediately before the current one, or None when
-                that read failed, was partial, never happened or already closed
-                another filled reservation.
+                that read failed, was partial, never happened, already closed
+                another filled reservation or ended too short a time ago.
             current: A complete snapshot.
             delay: Settlement delay after the terminal report was received.
 

@@ -262,8 +262,8 @@ class LiveWalletStore(WalletInventory):
                 wallet_id=self.wallet_id,
                 observed_at=requested_at,
                 account_id=None if snapshot is None else snapshot.account_id,
-                evidence=None if snapshot is None else snapshot.evidence.document(),
-                spent=snapshot is not None and snapshot.spent,
+                evidence=None if snapshot is None else snapshot.document(),
+                spent=snapshot is not None and snapshot.stored_as_spent,
             )
         )
 

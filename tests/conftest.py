@@ -51,6 +51,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator
 from collections.abc import Callable
 from collections.abc import Generator
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import getcontext
@@ -114,6 +115,7 @@ from snapper.data.repository import _repository_cache
 from snapper.data.repository import dispose_repositories
 from snapper.data.seed.loader import _build_credential_envelope
 from snapper.data.seed.loader import load_seed_profile
+from snapper.infrastructure.exchanges import kraken_call_counter
 from snapper.infrastructure.security.encryption import SettingsEncryptionService
 from snapper.infrastructure.security.encryption import get_encryption_service
 from snapper.infrastructure.symbols.mapper import CapabilityInfo
@@ -301,6 +303,16 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         ):
             assert fn.__kwdefaults__ is not None
             monkeypatch.setitem(fn.__kwdefaults__, "timeout", HALT_READ_TEST_BOUND_SECONDS)
+
+
+@pytest.fixture(autouse=True)
+def empty_kraken_call_counter(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let Kraken's estimated call counter fall at once, so that no test waits for room in it.
+
+    A test of the counter gives its client the real limits.
+    """
+    unlimited = replace(kraken_call_counter.STARTER, fall_per_second=1e9)
+    monkeypatch.setattr(kraken_call_counter, "STARTER", unlimited)
 
 
 @pytest.fixture(autouse=True)

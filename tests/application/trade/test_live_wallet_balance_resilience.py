@@ -365,14 +365,14 @@ async def test_malformed_or_unidentifiable_balance_keeps_filled_reservation_open
     wallet_case.venue.balances = corrupt_balances
     await wallet_case.gate().refresh()
     await wallet_case.refresh_after(61)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(order.client_order_id) == {"started", "terminal"}
 
     wallet_case.venue.balances = {"ZEUR": "480", "XXBT": "0.6"}
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "settled" in await wallet_case.facts(order.client_order_id)
     assert "closed" not in await wallet_case.facts(order.client_order_id)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(order.client_order_id)
 
 
@@ -403,7 +403,7 @@ async def test_unrelated_unresolved_asset_allows_btc_exit_and_settlement_but_blo
     await wallet_case.gate().refresh()
     await wallet_case.refresh_after(61)
     assert "settled" in await wallet_case.facts(order.client_order_id)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(order.client_order_id)
 
     async with wallet_case.primary.session() as session:
@@ -590,7 +590,7 @@ async def test_supervised_cash_round_trip_with_earn_zero_hold_and_marked_dust(
     wallet_case.venue.balances["XXBT"] = "0.2"
     await wallet_case.gate().refresh()
     await wallet_case.refresh_after(61)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(buy.client_order_id)
 
     sell = wallet_case.request(0.2, OrderSideEnum.SELL)
@@ -599,5 +599,5 @@ async def test_supervised_cash_round_trip_with_earn_zero_hold_and_marked_dust(
     wallet_case.venue.balances.pop("XXBT")
     await wallet_case.gate().refresh()
     await wallet_case.refresh_after(61)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(sell.client_order_id)

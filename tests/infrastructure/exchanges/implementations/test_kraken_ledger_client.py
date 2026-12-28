@@ -143,12 +143,13 @@ def _info(**overrides: object) -> dict[str, object]:
 def test_ledger_client_mirrors_constructor_nonce_and_proxy_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The lazy client differs only by timeout and has identical egress metadata.
+    """The lazy client differs only by timeout and pauses and has identical egress metadata.
 
-    Given a CCXT constructor double and a connected main-client nonce,
+    Given a CCXT constructor double that keeps pauses and a connected main-client nonce,
     When the ledger client is built twice,
-    Then one cached client receives all main options, a 10-second timeout, the
-        shared nonce, and the same proxy-target configuration without load_markets.
+    Then one cached client receives all main options, a 10-second timeout, no pauses
+        of its own, the shared nonce, and the same proxy-target configuration
+        without load_markets.
     """
     constructed: list[_Ccxt] = []
 
@@ -162,7 +163,7 @@ def test_ledger_client_mirrors_constructor_nonce_and_proxy_configuration(
     client = KrakenExchangeClient(
         api_key="key",
         api_secret="secret",
-        enable_rate_limit=False,
+        enable_rate_limit=True,
     )
     try:
         main = client._ccxt_client
@@ -174,7 +175,9 @@ def test_ledger_client_mirrors_constructor_nonce_and_proxy_configuration(
         assert ledger.constructor_kwargs == {
             **main.constructor_kwargs,
             "timeout": kr._LEDGER_READ_TIMEOUT_MS,
+            "enableRateLimit": False,
         }
+        assert main.constructor_kwargs["enableRateLimit"] is True
         assert ledger.constructor_kwargs["timeout"] == 10000
         assert ledger.nonce is main.nonce
         with patch.object(kr.time, "time", return_value=1700000000.25):
@@ -388,7 +391,8 @@ async def test_ledger_read_skips_an_unlocked_lock_with_a_waiter() -> None:
 
     await client._private_rest_lock.acquire()
     released = False
-    waiter = asyncio.create_task(client._run_private_rest(waiting_trade, operation="waiting_trade"))
+    turn = client._private_turn("waiting_trade")
+    waiter = asyncio.create_task(client._run_private_rest(waiting_trade, turn=turn))
     try:
         await asyncio.sleep(0)
         assert client._private_rest_waiters == 1

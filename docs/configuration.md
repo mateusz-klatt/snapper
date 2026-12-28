@@ -598,6 +598,7 @@ through the Settings API/UI:
 | `executor_egress_via_vpn_pool` | `false` | The JSON boolean `true` prefers the VPN for executor traffic. If no VPN route can be reserved, the executor uses the private whitelisted route. A proven VPN connection-setup failure permits one private HTTP attempt. Restart executors after changing this setting. |
 | `kraken_equities_realtime_ws_enabled` | `false` | Use Kraken Equities authenticated realtime market-data WS when token mint succeeds; fallback remains the public delayed feed |
 | `kraken_equities_realtime_wallet_public_id` | `""` | Optional wallet pin whose `exchange='kraken'` Spot API key/secret mints Kraken Equities realtime WS tokens: a wallet public id used verbatim, or `label:<wallet-label>` resolved at runtime to the single matching live wallet (fails closed to the delayed feed on zero/multiple matches); empty auto-selects an active Kraken Spot `api_key_secret` wallet |
+| `kraken_spot_api_levels` | `{}` | JSON object with the confirmed Kraken API level of a Spot account by wallet public ID: `intermediate` or `pro`. A wallet without an entry counts as `starter`, the lowest level. See [Kraken's limit on private requests](operations.md#krakens-limit-on-private-requests). Restart executors after changing this setting. |
 | `egress_pool` | unset | JSON tunnel-pool definition, validated as `EgressPoolConfig` at startup. The `private_fallback_route_id` is reserved for private traffic. An absent, invalid, or disabled pool supplies no public VPN routes. See [snapper-egress.md](snapper-egress.md) |
 | `paper_instruments` | `{"kraken": ["BTC-USD", "EUR-USD"], "kraken_futures": [], "walutomat": ["EUR-PLN", "USD-PLN"]}` | Source exchanges and symbols replayed by paper feeds |
 | `backfill_days` | `30` | Default historical backfill window |
@@ -748,13 +749,27 @@ A reservation moves in these steps:
     when they show the same quantity of what the order trades: the asset
     balance for a cash order, or the long and short sizes of the pair for a
     margin order. Deposits of other assets, fees and later closes do not
-    prevent agreement. A failed or partial read starts the count again.
+    prevent agreement. A failed or partial read starts the count again. At
+    least ten seconds lie between the last answer of the first snapshot and the
+    request of the second. Two quick snapshots could show the same outdated
+    answer.
 4. One pair of snapshots closes at most one filled order, the one Kraken
     reported first, and neither snapshot serves another pair. Several filled
     orders therefore close one after the other.
 
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
 pair still have to be complete and agree.
+
+The evidence in `live_wallet_observations` says when the last answer of a snapshot
+arrived (`answered_at`) and whether the snapshot has closed a filled order
+(`closed_fill`). So the ten seconds also hold when the version of Snapper changes:
+
+- **After an update** from a version without this rule, the first snapshot confirms
+    nothing. The second one can.
+- **After a rollback,** the older version doesn't use the snapshots of the newer one,
+    because they are all stored as `spent`. A filled order closes with two snapshots of
+    the older version. Until then, an operator release that only newer snapshots have
+    confirmed counts as open again.
 
 The retention scheduler deletes wallet observations older than 30 days in
 batches. It keeps each wallet's two newest attempts, its newest identified
@@ -825,7 +840,8 @@ deadline does not limit how long an accepted order rests. A definitive
 rejection and a failure before the send close the reservation at once.
 
 Right after a placement, Snapper waits at most 5 seconds for the wallet lock to
-store the Kraken order ID. An account reading often holds the lock for longer.
+store the Kraken order ID. An account reading normally holds the lock for about a
+second, but it can take longer when Kraken is slow or limits requests.
 Then the log says `Kraken ID of order ... is not stored yet`, and the next
 account reading stores the ID first. It waits up to 60 seconds for the lock.
 Only if that fails too, the alert `Kraken order ID could not be stored` goes
@@ -925,8 +941,10 @@ administrator can release them one by one with
 The other refusals are `live_wallet_exposure_cap_exceeded` and
 `live_wallet_exposure_unverifiable`, which means that account evidence is
 missing, failed, or older than 90 seconds. The executor refreshes it at
-startup, during reconciliation, and before each submit. Its requests wait for
-earlier ones and may take up to 25 seconds in all. An order whose dispatch TTL
+startup, during reconciliation, and before each submit. Before a submit, the
+three requests normally take about a second in all. They wait when
+[Kraken's limit on private requests](operations.md#krakens-limit-on-private-requests)
+leaves no room, for at most 25 seconds. An order whose dispatch TTL
 ended meanwhile is not sent. An order that can only reduce the position and is
 refused with `live_wallet_exposure_unverifiable` tries again until its dispatch
 TTL ends; an entry does not.
@@ -941,8 +959,8 @@ The first real release attempt that sees the report saves it even when release
 is refused. An unusable report keeps the full reservation in place, and a later
 usable report starts its own settlement delay. A dry run leaves the ledger
 untouched. After an operator close, the full exit claim remains until the
-last two complete snapshots were requested after the close and agree on the
-order's position.
+last two complete snapshots were requested after the close, at least ten seconds
+apart, and agree on the order's position.
 
 The remaining risk is a stale answer from Kraken. If it served the same
 outdated position in two snapshots, both requested after the settlement delay,

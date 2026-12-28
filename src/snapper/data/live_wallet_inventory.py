@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
-from snapper.core.live_wallet_risk import WalletEvidence
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
@@ -238,8 +237,8 @@ class WalletInventory:
         )
         if row is None or row.account_id is None or row.evidence is None:
             return None
-        return WalletSnapshot(
-            row.observed_at, row.account_id, WalletEvidence.from_document(row.evidence), row.spent
+        return WalletSnapshot.from_document(
+            row.observed_at, row.account_id, row.evidence, spent=row.spent
         )
 
     async def fresh_snapshot(self) -> WalletSnapshot:
@@ -396,10 +395,12 @@ async def _confirmed_releases(
 
 def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
     """Decode a complete snapshot that has not already closed a filled order."""
-    if row.spent or not (row.account_id and row.account_id.strip()) or row.evidence is None:
+    if not (row.account_id and row.account_id.strip()) or row.evidence is None:
         return None
     try:
-        evidence = WalletEvidence.from_document(row.evidence)
+        snapshot = WalletSnapshot.from_document(
+            row.observed_at, row.account_id, row.evidence, spent=row.spent
+        )
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
             "Ignoring undecodable wallet observation {} for {}: {}",
@@ -408,7 +409,7 @@ def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
             type(exc).__name__,
         )
         return None
-    return WalletSnapshot(row.observed_at, row.account_id, evidence)
+    return None if snapshot.spent else snapshot
 
 
 def _release_confirmed(
@@ -422,5 +423,6 @@ def _release_confirmed(
         previous.account_id == current.account_id
         and (reservation.send is None or current.account_id == reservation.send.account_id)
         and min(previous.requested_at, current.requested_at) > closed_at
+        and current.can_confirm(previous)
         and previous.evidence.agrees(current.evidence, reservation.terms)
     )

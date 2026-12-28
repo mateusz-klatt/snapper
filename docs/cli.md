@@ -1352,7 +1352,8 @@ executed quantity, or acknowledged an order that it later lists nowhere.
 Even after release, contradictory evidence keeps the full claim under
 [`live_wallet_max_exposure_eur`](configuration.md#live-trading-interlock-kill-switch).
 An ordinary release keeps its exit claim until two consecutive, unused
-snapshots of the account that sent the order agree after the close.
+snapshots of the account that sent the order agree after the close. At least ten
+seconds lie between them.
 
 The operator must be an active user whose role has `configure:system`, which
 only `admin` has. The command reads Kraken under the wallet fence. It refuses

@@ -18,6 +18,7 @@ def mocked_settings(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         zmq_broker_xpub="tcp://127.0.0.1:5555",
         zmq_broker_xsub="tcp://127.0.0.1:5556",
         master_password="master",
+        kraken_spot_api_levels={"019d5a8b3c7d4e5f": "intermediate"},
     )
     monkeypatch.setattr(
         "snapper.messaging.executors.base.get_settings",
@@ -51,10 +52,14 @@ def test_create_exchange_client_uses_injected_credentials(
         is now the sole source of truth.
     """
     created_kwargs: dict[str, Any] = {}
+    levels: list[str | None] = []
 
     class _StubClient:
         def __init__(self, **kwargs: Any) -> None:
             created_kwargs.update(kwargs)
+
+        def use_api_level(self, level: str | None) -> None:
+            levels.append(level)
 
     monkeypatch.setattr(
         "snapper.messaging.executors.kraken.KrakenExchangeClient",
@@ -77,6 +82,7 @@ def test_create_exchange_client_uses_injected_credentials(
         "api_secret": wallet_credential_envelope.api_secret_value,
         "repository": None,
     }
+    assert levels == [None]
 
 
 def test_create_exchange_client_raises_without_credentials(
@@ -146,12 +152,17 @@ def test_create_exchange_client_uses_credential_dict_when_wallet_set(
         from the credential dict — the legacy ``AppSettings``
         credential fallback was removed, so there is nothing else to
         fall back to; unresolved credentials raise ``RuntimeError``.
+        The client also learns the confirmed Kraken level of this wallet.
     """
     created_kwargs: dict[str, Any] = {}
+    levels: list[str | None] = []
 
     class _StubClient:
         def __init__(self, **kwargs: Any) -> None:
             created_kwargs.update(kwargs)
+
+        def use_api_level(self, level: str | None) -> None:
+            levels.append(level)
 
     monkeypatch.setattr(
         "snapper.messaging.executors.kraken.KrakenExchangeClient",
@@ -173,3 +184,4 @@ def test_create_exchange_client_uses_credential_dict_when_wallet_set(
         "api_secret": wallet_credential_envelope.api_secret_value,
         "repository": None,
     }
+    assert levels == ["intermediate"]

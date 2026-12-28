@@ -25,6 +25,7 @@ from typing import ClassVar
 from typing import Self
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import call
 from uuid import uuid7
 
 import ccxt
@@ -689,7 +690,7 @@ async def test_stale_snapshot_cannot_drop_a_fill(wallet_case: WalletCase) -> Non
     txid = await wallet_case.place(wallet_case.request(0.6))
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.5")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(client_id) == {"started", "terminal"}
     await wallet_case.refresh_after(30)
     assert await wallet_case.facts(client_id) == {"started", "terminal"}
@@ -722,7 +723,7 @@ async def test_failed_read_is_not_a_snapshot(
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.2")
     wallet_case.venue.balances["XXBT"] = "0.2"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
     assert "settled" in await wallet_case.facts(client_id)
     wallet_case.venue.failing = {endpoint}
@@ -749,7 +750,7 @@ async def test_later_close_does_not_keep_the_floor(wallet_case: WalletCase) -> N
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.2")
     wallet_case.venue.balances["XXBT"] = "0.2"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
     wallet_case.venue.balances["XXBT"] = "0"
     await wallet_case.refresh_after(30)
@@ -771,7 +772,7 @@ async def test_deposit_and_fees_do_not_lock_the_wallet(wallet_case: WalletCase) 
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.2")
     wallet_case.venue.balances = {"XXBT": "0.33", "ZEUR": "5000"}
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     wallet_case.venue.balances["ZEUR"] = "-1.25"
     await wallet_case.refresh_after(70)
     await wallet_case.refresh_after(30)
@@ -792,7 +793,7 @@ async def test_opposite_fills_between_snapshots_settle(wallet_case: WalletCase) 
         txid = await wallet_case.place(wallet_case.request(0.2, side))
         ids.append(wallet_case.venue.sent().client_order_id)
         wallet_case.venue.finish(txid, "0.2")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
     for _ in range(3):
         await wallet_case.refresh_after(30)
@@ -818,7 +819,7 @@ async def test_margin_round_trip_between_snapshots_settles(
     sell = _margin(wallet_case.request(float(closed), OrderSideEnum.SELL), 2)
     wallet_case.venue.finish(await wallet_case.place(sell), closed)
     wallet_case.venue.positions = {"lot": margin_position("buy", "0.2", closed=closed)}
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
     for _ in range(3):
         await wallet_case.refresh_after(30)
@@ -952,7 +953,7 @@ async def test_order_kraken_ever_named_is_never_closed_by_absence(
             if seen == "lookup":
                 nothing = AsyncMock(return_value=WalletWorkingOrders())
                 patched.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
-            await wallet_case.refresh_after(1)
+            await wallet_case.refresh_after(11)
         wallet_case.venue.open.clear()
         wallet_case.venue.closed.clear()
         wallet_case.venue.failing = set()
@@ -975,7 +976,7 @@ async def test_order_found_open_by_the_lookup_stays_reserved(
     client_id = wallet_case.venue.sent().client_order_id
     nothing = AsyncMock(return_value=WalletWorkingOrders())
     monkeypatch.setattr(wallet_case.client, "read_wallet_working_orders", nothing)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(client_id) == {"started"}
 
 
@@ -993,7 +994,7 @@ async def test_report_is_validated_and_recorded_once(
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.3")
     wallet_case.venue.closed[txid]["vol"] = "0.3"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(client_id) == {"started", "unusable_report"}
     wallet_case.venue.closed[txid] |= {"vol": "0.2", "vol_exec": "0.2"}
     read = wallet_case.client.read_wallet_order_report
@@ -1008,7 +1009,7 @@ async def test_report_is_validated_and_recorded_once(
         return report
 
     monkeypatch.setattr(wallet_case.client, "read_wallet_order_report", slow)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(client_id) == {"started", "unusable_report", "terminal"}
 
 
@@ -1022,13 +1023,13 @@ async def test_cancelled_order_without_fill_returns_its_capacity(wallet_case: Wa
     await wallet_case.observation("0.8")
     txid = await wallet_case.place(wallet_case.request(0.2))
     wallet_case.venue.finish(txid, "0.00000000", "canceled")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(wallet_case.request(0.01))
     await wallet_case.refresh_after(70)
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
         await wallet_case.command(wallet_case.request(0.01))
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.require_room(0.2)
 
 
@@ -1044,12 +1045,12 @@ async def test_settlement_delay_is_configurable(wallet_case: WalletCase) -> None
     txid = await wallet_case.place(wallet_case.request(0.2))
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0", "expired")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(200)
     assert "closed" not in await wallet_case.facts(client_id)
     await wallet_case.refresh_after(200)
     assert "closed" not in await wallet_case.facts(client_id)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(client_id)
 
 
@@ -1065,7 +1066,7 @@ async def test_raised_delay_applies_to_both_agreeing_snapshots(wallet_case: Wall
     client_id = wallet_case.venue.sent().client_order_id
     wallet_case.venue.finish(txid, "0.2")
     wallet_case.venue.balances["XXBT"] = "0.2"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(61)
     assert "settled" in await wallet_case.facts(client_id)
     await wallet_case.set_value("live_wallet_settlement_delay_seconds", "100")
@@ -1092,7 +1093,7 @@ async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase
     wallet_case.venue.finish(orders[3], "0", "canceled")
     for txid in (orders[2], orders[0], orders[1]):
         wallet_case.venue.finish(txid, "0.2")
-        await wallet_case.refresh_after(1)
+        await wallet_case.refresh_after(11)
 
     async def closed() -> list[int]:
         """List the closed orders by position."""
@@ -1140,7 +1141,7 @@ async def test_filled_order_that_does_not_close_is_paged_once(
     client_id = str(wallet_case.venue.open[filled]["cl_ord_id"])
     wallet_case.venue.finish(filled, "0.1")
     wallet_case.venue.finish(cancelled, "0", "canceled")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     reported = _Clock.now(UTC)
     tracker = SequenceTracker()
     send = AsyncMock(side_effect=[RuntimeError("bus down"), None])
@@ -1944,7 +1945,7 @@ async def test_delayed_fill_blocks_wallet_send_after_automatic_close(
     exit_order = wallet_case.request(0.9, OrderSideEnum.SELL)
     await wallet_case.command(exit_order)
     wallet_case.venue.balances["XXBT"] = "1"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(120)
     late_fill = halt_event(sibling.client_order_id, side="sell", size=0.1)
     late_fill.instrument = sibling.symbol
@@ -1964,7 +1965,7 @@ async def test_delayed_fill_blocks_wallet_send_after_automatic_close(
         monkeypatch.setattr(
             live_wallet_reconciliation, "_close_withheld", evidence_arrives_during_close
         )
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(sibling.client_order_id)
     if not during_close:
         await add_rows(wallet_case.primary, late_fill)
@@ -2093,7 +2094,7 @@ async def test_rounded_quantity_is_what_is_reserved_and_settled(wallet_case: Wal
         assert (await store.reservations())[request.client_order_id].counted == Decimal("0.12345")
     wallet_case.venue.finish(txid, "0.12345")
     wallet_case.venue.balances["XXBT"] = "0.12345"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
     await wallet_case.refresh_after(30)
     assert "closed" in await wallet_case.facts(request.client_order_id)
@@ -2149,9 +2150,9 @@ async def test_existing_duplicate_wallet_is_refused_until_the_first_retires(
         await twin.command(twin.request(0.1))
     await credential_until(KNOWN_TO_MAX)
     wallet_case.venue.finish(txid, "0", "canceled")
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(70)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await credential_until(datetime.now(UTC))
     await twin.gate().refresh()
     await _require_new_budget(twin, ACCOUNT_A)
@@ -2517,7 +2518,7 @@ async def test_key_rotation_keeps_the_wallet_working(
     await rotated.place(await rotated.other_buy(0.1))
     rotated.venue.finish(txid, "0.2")
     rotated.venue.balances["XXBT"] = "0.2"
-    await rotated.refresh_after(1)
+    await rotated.refresh_after(11)
     await rotated.refresh_after(70)
     await rotated.refresh_after(30)
     assert "closed" in await rotated.facts(client_id)
@@ -2637,8 +2638,8 @@ async def test_operator_releases_a_dead_order(wallet_case: WalletCase, stuck: st
     assert (evidence["basis"], evidence["venue"]) == ("operator", expected)
     assert "closed" in await wallet_case.facts(request.client_order_id)
     if stuck == "oversized_quantity":
-        await wallet_case.refresh_after(1)
-        await wallet_case.refresh_after(1)
+        await wallet_case.refresh_after(11)
+        await wallet_case.refresh_after(11)
         async with wallet_case.rival.session() as session:
             conflicts = await contradicted_orders(session)
         assert [conflict.reported for conflict in conflicts] == [Decimal("0.3")]
@@ -2740,7 +2741,7 @@ async def test_late_unusable_report_keeps_polling_until_usable_terminal_arrives(
 
     txid = wallet_case.venue.accept(wallet_case.venue.sent())
     wallet_case.venue.finish(txid, None, record=False)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.venue_id(client_id) == txid
     assert await wallet_case.facts(client_id) == {"started", "closed", "unusable_report"}
     async with wallet_case.rival.session() as session:
@@ -2749,7 +2750,7 @@ async def test_late_unusable_report_keeps_polling_until_usable_terminal_arrives(
         assert client_id in pending_late
 
     wallet_case.venue.closed[txid]["vol_exec"] = "0.2"
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert await wallet_case.facts(client_id) == {
         "started",
         "closed",
@@ -2790,7 +2791,7 @@ async def test_operator_releases_late_unusable_report_without_pk_collision(
 
     txid = wallet_case.venue.accept(wallet_case.venue.sent())
     wallet_case.venue.finish(txid, None, record=False)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.refresh_after(61)
 
     if mode == "account_lost":
@@ -2844,8 +2845,8 @@ async def test_operator_releases_late_unusable_report_without_pk_collision(
                 conflict.client_order_id
                 for conflict in await contradicted_orders(session, since=future_since)
             ] == [client_id]
-            await wallet_case.refresh_after(1)
-            await wallet_case.refresh_after(1)
+            await wallet_case.refresh_after(11)
+            await wallet_case.refresh_after(11)
             async with wallet_case.rival.session() as check_session:
                 confirmed_releases = await operator_releases(check_session, wallet_id)
                 assert [(item.client_id, ok) for item, ok in confirmed_releases] == [
@@ -3252,7 +3253,7 @@ async def test_covered_btc_usd_exit_can_leave_the_wallet_above_cap(
     txid = await wallet_case.place(sale)
     wallet_case.venue.finish(txid, "0.1")
     wallet_case.venue.balances |= {"XXBT": "0.9", "ZUSD": "15"}
-    for seconds in (1, 61, 1):
+    for seconds in (1, 61, 11):
         await wallet_case.refresh_after(seconds)
     assert "closed" in await wallet_case.facts(sale.client_order_id)
     with pytest.raises(CapsViolationError, match=LIVE_WALLET_EXPOSURE_CAP_EXCEEDED):
@@ -3436,7 +3437,7 @@ async def test_probe_reconciles_its_own_reservation(
     if state == "long_delay":
         await wallet_case.set_value("live_wallet_settlement_delay_seconds", "91")
     if state == "already_closed":
-        for seconds in (1, 61, 1):
+        for seconds in (1, 61, 11):
             await wallet_case.refresh_after(seconds)
 
     def advance(seconds: float) -> None:
@@ -3449,7 +3450,7 @@ async def test_probe_reconciles_its_own_reservation(
         outcome = await gate.reconcile_probe(request.client_order_id)
     assert outcome is (state in {"filled", "already_closed"})
     assert ("closed" in await wallet_case.facts(request.client_order_id)) is outcome
-    assert wait.await_count == int(state == "filled")
+    assert wait.await_args_list[1:] == ([call(10.0)] if state == "filled" else [])
 
 
 async def test_unguarded_probe_never_sends(wallet_case: WalletCase) -> None:
@@ -4525,7 +4526,7 @@ async def test_latched_reservation_defers_a_contested_exit_in_a_full_wallet(
     await _store_cash_position(wallet_case, 1.0)
     sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
     wallet_case.venue.open["MANUAL"] = raw_order(sibling) | {"cl_ord_id": None}
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     await wallet_case.set_value(LIVE_WALLET_MAX_EXPOSURE_EUR, "50")
     await _stop(wallet_case.rival)
     exit_order = wallet_case.request(0.7, OrderSideEnum.SELL)
@@ -4566,7 +4567,7 @@ async def test_cross_pair_exit_defers_then_retries_on_settlement(
     assert projection["position_qty"] == pytest.approx(0.0)
     assert projection["last_venue_event_id"] == events[-1]["id"]
     await _store_projection(wallet_case, usd_instrument, projection)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     if reported == "0.6":
         wallet_case.venue.balances["XXBT"] = "0.95"
     await wallet_case.refresh_after(120)
@@ -4585,7 +4586,7 @@ async def test_cross_pair_exit_defers_then_retries_on_settlement(
             await wallet_case.gate().release(session, sibling.client_order_id)
             await session.commit()
         assert "closed" in await wallet_case.facts(sibling.client_order_id)
-        await wallet_case.refresh_after(1)
+        await wallet_case.refresh_after(11)
         with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
             await wallet_case.gate().submit(stop_exit)
     else:
@@ -4615,7 +4616,7 @@ async def test_executor_never_reuses_an_expired_exit_frame_after_settlement(
     sibling = wallet_case.request(0.6, OrderSideEnum.SELL)
     txid = await wallet_case.place(sibling)
     wallet_case.venue.finish(txid, "0", "canceled", record=False)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     exit_order = wallet_case.request(0.9, OrderSideEnum.SELL)
     await wallet_case.command(exit_order)
     wallet_case.venue.balances["XXBT"] = "1"
@@ -4646,7 +4647,7 @@ async def test_executor_never_reuses_an_expired_exit_frame_after_settlement(
     assert exit_order.client_order_id in executor.pending_orders
     [retry] = executor._live_halt_retry_tasks
     await wallet_case.refresh_after(120)
-    await wallet_case.refresh_after(1)
+    await wallet_case.refresh_after(11)
     assert "closed" in await wallet_case.facts(sibling.client_order_id)
     settled.set()
     await retry
@@ -4683,7 +4684,9 @@ async def test_operator_close_keeps_exit_deferred_until_snapshots_agree(
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
         await wallet_case.gate().submit(stop_exit)
     wallet_case.venue.balances["XXBT"] = "0.95"
+    _Clock.offset += timedelta(seconds=11)
     with pytest.raises(LiveSubmitRefusalError, match=LIVE_HALT_REDUCTION_UNPROVEN):
         await wallet_case.gate().submit(stop_exit)
+    _Clock.offset += timedelta(seconds=11)
     await wallet_case.gate().submit(stop_exit)
     assert wallet_case.venue.sent().client_order_id == stop_exit.client_order_id
