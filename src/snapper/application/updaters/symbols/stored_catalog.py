@@ -98,7 +98,11 @@ class SpecRevision:
     resolve_spec: Callable[[InstrumentSpec | None], InstrumentSpecInput]
 
     def write(self, session: SyncSession) -> None:
-        """Compare and write this specification on its own, under its lock."""
+        """Compare and write this specification on its own, under its lock.
+
+        Args:
+            session: The updater transaction's session.
+        """
         DatabaseRepository.revise_instrument_spec_from_locked_sync(
             session,
             self.instrument_public_id,
