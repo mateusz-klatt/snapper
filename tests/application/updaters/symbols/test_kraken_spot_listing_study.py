@@ -12,6 +12,7 @@ from snapper.application.updaters.symbols.kraken_spot_listing_study import BookS
 from snapper.application.updaters.symbols.kraken_spot_listing_study import ListingPaperInput
 from snapper.application.updaters.symbols.kraken_spot_listing_study import MarketCapEvidence
 from snapper.application.updaters.symbols.kraken_spot_listing_study import PaperStudyConfig
+from snapper.application.updaters.symbols.kraken_spot_listing_study import QuoteUsdRate
 from snapper.application.updaters.symbols.kraken_spot_listing_study import TradePrint
 from snapper.application.updaters.symbols.kraken_spot_listing_study import classify_study_cohort
 from snapper.application.updaters.symbols.kraken_spot_listing_study import (
@@ -61,7 +62,19 @@ def test_cohort_classification_keeps_unknown_ambiguous_and_invalid_out_of_low_ca
     )
     assert (
         classify_study_cohort(
-            MarketCapEvidence(status="matched", circulating_market_cap_usd=0.0),
+            MarketCapEvidence(
+                status="matched",
+                circulating_market_cap_usd=0.0,
+                observed_at=_ts(0),
+                source="coingecko",
+            ),
+            low_cap_threshold_usd=threshold,
+        )
+        == "broad"
+    )
+    assert (
+        classify_study_cohort(
+            MarketCapEvidence(status="matched", circulating_market_cap_usd=10_000_000.0),
             low_cap_threshold_usd=threshold,
         )
         == "broad"
@@ -131,6 +144,8 @@ def test_measurable_roundtrip_walks_book_and_applies_slippage_and_fees() -> None
             TradePrint(timestamp=_ts(50), price=1.21, size=50.0, side="buy"),
             TradePrint(timestamp=_ts(1200), price=0.95, size=100.0, side="sell"),
         ),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(1440),
     )
 
     result = evaluate_listing_paper_outcome(listing, config)
@@ -267,6 +282,8 @@ def test_study_handles_partial_fills_unfillable_missing_feeds_delistings_and_coh
             ),
         ),
         trades=(TradePrint(timestamp=_ts(1), price=2.05, size=50.0, side="buy"),),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(60),
     )
 
     report = evaluate_listing_study(
@@ -328,3 +345,360 @@ def test_study_handles_partial_fills_unfillable_missing_feeds_delistings_and_coh
     )
     assert stale_only.entry_timestamp is None
     assert stale_only.horizons[5].status == "missing_feed"
+
+
+def test_late_subscription_and_stale_or_pre_entry_books_keep_exits_after_entry() -> None:
+    """Require causal entry-before-exit ordering and fresh post-entry exit snapshots.
+
+    Given: (1) A 10:00 listing whose feed subscription ack arrives late at 10:06:00
+        with entry at 10:06:01 while a 10:05:00 book is also present, (2) a listing
+        with only a pre-entry/entry-timestamp book at 5m, and (3) a listing whose
+        post-entry book is stale before the 5m checkpoint.
+    When: ``evaluate_listing_paper_outcome`` evaluates each listing.
+    Then: The 10:06:01 late entry never fills its 5m exit from the 10:05 book
+        (reporting ``missing_feed`` at 5m while remaining ``measurable`` at 1h/24h),
+        and both the pre-entry-only and stale-exit cases report ``missing_feed``.
+    """
+    late_sub = ListingPaperInput(
+        canonical_base="LATESUB",
+        pair="LATESUB/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(6),
+        first_trade_at=_ts(6, offset_seconds=5),
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=(
+            BookSnapshot(
+                timestamp=_ts(5),
+                bids=(BookLevel(price=1.50, quantity=500.0),),
+                asks=(BookLevel(price=1.51, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(6, offset_seconds=1),
+                bids=(BookLevel(price=1.00, quantity=500.0),),
+                asks=(BookLevel(price=1.01, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(60),
+                bids=(BookLevel(price=1.20, quantity=500.0),),
+                asks=(BookLevel(price=1.21, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(1440),
+                bids=(BookLevel(price=1.30, quantity=500.0),),
+                asks=(BookLevel(price=1.31, quantity=500.0),),
+            ),
+        ),
+        trades=(),
+    )
+    late_res = evaluate_listing_paper_outcome(late_sub)
+    assert late_res.entry_timestamp == _ts(6, offset_seconds=1)
+    assert late_res.horizons[5].status == "missing_feed"
+    assert late_res.horizons[5].measurable_roundtrip_fill is False
+    assert late_res.horizons[5].net_return_bps is None
+    assert late_res.horizons[5].entry_fill_ratio == 0.0
+    assert late_res.horizons[60].status == "measurable"
+    assert late_res.horizons[1440].status == "measurable"
+
+    pre_entry_only = ListingPaperInput(
+        canonical_base="PREONLY",
+        pair="PREONLY/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(4, offset_seconds=30),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=(
+            BookSnapshot(
+                timestamp=_ts(4, offset_seconds=30),
+                bids=(BookLevel(price=1.00, quantity=500.0),),
+                asks=(BookLevel(price=1.01, quantity=500.0),),
+            ),
+        ),
+        trades=(),
+    )
+    pre_res = evaluate_listing_paper_outcome(pre_entry_only)
+    assert pre_res.entry_timestamp == _ts(4, offset_seconds=30)
+    assert pre_res.horizons[5].status == "missing_feed"
+
+    stale_exit = ListingPaperInput(
+        canonical_base="STALEEXIT",
+        pair="STALEEXIT/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=(
+            BookSnapshot(
+                timestamp=_ts(0, offset_seconds=2),
+                bids=(BookLevel(price=1.00, quantity=500.0),),
+                asks=(BookLevel(price=1.01, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(2),
+                bids=(BookLevel(price=1.10, quantity=500.0),),
+                asks=(BookLevel(price=1.11, quantity=500.0),),
+            ),
+        ),
+        trades=(),
+    )
+    stale_res = evaluate_listing_paper_outcome(stale_exit)
+    assert stale_res.entry_timestamp == _ts(0, offset_seconds=2)
+    assert stale_res.horizons[5].status == "missing_feed"
+
+
+def test_quote_currency_validation_and_timestamped_fx_conversion() -> None:
+    """Reject unconverted non-USD quotes and apply timestamped USD FX conversion cleanly.
+
+    Given: A ``BTC/EUR`` listing without FX rates, an invalid separator-free pair,
+        a ``BTC/EUR`` listing with entry FX only (missing exit FX and trade FX), and
+        a ``BTC/EUR`` listing with fresh timestamped ``EUR -> 1.10 USD`` rates.
+    When: ``evaluate_listing_paper_outcome`` evaluates each input.
+    Then: Non-USD pairs without fresh FX rates stay ``missing_feed`` with ``None``
+        USD volume, while timestamped FX rates convert depth, sizing, fees, returns,
+        and traded volume accurately into USD.
+    """
+    eur_books = (
+        BookSnapshot(
+            timestamp=_ts(0, offset_seconds=5),
+            bids=(BookLevel(price=10.0, quantity=100.0),),
+            asks=(BookLevel(price=10.0, quantity=100.0),),
+        ),
+        BookSnapshot(
+            timestamp=_ts(5),
+            bids=(BookLevel(price=11.0, quantity=100.0),),
+            asks=(BookLevel(price=11.0, quantity=100.0),),
+        ),
+    )
+    eur_trades = (TradePrint(timestamp=_ts(2), price=10.0, size=5.0, side="buy"),)
+
+    no_fx = evaluate_listing_paper_outcome(
+        ListingPaperInput(
+            canonical_base="BTC",
+            pair="BTC/EUR",
+            first_observed_at=_ts(0),
+            first_tradable_at=_ts(0),
+            feed_subscribed_at=_ts(0, offset_seconds=1),
+            first_trade_at=_ts(2),
+            delisted_at=None,
+            market_cap=MarketCapEvidence(status="unknown"),
+            book_snapshots=eur_books,
+            trades=eur_trades,
+            trade_coverage_start=_ts(0),
+            trade_coverage_end=_ts(5),
+        )
+    )
+    assert no_fx.quote_currency == "EUR"
+    assert no_fx.entry_timestamp is None
+    assert no_fx.horizons[5].status == "missing_feed"
+    assert no_fx.horizons[5].trade_coverage_complete is False
+    assert no_fx.horizons[5].cumulative_volume_usd is None
+
+    no_sep = evaluate_listing_paper_outcome(
+        ListingPaperInput(
+            canonical_base="BTC",
+            pair="BTCEUR",
+            first_observed_at=_ts(0),
+            first_tradable_at=_ts(0),
+            feed_subscribed_at=_ts(0, offset_seconds=1),
+            first_trade_at=None,
+            delisted_at=None,
+            market_cap=MarketCapEvidence(status="unknown"),
+            book_snapshots=eur_books,
+            trades=(),
+        )
+    )
+    assert no_sep.quote_currency == ""
+    assert no_sep.entry_timestamp is None
+
+    entry_fx_only = evaluate_listing_paper_outcome(
+        ListingPaperInput(
+            canonical_base="BTC",
+            pair="BTC/EUR",
+            first_observed_at=_ts(0),
+            first_tradable_at=_ts(0),
+            feed_subscribed_at=_ts(0, offset_seconds=1),
+            first_trade_at=_ts(2),
+            delisted_at=None,
+            market_cap=MarketCapEvidence(status="unknown"),
+            book_snapshots=eur_books,
+            trades=eur_trades,
+            trade_coverage_start=_ts(0),
+            trade_coverage_end=_ts(5),
+            quote_to_usd_rates=(
+                QuoteUsdRate(timestamp=_ts(0), quote_currency="EUR", usd_per_quote=1.10),
+            ),
+        )
+    )
+    assert entry_fx_only.entry_timestamp == _ts(0, offset_seconds=5)
+    assert entry_fx_only.horizons[5].status == "missing_feed"
+    assert entry_fx_only.horizons[5].cumulative_volume_usd is None
+
+    converted = evaluate_listing_paper_outcome(
+        ListingPaperInput(
+            canonical_base="BTC",
+            pair="BTC/EUR",
+            first_observed_at=_ts(0),
+            first_tradable_at=_ts(0),
+            feed_subscribed_at=_ts(0, offset_seconds=1),
+            first_trade_at=_ts(2),
+            delisted_at=None,
+            market_cap=MarketCapEvidence(status="unknown"),
+            book_snapshots=eur_books,
+            trades=eur_trades,
+            trade_coverage_start=_ts(0),
+            trade_coverage_end=_ts(5),
+            quote_to_usd_rates=(
+                QuoteUsdRate(timestamp=_ts(0), quote_currency="EUR", usd_per_quote=1.10),
+                QuoteUsdRate(timestamp=_ts(2), quote_currency="EUR", usd_per_quote=1.10),
+                QuoteUsdRate(timestamp=_ts(5), quote_currency="EUR", usd_per_quote=1.10),
+            ),
+        ),
+        PaperStudyConfig(notional_usd=110.0, taker_fee_bps=0.0),
+    )
+    h5 = converted.horizons[5]
+    assert h5.status == "measurable"
+    assert h5.total_bid_depth_usd == pytest.approx(1210.0)
+    assert h5.trade_coverage_complete is True
+    assert h5.cumulative_volume_usd == pytest.approx(55.0)
+    assert h5.gross_return_bps == pytest.approx(1000.0)
+    assert h5.net_return_bps == pytest.approx(1000.0)
+
+
+def test_causal_market_cap_provenance_and_absent_vs_confirmed_zero_volume() -> None:
+    """Reject future/unproven market caps and separate missing trade data from zero volume.
+
+    Given: Listings carrying a future-dated market cap, stale/missing-source/naive
+        market caps, absent trade coverage, partial trade coverage, and confirmed
+        zero-trade coverage across the full window.
+    When: ``classify_study_cohort`` and ``evaluate_listing_study`` evaluate them.
+    Then: Future-dated or unproven market caps stay ``unknown`` / ``broad``, absent
+        trade coverage reports ``None`` volume and ``observed_volume_count == 0``,
+        and confirmed zero-trade windows report ``0.0`` volume with ``trade_count == 0``.
+    """
+    threshold = 100_000_000.0
+    assert (
+        classify_study_cohort(
+            MarketCapEvidence(
+                status="matched",
+                circulating_market_cap_usd=10_000_000.0,
+                observed_at=_ts(10),
+                source="coingecko",
+            ),
+            low_cap_threshold_usd=threshold,
+            reference_at=_ts(0),
+        )
+        == "broad"
+    )
+    assert (
+        classify_study_cohort(
+            MarketCapEvidence(
+                status="matched",
+                circulating_market_cap_usd=10_000_000.0,
+                observed_at=_ts(-2000),
+                source="coingecko",
+            ),
+            low_cap_threshold_usd=threshold,
+            reference_at=_ts(0),
+        )
+        == "broad"
+    )
+    assert (
+        classify_study_cohort(
+            MarketCapEvidence(
+                status="matched",
+                circulating_market_cap_usd=10_000_000.0,
+                observed_at=_ts(0),
+                source="   ",
+            ),
+            low_cap_threshold_usd=threshold,
+            reference_at=_ts(0),
+        )
+        == "broad"
+    )
+    assert (
+        classify_study_cohort(
+            MarketCapEvidence(
+                status="matched",
+                circulating_market_cap_usd=10_000_000.0,
+                observed_at=datetime(2026, 12, 28, 10, 0),
+                source="coingecko",
+            ),
+            low_cap_threshold_usd=threshold,
+            reference_at=_ts(0),
+        )
+        == "broad"
+    )
+
+    books = (
+        BookSnapshot(
+            timestamp=_ts(0, offset_seconds=2),
+            bids=(BookLevel(price=1.0, quantity=500.0),),
+            asks=(BookLevel(price=1.01, quantity=500.0),),
+        ),
+        BookSnapshot(
+            timestamp=_ts(5),
+            bids=(BookLevel(price=1.02, quantity=500.0),),
+            asks=(BookLevel(price=1.03, quantity=500.0),),
+        ),
+    )
+    future_cap_no_cov = ListingPaperInput(
+        canonical_base="FUTCAP",
+        pair="FUTCAP/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(
+            status="matched",
+            circulating_market_cap_usd=5_000_000.0,
+            observed_at=_ts(30),
+            source="future_catalog",
+        ),
+        book_snapshots=books,
+        trades=(),
+    )
+    confirmed_zero = ListingPaperInput(
+        canonical_base="ZERO",
+        pair="ZERO/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=books,
+        trades=(),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(5),
+    )
+
+    report = evaluate_listing_study((future_cap_no_cov, confirmed_zero))
+
+    fut_res = report.results[0]
+    assert fut_res.cohort == "broad"
+    assert fut_res.market_cap_status == "unknown"
+    assert fut_res.market_cap_usd is None
+    assert fut_res.horizons[5].trade_coverage_complete is False
+    assert fut_res.horizons[5].cumulative_volume_usd is None
+    assert fut_res.horizons[5].cumulative_volume_base is None
+    assert fut_res.horizons[5].trade_count is None
+
+    zero_res = report.results[1]
+    assert zero_res.horizons[5].trade_coverage_complete is True
+    assert zero_res.horizons[5].cumulative_volume_usd == 0.0
+    assert zero_res.horizons[5].cumulative_volume_base == 0.0
+    assert zero_res.horizons[5].trade_count == 0
+    assert zero_res.horizons[60].trade_coverage_complete is False
+    assert zero_res.horizons[60].cumulative_volume_usd is None
+
+    assert report.low_cap_cohort.listing_count == 0
+    assert report.broad_cohort.horizons[5].observed_volume_count == 1
+    assert report.broad_cohort.horizons[5].median_volume_usd == 0.0
+    assert report.broad_cohort.horizons[60].observed_volume_count == 0
+    assert report.broad_cohort.horizons[60].median_volume_usd is None

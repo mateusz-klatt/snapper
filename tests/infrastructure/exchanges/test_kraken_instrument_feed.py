@@ -179,6 +179,7 @@ async def test_kraken_client_tracks_envelope_overflow_and_fetches_scoped_catalog
     latest = client._instrument_envelope_queue.get_nowait()
     assert latest.frame_type == "update"
     assert latest.reconnect_epoch == 3
+    assert latest.overflow_count_before == 1
     assert latest.pairs[0].symbol == "NEW/USD"
 
     dispatched: list[tuple[str, str]] = []

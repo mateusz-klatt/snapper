@@ -120,7 +120,7 @@ class ObserverConfig:
     low_cap_threshold_usd: float = 100_000_000.0
     max_recovery_new_assets_before_wave_suppression: int = 3
     max_market_cap_age_seconds: float = 86_400.0
-    max_market_cap_future_skew_seconds: float = 300.0
+    max_market_cap_future_skew_seconds: float = 0.0
     rename_pairs: tuple[tuple[str, str], ...] = ()
 
 
@@ -167,6 +167,7 @@ class AssetListingState:
     relist_count: int = 0
     was_in_baseline: bool = False
     was_ever_tradable: bool = False
+    alert_pending: bool = False
     alert_emitted_at: datetime | None = None
     alert_dedup_key: str | None = None
     market_cap: MarketCapEvidence = field(default_factory=MarketCapEvidence)
@@ -382,6 +383,7 @@ def _asset_to_dict(asset: AssetListingState) -> JsonObject:
         "relist_count": asset.relist_count,
         "was_in_baseline": asset.was_in_baseline,
         "was_ever_tradable": asset.was_ever_tradable,
+        "alert_pending": asset.alert_pending,
         "alert_emitted_at": _iso_or_none(asset.alert_emitted_at),
         "alert_dedup_key": asset.alert_dedup_key,
         "market_cap": {
@@ -429,6 +431,7 @@ def _asset_from_dict(raw: Mapping[str, object]) -> AssetListingState:
         relist_count=relist_count,
         was_in_baseline=bool(raw.get("was_in_baseline", False)),
         was_ever_tradable=bool(raw.get("was_ever_tradable", False)),
+        alert_pending=bool(raw.get("alert_pending", False)),
         alert_emitted_at=_parse_dt(raw.get("alert_emitted_at")),
         alert_dedup_key=(
             str(raw["alert_dedup_key"]) if raw.get("alert_dedup_key") is not None else None
@@ -558,6 +561,8 @@ class KrakenSpotListingObserver:
             for old, new in self._config.rename_pairs
         }
         self._state = self._store.load()
+        self._awaiting_first_process_frame = self._state.baseline_established
+        self._recovery_queried_pairs: set[str] = set()
         self._sync_rename_aliases()
 
     @property
@@ -615,16 +620,19 @@ class KrakenSpotListingObserver:
         return normalized, False
 
     def _detect_stream_discontinuity(self, frame: KrakenInstrumentFrame) -> bool:
-        """Detect reconnect or queue overflow since the last processed frame."""
+        """Detect warm process restart, reconnect, or queue overflow since the last frame."""
+        if self._awaiting_first_process_frame:
+            self._awaiting_first_process_frame = False
+            self._state.last_reconnect_epoch = frame.reconnect_epoch
+            self._state.last_overflow_count = frame.overflow_count_before
+            return True
         reconnected = (
             self._state.last_reconnect_epoch is not None
             and frame.reconnect_epoch != self._state.last_reconnect_epoch
         )
-        overflowed = frame.overflow_count_before > self._state.last_overflow_count
+        overflowed = frame.overflow_count_before != self._state.last_overflow_count
         self._state.last_reconnect_epoch = frame.reconnect_epoch
-        self._state.last_overflow_count = max(
-            self._state.last_overflow_count, frame.overflow_count_before
-        )
+        self._state.last_overflow_count = frame.overflow_count_before
         return reconnected or overflowed
 
     async def process_frame(
@@ -661,6 +669,7 @@ class KrakenSpotListingObserver:
         from_discontinuity: bool,
     ) -> list[ListingObservationEvent]:
         """Seed cold baseline or reconcile a reconnect/recovery snapshot without alert waves."""
+        self._recovery_queried_pairs.clear()
         if not self._state.baseline_established:
             return self._seed_baseline(frame, asset_index=asset_index)
         was_recovery = from_discontinuity or self._state.awaiting_recovery_snapshot
@@ -776,14 +785,14 @@ class KrakenSpotListingObserver:
         crypto_pairs = [p for p in frame.pairs if is_crypto_spot_pair(p, asset_index)]
         events: list[ListingObservationEvent] = []
         seen_pair_symbols = {p.symbol for p in crypto_pairs}
-        unseen_new_bases = self._collect_unseen_tradable_bases(crypto_pairs, asset_index)
+        alertable_bases = self._collect_alertable_tradable_bases(crypto_pairs, asset_index)
         suppress_wave = (
-            len(unseen_new_bases) > self._config.max_recovery_new_assets_before_wave_suppression
+            len(alertable_bases) > self._config.max_recovery_new_assets_before_wave_suppression
         )
         scoped_verified_pairs: set[str] | None = None
-        if unseen_new_bases and not suppress_wave and self._catalog_fetcher is not None:
+        if alertable_bases and not suppress_wave and self._catalog_fetcher is not None:
             scoped_verified_pairs = await self._verify_candidates_via_scoped_catalog(
-                unseen_new_bases
+                alertable_bases
             )
             if scoped_verified_pairs is None:
                 suppress_wave = True
@@ -815,12 +824,12 @@ class KrakenSpotListingObserver:
             )
         return events
 
-    def _collect_unseen_tradable_bases(
+    def _collect_alertable_tradable_bases(
         self,
         crypto_pairs: Sequence[KrakenInstrumentPairRecord],
         asset_index: Mapping[str, KrakenInstrumentAssetRecord],
     ) -> dict[str, list[KrakenInstrumentPairRecord]]:
-        """Group pairs belonging to brand-new tradable base assets not yet in state."""
+        """Group pairs for brand-new or first-tradable non-baseline assets during recovery."""
         candidates: dict[str, list[KrakenInstrumentPairRecord]] = {}
         for pair in crypto_pairs:
             if (pair.status or "").strip().lower() not in _TRADABLE_STATUSES:
@@ -828,7 +837,14 @@ class KrakenSpotListingObserver:
             canonical, is_alias = self._resolve_canonical_base(
                 pair.base, asset_index.get(pair.base.strip().upper())
             )
-            if is_alias or canonical in self._state.assets:
+            if is_alias:
+                continue
+            existing = self._state.assets.get(canonical)
+            if existing is not None and (
+                existing.was_in_baseline
+                or existing.was_ever_tradable
+                or existing.alert_emitted_at is not None
+            ):
                 continue
             candidates.setdefault(canonical, []).append(pair)
         return candidates
@@ -955,14 +971,18 @@ class KrakenSpotListingObserver:
         *,
         asset_index: Mapping[str, KrakenInstrumentAssetRecord],
     ) -> list[ListingObservationEvent]:
-        """Defer alert emission when an update arrives before a verified snapshot."""
+        """Defer alert emission and deduplicate scoped REST checks while awaiting snapshot."""
         self._state.awaiting_recovery_snapshot = True
         crypto_pairs = [p for p in frame.pairs if is_crypto_spot_pair(p, asset_index)]
-        if crypto_pairs and self._catalog_fetcher is not None:
+        unchecked = [p for p in crypto_pairs if p.symbol not in self._recovery_queried_pairs]
+        if unchecked and self._catalog_fetcher is not None:
+            queried_pairs = sorted({p.symbol for p in unchecked})
+            queried_assets = sorted({p.base for p in unchecked})
+            self._recovery_queried_pairs.update(queried_pairs)
             try:
                 await self._catalog_fetcher.fetch_scoped_catalog(
-                    pairs=[p.symbol for p in crypto_pairs],
-                    assets=[p.base for p in crypto_pairs],
+                    pairs=queried_pairs,
+                    assets=queried_assets,
                 )
             except Exception as exc:
                 logger.warning(
@@ -1230,43 +1250,51 @@ class KrakenSpotListingObserver:
             )
         ]
 
-    async def _maybe_emit_listing_alert(
+    async def _resolve_market_cap_if_needed(
+        self,
+        asset: AssetListingState,
+        *,
+        reference_at: datetime,
+    ) -> None:
+        """Populate point-in-time market cap when unknown and a lookup is configured."""
+        if self._market_cap_lookup is None or asset.market_cap.status != "unknown":
+            return
+        try:
+            quotes = await self._market_cap_lookup(asset.canonical_base, reference_at)
+            asset.market_cap = resolve_unambiguous_market_cap(
+                asset.canonical_base,
+                quotes,
+                reference_at=reference_at,
+                config=self._config,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Market-cap lookup failed for {asset} ({err}); leaving unknown",
+                asset=asset.canonical_base,
+                err=type(exc).__name__,
+            )
+            asset.market_cap = MarketCapEvidence(status="unknown")
+
+    def _build_listing_page(
         self,
         asset: AssetListingState,
         *,
         exchange_base: str,
         observed_at: datetime,
-        allow_emit: bool,
-    ) -> bool:
-        """Emit at most one informational alert per canonical base asset across restarts."""
-        if not allow_emit or asset.alert_emitted_at is not None:
-            return False
-        if self._market_cap_lookup is not None:
-            try:
-                quotes = await self._market_cap_lookup(asset.canonical_base, observed_at)
-                asset.market_cap = resolve_unambiguous_market_cap(
-                    asset.canonical_base,
-                    quotes,
-                    reference_at=observed_at,
-                    config=self._config,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Market-cap lookup failed for {asset} ({err}); leaving unknown",
-                    asset=asset.canonical_base,
-                    err=type(exc).__name__,
-                )
-                asset.market_cap = MarketCapEvidence(status="unknown")
+    ) -> KrakenSpotNewListingPage:
+        """Assemble one validated ``KrakenSpotNewListingPage`` bus notice."""
+        assert asset.first_tradable_at is not None
         tradable_pairs = tuple(
             sorted(sym for sym, st in asset.pairs.items() if st.status in _TRADABLE_STATUSES)
         )
         cohort: ListingCohort = classify_study_cohort(
             asset.market_cap,
             low_cap_threshold_usd=self._config.low_cap_threshold_usd,
+            reference_at=asset.first_tradable_at,
+            max_age_seconds=self._config.max_market_cap_age_seconds,
         )
-        assert asset.first_tradable_at is not None
         self._sequence_id += 1
-        page = KrakenSpotNewListingPage(
+        return KrakenSpotNewListingPage(
             public_id=str(uuid7()),
             timestamp=observed_at,
             session_id=self._session_id,
@@ -1284,11 +1312,95 @@ class KrakenSpotListingObserver:
             market_cap_status=asset.market_cap.status,
             cohort=cohort,
         )
-        if self._publisher is not None:
-            await self._publisher(KRAKEN_SPOT_NEW_LISTING_TOPIC, page)
-        asset.alert_emitted_at = observed_at
+
+    async def _maybe_emit_listing_alert(
+        self,
+        asset: AssetListingState,
+        *,
+        exchange_base: str,
+        observed_at: datetime,
+        allow_emit: bool,
+    ) -> bool:
+        """Emit a best-effort bus notice once per canonical base while preserving pending state.
+
+        Dry runs (``alert_publisher is None``) and failed publishes keep
+        ``alert_pending=True`` and leave ``alert_emitted_at=None`` so enabling
+        publication or retrying later still delivers the first alert. Bus
+        publication is explicitly best-effort handoff; durable per-recipient
+        deduplication is enforced atomically in ``NotifySidecar._insert_alert_event``.
+        """
+        if not allow_emit or asset.alert_emitted_at is not None:
+            return False
+        assert asset.first_tradable_at is not None
+        await self._resolve_market_cap_if_needed(asset, reference_at=asset.first_tradable_at)
         asset.alert_dedup_key = kraken_spot_listing_dedup_key(asset.canonical_base)
+        if self._publisher is None:
+            asset.alert_pending = True
+            return False
+        page = self._build_listing_page(
+            asset,
+            exchange_base=exchange_base,
+            observed_at=observed_at,
+        )
+        try:
+            await self._publisher(KRAKEN_SPOT_NEW_LISTING_TOPIC, page)
+        except Exception as exc:
+            logger.warning(
+                "Listing alert publish failed for {asset} ({err}); keeping pending",
+                asset=asset.canonical_base,
+                err=type(exc).__name__,
+            )
+            asset.alert_pending = True
+            return False
+        asset.alert_pending = False
+        asset.alert_emitted_at = observed_at
         return True
+
+    async def flush_pending_alerts(
+        self,
+        *,
+        observed_at: datetime,
+    ) -> list[ListingObservationEvent]:
+        """Publish any pending alerts accumulated during dry runs or publish errors.
+
+        Args:
+            observed_at: UTC timestamp stamped onto flushed bus notices.
+
+        Returns:
+            ``NEW_BASE_ASSET`` events for every pending asset published on this flush.
+        """
+        if self._publisher is None:
+            return []
+        events: list[ListingObservationEvent] = []
+        for asset in sorted(self._state.assets.values(), key=lambda item: item.canonical_base):
+            if not asset.alert_pending:
+                continue
+            tradable_pair = next(
+                (st for _, st in sorted(asset.pairs.items()) if st.status in _TRADABLE_STATUSES),
+                None,
+            )
+            if tradable_pair is None:
+                continue
+            emitted = await self._maybe_emit_listing_alert(
+                asset,
+                exchange_base=tradable_pair.exchange_base,
+                observed_at=observed_at,
+                allow_emit=True,
+            )
+            if emitted:
+                events.append(
+                    ListingObservationEvent(
+                        kind=ListingEventKind.NEW_BASE_ASSET,
+                        canonical_base=asset.canonical_base,
+                        pair=tradable_pair.symbol,
+                        observed_at=observed_at,
+                        detail="flushed pending listing alert",
+                        alert_emitted=True,
+                    )
+                )
+        if events:
+            self._store.save(self._state)
+        return events
 
     def record_feed_subscription_ack(
         self,

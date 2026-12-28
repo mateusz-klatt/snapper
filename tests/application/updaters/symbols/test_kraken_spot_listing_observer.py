@@ -705,6 +705,21 @@ async def test_observer_edge_cases_cover_persistence_errors_partial_delists_and_
         config=ObserverConfig(rename_pairs=(("OLD_BTC", "BTC"), ("LATE_OLD", "LATE_NEW"))),
     )
     assert "OLD_BTC" in reloaded.state.assets["BTC"].aliases
+    await reloaded.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(
+                _pair("BTC/USD", "BTC", "USD", "halted"),
+                _pair("BTC/EUR", "BTC", "EUR", "online"),
+                _pair("TWO/USD", "TWO", "USD", "online"),
+                _pair("TWO/EUR", "TWO", "EUR", "online"),
+                _pair("HALTBASE/USD", "HALTBASE", "USD", "halted"),
+            ),
+            observed_at=_ts(0, seconds=30),
+            reconnect_epoch=1,
+        )
+    )
 
     halt_new_quote = await reloaded.process_frame(
         KrakenInstrumentFrame(
@@ -753,7 +768,9 @@ async def test_observer_edge_cases_cover_persistence_errors_partial_delists_and_
         )
     )
     assert [e.kind for e in promoted_by_quote] == [ListingEventKind.NEW_BASE_ASSET]
-    assert promoted_by_quote[0].alert_emitted is True
+    assert promoted_by_quote[0].alert_emitted is False
+    assert reloaded.state.assets["STAGE"].alert_pending is True
+    assert reloaded.state.assets["STAGE"].alert_emitted_at is None
 
     partial_delist = await reloaded.process_frame(
         KrakenInstrumentFrame(
@@ -853,3 +870,286 @@ async def test_observer_edge_cases_cover_persistence_errors_partial_delists_and_
         )
     )
     assert [e.kind for e in res_fail] == [ListingEventKind.RECOVERY_RECONCILED]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_and_publish_failure_preserve_pending_eligibility_until_flushed(
+    tmp_path: Path,
+) -> None:
+    """Keep alert eligibility pending across dry runs and publish errors until flushed.
+
+    Given: A dry-run observer (``alert_publisher=None``) that observes two newly
+        tradable assets (one remaining online and one later delisted), plus an
+        observer with a transiently failing publisher.
+    When: Dry-run frames run, state is reloaded with a failing publisher, and finally
+        a healthy publisher calls ``flush_pending_alerts``.
+    Then: Dry runs and failed publishes keep ``alert_pending=True`` and
+        ``alert_emitted_at=None``; flushing with a healthy publisher delivers every
+        still-tradable pending asset once and skips delisted assets without error.
+    """
+    store = KrakenSpotListingStateStore(tmp_path / "pending_state.json")
+    dry_observer = KrakenSpotListingObserver(state_store=store)
+    await dry_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(0),
+            reconnect_epoch=1,
+        )
+    )
+    dry_events = await dry_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(
+                _pair("DRYCOIN/USD", "DRYCOIN", "USD", "online"),
+                _pair("GONECOIN/USD", "GONECOIN", "USD", "online"),
+            ),
+            observed_at=_ts(1),
+            reconnect_epoch=1,
+        )
+    )
+    assert [e.alert_emitted for e in dry_events] == [False, False]
+    assert dry_observer.state.assets["DRYCOIN"].alert_pending is True
+    assert dry_observer.state.assets["DRYCOIN"].alert_emitted_at is None
+    assert await dry_observer.flush_pending_alerts(observed_at=_ts(2)) == []
+
+    await dry_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(_pair("GONECOIN/USD", "GONECOIN", "USD", "delisted"),),
+            observed_at=_ts(3),
+            reconnect_epoch=1,
+        )
+    )
+
+    async def failing_publisher(_topic: str, _page: KrakenSpotNewListingPage) -> None:
+        raise RuntimeError("bus unavailable")
+
+    failing_observer = KrakenSpotListingObserver(
+        state_store=store,
+        alert_publisher=failing_publisher,
+    )
+    assert failing_observer.state.assets["DRYCOIN"].alert_pending is True
+    assert await failing_observer.flush_pending_alerts(observed_at=_ts(4)) == []
+    assert failing_observer.state.assets["DRYCOIN"].alert_pending is True
+    assert failing_observer.state.assets["DRYCOIN"].alert_emitted_at is None
+
+    published: list[tuple[str, KrakenSpotNewListingPage]] = []
+
+    async def healthy_publisher(topic: str, page: KrakenSpotNewListingPage) -> None:
+        published.append((topic, page))
+
+    live_observer = KrakenSpotListingObserver(
+        state_store=store,
+        alert_publisher=healthy_publisher,
+    )
+    flushed = await live_observer.flush_pending_alerts(observed_at=_ts(5))
+    assert [e.canonical_base for e in flushed] == ["DRYCOIN"]
+    assert flushed[0].alert_emitted is True
+    assert len(published) == 1
+    assert published[0][1].canonical_base == "DRYCOIN"
+    assert live_observer.state.assets["DRYCOIN"].alert_pending is False
+    assert live_observer.state.assets["DRYCOIN"].alert_emitted_at == _ts(5)
+    assert await live_observer.flush_pending_alerts(observed_at=_ts(6)) == []
+
+
+@pytest.mark.asyncio
+async def test_recovery_wave_cap_counts_known_post_only_assets_becoming_online(
+    tmp_path: Path,
+) -> None:
+    """Count previously observed ``post_only`` assets becoming online toward recovery wave cap.
+
+    Given: A seeded observer that already recorded two non-baseline assets in
+        ``post_only`` status and configures ``max_recovery_new_assets_before_wave_suppression=1``.
+    When: A reconnect snapshot transitions both ``post_only`` assets to ``online``
+        simultaneously, and separately transitions one ``post_only`` asset with
+        scoped catalog verification.
+    Then: The two-asset wave is suppressed with zero alerts, while the single
+        scoped-catalog-verified ``post_only``-to-``online`` transition emits one alert.
+    """
+    published: list[tuple[str, KrakenSpotNewListingPage]] = []
+
+    async def capture_alert(topic: str, page: KrakenSpotNewListingPage) -> None:
+        published.append((topic, page))
+
+    observer = KrakenSpotListingObserver(
+        state_store=KrakenSpotListingStateStore(tmp_path / "wave_post_only.json"),
+        alert_publisher=capture_alert,
+        config=ObserverConfig(max_recovery_new_assets_before_wave_suppression=1),
+    )
+    await observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(0),
+            reconnect_epoch=1,
+        )
+    )
+    await observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(
+                _pair("PRE1/USD", "PRE1", "USD", "post_only"),
+                _pair("PRE2/USD", "PRE2", "USD", "post_only"),
+            ),
+            observed_at=_ts(1),
+            reconnect_epoch=1,
+        )
+    )
+    wave = await observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(
+                _pair("BTC/USD", "BTC", "USD", "online"),
+                _pair("PRE1/USD", "PRE1", "USD", "online"),
+                _pair("PRE2/USD", "PRE2", "USD", "online"),
+            ),
+            observed_at=_ts(2),
+            reconnect_epoch=2,
+        )
+    )
+    assert any("suppressed alert wave" in e.detail for e in wave)
+    assert published == []
+
+    fetcher = _StubCatalogFetcher(pairs=(_pair("PRE3/USD", "PRE3", "USD", "online"),))
+    scoped_observer = KrakenSpotListingObserver(
+        state_store=KrakenSpotListingStateStore(tmp_path / "single_post_only.json"),
+        alert_publisher=capture_alert,
+        catalog_fetcher=fetcher,
+        config=ObserverConfig(max_recovery_new_assets_before_wave_suppression=1),
+    )
+    await scoped_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(0),
+            reconnect_epoch=1,
+        )
+    )
+    await scoped_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(_pair("PRE3/USD", "PRE3", "USD", "post_only"),),
+            observed_at=_ts(1),
+            reconnect_epoch=1,
+        )
+    )
+    await scoped_observer.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(
+                KrakenInstrumentAssetRecord(asset_id="XBTALIAS", altname="BTC", aclass="currency"),
+            ),
+            pairs=(
+                _pair("BTC/USD", "BTC", "USD", "online"),
+                _pair("XBTALIAS/USD", "XBTALIAS", "USD", "online"),
+                _pair("PRE3/USD", "PRE3", "USD", "online"),
+            ),
+            observed_at=_ts(2),
+            reconnect_epoch=2,
+        )
+    )
+    assert fetcher.calls == [(("PRE3/USD",), ("PRE3",))]
+    assert [page.canonical_base for _, page in published] == ["PRE3"]
+
+
+@pytest.mark.asyncio
+async def test_warm_start_resets_overflow_bookkeeping_and_deduplicates_recovery_rest(
+    tmp_path: Path,
+) -> None:
+    """Reset overflow counters across warm restarts and deduplicate recovery REST calls.
+
+    Given: A persisted observer state saved after ``overflow_count_before=3`` at
+        ``reconnect_epoch=1``.
+    When: A restarted observer starts a fresh stream epoch at ``reconnect_epoch=1``
+        and ``overflow_count_before=0``, receives repeated updates before the recovery
+        snapshot, reconciles the snapshot, and then sees ``overflow_count_before=1``.
+    Then: The warm-start update defers alerts and queries scoped REST once for the
+        repeated pair, snapshot recovery resets ``last_overflow_count`` to ``0``,
+        and the subsequent ``overflow_count_before=1`` frame triggers recovery mode.
+    """
+    store = KrakenSpotListingStateStore(tmp_path / "warm_state.json")
+    published: list[tuple[str, KrakenSpotNewListingPage]] = []
+
+    async def capture_alert(topic: str, page: KrakenSpotNewListingPage) -> None:
+        published.append((topic, page))
+
+    initial = KrakenSpotListingObserver(state_store=store, alert_publisher=capture_alert)
+    await initial.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(0),
+            reconnect_epoch=1,
+            overflow_count_before=0,
+        )
+    )
+    await initial.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(1),
+            reconnect_epoch=1,
+            overflow_count_before=3,
+        )
+    )
+    assert initial.state.last_overflow_count == 3
+
+    fetcher = _StubCatalogFetcher(pairs=(_pair("WARM/USD", "WARM", "USD", "online"),))
+    restarted = KrakenSpotListingObserver(
+        state_store=store,
+        alert_publisher=capture_alert,
+        catalog_fetcher=fetcher,
+    )
+    for minute in (2, 3, 4):
+        deferred = await restarted.process_frame(
+            KrakenInstrumentFrame(
+                frame_type="update",
+                assets=(),
+                pairs=(_pair("WARM/USD", "WARM", "USD", "online"),),
+                observed_at=_ts(minute),
+                reconnect_epoch=1,
+                overflow_count_before=0,
+            )
+        )
+        assert [e.kind for e in deferred] == [ListingEventKind.RECOVERY_RECONCILED]
+    assert len(fetcher.calls) == 1
+    assert restarted.state.last_overflow_count == 0
+    assert published == []
+
+    await restarted.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(5),
+            reconnect_epoch=1,
+            overflow_count_before=0,
+        )
+    )
+    assert restarted.state.awaiting_recovery_snapshot is False
+    assert restarted.state.last_overflow_count == 0
+
+    after_overflow = await restarted.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(_pair("POSTOV/USD", "POSTOV", "USD", "online"),),
+            observed_at=_ts(6),
+            reconnect_epoch=1,
+            overflow_count_before=1,
+        )
+    )
+    assert [e.kind for e in after_overflow] == [ListingEventKind.RECOVERY_RECONCILED]
+    assert restarted.state.awaiting_recovery_snapshot is True
+    assert published == []

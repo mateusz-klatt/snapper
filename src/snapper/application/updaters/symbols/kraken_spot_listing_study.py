@@ -1,10 +1,13 @@
 """Paper outcome evaluator for newly tradable Kraken Spot crypto listings.
 
 Evaluates 5-minute, 1-hour, and 24-hour paper outcomes after a crypto Spot asset
-becomes tradable on Kraken, measuring spread, order-book depth, cumulative
-traded volume, book-walking fills, slippage, trading fees, missing feeds, and
-delistings. Strictly separates the verified low-cap cohort from the broad
-listing cohort without placing any orders or mutating live trading state.
+becomes tradable on Kraken, measuring spread, USD-converted order-book depth,
+observed cumulative traded volume, book-walking fills, slippage, trading fees,
+missing feeds, and delistings. Enforces strict causal ordering (entry before
+exit, market cap observed by classification time), requires explicit USD quote
+currency or timestamped FX conversion, distinguishes missing trade coverage from
+confirmed zero turnover, and keeps the verified low-cap cohort strictly separate
+from the broad listing cohort without placing any orders or mutating live state.
 """
 
 import math
@@ -21,6 +24,7 @@ from snapper.core.json_types import JsonValue
 
 HORIZON_MINUTES: Final[tuple[int, ...]] = (5, 60, 1440)
 _BPS_SCALE: Final[float] = 10_000.0
+_USD_QUOTE_CODES: Final[frozenset[str]] = frozenset({"USD", "ZUSD"})
 
 HorizonStatus = Literal["measurable", "partial_fill", "unfillable", "missing_feed", "delisted"]
 MarketCapMatchStatus = Literal["matched", "unknown", "ambiguous"]
@@ -55,6 +59,15 @@ class TradePrint:
 
 
 @dataclass(frozen=True, slots=True)
+class QuoteUsdRate:
+    """Timestamped FX conversion factor from one pair quote currency to USD."""
+
+    timestamp: datetime
+    quote_currency: str
+    usd_per_quote: float
+
+
+@dataclass(frozen=True, slots=True)
 class PaperStudyConfig:
     """Parameters governing realistic paper execution and cohort classification.
 
@@ -63,14 +76,18 @@ class PaperStudyConfig:
         taker_fee_bps: Per-leg Kraken Spot taker fee in basis points.
         low_cap_threshold_usd: Maximum verified circulating market cap for the
             separate low-cap cohort.
-        max_quote_staleness_seconds: Maximum age of a book snapshot accepted at
-            entry or at a horizon checkpoint before treating the feed as missing.
+        max_quote_staleness_seconds: Maximum age of a book snapshot or FX rate
+            accepted at entry or at a horizon checkpoint before treating the
+            feed as missing.
+        max_market_cap_age_seconds: Maximum point-in-time market-cap age prior
+            to classification before rejecting it as stale.
     """
 
     notional_usd: float = 100.0
     taker_fee_bps: float = 40.0
     low_cap_threshold_usd: float = 100_000_000.0
     max_quote_staleness_seconds: float = 60.0
+    max_market_cap_age_seconds: float = 86_400.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +114,9 @@ class ListingPaperInput:
     market_cap: MarketCapEvidence
     book_snapshots: tuple[BookSnapshot, ...]
     trades: tuple[TradePrint, ...]
+    trade_coverage_start: datetime | None = None
+    trade_coverage_end: datetime | None = None
+    quote_to_usd_rates: tuple[QuoteUsdRate, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +125,7 @@ class FillSimulation:
 
     filled_base: float
     filled_notional_usd: float
-    vwap: float | None
+    vwap_usd: float | None
     fill_ratio: float
     slippage_bps: float | None
     fee_usd: float
@@ -123,9 +143,10 @@ class HorizonOutcome:
     top_ask_depth_usd: float | None
     total_bid_depth_usd: float | None
     total_ask_depth_usd: float | None
-    cumulative_volume_base: float
-    cumulative_volume_usd: float
-    trade_count: int
+    trade_coverage_complete: bool
+    cumulative_volume_base: float | None
+    cumulative_volume_usd: float | None
+    trade_count: int | None
     entry_fill_ratio: float
     exit_fill_ratio: float
     entry_slippage_bps: float | None
@@ -142,6 +163,7 @@ class ListingStudyResult:
 
     canonical_base: str
     pair: str
+    quote_currency: str
     cohort: CohortName
     market_cap_status: MarketCapMatchStatus
     market_cap_usd: float | None
@@ -165,6 +187,7 @@ class CohortHorizonSummary:
     partial_or_unfillable_count: int
     missing_feed_count: int
     delisted_count: int
+    observed_volume_count: int
     median_spread_bps: float | None
     median_bid_depth_usd: float | None
     median_ask_depth_usd: float | None
@@ -208,6 +231,7 @@ class ListingStudyReport:
                 "taker_fee_bps": self.config.taker_fee_bps,
                 "low_cap_threshold_usd": self.config.low_cap_threshold_usd,
                 "max_quote_staleness_seconds": self.config.max_quote_staleness_seconds,
+                "max_market_cap_age_seconds": self.config.max_market_cap_age_seconds,
             },
             "listing_count": len(self.results),
             "low_cap_cohort": _cohort_to_dict(self.low_cap_cohort),
@@ -215,32 +239,103 @@ class ListingStudyReport:
         }
 
 
+def _extract_quote_currency(pair: str) -> str:
+    """Extract normalized quote currency from ``BASE/QUOTE`` or ``BASE-QUOTE``."""
+    for sep in ("/", "-"):
+        if sep in pair:
+            return pair.rsplit(sep, maxsplit=1)[1].strip().upper()
+    return ""
+
+
+def _resolve_usd_per_quote(
+    *,
+    quote_currency: str,
+    target_time: datetime,
+    rates: Sequence[QuoteUsdRate],
+    max_staleness_seconds: float,
+) -> float | None:
+    """Return ``1.0`` for USD or a fresh causal timestamped FX conversion rate."""
+    if quote_currency in _USD_QUOTE_CODES:
+        return 1.0
+    if not quote_currency:
+        return None
+    earliest = target_time - timedelta(seconds=max_staleness_seconds)
+    candidates = [
+        rate
+        for rate in rates
+        if rate.quote_currency.strip().upper() == quote_currency
+        and earliest <= rate.timestamp <= target_time
+        and math.isfinite(rate.usd_per_quote)
+        and rate.usd_per_quote > 0.0
+    ]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item.timestamp).usd_per_quote
+
+
+def _effective_market_cap(
+    market_cap: MarketCapEvidence,
+    *,
+    reference_at: datetime,
+    max_age_seconds: float,
+) -> MarketCapEvidence:
+    """Enforce causal provenance: source and timestamp must be known by ``reference_at``."""
+    if market_cap.status != "matched":
+        return MarketCapEvidence(status=market_cap.status)
+    value = market_cap.circulating_market_cap_usd
+    if value is None or not math.isfinite(value) or value <= 0.0:
+        return MarketCapEvidence(status="unknown")
+    if not market_cap.source or not market_cap.source.strip():
+        return MarketCapEvidence(status="unknown")
+    observed_at = market_cap.observed_at
+    if observed_at is None or observed_at.tzinfo is None:
+        return MarketCapEvidence(status="unknown")
+    age_seconds = (reference_at - observed_at).total_seconds()
+    if age_seconds < 0.0 or age_seconds > max_age_seconds:
+        return MarketCapEvidence(status="unknown")
+    return market_cap
+
+
 def classify_study_cohort(
     market_cap: MarketCapEvidence,
     *,
     low_cap_threshold_usd: float,
+    reference_at: datetime | None = None,
+    max_age_seconds: float = 86_400.0,
 ) -> CohortName:
-    """Assign ``low_cap`` only on an unambiguous matched circulating cap at or below threshold.
+    """Assign ``low_cap`` only on an unambiguous matched cap known by classification time.
 
     Args:
         market_cap: Point-in-time circulating market-cap resolution for the asset.
         low_cap_threshold_usd: Inclusive upper bound in USD for the low-cap cohort.
+        reference_at: Optional classification timestamp enforcing causal provenance
+            (no future-dated or stale market caps). When omitted, source, positive
+            finite value, and timezone-aware timestamp are still required.
+        max_age_seconds: Maximum allowed age prior to ``reference_at``.
 
     Returns:
         ``"low_cap"`` when unambiguously matched at or below threshold, else ``"broad"``.
     """
-    if market_cap.status != "matched":
+    check_time = reference_at if reference_at is not None else market_cap.observed_at
+    if check_time is None:
         return "broad"
-    value = market_cap.circulating_market_cap_usd
-    if value is None or not math.isfinite(value) or value <= 0.0:
+    validated = _effective_market_cap(
+        market_cap, reference_at=check_time, max_age_seconds=max_age_seconds
+    )
+    if validated.status != "matched" or validated.circulating_market_cap_usd is None:
         return "broad"
-    return "low_cap" if value <= low_cap_threshold_usd else "broad"
+    return "low_cap" if validated.circulating_market_cap_usd <= low_cap_threshold_usd else "broad"
 
 
-def _valid_levels(levels: Sequence[BookLevel], *, descending: bool) -> list[BookLevel]:
-    """Keep strictly positive finite book levels ordered from best to deepest."""
+def _valid_levels(
+    levels: Sequence[BookLevel],
+    *,
+    descending: bool,
+    usd_per_quote: float,
+) -> list[BookLevel]:
+    """Keep strictly positive finite book levels converted into USD prices."""
     cleaned = [
-        lvl
+        BookLevel(price=lvl.price * usd_per_quote, quantity=lvl.quantity)
         for lvl in levels
         if math.isfinite(lvl.price)
         and math.isfinite(lvl.quantity)
@@ -251,12 +346,14 @@ def _valid_levels(levels: Sequence[BookLevel], *, descending: bool) -> list[Book
     return cleaned
 
 
-def _book_metrics(
+def _book_metrics_usd(
     snapshot: BookSnapshot,
+    *,
+    usd_per_quote: float,
 ) -> tuple[float, float, float, float, float, float, list[BookLevel], list[BookLevel]] | None:
-    """Extract mid, spread, and USD depth from one non-crossed book snapshot."""
-    bids = _valid_levels(snapshot.bids, descending=True)
-    asks = _valid_levels(snapshot.asks, descending=False)
+    """Extract USD mid, spread, and depth from one non-crossed book snapshot."""
+    bids = _valid_levels(snapshot.bids, descending=True, usd_per_quote=usd_per_quote)
+    asks = _valid_levels(snapshot.asks, descending=False, usd_per_quote=usd_per_quote)
     if not bids or not asks:
         return None
     best_bid = bids[0].price
@@ -285,10 +382,10 @@ def _walk_buy_asks(
     asks: Sequence[BookLevel],
     *,
     notional_usd: float,
-    reference_mid: float,
+    reference_mid_usd: float,
     taker_fee_bps: float,
 ) -> FillSimulation:
-    """Simulate a paper market buy walking ascending ask levels for ``notional_usd``."""
+    """Simulate a paper market buy walking ascending USD-converted ask levels."""
     remaining_usd = notional_usd
     filled_base = 0.0
     spent_usd = 0.0
@@ -300,21 +397,21 @@ def _walk_buy_asks(
         remaining_usd -= take_usd
         if remaining_usd <= 1e-12:
             break
-    vwap = spent_usd / filled_base
+    vwap_usd = spent_usd / filled_base
     fill_ratio = min(1.0, spent_usd / notional_usd)
-    slippage_bps = ((vwap - reference_mid) / reference_mid) * _BPS_SCALE
+    slippage_bps = ((vwap_usd - reference_mid_usd) / reference_mid_usd) * _BPS_SCALE
     fee_usd = spent_usd * (taker_fee_bps / _BPS_SCALE)
-    return FillSimulation(filled_base, spent_usd, vwap, fill_ratio, slippage_bps, fee_usd)
+    return FillSimulation(filled_base, spent_usd, vwap_usd, fill_ratio, slippage_bps, fee_usd)
 
 
 def _walk_sell_bids(
     bids: Sequence[BookLevel],
     *,
     base_quantity: float,
-    reference_mid: float,
+    reference_mid_usd: float,
     taker_fee_bps: float,
 ) -> FillSimulation:
-    """Simulate a paper market sell walking descending bid levels for ``base_quantity``."""
+    """Simulate a paper market sell walking descending USD-converted bid levels."""
     remaining_base = base_quantity
     sold_base = 0.0
     proceeds_usd = 0.0
@@ -325,60 +422,89 @@ def _walk_sell_bids(
         remaining_base -= take_base
         if remaining_base <= 1e-12:
             break
-    vwap = proceeds_usd / sold_base
+    vwap_usd = proceeds_usd / sold_base
     fill_ratio = min(1.0, sold_base / base_quantity)
-    slippage_bps = ((reference_mid - vwap) / reference_mid) * _BPS_SCALE
+    slippage_bps = ((reference_mid_usd - vwap_usd) / reference_mid_usd) * _BPS_SCALE
     fee_usd = proceeds_usd * (taker_fee_bps / _BPS_SCALE)
-    return FillSimulation(sold_base, proceeds_usd, vwap, fill_ratio, slippage_bps, fee_usd)
+    return FillSimulation(sold_base, proceeds_usd, vwap_usd, fill_ratio, slippage_bps, fee_usd)
 
 
-def _latest_fresh_snapshot(
+def _latest_fresh_post_entry_snapshot(
     snapshots: Sequence[BookSnapshot],
     *,
+    after_entry_at: datetime,
     target_time: datetime,
     max_staleness_seconds: float,
 ) -> BookSnapshot | None:
-    """Return the latest snapshot at or before ``target_time`` within staleness bounds."""
+    """Return the latest snapshot strictly after ``after_entry_at`` within staleness bounds."""
     earliest = target_time - timedelta(seconds=max_staleness_seconds)
-    candidates = [s for s in snapshots if earliest <= s.timestamp <= target_time]
+    candidates = [
+        snap
+        for snap in snapshots
+        if snap.timestamp > after_entry_at and earliest <= snap.timestamp <= target_time
+    ]
     if not candidates:
         return None
     return max(candidates, key=lambda snap: snap.timestamp)
 
 
 def _first_entry_snapshot(
-    snapshots: Sequence[BookSnapshot],
+    listing: ListingPaperInput,
     *,
+    quote_currency: str,
     entry_floor: datetime,
-    max_wait_seconds: float,
-) -> BookSnapshot | None:
-    """Return the earliest valid snapshot at or after ``entry_floor`` within wait budget."""
-    ceiling = entry_floor + timedelta(seconds=max_wait_seconds)
-    candidates = [s for s in snapshots if entry_floor <= s.timestamp <= ceiling]
+    config: PaperStudyConfig,
+) -> tuple[BookSnapshot, float] | None:
+    """Return the earliest valid USD-convertible entry snapshot within the wait budget."""
+    ceiling = entry_floor + timedelta(seconds=config.max_quote_staleness_seconds)
+    candidates = [s for s in listing.book_snapshots if entry_floor <= s.timestamp <= ceiling]
     if not candidates:
         return None
     for snap in sorted(candidates, key=lambda item: item.timestamp):
-        if _book_metrics(snap) is not None:
-            return snap
+        fx = _resolve_usd_per_quote(
+            quote_currency=quote_currency,
+            target_time=snap.timestamp,
+            rates=listing.quote_to_usd_rates,
+            max_staleness_seconds=config.max_quote_staleness_seconds,
+        )
+        if fx is None:
+            continue
+        if _book_metrics_usd(snap, usd_per_quote=fx) is not None:
+            return snap, fx
     return None
 
 
 def _window_volume(
-    trades: Sequence[TradePrint],
+    listing: ListingPaperInput,
     *,
+    quote_currency: str,
     start_at: datetime,
     end_at: datetime,
-) -> tuple[float, float, int]:
-    """Accumulate base volume, USD turnover, and print count across ``(start_at, end_at]``."""
+    max_staleness_seconds: float,
+) -> tuple[bool, float | None, float | None, int | None]:
+    """Compute observed trade volume or report unavailable when trade coverage is incomplete."""
+    cov_start = listing.trade_coverage_start
+    cov_end = listing.trade_coverage_end
+    if cov_start is None or cov_end is None or cov_start > start_at or cov_end < end_at:
+        return False, None, None, None
     base_vol = 0.0
     usd_vol = 0.0
     count = 0
-    for trade in trades:
-        if start_at < trade.timestamp <= end_at and trade.price > 0.0 and trade.size > 0.0:
-            base_vol += trade.size
-            usd_vol += trade.price * trade.size
-            count += 1
-    return base_vol, usd_vol, count
+    for trade in listing.trades:
+        if not (start_at < trade.timestamp <= end_at and trade.price > 0.0 and trade.size > 0.0):
+            continue
+        fx = _resolve_usd_per_quote(
+            quote_currency=quote_currency,
+            target_time=trade.timestamp,
+            rates=listing.quote_to_usd_rates,
+            max_staleness_seconds=max_staleness_seconds,
+        )
+        if fx is None:
+            return False, None, None, None
+        base_vol += trade.size
+        usd_vol += trade.price * trade.size * fx
+        count += 1
+    return True, base_vol, usd_vol, count
 
 
 def _empty_horizon_outcome(
@@ -386,11 +512,11 @@ def _empty_horizon_outcome(
     horizon_minutes: int,
     checkpoint_at: datetime,
     status: HorizonStatus,
-    volume: tuple[float, float, int],
+    volume: tuple[bool, float | None, float | None, int | None],
     entry_fill_ratio: float,
 ) -> HorizonOutcome:
-    """Build a missing-feed or delisted horizon outcome without fabricating returns."""
-    vol_base, vol_usd, trade_count = volume
+    """Build a missing-feed, unfillable, or delisted horizon outcome without fabricating returns."""
+    cov_complete, vol_base, vol_usd, trade_count = volume
     return HorizonOutcome(
         horizon_minutes=horizon_minutes,
         checkpoint_at=checkpoint_at,
@@ -400,6 +526,7 @@ def _empty_horizon_outcome(
         top_ask_depth_usd=None,
         total_bid_depth_usd=None,
         total_ask_depth_usd=None,
+        trade_coverage_complete=cov_complete,
         cumulative_volume_base=vol_base,
         cumulative_volume_usd=vol_usd,
         trade_count=trade_count,
@@ -414,17 +541,62 @@ def _empty_horizon_outcome(
     )
 
 
+def _resolve_exit_metrics(
+    *,
+    listing: ListingPaperInput,
+    quote_currency: str,
+    entry_at: datetime,
+    checkpoint_at: datetime,
+    config: PaperStudyConfig,
+) -> tuple[
+    HorizonStatus | None,
+    tuple[float, float, float, float, float, float, list[BookLevel], list[BookLevel]] | None,
+]:
+    """Resolve fresh post-entry USD book metrics at ``checkpoint_at`` or a failure status."""
+    snap = _latest_fresh_post_entry_snapshot(
+        listing.book_snapshots,
+        after_entry_at=entry_at,
+        target_time=checkpoint_at,
+        max_staleness_seconds=config.max_quote_staleness_seconds,
+    )
+    if snap is None:
+        return "missing_feed", None
+    exit_fx = _resolve_usd_per_quote(
+        quote_currency=quote_currency,
+        target_time=snap.timestamp,
+        rates=listing.quote_to_usd_rates,
+        max_staleness_seconds=config.max_quote_staleness_seconds,
+    )
+    if exit_fx is None:
+        return "missing_feed", None
+    metrics = _book_metrics_usd(snap, usd_per_quote=exit_fx)
+    if metrics is None:
+        return "unfillable", None
+    return None, metrics
+
+
 def _evaluate_horizon(
     *,
     listing: ListingPaperInput,
+    quote_currency: str,
     horizon_minutes: int,
     entry_context: tuple[datetime, float, FillSimulation] | None,
     config: PaperStudyConfig,
 ) -> HorizonOutcome:
-    """Evaluate one horizon checkpoint against entry fill, fees, slippage, and book depth."""
+    """Evaluate one horizon checkpoint enforcing causal entry-before-exit ordering."""
     checkpoint_at = listing.first_tradable_at + timedelta(minutes=horizon_minutes)
-    vol_start = entry_context[0] if entry_context is not None else listing.first_tradable_at
-    volume = _window_volume(listing.trades, start_at=vol_start, end_at=checkpoint_at)
+    vol_start = (
+        entry_context[0]
+        if entry_context is not None and entry_context[0] < checkpoint_at
+        else listing.first_tradable_at
+    )
+    volume = _window_volume(
+        listing,
+        quote_currency=quote_currency,
+        start_at=vol_start,
+        end_at=checkpoint_at,
+        max_staleness_seconds=config.max_quote_staleness_seconds,
+    )
     entry_ratio = entry_context[2].fill_ratio if entry_context is not None else 0.0
     if listing.delisted_at is not None and listing.delisted_at <= checkpoint_at:
         return _empty_horizon_outcome(
@@ -434,7 +606,7 @@ def _evaluate_horizon(
             volume=volume,
             entry_fill_ratio=entry_ratio,
         )
-    if entry_context is None:
+    if entry_context is None or entry_context[0] >= checkpoint_at:
         return _empty_horizon_outcome(
             horizon_minutes=horizon_minutes,
             checkpoint_at=checkpoint_at,
@@ -442,34 +614,28 @@ def _evaluate_horizon(
             volume=volume,
             entry_fill_ratio=0.0,
         )
-    snap = _latest_fresh_snapshot(
-        listing.book_snapshots,
-        target_time=checkpoint_at,
-        max_staleness_seconds=config.max_quote_staleness_seconds,
+    entry_at, entry_mid, entry_fill = entry_context
+    failure_status, metrics = _resolve_exit_metrics(
+        listing=listing,
+        quote_currency=quote_currency,
+        entry_at=entry_at,
+        checkpoint_at=checkpoint_at,
+        config=config,
     )
-    if snap is None:
-        return _empty_horizon_outcome(
-            horizon_minutes=horizon_minutes,
-            checkpoint_at=checkpoint_at,
-            status="missing_feed",
-            volume=volume,
-            entry_fill_ratio=entry_ratio,
-        )
-    metrics = _book_metrics(snap)
     if metrics is None:
+        assert failure_status is not None
         return _empty_horizon_outcome(
             horizon_minutes=horizon_minutes,
             checkpoint_at=checkpoint_at,
-            status="unfillable",
+            status=failure_status,
             volume=volume,
             entry_fill_ratio=entry_ratio,
         )
-    _, entry_mid, entry_fill = entry_context
     mid, spread_bps, top_bid, top_ask, total_bid, total_ask, bids, _ = metrics
     exit_fill = _walk_sell_bids(
         bids,
         base_quantity=entry_fill.filled_base,
-        reference_mid=mid,
+        reference_mid_usd=mid,
         taker_fee_bps=config.taker_fee_bps,
     )
     return _assemble_filled_outcome(
@@ -486,12 +652,12 @@ def _assemble_filled_outcome(
     horizon_minutes: int,
     checkpoint_at: datetime,
     book_stats: tuple[float, float, float, float, float, float],
-    volume: tuple[float, float, int],
+    volume: tuple[bool, float | None, float | None, int | None],
     fills: tuple[float, FillSimulation, FillSimulation],
 ) -> HorizonOutcome:
-    """Compute gross/net returns and fill status from simulated entry and exit fills."""
+    """Compute gross/net USD returns and fill status from simulated entry and exit fills."""
     mid, spread_bps, top_bid, top_ask, total_bid, total_ask = book_stats
-    vol_base, vol_usd, trade_count = volume
+    cov_complete, vol_base, vol_usd, trade_count = volume
     entry_mid, entry_fill, exit_fill = fills
     full_roundtrip = entry_fill.fill_ratio >= 1.0 - 1e-9 and exit_fill.fill_ratio >= 1.0 - 1e-9
     status: HorizonStatus = "measurable" if full_roundtrip else "partial_fill"
@@ -518,6 +684,7 @@ def _assemble_filled_outcome(
         top_ask_depth_usd=top_ask,
         total_bid_depth_usd=total_bid,
         total_ask_depth_usd=total_ask,
+        trade_coverage_complete=cov_complete,
         cumulative_volume_base=vol_base,
         cumulative_volume_usd=vol_usd,
         trade_count=trade_count,
@@ -546,35 +713,49 @@ def evaluate_listing_paper_outcome(
         Per-listing paper evaluation result across all standard horizons.
     """
     study_config = config if config is not None else PaperStudyConfig()
-    cohort = classify_study_cohort(
-        listing.market_cap,
-        low_cap_threshold_usd=study_config.low_cap_threshold_usd,
-    )
+    quote_currency = _extract_quote_currency(listing.pair)
     entry_context: tuple[datetime, float, FillSimulation] | None = None
     entry_timestamp: datetime | None = None
     if listing.feed_subscribed_at is not None:
         entry_floor = max(listing.first_tradable_at, listing.feed_subscribed_at)
-        entry_snap = _first_entry_snapshot(
-            listing.book_snapshots,
+        entry_found = _first_entry_snapshot(
+            listing,
+            quote_currency=quote_currency,
             entry_floor=entry_floor,
-            max_wait_seconds=study_config.max_quote_staleness_seconds,
+            config=study_config,
         )
-        if entry_snap is not None:
-            metrics = _book_metrics(entry_snap)
+        if entry_found is not None:
+            entry_snap, entry_fx = entry_found
+            metrics = _book_metrics_usd(entry_snap, usd_per_quote=entry_fx)
             assert metrics is not None
             entry_mid = metrics[0]
             asks = metrics[7]
             entry_fill = _walk_buy_asks(
                 asks,
                 notional_usd=study_config.notional_usd,
-                reference_mid=entry_mid,
+                reference_mid_usd=entry_mid,
                 taker_fee_bps=study_config.taker_fee_bps,
             )
             entry_timestamp = entry_snap.timestamp
             entry_context = (entry_snap.timestamp, entry_mid, entry_fill)
+    classification_time = (
+        entry_timestamp if entry_timestamp is not None else listing.first_tradable_at
+    )
+    effective_cap = _effective_market_cap(
+        listing.market_cap,
+        reference_at=classification_time,
+        max_age_seconds=study_config.max_market_cap_age_seconds,
+    )
+    cohort = classify_study_cohort(
+        effective_cap,
+        low_cap_threshold_usd=study_config.low_cap_threshold_usd,
+        reference_at=classification_time,
+        max_age_seconds=study_config.max_market_cap_age_seconds,
+    )
     horizons = {
         minutes: _evaluate_horizon(
             listing=listing,
+            quote_currency=quote_currency,
             horizon_minutes=minutes,
             entry_context=entry_context,
             config=study_config,
@@ -594,9 +775,10 @@ def evaluate_listing_paper_outcome(
     return ListingStudyResult(
         canonical_base=listing.canonical_base,
         pair=listing.pair,
+        quote_currency=quote_currency,
         cohort=cohort,
-        market_cap_status=listing.market_cap.status,
-        market_cap_usd=listing.market_cap.circulating_market_cap_usd,
+        market_cap_status=effective_cap.status,
+        market_cap_usd=effective_cap.circulating_market_cap_usd,
         first_observed_at=listing.first_observed_at,
         first_tradable_at=listing.first_tradable_at,
         feed_subscribed_at=listing.feed_subscribed_at,
@@ -622,7 +804,11 @@ def _summarize_cohort_horizon(
     spreads = [o.spread_bps for o in outcomes if o.spread_bps is not None]
     bid_depths = [o.total_bid_depth_usd for o in outcomes if o.total_bid_depth_usd is not None]
     ask_depths = [o.total_ask_depth_usd for o in outcomes if o.total_ask_depth_usd is not None]
-    volumes = [o.cumulative_volume_usd for o in outcomes]
+    volumes = [
+        o.cumulative_volume_usd
+        for o in outcomes
+        if o.trade_coverage_complete and o.cumulative_volume_usd is not None
+    ]
     gross_returns = [o.gross_return_bps for o in outcomes if o.gross_return_bps is not None]
     net_returns = [o.net_return_bps for o in outcomes if o.net_return_bps is not None]
     total_costs = [
@@ -641,6 +827,7 @@ def _summarize_cohort_horizon(
         ),
         missing_feed_count=sum(1 for o in outcomes if o.status == "missing_feed"),
         delisted_count=sum(1 for o in outcomes if o.status == "delisted"),
+        observed_volume_count=len(volumes),
         median_spread_bps=_safe_median(spreads),
         median_bid_depth_usd=_safe_median(bid_depths),
         median_ask_depth_usd=_safe_median(ask_depths),
@@ -686,6 +873,7 @@ def _cohort_to_dict(cohort: CohortStudySummary) -> JsonObject:
             "partial_or_unfillable_count": summary.partial_or_unfillable_count,
             "missing_feed_count": summary.missing_feed_count,
             "delisted_count": summary.delisted_count,
+            "observed_volume_count": summary.observed_volume_count,
             "median_spread_bps": summary.median_spread_bps,
             "median_bid_depth_usd": summary.median_bid_depth_usd,
             "median_ask_depth_usd": summary.median_ask_depth_usd,
