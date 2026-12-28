@@ -357,8 +357,8 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
 ) -> None:
     """Keep slow background detail reads from turning follow-up pages into unknown.
 
-    Given: A latched halt where reading open positions takes 0.35 s, exceeding
-        the interactive 0.25 s default timeout but well below the 5 s paging budget.
+    Given: A latched halt where reading open positions takes a little longer than the
+        interactive default timeout, but far less than the 5 s paging budget.
     When: ``read_halt_protection`` runs with its default budget and then
         ``LiveHaltPagingScanner`` runs at ``latched_at + 5 min``.
     Then: The default interactive read degrades to ``unknown`` while the pager
@@ -370,7 +370,7 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
     assert started is not None
 
     async def slow_positions(_session: object) -> tuple[HaltOpenPosition, ...]:
-        await asyncio.sleep(0.35)
+        await asyncio.sleep(live_halt_protection._DETAILS_TIMEOUT_SECONDS + 0.1)
         return (HaltOpenPosition(HALT_WALLET, "BTC-USD", "long", 1.5),)
 
     monkeypatch.setattr(live_halt_protection, "_open_positions", slow_positions)
@@ -800,7 +800,8 @@ def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
         kept reducing orders, plus one single oversized order identifier.
     When: ``_protection_body`` formats each summary.
     Then: Every summary stays at most 500 characters, retains its section
-        headers and remainder counts, and leaves short positions intact.
+        headers and remainder counts, leaves short positions intact and names
+        kept orders that could not be read.
     """
     cancels = tuple(
         HaltProtectiveCancel(
@@ -811,7 +812,7 @@ def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
     one_pos = (HaltOpenPosition(HALT_WALLET, "BTC-EUR", "short", 2.5),)
     body = live_halt_paging._protection_body(HaltProtection("known", cancels, one_pos))
     assert len(body) <= 500
-    assert "Open positions: BTC-EUR short 2.5." in body
+    assert body.endswith("Open positions: BTC-EUR short 2.5. Kept reducing orders: unknown.")
     assert "(+" in body and "more)" in body
 
     many_pos = tuple(

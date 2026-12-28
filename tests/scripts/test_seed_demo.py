@@ -653,6 +653,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "paired_execution_halts",
         "paired_execution_legs",
         "portfolio_drift_episodes",
+        "portfolio_margin_cash_cuts",
         "portfolio_pnl_correction_frontiers",
         "portfolio_pnl_opening_checkpoints",
         "portfolio_pnl_points",
@@ -696,6 +697,10 @@ the alias fixture happens to leave empty.
 ``venue_ledger_entries`` and ``venue_ledger_cursors`` (migration 0074) and
 ``venue_ledger_window_observations`` (migration 0090) record live Kraken
 margin-ledger reads made by the executor. The demo seed never writes them.
+
+``portfolio_margin_cash_cuts`` (migration 0092) retains immutable reconciliation
+evidence. The demo seed excludes cuts and their source receipts from alias
+normalization so the stored wallet scope continues to agree.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
@@ -1109,8 +1114,8 @@ class TestImmutableLedgerExclusion:
         Given: the migrated schema,
         When: :func:`seed_demo._immutable_ledger_table_names` is compared
             against the physical schema,
-        Then: it names all centrally registered ledgers plus ``venue_events``
-            and the spot reconciliation anchor, and all carry a
+        Then: it names all centrally registered ledgers plus venue events,
+            spot anchors, margin cash cuts and source receipts, and all carry a
             ``wallet_public_id`` column — so absent the skip the
             introspection loop WOULD rewrite them. Deriving the set from
             mapped models binds the guard to the physical table, not a
@@ -1140,10 +1145,12 @@ class TestImmutableLedgerExclusion:
             "native_account_read_outcomes",
             "native_account_identity_proofs",
             "native_account_authorities",
+            "portfolio_margin_cash_cuts",
             "portfolio_spot_reconciliation_anchors",
             "private_source_ownership_receipts",
             "submission_unit_admissions",
             "venue_events",
+            "venue_ledger_window_observations",
         }
         with engine.connect() as conn:
             wallet_scoped = _wallet_scoped_schema_tables(conn)
@@ -1163,6 +1170,8 @@ class TestImmutableLedgerExclusion:
             "futures_inventory_read_outcomes",
             "futures_product_read_attempts",
             "futures_product_read_outcomes",
+            "portfolio_margin_cash_cuts",
+            "venue_ledger_window_observations",
         ),
     )
     def test_normalization_preserves_sealed_financial_evidence_without_attempting_update(

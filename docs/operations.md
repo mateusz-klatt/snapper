@@ -2644,12 +2644,21 @@ configured database.
 5. Every owner of an active live wallet and every user with `reset:live_halt`
     gets a safety-critical `live_halt_latched` alert on the next notification scan.
     The first alert reports that cancels are pending and position details are
-    unknown. The scanner sends at most one follow-up per recipient and
-    episode, including across restarts. It waits for final protective cancel
-    outcomes and a successful post-stop inventory of open venue orders for
-    every exposed wallet. After five minutes it reports available facts and
-    what remains unknown, even if the venue is unreachable. Wallet owners see
-    their wallets. Reset permission holders see all available details.
+    unknown. The scanner sends at most one follow-up with all details per
+    recipient and episode, including across restarts. It waits for final
+    protective cancel outcomes and a successful post-stop inventory of open
+    venue orders for every exposed wallet. After five minutes it reports
+    available facts and what remains unknown, even if the venue is
+    unreachable. A failed database read is no fact, so the scanner repeats it
+    every five seconds. It sends one page about such a gap, with what it knows:
+    after five minutes in a row without a complete read, or five minutes after
+    the stop if a cancel has no final outcome. For a released stop it does so
+    only if there is something to report. Recipients who already have all
+    details don't get it. Once the reads work again, the follow-up with all
+    details still comes. If they show nothing to report, no further page is
+    sent. If the stop is released during a scan, the scanner drops what it has
+    read and looks again. Wallet owners see their wallets. Reset permission
+    holders see all available details.
 
 A Kraken close can be placed as soon as the unclaimed position covers it.
 When the wallet reserves a proven reduction under the latch, it records the
@@ -2675,6 +2684,11 @@ An empty `open_positions` list means the live projection is flat.
 `null` means the projection is unavailable. `protective_cancels_state`
 distinguishes pending and unknown evidence
 from known results. Refresh status for results recorded after the follow-up.
+A detail read that fails or takes too long leaves its part unknown and never
+undoes the stop. Each read has five seconds after a stop and one second in the
+status. The log line `Live halt detail unavailable` names the read, says
+whether it was still waiting for a database connection, and shows the time it
+took.
 A venue-confirmed cancellation of the order counts even when an earlier
 cancel request failed. Open positions may be without venue protection until
 you act.
@@ -2728,10 +2742,11 @@ executor also compares a kept order with the venue. The decision changes to
 cancel if the side differs, the quantity is larger, or the reduce-only flag is
 missing on a product where the venue enforces it.
 
-The follow-up alert lists the kept orders. If the decision changes from keep to
-cancel, the owners of that wallet and users with `reset:live_halt` get a
-separate alert. Confirm the outcome at the venue before replacing protection.
-The decisions are stored as `live-halt-order-decision` control records.
+The follow-up alert lists the kept orders, or calls them unknown if they
+couldn't be read. If the decision changes from keep to cancel, the owners of
+that wallet and users with `reset:live_halt` get a separate alert. Confirm the
+outcome at the venue before replacing protection. The decisions are stored as
+`live-halt-order-decision` control records.
 
 ### Orders while the latch is set
 

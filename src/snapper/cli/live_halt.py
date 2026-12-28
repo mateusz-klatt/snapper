@@ -8,6 +8,7 @@ import typer
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_sweep import LiveHaltSweepReport
 from snapper.application.trade.live_halt_sweep import stop_live_trading as commit_stop
 from snapper.cli.operator_support import database_identity
@@ -31,6 +32,8 @@ async def _stop(reason: str, operator: str) -> LiveHaltSweepReport:
 
 def _show_protection(protection: HaltProtection) -> None:
     """Print confirmed cancels and open position projections from the stop."""
+    if isinstance(protection, IncompleteHaltProtection):
+        typer.echo("Some details could not be read. The stop itself is set.")
     typer.echo(f"Protective cancel outcomes: {protection.protective_cancels_state}")
     for order in protection.cancelled_protective_orders or ():
         modifier = " reduce-only" if order.reduce_only else ""

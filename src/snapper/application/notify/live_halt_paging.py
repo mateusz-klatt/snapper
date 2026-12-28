@@ -26,6 +26,7 @@ from snapper.application.notify.rules.dedup import check_dedup_since
 from snapper.application.trade.live_halt_protection import HaltKeptOrder
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_halt_protection import read_kept_halt_orders
 from snapper.application.trade.live_halt_protection import read_revoked_kept_halt_orders
@@ -100,7 +101,8 @@ def build_live_halt_alert_row(
         user_public_id: Recipient.
         operator_public_id: Owning operator of the recipient, when known.
         protection: Details available for the follow-up page.
-        kept_orders: Working orders intentionally kept during this halt episode.
+        kept_orders: Working orders intentionally kept during this halt episode, or
+            None when they could not be read.
 
     Returns:
         The alert row for the normal persistence and delivery path.
@@ -378,7 +380,10 @@ def _protection_content(
     *,
     kept_orders: tuple[HaltKeptOrder, ...] | None = None,
 ) -> tuple[str, JsonObject]:
-    """Summarize confirmed cancels, kept reducing orders and projected positions."""
+    """Summarize confirmed cancels, kept reducing orders and projected positions.
+
+    Details that could not be read are named as unknown. That includes kept orders of None.
+    """
     order_items = tuple(
         f"{order.instrument} {order.order_type}"
         f"{' reduce-only' if order.reduce_only else ''}"
@@ -398,9 +403,10 @@ def _protection_content(
     state = protection.protective_cancels_state
     has_orders = bool(order_items)
     empty_positions = "unknown" if protection.open_positions is None else "none"
+    empty_kept = "unknown" if kept_orders is None else None
     orders_full = ", ".join(order_items)
     positions_full = ", ".join(position_items) or empty_positions
-    kept_full = ", ".join(kept_items) if kept_items else None
+    kept_full = ", ".join(kept_items) or empty_kept
     full = _render_protection_summary(
         _orders_clause(orders_full, state, has_orders=has_orders),
         positions_full,
@@ -419,7 +425,7 @@ def _protection_content(
     fixed = _render_protection_summary(
         _orders_clause("", state, has_orders=has_orders),
         "" if position_items else empty_positions,
-        "" if kept_items else None,
+        "" if kept_items else empty_kept,
     )
     sections = [
         (name, items)
@@ -440,7 +446,7 @@ def _protection_content(
         remaining = max(0, remaining - len(text))
     capped_orders = rendered.get("orders", "")
     capped_positions = rendered.get("positions", empty_positions)
-    capped_kept = rendered.get("kept")
+    capped_kept = rendered.get("kept", empty_kept)
     return (
         _cap_alert_body(
             _render_protection_summary(
@@ -494,6 +500,29 @@ def _scoped_kept_orders(
     return tuple(row for row in kept_orders if row.wallet_public_id in wallets)
 
 
+def _unresolved(protection: HaltProtection) -> bool:
+    """Tell whether what could be read leaves the outcome of a cancel open."""
+    if isinstance(protection, IncompleteHaltProtection):
+        return protection.unresolved_cancels
+    return protection.protective_cancels_state != "known"
+
+
+def _keep_apart_from_details(row: AlertEventInsertRow) -> None:
+    """Give a page about a gap its own keys.
+
+    With the dedup key of the detail page, it would keep the details from ever going out. A
+    phone replaces a notification by a later one with the same thread key, so a late retry
+    of this page would hide the details.
+    """
+    row["dedup_key"] = f"{row['dedup_key']}_gap"
+    row["thread_key"] = f"{row['thread_key']}.gap"
+
+
+def _has_rows(protection: HaltProtection, kept_orders: tuple[HaltKeptOrder, ...] | None) -> bool:
+    """Tell whether there is an order or a position to show."""
+    return bool(protection.cancelled_protective_orders or protection.open_positions or kept_orders)
+
+
 async def _wallet_recipients(
     repo: Repository, wallets: set[str], now: datetime
 ) -> dict[str, set[str]]:
@@ -544,6 +573,7 @@ class LiveHaltPagingScanner:
         self._emit_alert_row = emit_alert_row
         self._interval_seconds = interval_seconds
         self._loop_task: asyncio.Task[None] | None = None
+        self._unreadable_since: dict[str, datetime] = {}
 
     async def start(self) -> None:
         """Start the scan loop, which scans once right away."""
@@ -590,12 +620,24 @@ class LiveHaltPagingScanner:
                 )
         await self._page_contradicted(reference)
         if recipients:
-            budget_deadline = time.monotonic() + _PROTECTION_DETAIL_TIMEOUT_SECONDS
-            for episode in sorted(episodes, key=lambda ep: not ep.active):
-                await self._page_protection(
-                    episode, recipients, reference, budget_deadline=budget_deadline
-                )
-                await self._page_revoked_kept_orders(episode, reference)
+            await self._follow_up(episodes, recipients, reference)
+
+    async def _follow_up(
+        self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Report what each stop has left, with one time budget for all detail reads.
+
+        Only the reads count. A slow look at the pages of one recipient must not keep the
+        details from the others.
+        """
+        remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
+        for episode in sorted(episodes, key=lambda ep: not ep.active):
+            if remaining > 0.0 and await self._protection_page_needed(episode, recipients):
+                started = time.monotonic()
+                details = await self._read_details(episode, remaining)
+                remaining -= time.monotonic() - started
+                await self._page_protection(episode, recipients, now, details)
+            await self._page_revoked_kept_orders(episode, now)
 
     async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
@@ -639,20 +681,10 @@ class LiveHaltPagingScanner:
                 return True
         return False
 
-    async def _page_protection(
-        self,
-        episode: LatchedEpisode,
-        recipients: dict[str, str | None],
-        now: datetime,
-        *,
-        budget_deadline: float,
-    ) -> None:
-        """Send at most one detail page once the protective cancels settle."""
-        if not await self._protection_page_needed(episode, recipients):
-            return
-        remaining = budget_deadline - time.monotonic()
-        if remaining <= 0.0:
-            return
+    async def _read_details(
+        self, episode: LatchedEpisode, timeout_seconds: float
+    ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None]:
+        """Read what the stop has done to orders, and what is still open."""
         async with self._repo.session() as session:
             protection, kept_orders = await asyncio.gather(
                 read_halt_protection(
@@ -660,20 +692,36 @@ class LiveHaltPagingScanner:
                     episode.episode_id,
                     episode.latched_at,
                     active=episode.active,
-                    detail_timeout_seconds=remaining,
+                    detail_timeout_seconds=timeout_seconds,
                 ),
                 read_kept_halt_orders(
                     session,
                     episode.episode_id,
-                    detail_timeout_seconds=remaining,
+                    detail_timeout_seconds=timeout_seconds,
                 ),
             )
-        incomplete = protection.protective_cancels_state != "known"
-        if incomplete and now < episode.latched_at + _FOLLOW_UP_DEADLINE:
+        return protection, kept_orders
+
+    async def _page_protection(
+        self,
+        episode: LatchedEpisode,
+        recipients: dict[str, str | None],
+        now: datetime,
+        details: tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None],
+    ) -> None:
+        """Send one page with all details, and before that one about a gap in them.
+
+        A complete read that finds nothing to report sends no page, also after a gap. What
+        was read during a stop is only reported during the stop: the reads see current
+        orders and positions, which may be new ones after a release. The next scan then
+        reads what a released stop has left.
+        """
+        protection, kept_orders = details
+        gap = isinstance(protection, IncompleteHaltProtection) or kept_orders is None
+        if not self._details_due(episode, protection, now, gap=gap):
             return
-        if not incomplete and not (
-            protection.cancelled_protective_orders or protection.open_positions or kept_orders
-        ):
+        concerns_all = _unresolved(protection) or (gap and episode.active)
+        if not (concerns_all or _has_rows(protection, kept_orders)):
             return
         owners = await _wallet_recipients(
             self._repo, _protected_wallets(protection, kept_orders), now
@@ -687,19 +735,43 @@ class LiveHaltPagingScanner:
                 allowed = {wallet for wallet, users in owners.items() if user in users}
                 visible = _scoped_protection(protection, allowed)
                 visible_kept = _scoped_kept_orders(kept_orders, allowed)
-            if (
-                incomplete
-                or visible.cancelled_protective_orders
-                or visible.open_positions
-                or visible_kept
-            ):
+            if concerns_all or _has_rows(visible, visible_kept):
+                row = build_live_halt_alert_row(
+                    episode, user, operator, visible, kept_orders=visible_kept
+                )
+                if gap:
+                    _keep_apart_from_details(row)
                 await self._page(
-                    build_live_halt_alert_row(
-                        episode, user, operator, visible, kept_orders=visible_kept
-                    ),
+                    row,
                     now,
                     episode.latched_at,
+                    during=episode if episode.active else None,
+                    superseded_by=(_dedup_key(episode, follow_up=True),) if gap else (),
                 )
+
+    def _details_due(
+        self, episode: LatchedEpisode, protection: HaltProtection, now: datetime, *, gap: bool
+    ) -> bool:
+        """Tell whether it is time to report these details.
+
+        A cancel that is read but not final yet waits until five minutes after the stop, and
+        no failed read delays that. A failed read says nothing about the orders, and the
+        next scan reads again. So everything else in a report with a gap waits until nothing
+        complete could be read for five minutes in a row.
+        """
+        overdue = now >= episode.latched_at + _FOLLOW_UP_DEADLINE
+        open_cancel = _unresolved(protection)
+        if not gap:
+            self._unreadable_since.pop(episode.episode_id, None)
+            return overdue or not open_cancel
+        since = self._unreadable_since.setdefault(episode.episode_id, now)
+        return (overdue and open_cancel) or now >= since + _FOLLOW_UP_DEADLINE
+
+    async def _still_active(self, episode: LatchedEpisode) -> bool:
+        """Read the latch again, because a release may have come since the scan began."""
+        async with self._repo.session() as session:
+            episodes = await latched_episodes(session, episode.latched_at)
+        return any(row.active and row.episode_id == episode.episode_id for row in episodes)
 
     async def _page_revoked_kept_orders(self, episode: LatchedEpisode, now: datetime) -> None:
         """Page wallet owners and resetters once a kept order is to be cancelled."""
@@ -720,15 +792,34 @@ class LiveHaltPagingScanner:
                 row = build_revoked_kept_order_alert_row(episode, order, user, operator)
                 await self._page(row, now, episode.latched_at)
 
-    async def _page(self, row: AlertEventInsertRow, now: datetime, since: datetime) -> None:
-        """Emit one page unless it exists, keeping other recipients independent."""
+    async def _page(
+        self,
+        row: AlertEventInsertRow,
+        now: datetime,
+        since: datetime,
+        *,
+        during: LatchedEpisode | None = None,
+        superseded_by: tuple[str, ...] = (),
+    ) -> None:
+        """Emit one page unless it exists, keeping other recipients independent.
+
+        ``superseded_by`` holds the dedup keys of pages that say more. Nobody who has one of
+        them gets this page. If the lookup of a page fails, the recipient waits for the next
+        scan.
+
+        ``during`` names a stop whose release makes the page wrong. Its latch is the last
+        thing that is read before the page goes out.
+        """
         try:
-            if not await check_dedup_since(
-                repo=self._repo,
-                user_public_id=row["user_public_id"],
-                dedup_key=str(row["dedup_key"]),
-                since=since,
-            ):
+            for dedup_key in (str(row["dedup_key"]), *superseded_by):
+                if await check_dedup_since(
+                    repo=self._repo,
+                    user_public_id=row["user_public_id"],
+                    dedup_key=dedup_key,
+                    since=since,
+                ):
+                    return
+            if during is None or await self._still_active(during):
                 await self._emit_alert_row(row, now)
         except Exception:
             logger.exception(

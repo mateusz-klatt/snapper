@@ -54,8 +54,10 @@ from snapper.config.bootstrap import BootstrapSettingsLoader
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import ExecutionModeEnum
 from snapper.core.types import OrderExchange
+from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioSpotReconciliationAnchor
 from snapper.data.models import VenueEvent
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import IMMUTABLE_LEDGER_TABLE_NAMES
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
@@ -312,22 +314,24 @@ def _immutable_ledger_table_names() -> frozenset[str]:
     """Return the PHYSICAL table names the seeder must never rewrite.
 
     The central registry covers execution history, immutable source evidence,
-    financial publications and native source ownership. Venue events and spot
-    reconciliation anchors are additional seeder exclusions. Re-keying any
-    retained witness would change its certified scope or provenance, even if
-    physical SQL guards would reject the attempted rewrite afterward.
+    financial publications and native source ownership. Venue events, spot
+    reconciliation anchors, and margin cash cuts and their source receipts
+    are additional seeder exclusions. Re-keying any retained witness would
+    change its certified scope or provenance.
 
     The normalizer compares physical names before considering wallet columns,
     so every centrally registered immutable table stays outside its rewrite.
     Execution-scope alias repair remains migration 0029's responsibility.
 
     Returns:
-        Central immutable ledgers and the existing event/inventory exclusions.
+        Central immutable ledgers and the seeder's additional evidence exclusions.
     """
     return IMMUTABLE_LEDGER_TABLE_NAMES | frozenset(
         {
+            PortfolioMarginCashCut.__tablename__,
             PortfolioSpotReconciliationAnchor.__tablename__,
             VenueEvent.__tablename__,
+            VenueLedgerWindowObservation.__tablename__,
         }
     )
 

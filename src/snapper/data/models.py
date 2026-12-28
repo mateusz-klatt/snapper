@@ -93,6 +93,9 @@ from snapper.data.ledger_triggers import (
     install_execution_annulment_visibility_immutability_triggers,
 )
 from snapper.data.ledger_triggers import install_execution_immutability_triggers
+from snapper.data.margin_cash_evidence_schema import margin_cash_certificate_constraints
+from snapper.data.margin_cash_evidence_schema import margin_cash_cut_constraints
+from snapper.data.margin_cash_evidence_triggers import install_margin_cash_evidence_triggers
 from snapper.data.native_account_authority_schema import native_account_authority_constraints
 from snapper.data.native_account_authority_triggers import install_native_account_authority_triggers
 from snapper.data.native_account_identity_schema import native_account_identity_constraints
@@ -2424,6 +2427,89 @@ class PortfolioSpotReconciliationAnchor(TemporalMixin, Base):
     venue_cursor_confirmed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     source_watermark_requested_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     source_watermark_captured_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+class PortfolioMarginCashCut(Base):
+    """One recorded opening or closing cash cut with exact source links."""
+
+    __tablename__ = "portfolio_margin_cash_cuts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["terminal_receipt_id", "wallet_public_id", "exchange", "mode"],
+            [
+                "venue_ledger_window_observations.observation_id",
+                "venue_ledger_window_observations.wallet_public_id",
+                "venue_ledger_window_observations.exchange",
+                "venue_ledger_window_observations.mode",
+            ],
+            name="fk_margin_cash_cut_terminal_receipt",
+        ),
+        Index(
+            "uq_margin_cash_opening_scope",
+            "wallet_public_id",
+            "method_config_public_id",
+            "account_scope",
+            "credential_public_id",
+            "credential_timestamp",
+            unique=True,
+            postgresql_where=text("is_opening = true"),
+            sqlite_where=text("is_opening = true"),
+        ),
+        *margin_cash_cut_constraints(),
+        {"sqlite_with_rowid": False},
+    )
+
+    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+    method_config_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    account_scope: Mapped[str] = mapped_column(String(160), nullable=False)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    venue_account_state_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    venue_account_observation_id: Mapped[int] = mapped_column(BigInteger(), nullable=False)
+    terminal_receipt_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    cutoff_text: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_watermark: Mapped[int] = mapped_column(BigInteger(), nullable=False)
+    source_chain_tip: Mapped[str] = mapped_column(String(64), nullable=False)
+    balances_json: Mapped[str] = mapped_column(Text(), nullable=False)
+    is_opening: Mapped[bool] = mapped_column(Boolean(), nullable=False)
+
+
+class PortfolioMarginCashCertificate(Base):
+    """Recorded authority for comparing two cuts with one native ledger manifest."""
+
+    __tablename__ = "portfolio_margin_cash_certificates"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["opening_cut_public_id"],
+            ["portfolio_margin_cash_cuts.public_id"],
+            name="fk_margin_cash_opening_cut",
+        ),
+        ForeignKeyConstraint(
+            ["closing_cut_public_id"],
+            ["portfolio_margin_cash_cuts.public_id"],
+            name="fk_margin_cash_closing_cut",
+        ),
+        *margin_cash_certificate_constraints(),
+        {"sqlite_with_rowid": False},
+    )
+
+    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    opening_cut_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    closing_cut_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    method_config_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    native_manifest_ref: Mapped[str] = mapped_column(String(160), nullable=False)
+    evaluation_status: Mapped[str] = mapped_column(String(10), nullable=False)
+    authoritative_until: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+@event.listens_for(PortfolioMarginCashCut.__table__, "after_create")
+@event.listens_for(PortfolioMarginCashCertificate.__table__, "after_create")
+def _install_margin_cash_evidence_guards(target: Any, connection: Connection, **_: Any) -> None:
+    """Keep fixture-created and migrated cash evidence equally immutable."""
+    install_margin_cash_evidence_triggers(connection, target.name)
 
 
 class PortfolioReconciliationMethodConfig(TemporalMixin, Base):
@@ -7753,6 +7839,14 @@ class VenueLedgerWindowObservation(Base):
 
     __tablename__ = "venue_ledger_window_observations"
     __table_args__ = (
+        Index(
+            "uq_venue_ledger_window_receipt_scope",
+            "observation_id",
+            "wallet_public_id",
+            "exchange",
+            "mode",
+            unique=True,
+        ),
         Index(
             "ix_venue_ledger_windows_account",
             "wallet_public_id",
