@@ -44,6 +44,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
 from snapper.infrastructure.exchanges.kraken_ledger import trade_balance_text
 
 _KRAKEN_ACCOUNT_ID_CALL_COST = 1
+_LEDGER_SETTLEMENT_DELAY_SECONDS = 60
 
 
 class MarginLedgerRepository(Protocol):
@@ -246,16 +247,17 @@ async def _ready_pass(request: MarginLedgerObservationRequest) -> _ReadyPass | N
         )
         return None
     boundary_second = ledger_unix_second(boundary.as_of)
-    pass_end = ledger_unix_second(request.pass_started_at)
-    if pass_end < boundary_second:
+    settled_end = ledger_unix_second(request.pass_started_at) - _LEDGER_SETTLEMENT_DELAY_SECONDS
+    if settled_end < boundary_second or _waiting_for_frozen_window(cursor, revision, settled_end):
         return None
     scope = await _read_scope(request, revision)
     if scope is None:
         return None
-    window = _window_state(cursor, scope, boundary_second, pass_end)
-    if not window.logical_start <= window.end <= pass_end:
+    window = _window_state(cursor, scope, boundary_second, settled_end)
+    if not window.logical_start <= window.end <= settled_end:
         logger.info(
-            "[{}] kraken margin ledger skipped: cursor is ahead of the pass", request.exchange
+            "[{}] kraken margin ledger skipped: window reaches the settlement delay",
+            request.exchange,
         )
         return None
     return _ReadyPass(cursor, boundary, scope, window)
@@ -308,7 +310,7 @@ def _window_state(
     cursor: VenueLedgerCursorRecord | None,
     scope: VenueLedgerNativeScope,
     boundary_second: int,
-    pass_end: int,
+    settled_end: int,
 ) -> _WindowState:
     """Resume the same scope or restart coverage from the original anchor.
 
@@ -316,7 +318,7 @@ def _window_state(
     entire last logical second, then exclude the overfetch from postings.
     """
     logical_start = boundary_second
-    end = pass_end
+    end = settled_end
     if cursor is not None:
         if cursor.native_scope == scope:
             resume = cursor.native_resume
@@ -342,9 +344,32 @@ def _permission_blocked(
     if cursor is None or cursor.evidence_status != "ledger_permission_missing":
         return False
     scope = cursor.native_scope
-    return scope is None or (
+    return scope is None or _scope_matches_revision(scope, revision)
+
+
+def _scope_matches_revision(scope: VenueLedgerNativeScope, revision: CredentialVersion) -> bool:
+    """Check the stored scope against the loaded credential metadata."""
+    return (
         scope.credential_public_id == revision.public_id
         and scope.credential_timestamp == revision.timestamp
+    )
+
+
+def _waiting_for_frozen_window(
+    cursor: VenueLedgerCursorRecord | None,
+    revision: CredentialVersion,
+    settled_end: int,
+) -> bool:
+    """Defer a known continuation that extends into the settlement delay."""
+    if cursor is None:
+        return False
+    resume = cursor.native_resume
+    if resume is not None and _scope_matches_revision(resume.scope, revision):
+        return settled_end < resume.end_second
+    return (
+        cursor.native_scope is None
+        and cursor.window_end is not None
+        and settled_end < cursor.window_end
     )
 
 

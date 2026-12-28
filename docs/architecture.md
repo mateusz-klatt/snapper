@@ -1326,8 +1326,14 @@ order alone does not pause collection.
 Postings append to `venue_ledger_entries` with uniqueness on
 `(wallet_public_id, exchange, mode, venue_ledger_id)`. A confirmed
 `venue_ledger_cursors` checkpoint advances to the frozen window's end only
-after a valid page without a continuation token. The next window includes the
-last confirmed second. The collector reads one extra lower second when needed
+after a valid page without a continuation token. Each new window ends 60 seconds
+before the observer's pass start, rounded down to a whole second. This delay
+gives recent postings time to become visible and is a local observation policy.
+The observer defers reads until that cutoff
+reaches the original reconciliation boundary or the end of a frozen window
+it needs to resume. Stage 1 must wait for a later settled receipt whose end
+covers the cutoff it needs to prove. The next window includes the last confirmed
+second. The collector reads one extra lower second when needed
 because Kraken's native `Ledgers` start is exclusive. It retains this overfetch
 in the receipt but excludes it from newly accepted postings.
 

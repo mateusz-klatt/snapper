@@ -21,6 +21,7 @@ from ccxt import NetworkError
 from snapper.application.portfolio import reconciliation_dispatch
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerRepository
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.config.credentials import CredentialVersion
@@ -56,8 +57,8 @@ from tests.application.portfolio.test_reconciliation_dispatch import _evaluation
 from tests.application.portfolio.test_reconciliation_dispatch import _repository
 
 _PASS = datetime(2026, 11, 23, 18, 0, tzinfo=UTC)
-_BOUNDARY_AT = _PASS - timedelta(seconds=30)
-_END = ledger_unix_second(_PASS)
+_BOUNDARY_AT = _PASS - timedelta(seconds=90)
+_END = ledger_unix_second(_PASS) - 60
 _START = ledger_unix_second(_BOUNDARY_AT)
 _WALLET = "00000000-0000-7000-8000-000000000101"
 _SESSION = "00000000-0000-7000-8000-000000000201"
@@ -367,7 +368,7 @@ async def _observe(
     return repo.commits[-1][1] if len(repo.commits) > before else None
 
 
-def _request(repo: _Repo, reader: _Reader) -> MarginLedgerObservationRequest:
+def _request(repo: MarginLedgerRepository, reader: _Reader) -> MarginLedgerObservationRequest:
     """Provide one live Kraken request with the executor's loaded credential."""
     return MarginLedgerObservationRequest(
         repository=repo,
@@ -608,7 +609,7 @@ async def test_paused_or_unbounded_passes_do_not_call_kraken() -> None:
     await run_kraken_margin_ledger_observation(replace(request, paused=True))
     await run_kraken_margin_ledger_observation(replace(request, boundary=None))
     await run_kraken_margin_ledger_observation(
-        replace(request, pass_started_at=_BOUNDARY_AT - timedelta(seconds=1))
+        replace(request, pass_started_at=_BOUNDARY_AT + timedelta(seconds=59))
     )
     assert reader.identity_calls == 0
     repo.cursor = replace(_preset(second=_END + 5), native_scope=_SCOPE)
@@ -616,6 +617,34 @@ async def test_paused_or_unbounded_passes_do_not_call_kraken() -> None:
     assert reader.balance_calls == 0
     assert reader.calls == []
     assert repo.commits == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_resume_waits_until_its_frozen_end_is_settled(legacy: bool) -> None:
+    """Defer a pending window until the stability cutoff reaches its frozen end.
+
+    Given: A stored frozen end one second after the current stability cutoff.
+    When: The observer runs now and again just as the interval becomes eligible.
+    Then: The first run makes no private call and the next preserves the exact bounds.
+    """
+    repo = _Repo("margin_ledger_replay")
+    token = None if legacy else "resume"
+    pending = _preset(status="ledger_backlog")
+    frozen_end = _END + 1
+    if legacy:
+        repo.cursor = replace(pending, window_start=_START, window_end=frozen_end, next_ofs=50)
+    else:
+        resume = VenueLedgerNativeResume(_SCOPE, _START, _START - 1, frozen_end, token, ("resume",))
+        repo.cursor = replace(pending, native_scope=_SCOPE, native_resume=resume)
+    reader = _Reader([_page()])
+    assert await _observe(repo, reader) is None
+    assert reader.identity_calls == reader.balance_calls == 0
+    assert reader.calls == []
+    stored = await _observe(repo, reader, started=_PASS + timedelta(seconds=1))
+    assert stored is not None
+    assert stored.cursor_second == frozen_end
+    assert reader.calls == [(_START - 1, frozen_end, token)]
 
 
 @pytest.mark.asyncio
@@ -965,7 +994,7 @@ async def test_conflicting_native_restart_keeps_confirmed_coverage(tmp_path: Pat
             "get_active_portfolio_reconciliation_method_config",
             side_effect=config.get_active_portfolio_reconciliation_method_config,
         ):
-            await observe(_Reader([_page(first)]), _BOUNDARY_AT)
+            await observe(_Reader([_page(first)]), _BOUNDARY_AT + timedelta(seconds=60))
             await observe(_BusySecondPageReader([_page(original, cursor="continue")]))
             for attempt, token in enumerate(("continue", None), start=1):
                 reader = _Reader([_page(changed, other)])
@@ -996,6 +1025,55 @@ async def test_conflicting_native_restart_keeps_confirmed_coverage(tmp_path: Pat
             assert cursor.cursor_second == _END and cursor.cursor_ids == ("SAME-ID",)
             postings = await repo.list_venue_ledger_entries(_WALLET, "kraken", "live")
             assert {row.venue_ledger_id for row in postings} == {"KEEP", "SAME-ID", "NEW"}
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_late_posting_is_ingested_when_its_second_settles(tmp_path: Path) -> None:
+    """A late posting near the first pass start stays within the next window.
+
+    Given: An empty venue ledger and a posting from 1.5 seconds before the first pass
+        that only becomes visible after the initial terminal receipt was saved.
+    When: The real repository persists that receipt and another pass 60 seconds later.
+    Then: The first receipt ends before the late posting and the second ingests it.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'ledger.db'}")
+    await repo.create_all()
+    try:
+        wallet = await repo.create_wallet("ledger", None, False, _SESSION, 1, _BOUNDARY_AT)
+        wallet_id = wallet["public_id"]
+        await repo.set_portfolio_reconciliation_method_config(
+            wallet_id, "kraken", "live", "margin_ledger_replay", _SESSION, 2, _BOUNDARY_AT
+        )
+        first = _Reader([_page()])
+        initial = replace(
+            _request(repo, first),
+            wallet_public_id=wallet_id,
+            credential_revision=replace(_CREDENTIAL, wallet_public_id=wallet_id),
+            pass_started_at=_PASS + timedelta(milliseconds=250),
+        )
+        await run_kraken_margin_ledger_observation(initial)
+        cursor = await repo.get_venue_ledger_cursor(wallet_id, "kraken", "live")
+        assert cursor is not None
+        assert cursor.cursor_second == _END
+        assert first.calls == [(_START - 1, _END, None)]
+        assert await repo.list_venue_ledger_entries(wallet_id, "kraken", "live") == []
+
+        late_second = ledger_unix_second(_PASS) - 2
+        late = replace(_entry("LATE", late_second), ledger_time=f"{late_second}.75")
+        second = _Reader([_page(late)])
+        await run_kraken_margin_ledger_observation(
+            replace(initial, client=second, pass_started_at=_PASS + timedelta(seconds=60))
+        )
+        assert second.calls == [(_END - 1, _END + 60, None)]
+        postings = await repo.list_venue_ledger_entries(wallet_id, "kraken", "live")
+        assert [(row.venue_ledger_id, row.ledger_time_text) for row in postings] == [
+            ("LATE", late.ledger_time)
+        ]
+        cursor = await repo.get_venue_ledger_cursor(wallet_id, "kraken", "live")
+        assert cursor is not None and cursor.cursor_second == _END + 60
+        assert cursor.evidence_status is None
     finally:
         await repo.engine.dispose()
 
