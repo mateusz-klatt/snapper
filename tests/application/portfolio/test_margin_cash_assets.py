@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
 
 import pytest
 
@@ -42,6 +43,7 @@ def _pair(base: str, quote: str, aclass: str = "currency") -> JsonObject:
 
 _ASSETS: JsonObject = {
     "ZEUR": _listed(4, "EUR"),
+    "ZUSD": _listed(4, "USD"),
     "XXRP": _listed("8", "XRP"),
     "XXBT": _listed(10, "XBT"),
     "XXDG": _listed(8, "XDG"),
@@ -55,6 +57,7 @@ _PAIRS: JsonObject = {
     "XRP-EUR": _pair("XXRP", "ZEUR"),
     "BTC-EUR": _pair("XXBT", "ZEUR"),
     "XRP-BTC": _pair("XXRP", "XXBT"),
+    "XRP-USD": _pair("XXRP", "ZUSD"),
     "DOGE-EUR": _pair("XXDG", "ZEUR"),
 }
 
@@ -244,6 +247,63 @@ def test_a_posting_one_unit_off_is_reported_as_a_difference() -> None:
     assert (result.status, result.reason) == ("mismatched", "execution_ledger_mismatch")
 
 
+@pytest.mark.parametrize(
+    ("quantity", "cost"),
+    [("5.00000000", "4.8814"), ("5.00000000", "4.8815"), ("4.00000000", "-4.8814")],
+    ids=["wrong direction near a half", "wrong direction", "wrong quantity beside a half"],
+)
+def test_a_real_difference_wins_over_open_rounding(quantity: str, cost: str) -> None:
+    """Never hide a proven difference behind the rounding of an amount.
+
+    Given: A purchase of 5 XRP for 4.88145 EUR, with balances that fit its postings.
+    When: A posting has the wrong direction or quantity, and the cost may be on a half.
+    Then: The certificate reports the difference.
+    """
+    euros = f"{Decimal('100.0000') + Decimal(cost) - Decimal('0.0195')}"
+    request = replace(
+        _REQUEST,
+        closing_balances=(CashBalance(_EUR, euros), CashBalance(_XRP, quantity)),
+        postings=(
+            _posting("XXRP", quantity, "0.00000000", quantity),
+            _posting("ZEUR", cost, "0.0195", euros),
+        ),
+    )
+    result = _certify(request, (_LOCAL,))
+    assert (result.status, result.reason) == ("mismatched", "execution_ledger_mismatch")
+
+
+def test_a_posting_that_equals_the_report_to_the_last_digit_matches() -> None:
+    """Compare with the amount that really moved, not with one that nobody reported.
+
+    Given: A cost in bitcoin, reported with eight decimals and posted with ten.
+    When: The posting has the reported amount, and the balances moved by exactly that.
+    Then: The interval matches. Other digits in the last two places leave it open.
+    """
+    bitcoin = replace(
+        _LOCAL,
+        instrument="XRP-BTC",
+        counter_amount_decimal="0.00006302",
+        fee_decimal="0.00000016",
+        fee_asset="BTC",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_BTC, "1.0000000000"),),
+        closing_balances=(CashBalance(_BTC, "0.9999368200"), CashBalance(_XRP, "5.00000000")),
+        postings=(
+            _POSTINGS[0],
+            _posting("XXBT", "-0.0000630200", "0.0000001600", "0.9999368200"),
+        ),
+    )
+    result = _certify(request, (bitcoin,))
+    assert (result.status, result.reason) == ("matched", None)
+    hidden = _posting("XXBT", "-0.0000630185", "0.0000001600", "0.9999368215")
+    _assert_refused(
+        replace(request, executions=(bitcoin,), postings=(_POSTINGS[0], hidden)),
+        "rounding_unproven",
+    )
+
+
 def test_evidence_covers_exactly_the_traded_pairs() -> None:
     """Hand out one consistent set of names, streams and rules.
 
@@ -317,6 +377,8 @@ def test_balance_reply_keeps_every_digit() -> None:
         ({"ZEUR": {"balance": "1.0000", "credit": "5.0000"}}, "credit_line_unsupported"),
         ({"ZEUR": {"balance": "1.0000", "credit_used": "0.0001"}}, "credit_line_unsupported"),
         ({"ZEUR": {"balance": "1.0000", "credit": 0}}, "invalid_balance"),
+        ({"ZEUR": {"balance": "1.0000", "credit": None}}, "invalid_balance"),
+        ({"ZEUR": {"balance": "1.0000", "credit_used": None}}, "invalid_balance"),
     ],
 )
 def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
@@ -340,7 +402,13 @@ def _bitcoin(amount: str, fee: str) -> VenueLedgerEntryRecord:
     return _posting("XXBT", amount, fee, "1.0000000000")
 
 
+def _dollars(amount: str) -> VenueLedgerEntryRecord:
+    """The dollar posting of the one execution. No recorded trade shows how these round."""
+    return _posting("ZUSD", amount, "0.0195", "1.0000")
+
+
 _FOR_BITCOIN = _Execution("XRP-BTC", "buy", "5", "0.00006302", "0.00000016", "BTC")
+_FOR_DOLLARS = _Execution("XRP-USD", "buy", "5", "4.88141", "0.0195", "USD")
 
 
 @pytest.mark.parametrize(
@@ -358,7 +426,15 @@ _FOR_BITCOIN = _Execution("XRP-BTC", "buy", "5", "0.00006302", "0.00000016", "BT
         (_Execution(counter_amount_decimal="4.8814"), _euros("-4.8815")),
         (_Execution(), _euros("-4.8816")),
         (_Execution(fee_decimal="0.0195"), _euros("-4.8815", "0.0196")),
-        (_FOR_BITCOIN, _bitcoin("-0.0000630300", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630301", "0.0000001600")),
+        (
+            _Execution("BTC-EUR", size_decimal="0.00010000"),
+            _bitcoin("0.0001000050", "0.0000000000"),
+        ),
+        (_Execution(counter_amount_decimal="4.83589999"), _euros("-4.8358")),
+        (_Execution(counter_amount_decimal="4.88141"), _euros("-4.8815")),
+        (_Execution(), _euros("4.8814")),
+        (_Execution(side="sell"), _euros("-4.8815")),
         (_Execution(), replace(_euros("-4.8814"), refid="other")),
     ],
     ids=[
@@ -371,7 +447,12 @@ _FOR_BITCOIN = _Execution("XRP-BTC", "buy", "5", "0.00006302", "0.00000016", "BT
         "one unit away",
         "two units above a half",
         "fee one unit away",
-        "bitcoin one reported unit away",
+        "bitcoin more than one reported unit away",
+        "bitcoin quantity off by half a reported unit",
+        "rounded down far above a half",
+        "rounded up far below a half",
+        "purchase that added euros",
+        "sale that took euros",
         "posting of another trade",
     ],
 )
@@ -381,7 +462,7 @@ def test_half_up_or_a_real_difference_is_accepted(
     """Hand out the rules if half up explains the posting or no rounding can.
 
     Given: One execution and the posting that Kraken made of it.
-    When: The posting has the half up value, is a whole unit away or belongs to another trade.
+    When: The posting has the half up value, is out of reach or belongs to another trade.
     Then: Its two currencies have a rule, and the comparison decides about the rest.
     """
     bitcoin = CashBalance(_BTC, "2")
@@ -402,9 +483,12 @@ def test_half_up_or_a_real_difference_is_accepted(
     [
         (_Execution(counter_amount_decimal="4.83585000"), _euros("-4.8358")),
         (_Execution(side="sell"), _euros("4.8814")),
-        (_Execution(counter_amount_decimal="4.88141"), _euros("-4.8815")),
         (_Execution(fee_decimal="0.02315"), _euros("-4.8815", "0.0231")),
+        (_FOR_DOLLARS, _dollars("-4.8815")),
+        (replace(_FOR_DOLLARS, counter_amount_decimal="4.88149"), _dollars("-4.8814")),
         (_FOR_BITCOIN, _bitcoin("-0.0000630185", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630100", "0.0000001600")),
+        (_FOR_BITCOIN, _bitcoin("-0.0000630300", "0.0000001600")),
         (_FOR_BITCOIN, _bitcoin("-0.0000630200", "0.0000001575")),
         (
             _Execution(size_decimal="5.000000005"),
@@ -418,9 +502,12 @@ def test_half_up_or_a_real_difference_is_accepted(
     ids=[
         "half that only the report shows",
         "sale rounded down on a half",
-        "rounded up below a half",
         "fee rounded down on a half",
+        "dollars rounded up below a half",
+        "dollars rounded down above a half",
         "bitcoin with hidden digits",
+        "bitcoin one reported unit below",
+        "bitcoin one reported unit above",
         "bitcoin fee with hidden digits",
         "quantity with extra digits",
         "fee with extra digits in the traded asset",
@@ -429,7 +516,7 @@ def test_half_up_or_a_real_difference_is_accepted(
 def test_open_rounding_is_refused(execution: _Execution, posting: VenueLedgerEntryRecord) -> None:
     """Refuse an interval in which another rounding rule explains a posting.
 
-    Given: One execution whose posting is less than a unit away from the half up value.
+    Given: One execution whose posting is not the half up value, but within its range.
     When: The evidence is prepared.
     Then: The rounding is refused instead of a difference being reported later.
     """
@@ -510,7 +597,7 @@ def test_fee_asset_of_another_pair_is_refused() -> None:
 @pytest.mark.parametrize(
     ("instrument", "row", "reason"),
     [
-        ("XRP-EUR", _pair("XXRP", "ZUSD"), "unknown_asset"),
+        ("XRP-EUR", _pair("XXRP", "ZGBP"), "unknown_asset"),
         ("XRP-EUR", {"aclass_base": "currency", "aclass_quote": "currency"}, "unknown_asset"),
         ("XRP-EUR", _pair("TSLAx", "ZEUR", "tokenized_asset"), "unsupported_asset_class"),
         ("XRP-EUR", _pair("TSLAx", "ZEUR"), "unsupported_asset_class"),

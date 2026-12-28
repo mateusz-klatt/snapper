@@ -12,11 +12,18 @@ up, because the recorded trades fit that:
 - A sale for 4.87995 EUR was posted as 4.8800.
 - Ten fees went to the nearest unit.
 
-A correct posting can still miss this value by less than one unit. The report may
-have been rounded itself and only look like an exact half, and an asset with more
-decimals than the report has digits that the report never showed. No money is
-missing then. So such an interval is refused, and not reported as a difference.
-A posting that is further away stays a difference.
+The posting itself decides every trade. It is what really moved, so nothing is open
+when it has the half up value. A correct posting can also miss this value. The report
+may have been rounded itself and only look like an exact half, and an asset with more
+decimals than the report has digits that the report never showed.
+
+So each amount has a range of postings that rounding can explain. It starts from the
+report, give or take one unit of its eighth decimal. The quantity is exact and gets
+no such margin. Both ends are then rounded to the decimals of the posting: to the
+nearest unit for euros, which the recorded trades prove, and outwards for all other
+assets. An interval with a posting inside this range is refused. A posting outside of
+it, or in the wrong direction, is a difference that the comparison has to report, even
+if the rounding of another amount is open.
 
 Sources:
     https://docs.kraken.com/api-reference/market-data/get-asset-info
@@ -24,13 +31,18 @@ Sources:
 """
 
 import re
+from collections.abc import Iterator
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import ROUND_CEILING
+from decimal import ROUND_FLOOR
+from decimal import ROUND_HALF_DOWN
 from decimal import ROUND_HALF_UP
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
+from typing import Literal
 from typing import Protocol
 
 from snapper.application.portfolio.margin_cash_replay import CashAsset
@@ -47,8 +59,10 @@ _DECIMALS = re.compile(r"[0-9]{1,2}")
 _MAX_TEXT = 64
 _MAX_DECIMALS = 62
 _PRECISION = 160
-_REPORTED_DECIMALS = 8
-"""Most decimals that Kraken reports for the cost and the fee of a trade."""
+_REPORT_UNIT = Decimal("0.00000001")
+"""Unit of the last decimal that Kraken reports for the cost and the fee of a trade."""
+_NEAREST = frozenset({"ZEUR"})
+"""Assets for which recorded trades prove that Kraken posts the nearest unit."""
 _SHORT_NAMES = {"BTC": "XBT", "DOGE": "XDG"}
 """Snapper's asset names for which Kraken's list has another short name."""
 
@@ -170,12 +184,26 @@ class _Listed:
 
 @dataclass(frozen=True)
 class _Moved:
-    """What one posting did to a balance, without the direction."""
+    """What one posting did to a balance, and the fee that it took."""
 
     amount: Decimal
     fee: Decimal
 
 
+@dataclass(frozen=True)
+class _Leg:
+    """One amount of a trade as it was reported and as it was posted.
+
+    ``margin`` says how far the report can be from the exact amount.
+    """
+
+    listed: _Listed
+    reported: Decimal
+    margin: Decimal
+    posted: Decimal
+
+
+type _Finding = Literal["explained", "open", "different"]
 type _Pairs = dict[str, tuple[_Listed, _Listed]]
 type _Ends = dict[str, Decimal]
 
@@ -243,13 +271,12 @@ def _total(value: JsonValue, listed: _Listed) -> str:
 def _balance(code: str, row: JsonValue, assets: Mapping[str, JsonValue]) -> CashBalance:
     """Read one total including its reserved part, and refuse a line of credit."""
     listed = _listed(code, assets)
+    total = _total(_field(row, "balance", "invalid_balance"), listed)
     for field in ("credit", "credit_used"):
-        credit = _field(row, field, "invalid_balance")
-        _require(
-            credit is None or Decimal(_amount(credit, "invalid_balance")) == 0,
-            "credit_line_unsupported",
-        )
-    return CashBalance(listed.asset, _total(_field(row, "balance", "invalid_balance"), listed))
+        if isinstance(row, dict) and field in row:
+            credit = Decimal(_amount(row[field], "invalid_balance"))
+            _require(credit == 0, "credit_line_unsupported")
+    return CashBalance(listed.asset, total)
 
 
 def read_cash_balances(
@@ -298,25 +325,30 @@ def _names(pairs: _Pairs) -> dict[str, _Listed]:
     return names
 
 
-def _rounding_open(value: Decimal, posted: Decimal, decimals: int) -> bool:
-    """Tell whether a posting misses the half up value by less than one step.
+def _finding(leg: _Leg) -> _Finding:
+    """Tell whether half up, another way of rounding or nothing explains a posting."""
+    unit = Decimal(1).scaleb(-leg.listed.decimals)
+    if leg.posted == leg.reported.quantize(unit, rounding=ROUND_HALF_UP):
+        return "explained"
+    down, up = ROUND_FLOOR, ROUND_CEILING
+    if leg.listed.asset.asset in _NEAREST:
+        down, up = ROUND_HALF_DOWN, ROUND_HALF_UP
+    lowest = (leg.reported - leg.margin).quantize(unit, rounding=down)
+    highest = (leg.reported + leg.margin).quantize(unit, rounding=up)
+    return "open" if lowest <= leg.posted <= highest else "different"
 
-    One step is a unit of the posting or of the report, whichever is larger.
-    """
-    expected = value.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
-    step = Decimal(1).scaleb(-min(decimals, _REPORTED_DECIMALS))
-    return posted != expected and abs(posted - value) < step
 
-
-def _check_execution(
+def _legs(
     row: CashExecutionText,
     pair: tuple[_Listed, _Listed],
     names: dict[str, _Listed],
     ledger: _Ledger,
-) -> None:
-    """Check that half up explains how the quantity, the cost and the fee were posted.
+) -> Iterator[_Leg]:
+    """Put the quantity, the cost and the fee of a trade beside their postings.
 
-    A trade without its postings is left to the comparison, which refuses it.
+    Amounts count in the direction in which the trade moves them, so a posting in the
+    other direction is negative. A trade without its postings has no legs. The
+    comparison refuses it.
     """
     _require(row.side in ("buy", "sell"), "invalid_side")
     if row.refid is None:
@@ -324,17 +356,18 @@ def _check_execution(
     charged = names.get(row.fee_asset)
     if charged is None or charged not in pair:
         raise _RefusedError("unsupported_fee_asset")
-    texts = (row.size_decimal, row.counter_amount_decimal)
-    size, cost, fee = (
-        Decimal(_amount(text, "missing_execution_text")) for text in (*texts, row.fee_decimal)
-    )
-    for listed, gross in zip(pair, (size, cost), strict=True):
+    texts = (row.size_decimal, row.counter_amount_decimal, row.fee_decimal)
+    size, cost, fee = (Decimal(_amount(text, "missing_execution_text")) for text in texts)
+    direction = 1 if row.side == "buy" else -1
+    for listed, reported, margin, sign in (
+        (pair[0], size, Decimal(0), direction),
+        (pair[1], cost, _REPORT_UNIT, -direction),
+    ):
         moved = ledger.moved.get((row.refid, listed.asset.asset))
         if moved is not None:
-            open_rounding = _rounding_open(gross, moved.amount, listed.decimals) or (
-                listed == charged and _rounding_open(fee, moved.fee, listed.decimals)
-            )
-            _require(not open_rounding, "rounding_unproven")
+            yield _Leg(listed, reported, margin, sign * moved.amount)
+            if listed == charged:
+                yield _Leg(listed, fee, _REPORT_UNIT, moved.fee)
 
 
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
@@ -351,7 +384,7 @@ def _read_ledger(request: CashAssetRequest) -> _Ledger:
         amount, fee, balance = map(Decimal, texts)
         ledger.opening.setdefault(row.asset, balance - amount + fee)
         ledger.closing[row.asset] = balance
-        ledger.moved[row.refid, row.asset] = _Moved(abs(amount), fee)
+        ledger.moved[row.refid, row.asset] = _Moved(amount, fee)
     return ledger
 
 
@@ -390,8 +423,12 @@ def _prepare(request: CashAssetRequest) -> CashAssetEvidence:
     pairs = {instrument: _pair(instrument, request) for instrument in instruments}
     names = _names(pairs)
     ledger = _read_ledger(request)
-    for row in request.executions:
-        _check_execution(row, pairs[row.instrument], names, ledger)
+    findings = {
+        _finding(leg)
+        for row in request.executions
+        for leg in _legs(row, pairs[row.instrument], names, ledger)
+    }
+    _require("open" not in findings or "different" in findings, "rounding_unproven")
     opening = _totals(request.opening_balances, request.native_assets)
     closing = _totals(request.closing_balances, request.native_assets)
     completed = _completed(opening, closing, ledger.opening)
