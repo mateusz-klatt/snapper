@@ -134,7 +134,12 @@ def _assert_incomplete(request: CashCertificateRequest, reason: str) -> None:
 
 
 def test_matched_certificate_binds_both_attempts_and_the_exact_manifest() -> None:
-    """Round native buy and sell legs once and preserve independent stream totals."""
+    """Round native buy and sell legs once and preserve independent stream totals.
+
+    Given: Sealed opening and closing cuts with matching flat inventory and native legs.
+    When: certify_cash_cut evaluates the request.
+    Then: It returns matched with both attempt IDs, exact manifest, and stream totals.
+    """
     assert certify_cash_cut(_REQUEST) == CashCutCertificate(
         status="matched",
         reason=None,
@@ -153,7 +158,12 @@ def test_matched_certificate_binds_both_attempts_and_the_exact_manifest() -> Non
 
 
 def test_replay_receives_unmodified_native_decimal_text(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pass exact native size, cost and fee spelling through the replay boundary."""
+    """Pass exact native size, cost and fee spelling through the replay boundary.
+
+    Given: A valid request and a spy wrapping evaluate_cash_replay.
+    When: certify_cash_cut builds and submits the replay payload.
+    Then: The fill preserves exact native decimal strings and explicit asset identities.
+    """
 
     def inspect_replay(replay: CashReplay) -> CashResult:
         """Check the mapped fill before delegating to the real replay."""
@@ -176,7 +186,12 @@ def test_replay_receives_unmodified_native_decimal_text(monkeypatch: pytest.Monk
 
 
 def test_cutoffs_and_watermarks_select_only_the_half_open_interval() -> None:
-    """Exclude the anchor and after-current rows while including both closing legs."""
+    """Exclude the anchor and after-current rows while including both closing legs.
+
+    Given: Extra ledger and execution rows outside (anchor, current] and the watermark range.
+    When: certify_cash_cut evaluates the request.
+    Then: It returns matched using only the manifest inside the half-open interval.
+    """
     before = replace(_BUY_BASE, venue_ledger_id="before", ledger_time_text="100.2499999")
     at_anchor = replace(_BUY_BASE, venue_ledger_id="at-anchor", ledger_time_text="100.2500")
     after = replace(
@@ -200,7 +215,12 @@ def test_cutoffs_and_watermarks_select_only_the_half_open_interval() -> None:
 
 
 def test_cutoffs_preserve_long_decimal_lexemes_under_low_ambient_precision() -> None:
-    """Use the declared time width and compare times without ambient context rounding."""
+    """Use the declared time width and compare times without ambient context rounding.
+
+    Given: 60-digit timestamps that differ only in the last digit and ambient precision 3.
+    When: certify_cash_cut evaluates the request inside that Decimal context.
+    Then: Exact comparison succeeds and returns matched.
+    """
     anchor = replace(_ANCHOR, time_text="1" + "0" * 59 + ".125")
     current = replace(_CURRENT, time_text="1" + "0" * 59 + ".126")
     request = replace(
@@ -229,7 +249,12 @@ def test_cutoffs_preserve_long_decimal_lexemes_under_low_ambient_precision() -> 
 
 
 def test_sealed_empty_interval_can_match_without_posting_rules() -> None:
-    """Equal independent balances and a stable watermark certify a quiet interval."""
+    """Equal independent balances and a stable watermark certify a quiet interval.
+
+    Given: Equal opening and closing balances, unchanged watermark, and no ledger or fill rows.
+    When: certify_cash_cut evaluates the request without posting_rules.
+    Then: It returns matched with an empty manifest and the unchanged watermark.
+    """
     current = replace(_CURRENT, source_watermark=7, balances=_ANCHOR.balances)
     request = replace(
         _REQUEST, current=current, ledger_rows=(), execution_rows=(), posting_rules=()
@@ -256,7 +281,12 @@ def test_sealed_empty_interval_can_match_without_posting_rules() -> None:
 def test_request_proofs_fail_closed_before_replay(
     evidence: CashCertificateRequest, reason: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Require affirmative proof for each prerequisite independently."""
+    """Require affirmative proof for each prerequisite independently.
+
+    Given: A request with one prerequisite proof flag false or non-boolean.
+    When: certify_cash_cut runs with a failing spy replacing evaluate_cash_replay.
+    Then: It refuses incomplete with the expected reason without calling replay.
+    """
 
     def unexpected_replay(replay: CashReplay) -> CashResult:
         """Fail if unproven evidence reaches the replay evaluator."""
@@ -292,12 +322,22 @@ def test_request_proofs_fail_closed_before_replay(
 def test_cut_evidence_must_bind_to_the_same_scope_and_proven_times(
     anchor: CashCutInput, current: CashCutInput, reason: str
 ) -> None:
-    """Refuse inconsistent cut metadata even with affirmative request flags."""
+    """Refuse inconsistent cut metadata even with affirmative request flags.
+
+    Given: Opening or closing cuts with invalid flags, IDs, scope, watermark, or time text.
+    When: certify_cash_cut evaluates the request.
+    Then: It returns incomplete with the named refusal reason and no comparisons.
+    """
     _assert_incomplete(replace(_REQUEST, anchor=anchor, current=current), reason)
 
 
 def test_missing_anchor_keeps_current_attempt_identity() -> None:
-    """A missing opening certificate cannot erase the closing attempt association."""
+    """A missing opening certificate cannot erase the closing attempt association.
+
+    Given: A request whose anchor is None.
+    When: certify_cash_cut evaluates the request.
+    Then: It returns incomplete missing_anchor while retaining current attempt and watermark.
+    """
     result = certify_cash_cut(replace(_REQUEST, anchor=None))
     assert result == CashCutCertificate(
         status="incomplete",
@@ -316,14 +356,24 @@ def test_missing_anchor_keeps_current_attempt_identity() -> None:
     "text", [None, "", " 100.25", "100.25 ", "+100", "1e2", "١٠٠", "1_00", "1" * 65]
 )
 def test_cutoffs_reject_invalid_lexemes(text: str | None) -> None:
-    """Reject malformed or oversized cutoff text before interval comparison."""
+    """Reject malformed or oversized cutoff text before interval comparison.
+
+    Given: Invalid, whitespace-padded, scientific, non-ASCII, or oversized cutoff strings.
+    When: certify_cash_cut receives them as anchor_time_text or current_time_text.
+    Then: Both cases fail closed with incomplete invalid_decimal.
+    """
     _assert_incomplete(replace(_REQUEST, anchor_time_text=text), "invalid_decimal")
     _assert_incomplete(replace(_REQUEST, current_time_text=text), "invalid_decimal")
 
 
 @pytest.mark.parametrize("start,end", [("-0.01", "120"), ("100", "100.0"), ("101", "100")])
 def test_cutoffs_must_form_a_nonnegative_increasing_interval(start: str, end: str) -> None:
-    """Reject negative opening cutoffs and empty or reversed time intervals."""
+    """Reject negative opening cutoffs and empty or reversed time intervals.
+
+    Given: Cutoff pairs that are negative, equal, or decreasing.
+    When: certify_cash_cut validates the interval bounds.
+    Then: It returns incomplete invalid_cut_order.
+    """
     _assert_incomplete(
         replace(_REQUEST, anchor_time_text=start, current_time_text=end), "invalid_cut_order"
     )
@@ -331,14 +381,24 @@ def test_cutoffs_must_form_a_nonnegative_increasing_interval(start: str, end: st
 
 @pytest.mark.parametrize("text", ["NaN", "1.2e2", "120 ", "1" * 65])
 def test_posting_time_requires_a_strict_decimal_even_for_extra_rows(text: str) -> None:
-    """Refuse a row whose interval membership cannot be determined."""
+    """Refuse a row whose interval membership cannot be determined.
+
+    Given: An extra ledger row carrying an invalid ledger_time_text lexeme.
+    When: certify_cash_cut inspects the supplied ledger rows.
+    Then: It returns incomplete invalid_decimal.
+    """
     row = replace(_SELL_QUOTE, venue_ledger_id="extra", ledger_time_text=text)
     _assert_incomplete(replace(_REQUEST, ledger_rows=(*_LEDGER, row)), "invalid_decimal")
 
 
 @pytest.mark.parametrize("stamp", ["100", "100.25", "100.25000000001", "100.99999"])
 def test_unproven_anchor_bucket_refuses_rows_on_both_sides_of_the_cut(stamp: str) -> None:
-    """Treat the whole venue clock second as ambiguous without bucket proof."""
+    """Treat the whole venue clock second as ambiguous without bucket proof.
+
+    Given: anchor_bucket_complete is False and a row sits in the anchor second.
+    When: certify_cash_cut evaluates the request.
+    Then: It returns incomplete anchor_bucket_incomplete.
+    """
     row = replace(_BUY_BASE, venue_ledger_id="ambiguous", ledger_time_text=stamp)
     _assert_incomplete(
         replace(_REQUEST, anchor_bucket_complete=False, ledger_rows=(row, *_LEDGER)),
@@ -347,7 +407,12 @@ def test_unproven_anchor_bucket_refuses_rows_on_both_sides_of_the_cut(stamp: str
 
 
 def test_unproven_anchor_bucket_refuses_even_without_rows_in_that_second() -> None:
-    """Fail closed without anchor-bucket proof because a late row may not be observed yet."""
+    """Fail closed without anchor-bucket proof because a late row may not be observed yet.
+
+    Given: anchor_bucket_complete is False and no supplied row sits in the anchor second.
+    When: certify_cash_cut checks the request prerequisites.
+    Then: It still refuses with incomplete anchor_bucket_incomplete.
+    """
     earlier = replace(_BUY_BASE, venue_ledger_id="earlier", ledger_time_text="99.999")
     first = (
         replace(_BUY_BASE, ledger_time_text="101"),
@@ -360,7 +425,12 @@ def test_unproven_anchor_bucket_refuses_even_without_rows_in_that_second() -> No
 
 
 def test_same_native_version_is_idempotent_across_observations() -> None:
-    """Deduplicate by ID and native content while keeping the first occurrence's order."""
+    """Deduplicate by ID and native content while keeping the first occurrence's order.
+
+    Given: Repeated identical native postings recorded under different observation metadata.
+    When: certify_cash_cut deduplicates the ledger stream.
+    Then: It returns matched with the original unique manifest order.
+    """
     repeated = replace(
         _BUY_BASE, observation_id="another-read", observed_at=datetime(2026, 1, 2, tzinfo=UTC)
     )
@@ -383,7 +453,12 @@ def test_same_native_version_is_idempotent_across_observations() -> None:
 def test_differing_native_version_refuses_even_if_one_row_is_outside_the_window(
     changed: VenueLedgerEntryRecord,
 ) -> None:
-    """Reject different native content for the same ID before selecting postings."""
+    """Reject different native content for the same ID before selecting postings.
+
+    Given: Two rows sharing a venue_ledger_id with differing immutable content or scope.
+    When: certify_cash_cut deduplicates ledger rows before window selection.
+    Then: It returns incomplete source_version_conflict.
+    """
     _assert_incomplete(
         replace(_REQUEST, ledger_rows=(*_LEDGER, changed)), "source_version_conflict"
     )
@@ -394,7 +469,12 @@ def test_differing_native_version_refuses_even_if_one_row_is_outside_the_window(
     [("flexlinetransfer", ""), ("flexlineinterest", ""), ("flexlineinterest", "future-subtype")],
 )
 def test_selected_flexline_postings_are_unsupported(kind: str, subtype: str) -> None:
-    """Refuse loan movements in the interval despite the flat endpoint claims."""
+    """Refuse loan movements in the interval despite the flat endpoint claims.
+
+    Given: A selected ledger row with ledger_type flexlinetransfer or flexlineinterest.
+    When: certify_cash_cut builds the replay postings.
+    Then: It returns incomplete flexline_posting_unsupported.
+    """
     loan = replace(_BUY_BASE, ledger_type=kind, subtype=subtype)
     _assert_incomplete(
         replace(_REQUEST, ledger_rows=(loan, *_LEDGER[1:])), "flexline_posting_unsupported"
@@ -436,12 +516,22 @@ def test_selected_flexline_postings_are_unsupported(kind: str, subtype: str) -> 
 def test_execution_rows_require_exact_native_evidence(
     row: LocalCashExecutionRow, reason: str
 ) -> None:
-    """Refuse legacy costs, unmatched asset aliases, margin activity and foreign fills."""
+    """Refuse legacy costs, unmatched asset aliases, margin activity and foreign fills.
+
+    Given: An execution row missing exact fields, using an alias, leverage, or foreign scope.
+    When: certify_cash_cut maps the selected executions for replay.
+    Then: It returns incomplete with the specific refusal reason.
+    """
     _assert_incomplete(replace(_REQUEST, execution_rows=(row, _SELL)), reason)
 
 
 def test_foreign_execution_outside_prefix_still_refuses() -> None:
-    """The supplied execution source must be scoped even for adjacent sequences."""
+    """The supplied execution source must be scoped even for adjacent sequences.
+
+    Given: A paper-mode execution row positioned before anchor.source_watermark.
+    When: certify_cash_cut validates the execution sequence scopes.
+    Then: It returns incomplete foreign_fill.
+    """
     foreign = replace(_BUY, scope_sequence=7, mode="paper")
     _assert_incomplete(replace(_REQUEST, execution_rows=(foreign, _BUY, _SELL)), "foreign_fill")
 
@@ -458,7 +548,12 @@ def test_foreign_execution_outside_prefix_still_refuses() -> None:
 def test_selected_execution_sequences_must_cover_the_prefix_once_in_order(
     rows: tuple[LocalCashExecutionRow, ...], reason: str
 ) -> None:
-    """Let replay enforce consecutive, unique executions in the supplied order."""
+    """Let replay enforce consecutive, unique executions in the supplied order.
+
+    Given: Selected execution rows with a gap, wrong order, or duplicate refid.
+    When: certify_cash_cut invokes evaluate_cash_replay.
+    Then: It returns incomplete with the corresponding replay reason.
+    """
     _assert_incomplete(replace(_REQUEST, execution_rows=rows), reason)
 
 
@@ -466,7 +561,12 @@ def test_selected_execution_sequences_must_cover_the_prefix_once_in_order(
     "aclass,asset", [("currency", "SOL"), ("currency", "EUR"), ("token", "SOL.F")]
 )
 def test_posting_stream_mapping_uses_raw_class_and_asset(aclass: str, asset: str) -> None:
-    """Require a stream for the exact pair, including prefixes and suffixes."""
+    """Require a stream for the exact pair, including prefixes and suffixes.
+
+    Given: A selected ledger posting whose (aclass, asset) tuple is absent from posting_streams.
+    When: certify_cash_cut maps postings without normalizing codes.
+    Then: It returns incomplete unmapped_posting_stream.
+    """
     row = replace(_BUY_BASE, aclass=aclass, asset=asset)
     _assert_incomplete(
         replace(_REQUEST, ledger_rows=(row, *_LEDGER[1:])), "unmapped_posting_stream"
@@ -474,7 +574,12 @@ def test_posting_stream_mapping_uses_raw_class_and_asset(aclass: str, asset: str
 
 
 def test_explicit_fee_and_stream_mappings_remain_economically_distinct() -> None:
-    """Replay rejects a third-asset fee and validates the mapped balance stream."""
+    """Replay rejects a third-asset fee and validates the mapped balance stream.
+
+    Given: Requests mapping a fee to EURC or a posting stream to an unknown balance stream.
+    When: certify_cash_cut runs replay on each request.
+    Then: It refuses with unsupported_fee_asset and unknown_balance_stream respectively.
+    """
     _assert_incomplete(
         replace(
             _REQUEST,
@@ -504,7 +609,12 @@ def test_explicit_fee_and_stream_mappings_remain_economically_distinct() -> None
 def test_replay_checks_native_order_balance_chains_and_two_way_attribution(
     ledger_rows: tuple[VenueLedgerEntryRecord, ...], reason: str
 ) -> None:
-    """Preserve native evidence and replay's precise reason for each failure."""
+    """Preserve native evidence and replay's precise reason for each failure.
+
+    Given: Ledger rows with missing legs, foreign refid, broken balance chain, bad order, or mode.
+    When: certify_cash_cut evaluates the replay.
+    Then: It returns incomplete with the exact reason, empty comparisons, and input manifest IDs.
+    """
     result = certify_cash_cut(replace(_REQUEST, ledger_rows=ledger_rows))
     assert result.status == "incomplete"
     assert result.reason == reason
@@ -513,12 +623,22 @@ def test_replay_checks_native_order_balance_chains_and_two_way_attribution(
 
 
 def test_replay_requires_independently_proven_rounding_rules() -> None:
-    """A valid trade and matching balances still require posting precision evidence."""
+    """A valid trade and matching balances still require posting precision evidence.
+
+    Given: A valid request whose posting_rules tuple is empty.
+    When: certify_cash_cut evaluates the replay.
+    Then: It returns incomplete missing_posting_rule.
+    """
     _assert_incomplete(replace(_REQUEST, posting_rules=()), "missing_posting_rule")
 
 
 def test_replay_mismatch_preserves_independent_comparisons_and_attempts() -> None:
-    """A different exact cost changes the execution comparison even with valid ledger legs."""
+    """A different exact cost changes the execution comparison even with valid ledger legs.
+
+    Given: Valid ledger legs and a buy fill whose exact counter_amount_decimal disagrees.
+    When: certify_cash_cut evaluates the replay.
+    Then: It returns mismatched execution_ledger_mismatch keeping attempts, manifest, and comparison.
+    """
     buy = replace(_BUY, counter_amount_decimal="10.30")
     result = certify_cash_cut(replace(_REQUEST, execution_rows=(buy, _SELL)))
     assert result.status == "mismatched"
@@ -532,7 +652,12 @@ def test_replay_mismatch_preserves_independent_comparisons_and_attempts() -> Non
 
 
 def test_replay_detects_different_closing_balance_with_agreeing_legs() -> None:
-    """Convey closing inventory disagreement separately from execution disagreement."""
+    """Convey closing inventory disagreement separately from execution disagreement.
+
+    Given: Agreeing execution and ledger legs alongside a shifted closing quote balance.
+    When: certify_cash_cut evaluates the replay.
+    Then: It returns mismatched closing_balance_mismatch with the exact quote comparison.
+    """
     balances = (_CURRENT.balances[0], CashBalance(_QUOTE, "101"), _CURRENT.balances[2])
     result = certify_cash_cut(replace(_REQUEST, current=replace(_CURRENT, balances=balances)))
     assert result.status == "mismatched"
@@ -543,7 +668,12 @@ def test_replay_detects_different_closing_balance_with_agreeing_legs() -> None:
 
 
 def test_certificate_rejects_inconsistent_verdict_payloads() -> None:
-    """Enforce result invariants even for certificates built outside the adapter."""
+    """Enforce result invariants even for certificates built outside the adapter.
+
+    Given: A matched CashCutCertificate instance.
+    When: Callers construct a matched certificate with a reason or incomplete with comparisons.
+    Then: __post_init__ raises ValueError in both cases.
+    """
     matched = certify_cash_cut(_REQUEST)
     with pytest.raises(ValueError, match="matched cash certificate"):
         replace(matched, reason="unexpected")

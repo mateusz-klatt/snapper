@@ -290,7 +290,17 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
 
 
 def certify_cash_cut(request: CashCertificateRequest) -> CashCutCertificate:
-    """Compare the cash interval and return the evidence identities for dispatch."""
+    """Compare the cash interval and return the evidence identities for dispatch.
+
+    Args:
+        request: Sealed cuts, ordered ledger and execution evidence, explicit
+            asset/stream mappings, and affirmative proof flags for the interval.
+
+    Returns:
+        CashCutCertificate carrying the replay status, refusal reason when
+        incomplete or mismatched, attempt and certificate IDs, watermark,
+        selected ledger manifest, and per-asset comparisons.
+    """
     try:
         replay = _build_replay(request)
     except _IncompleteError as exc:
