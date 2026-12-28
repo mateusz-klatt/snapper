@@ -58,7 +58,7 @@ def test_confirmed_levels_have_the_limits_that_kraken_names(
 def test_unconfirmed_level_counts_as_the_lowest(
     monkeypatch: pytest.MonkeyPatch, level: str | None, warnings: int
 ) -> None:
-    """Count too carefully rather than too boldly while nobody has confirmed a level.
+    """Use the lowest documented limits while nobody has confirmed a level.
 
     Given: No level, the lowest level by its name, or a text that names no level.
     When: The limits are looked up.

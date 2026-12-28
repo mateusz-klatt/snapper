@@ -4380,7 +4380,10 @@ class LiveWalletObservation(Base):
     account_id: Mapped[str | None] = mapped_column(String(32))
     evidence: Mapped[JsonObject | None] = mapped_column(JSON(none_as_null=True))
     spent: Mapped[bool] = mapped_column(Boolean)
-    """Whether this snapshot closed a filled reservation and cannot confirm another."""
+    """Whether this snapshot closed a filled reservation or came too soon to confirm the last one.
+
+    The evidence names the second case as ``first_half_only``.
+    """
 
 
 class OrderResolutionGuard(Base):

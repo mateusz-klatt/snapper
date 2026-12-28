@@ -395,10 +395,12 @@ async def _confirmed_releases(
 
 def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
     """Decode a complete snapshot that has not already closed a filled order."""
-    if row.spent or not (row.account_id and row.account_id.strip()) or row.evidence is None:
+    if not (row.account_id and row.account_id.strip()) or row.evidence is None:
         return None
     try:
-        return WalletSnapshot.from_document(row.observed_at, row.account_id, row.evidence)
+        snapshot = WalletSnapshot.from_document(
+            row.observed_at, row.account_id, row.evidence, spent=row.spent
+        )
     except (KeyError, TypeError, ValueError) as exc:
         logger.warning(
             "Ignoring undecodable wallet observation {} for {}: {}",
@@ -407,6 +409,7 @@ def _unused_snapshot(row: LiveWalletObservation) -> WalletSnapshot | None:
             type(exc).__name__,
         )
         return None
+    return None if snapshot.spent else snapshot
 
 
 def _release_confirmed(
@@ -420,6 +423,6 @@ def _release_confirmed(
         previous.account_id == current.account_id
         and (reservation.send is None or current.account_id == reservation.send.account_id)
         and min(previous.requested_at, current.requested_at) > closed_at
-        and current.can_confirm(previous)
+        and not current.first_half_only
         and previous.evidence.agrees(current.evidence, reservation.terms)
     )

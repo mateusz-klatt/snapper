@@ -390,7 +390,8 @@ async def _settlement_decision(
     async with reader.session() as session:
         store = LiveWalletStore(session, "wallet")
         previous = await store.last_snapshot()
-        spent = await KrakenWalletAdmission._settle(store, current)
+        usable = await KrakenWalletAdmission._previous_unspent_snapshot(store)
+        spent = await KrakenWalletAdmission._settle(store, current, usable)
         await session.flush()
         assert (
             await session.get(LiveWalletReservationFact, ("wallet", "wallet", "closed")) is not None

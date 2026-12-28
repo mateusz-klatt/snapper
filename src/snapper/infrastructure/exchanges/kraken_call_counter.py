@@ -16,7 +16,9 @@ which disagreed on 28 December 2026:
 
 Every other read adds 1 point on both pages. Snapper counts with the starter
 level until somebody has confirmed a higher one for the wallet, and uses the
-higher cost of the history for the higher levels.
+higher cost of the history for the higher levels. That stays below the limits of
+the lowest level on either page. It would be too low if Kraken combined the
+starter maximum with 4 points for the history, which neither page says.
 
 The estimate knows only the requests of its own client. The token requests of
 private WebSockets, other processes with the same key and operator scripts are

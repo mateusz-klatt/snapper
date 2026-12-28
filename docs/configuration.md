@@ -760,6 +760,15 @@ A reservation moves in these steps:
 A snapshot attempt that a crash interrupts leaves no record. Both snapshots of a
 pair still have to be complete and agree.
 
+A snapshot that comes too soon to confirm the one before it is stored as `spent` in
+`live_wallet_observations`, with `first_half_only` in its evidence. The next snapshot
+can still confirm it. The rule also holds when the version of Snapper changes:
+
+- **After an update** from a version without this rule, the first snapshot confirms
+    nothing. The second one can.
+- **After a rollback,** the older version doesn't use a `spent` snapshot, so it can't
+    confirm anything with a quick pair either.
+
 The retention scheduler deletes wallet observations older than 30 days in
 batches. It keeps each wallet's two newest attempts, its newest identified
 account observation, and its newest observation per account while it has a

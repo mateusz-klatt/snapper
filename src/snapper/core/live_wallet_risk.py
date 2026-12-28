@@ -637,7 +637,9 @@ class WalletSnapshot:
     """A complete read of one Kraken account, dated by when it was requested.
 
     ``spent`` marks a snapshot that already closed a filled reservation. It
-    cannot be half of another pair.
+    cannot be half of another pair. ``first_half_only`` marks one that cannot
+    confirm the snapshot before it, see :meth:`can_confirm`. The snapshot after
+    it can still confirm it.
     """
 
     requested_at: datetime
@@ -645,17 +647,20 @@ class WalletSnapshot:
     evidence: WalletEvidence
     spent: bool = False
     answered_at: datetime | None = None
-    """When the last answer arrived. Snapshots from before 2027 don't know it."""
+    """When the last answer arrived. Snapshots of earlier versions don't know it."""
+    first_half_only: bool = False
 
     def document(self) -> JsonObject:
-        """Serialize the evidence and the time of the last answer.
+        """Serialize the evidence, the time of the last answer and the part in a pair.
 
         Returns:
-            The evidence document. Earlier readers ignore the additional time.
+            The evidence document. Earlier versions ignore everything but the evidence.
         """
         document = self.evidence.document()
         if self.answered_at is not None:
             document["answered_at"] = self.answered_at.isoformat()
+        if self.first_half_only:
+            document["first_half_only"] = True
         return document
 
     @classmethod
@@ -668,32 +673,52 @@ class WalletSnapshot:
             requested_at: When its first venue read began.
             account_id: Kraken account it was read from.
             document: Value written by :meth:`document`.
-            spent: Whether it has already closed a filled reservation.
+            spent: Whether the stored row counts as spent. Earlier versions of
+                Snapper know no other mark, so a snapshot that can only be the
+                first half of a pair is stored as spent as well.
 
         Returns:
             The validated snapshot.
+
+        Raises:
+            ValueError: If the time of the last answer has no time zone or lies
+                before the first request, or any other part is malformed.
         """
         evidence = WalletEvidence.from_document(document)
-        answered = document.get("answered_at")
-        answered_at = None if answered is None else datetime.fromisoformat(str(answered))
-        return cls(requested_at, account_id, evidence, spent, answered_at)
+        first_half_only = document.get("first_half_only") is True
+        answered_at = None
+        if "answered_at" in document:
+            answered_at = datetime.fromisoformat(str(document["answered_at"]))
+            if answered_at.utcoffset() is None or answered_at < requested_at:
+                raise ValueError("Wallet snapshot has an impossible time of its last answer")
+        return cls(
+            requested_at,
+            account_id,
+            evidence,
+            spent and not first_half_only,
+            answered_at,
+            first_half_only,
+        )
 
-    def can_confirm(self, previous: WalletSnapshot) -> bool:
-        """Tell whether enough time has passed since the previous snapshot.
+    def can_confirm(self, previous: WalletSnapshot | None) -> bool:
+        """Tell whether enough time has provably passed since the previous snapshot.
 
-        A snapshot without the time of its last answer was read with a pause of
-        three seconds before each request. That was enough, so what such a pair
-        has closed or released stays so.
+        The answer is worked out once, when this snapshot is stored. A pair
+        that an earlier version of Snapper stored keeps what it has confirmed.
 
         Args:
-            previous: The snapshot taken immediately before.
+            previous: The snapshot taken immediately before, or None when that
+                read failed, never happened or already closed another filled
+                reservation. An earlier version of Snapper did not store when
+                the last answer arrived, so nobody knows the time in between.
 
         Returns:
             Whether equal evidence in both proves more than one of them.
         """
         return (
-            previous.answered_at is None
-            or self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
+            previous is not None
+            and previous.answered_at is not None
+            and self.requested_at - previous.answered_at >= SNAPSHOT_PAIR_GAP
         )
 
 
@@ -768,8 +793,8 @@ class WalletReservation:
 
         Args:
             previous: The read immediately before the current one, or None when
-                that read failed, was partial, never happened or already closed
-                another filled reservation.
+                that read failed, was partial, never happened, already closed
+                another filled reservation or ended too short a time ago.
             current: A complete snapshot.
             delay: Settlement delay after the terminal report was received.
 
@@ -788,10 +813,7 @@ class WalletReservation:
             return "settled"
         if previous is None or previous.account_id != account or previous.requested_at < earliest:
             return None
-        confirmed = current.can_confirm(previous) and current.evidence.agrees(
-            previous.evidence, self.terms
-        )
-        return "closed" if confirmed else None
+        return "closed" if current.evidence.agrees(previous.evidence, self.terms) else None
 
 
 @dataclass(frozen=True)

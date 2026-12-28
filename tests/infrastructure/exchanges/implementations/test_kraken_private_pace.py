@@ -425,6 +425,26 @@ async def test_background_account_reading_leaves_room_for_the_next_order(venue: 
     assert venue.now - started == pytest.approx(6 * _ROUND_TRIP_S)
 
 
+async def test_room_for_an_account_reading_stays_until_it_is_used(rested: _Venue) -> None:
+    """Whoever sees room for an account reading can use it without a wait.
+
+    Given: A counter with one point too many, and five background reads that wait for room.
+    When: The point has fallen, and the account is read.
+    Then: Only then there is room. The three requests follow each other at once, and after
+        them there is no room for more.
+    """
+    rested.client._call_counter.add(round(_LOWEST.read_ceiling) + 1)
+    background = [asyncio.create_task(rested.read_unpaced()) for _ in range(5)]
+    assert not rested.client.has_room_for_account_reading()
+    await rested.pass_time(_POINT_S)
+    assert rested.client.has_room_for_account_reading()
+    started = rested.now
+    await rested.finish(rested.read_for_order())
+    assert rested.now - started == pytest.approx(3 * _ROUND_TRIP_S)
+    assert not rested.client.has_room_for_account_reading()
+    await rested.finish(asyncio.gather(*background))
+
+
 async def test_confirmed_level_replaces_the_limits(venue: _Venue) -> None:
     """A wallet with a confirmed level gets the limits of that level.
 

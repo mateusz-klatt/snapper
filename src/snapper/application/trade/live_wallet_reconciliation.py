@@ -201,16 +201,15 @@ class KrakenWalletAdmission:
 
         The snapshot holds the wallet fence, and an order waits behind it. So
         the wait for room in Kraken's call counter comes before the fence.
+        Orders ahead of this read in the queue for the fence may use that room.
+        Then the fence is given back and the wait starts over.
         """
         await self._store_pending_order_ids()
-        await self.client.wait_for_account_reading()
+        doubtful: dict[str, WalletSend] | None = None
         try:
-            async with self.repository.live_wallet_writer(self._wallet_id) as session:
-                store = await self._open_current(session)
-                snapshot = await self._observe(store)
-                late = await store.never_accepted_since(await self._late_orders_since(store))
-                doubtful = _doubtful_sends(late | await store.reservations(), snapshot)
-                await session.commit()
+            while doubtful is None:
+                await self.client.wait_for_account_reading()
+                doubtful = await self._observe_with_room()
         except Exception as exc:
             logger.warning("Kraken wallet snapshot unavailable: {}", exc)
             return
@@ -219,6 +218,23 @@ class KrakenWalletAdmission:
                 await self._resolve_send(client_id, send)
             except Exception as exc:
                 logger.warning("Kraken order {} stays reserved: {}", client_id, exc)
+
+    async def _observe_with_room(self) -> dict[str, WalletSend] | None:
+        """Snapshot the account unless its reads would wait under the wallet fence.
+
+        Returns:
+            The sends that are still in doubt, or None without a snapshot when
+            Kraken's call counter has no room for it now.
+        """
+        async with self.repository.live_wallet_writer(self._wallet_id) as session:
+            if not self.client.has_room_for_account_reading():
+                return None
+            store = await self._open_current(session)
+            snapshot = await self._observe(store)
+            late = await store.never_accepted_since(await self._late_orders_since(store))
+            doubtful = _doubtful_sends(late | await store.reservations(), snapshot)
+            await session.commit()
+            return doubtful
 
     @staticmethod
     async def _late_orders_since(store: LiveWalletStore) -> datetime:
@@ -474,7 +490,11 @@ class KrakenWalletAdmission:
             store.record_snapshot(requested_at, None)
             await store.session.commit()
             raise
-        snapshot = replace(snapshot, spent=await self._settle(store, snapshot))
+        previous = await self._previous_unspent_snapshot(store)
+        if not snapshot.can_confirm(previous):
+            previous = None
+        snapshot = replace(snapshot, first_half_only=previous is None)
+        snapshot = replace(snapshot, spent=await self._settle(store, snapshot, previous))
         store.record_snapshot(requested_at, snapshot)
         await store.session.flush()
         return snapshot
@@ -496,7 +516,8 @@ class KrakenWalletAdmission:
         evidence = WalletEvidence(
             spot.held, margin, orders.readable, spot.unresolved, orders.unreadable
         )
-        return WalletSnapshot(requested_at, account_id, evidence, answered_at=datetime.now(UTC))
+        answered_at = max(requested_at, datetime.now(UTC))
+        return WalletSnapshot(requested_at, account_id, evidence, answered_at=answered_at)
 
     @staticmethod
     async def _store_venue_orders(store: LiveWalletStore, orders: WalletWorkingOrders) -> None:
@@ -529,7 +550,9 @@ class KrakenWalletAdmission:
         return None if previous is None or previous.spent else previous
 
     @staticmethod
-    async def _settle(store: LiveWalletStore, snapshot: WalletSnapshot) -> bool:
+    async def _settle(
+        store: LiveWalletStore, snapshot: WalletSnapshot, previous: WalletSnapshot | None
+    ) -> bool:
         """Advance every reservation that this snapshot, or its command, resolves.
 
         At most one filled reservation closes, the one Kraken reported first
@@ -538,11 +561,15 @@ class KrakenWalletAdmission:
         it. A reservation settles or closes only when its durable fill
         events account for Kraken's report, see :func:`_close_withheld`.
 
+        Args:
+            store: Open wallet ledger.
+            snapshot: The complete snapshot to apply.
+            previous: The snapshot it can confirm, if there is one.
+
         Returns:
             Whether the snapshot closed a filled reservation and is spent.
         """
         delay = await store.settlement_delay()
-        previous = await KrakenWalletAdmission._previous_unspent_snapshot(store)
         spent = False
         open_orders = {
             order.client_id for order in snapshot.evidence.orders if order.client_id is not None
