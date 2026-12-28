@@ -75,6 +75,7 @@ def _record(client: _Client, identity: object = "fill-1") -> dict[str, object]:
             "timestamp": "2026-10-23T09:00:00Z",
             "last_qty": "0.100000000000000001",
             "last_price": "100.000000000000001",
+            "cost": "10.000000000000000001",
             "cum_qty": 1.0,
             "cum_cost": 100.0,
             "avg_price": 100.0,
@@ -104,7 +105,12 @@ def _frame(client: _Client, records: list[object]) -> dict[str, object]:
 def _wire(client: _Client, records: list[object]) -> str:
     """Use actual JSON numeric tokens rather than quoted strings at the SDK boundary."""
     source = json.dumps(_frame(client, records), separators=(",", ":"))
-    for value in ("0.100000000000000001", "100.000000000000001", "0.010000000000000001"):
+    for value in (
+        "0.100000000000000001",
+        "100.000000000000001",
+        "10.000000000000000001",
+        "0.010000000000000001",
+    ):
         source = source.replace('"' + value + '"', value)
     return source
 
@@ -214,6 +220,7 @@ async def test_pinned_sdk_decoder_preserves_full_wire_selector_and_exact_executi
     assert update.last_qty_decimal == "0.100000000000000001"
     assert update.last_price_decimal == "100.000000000000001"
     if isinstance(client, KrakenExchangeClient):
+        assert update.counter_amount_decimal == "10.000000000000000001"
         assert update.fees is not None
         assert update.fees[0].quantity_decimal == "0.010000000000000001"
     else:
@@ -409,6 +416,7 @@ async def test_reconstructed_callback_keeps_weaker_receipt_and_no_exact_numeric_
     update = client._execution_queue.get_nowait()
     assert update.last_qty_decimal is None
     assert update.last_price_decimal is None
+    assert update.counter_amount_decimal is None
     assert update.source_observation is captured[0]
 
 
