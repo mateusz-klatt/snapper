@@ -1,0 +1,490 @@
+"""One attempt to read a Kraken Spot account for a cash cut."""
+
+import asyncio
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+
+import pytest
+
+from snapper.application.portfolio.margin_cash_assets import read_cash_balances
+from snapper.application.portfolio.margin_cash_certificate import CashCertificateRequest
+from snapper.application.portfolio.margin_cash_certificate import CashCutCertificate
+from snapper.application.portfolio.margin_cash_certificate import CashCutInput
+from snapper.application.portfolio.margin_cash_certificate import certify_cash_cut
+from snapper.application.portfolio.margin_cash_replay import CashAsset
+from snapper.application.portfolio.margin_cash_replay import CashBalance
+from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
+from snapper.application.portfolio.margin_cut_capture import MarginCutRequest
+from snapper.application.portfolio.margin_cut_capture import capture_margin_cut
+from snapper.application.portfolio.margin_native_window import CutTimingInput
+from snapper.application.portfolio.margin_native_window import NativeLedgerScope
+from snapper.application.portfolio.margin_native_window import check_cut_timing
+from snapper.config.credentials import CredentialVersion
+from snapper.core.json_types import JsonValue
+from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
+from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+
+_START = datetime(2026, 12, 28, 21, 0, tzinfo=UTC)
+_CREDENTIAL = CredentialVersion(
+    public_id="credential",
+    wallet_public_id="wallet",
+    exchange="kraken",
+    credential_type="api_key_secret",
+    timestamp=datetime(2026, 12, 1, 8, 30, tzinfo=UTC),
+)
+_FLAT = KrakenTradeBalance(
+    eb="41.9", tb="41.9", m="0.0000", n="0.0000", c="0.0000", v="0.0000", ml=None
+)
+_ROWS: dict[str, object] = {
+    "ZEUR": {"balance": "41.9475", "hold_trade": "0.0000"},
+    "XXBT": {"balance": "0.0000000006", "hold_trade": "0.0000000000"},
+}
+_LISTED: dict[str, JsonValue] = {
+    "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4},
+    "XXBT": {"aclass": "currency", "altname": "XBT", "decimals": 10},
+}
+
+
+class _Account:
+    """A Kraken account that notes every read and may fail one of them."""
+
+    def __init__(self) -> None:
+        self.log: list[str] = []
+        self.failures: dict[str, Exception] = {}
+        self.replies: dict[str, dict[str, object]] = {
+            "BalanceEx": _ROWS,
+            "OpenPositions": {},
+            "OpenOrders": {"open": {}},
+        }
+        self.trade_balance = _FLAT
+        self.watermarks: Sequence[int | None] = (7, 7)
+
+    def _note(self, name: str) -> None:
+        self.log.append(name)
+        if name in self.failures:
+            raise self.failures[name]
+
+    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
+        self._note(f"account id, queue={queue}")
+        return "AA11"
+
+    async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
+        self._note(reply)
+        return self.replies[reply]
+
+    async def read_trade_balance(self) -> KrakenTradeBalance:
+        self._note("TradeBalance")
+        return self.trade_balance
+
+    async def read_watermark(self) -> int | None:
+        self._note("watermark")
+        return self.watermarks[self.log.count("watermark") - 1]
+
+    def clock(self) -> datetime:
+        self._note("clock")
+        return _START + timedelta(seconds=len(self.log))
+
+    def request(self) -> MarginCutRequest:
+        """Ask for one attempt with this account."""
+        return MarginCutRequest(self, _CREDENTIAL, self.read_watermark, self.clock)
+
+
+async def _captured(account: _Account) -> MarginCutCapture:
+    """Return the capture of an attempt that must succeed."""
+    result = await capture_margin_cut(account.request())
+    assert result.reason is None
+    assert result.capture is not None
+    return result.capture
+
+
+async def test_everything_is_read_once_and_in_order() -> None:
+    """Take the clock around the account reads and the watermark around everything.
+
+    Given: A flat account without orders.
+    When: One attempt runs.
+    Then: The reads follow the documented order and the capture holds all of them.
+    """
+    account = _Account()
+    capture = await _captured(account)
+    assert account.log == [
+        "account id, queue=False",
+        "watermark",
+        "clock",
+        "BalanceEx",
+        "TradeBalance",
+        "OpenPositions",
+        "OpenOrders",
+        "clock",
+        "watermark",
+    ]
+    assert capture == MarginCutCapture(
+        wallet_public_id="wallet",
+        scope=NativeLedgerScope("AA11", "credential", "2026-12-01T08:30:00+00:00"),
+        watermark_before=7,
+        watermark_after=7,
+        started_at=_START + timedelta(seconds=3),
+        completed_at=_START + timedelta(seconds=8),
+        balances_json=(
+            '{"XXBT":{"balance":"0.0000000006","hold_trade":"0.0000000000"},'
+            '"ZEUR":{"balance":"41.9475","hold_trade":"0.0000"}}'
+        ),
+        trade_balance=_FLAT,
+        position_ids=(),
+        order_ids=(),
+    )
+    assert (
+        capture.flat_confirmed,
+        capture.open_orders_absent,
+        capture.liabilities_absent,
+    ) == (True, True, True)
+
+
+async def test_the_comparison_reads_the_captured_balances() -> None:
+    """Hand exact totals to the cash comparison.
+
+    Given: A capture with a remainder of ten decimals.
+    When: The comparison reads its balances, and the caller changes what it got.
+    Then: Every digit is there, and the capture stays as it was.
+    """
+    capture = await _captured(_Account())
+    rows = capture.balances()
+    assert read_cash_balances(rows, _LISTED).balances == (
+        CashBalance(CashAsset("spot", "currency", "XXBT"), "0.0000000006"),
+        CashBalance(CashAsset("spot", "currency", "ZEUR"), "41.9475"),
+    )
+    rows.clear()
+    assert set(capture.balances()) == {"ZEUR", "XXBT"}
+
+
+def _cut(capture: MarginCutCapture, name: str, time_text: str) -> CashCutInput:
+    """Describe a capture the way the cash comparison wants it."""
+    balances = read_cash_balances(capture.balances(), _LISTED).balances
+    assert balances is not None
+    return CashCutInput(
+        wallet_public_id=capture.wallet_public_id,
+        account_scope=capture.scope.account_id,
+        certificate_id=name,
+        time_text=time_text,
+        source_watermark=capture.watermark_after,
+        balances=balances,
+        attempt_id=name,
+        flat_confirmed=capture.flat_confirmed,
+        open_orders_absent=capture.open_orders_absent,
+        liabilities_absent=capture.liabilities_absent,
+        certified=True,
+    )
+
+
+def _compare(opening: MarginCutCapture, current: MarginCutCapture) -> CashCutCertificate:
+    """Compare two captures between which Kraken posted nothing."""
+    return certify_cash_cut(
+        CashCertificateRequest(
+            anchor=_cut(opening, "opening", "1000"),
+            current=_cut(current, "current", "2000"),
+            anchor_time_text="1000",
+            current_time_text="2000",
+            ledger_rows=(),
+            execution_rows=(),
+            instrument_assets={},
+            fee_assets={},
+            posting_streams={},
+            window_history_proven=True,
+            anchor_bucket_complete=True,
+            anchor_flat_proven=opening.flat_confirmed,
+            current_flat_proven=current.flat_confirmed,
+            interval_margin_free_proven=True,
+            open_orders_absent=current.open_orders_absent,
+            liabilities_absent=current.liabilities_absent,
+            account_scope_proven=opening.scope == current.scope,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "status", "reason"),
+    [
+        (None, "matched", None),
+        ("OpenPositions", "incomplete", "current_not_flat"),
+        ("OpenOrders", "incomplete", "open_orders_not_excluded"),
+        ("BalanceEx", "incomplete", "liabilities_not_excluded"),
+    ],
+    ids=["nothing open", "margin position", "open order", "used credit"],
+)
+async def test_two_captures_reach_a_verdict(
+    change: str | None, status: str, reason: str | None
+) -> None:
+    """Carry the proofs of a capture through the whole cash comparison.
+
+    Given: An opening capture, and a second one of the same or of a changed account.
+    When: The two are compared and Kraken posted nothing in between.
+    Then: The unchanged account matches, any other one is refused by name.
+    """
+    opening = await _captured(_Account())
+    account = _Account()
+    changed: dict[str, dict[str, object]] = {
+        "OpenPositions": {"T1": {}},
+        "OpenOrders": {"open": {"O1": {}}},
+        "BalanceEx": {
+            **_ROWS,
+            "XXBT": {"balance": "0.0000000006", "hold_trade": "0", "credit_used": "0.1"},
+        },
+    }
+    if change is not None:
+        account.replies[change] = changed[change]
+    verdict = _compare(opening, await _captured(account))
+    assert (verdict.status, verdict.reason) == (status, reason)
+
+
+@pytest.mark.parametrize(
+    ("watermarks", "posted", "reason"),
+    [
+        ((7, 7), (), None),
+        ((7, 8), (), "cut_local_prefix_moved"),
+        ((7, 7), (4,), "cut_not_quiescent"),
+        ((7, 7), (-100,), None),
+    ],
+    ids=["quiet", "local fill", "posting between the reads", "posting long before"],
+)
+async def test_the_ledger_decides_whether_the_reading_was_one_moment(
+    watermarks: tuple[int, int], posted: tuple[int, ...], reason: str | None
+) -> None:
+    """Hand the clocks and watermarks to the check of the ledger window.
+
+    Given: A capture and a ledger window that reaches past its last read.
+    When: The timing check gets both and a posting next to the reads or far from them.
+    Then: Only a quiet reading passes.
+    """
+    account = _Account()
+    account.watermarks = watermarks
+    capture = await _captured(account)
+    start = int(_START.timestamp())
+    timing = CutTimingInput(
+        wire_start_second=start - 300,
+        wire_end_second=start + 120,
+        last_account_read_completed_at=capture.completed_at,
+        balance_started_at=capture.started_at,
+        first_requested_at=_START + timedelta(seconds=180),
+        terminal_requested_at=_START + timedelta(seconds=181),
+        settle_margin_seconds=Decimal(60),
+        watermark_before=capture.watermark_before,
+        watermark_after=capture.watermark_after,
+        posting_times_text=tuple(str(start + second) for second in posted),
+    )
+    assert check_cut_timing(timing) == reason
+
+
+async def test_a_moved_watermark_and_open_ids_are_kept() -> None:
+    """Report what was seen and leave the verdict to the caller.
+
+    Given: A fill that was stored during the reading, two positions and two orders.
+    When: One attempt runs.
+    Then: Both watermarks and all IDs are in the capture, and nothing is proven absent.
+    """
+    account = _Account()
+    account.watermarks = (7, 8)
+    account.replies["OpenPositions"] = {"T2": {}, "T1": {}}
+    account.replies["OpenOrders"] = {"open": {"O2": {}, "O1": {}}}
+    capture = await _captured(account)
+    assert (capture.watermark_before, capture.watermark_after) == (7, 8)
+    assert (capture.position_ids, capture.order_ids) == (("T1", "T2"), ("O1", "O2"))
+    assert not capture.flat_confirmed
+    assert not capture.open_orders_absent
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        replace(_FLAT, m="5.2500"),
+        replace(_FLAT, n="-0.0100"),
+        replace(_FLAT, c="10.5000"),
+        replace(_FLAT, v="10.4900"),
+        replace(_FLAT, ml="798.95"),
+    ],
+    ids=["margin in use", "open result", "cost of positions", "value of positions", "level"],
+)
+async def test_margin_in_the_summary_is_not_flat(summary: KrakenTradeBalance) -> None:
+    """Believe the margin summary even if no position is listed.
+
+    Given: An empty list of positions and one sign of margin in the summary.
+    When: The capture is asked whether the account was flat.
+    Then: It is not confirmed.
+    """
+    account = _Account()
+    account.trade_balance = summary
+    assert not (await _captured(account)).flat_confirmed
+
+
+@pytest.mark.parametrize(
+    ("row", "orders_absent", "liabilities_absent"),
+    [
+        ({"balance": "1.0", "hold_trade": "0", "credit": "0.0", "credit_used": "0"}, True, True),
+        ({"balance": "1.0", "hold_trade": "0.1"}, False, True),
+        ({"balance": "1.0", "hold_trade": "-0.1"}, False, True),
+        ({"balance": "1.0", "hold_trade": 0}, False, True),
+        ({"balance": "1.0"}, False, True),
+        ({"balance": "1.0", "hold_trade": "0", "credit": "5"}, True, False),
+        ({"balance": "1.0", "hold_trade": "0", "credit_used": "0.01"}, True, False),
+        ({"balance": "-0.01", "hold_trade": "0"}, True, False),
+        ({"balance": 1.0, "hold_trade": "0"}, True, False),
+        ({"hold_trade": "0"}, True, False),
+        ("1.0", False, False),
+    ],
+    ids=[
+        "unused credit fields",
+        "held for an order",
+        "negative hold",
+        "hold as a number",
+        "no hold field",
+        "granted credit",
+        "used credit",
+        "negative balance",
+        "balance as a number",
+        "no balance",
+        "row without fields",
+    ],
+)
+async def test_one_unclear_row_withholds_the_proof(
+    row: JsonValue, orders_absent: bool, liabilities_absent: bool
+) -> None:
+    """Confirm an absence only if every row says so in a known form.
+
+    Given: One ordinary row and one with a hold, a credit, a debt or an unknown form.
+    When: The capture is asked for its proofs.
+    Then: Only the proofs that this row supports are given.
+    """
+    account = _Account()
+    account.replies["BalanceEx"] = {**_ROWS, "XXRP": row}
+    capture = await _captured(account)
+    assert (capture.open_orders_absent, capture.liabilities_absent) == (
+        orders_absent,
+        liabilities_absent,
+    )
+
+
+@pytest.mark.parametrize(
+    ("read", "reason", "last"),
+    [
+        ("account id, queue=False", "account_identity_unavailable", 1),
+        ("watermark", "watermark_unavailable", 2),
+        ("BalanceEx", "balances_unavailable", 4),
+        ("TradeBalance", "trade_balance_unavailable", 5),
+        ("OpenPositions", "positions_unavailable", 6),
+        ("OpenOrders", "open_orders_unavailable", 7),
+    ],
+)
+@pytest.mark.parametrize(
+    ("failure", "paused"),
+    [
+        (ValueError("malformed"), False),
+        (TimeoutError(), False),
+        (PrivateRestBusyError("busy"), True),
+        (CircuitBreakerOpenError("open"), True),
+    ],
+    ids=["malformed", "timeout", "busy connection", "open circuit"],
+)
+async def test_a_failed_read_ends_the_attempt(
+    read: str, reason: str, last: int, failure: Exception, paused: bool
+) -> None:
+    """Name the read that failed and ask Kraken for nothing more.
+
+    Given: An account whose one read fails or has to give way to an order.
+    When: One attempt runs.
+    Then: There is no capture, and the reason names the read or the pause.
+    """
+    account = _Account()
+    account.failures[read] = failure
+    result = await capture_margin_cut(account.request())
+    assert result.capture is None
+    assert result.reason == ("account_reads_paused" if paused else reason)
+    assert len(account.log) == last
+
+
+@pytest.mark.parametrize("watermarks", [(None, 7), (7, None)], ids=["before", "after"])
+async def test_a_missing_watermark_ends_the_attempt(watermarks: tuple[int | None, ...]) -> None:
+    """Refuse a reading that no local execution prefix belongs to.
+
+    Given: A watermark read that has no answer before or after the account reads.
+    When: One attempt runs.
+    Then: The attempt ends with the reason for it.
+    """
+    account = _Account()
+    account.watermarks = watermarks
+    result = await capture_margin_cut(account.request())
+    assert (result.capture, result.reason) == (None, "watermark_unavailable")
+
+
+async def test_an_order_reply_without_a_list_is_no_proof() -> None:
+    """Never read a missing list as an empty one.
+
+    Given: A reply about open orders that lacks the list.
+    When: One attempt runs.
+    Then: The attempt ends without a capture.
+    """
+    account = _Account()
+    account.replies["OpenOrders"] = {}
+    result = await capture_margin_cut(account.request())
+    assert (result.capture, result.reason) == (None, "open_orders_unavailable")
+
+
+@pytest.mark.parametrize(
+    "credential",
+    [
+        replace(_CREDENTIAL, exchange="kraken_futures"),
+        replace(_CREDENTIAL, timestamp=datetime(2026, 12, 1, 8, 30)),
+    ],
+    ids=["another venue", "no time zone"],
+)
+async def test_a_foreign_credential_is_refused_before_any_read(
+    credential: CredentialVersion,
+) -> None:
+    """Bind the capture to one revision of one Kraken Spot key.
+
+    Given: A credential of another venue or without an exact time.
+    When: One attempt is asked for.
+    Then: Nothing is read.
+    """
+    account = _Account()
+    result = await capture_margin_cut(replace(account.request(), credential=credential))
+    assert (result.capture, result.reason) == (None, "credential_scope_mismatch")
+    assert account.log == []
+
+
+async def test_a_cancelled_attempt_stays_cancelled() -> None:
+    """Let the caller's time limit through.
+
+    Given: A read that never answers.
+    When: The caller stops waiting.
+    Then: The attempt ends as a time-out of the caller, not as a reason.
+    """
+    account = _Account()
+
+    async def _hang() -> int | None:
+        await asyncio.Event().wait()
+        return None
+
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.01):
+            await capture_margin_cut(replace(account.request(), read_watermark=_hang))
+
+
+async def test_the_default_clock_is_exact_utc() -> None:
+    """Use this machine's clock when the caller names none.
+
+    Given: A request without a clock.
+    When: One attempt runs.
+    Then: Both times are in UTC, in order and from now.
+    """
+    account = _Account()
+    earliest = datetime.now(UTC)
+    result = await capture_margin_cut(
+        MarginCutRequest(account, _CREDENTIAL, account.read_watermark)
+    )
+    assert result.capture is not None
+    assert result.capture.started_at.tzinfo is UTC
+    assert earliest <= result.capture.started_at <= result.capture.completed_at <= datetime.now(UTC)
