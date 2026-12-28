@@ -1,11 +1,14 @@
 """Seed the durable evidence that the live halt latch reads."""
 
+from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import TypedDict
 from typing import Unpack
 from uuid import uuid7
+
+import pytest
 
 from snapper.application.engine.service import compute_shard_key
 from snapper.application.trade.live_halt import LiveHaltActor
@@ -32,6 +35,39 @@ production bound on a loaded xdist host, which then refuses the order as
 ``live_halt_state_unavailable`` and fails a test about something else.
 Tests that check the production bound opt out with ``@pytest.mark.halt_read_bound``.
 """
+
+
+def relax_timeout_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    module_attrs: tuple[tuple[object, str], ...] = (),
+    kwarg_defaults: tuple[tuple[Callable[..., object], str], ...] = (),
+    bound: float = HALT_READ_TEST_BOUND_SECONDS,
+) -> None:
+    """Relax module-level and keyword-only timeout defaults, failing clearly if renamed.
+
+    Args:
+        monkeypatch: Active pytest monkeypatch fixture.
+        module_attrs: Pairs of ``(module, attribute_name)`` to raise to ``bound``.
+        kwarg_defaults: Pairs of ``(callable, kwarg_name)`` whose ``__kwdefaults__``
+            entry is raised to ``bound``.
+        bound: Relaxed timeout value in seconds.
+
+    Raises:
+        AssertionError: If any configured timeout attribute or keyword-only default
+            no longer exists on its target.
+    """
+    for module, attr in module_attrs:
+        if not hasattr(module, attr):
+            raise AssertionError(f"{module!r} is missing timeout attribute {attr!r}")
+        monkeypatch.setattr(module, attr, bound)
+    for fn, kwarg in kwarg_defaults:
+        kwdefaults = getattr(fn, "__kwdefaults__", None)
+        if not isinstance(kwdefaults, dict) or kwarg not in kwdefaults:
+            raise AssertionError(
+                f"{fn.__qualname__} is missing keyword-only timeout default {kwarg!r}"
+            )
+        monkeypatch.setitem(kwdefaults, kwarg, bound)
 
 
 HALT_MARKET = "BTC-USD"
