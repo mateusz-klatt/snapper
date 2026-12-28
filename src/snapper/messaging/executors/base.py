@@ -1051,21 +1051,19 @@ def _closes_in_quote_fees(order: OrderRequestData, exchange_name: OrderExchange)
 
     Kraken charges a spot sell in the sold asset by default. Selling a whole
     position then leaves nothing to pay the fee with, so the close can end
-    short. That holds for an order of the engine, of a plan and of the owner
-    alike. Kraken treats the flag as a preference, not a guarantee.
+    short. With leverage, the fee would come from coins that don't belong to
+    the position, and its profit would stay incomplete. That holds for an
+    order of the engine, of a plan and of the owner alike. Kraken treats the
+    flag as a preference, not a guarantee.
 
     Args:
         order: The order about to be submitted.
         exchange_name: Executor venue.
 
     Returns:
-        True for a Kraken spot sell without leverage.
+        True for a Kraken spot sell, with or without leverage.
     """
-    return (
-        exchange_name == ExchangeEnum.KRAKEN
-        and order.side == TradeSideEnum.SELL
-        and order.leverage is None
-    )
+    return exchange_name == ExchangeEnum.KRAKEN and order.side == TradeSideEnum.SELL
 
 
 _WORKING_VENUE_STATUSES = frozenset(

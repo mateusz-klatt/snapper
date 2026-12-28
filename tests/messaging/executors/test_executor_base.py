@@ -679,24 +679,24 @@ async def test_execute_live_order_tracks_pending(monkeypatch: pytest.MonkeyPatch
     [
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "market"}, True),
         ("kraken", {"side": "sell", "strategy_id": "engine-sell", "order_type": "limit"}, True),
-        ("kraken", {"side": "sell", "strategy_id": "engine-sell", "leverage": 3}, False),
+        ("kraken", {"side": "sell", "strategy_id": "engine-sell", "leverage": 3}, True),
         ("kraken", {"side": "buy", "strategy_id": "engine-buy", "order_type": "market"}, False),
         ("kraken", {"side": "sell", "strategy_id": "manual", "order_type": "market"}, True),
         ("kraken", {"side": "sell", "strategy_id": "take_profit", "order_type": "limit"}, True),
-        ("kraken", {"side": "sell", "strategy_id": "manual", "leverage": 3}, False),
+        ("kraken", {"side": "sell", "strategy_id": "manual", "leverage": 3}, True),
         ("kraken", {"side": "buy", "strategy_id": "manual", "order_type": "market"}, False),
         ("walutomat", {"side": "sell", "strategy_id": "engine-sell"}, False),
     ],
 )
-async def test_every_unleveraged_sell_on_kraken_asks_for_quote_fees(
+async def test_every_spot_sell_on_kraken_asks_for_quote_fees(
     exchange: str, material: _IntentMaterial, quote_fee: bool
 ) -> None:
     """Verify which orders change the fee currency.
 
     Given: An order by the engine, the owner or a plan on one venue,
     When: It is submitted,
-    Then: Every spot sell on Kraken without leverage prefers quote fees, and it is
-        not mistaken for a one-shot order.
+    Then: Every spot sell on Kraken prefers quote fees, with or without leverage, and
+        it is not mistaken for a one-shot order.
     """
     ex: Any = MergedDummyExecutor()
     ex._get_exchange_name = lambda: exchange
@@ -723,7 +723,7 @@ async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
 
     Given: A leveraged or cash engine sell,
     When: The executor submits via CCXT or Kraken's native fallback,
-    Then: Only the cash sell carries fciq and leverage reaches both routes.
+    Then: Both sells carry fciq and leverage reaches both routes.
     """
     order = make_order(
         exchange="kraken", side="sell", strategy_id="engine-sell", mode="live", leverage=leverage
@@ -749,8 +749,7 @@ async def test_kraken_engine_sell_wire_flags(leverage: int | None) -> None:
     assert native.await_args is not None
     ccxt_params = ccxt_call.await_args.args[3]
     native_params = native.await_args.args[2]
-    expected = "fciq" if leverage is None else None
-    assert ccxt_params.get("oflags") == native_params.get("oflags") == expected
+    assert ccxt_params["oflags"] == native_params["oflags"] == "fciq"
     assert ccxt_params.get("leverage") == leverage
     assert native_params.get("leverage") == (str(leverage) if leverage else None)
 
