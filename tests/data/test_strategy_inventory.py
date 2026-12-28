@@ -87,6 +87,7 @@ class _Ledger:
         self.scope = StrategyInventoryScope(str(uuid7()), str(uuid7()), exchange, "BTC-EUR")
         self.sequence = 0
         self.execution_receipt: tuple[str, datetime] | None = None
+        self.corrective_order_id: str | None = None
 
     def stamp(self) -> dict[str, str | int | datetime]:
         """Return the provenance columns shared by temporal rows."""
@@ -181,7 +182,8 @@ class _Ledger:
     ) -> str:
         """Insert one live fill, reviewed when ``strategy`` is given."""
         self.sequence += 1
-        client_order_id = f"cid-{self.sequence}"
+        client_order_id = self.corrective_order_id or f"cid-{self.sequence}"
+        exec_prefix = "recon" if self.corrective_order_id is not None else "exec"
         wallet = self.scope.wallet_public_id
         order_id = str(uuid7())
         execution_id, reported_at = self.execution_receipt or (str(uuid7()), _AT)
@@ -236,7 +238,7 @@ class _Ledger:
                     exchange=self.scope.exchange,
                     mode="live",
                     scope_sequence=self.sequence,
-                    exec_id=f"exec-{self.sequence}",
+                    exec_id=f"{exec_prefix}-{self.sequence}",
                     side=side,
                     status="filled",
                     price=45000.0,
@@ -458,6 +460,8 @@ async def test_unproven_kraken_chronology_keeps_booking_order(
         ("inconsistent_receipt", _LOT),
         ("durable_window", Decimal(0)),
         ("conflicting_witness", _LOT),
+        ("corrective_window", Decimal(0)),
+        ("conflicting_lower_bound", _LOT),
     ],
 )
 async def test_historical_sell_only_blocks_reordering_if_it_can_overlap(
@@ -482,8 +486,12 @@ async def test_historical_sell_only_blocks_reordering_if_it_can_overlap(
             receipt_id = _receipt_id((1 << 48) - 1)
         reported_at = _AT if evidence == "inconsistent_receipt" else before
         ledger.execution_receipt = (receipt_id, reported_at)
+        if evidence in {"corrective_window", "conflicting_lower_bound"}:
+            created_at = _AT if evidence == "conflicting_lower_bound" else before
+            ledger.corrective_order_id = _receipt_id(int(created_at.timestamp()) * 1000)
         historical_sell = await ledger.fill(btc, "sell")
         ledger.execution_receipt = None
+        ledger.corrective_order_id = None
         sell = await ledger.fill(btc, "sell")
         buy = await ledger.fill(btc, strategy=ledger.scope.strategy_public_id)
         await ledger.witness(buy, _AT)
@@ -494,6 +502,8 @@ async def test_historical_sell_only_blocks_reordering_if_it_can_overlap(
             )
         elif evidence == "conflicting_witness":
             await ledger.witness(historical_sell, before, fill_size=0.0001)
+        elif evidence in {"corrective_window", "conflicting_lower_bound"}:
+            await ledger.witness(historical_sell, before, payload_json="[]")
         assert await ledger.owned() == expected
     finally:
         await repo.engine.dispose()

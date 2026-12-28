@@ -253,12 +253,16 @@ def _receipt_window(execution: Execution) -> FillWindow:
 
 
 def _movement_window(fill: _RecordedFill, candidates: set[FillWindow | None] | None) -> FillWindow:
-    """Use receipt time only in the absence of a witness, and leave disputes open."""
+    """Bound a missing or ranged witness by receipt time, leaving disputes open."""
     if candidates is None:
         return _receipt_window(fill.execution)
     if len(candidates) != 1:
         return FillWindow()
-    return next(iter(candidates)) or FillWindow()
+    window = next(iter(candidates))
+    if window is None or window.earliest == window.latest:
+        return window or FillWindow()
+    latest = min(window.latest, _receipt_window(fill.execution).latest)
+    return FillWindow(window.earliest, latest) if window.earliest < latest else FillWindow()
 
 
 @dataclass(frozen=True, slots=True)
