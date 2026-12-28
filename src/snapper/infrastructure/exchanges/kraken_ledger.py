@@ -4,13 +4,17 @@ Ledgers calls cost 2 Kraken API-counter points at the lowest account level.
 TradeBalance costs 1. One account-observer pass may spend at most
 ``KRAKEN_LEDGER_PASS_BUDGET_POINTS`` by these costs. The Kraken client counts
 every request once more and waits when its own estimate has no room.
-Paging keeps ``end`` fixed and reconciles unique ledger ids with Kraken's
+
+Legacy offset paging keeps ``end`` fixed and reconciles unique ledger ids with Kraken's
 ``count``. Full pages may carry Kraken's ``KRAKEN_LEDGER_PLACEHOLDER_COUNT``
 instead of an exact total, so the exact count is recorded only from a
 non-placeholder page and a placeholder on a short terminal page fails closed.
 A budget-stopped walk can resume at its persisted offset. The cursor is the
 newest second in a reconciled window plus the ids at that second, so the next
 pass overlaps that second.
+
+Native paging keeps both wire bounds fixed. Only a valid page without a
+continuation proves that the requested window was drained.
 """
 
 import json
@@ -211,6 +215,49 @@ class LedgerWindowOutcome:
     window_cursor_second: int | None
     window_cursor_ids: tuple[str, ...]
     pages: tuple[LedgerPageRead, ...]
+
+
+@dataclass(frozen=True)
+class NativeLedgerPageQuery:
+    """One native Ledgers request with frozen wire bounds and its opaque token."""
+
+    start: int
+    end: int
+    cursor: str | None
+
+
+@dataclass(frozen=True)
+class NativeLedgerCollectRequest:
+    """Frozen wire bounds, budget and tokens already seen in this walk."""
+
+    start: int
+    end: int
+    budget_points: int
+    call_cost: int
+    cursor: str | None = None
+    seen_cursors: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class NativeLedgerPageRead:
+    """A parsed response and the exact query that produced it."""
+
+    query: NativeLedgerPageQuery
+    page: KrakenLedgerCursorPage
+    requested_at: datetime
+    completed_at: datetime
+
+
+@dataclass(frozen=True)
+class NativeLedgerWindowOutcome:
+    """Validated postings, parsed page evidence and the next token, if resumable."""
+
+    status: LedgerPassStatus
+    entries: tuple[KrakenLedgerEntry, ...]
+    points_used: int
+    calls: int
+    next_cursor: str | None
+    pages: tuple[NativeLedgerPageRead, ...]
 
 
 @dataclass
@@ -914,6 +961,110 @@ async def collect_ledger_window(
             return _outcome(state, request, single_pass_only=saw_placeholder)
     state.exhausted = True
     return _outcome(state, request, single_pass_only=saw_placeholder)
+
+
+async def collect_native_ledger_window(
+    request: NativeLedgerCollectRequest,
+    fetch_page: Callable[[NativeLedgerPageQuery], Awaitable[KrakenLedgerCursorPage]],
+) -> NativeLedgerWindowOutcome:
+    """Read a bounded batch of a native cursor walk, returning its exact page evidence.
+
+    A gap clears the continuation so the caller can restart the same window.
+    A budget stop, timeout or pause preserves the last accepted continuation.
+    Permission failures are reported separately and a pause does not spend budget.
+
+    Args:
+        request: Fixed wire bounds and remaining API budget, with earlier tokens.
+        fetch_page: Read one parsed page. Rejections and malformed replies raise ValueError.
+
+    Returns:
+        This batch's unique validated entries, its status and its raw parsed pages.
+
+    Raises:
+        ValueError: When the call cost is not positive.
+    """
+    if request.call_cost <= 0:
+        raise ValueError("ledger call cost must be positive")
+    if not 0 <= request.start <= request.end:
+        return NativeLedgerWindowOutcome("ledger_cursor_gap", (), 0, 0, None, ())
+    try:
+        cursor = parse_ledger_cursor_token(request.cursor)
+    except ValueError:
+        return NativeLedgerWindowOutcome("ledger_cursor_gap", (), 0, 0, None, ())
+
+    seen = set(request.seen_cursors)
+    entries: dict[str, KrakenLedgerEntry] = {}
+    pages: list[NativeLedgerPageRead] = []
+    status: LedgerPassStatus = "ledger_backlog"
+    calls = 0
+    for _ in range(request.budget_points // request.call_cost):
+        query = NativeLedgerPageQuery(request.start, request.end, cursor)
+        calls += 1
+        try:
+            requested_at = datetime.now(UTC)
+            page = await fetch_page(query)
+            pages.append(NativeLedgerPageRead(query, page, requested_at, datetime.now(UTC)))
+            cursor = _accept_native_page(query, page, entries, seen)
+        except KrakenLedgerReadPausedError:
+            calls -= 1
+            break
+        except KrakenLedgerPermissionMissingError:
+            status = "ledger_permission_missing"
+            break
+        except TimeoutError:
+            break
+        except ValueError:
+            status, cursor = "ledger_cursor_gap", None
+            break
+        if cursor is None:
+            status = "ok"
+            break
+    return NativeLedgerWindowOutcome(
+        status,
+        tuple(sorted(entries.values(), key=_entry_sort_key)),
+        calls * request.call_cost,
+        calls,
+        cursor,
+        tuple(pages),
+    )
+
+
+def _accept_native_page(
+    query: NativeLedgerPageQuery,
+    page: KrakenLedgerCursorPage,
+    entries: dict[str, KrakenLedgerEntry],
+    seen: set[str],
+) -> str | None:
+    """Validate the entire page before counting any of its entries as accepted."""
+    accepted: dict[str, KrakenLedgerEntry] = {}
+    faithful = True
+    for entry in page.entries:
+        key = entry.venue_ledger_id
+        previous = accepted.get(key, entries.get(key))
+        if previous is not None and previous != entry:
+            entries.pop(key, None)
+            faithful = False
+        if not _native_entry_in_wire_window(entry, query):
+            faithful = False
+        accepted[key] = entry
+    next_cursor = parse_ledger_cursor_token(page.next_cursor)
+    if query.cursor is not None:
+        seen.add(query.cursor)
+    if not faithful or (next_cursor is not None and next_cursor in seen):
+        raise ValueError("Kraken ledger cursor page is inconsistent")
+    if next_cursor is not None:
+        seen.add(next_cursor)
+    entries.update(accepted)
+    return next_cursor
+
+
+def _native_entry_in_wire_window(entry: KrakenLedgerEntry, query: NativeLedgerPageQuery) -> bool:
+    """Validate the exact timestamp against Kraken's exclusive start and inclusive end."""
+    try:
+        timestamp = Decimal(entry.ledger_time)
+    except InvalidOperation:
+        return False
+    return timestamp.is_finite() and query.start < timestamp <= query.end
 
 
 def entry_in_window(entry: KrakenLedgerEntry, start: int, end: int) -> bool:

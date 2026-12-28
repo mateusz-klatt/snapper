@@ -16,6 +16,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_TRADE_BALANCE_
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerReadPausedError
 from snapper.infrastructure.exchanges.kraken_ledger import LedgerCollectRequest
 from snapper.infrastructure.exchanges.kraken_ledger import LedgerPageQuery
 from snapper.infrastructure.exchanges.kraken_ledger import classify_ledger_window
@@ -372,12 +373,22 @@ async def test_collect_same_second_pages_advance_by_offset_and_keep_all_cursor_i
 
 
 @pytest.mark.asyncio
-async def test_collect_resume_reconciles_prior_and_current_pages() -> None:
+@pytest.mark.parametrize(
+    ("resumed_second", "expected_ids"),
+    [(_START, ("A", "B")), (_END, ("A", "B", "C", "D"))],
+)
+async def test_collect_resume_reconciles_prior_and_current_pages(
+    resumed_second: int, expected_ids: tuple[str, ...]
+) -> None:
     """A resumed collector starts at its persisted offset and cumulative count.
 
     Given a two-row first pass and a persisted newest-second cursor candidate,
-    When the final older page arrives,
-    Then the window succeeds with four rows and keeps the original newest cursor.
+    When the final nonempty page arrives with older rows or rows in the newest second,
+    Then the window succeeds with four rows and the cursor retains every id in the newest second.
+
+    Args:
+        resumed_second: Timestamp of the resumed page entries.
+        expected_ids: Sorted IDs retained at the confirmed cursor second.
     """
     first = await collect_ledger_window(
         _request(budget=2, page_size=2),
@@ -396,7 +407,9 @@ async def test_collect_resume_reconciles_prior_and_current_pages() -> None:
         window_cursor_ids=first.window_cursor_ids,
     )
     pages = [
-        KrakenLedgerPage(entries=(_entry("C", _START), _entry("D", _START)), count=4),
+        KrakenLedgerPage(
+            entries=(_entry("C", resumed_second), _entry("D", resumed_second)), count=4
+        ),
         KrakenLedgerPage(entries=(), count=4),
     ]
     calls: list[int] = []
@@ -411,7 +424,7 @@ async def test_collect_resume_reconciles_prior_and_current_pages() -> None:
     assert second.status == "ok"
     assert second.received_count == 4
     assert second.cursor_second == _END
-    assert second.cursor_ids == ("A", "B")
+    assert second.cursor_ids == expected_ids
 
 
 @pytest.mark.asyncio
@@ -562,6 +575,37 @@ async def test_collect_timeout_consumes_budget_and_stops_without_a_retry() -> No
     assert outcome.next_ofs == 2
     assert outcome.expected_count == 4
     assert outcome.received_count == 2
+
+
+@pytest.mark.asyncio
+async def test_collect_pause_preserves_progress_without_charging_the_paused_page() -> None:
+    """A paused offset fetch leaves the accepted page available for resume.
+
+    Given a full first page and a second page that cannot start while trading uses the client,
+    When the collector encounters the pause,
+    Then it retains the first receipt and charges only the first call.
+    """
+    first_page = KrakenLedgerPage(entries=(_entry("A", _END), _entry("B", _END)), count=4)
+    attempts: list[int] = []
+
+    async def fetch(query: LedgerPageQuery) -> KrakenLedgerPage:
+        attempts.append(query.offset)
+        if query.offset:
+            raise KrakenLedgerReadPausedError("private reads are busy")
+        return first_page
+
+    outcome = await collect_ledger_window(_request(budget=6, page_size=2), fetch)
+
+    assert attempts == [0, 2]
+    assert outcome.status == "ledger_backlog"
+    assert outcome.calls == 1
+    assert outcome.points_used == KRAKEN_LEDGER_CALL_COST
+    assert outcome.next_ofs == outcome.received_count == 2
+    assert outcome.expected_count == 4
+    assert outcome.cursor_second is None
+    assert outcome.window_cursor_ids == ("A", "B")
+    assert len(outcome.pages) == 1
+    assert outcome.pages[0].page == first_page
 
 
 @pytest.mark.asyncio

@@ -8,36 +8,43 @@ reconciliation verdicts. Evidence statuses are stored on the cursor row.
 from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import Protocol
 from uuid import uuid7
 
+import ccxt
 from loguru import logger
 
+from snapper.config.credentials import CredentialVersion
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
 from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
 from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
-from snapper.data.venue_ledger_store import VenueLedgerPageRead
-from snapper.data.venue_ledger_store import VenueLedgerWindowRead
+from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
+from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
+from snapper.data.venue_ledger_store import VenueLedgerPostingChangedError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_CALL_COST
-from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PAGE_SIZE
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_PASS_BUDGET_POINTS
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_TRADE_BALANCE_CALL_COST
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerReadPausedError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
-from snapper.infrastructure.exchanges.kraken_ledger import LedgerCollectRequest
-from snapper.infrastructure.exchanges.kraken_ledger import LedgerPageQuery
-from snapper.infrastructure.exchanges.kraken_ledger import LedgerWindowOutcome
-from snapper.infrastructure.exchanges.kraken_ledger import collect_ledger_window
+from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerCollectRequest
+from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerPageQuery
+from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerWindowOutcome
+from snapper.infrastructure.exchanges.kraken_ledger import collect_native_ledger_window
 from snapper.infrastructure.exchanges.kraken_ledger import ledger_unix_second
 from snapper.infrastructure.exchanges.kraken_ledger import trade_balance_text
+
+_KRAKEN_ACCOUNT_ID_CALL_COST = 1
+_LEDGER_SETTLEMENT_DELAY_SECONDS = 60
 
 
 class MarginLedgerRepository(Protocol):
@@ -107,16 +114,29 @@ class KrakenLedgerReader(Protocol):
         """
         ...
 
-    async def read_venue_ledger_page(self, start: int, end: int, offset: int) -> KrakenLedgerPage:
-        """Read one Ledgers page on the executor's Kraken client.
+    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
+        """Return the account bound to the client's loaded key.
 
         Args:
-            start: Inclusive window start as a unix second.
-            end: Inclusive window end as a unix second.
-            offset: Newest-first offset inside the frozen window.
+            queue: Whether a cache miss may wait for the private REST lock.
 
         Returns:
-            The page entries and Kraken's window count.
+            Kraken's internal account identifier.
+        """
+        ...
+
+    async def read_venue_ledger_cursor_page(
+        self, start: int, end: int, cursor: str | None = None
+    ) -> KrakenLedgerCursorPage:
+        """Read a page within the original exclusive start and inclusive end.
+
+        Args:
+            start: Exclusive Unix second at the start of the fixed window.
+            end: Inclusive Unix second at the end of the fixed window.
+            cursor: Prior continuation token, or None for the first page.
+
+        Returns:
+            Parsed ledger postings and the next token, if present.
         """
         ...
 
@@ -144,6 +164,7 @@ class MarginLedgerObservationRequest:
     pass_started_at: datetime
     paused: bool
     pause_check: Callable[[], bool] | None = None
+    credential_revision: CredentialVersion | None = None
 
 
 @dataclass(frozen=True)
@@ -161,11 +182,9 @@ class _WindowState:
 
     start: int
     end: int
-    next_ofs: int
-    expected_count: int | None
-    received_count: int
-    cursor_second: int | None
-    cursor_ids: tuple[str, ...]
+    logical_start: int
+    resume_token: str | None = None
+    seen_tokens: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -173,10 +192,8 @@ class _ReadyPass:
     """A pass that may call Kraken."""
 
     cursor: VenueLedgerCursorRecord | None
-    boundary_as_of: datetime
-    boundary_watermark: int
-    boundary_session_id: str
-    boundary_sequence_id: int
+    boundary: LedgerBoundaryMark
+    scope: VenueLedgerNativeScope
     window: _WindowState
 
 
@@ -187,134 +204,187 @@ async def run_kraken_margin_ledger_observation(request: MarginLedgerObservationR
         request: Account scope, the executor's Kraken client, and pass clocks.
     """
     ready = await _ready_pass(request)
-    if ready is None or (request.pause_check is not None and request.pause_check()):
+    if ready is None or _paused(request):
         return
     try:
         trade = await _read_trade_balance(request)
     except PrivateRestBusyError, CircuitBreakerOpenError:
         return
-    outcome = await _collect(request, ready, trade.points)
-    await _persist(request, ready, trade, outcome)
+    spent = _KRAKEN_ACCOUNT_ID_CALL_COST + trade.points
+    outcome = await _collect(request, ready.window, spent)
+    try:
+        await _persist(request, ready, trade, outcome, spent)
+    except VenueLedgerPostingChangedError:
+        outcome = replace(outcome, status="ledger_cursor_gap", entries=(), next_cursor=None)
+        await _persist(request, ready, trade, outcome, spent)
     _log_outcome(request.exchange, outcome)
 
 
 async def _ready_pass(request: MarginLedgerObservationRequest) -> _ReadyPass | None:
-    """Return the window to read, or ``None`` when this pass must not call Kraken."""
+    """Resolve identity and the frozen window before reading account evidence."""
+    revision = _matching_revision(request)
+    if revision is None:
+        return None
     config = await request.repository.get_active_portfolio_reconciliation_method_config(
         request.wallet_public_id,
         request.exchange,
         request.mode,
     )
-    if config is None or config["method"] != "margin_ledger_replay":
-        return None
-    if request.paused or (request.pause_check is not None and request.pause_check()):
-        logger.info(
-            "[{}] kraken margin ledger read paused for in-flight private REST",
-            request.exchange,
-        )
+    if config is None or config["method"] != "margin_ledger_replay" or _paused(request):
         return None
     cursor = await request.repository.get_venue_ledger_cursor(
         request.wallet_public_id,
         request.exchange,
         request.mode,
     )
-    if _permission_blocked(cursor):
+    if _permission_blocked(cursor, revision):
+        logger.info("[{}] kraken margin ledger permission missing", request.exchange)
+        return None
+    boundary = _resolved_boundary(cursor, request.boundary)
+    if boundary is None:
         logger.info(
-            "[{}] kraken margin ledger permission missing; reads disabled until owner reset",
+            "[{}] kraken margin ledger skipped: no reconciliation boundary", request.exchange
+        )
+        return None
+    boundary_second = ledger_unix_second(boundary.as_of)
+    settled_end = ledger_unix_second(request.pass_started_at) - _LEDGER_SETTLEMENT_DELAY_SECONDS
+    if settled_end < boundary_second or _waiting_for_frozen_window(cursor, revision, settled_end):
+        return None
+    scope = await _read_scope(request, revision)
+    if scope is None:
+        return None
+    window = _window_state(cursor, scope, boundary_second, settled_end)
+    if not window.logical_start <= window.end <= settled_end:
+        logger.info(
+            "[{}] kraken margin ledger skipped: window reaches the settlement delay",
             request.exchange,
         )
         return None
-    resolved = _resolved_boundary(cursor, request.boundary)
-    if resolved is None:
-        logger.info(
-            "[{}] kraken margin ledger skipped: reconciliation boundary unavailable",
+    return _ReadyPass(cursor, boundary, scope, window)
+
+
+def _matching_revision(request: MarginLedgerObservationRequest) -> CredentialVersion | None:
+    """Require the loaded credential to identify the requested live wallet."""
+    revision = request.credential_revision
+    if (
+        revision is None
+        or revision.wallet_public_id != request.wallet_public_id
+        or revision.exchange != request.exchange
+        or not revision.public_id
+        or revision.timestamp.utcoffset() is None
+        or request.mode != "live"
+    ):
+        return None
+    return revision
+
+
+def _paused(request: MarginLedgerObservationRequest) -> bool:
+    """Give trading and other in-flight private REST work priority."""
+    return request.paused or (request.pause_check is not None and request.pause_check())
+
+
+async def _read_scope(
+    request: MarginLedgerObservationRequest,
+    revision: CredentialVersion,
+) -> VenueLedgerNativeScope | None:
+    """Resolve the account behind the exact client used for subsequent pages."""
+    if _paused(request):
+        return None
+    try:
+        account_id = await request.client.read_wallet_account_id(queue=False)
+    except PrivateRestBusyError, CircuitBreakerOpenError:
+        return None
+    except Exception as exc:
+        logger.warning(
+            "[{}] kraken ledger account identity unavailable ({})",
             request.exchange,
+            type(exc).__name__,
         )
         return None
-    pass_end = ledger_unix_second(request.pass_started_at)
-    window = _window_state(cursor, resolved[4], pass_end)
-    if window.start > window.end:
-        logger.info(
-            "[{}] kraken margin ledger skipped: cursor is ahead of the pass", request.exchange
-        )
+    if not account_id.strip():
         return None
-    return _ReadyPass(
-        cursor=cursor,
-        boundary_as_of=resolved[0],
-        boundary_watermark=resolved[1],
-        boundary_session_id=resolved[2],
-        boundary_sequence_id=resolved[3],
-        window=window,
-    )
+    return VenueLedgerNativeScope(account_id, revision.public_id, revision.timestamp)
 
 
 def _window_state(
     cursor: VenueLedgerCursorRecord | None,
-    start: int,
-    pass_end: int,
+    scope: VenueLedgerNativeScope,
+    boundary_second: int,
+    settled_end: int,
 ) -> _WindowState:
-    """Resume a complete persisted window, or freeze a new one at pass start."""
-    if (
-        cursor is not None
-        and cursor.window_start is not None
-        and cursor.window_end is not None
-        and cursor.next_ofs is not None
-    ):
-        return _WindowState(
-            start=cursor.window_start,
-            end=cursor.window_end,
-            next_ofs=cursor.next_ofs,
-            expected_count=cursor.expected_count,
-            received_count=cursor.ingested_count,
-            cursor_second=cursor.window_cursor_second,
-            cursor_ids=cursor.window_cursor_ids or (),
-        )
-    return _WindowState(
-        start=start,
-        end=pass_end,
-        next_ofs=0,
-        expected_count=None,
-        received_count=0,
-        cursor_second=None,
-        cursor_ids=(),
+    """Resume the same scope or restart coverage from the original anchor.
+
+    Kraken excludes the lower bound. Read one extra second to include the
+    entire last logical second, then exclude the overfetch from postings.
+    """
+    logical_start = boundary_second
+    end = settled_end
+    if cursor is not None:
+        if cursor.native_scope == scope:
+            resume = cursor.native_resume
+            if resume is not None and resume.scope == scope:
+                return _WindowState(
+                    resume.start_second,
+                    resume.end_second,
+                    resume.logical_start_second,
+                    resume.next_token,
+                    frozenset(resume.seen_tokens),
+                )
+            if cursor.cursor_second is not None:
+                logical_start = cursor.cursor_second
+        elif cursor.native_scope is None and cursor.window_end is not None:
+            end = cursor.window_end
+    return _WindowState(max(0, logical_start - 1), end, logical_start)
+
+
+def _permission_blocked(
+    cursor: VenueLedgerCursorRecord | None, revision: CredentialVersion
+) -> bool:
+    """Keep the denial latched for the denied revision or a legacy unscoped cursor."""
+    if cursor is None or cursor.evidence_status != "ledger_permission_missing":
+        return False
+    scope = cursor.native_scope
+    return scope is None or _scope_matches_revision(scope, revision)
+
+
+def _scope_matches_revision(scope: VenueLedgerNativeScope, revision: CredentialVersion) -> bool:
+    """Check the stored scope against the loaded credential metadata."""
+    return (
+        scope.credential_public_id == revision.public_id
+        and scope.credential_timestamp == revision.timestamp
     )
 
 
-def _permission_blocked(cursor: VenueLedgerCursorRecord | None) -> bool:
-    """Latch permission denial until an owner explicitly resets the evidence."""
-    return cursor is not None and cursor.evidence_status == "ledger_permission_missing"
+def _waiting_for_frozen_window(
+    cursor: VenueLedgerCursorRecord | None,
+    revision: CredentialVersion,
+    settled_end: int,
+) -> bool:
+    """Defer a known continuation that extends into the settlement delay."""
+    if cursor is None:
+        return False
+    resume = cursor.native_resume
+    if resume is not None and _scope_matches_revision(resume.scope, revision):
+        return settled_end < resume.end_second
+    return (
+        cursor.native_scope is None
+        and cursor.window_end is not None
+        and settled_end < cursor.window_end
+    )
 
 
 def _resolved_boundary(
     cursor: VenueLedgerCursorRecord | None,
     boundary: LedgerBoundaryMark | None,
-) -> tuple[datetime, int, str, int, int] | None:
-    """Return the recorded boundary and the inclusive start second.
-
-    The first pass uses the reconciliation boundary. Later passes keep that
-    boundary and either resume their frozen window or overlap the cursor second.
-    """
-    if cursor is not None:
-        start = (
-            cursor.cursor_second
-            if cursor.cursor_second is not None
-            else ledger_unix_second(cursor.boundary_as_of)
-        )
-        return (
-            cursor.boundary_as_of,
-            cursor.boundary_watermark,
-            cursor.boundary_session_id,
-            cursor.boundary_sequence_id,
-            start,
-        )
-    if boundary is None:
-        return None
-    return (
-        boundary.as_of,
-        boundary.source_watermark,
-        boundary.session_id,
-        boundary.sequence_id,
-        ledger_unix_second(boundary.as_of),
+) -> LedgerBoundaryMark | None:
+    """Prefer the original recorded reconciliation boundary."""
+    if cursor is None:
+        return boundary
+    return LedgerBoundaryMark(
+        cursor.boundary_as_of,
+        cursor.boundary_watermark,
+        cursor.boundary_session_id,
+        cursor.boundary_sequence_id,
     )
 
 
@@ -333,41 +403,41 @@ async def _read_trade_balance(request: MarginLedgerObservationRequest) -> _Trade
     return _TradeRead(
         KRAKEN_TRADE_BALANCE_CALL_COST,
         trade_balance_text(balance),
-        request.pass_started_at,
+        datetime.now(UTC),
     )
 
 
 async def _collect(
     request: MarginLedgerObservationRequest,
-    ready: _ReadyPass,
+    window: _WindowState,
     spent: int,
-) -> LedgerWindowOutcome:
-    """Page Ledgers with the counter points left after TradeBalance."""
+) -> NativeLedgerWindowOutcome:
+    """Page Ledgers with the counter points left after account and balance reads."""
 
-    async def fetch_page(query: LedgerPageQuery) -> KrakenLedgerPage:
-        if request.pause_check is not None and request.pause_check():
+    async def fetch_page(query: NativeLedgerPageQuery) -> KrakenLedgerCursorPage:
+        if _paused(request):
             raise KrakenLedgerReadPausedError
         try:
-            return await request.client.read_venue_ledger_page(
+            return await request.client.read_venue_ledger_cursor_page(
                 query.start,
                 query.end,
-                query.offset,
+                query.cursor,
             )
         except (PrivateRestBusyError, CircuitBreakerOpenError) as exc:
             raise KrakenLedgerReadPausedError from exc
+        except ccxt.BadRequest as exc:
+            raise ValueError("Kraken rejected the ledger page request") from exc
+        except ccxt.NetworkError as exc:
+            raise TimeoutError("Kraken ledger page did not return") from exc
 
-    return await collect_ledger_window(
-        LedgerCollectRequest(
-            start=ready.window.start,
-            end=ready.window.end,
+    return await collect_native_ledger_window(
+        NativeLedgerCollectRequest(
+            start=window.start,
+            end=window.end,
             budget_points=KRAKEN_LEDGER_PASS_BUDGET_POINTS - spent,
             call_cost=KRAKEN_LEDGER_CALL_COST,
-            page_size=KRAKEN_LEDGER_PAGE_SIZE,
-            offset=ready.window.next_ofs,
-            expected_count=ready.window.expected_count,
-            received_count=ready.window.received_count,
-            window_cursor_second=ready.window.cursor_second,
-            window_cursor_ids=ready.window.cursor_ids,
+            cursor=window.resume_token,
+            seen_cursors=window.seen_tokens,
         ),
         fetch_page,
     )
@@ -377,57 +447,65 @@ async def _persist(
     request: MarginLedgerObservationRequest,
     ready: _ReadyPass,
     trade: _TradeRead,
-    outcome: LedgerWindowOutcome,
+    outcome: NativeLedgerWindowOutcome,
+    spent: int,
 ) -> None:
-    """Store postings, exact window evidence, and the original backfill boundary."""
+    """Store the validated postings and receipt atomically with the checkpoint."""
     observation_id = str(uuid7())
-    cursor_second, cursor_ids = _progress_cursor(ready.cursor, outcome)
+    observed_at = datetime.now(UTC)
+    window = ready.window
+    entries = tuple(
+        entry for entry in outcome.entries if entry.ledger_second >= window.logical_start
+    )
+    cursor_second, cursor_ids = _progress_cursor(ready, outcome, entries)
     status = None if outcome.status == "ok" else outcome.status
-    drained = outcome.status == "ok"
+    previous_id = ready.cursor.observation_id if ready.cursor is not None else None
     await request.repository.commit_venue_ledger_pass(
-        _entry_rows(request, outcome.entries, request.pass_started_at, observation_id),
+        _entry_rows(request, entries, observed_at, observation_id),
         VenueLedgerCursorWrite(
             wallet_public_id=request.wallet_public_id,
             exchange=request.exchange,
             mode=request.mode,
             cursor_second=cursor_second,
             cursor_ids=cursor_ids,
-            window_start=None if drained else ready.window.start,
-            window_end=None if drained else ready.window.end,
-            next_ofs=None if drained else outcome.next_ofs,
-            expected_count=None if drained else outcome.expected_count,
-            window_cursor_second=None if drained else outcome.window_cursor_second,
-            window_cursor_ids=None if drained else outcome.window_cursor_ids,
-            boundary_as_of=ready.boundary_as_of,
-            boundary_watermark=ready.boundary_watermark,
-            boundary_session_id=ready.boundary_session_id,
-            boundary_sequence_id=ready.boundary_sequence_id,
+            window_start=None,
+            window_end=None,
+            next_ofs=None,
+            expected_count=None,
+            window_cursor_second=None,
+            window_cursor_ids=None,
+            boundary_as_of=ready.boundary.as_of,
+            boundary_watermark=ready.boundary.source_watermark,
+            boundary_session_id=ready.boundary.session_id,
+            boundary_sequence_id=ready.boundary.sequence_id,
             evidence_status=status,
-            reported_count=outcome.reported_count,
-            ingested_count=outcome.received_count,
+            reported_count=None,
+            ingested_count=len(entries) if status is None else 0,
             pass_started_at=request.pass_started_at,
-            observed_at=request.pass_started_at,
+            observed_at=observed_at,
             observation_id=observation_id,
             trade_balance_json=trade.text,
             trade_balance_observed_at=trade.observed_at,
-            api_points_used=trade.points + outcome.points_used,
-            window_read=VenueLedgerWindowRead(
-                start_second=ready.window.start,
-                end_second=ready.window.end,
-                first_offset=ready.window.next_ofs,
-                next_offset=outcome.next_ofs,
-                completed_at=datetime.now(UTC),
-                previous_observation_id=(
-                    ready.cursor.observation_id
-                    if ready.cursor is not None and ready.window.next_ofs > 0
-                    else None
-                ),
+            api_points_used=spent + outcome.points_used,
+            window_read=VenueLedgerNativeWindowRead(
+                start_second=window.start,
+                end_second=window.end,
+                logical_start_second=window.logical_start,
+                completed_at=observed_at,
+                scope=ready.scope,
+                resume_token=window.resume_token,
+                next_token=outcome.next_cursor,
+                previous_observation_id=previous_id if window.resume_token is not None else None,
+                expected_previous_observation_id=previous_id,
+                seen_tokens=_seen_tokens(window, outcome),
                 pages=tuple(
-                    VenueLedgerPageRead(
-                        offset=read.offset,
-                        count=read.page.count,
+                    VenueLedgerNativePageRead(
+                        requested_cursor=read.query.cursor,
+                        next_cursor=read.page.next_cursor,
+                        requested_at=read.requested_at,
+                        completed_at=read.completed_at,
                         entries=_entry_rows(
-                            request, read.page.entries, request.pass_started_at, observation_id
+                            request, read.page.entries, observed_at, observation_id
                         ),
                     )
                     for read in outcome.pages
@@ -438,15 +516,29 @@ async def _persist(
 
 
 def _progress_cursor(
-    previous: VenueLedgerCursorRecord | None,
-    outcome: LedgerWindowOutcome,
+    ready: _ReadyPass,
+    outcome: NativeLedgerWindowOutcome,
+    entries: tuple[KrakenLedgerEntry, ...],
 ) -> tuple[int | None, tuple[str, ...]]:
-    """Advance the cursor only after a reconciled window."""
+    """Advance coverage only after a terminal page, and only for this scope."""
     if outcome.status == "ok":
-        return outcome.cursor_second, outcome.cursor_ids
-    if previous is None:
-        return None, ()
-    return previous.cursor_second, previous.cursor_ids
+        end = ready.window.end
+        return end, tuple(
+            sorted(entry.venue_ledger_id for entry in entries if entry.ledger_second == end)
+        )
+    if ready.cursor is not None and ready.cursor.native_scope == ready.scope:
+        return ready.cursor.cursor_second, ready.cursor.cursor_ids
+    return None, ()
+
+
+def _seen_tokens(window: _WindowState, outcome: NativeLedgerWindowOutcome) -> tuple[str, ...]:
+    """Retain the tokens needed to detect loops across pass and process restarts."""
+    if outcome.status == "ledger_cursor_gap":
+        return ()
+    received = {
+        read.page.next_cursor for read in outcome.pages if read.page.next_cursor is not None
+    }
+    return tuple(sorted(window.seen_tokens | received))
 
 
 def _entry_rows(
@@ -478,19 +570,14 @@ def _entry_rows(
     ]
 
 
-def _log_outcome(exchange: str, outcome: LedgerWindowOutcome) -> None:
-    """Log a reconciled pass or an evidence status."""
+def _log_outcome(exchange: str, outcome: NativeLedgerWindowOutcome) -> None:
+    """Log the result without exposing venue IDs or pagination tokens."""
     if outcome.status == "ok":
-        logger.info(
-            "[{}] kraken margin ledger reconciled count={}",
-            exchange,
-            outcome.reported_count,
-        )
+        logger.info("[{}] kraken margin ledger window drained in {} pages", exchange, outcome.calls)
         return
     logger.warning(
-        "[{}] kraken margin ledger status {} ingested={} reported={}",
+        "[{}] kraken margin ledger status {} entries={}",
         exchange,
         outcome.status,
         len(outcome.entries),
-        outcome.reported_count,
     )

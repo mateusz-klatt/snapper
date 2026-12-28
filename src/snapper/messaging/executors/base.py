@@ -8920,6 +8920,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                         pass_started_at=pass_started_at,
                         paused=self._margin_ledger_reads_paused(client),
                         pause_check=lambda: self._margin_ledger_reads_paused(client),
+                        credential_revision=self.loaded_credential_revision(),
                     )
                 )
         except Exception as exc:
