@@ -1,5 +1,6 @@
 """Tests for symbol updater base class."""
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from collections.abc import Callable
@@ -7,9 +8,13 @@ from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
+from threading import Event as ThreadEvent
+from threading import get_ident
 from types import SimpleNamespace
 from typing import Any
+from typing import Literal
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -17,10 +22,14 @@ from unittest.mock import patch
 import pytest
 import zmq
 import zmq.asyncio
+from sqlalchemy import create_engine
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.pool import SingletonThreadPool
+from sqlalchemy.pool import StaticPool
 
 from snapper.application.updaters.symbols.base import SymbolUpdaterService
+from snapper.application.updaters.symbols.base import _finish_catalog_work
 from snapper.application.updaters.symbols.kraken import KrakenSymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_equities import KrakenEquitiesSymbolUpdaterService
 from snapper.application.updaters.symbols.kraken_futures import KrakenFuturesSymbolUpdaterService
@@ -542,6 +551,95 @@ async def test_cleanup_safe_when_no_resources(
     assert updater.msg_publisher is None
 
 
+async def test_kraken_catalog_write_opens_its_session_in_worker(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep the owner loop free while the venue updater owns its database session.
+
+    Given: The Kraken updater has a file-backed SQLite repository,
+    When: Opening its catalog session is paused behind a thread gate,
+    Then: The owner loop can observe the paused write and let it finish.
+    """
+    repository = updater_factory(1, True).repository
+    assert repository is not None
+    updater = KrakenSymbolUpdaterService(update_threshold_hours=1, force=True)
+    updater.repository = repository
+    loop = asyncio.get_running_loop()
+    owner_thread = get_ident()
+    opened = asyncio.Event()
+    allow_write = ThreadEvent()
+    open_session = repository.get_session
+
+    def open_blocking_session() -> Session:
+        """Verify that the session opens in the worker and wait for owner permission."""
+        assert get_ident() != owner_thread
+        session = open_session()
+        loop.call_soon_threadsafe(opened.set)
+        allow_write.wait()
+        return session
+
+    monkeypatch.setattr(repository, "get_session", open_blocking_session)
+    update = asyncio.create_task(
+        updater._update_database(
+            [
+                {
+                    "native_symbol": "BTC-USD",
+                    "kraken_websocket_symbol": "BTC/USD",
+                    "kraken_rest_symbol": "XXBTZUSD",
+                    "ccxt_symbol": "BTC/USD",
+                    "base_currency": "BTC",
+                    "quote_currency": "USD",
+                }
+            ]
+        )
+    )
+    witness = asyncio.create_task(opened.wait())
+    try:
+        done, _ = await asyncio.wait({update, witness}, return_when=asyncio.FIRST_COMPLETED)
+        assert witness in done
+        assert not update.done()
+    finally:
+        allow_write.set()
+        witness.cancel()
+        await asyncio.gather(update, witness, return_exceptions=True)
+    await update
+    with open_session() as session:
+        assert session.scalar(select(Symbol.native_symbol)) == "BTC-USD"
+
+
+@pytest.mark.parametrize("pool_type", [SingletonThreadPool, StaticPool])
+async def test_catalog_io_retains_owner_thread_for_in_memory_sqlite(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+    monkeypatch: pytest.MonkeyPatch,
+    pool_type: type[SingletonThreadPool] | type[StaticPool],
+) -> None:
+    """Keep a single-connection SQLite pool on its owning thread.
+
+    Given: An initialized in-memory SQLite catalog using either supported pool,
+    When: The updater reads its settings through the catalog callback,
+    Then: The session still sees the initialized database from the owner thread.
+    """
+    updater = updater_factory(1, True)
+    monkeypatch.setattr(
+        "snapper.data.repository.create_sync_engine", partial(create_engine, poolclass=pool_type)
+    )
+    repository = DatabaseRepository("sqlite:///:memory:")
+    repository.create_all()
+    updater.repository = repository
+    owner_thread = get_ident()
+
+    def read_catalog() -> tuple[int, str | None]:
+        """Read an existing table and identify the thread that owns the session."""
+        with repository.get_session() as session:
+            return get_ident(), session.scalar(select(Setting.key))
+
+    try:
+        assert await updater._run_catalog_io(read_catalog) == (owner_thread, None)
+    finally:
+        repository.engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_start_skips_update_when_not_needed(
     updater_factory: Callable[[int, bool], DummySymbolUpdater],
@@ -775,6 +873,132 @@ async def test_start_cleans_up_on_exception(
         await updater.start()
     assert zmq_cleanup_called, "ZMQ cleanup should be called even on exception"
     assert client_disconnected, "Client disconnect should be called even on exception"
+
+
+@pytest.fixture
+def managed_catalog_lifecycle(
+    updater_factory: Callable[[int, bool], DummySymbolUpdater],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[DummySymbolUpdater, DatabaseRepository, list[str]]:
+    """Substitute the managed updater's exchange and ZMQ lifecycle on the owner loop."""
+    updater = updater_factory(1, True)
+    repository = updater.repository
+    assert repository is not None
+    owner_thread = get_ident()
+    lifecycle: list[str] = []
+
+    async def publish() -> None:
+        """Observe the committed timestamp from a new session on the owner loop."""
+        assert get_ident() == owner_thread
+        assert updater.get_last_update_timestamp_public() is not None
+        lifecycle.append("published")
+
+    async def disconnect() -> None:
+        """Record the client teardown on the owner loop."""
+        assert get_ident() == owner_thread
+        lifecycle.append("disconnected")
+
+    client = DummyExchangeClient([])
+    base_path = "snapper.application.updaters.symbols.base"
+    monkeypatch.setattr(f"{base_path}.DatabaseRepository", MagicMock(return_value=repository))
+    monkeypatch.setattr(f"{base_path}.get_settings_service", AsyncMock(return_value=None))
+    monkeypatch.setattr(f"{base_path}.get_settings_with_service", lambda _: updater.settings)
+    monkeypatch.setattr(updater, "_create_exchange_client", lambda: client)
+    monkeypatch.setattr(client, "disconnect", disconnect)
+    monkeypatch.setattr(updater, "_setup_zmq", MagicMock())
+    monkeypatch.setattr(updater, "_cleanup_zmq", lambda: lifecycle.append("cleaned up"))
+    monkeypatch.setattr(updater, "broadcast_cache_invalidation", publish)
+    return updater, repository, lifecycle
+
+
+async def _deliver_task_cancellation(task: asyncio.Task[None], reason: str) -> None:
+    """Queue a checkpoint after the task's cancellation wakeup."""
+    loop = asyncio.get_running_loop()
+    checkpoint = loop.create_future()
+    assert task.cancel(reason)
+    loop.call_soon(checkpoint.set_result, None)
+    await checkpoint
+
+
+async def test_catalog_work_propagates_workers_own_cancellation() -> None:
+    """Propagate cancellation raised by the catalog worker itself.
+
+    Given: A catalog worker whose future has been cancelled,
+    When: The symbol updater waits for that future,
+    Then: The join raises the worker's cancellation with its original reason.
+    """
+    work = asyncio.get_running_loop().create_future()
+    work.cancel("worker cancelled")
+    with pytest.raises(asyncio.CancelledError, match="worker cancelled"):
+        await _finish_catalog_work(work)
+
+
+@pytest.mark.parametrize("outcome", ["committed", "skipped", "failed"])
+async def test_start_joins_catalog_write_after_repeated_cancellation(
+    managed_catalog_lifecycle: tuple[DummySymbolUpdater, DatabaseRepository, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: Literal["committed", "skipped", "failed"],
+) -> None:
+    """Publish a late commit on the owner loop before tearing down resources.
+
+    Given: A managed update with an active catalog worker that cannot finish yet,
+    When: Two cancellation requests reach start while that worker is paused,
+    Then: Start waits for the worker and publishes only a successful commit.
+    """
+    updater, repository, lifecycle = managed_catalog_lifecycle
+    loop = asyncio.get_running_loop()
+    owner_thread = get_ident()
+    entered = asyncio.Event()
+    allow_write = ThreadEvent()
+    updated_at = datetime.now(UTC)
+
+    def persist() -> None:
+        """Finish the selected transaction outcome after the owner has been cancelled."""
+        assert get_ident() != owner_thread
+        with repository.get_session() as session:
+            begin_scd2_write_sync(session)
+            loop.call_soon_threadsafe(entered.set)
+            allow_write.wait()
+            if outcome == "skipped":
+                updater._last_update_skipped = True
+                return
+            updater._finalize_locked_update(session, updated_at)
+            if outcome == "failed":
+                raise RuntimeError("catalog commit failed")
+            session.commit()
+
+    async def update_database(_symbols: list[dict[str, object]]) -> None:
+        """Run the gated synchronous catalog transaction."""
+        await updater._run_catalog_io(persist)
+
+    monkeypatch.setattr(updater, "_update_database", update_database)
+    fallback = AsyncMock()
+    monkeypatch.setattr(updater, "_set_last_update_timestamp", fallback)
+    run = asyncio.create_task(updater.start())
+    witness = asyncio.create_task(entered.wait())
+    try:
+        done, _ = await asyncio.wait({run, witness}, return_when=asyncio.FIRST_COMPLETED)
+        assert witness in done
+        for reason in ("first stop", "second stop"):
+            await _deliver_task_cancellation(run, reason)
+            assert not run.done()
+            assert lifecycle == []
+    finally:
+        allow_write.set()
+        witness.cancel()
+        await asyncio.gather(run, witness, return_exceptions=True)
+
+    with pytest.raises(asyncio.CancelledError, match="first stop"):
+        await run
+    expected = ["published"] if outcome == "committed" else []
+    assert lifecycle == expected + ["disconnected", "cleaned up"]
+    fallback.assert_not_awaited()
+    with repository.get_session() as session:
+        persisted = session.scalar(
+            select(Setting.value).where(Setting.key == updater._get_setting_key())
+        )
+    assert persisted == (updated_at.isoformat() if outcome == "committed" else None)
+    assert updater.repository is None
 
 
 @pytest.mark.asyncio
