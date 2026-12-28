@@ -52,6 +52,7 @@ _AMOUNT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _TIME_LIMIT = timedelta(seconds=45)
 """Longest attempt. Beside the loss guard and frequent orders, none took over 37 in a simulation."""
 _LOOK_AGAIN_SECONDS = 0.25
+_LIVE_SPOT = ("kraken", "live", "production")
 _wait = asyncio.sleep
 
 
@@ -265,25 +266,31 @@ def _selection(request: MarginCutRequest) -> ExecutionClientSelection:
     """Require that the client uses the expected revision of a live Spot key."""
     selection = request.client.execution_client_selection()
     expected = request.credential
-    if selection is None or (
-        selection.exchange,
-        selection.mode,
-        selection.wallet_public_id,
-        selection.credential_public_id,
-        selection.credential_timestamp,
-    ) != ("kraken", "live", expected.wallet_public_id, expected.public_id, expected.timestamp):
+    if (
+        selection is None
+        or (selection.exchange, selection.mode, selection.environment) != _LIVE_SPOT
+        or (
+            selection.exchange,
+            selection.wallet_public_id,
+            selection.credential_public_id,
+            selection.credential_timestamp,
+        )
+        != (expected.exchange, expected.wallet_public_id, expected.public_id, expected.timestamp)
+    ):
         raise _EndedError("credential_scope_mismatch")
     return selection
 
 
 async def _watermark(request: MarginCutRequest, selection: ExecutionClientSelection) -> int:
-    """Read how far the executions of exactly the selected account reach."""
+    """Read how far the executions of exactly the selected account reach. Zero is a valid start."""
     value, _ = await _finish(
         request.executions.get_spot_execution_watermark(
             selection.wallet_public_id, selection.exchange, selection.mode, _now()
         ),
         "watermark_unavailable",
     )
+    if type(value) is not int or value < 0:
+        raise _EndedError("watermark_unavailable")
     return value
 
 

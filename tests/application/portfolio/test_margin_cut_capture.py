@@ -538,8 +538,9 @@ async def test_an_order_reply_without_a_list_is_no_proof() -> None:
         _SELECTION.model_copy(update={"credential_timestamp": _START}),
         _SELECTION.model_copy(update={"exchange": "kraken_futures"}),
         _SELECTION.model_copy(update={"mode": "paper"}),
+        _SELECTION.model_copy(update={"environment": "demo"}),
     ],
-    ids=["unproven", "another wallet", "another key", "older revision", "futures", "paper"],
+    ids=["unproven", "another wallet", "another key", "older revision", "futures", "paper", "demo"],
 )
 async def test_a_client_with_another_key_is_refused_before_any_read(
     selection: ExecutionClientSelection | None,
@@ -555,6 +556,49 @@ async def test_a_client_with_another_key_is_refused_before_any_read(
     result = await capture_margin_cut(account.request())
     assert (result.capture, result.reason) == (None, "credential_scope_mismatch")
     assert account.log == []
+
+
+@pytest.mark.parametrize("venue", ["kraken", "kraken_futures"])
+async def test_a_credential_of_another_venue_is_refused_before_any_read(venue: str) -> None:
+    """Compare every part of the expected credential with the client.
+
+    Given: An expected credential of the futures venue, and a client of Spot or of futures.
+    When: One attempt is asked for.
+    Then: Nothing is read, also when both agree on the futures venue.
+    """
+    account = _Account()
+    account.selection = _SELECTION.model_copy(update={"exchange": venue})
+    other = replace(_CREDENTIAL, exchange="kraken_futures")
+    result = await capture_margin_cut(replace(account.request(), credential=other))
+    assert (result.capture, result.reason) == (None, "credential_scope_mismatch")
+    assert account.log == []
+
+
+@pytest.mark.parametrize("watermarks", [(-1, 7), (True, 7), (7, -1), (7, False)])
+async def test_a_malformed_watermark_ends_the_attempt(watermarks: tuple[int, int]) -> None:
+    """Refuse a sequence that no history can have.
+
+    Given: A repository that answers with a negative number or a truth value.
+    When: One attempt runs.
+    Then: The attempt ends without a capture.
+    """
+    account = _Account()
+    account.watermarks = watermarks
+    result = await capture_margin_cut(account.request())
+    assert (result.capture, result.reason) == (None, "watermark_unavailable")
+
+
+async def test_an_account_without_executions_can_be_captured() -> None:
+    """Accept zero as the start of the history.
+
+    Given: An account for which nothing was ever executed here.
+    When: One attempt runs.
+    Then: Both watermarks are zero.
+    """
+    account = _Account()
+    account.watermarks = (0, 0)
+    capture = await _captured(account)
+    assert (capture.watermark_before, capture.watermark_after) == (0, 0)
 
 
 async def test_a_cancelled_attempt_stays_cancelled() -> None:
