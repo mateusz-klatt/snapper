@@ -50,6 +50,7 @@ from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.i18n.catalog import resolve_alert_strings
+from tests.helpers.live_halt import HALT_READ_TEST_BOUND_SECONDS
 from tests.helpers.live_halt import HALT_WALLET
 from tests.helpers.live_halt import OWNER_ACTOR
 from tests.helpers.live_halt import SYSTEM_ACTOR
@@ -60,6 +61,22 @@ from tests.helpers.live_halt import seed_position
 from tests.helpers.live_halt import set_live_mode
 
 _USERS = {"user-a": "operator-a", "user-b": None}
+
+
+@pytest.fixture(autouse=True)
+def relax_halt_paging_read_bounds(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep slow fixture database reads from obscuring the paging behavior under test."""
+    if request.node.get_closest_marker("halt_read_bound") is not None:
+        return
+    assert read_halt_protection.__kwdefaults__ is not None
+    monkeypatch.setitem(
+        read_halt_protection.__kwdefaults__, "detail_timeout_seconds", HALT_READ_TEST_BOUND_SECONDS
+    )
+    monkeypatch.setattr(
+        live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", HALT_READ_TEST_BOUND_SECONDS
+    )
 
 
 @pytest.fixture
@@ -174,6 +191,7 @@ async def test_old_released_episodes_are_history(
     emit.assert_not_awaited()
 
 
+@pytest.mark.halt_read_bound
 async def test_protection_page_waits_for_details_and_survives_restart(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -333,6 +351,7 @@ async def test_deadline_reports_even_missing_details(
     assert "remain unknown" in emit.await_args_list[-1].args[0]["body"]
 
 
+@pytest.mark.halt_read_bound
 async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -385,6 +404,7 @@ async def test_protection_page_uses_wider_detail_timeout_than_status_endpoint(
         assert "remain unknown" not in row["body"]
 
 
+@pytest.mark.halt_read_bound
 async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
