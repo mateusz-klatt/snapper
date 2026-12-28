@@ -1580,9 +1580,12 @@ a silent trade stream after the stale threshold of 5 minutes when the symbol is
 one of those same symbols and its stream delivered trades in at least 48 of
 the 60 minutes before the silence; every other trade stream, including a listed
 one that is quiet, new or never streamed, waits 30 minutes, for which a long
-silence is normal. A replayed subscription keeps that history, and a fresh
-subscribe starts it over. The
-usual backoff paces a stream that stays dark, and a stream waiting for its
+silence is normal. A replayed subscription keeps that activity history, and
+a fresh subscribe starts it over. A timely `Already subscribed` reply to
+the first Spot trade probe preserves the candle builder's history when the
+connection, symbol and request ID all match. Until confirmation, the stream
+cannot supply flat candles. The usual backoff paces a stream that stays dark,
+and a stream waiting for its
 re-subscribe is not re-sent. In native candle mode the strategy roster is not
 refreshed, so the list normally holds the priority symbols only.
 A deferred or transiently failed replay request gets one paced retry after
