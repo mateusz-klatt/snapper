@@ -7729,6 +7729,54 @@ class VenueLedgerEntry(Base):
     observation_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
 
 
+class VenueLedgerWindowObservation(Base):
+    """Immutable record of one Kraken ledger pagination pass.
+
+    The retained parsed pages belong to this pass only. The reported count and
+    accumulated received count describe the whole requested window, including
+    earlier passes. A successful pass does not certify an account snapshot.
+    """
+
+    __tablename__ = "venue_ledger_window_observations"
+    __table_args__ = (
+        Index(
+            "ix_venue_ledger_windows_account",
+            "wallet_public_id",
+            "window_start",
+            "window_end",
+            "completed_at",
+        ),
+        CheckConstraint("exchange = 'kraken'", name="ck_venue_ledger_windows_exchange"),
+        CheckConstraint(CK_VENUE_LEDGER_MODE, name="ck_venue_ledger_windows_mode"),
+        CheckConstraint(CK_VENUE_LEDGER_EVIDENCE_STATUS, name="ck_venue_ledger_windows_status"),
+        CheckConstraint(
+            "window_start >= 0 AND window_end >= window_start "
+            "AND first_offset >= 0 AND next_offset >= 0",
+            name="ck_venue_ledger_windows_bounds",
+        ),
+        CheckConstraint(
+            "received_count >= 0 AND (reported_count IS NULL OR reported_count >= 0)",
+            name="ck_venue_ledger_windows_counts",
+        ),
+    )
+
+    observation_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    exchange: Mapped[str] = mapped_column(String(32), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+    window_start: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    window_end: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    first_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    next_offset: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_observation_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    reported_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    received_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    evidence_status: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    started_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    completed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    pages_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class VenueLedgerCursor(Base):
     """Latest Kraken ledger cursor and pass evidence for one live account.
 

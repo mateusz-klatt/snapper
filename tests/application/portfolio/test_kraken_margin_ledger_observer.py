@@ -666,6 +666,15 @@ async def test_three_page_window_resumes_in_a_new_observer_instance() -> None:
     assert second.expected_count is None
     assert second.window_cursor_second is None
     assert second.window_cursor_ids is None
+    assert first.window_read is not None
+    assert first.window_read.first_offset == 0
+    assert first.window_read.previous_observation_id is None
+    assert first.window_read.next_offset == KRAKEN_LEDGER_PAGE_SIZE * 2
+    assert second.window_read is not None
+    assert (second.window_read.start_second, second.window_read.end_second) == (_START, _END)
+    assert second.window_read.first_offset == KRAKEN_LEDGER_PAGE_SIZE * 2
+    assert second.window_read.previous_observation_id == first.observation_id
+    assert second.window_read.next_offset == count
 
 
 @pytest.mark.asyncio
@@ -724,6 +733,14 @@ async def test_frozen_window_count_change_records_gap_and_restarts_at_zero() -> 
     assert gap.next_ofs == 0
     assert gap.expected_count is None
     assert gap.ingested_count == 0
+    assert gap.window_read is not None
+    assert gap.window_read.next_offset == 0
+    assert len(gap.window_read.pages) == 1
+    page = gap.window_read.pages[0]
+    assert page.offset == KRAKEN_LEDGER_PAGE_SIZE
+    assert page.count == KRAKEN_LEDGER_PAGE_SIZE * 2 + 1
+    assert len(page.entries) == KRAKEN_LEDGER_PAGE_SIZE
+    assert page.entries[0]["venue_ledger_id"] == "B0"
     restarted = _Reader([KrakenLedgerPage(entries=(_entry("A", _END),), count=1)])
     await _observe(repo, restarted, started=_PASS + timedelta(minutes=4))
     assert restarted.calls == [(_START, _END, 0)]
@@ -745,6 +762,8 @@ async def test_timed_out_ledger_request_spends_budget_and_stops_the_pass() -> No
     assert stored.evidence_status == "ledger_backlog"
     assert stored.api_points_used == 3
     assert stored.next_ofs == 0
+    assert stored.window_read is not None
+    assert stored.window_read.pages == ()
 
 
 @pytest.mark.asyncio
@@ -899,6 +918,12 @@ async def test_empty_reconciled_window_advances_the_cursor_to_the_pass_end() -> 
     assert stored.cursor_ids == ()
     assert stored.ingested_count == 0
     assert repo.commits[0][0] == ()
+    assert stored.window_read is not None
+    assert (stored.window_read.start_second, stored.window_read.end_second) == (_START, _END)
+    assert stored.window_read.first_offset == stored.window_read.next_offset == 0
+    assert len(stored.window_read.pages) == 1
+    assert stored.window_read.pages[0].offset == stored.window_read.pages[0].count == 0
+    assert not stored.window_read.pages[0].entries
     assert stored.trade_balance_json == (
         '{"c":"0","eb":"1","m":"0","ml":"2","n":"1","tb":"1","v":"0"}'
     )

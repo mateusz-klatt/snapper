@@ -1,5 +1,6 @@
 """Tests for append-only venue ledger persistence."""
 
+import json
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC
@@ -9,13 +10,17 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.dialects import sqlite
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
+from snapper.data.venue_ledger_store import VenueLedgerPageRead
+from snapper.data.venue_ledger_store import VenueLedgerWindowRead
 from snapper.data.venue_ledger_store import _count_ids
 from snapper.data.venue_ledger_store import _load_ids
 from snapper.data.venue_ledger_store import ledger_entry_insert
@@ -23,6 +28,7 @@ from snapper.data.venue_ledger_store import ledger_entry_insert
 _WALLET = "00000000-0000-7000-8000-000000000101"
 _SESSION = "00000000-0000-7000-8000-000000000201"
 _OBSERVATION = "00000000-0000-7000-8000-000000000301"
+_SECOND_OBSERVATION = "00000000-0000-7000-8000-000000000302"
 _NOW = datetime(2026, 11, 23, 18, 0, tzinfo=UTC)
 
 
@@ -180,6 +186,114 @@ async def test_cursor_boundary_is_written_once(repository: SQLAlchemyRepository)
     assert stored.boundary_session_id == _SESSION
     assert stored.boundary_watermark == 4
     assert stored.boundary_sequence_id == 7
+
+
+async def test_window_observations_keep_resume_bounds_and_posting_versions(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Retain exact pass evidence after the mutable cursor clears the window.
+
+    Given: A ledger window is read in two passes and a posting ID repeats with changed text.
+    When: Both passes commit and the late retry of the first pass arrives.
+    Then: The receipt preserves both observations and the current cursor stays advanced.
+    """
+    original = _entry("L1", "1.2500")
+    changed = _entry("L1", "9.0000", _SECOND_OBSERVATION)
+    first = replace(
+        _cursor(second=100, as_of=_NOW, status="ledger_backlog"),
+        window_read=VenueLedgerWindowRead(
+            90,
+            200,
+            0,
+            1,
+            _NOW + timedelta(seconds=1),
+            (VenueLedgerPageRead(0, 2, (original,)),),
+        ),
+    )
+    second = replace(
+        _cursor(second=200, as_of=_NOW),
+        observation_id=_SECOND_OBSERVATION,
+        pass_started_at=_NOW + timedelta(minutes=1),
+        window_read=VenueLedgerWindowRead(
+            90,
+            200,
+            1,
+            2,
+            _NOW + timedelta(minutes=1, seconds=2),
+            (VenueLedgerPageRead(1, 2, (changed,)), VenueLedgerPageRead(2, 2, ())),
+            previous_observation_id=_OBSERVATION.replace("-", ""),
+        ),
+    )
+    alias_observation_id = _OBSERVATION.replace("-", "")
+    alias_entry = _entry("L1", "1.2500", alias_observation_id)
+    assert (
+        await repository.commit_venue_ledger_pass(
+            [alias_entry], replace(first, observation_id=alias_observation_id)
+        )
+        == 1
+    )
+    assert await repository.commit_venue_ledger_pass([changed], second) == 0
+    assert await repository.commit_venue_ledger_pass([original], first) == 0
+
+    async with repository.session() as session:
+        receipts = (
+            await session.scalars(
+                select(VenueLedgerWindowObservation).order_by(
+                    VenueLedgerWindowObservation.started_at
+                )
+            )
+        ).all()
+    assert [(row.window_start, row.window_end) for row in receipts] == [(90, 200), (90, 200)]
+    assert [(row.first_offset, row.next_offset) for row in receipts] == [(0, 1), (1, 2)]
+    assert [row.previous_observation_id for row in receipts] == [None, _OBSERVATION]
+    assert [row.observation_id for row in receipts] == [_OBSERVATION, _SECOND_OBSERVATION]
+    assert [row.evidence_status for row in receipts] == ["ledger_backlog", None]
+    pages = [json.loads(row.pages_json) for row in receipts]
+    assert [[(page["offset"], page["count"]) for page in group] for group in pages] == [
+        [(0, 2)],
+        [(1, 2), (2, 2)],
+    ]
+    assert [group[0]["entries"][0]["amount_text"] for group in pages] == [
+        "1.2500",
+        "9.0000",
+    ]
+    assert pages[1][1]["entries"] == []
+    cursor = await repository.get_venue_ledger_cursor(_WALLET, "kraken", "live")
+    assert cursor is not None
+    assert cursor.observation_id == _SECOND_OBSERVATION
+    assert cursor.cursor_second == 200
+
+
+async def test_window_observation_refuses_reused_id_and_foreign_postings(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Reject conflicting or cross-wallet evidence before advancing the cursor.
+
+    Given: One observation has been inserted for a Kraken Spot wallet.
+    When: Another payload reuses its identity or a new receipt includes foreign postings.
+    Then: Both transactions fail and the original evidence remains the only observation.
+    """
+    cursor = _cursor(second=100, as_of=_NOW)
+    original = _entry("L1", "1.2500")
+    window = VenueLedgerWindowRead(90, 200, 0, 1, _NOW, (VenueLedgerPageRead(0, 1, (original,)),))
+    await repository.commit_venue_ledger_pass([original], replace(cursor, window_read=window))
+    changed = _entry("L1", "9.0000")
+    conflict = replace(window, pages=(VenueLedgerPageRead(0, 1, (changed,)),))
+    with pytest.raises(ValueError, match="Conflicting venue ledger observation"):
+        await repository.commit_venue_ledger_pass([changed], replace(cursor, window_read=conflict))
+    foreign: VenueLedgerInsertRow = {
+        **_entry("L2", "2.0000"),
+        "wallet_public_id": _HEX_WALLET,
+    }
+    bad_scope = replace(window, pages=(VenueLedgerPageRead(0, 1, (foreign,)),))
+    with pytest.raises(ValueError, match="postings from another account"):
+        await repository.commit_venue_ledger_pass(
+            [foreign], replace(cursor, observation_id=_SECOND_OBSERVATION, window_read=bad_scope)
+        )
+    async with repository.session() as session:
+        observations = (await session.scalars(select(VenueLedgerWindowObservation))).all()
+    assert len(observations) == 1
+    assert json.loads(observations[0].pages_json)[0]["entries"][0]["amount_text"] == "1.2500"
 
 
 @pytest.mark.asyncio

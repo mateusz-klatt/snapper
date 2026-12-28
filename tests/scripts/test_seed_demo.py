@@ -673,6 +673,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "venue_events",
         "venue_ledger_cursors",
         "venue_ledger_entries",
+        "venue_ledger_window_observations",
         "wallet_credentials",
         "wallet_operator_scope_grants",
         "wallet_user_read_grants",
@@ -692,9 +693,9 @@ table vanish from the comparison and pass vacuously — reopening the D1 overcla
 in a new shape, where a rival seed path targets a fresh wallet-scoped table that
 the alias fixture happens to leave empty.
 
-``venue_ledger_entries`` and ``venue_ledger_cursors`` (migration 0074) are live
-Kraken margin-ledger observation state written only by the executor, so they are
-deliberately out of the demo seed's scope.
+``venue_ledger_entries`` and ``venue_ledger_cursors`` (migration 0074) and
+``venue_ledger_window_observations`` (migration 0090) record live Kraken
+margin-ledger reads made by the executor. The demo seed never writes them.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data

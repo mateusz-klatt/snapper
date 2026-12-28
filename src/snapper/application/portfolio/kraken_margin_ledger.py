@@ -8,6 +8,7 @@ reconciliation verdicts. Evidence statuses are stored on the cursor row.
 from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from datetime import datetime
 from typing import Protocol
 from uuid import uuid7
@@ -18,6 +19,8 @@ from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
 from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
 from snapper.data.venue_ledger_store import VenueLedgerCursorWrite
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
+from snapper.data.venue_ledger_store import VenueLedgerPageRead
+from snapper.data.venue_ledger_store import VenueLedgerWindowRead
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.kraken_ledger import KRAKEN_LEDGER_CALL_COST
@@ -376,7 +379,7 @@ async def _persist(
     trade: _TradeRead,
     outcome: LedgerWindowOutcome,
 ) -> None:
-    """Store postings and the cursor, keeping the original backfill boundary."""
+    """Store postings, exact window evidence, and the original backfill boundary."""
     observation_id = str(uuid7())
     cursor_second, cursor_ids = _progress_cursor(ready.cursor, outcome)
     status = None if outcome.status == "ok" else outcome.status
@@ -408,6 +411,28 @@ async def _persist(
             trade_balance_json=trade.text,
             trade_balance_observed_at=trade.observed_at,
             api_points_used=trade.points + outcome.points_used,
+            window_read=VenueLedgerWindowRead(
+                start_second=ready.window.start,
+                end_second=ready.window.end,
+                first_offset=ready.window.next_ofs,
+                next_offset=outcome.next_ofs,
+                completed_at=datetime.now(UTC),
+                previous_observation_id=(
+                    ready.cursor.observation_id
+                    if ready.cursor is not None and ready.window.next_ofs > 0
+                    else None
+                ),
+                pages=tuple(
+                    VenueLedgerPageRead(
+                        offset=read.offset,
+                        count=read.page.count,
+                        entries=_entry_rows(
+                            request, read.page.entries, request.pass_started_at, observation_id
+                        ),
+                    )
+                    for read in outcome.pages
+                ),
+            ),
         ),
     )
 

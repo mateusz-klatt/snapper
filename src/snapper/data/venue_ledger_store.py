@@ -27,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.data.models import VenueLedgerCursor
 from snapper.data.models import VenueLedgerEntry
+from snapper.data.models import VenueLedgerWindowObservation
 
 _ENTRY_CONFLICT = ("wallet_public_id", "exchange", "mode", "venue_ledger_id")
 
@@ -66,9 +67,35 @@ class VenueLedgerInsertRow(TypedDict):
     observation_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class VenueLedgerPageRead:
+    """Keep the original page membership before collector filtering."""
+
+    offset: int
+    count: int
+    entries: Sequence[VenueLedgerInsertRow]
+
+
+@dataclass(frozen=True, slots=True)
+class VenueLedgerWindowRead:
+    """The request bounds and timing of one pass, including resumed windows."""
+
+    start_second: int
+    end_second: int
+    first_offset: int
+    next_offset: int
+    completed_at: datetime
+    pages: tuple[VenueLedgerPageRead, ...]
+    previous_observation_id: str | None = None
+
+
 @dataclass(frozen=True)
 class VenueLedgerCursorWrite:
-    """Cursor, frozen-window progress, and latest pass evidence for one account."""
+    """Cursor, frozen-window progress, and latest pass evidence for one account.
+
+    A write without a window read has no receipt. It cannot supply any part
+    of a proved resume chain.
+    """
 
     wallet_public_id: str
     exchange: str
@@ -94,6 +121,7 @@ class VenueLedgerCursorWrite:
     trade_balance_json: str | None
     trade_balance_observed_at: datetime | None
     api_points_used: int
+    window_read: VenueLedgerWindowRead | None = None
 
 
 @dataclass(frozen=True)
@@ -148,9 +176,10 @@ class VenueLedgerEntryRecord:
 
 
 def _canonical_entry(row: VenueLedgerInsertRow) -> VenueLedgerInsertRow:
-    """Return a copy of one posting carrying the canonical wallet spelling."""
+    """Return a copy of one posting with canonical wallet and observation IDs."""
     canonical = dict(row)
     canonical["wallet_public_id"] = _canonical_wallet(row["wallet_public_id"])
+    canonical["observation_id"] = str(UUID(row["observation_id"]))
     return cast(VenueLedgerInsertRow, canonical)
 
 
@@ -178,7 +207,7 @@ async def write_ledger_pass(
     entries: Sequence[VenueLedgerInsertRow],
     cursor: VenueLedgerCursorWrite,
 ) -> int:
-    """Insert new postings and upsert the cursor inside the caller's transaction.
+    """Insert new postings, keep their read evidence, and upsert the cursor.
 
     Args:
         session: Open async session. The caller commits.
@@ -193,10 +222,86 @@ async def write_ledger_pass(
     canonical_cursor = replace(
         cursor,
         wallet_public_id=_canonical_wallet(cursor.wallet_public_id),
+        observation_id=str(UUID(cursor.observation_id)),
     )
+    if canonical_cursor.window_read is not None and not await _save_window_observation(
+        session, dialect, canonical_cursor, canonical_cursor.window_read
+    ):
+        return 0
     inserted = await _insert_entries(session, dialect, canonical_entries)
     await _save_cursor(session, canonical_cursor)
     return inserted
+
+
+def _observed_postings(
+    entries: Sequence[VenueLedgerInsertRow], cursor: VenueLedgerCursorWrite
+) -> list[dict[str, object]]:
+    """Keep parsed postings even when their IDs were already stored."""
+    scope = (cursor.wallet_public_id, cursor.exchange, cursor.mode)
+    if any(
+        (_canonical_wallet(row["wallet_public_id"]), row["exchange"], row["mode"]) != scope
+        for row in entries
+    ):
+        raise ValueError("Venue ledger observation contains postings from another account")
+    context_fields = {"wallet_public_id", "exchange", "mode", "observation_id", "observed_at"}
+    return [
+        {key: value for key, value in row.items() if key not in context_fields} for row in entries
+    ]
+
+
+async def _save_window_observation(
+    session: AsyncSession,
+    dialect: str,
+    cursor: VenueLedgerCursorWrite,
+    window: VenueLedgerWindowRead,
+) -> bool:
+    """Persist a receipt or ignore a retry before it can move the cursor.
+
+    A receipt identifies the parsed window reads. Cursor decisions and TradeBalance
+    belong to the initial write and are left as-is on a repeat receipt.
+    """
+    pages = [
+        {
+            "offset": page.offset,
+            "count": page.count,
+            "entries": _observed_postings(page.entries, cursor),
+        }
+        for page in window.pages
+    ]
+    values = {
+        "observation_id": cursor.observation_id,
+        "wallet_public_id": cursor.wallet_public_id,
+        "exchange": cursor.exchange,
+        "mode": cursor.mode,
+        "window_start": window.start_second,
+        "window_end": window.end_second,
+        "first_offset": window.first_offset,
+        "next_offset": window.next_offset,
+        "previous_observation_id": (
+            str(UUID(window.previous_observation_id))
+            if window.previous_observation_id is not None
+            else None
+        ),
+        "reported_count": cursor.reported_count,
+        "received_count": cursor.ingested_count,
+        "evidence_status": cursor.evidence_status,
+        "started_at": cursor.pass_started_at,
+        "completed_at": window.completed_at,
+        "pages_json": json.dumps(pages, sort_keys=True, separators=(",", ":")),
+    }
+    insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+    insert = (
+        insert_fn(VenueLedgerWindowObservation)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["observation_id"])
+        .returning(VenueLedgerWindowObservation.observation_id)
+    )
+    if await session.scalar(insert) is not None:
+        return True
+    same = select(VenueLedgerWindowObservation.observation_id).filter_by(**values)
+    if await session.scalar(same) is None:
+        raise ValueError("Conflicting venue ledger observation")
+    return False
 
 
 async def fetch_ledger_cursor(
