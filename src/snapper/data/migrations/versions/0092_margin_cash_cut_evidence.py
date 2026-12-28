@@ -27,6 +27,8 @@ _CUTS = "portfolio_margin_cash_cuts"
 _CERTIFICATES = "portfolio_margin_cash_certificates"
 _RECEIPTS = "venue_ledger_window_observations"
 _RECEIPT_SCOPE = "uq_venue_ledger_window_receipt_scope"
+_METHOD_CONFIGS = "portfolio_reconciliation_method_configs"
+_METHOD_CONFIG_SCOPE = "uq_portfolio_recon_config_margin_scope"
 
 
 def _begin_sqlite_upgrade(bind: sa.Connection) -> None:
@@ -53,6 +55,12 @@ def upgrade() -> None:
         ["observation_id", "wallet_public_id", "exchange", "mode"],
         unique=True,
     )
+    op.create_index(
+        _METHOD_CONFIG_SCOPE,
+        _METHOD_CONFIGS,
+        ["id", "public_id", "wallet_public_id", "exchange", "mode"],
+        unique=True,
+    )
     op.create_table(
         _CUTS,
         sa.Column("public_id", UUIDColumn(), primary_key=True),
@@ -60,6 +68,8 @@ def upgrade() -> None:
         sa.Column("exchange", sa.String(32), nullable=False),
         sa.Column("mode", sa.String(8), nullable=False),
         sa.Column("method_config_public_id", UUIDColumn(), nullable=False),
+        sa.Column("method_config_revision_id", sa.Integer(), nullable=False),
+        sa.Column("opening_generation_public_id", UUIDColumn(), nullable=False),
         sa.Column("account_scope", sa.String(160), nullable=False),
         sa.Column("credential_public_id", UUIDColumn(), nullable=False),
         sa.Column("credential_timestamp", TZDateTime(), nullable=False),
@@ -81,19 +91,31 @@ def upgrade() -> None:
             ],
             name="fk_margin_cash_cut_terminal_receipt",
         ),
+        sa.ForeignKeyConstraint(
+            [
+                "method_config_revision_id",
+                "method_config_public_id",
+                "wallet_public_id",
+                "exchange",
+                "mode",
+            ],
+            [
+                f"{_METHOD_CONFIGS}.id",
+                f"{_METHOD_CONFIGS}.public_id",
+                f"{_METHOD_CONFIGS}.wallet_public_id",
+                f"{_METHOD_CONFIGS}.exchange",
+                f"{_METHOD_CONFIGS}.mode",
+            ],
+            name="fk_margin_cash_cut_config_revision",
+            deferrable=False,
+        ),
         *margin_cash_cut_constraints(),
         sqlite_with_rowid=False,
     )
     op.create_index(
-        "uq_margin_cash_opening_scope",
+        "uq_margin_cash_opening_generation",
         _CUTS,
-        [
-            "wallet_public_id",
-            "method_config_public_id",
-            "account_scope",
-            "credential_public_id",
-            "credential_timestamp",
-        ],
+        ["opening_generation_public_id"],
         unique=True,
         postgresql_where=sa.text("is_opening = true"),
         sqlite_where=sa.text("is_opening = true"),
@@ -137,6 +159,7 @@ def downgrade() -> None:
             raise RuntimeError(f"Cannot downgrade while {table_name} has rows")
     op.drop_table(_CERTIFICATES)
     op.drop_table(_CUTS)
+    op.drop_index(_METHOD_CONFIG_SCOPE, table_name=_METHOD_CONFIGS)
     op.drop_index(_RECEIPT_SCOPE, table_name=_RECEIPTS)
     if bind.dialect.name == "postgresql":
         bind.execute(sa.text(f"DROP FUNCTION {MARGIN_CASH_REJECT_MUTATION_FUNCTION}()"))

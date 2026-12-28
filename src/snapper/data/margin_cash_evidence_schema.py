@@ -5,6 +5,8 @@ parsing, source lineage, authority and revocation belong to the application.
 """
 
 from sqlalchemy import CheckConstraint
+from sqlalchemy import UniqueConstraint
+from sqlalchemy.schema import Constraint
 
 
 def margin_cash_cut_constraints() -> tuple[CheckConstraint, ...]:
@@ -21,6 +23,7 @@ def margin_cash_cut_constraints() -> tuple[CheckConstraint, ...]:
         ),
         CheckConstraint(
             "wallet_public_id IS NOT NULL AND method_config_public_id IS NOT NULL "
+            "AND method_config_revision_id IS NOT NULL AND opening_generation_public_id IS NOT NULL "
             "AND credential_public_id IS NOT NULL AND credential_timestamp IS NOT NULL "
             "AND venue_account_state_public_id IS NOT NULL AND terminal_receipt_id IS NOT NULL",
             name="ck_margin_cash_cut_source",
@@ -62,13 +65,18 @@ def margin_cash_cut_constraints() -> tuple[CheckConstraint, ...]:
     )
 
 
-def margin_cash_certificate_constraints() -> tuple[CheckConstraint, ...]:
+def margin_cash_certificate_constraints() -> tuple[Constraint, ...]:
     """Define the durable shape of a cash comparison certificate.
 
     Returns:
-        Unbound checks for the model or migration to attach to its table.
+        Unbound constraints for the model or migration to attach to its table.
     """
     return (
+        UniqueConstraint(
+            "opening_cut_public_id",
+            "closing_cut_public_id",
+            name="uq_margin_cash_certificate_cut_pair",
+        ),
         CheckConstraint(
             "opening_cut_public_id IS NOT NULL AND closing_cut_public_id IS NOT NULL "
             "AND opening_cut_public_id <> closing_cut_public_id",

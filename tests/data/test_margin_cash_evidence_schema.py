@@ -20,6 +20,7 @@ from snapper.data.margin_cash_evidence_schema import margin_cash_certificate_con
 from snapper.data.margin_cash_evidence_schema import margin_cash_cut_constraints
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
+from snapper.data.models import PortfolioReconciliationMethodConfig
 from snapper.data.models import VenueLedgerWindowObservation
 
 _OPENING_ID = str(UUID(int=1))
@@ -42,6 +43,8 @@ _CUT: dict[str, object] = {
     "balances_json": "{}",
     "is_opening": True,
     "method_config_public_id": _CONFIG_ID,
+    "method_config_revision_id": 1,
+    "opening_generation_public_id": str(UUID(int=9)),
 }
 _CERTIFICATE: dict[str, object] = {
     "public_id": str(UUID(int=8)),
@@ -76,6 +79,8 @@ def _tables() -> tuple[sa.MetaData, sa.Table, sa.Table]:
         sa.Column("balances_json", sa.Text),
         sa.Column("is_opening", sa.Boolean),
         sa.Column("method_config_public_id", sa.Uuid(as_uuid=False)),
+        sa.Column("method_config_revision_id", sa.Integer),
+        sa.Column("opening_generation_public_id", sa.Uuid(as_uuid=False)),
         *margin_cash_cut_constraints(),
     )
     certificates = sa.Table(
@@ -161,6 +166,8 @@ def test_zero_watermark_is_valid_at_both_ends(
         ("mode", None, "route"),
         ("wallet_public_id", None, "source"),
         ("method_config_public_id", None, "source"),
+        ("method_config_revision_id", None, "source"),
+        ("opening_generation_public_id", None, "source"),
         ("credential_public_id", None, "source"),
         ("credential_timestamp", None, "source"),
         ("venue_account_state_public_id", None, "source"),
@@ -265,11 +272,11 @@ def test_both_dialects_compile_the_shared_checks(dialect: Dialect) -> None:
 
 @pytest.mark.parametrize("dialect", [sqlite.dialect(), postgresql.dialect()], ids=["sqlite", "pg"])
 def test_orm_compiles_scope_and_durable_evidence_identity(dialect: Dialect) -> None:
-    """Compile the model's scope-aware receipt key and SQLite storage mode.
+    """Compile scope-aware keys, immutable evidence identity and SQLite storage mode.
 
-    Given: The actual cash evidence and ledger receipt models.
+    Given: The actual cash evidence, ledger receipt, and method configuration models.
     When: Their database DDL is compiled for SQLite or PostgreSQL.
-    Then: The receipt scope is a unique FK target and only SQLite omits implicit rowids.
+    Then: The receipt and configuration scopes support composite foreign keys, generation and cut pair are unique, and only SQLite omits rowids.
     """
     receipts = VenueLedgerWindowObservation.__table__
     assert isinstance(receipts, sa.Table)
@@ -280,6 +287,15 @@ def test_orm_compiles_scope_and_durable_evidence_identity(dialect: Dialect) -> N
     assert "CREATE UNIQUE INDEX" in index_ddl
     assert "(observation_id, wallet_public_id, exchange, mode)" in index_ddl
 
+    configs = PortfolioReconciliationMethodConfig.__table__
+    assert isinstance(configs, sa.Table)
+    config_scope_index = next(
+        index for index in configs.indexes if index.name == "uq_portfolio_recon_config_margin_scope"
+    )
+    config_index_ddl = str(CreateIndex(config_scope_index).compile(dialect=dialect))
+    assert "CREATE UNIQUE INDEX" in config_index_ddl
+    assert "(id, public_id, wallet_public_id, exchange, mode)" in config_index_ddl
+
     cuts = PortfolioMarginCashCut.__table__
     certificates = PortfolioMarginCashCertificate.__table__
     assert isinstance(cuts, sa.Table)
@@ -287,7 +303,7 @@ def test_orm_compiles_scope_and_durable_evidence_identity(dialect: Dialect) -> N
     cut_ddl = str(CreateTable(cuts).compile(dialect=dialect))
     certificate_ddl = str(CreateTable(certificates).compile(dialect=dialect))
     opening_index = next(
-        index for index in cuts.indexes if index.name == "uq_margin_cash_opening_scope"
+        index for index in cuts.indexes if index.name == "uq_margin_cash_opening_generation"
     )
     opening_ddl = str(CreateIndex(opening_index).compile(dialect=dialect))
     assert "FOREIGN KEY(terminal_receipt_id, wallet_public_id, exchange, mode)" in cut_ddl
@@ -295,10 +311,19 @@ def test_orm_compiles_scope_and_durable_evidence_identity(dialect: Dialect) -> N
         "REFERENCES venue_ledger_window_observations (observation_id, wallet_public_id, exchange, mode)"
         in cut_ddl
     )
-    assert "CREATE UNIQUE INDEX" in opening_ddl
     assert (
-        "(wallet_public_id, method_config_public_id, account_scope, credential_public_id, credential_timestamp) WHERE is_opening = true"
-        in opening_ddl
+        "FOREIGN KEY(method_config_revision_id, method_config_public_id, wallet_public_id, exchange, mode)"
+        in cut_ddl
+    )
+    assert (
+        "REFERENCES portfolio_reconciliation_method_configs (id, public_id, wallet_public_id, exchange, mode)"
+        in cut_ddl
+    )
+    assert "CREATE UNIQUE INDEX" in opening_ddl
+    assert "(opening_generation_public_id) WHERE is_opening = true" in opening_ddl
+    assert (
+        "CONSTRAINT uq_margin_cash_certificate_cut_pair UNIQUE "
+        "(opening_cut_public_id, closing_cut_public_id)" in certificate_ddl
     )
     assert ("WITHOUT ROWID" in cut_ddl) is (dialect.name == "sqlite")
     assert ("WITHOUT ROWID" in certificate_ddl) is (dialect.name == "sqlite")

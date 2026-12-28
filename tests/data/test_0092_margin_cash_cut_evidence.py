@@ -16,11 +16,19 @@ from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from snapper.data.margin_cash_evidence_triggers import install_margin_cash_evidence_triggers
+from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
+from snapper.data.models import PortfolioReconciliationMethodConfig
 from snapper.data.models import VenueLedgerWindowObservation
 
 _MIGRATION = import_module("snapper.data.migrations.versions.0092_margin_cash_cut_evidence")
+_CONFIG_MIGRATION = import_module(
+    "snapper.data.migrations.versions.0026_reconciliation_method_config"
+)
+_CONFIG_LINEAGE_MIGRATION = import_module(
+    "snapper.data.migrations.versions.0027_reconciliation_config_causal_lineage"
+)
 _LEDGER_MIGRATION = import_module(
     "snapper.data.migrations.versions.0090_venue_ledger_window_observations"
 )
@@ -36,15 +44,56 @@ _CLOSING = "00000000-0000-7000-8000-000000000107"
 _CERTIFICATE = "00000000-0000-7000-8000-000000000108"
 _OTHER = "00000000-0000-7000-8000-000000000109"
 _REANCHOR = "00000000-0000-7000-8000-000000000110"
-_REANCHOR_CONFIG = "00000000-0000-7000-8000-000000000111"
+_FOREIGN_CONFIG = "00000000-0000-7000-8000-000000000111"
 _FOREIGN_WALLET = "00000000-0000-7000-8000-000000000112"
+_GENERATION = "00000000-0000-7000-8000-000000000113"
+_NEW_GENERATION = "00000000-0000-7000-8000-000000000114"
+_SESSION = "00000000-0000-7000-8000-000000000115"
+_CONFIG_REVISION = 11
+_FOREIGN_CONFIG_REVISION = 12
+_CONFIG_SCOPE_INDEX = "uq_portfolio_recon_config_margin_scope"
 _RECEIPT_SCOPE_INDEX = "uq_venue_ledger_window_receipt_scope"
+_CERTIFICATE_VALUES: dict[str, object] = {
+    "public_id": _CERTIFICATE,
+    "opening_cut_public_id": _OPENING,
+    "closing_cut_public_id": _CLOSING,
+    "method_config_public_id": _CONFIG,
+    "native_manifest_ref": "synthetic-terminal-chain",
+    "evaluation_status": "matched",
+    "authoritative_until": _NOW,
+}
 
 
-def _insert_receipt(connection: sa.Connection) -> None:
-    """Install one synthetic native receipt in the preceding revision's table."""
+def _insert_preceding_sources(connection: sa.Connection) -> None:
+    """Create the pre-0092 source schemas and insert synthetic evidence."""
     with Operations.context(MigrationContext.configure(connection)):
+        _CONFIG_MIGRATION._create_method_config_table()
+        _CONFIG_LINEAGE_MIGRATION.upgrade()
         _LEDGER_MIGRATION.upgrade()
+    connection.execute(
+        sa.insert(PortfolioReconciliationMethodConfig).values(
+            exchange="kraken",
+            mode="live",
+            method="margin_ledger_replay",
+            session_id=_SESSION,
+            timestamp=_NOW,
+            known_to=KNOWN_TO_MAX,
+        ),
+        [
+            {
+                "id": _CONFIG_REVISION,
+                "public_id": _CONFIG,
+                "wallet_public_id": _WALLET,
+                "sequence_id": 1,
+            },
+            {
+                "id": _FOREIGN_CONFIG_REVISION,
+                "public_id": _FOREIGN_CONFIG,
+                "wallet_public_id": _FOREIGN_WALLET,
+                "sequence_id": 2,
+            },
+        ],
+    )
     connection.execute(
         sa.insert(VenueLedgerWindowObservation).values(
             observation_id=_RECEIPT,
@@ -71,6 +120,8 @@ def _cut_values(public_id: str, *, is_opening: bool, attempt: int) -> dict[str, 
         "exchange": "kraken",
         "mode": "live",
         "method_config_public_id": _CONFIG,
+        "method_config_revision_id": _CONFIG_REVISION,
+        "opening_generation_public_id": _GENERATION,
         "account_scope": "synthetic-account",
         "credential_public_id": _CREDENTIAL,
         "credential_timestamp": _NOW,
@@ -109,13 +160,13 @@ def test_0092_upgrade_keeps_receipts_and_rejects_duplicate_opening_cut() -> None
 
     Given: A SQLite transaction with a stored native ledger receipt.
     When: Revision 0092 upgrades the schema and the test records cuts and a certificate.
-    Then: An opening is fixed across attempts, a new configuration can reopen, and evidence cannot be replaced.
+    Then: An opening is unique to its generation, while the same configuration can reopen in a new generation.
     """
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA foreign_keys = ON")
-            _insert_receipt(connection)
+            _insert_preceding_sources(connection)
             with Operations.context(MigrationContext.configure(connection)):
                 _MIGRATION.upgrade()
             inspector = sa.inspect(connection)
@@ -135,24 +186,27 @@ def test_0092_upgrade_keeps_receipts_and_rejects_duplicate_opening_cut() -> None
             connection.execute(insert_cut, _cut_values(_CLOSING, is_opening=False, attempt=2))
             with pytest.raises(sa.exc.IntegrityError, match="replacement forbidden"):
                 connection.execute(insert_cut, _cut_values(_OTHER, is_opening=True, attempt=3))
+            with pytest.raises(sa.exc.IntegrityError, match="replacement forbidden"):
+                connection.execute(
+                    insert_cut.prefix_with("OR REPLACE"),
+                    _cut_values(_OTHER, is_opening=True, attempt=3),
+                )
             connection.execute(
                 insert_cut,
                 {
                     **_cut_values(_REANCHOR, is_opening=True, attempt=3),
-                    "method_config_public_id": _REANCHOR_CONFIG,
+                    "opening_generation_public_id": _NEW_GENERATION,
                 },
             )
-            connection.execute(
-                sa.insert(PortfolioMarginCashCertificate).values(
-                    public_id=_CERTIFICATE,
-                    opening_cut_public_id=_OPENING,
-                    closing_cut_public_id=_CLOSING,
-                    method_config_public_id=_CONFIG,
-                    native_manifest_ref="synthetic-terminal-chain",
-                    evaluation_status="matched",
-                    authoritative_until=_NOW,
+            assert connection.execute(
+                sa.select(
+                    PortfolioMarginCashCut.public_id,
+                    PortfolioMarginCashCut.opening_generation_public_id,
                 )
-            )
+                .where(PortfolioMarginCashCut.is_opening.is_(True))
+                .order_by(PortfolioMarginCashCut.venue_account_observation_id)
+            ).all() == [(_OPENING, _GENERATION), (_REANCHOR, _NEW_GENERATION)]
+            connection.execute(sa.insert(PortfolioMarginCashCertificate), _CERTIFICATE_VALUES)
             for model in (PortfolioMarginCashCut, PortfolioMarginCashCertificate):
                 with pytest.raises(sa.exc.IntegrityError, match="append-only"):
                     connection.execute(sa.update(model).values(public_id=_OTHER))
@@ -180,6 +234,44 @@ def test_0092_upgrade_keeps_receipts_and_rejects_duplicate_opening_cut() -> None
         engine.dispose()
 
 
+def test_0092_rejects_contradictory_outcome_for_the_same_cut_pair() -> None:
+    """Preserve the original certificate for a cut pair against insertion and replacement.
+
+    Given: Opening and closing cuts with an immutable matched certificate.
+    When: A different public ID tries to record a mismatched outcome for the same pair.
+    Then: Both plain insert and SQLite OR REPLACE fail and retain the original outcome.
+    """
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            _insert_preceding_sources(connection)
+            with Operations.context(MigrationContext.configure(connection)):
+                _MIGRATION.upgrade()
+            insert_cut = sa.insert(PortfolioMarginCashCut)
+            connection.execute(insert_cut, _cut_values(_OPENING, is_opening=True, attempt=1))
+            connection.execute(insert_cut, _cut_values(_CLOSING, is_opening=False, attempt=2))
+            insert_certificate = sa.insert(PortfolioMarginCashCertificate)
+            connection.execute(insert_certificate, _CERTIFICATE_VALUES)
+            contradictory = {
+                **_CERTIFICATE_VALUES,
+                "public_id": _OTHER,
+                "evaluation_status": "mismatched",
+            }
+            with pytest.raises(sa.exc.IntegrityError, match="replacement forbidden"):
+                connection.execute(insert_certificate, contradictory)
+            with pytest.raises(sa.exc.IntegrityError, match="replacement forbidden"):
+                connection.execute(insert_certificate.prefix_with("OR REPLACE"), contradictory)
+            assert connection.execute(
+                sa.select(
+                    PortfolioMarginCashCertificate.public_id,
+                    PortfolioMarginCashCertificate.evaluation_status,
+                )
+            ).all() == [(_CERTIFICATE, "matched")]
+    finally:
+        engine.dispose()
+
+
 def test_0092_cut_receipt_must_share_its_wallet_and_venue_scope() -> None:
     """Enforce receipt ownership through the actual SQLite foreign key.
 
@@ -192,7 +284,7 @@ def test_0092_cut_receipt_must_share_its_wallet_and_venue_scope() -> None:
         with engine.begin() as connection:
             connection.exec_driver_sql("PRAGMA foreign_keys = ON")
             assert connection.scalar(sa.text("PRAGMA foreign_keys")) == 1
-            _insert_receipt(connection)
+            _insert_preceding_sources(connection)
             with Operations.context(MigrationContext.configure(connection)):
                 _MIGRATION.upgrade()
             scope_index = next(
@@ -200,16 +292,10 @@ def test_0092_cut_receipt_must_share_its_wallet_and_venue_scope() -> None:
                 for index in sa.inspect(connection).get_indexes(
                     PortfolioMarginCashCut.__tablename__
                 )
-                if index["name"] == "uq_margin_cash_opening_scope"
+                if index["name"] == "uq_margin_cash_opening_generation"
             )
             assert scope_index["unique"]
-            assert scope_index["column_names"] == [
-                "wallet_public_id",
-                "method_config_public_id",
-                "account_scope",
-                "credential_public_id",
-                "credential_timestamp",
-            ]
+            assert scope_index["column_names"] == ["opening_generation_public_id"]
             insert_cut = sa.insert(PortfolioMarginCashCut)
             connection.execute(insert_cut, _cut_values(_CLOSING, is_opening=False, attempt=2))
             with pytest.raises(sa.exc.IntegrityError, match="FOREIGN KEY constraint failed"):
@@ -218,6 +304,48 @@ def test_0092_cut_receipt_must_share_its_wallet_and_venue_scope() -> None:
                     {
                         **_cut_values(_OTHER, is_opening=False, attempt=3),
                         "wallet_public_id": _FOREIGN_WALLET,
+                    },
+                )
+            assert connection.scalars(sa.select(PortfolioMarginCashCut.public_id)).all() == [
+                _CLOSING
+            ]
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("revision", "config"),
+    [
+        (99, _CONFIG),
+        (_FOREIGN_CONFIG_REVISION, _CONFIG),
+        (_FOREIGN_CONFIG_REVISION, _FOREIGN_CONFIG),
+    ],
+)
+def test_0092_cut_requires_exact_method_config_revision_and_scope(
+    revision: int, config: str
+) -> None:
+    """Enforce the physical method config key independently of receipt identity.
+
+    Given: Two revisions for different wallets and a valid receipt for the first wallet.
+    When: Cuts reference the correct revision, an absent revision, or the foreign revision.
+    Then: SQLite keeps only the cut with the expected config identity and wallet scope.
+    """
+    engine = sa.create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql("PRAGMA foreign_keys = ON")
+            _insert_preceding_sources(connection)
+            with Operations.context(MigrationContext.configure(connection)):
+                _MIGRATION.upgrade()
+            insert_cut = sa.insert(PortfolioMarginCashCut)
+            connection.execute(insert_cut, _cut_values(_CLOSING, is_opening=False, attempt=2))
+            with pytest.raises(sa.exc.IntegrityError, match="FOREIGN KEY constraint failed"):
+                connection.execute(
+                    insert_cut,
+                    {
+                        **_cut_values(_OTHER, is_opening=False, attempt=3),
+                        "method_config_revision_id": revision,
+                        "method_config_public_id": config,
                     },
                 )
             assert connection.scalars(sa.select(PortfolioMarginCashCut.public_id)).all() == [
@@ -237,7 +365,7 @@ def test_0092_empty_downgrade_keeps_receipts() -> None:
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:
-            _insert_receipt(connection)
+            _insert_preceding_sources(connection)
             with Operations.context(MigrationContext.configure(connection)):
                 _MIGRATION.upgrade()
                 indexes = {
@@ -253,6 +381,20 @@ def test_0092_empty_downgrade_keeps_receipts() -> None:
                     "exchange",
                     "mode",
                 ]
+                config_indexes = {
+                    index["name"]: index
+                    for index in sa.inspect(connection).get_indexes(
+                        PortfolioReconciliationMethodConfig.__tablename__
+                    )
+                }
+                assert config_indexes[_CONFIG_SCOPE_INDEX]["unique"]
+                assert config_indexes[_CONFIG_SCOPE_INDEX]["column_names"] == [
+                    "id",
+                    "public_id",
+                    "wallet_public_id",
+                    "exchange",
+                    "mode",
+                ]
                 _MIGRATION.downgrade()
             inspector = sa.inspect(connection)
             assert not inspector.has_table(PortfolioMarginCashCut.__tablename__)
@@ -261,9 +403,20 @@ def test_0092_empty_downgrade_keeps_receipts() -> None:
                 index["name"]
                 for index in inspector.get_indexes(VenueLedgerWindowObservation.__tablename__)
             } == {"ix_venue_ledger_windows_account"}
+            assert _CONFIG_SCOPE_INDEX not in {
+                index["name"]
+                for index in inspector.get_indexes(
+                    PortfolioReconciliationMethodConfig.__tablename__
+                )
+            }
             assert connection.scalar(sa.select(VenueLedgerWindowObservation.observation_id)) == (
                 _RECEIPT
             )
+            assert connection.scalars(
+                sa.select(PortfolioReconciliationMethodConfig.public_id).order_by(
+                    PortfolioReconciliationMethodConfig.id
+                )
+            ).all() == [_CONFIG, _FOREIGN_CONFIG]
     finally:
         engine.dispose()
 
@@ -296,7 +449,7 @@ def test_0092_sqlite_upgrade_rolls_back_ddl_and_retries(tmp_path: Path) -> None:
 
     try:
         with engine.begin() as connection:
-            _insert_receipt(connection)
+            _insert_preceding_sources(connection)
         sa.event.listen(sa.Engine, "before_execute", interrupt_certificate_creation)
         try:
             with pytest.raises(RuntimeError, match="interrupted certificate creation"):
@@ -310,6 +463,12 @@ def test_0092_sqlite_upgrade_rolls_back_ddl_and_retries(tmp_path: Path) -> None:
             assert _RECEIPT_SCOPE_INDEX not in {
                 index["name"]
                 for index in inspector.get_indexes(VenueLedgerWindowObservation.__tablename__)
+            }
+            assert _CONFIG_SCOPE_INDEX not in {
+                index["name"]
+                for index in inspector.get_indexes(
+                    PortfolioReconciliationMethodConfig.__tablename__
+                )
             }
             assert MigrationContext.configure(connection).get_current_revision() == "0091"
 

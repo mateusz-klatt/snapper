@@ -54,6 +54,8 @@ class MarginCashCutLineage:
     public_id: str
     wallet_public_id: str
     account_scope: str
+    opening_generation_public_id: str
+    method_config_revision_id: int
     credential: MarginCashCredentialRevision
     venue_account_state_public_id: str
     venue_account_observation_id: int
@@ -86,6 +88,8 @@ def _cut_lineage(row: MarginCashCutRow, receipt: MarginCashTerminalReceipt) -> M
         public_id=row["public_id"],
         wallet_public_id=row["wallet_public_id"],
         account_scope=row["account_scope"],
+        opening_generation_public_id=row["opening_generation_public_id"],
+        method_config_revision_id=row["method_config_revision_id"],
         credential=MarginCashCredentialRevision(
             row["credential_public_id"],
             row["wallet_public_id"],
@@ -168,12 +172,15 @@ def _validate_cut(cut: MarginCashCutLineage, wallet_public_id: str) -> None:
             cut.public_id,
             cut.wallet_public_id,
             cut.account_scope,
+            cut.opening_generation_public_id,
             cut.credential.public_id,
             cut.venue_account_state_public_id,
             cut.terminal_receipt_id,
         )
     ):
         raise RuntimeError("margin cash cut is missing source identity")
+    if type(cut.method_config_revision_id) is not int or cut.method_config_revision_id <= 0:
+        raise RuntimeError("margin cash cut has an invalid method revision")
     credential = cut.credential
     if (cut.wallet_public_id, credential.wallet_public_id, credential.exchange) != (
         wallet_public_id,
@@ -190,19 +197,24 @@ def _validate_cut(cut: MarginCashCutLineage, wallet_public_id: str) -> None:
         raise RuntimeError("margin cash cut has an invalid cutoff or credential clock")
     if type(cut.venue_account_observation_id) is not int or cut.venue_account_observation_id <= 0:
         raise RuntimeError("margin cash cut has an invalid account attempt")
+    _validate_cut_execution_prefix(cut)
+    _validate_terminal_receipt(cut)
+
+
+def _validate_cut_execution_prefix(cut: MarginCashCutLineage) -> None:
+    """Verify the watermark and prefix tip against the cut's wallet scope."""
     if type(cut.source_watermark) is not int or cut.source_watermark < 0:
         raise RuntimeError("margin cash cut has an invalid execution watermark")
     if not _CHAIN_TIP.fullmatch(cut.source_chain_tip):
         raise RuntimeError("margin cash cut has an invalid execution chain tip")
     try:
-        genesis = execution_chain_genesis(wallet_public_id, "kraken", "live")
+        genesis = execution_chain_genesis(cut.wallet_public_id, "kraken", "live")
     except ExecutionChainError as exc:
         raise RuntimeError("margin cash cut cannot identify the local chain") from exc
     if cut.source_watermark == 0 and cut.source_chain_tip != genesis:
         raise RuntimeError("margin cash cut has the wrong empty-chain tip")
     if cut.source_watermark > 0 and cut.source_chain_tip == genesis:
         raise RuntimeError("margin cash cut uses the empty-chain tip after executions")
-    _validate_terminal_receipt(cut)
 
 
 def _validate_terminal_receipt(cut: MarginCashCutLineage) -> None:
@@ -228,6 +240,11 @@ def _validate_terminal_receipt(cut: MarginCashCutLineage) -> None:
 def _validate_cut_order(certificate: MarginCashCertificateLineage) -> None:
     """Require two distinct, ordered cuts from the same credential and account."""
     opening, closing = certificate.opening, certificate.closing
+    if (opening.opening_generation_public_id, opening.method_config_revision_id) != (
+        closing.opening_generation_public_id,
+        closing.method_config_revision_id,
+    ):
+        raise RuntimeError("margin cash cuts disagree on opening generation or method revision")
     if (opening.account_scope, opening.credential) != (closing.account_scope, closing.credential):
         raise RuntimeError("margin cash cuts disagree on account scope or credential revision")
     if (
@@ -289,6 +306,7 @@ def validate_margin_cash_lineage(
     certificate: MarginCashCertificateLineage | None,
     *,
     active_config_public_id: str | None,
+    active_config_revision_id: int | None,
 ) -> None:
     """Verify that one margin verdict names its exact certified authority.
 
@@ -300,7 +318,8 @@ def validate_margin_cash_lineage(
     Args:
         evaluation: Verdict whose provenance will be persisted or read.
         certificate: Resolved certificate referenced by the verdict, if any.
-        active_config_public_id: Exact current reconciliation configuration ID.
+        active_config_public_id: Stable ID of the current reconciliation configuration.
+        active_config_revision_id: Physical ID of its exact current revision.
 
     Raises:
         RuntimeError: Proof is missing, foreign, inconsistent or out of time.
@@ -325,6 +344,8 @@ def validate_margin_cash_lineage(
         or certificate.public_id != certificate_public_id
         or not active_config_public_id
         or certificate.method_config_public_id != active_config_public_id
+        or type(active_config_revision_id) is not int
+        or certificate.opening.method_config_revision_id != active_config_revision_id
     ):
         raise RuntimeError("full margin verdict requires its exact certificate and configuration")
     if evaluation["evaluation_status"] != certificate.evaluation_status:

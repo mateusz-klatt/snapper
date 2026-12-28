@@ -30,6 +30,8 @@ _OPENING = MarginCashCutLineage(
     public_id="opening",
     wallet_public_id=_WALLET,
     account_scope="spot-account",
+    opening_generation_public_id="opening-generation",
+    method_config_revision_id=7,
     credential=MarginCashCredentialRevision(
         "public-key-revision", _WALLET, "kraken", "api_key_secret", datetime.fromtimestamp(90, UTC)
     ),
@@ -117,12 +119,14 @@ def _validate(
     proof: MarginCashCertificateLineage | None = _PROOF,
     *,
     active_config_public_id: str | None = "margin-config",
+    active_config_revision_id: int | None = 7,
 ) -> None:
     """Validate the normal synthetic link with the specified changes."""
     validate_margin_cash_lineage(
         evaluation,
         proof,
         active_config_public_id=active_config_public_id,
+        active_config_revision_id=active_config_revision_id,
     )
 
 
@@ -134,6 +138,8 @@ def _stored_cut(cut: MarginCashCutLineage, *, is_opening: bool) -> MarginCashCut
         "exchange": cut.credential.exchange,
         "mode": "live",
         "method_config_public_id": _PROOF.method_config_public_id,
+        "method_config_revision_id": cut.method_config_revision_id,
+        "opening_generation_public_id": cut.opening_generation_public_id,
         "account_scope": cut.account_scope,
         "credential_public_id": cut.credential.public_id,
         "credential_timestamp": cut.credential.timestamp,
@@ -340,10 +346,27 @@ def test_full_margin_verdict_requires_exact_certificate_and_config(
         )
 
 
+@pytest.mark.parametrize("revision_id", [None, True, 8])
+def test_exact_active_revision_is_required_even_with_the_same_public_config_id(
+    revision_id: int | None,
+) -> None:
+    """Require the physical revision behind a stable configuration ID.
+
+    Given: A verdict and certificate that identify the correct public configuration.
+    When: The supplied configuration revision is absent, invalid or different.
+    Then: The validation refuses the certificate for the active configuration.
+    """
+    with pytest.raises(RuntimeError, match="exact certificate and configuration"):
+        _validate(active_config_revision_id=revision_id)
+
+
 @pytest.mark.parametrize(
     ("cut", "reason"),
     [
         (replace(_CLOSING, terminal_receipt_id=" "), "missing source identity"),
+        (replace(_CLOSING, opening_generation_public_id=" "), "missing source identity"),
+        (replace(_CLOSING, method_config_revision_id=0), "invalid method revision"),
+        (replace(_CLOSING, method_config_revision_id=True), "invalid method revision"),
         (replace(_CLOSING, wallet_public_id="other"), "foreign credential or wallet"),
         (replace(_CLOSING, cutoff=Decimal("NaN")), "invalid cutoff or credential clock"),
         (replace(_CLOSING, cutoff=Decimal("-1")), "invalid cutoff or credential clock"),
@@ -395,6 +418,16 @@ def test_empty_local_prefix_must_name_a_scope_that_can_be_folded() -> None:
 @pytest.mark.parametrize(
     ("proof", "reason"),
     [
+        (
+            replace(
+                _PROOF, closing=replace(_CLOSING, opening_generation_public_id="other-generation")
+            ),
+            "disagree on opening generation or method revision",
+        ),
+        (
+            replace(_PROOF, closing=replace(_CLOSING, method_config_revision_id=8)),
+            "disagree on opening generation or method revision",
+        ),
         (
             replace(_PROOF, closing=replace(_CLOSING, account_scope="other-account")),
             "disagree on account scope or credential revision",

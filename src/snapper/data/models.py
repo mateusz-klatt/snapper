@@ -2430,7 +2430,7 @@ class PortfolioSpotReconciliationAnchor(TemporalMixin, Base):
 
 
 class PortfolioMarginCashCut(Base):
-    """One recorded opening or closing cash cut with exact source links."""
+    """One recorded cash cut tied to its opening generation and source revisions."""
 
     __tablename__ = "portfolio_margin_cash_cuts"
     __table_args__ = (
@@ -2444,13 +2444,27 @@ class PortfolioMarginCashCut(Base):
             ],
             name="fk_margin_cash_cut_terminal_receipt",
         ),
+        ForeignKeyConstraint(
+            [
+                "method_config_revision_id",
+                "method_config_public_id",
+                "wallet_public_id",
+                "exchange",
+                "mode",
+            ],
+            [
+                "portfolio_reconciliation_method_configs.id",
+                "portfolio_reconciliation_method_configs.public_id",
+                "portfolio_reconciliation_method_configs.wallet_public_id",
+                "portfolio_reconciliation_method_configs.exchange",
+                "portfolio_reconciliation_method_configs.mode",
+            ],
+            name="fk_margin_cash_cut_config_revision",
+            deferrable=False,
+        ),
         Index(
-            "uq_margin_cash_opening_scope",
-            "wallet_public_id",
-            "method_config_public_id",
-            "account_scope",
-            "credential_public_id",
-            "credential_timestamp",
+            "uq_margin_cash_opening_generation",
+            "opening_generation_public_id",
             unique=True,
             postgresql_where=text("is_opening = true"),
             sqlite_where=text("is_opening = true"),
@@ -2464,6 +2478,8 @@ class PortfolioMarginCashCut(Base):
     exchange: Mapped[str] = mapped_column(String(32), nullable=False)
     mode: Mapped[str] = mapped_column(String(8), nullable=False)
     method_config_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    method_config_revision_id: Mapped[int] = mapped_column(Integer(), nullable=False)
+    opening_generation_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     account_scope: Mapped[str] = mapped_column(String(160), nullable=False)
     credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
     credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
@@ -2517,6 +2533,15 @@ class PortfolioReconciliationMethodConfig(TemporalMixin, Base):
 
     __tablename__ = "portfolio_reconciliation_method_configs"
     __table_args__ = (
+        Index(
+            "uq_portfolio_recon_config_margin_scope",
+            "id",
+            "public_id",
+            "wallet_public_id",
+            "exchange",
+            "mode",
+            unique=True,
+        ),
         Index(
             "uq_portfolio_reconciliation_method_configs_identity",
             "wallet_public_id",

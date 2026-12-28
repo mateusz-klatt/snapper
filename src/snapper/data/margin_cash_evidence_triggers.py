@@ -22,11 +22,12 @@ def _sqlite_guards(table_name: str) -> tuple[str, ...]:
     if table_name == "portfolio_margin_cash_cuts":
         conflict += (
             " OR (is_opening = true AND NEW.is_opening = true "
-            "AND wallet_public_id = NEW.wallet_public_id "
-            "AND method_config_public_id = NEW.method_config_public_id "
-            "AND account_scope = NEW.account_scope "
-            "AND credential_public_id = NEW.credential_public_id "
-            "AND credential_timestamp = NEW.credential_timestamp)"
+            "AND opening_generation_public_id = NEW.opening_generation_public_id)"
+        )
+    else:
+        conflict += (
+            " OR (opening_cut_public_id = NEW.opening_cut_public_id "
+            "AND closing_cut_public_id = NEW.closing_cut_public_id)"
         )
     return (
         *row_guards,

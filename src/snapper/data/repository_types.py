@@ -2110,6 +2110,8 @@ class MarginCashCutRow(TypedDict):
     exchange: str
     mode: str
     method_config_public_id: str
+    method_config_revision_id: int
+    opening_generation_public_id: str
     account_scope: str
     credential_public_id: str
     credential_timestamp: datetime
