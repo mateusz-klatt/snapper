@@ -23,6 +23,7 @@ from snapper.application.trade.live_loss_account import LEDGER_READ_DEADLINE
 from snapper.application.trade.live_loss_account import READ_DEADLINE
 from snapper.application.trade.live_loss_account import AccountReading
 from snapper.application.trade.live_loss_account import LedgerPass
+from snapper.application.trade.live_loss_account import LedgerReference
 from snapper.application.trade.live_loss_account import LedgerWalker
 from snapper.application.trade.live_loss_account import PatientReader
 from snapper.application.trade.live_loss_account import read_marks
@@ -36,6 +37,7 @@ from snapper.core.live_loss_risk import BLOCK_AFTER
 from snapper.core.live_loss_risk import LEDGER_MAX_AGE
 from snapper.core.live_loss_risk import LEDGER_OVERLAP
 from snapper.core.live_loss_risk import AssetMark
+from snapper.core.live_loss_risk import has_unexplained_inflow
 from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -47,8 +49,8 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerEntry
-from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from tests.application.trade.test_live_halt import _state
@@ -290,6 +292,30 @@ async def test_ledger_lag_duplicate_unknown_and_unpriced(halt_repo: SQLAlchemyRe
     assert (await _last(halt_repo)).invalid_reason == "funding_unvalued"
 
 
+async def test_derivatives_results_do_not_create_funding_or_mask_spot_loss(
+    halt_repo: SQLAlchemyRepository,
+) -> None:
+    """Keep derivatives results out of the Spot funding calculation.
+
+    Given: A Futures trading fee with two conversion legs, a periodic payment and a Spot deposit.
+    When: The complete ledger walk accompanies a decline in Spot equity.
+    Then: Only the deposit is pending, and the Spot loss includes the decline before the deposit.
+    """
+    await seed_loss_anchor(halt_repo, HALT_WALLET, age=90)
+    trade = replace(_entry("futures-trade", "derivativesfuturestrade", "0", "0", "USD"), fee="0.04")
+    conversion_in = _entry("converted-usd", "derivativesflexconversion", "0.04", "0.04", "USD")
+    conversion_out = _entry("converted-eur", "derivativesflexconversion", "-0.037", "15", "EUR")
+    closing_trade = replace(
+        _entry("futures-close", "derivativesfuturestrade", "-1.10", "4", "USD"), fee="0.06"
+    )
+    payment = _entry("futures-payment", "derivativesfundingratechange", "1", "5", "USD")
+    deposit = _entry("spot-deposit", balance="80")
+    ledger = _seen("80", deposit, trade, conversion_in, conversion_out, closing_trade, payment)
+    assert await _record(halt_repo, ledger) == "valid"
+    assert (await _last(halt_repo)).loss_eur == "40"
+    assert await _pending_ids(halt_repo) == [deposit.venue_ledger_id]
+
+
 @pytest.mark.parametrize("kind", ["deposit", "reward", "transfer"])
 async def test_unpriced_funding_cannot_hide_a_crash(
     halt_repo: SQLAlchemyRepository, kind: str
@@ -368,10 +394,10 @@ async def test_balance_bracket_retries_and_yields(
         ]
     )
     trade = AsyncMock(return_value=KrakenTradeBalance("90", "0", "1", "-2", "0", "0", None))
-    page = AsyncMock(return_value=KrakenLedgerPage((_entry("old", asset="ZEUR"),), 1))
+    page = AsyncMock(return_value=KrakenLedgerCursorPage((_entry("old", asset="ZEUR"),), None))
     monkeypatch.setattr(client, "read_account_balances", balances)
     monkeypatch.setattr(client, "read_eur_trade_balance", trade)
-    monkeypatch.setattr(client, "read_venue_ledger_page", page)
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", page)
     worker = LiveLossSampler(halt_repo, client, await _add_wallet(halt_repo, "test"), lambda: False)
     assert await worker.sample() == "valid" and worker.valid_samples == 1
     sample = await _last(halt_repo)
@@ -409,11 +435,11 @@ async def test_marks_and_held_funds(
     case.venue.balances = {"ZEUR": "90", "XXBT": "0.1"}
     trade = AsyncMock(return_value=KrakenTradeBalance("102", "0", "0", "0", "0", "0", None))
     monkeypatch.setattr(case.client, "read_eur_trade_balance", trade)
-    bought = KrakenLedgerPage(
-        (_entry("asset", "trade", "0.1", "0.1", "BTC"), _entry("cash", "trade", "-10", "90")), 2
+    bought = KrakenLedgerCursorPage(
+        (_entry("asset", "trade", "0.1", "0.1", "BTC"), _entry("cash", "trade", "-10", "90")), None
     )
     page = AsyncMock(side_effect=[bought, TimeoutError])
-    monkeypatch.setattr(case.client, "read_venue_ledger_page", page)
+    monkeypatch.setattr(case.client, "read_venue_ledger_cursor_page", page)
     worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
     assert await worker.sample() == "valid"
     page.assert_awaited_once()
@@ -472,31 +498,91 @@ async def test_mark_catalog(
     }
 
 
-@pytest.mark.parametrize("count", [51, 999])
-async def test_walk_resumes_and_checks_count(monkeypatch: pytest.MonkeyPatch, count: int) -> None:
-    """Only a short fourth page with every reported entry completes the window.
+async def test_walk_resumes_until_the_terminal_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Complete the frozen window only when the cursor is exhausted.
 
-    Given three full pages that repeat entries,
-    When the short last page reports the distinct total or more entries than were read,
-    Then the window completes only in the first case, and otherwise starts over.
+    Given: A short first page, two more pages and a repeated row with identical content,
+    When: The read budget leaves the last cursor for the next pass,
+    Then: The next pass uses the same bounds and retains each entry once.
     """
     client = KrakenAccount().client(monkeypatch)
-    full = KrakenLedgerPage(tuple(_entry(str(i), asset="ZEUR") for i in range(50)), 0)
-    last = KrakenLedgerPage((_entry("last"),), count)
-    pages = AsyncMock(side_effect=[full, full, full, last, last])
-    monkeypatch.setattr(client, "read_venue_ledger_page", pages)
+    future = _entry("future", "derivativesfuturestrade", "0", "25", "ZUSD")
+    last = KrakenLedgerCursorPage((_entry("last"),), None)
+    pages = AsyncMock(
+        side_effect=[
+            KrakenLedgerCursorPage((future,), "first"),
+            KrakenLedgerCursorPage((future, _entry("middle", asset="ZEUR")), "second"),
+            KrakenLedgerCursorPage((_entry("tail"),), "third"),
+            last,
+            last,
+        ]
+    )
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", pages)
     walker = LedgerWalker(client)
     reader = PatientReader(lambda: False, asyncio.get_running_loop().time() + 5)
     through = datetime.now(UTC)
     first = await walker.advance(reader, through)
-    assert not first.complete and len(first.entries) == 50
-    second = await walker.advance(reader, through)
-    assert second.complete == (count == 51)
-    assert len(second.entries) == 51 and second.started_at == first.started_at
+    assert not first.complete and len(first.entries) == 3
+    second = await walker.advance(reader, through + timedelta(minutes=1))
+    assert second.complete and second.started_at == first.started_at
+    assert [(entry.venue_ledger_id, entry.asset) for entry in second.entries] == [
+        ("future", "USD"),
+        ("middle", "EUR"),
+        ("tail", "EUR"),
+        ("last", "EUR"),
+    ]
+    assert {balance.asset for balance in second.balances()} == {"EUR"}
     third = await walker.advance(reader, through)
-    assert not third.complete and len(third.entries) == 1
-    assert [call.args[2] for call in pages.await_args_list] == [0, 50, 100, 150, 0]
+    assert third.complete and third.entries == last.entries
+    assert [call.args[2] for call in pages.await_args_list] == [
+        None,
+        "first",
+        "second",
+        "third",
+        None,
+    ]
+    assert len({call.args[:2] for call in pages.await_args_list[:4]}) == 1
     assert pages.await_args_list[-1].args[0] == int((through - LEDGER_OVERLAP).timestamp())
+
+
+@pytest.mark.parametrize("fault", ["cycle", "conflict", "malformed", "outside", "rejected"])
+async def test_walk_restarts_after_invalid_cursor_evidence(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """Keep observations from valid pages without accepting corrupt pagination evidence.
+
+    Given: A read with one accepted page before invalid data or a rejected cursor,
+    When: The next cursor page fails validation,
+    Then: It preserves valid funding evidence and the next pass starts over.
+    """
+    client = KrakenAccount().client(monkeypatch)
+    through = datetime.now(UTC)
+    start = int((through - LEDGER_OVERLAP).timestamp())
+    deposit = _entry("deposit")
+    another_deposit = _entry("another-deposit")
+    first = KrakenLedgerCursorPage((deposit,), "first")
+    faulty = {
+        "cycle": KrakenLedgerCursorPage((another_deposit,), "first"),
+        "conflict": KrakenLedgerCursorPage((replace(deposit, balance="999"),), None),
+        "malformed": ValueError("malformed Kraken ledger cursor"),
+        "rejected": RuntimeError("Kraken rejected the continuation"),
+        "outside": KrakenLedgerCursorPage(
+            (replace(deposit, ledger_time=str(start), ledger_second=start),), None
+        ),
+    }
+    last = KrakenLedgerCursorPage((_entry("last"),), None)
+    pages = AsyncMock(side_effect=[first, faulty[fault], last])
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", pages)
+    walker = LedgerWalker(client)
+    reader = PatientReader(lambda: False, asyncio.get_running_loop().time() + 5)
+    incomplete = await walker.advance(reader, through)
+    stored = (deposit, another_deposit) if fault == "cycle" else (deposit,)
+    assert not incomplete.complete and incomplete.entries == stored
+    assert tuple(incomplete.funding().values()) == stored
+    assert not walker.active
+    complete = await walker.advance(reader, through)
+    assert complete.complete and complete.entries == last.entries
+    assert [call.args[2] for call in pages.await_args_list] == [None, "first", None]
 
 
 async def test_sampling_schedule(
@@ -596,10 +682,10 @@ async def test_currency_deposit_keeps_highest_value(
         "read_eur_trade_balance",
         AsyncMock(return_value=KrakenTradeBalance("80", "0", "0", "0", "0", "0", None)),
     )
-    sold = KrakenLedgerPage(
-        (_entry("sold", "trade", "-1", "0", "BTC"), _entry("sale", "trade", "30", "80")), 2
+    sold = KrakenLedgerCursorPage(
+        (_entry("sold", "trade", "-1", "0", "BTC"), _entry("sale", "trade", "30", "80")), None
     )
-    monkeypatch.setattr(client, "read_venue_ledger_page", AsyncMock(return_value=sold))
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", AsyncMock(return_value=sold))
     prices = AsyncMock(return_value={"BTC": AssetMark(D(30))})
     monkeypatch.setattr(sampler, "read_marks", prices)
     fence = MagicMock(side_effect=AssertionError("sampler entered wallet fence"))
@@ -618,17 +704,22 @@ async def test_currency_deposit_keeps_highest_value(
 async def test_partial_walk_cannot_cross_accounts(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Page zero is read for the replacement account.
+    """Start at the first page for the replacement account.
 
     Given a paused walk,
     When the account changes,
-    Then page zero is read for the replacement account.
+    Then issue an initial request for the replacement account.
     """
     venue = KrakenAccount(balances={"ZEUR": "100"})
     client = venue.client(monkeypatch)
-    full = KrakenLedgerPage(tuple(_entry(str(i), "trade") for i in range(50)), 0)
-    pages = AsyncMock(side_effect=[full, full, full, KrakenLedgerPage((), 0)])
-    monkeypatch.setattr(client, "read_venue_ledger_page", pages)
+    entries = tuple(_entry(str(i), "trade") for i in range(3))
+    pages = AsyncMock(
+        side_effect=[
+            KrakenLedgerCursorPage((entry,), f"page-{index}") for index, entry in enumerate(entries)
+        ]
+        + [KrakenLedgerCursorPage((), None)]
+    )
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", pages)
     monkeypatch.setattr(
         client,
         "read_eur_trade_balance",
@@ -638,7 +729,7 @@ async def test_partial_walk_cannot_cross_accounts(
     assert await worker.sample() == "invalid"
     monkeypatch.setattr(client, "read_wallet_account_id", AsyncMock(return_value=ACCOUNT_B))
     assert await worker.sample() == "valid"
-    assert [call.args[2] for call in pages.await_args_list] == [0, 50, 100, 0]
+    assert [call.args[2] for call in pages.await_args_list] == [None, "page-0", "page-1", None]
     assert (await _last(halt_repo)).account_id == ACCOUNT_B
 
 
@@ -676,7 +767,7 @@ async def test_failed_page_still_blocks_detected_funding(
 ) -> None:
     """Persist funding found before a failed page.
 
-    Given an old ledger position and a deposit in the first full page,
+    Given an old ledger position and a deposit in the first page,
     When the second page fails,
     Then funding immediately blocks admission and the ledger position stays put.
     """
@@ -684,9 +775,9 @@ async def test_failed_page_still_blocks_detected_funding(
     wallet = credential.wallet_public_id
     anchor = await seed_loss_anchor(halt_repo, wallet, age=90)
     client = KrakenAccount(balances={"ZEUR": "100"}).client(monkeypatch)
-    full = KrakenLedgerPage((_entry("incoming"), *(_entry(str(i), "trade") for i in range(49))), 0)
-    pages = AsyncMock(side_effect=[full, TimeoutError, KrakenLedgerPage((), 0)])
-    monkeypatch.setattr(client, "read_venue_ledger_page", pages)
+    first = KrakenLedgerCursorPage((_entry("incoming"),), "continue")
+    pages = AsyncMock(side_effect=[first, TimeoutError, KrakenLedgerCursorPage((), None)])
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", pages)
     monkeypatch.setattr(
         client,
         "read_eur_trade_balance",
@@ -699,7 +790,7 @@ async def test_failed_page_still_blocks_detected_funding(
         assert [row.ledger_id for row in await store.pending(ACCOUNT_A)] == ["incoming"]
         assert await store.ledger_through(ACCOUNT_A) == anchor.ledger_through
     await worker.sample()
-    assert [call.args[2] for call in pages.await_args_list] == [0, 50, 50]
+    assert [call.args[2] for call in pages.await_args_list] == [None, "continue", "continue"]
 
 
 async def test_stalled_ledger_retains_funding_within_read_budget(
@@ -707,24 +798,24 @@ async def test_stalled_ledger_retains_funding_within_read_budget(
 ) -> None:
     """Stop paging at the private read deadline without losing a deposit.
 
-    Given a full first page and a second one that never returns,
+    Given a first page and a second one that never returns,
     When the ledger exhausts its budget,
     Then the walk returns incomplete evidence with the observed deposit.
     """
     client = KrakenAccount().client(monkeypatch)
-    full = KrakenLedgerPage(tuple(_entry(str(i)) for i in range(50)), 0)
+    first = KrakenLedgerCursorPage((_entry("incoming"),), "continue")
 
-    async def stalled_page(start: int, end: int, offset: int) -> KrakenLedgerPage:
+    async def stalled_page(start: int, end: int, cursor: str | None) -> KrakenLedgerCursorPage:
         """Hang after the first page until the caller cancels the private read."""
-        if offset:
+        if cursor is not None:
             await asyncio.Event().wait()
-        return full
+        return first
 
-    monkeypatch.setattr(client, "read_venue_ledger_page", stalled_page)
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", stalled_page)
     reader = PatientReader(lambda: False, asyncio.get_running_loop().time() + 0.1)
     async with asyncio.timeout(2):
         result = await LedgerWalker(client).advance(reader, datetime.now(UTC))
-    assert not result.complete and result.entries == full.entries
+    assert not result.complete and result.entries == first.entries
 
 
 @pytest.mark.parametrize(
@@ -839,12 +930,12 @@ async def test_recover_after_ledger_overlap(
     at = old + timedelta(minutes=1)
     deposit = replace(_entry("old"), ledger_time=str(at.timestamp()))
 
-    async def page(start: int, end: int, offset: int) -> KrakenLedgerPage:
+    async def page(start: int, end: int, cursor: str | None) -> KrakenLedgerCursorPage:
         """Return the deposit only inside the requested window."""
-        return KrakenLedgerPage((deposit,) if start <= at.timestamp() <= end else (), 1)
+        return KrakenLedgerCursorPage((deposit,) if start < at.timestamp() <= end else (), None)
 
     case.venue.balances = {"ZEUR": "120"}
-    monkeypatch.setattr(case.client, "read_venue_ledger_page", page)
+    monkeypatch.setattr(case.client, "read_venue_ledger_cursor_page", page)
     monkeypatch.setattr(
         case.client,
         "read_eur_trade_balance",
@@ -1194,8 +1285,8 @@ async def test_deposit_sold_before_first_sample(
         _entry("sold", "trade", "-1", "0", "BTC"),
         _entry("sale", "trade", "2000", "2045"),
     )
-    page = KrakenLedgerPage(entries, len(entries))
-    monkeypatch.setattr(case.client, "read_venue_ledger_page", AsyncMock(return_value=page))
+    page = KrakenLedgerCursorPage(entries, None)
+    monkeypatch.setattr(case.client, "read_venue_ledger_cursor_page", AsyncMock(return_value=page))
     trade = KrakenTradeBalance("2045", "0", "0", "0", "0", "0", None)
     monkeypatch.setattr(case.client, "read_eur_trade_balance", AsyncMock(return_value=trade))
     now = datetime.now(UTC)
@@ -1263,8 +1354,8 @@ async def test_failed_funding_lookup_retains_breach(
     client = KrakenAccount(balances={"ZEUR": "40"}).client(monkeypatch)
     trade = KrakenTradeBalance("40", "0", "0", "0", "0", "0", None)
     monkeypatch.setattr(client, "read_eur_trade_balance", AsyncMock(return_value=trade))
-    page = KrakenLedgerPage((_entry("credit", amount="1", asset="NEW"),), 1)
-    monkeypatch.setattr(client, "read_venue_ledger_page", AsyncMock(return_value=page))
+    page = KrakenLedgerCursorPage((_entry("credit", amount="1", asset="NEW"),), None)
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", AsyncMock(return_value=page))
     prices = AsyncMock(side_effect=[{}, TimeoutError])
     monkeypatch.setattr(sampler, "read_marks", prices)
     worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
@@ -1362,9 +1453,9 @@ async def test_stale_inflow_forces_ledger(
     case.venue.balances = {"ZEUR": "100", "XXBT": "1"}
     trade = KrakenTradeBalance("160", "0", "0", "0", "0", "0", None)
     monkeypatch.setattr(case.client, "read_eur_trade_balance", AsyncMock(return_value=trade))
-    page = KrakenLedgerPage((_entry("credit", "deposit", "1", "1", "XXBT"),), 1)
+    page = KrakenLedgerCursorPage((_entry("credit", "deposit", "1", "1", "XXBT"),), None)
     ledger = AsyncMock(return_value=page)
-    monkeypatch.setattr(case.client, "read_venue_ledger_page", ledger)
+    monkeypatch.setattr(case.client, "read_venue_ledger_cursor_page", ledger)
     prices = AsyncMock(return_value={"BTC": AssetMark(D(1), stale=True)})
     monkeypatch.setattr(sampler, "read_marks", prices)
     worker = LiveLossSampler(case.primary, case.client, case.credential, lambda: False)
@@ -1456,6 +1547,58 @@ async def _pending_ids(repo: SQLAlchemyRepository) -> list[str]:
 
 
 _EUR_F = {"EUR.F": AssetMark(D(1))}
+
+
+@pytest.mark.parametrize("kind", ["derivativesfuturestrade", "derivativesfundingratechange"])
+def test_derivatives_balance_cannot_obscure_a_spot_earn_pair(kind: str) -> None:
+    """Use Spot ledger balances to reconcile an Earn deallocation.
+
+    Given: A matching Earn debit and credit and a derivatives posting tied with the debit,
+    When: The account's Spot balance matches the two Earn legs,
+    Then: The unrelated derivatives balance cannot invalidate the proven Earn pair.
+    """
+    start = datetime.now(UTC)
+    debit = _earn(
+        "back", ("EUR.F", "-60", "0"), ("B", "deallocation"), start + timedelta(seconds=0.5)
+    )
+    credit = _earn(
+        "home", ("EUR", "60", "100"), ("B", "deallocation"), start + timedelta(seconds=2)
+    )
+    derivatives = replace(
+        _entry("derivatives", kind, "0", "25", "USD"),
+        ledger_time=debit.ledger_time,
+        ledger_second=debit.ledger_second,
+    )
+    ledger = LedgerPass(start + timedelta(seconds=3), (debit, credit, derivatives), True)
+    reference = LedgerReference(
+        (start, start + timedelta(seconds=1)), {"EUR": D(40), "EUR.F": D(60)}
+    )
+    assert ledger.internal_credits(reference, {"EUR": D(100)}, _EUR_F) == {"home"}
+
+
+@pytest.mark.parametrize(
+    "kind,review", [("derivativesflexconversion", False), ("derivativesnew", True)]
+)
+def test_derivatives_balance_cannot_obscure_a_spot_sale(kind: str, review: bool) -> None:
+    """Use the cash leg of a Spot sale to corroborate a Spot inflow.
+
+    Given: A paired Spot trade and a later posting with a different derivatives EUR balance,
+    When: The ledger is used to prove the Spot cash inflow from the sale,
+    Then: The two Spot legs reconcile and an unknown derivatives posting remains under review.
+    """
+    sold = _entry("sold", "trade", "-1", "0", "BTC")
+    cash = _entry("cash", "trade", "100", "110")
+    later = datetime.now(UTC) + timedelta(seconds=1)
+    derivatives = replace(
+        _entry("derivatives", kind, "1", "200"),
+        ledger_time=str(later.timestamp()),
+        ledger_second=int(later.timestamp()),
+    )
+    ledger = LedgerPass(later, (sold, cash, derivatives), True)
+    assert not has_unexplained_inflow(
+        {"BTC": D(1), "EUR": D(10)}, {"EUR": D(110)}, {"BTC": AssetMark(D(100))}, ledger.balances()
+    )
+    assert ledger.funding() == ({"derivatives": derivatives} if review else {})
 
 
 @pytest.mark.parametrize("reconciled", [True, False])
@@ -1568,8 +1711,8 @@ async def test_earn_walk_continues_when_balances_are_flat(
         "read_eur_trade_balance",
         AsyncMock(return_value=KrakenTradeBalance("100", "0", "0", "0", "0", "0", None)),
     )
-    pages = AsyncMock(return_value=KrakenLedgerPage((), 0))
-    monkeypatch.setattr(client, "read_venue_ledger_page", pages)
+    pages = AsyncMock(return_value=KrakenLedgerCursorPage((), None))
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", pages)
     worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
     if pending:
         credit = loss_funding(HALT_WALLET, "60")
@@ -1578,17 +1721,18 @@ async def test_earn_walk_continues_when_balances_are_flat(
             session.add(credit)
             await session.commit()
     else:
-        full = KrakenLedgerPage(tuple(_entry(str(i), "trade") for i in range(50)), 50)
-        pages.return_value = full
+        pages.side_effect = [
+            KrakenLedgerCursorPage((_entry(str(index), "trade"),), f"page-{index}")
+            for index in range(3)
+        ]
         walker = LedgerWalker(client)
         reader = PatientReader(lambda: False, asyncio.get_running_loop().time() + 10)
         assert not (await walker.advance(reader, datetime.now(UTC))).complete
         worker._walker, worker._ledger_account = walker, ACCOUNT_A
-        pages.reset_mock(return_value=True)
-        pages.return_value = KrakenLedgerPage((), 50)
+        pages.reset_mock(side_effect=True)
     await worker.sample()
     pages.assert_awaited_once()
-    assert pages.await_args_list[0].args[2] == (0 if pending else 150)
+    assert pages.await_args_list[0].args[2] == (None if pending else "page-2")
 
 
 async def test_reference_read_window_survives_clock_rollback(
@@ -1976,20 +2120,18 @@ async def test_ledger_walk_receives_fresh_budget_after_slow_equity_read(
 
     page_calls = 0
 
-    async def paced_ledger_page(start: int, end: int, offset: int) -> KrakenLedgerPage:
+    async def paced_ledger_page(start: int, end: int, cursor: str | None) -> KrakenLedgerCursorPage:
         nonlocal page_calls
-        del start, end
+        del start, end, cursor
         await asyncio.sleep(0.08)
         page_calls += 1
         if page_calls < 3:
-            return KrakenLedgerPage(
-                tuple(_entry(f"p{page_calls}-{i}", "trade") for i in range(50)), 100
-            )
-        return KrakenLedgerPage((), 100)
+            return KrakenLedgerCursorPage((_entry(f"page-{page_calls}", "trade"),), str(page_calls))
+        return KrakenLedgerCursorPage((), None)
 
     monkeypatch.setattr(client, "read_account_balances", paced_balances)
     monkeypatch.setattr(client, "read_eur_trade_balance", paced_trade_balance)
-    monkeypatch.setattr(client, "read_venue_ledger_page", paced_ledger_page)
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", paced_ledger_page)
 
     worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: False)
     seen = await worker._observe()
@@ -2037,7 +2179,9 @@ async def test_split_reading_retake_succeeds_inside_equity_budget_while_yielding
     monkeypatch.setattr(client, "read_account_balances", split_then_stable_balances)
     monkeypatch.setattr(client, "read_eur_trade_balance", paced_trade_balance)
     monkeypatch.setattr(
-        client, "read_venue_ledger_page", AsyncMock(return_value=KrakenLedgerPage((), 0))
+        client,
+        "read_venue_ledger_cursor_page",
+        AsyncMock(return_value=KrakenLedgerCursorPage((), None)),
     )
 
     busy_calls = 0
@@ -2088,8 +2232,10 @@ async def test_permanent_busy_stall_exhausts_equity_and_ledger_budgets_cleanly(
 
     ledger_stalled = False
 
-    async def flip_busy_after_equity(start: int, end: int, offset: int) -> KrakenLedgerPage:
-        del start, end, offset
+    async def flip_busy_after_equity(
+        start: int, end: int, cursor: str | None
+    ) -> KrakenLedgerCursorPage:
+        del start, end, cursor
         raise AssertionError("Ledger read must not fire while busy is permanently True")
 
     orig_balances = client.read_account_balances
@@ -2104,7 +2250,7 @@ async def test_permanent_busy_stall_exhausts_equity_and_ledger_budgets_cleanly(
         return result
 
     monkeypatch.setattr(client, "read_account_balances", mark_ledger_busy)
-    monkeypatch.setattr(client, "read_venue_ledger_page", flip_busy_after_equity)
+    monkeypatch.setattr(client, "read_venue_ledger_cursor_page", flip_busy_after_equity)
     worker = LiveLossSampler(halt_repo, client, _REVISION, lambda: ledger_stalled)
     seen = await worker._observe()
     assert seen.fault is None
