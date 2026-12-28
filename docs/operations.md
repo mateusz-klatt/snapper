@@ -659,8 +659,9 @@ refuse:
 - **All other reads** keep a pause of three seconds, and six before a page of the
     ledger. They wait longer when the counter has no room for them.
 - **The regular account reading** first waits until there is room for itself and
-    for an order. Only then does it take the wallet lock, which it holds for about
-    a second.
+    for an order. Only then does it take the wallet lock. If orders have used the
+    room in the meantime, it gives the lock back and waits again. So it holds the
+    lock for about a second, unless Kraken refuses one of its reads.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
@@ -682,7 +683,8 @@ If Kraken refuses a read anyway, the executor takes the counter as full, and all
 reads wait until there is room again. It repeats a read that an order waits for
 once. The log line starts with `Kraken refused private`. If it comes back, remove
 the wallet from `kraken_spot_api_levels`, or look for another program that uses the
-same API key.
+same API key. If neither is the reason, Kraken counts more than its pages say, and
+the numbers in `kraken_call_counter.py` have to change.
 
 The estimate knows only the requests of its own executor. Three points stay free for
 others with the same key: the tokens for private WebSockets, `live-wallet-release`,
