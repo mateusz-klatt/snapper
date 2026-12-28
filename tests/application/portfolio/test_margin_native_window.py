@@ -1,0 +1,826 @@
+"""Verify native receipt proof, chain stitching, and quiet-band timing."""
+
+import json
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from datetime import timezone
+from decimal import Decimal
+from decimal import localcontext
+from typing import cast
+
+import pytest
+
+from snapper.application.portfolio.margin_native_window import CutTimingInput
+from snapper.application.portfolio.margin_native_window import NativeLedgerScope
+from snapper.application.portfolio.margin_native_window import NativeWindowChain
+from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.application.portfolio.margin_native_window import NativeWindowReceipt
+from snapper.application.portfolio.margin_native_window import certify_native_window
+from snapper.application.portfolio.margin_native_window import check_cut_timing
+from snapper.core.json_types import JsonObject
+from snapper.core.json_types import JsonValue
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+
+_WALLET = "aabbccdd-1234-5678-abcd-0123456789ab"
+_OTHER_WALLET = "11111111-1234-5678-abcd-0123456789ab"
+_SCOPE = NativeLedgerScope("account-1", "key revision", "2026-12-28T15:00:00Z")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_STARTED = _EPOCH + timedelta(seconds=201)
+_COMPLETED = _STARTED + timedelta(microseconds=100)
+
+
+def _entry(ledger_id: str = "posting", **fields: JsonValue) -> JsonObject:
+    """Build a supported wire posting with optional field replacements."""
+    return {
+        "venue_ledger_id": ledger_id,
+        "refid": "ref",
+        "ledger_time_text": "150.2500",
+        "ledger_type": "trade",
+        "subtype": "tradespot",
+        "aclass": "currency",
+        "asset": "USD",
+        "amount_text": "1.00",
+        "fee_text": "0.001",
+        "balance_text": "3.010",
+        **fields,
+    }
+
+
+def _page(
+    *entries: JsonValue,
+    requested: JsonValue = None,
+    next_cursor: JsonValue = None,
+    requested_at: JsonValue = "1970-01-01T00:03:21+00:00",
+    completed_at: JsonValue = "1970-01-01T00:03:21.000100+00:00",
+) -> JsonObject:
+    """Build an ordered raw page with explicit cursor boundaries and UTC clocks."""
+    return {
+        "requested_cursor": requested,
+        "next_cursor": next_cursor,
+        "requested_at": requested_at,
+        "completed_at": completed_at,
+        "entries": list(entries),
+    }
+
+
+def _scope(**fields: JsonValue) -> JsonObject:
+    """Build the persisted credential scope with optional field replacements."""
+    return {
+        "account_id": _SCOPE.account_id,
+        "credential_public_id": _SCOPE.credential_public_id,
+        "credential_timestamp": _SCOPE.credential_timestamp,
+        **fields,
+    }
+
+
+def _receipt(observation_id: str = "terminal", **fields: JsonValue) -> NativeWindowReceipt:
+    """Build an independent observation with a complete default native window."""
+    payload: JsonObject = {
+        "format": "kraken_native_cursor_v1",
+        "scope": _scope(),
+        "logical_start_second": 100,
+        "resume_token": None,
+        "next_token": None,
+        "pages": [_page()],
+        **fields,
+    }
+    return NativeWindowReceipt(
+        observation_id=observation_id,
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        window_start=99,
+        window_end=200,
+        previous_observation_id=None,
+        evidence_status=None,
+        started_at=_STARTED,
+        completed_at=_COMPLETED,
+        pages_json=json.dumps(payload),
+    )
+
+
+def _chain(receipt: NativeWindowReceipt) -> NativeWindowChain:
+    """Wrap one receipt as an independent chain."""
+    return NativeWindowChain((receipt,), receipt.observation_id)
+
+
+def _resume(root: NativeWindowReceipt, terminal: NativeWindowReceipt) -> NativeWindowChain:
+    """Supply receipts out of order with an explicit predecessor link."""
+    return NativeWindowChain(
+        (replace(terminal, previous_observation_id=root.observation_id), root),
+        terminal.observation_id,
+    )
+
+
+def _prove(receipt: NativeWindowReceipt) -> NativeWindowProof:
+    """Certify one receipt under the default wallet options."""
+    return certify_native_window((_chain(receipt),), wallet_public_id=_WALLET)
+
+
+def _stored() -> VenueLedgerEntryRecord:
+    """Build the stored version of the default posting for the same wallet."""
+    return VenueLedgerEntryRecord(
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id="posting",
+        refid="ref",
+        ledger_time_text="150.2500",
+        ledger_type="trade",
+        subtype="tradespot",
+        aclass="currency",
+        asset="USD",
+        amount_text="1.00",
+        fee_text="0.001",
+        balance_text="3.010",
+        observed_at=_EPOCH,
+        observation_id="stored",
+    )
+
+
+def _timing() -> CutTimingInput:
+    """Build a safe cut at exact fractional account-read and settle boundaries."""
+    settled = _EPOCH + timedelta(seconds=201, microseconds=250_000)
+    return CutTimingInput(
+        wire_end_second=200,
+        last_account_read_completed_at=_EPOCH + timedelta(seconds=200, microseconds=999_999),
+        balance_started_at=_EPOCH + timedelta(seconds=199, microseconds=250_000),
+        first_requested_at=settled,
+        terminal_requested_at=settled,
+        settle_margin_seconds=Decimal("1.250000"),
+        watermark_before=32,
+        watermark_after=32,
+        posting_times_text=(),
+    )
+
+
+def test_stitches_caller_order_and_keeps_source_provenance() -> None:
+    """Use linked page order and report the closing chain's page request clocks."""
+    root = replace(
+        _receipt(
+            "root",
+            next_token="resume",
+            pages=[
+                _page(
+                    _entry("b"),
+                    next_cursor="next",
+                    requested_at="1970-01-01T00:03:22Z",
+                    completed_at="1970-01-01T00:03:22.100000Z",
+                ),
+                _page(
+                    _entry("a"),
+                    requested="next",
+                    next_cursor="resume",
+                    requested_at="1970-01-01T00:03:23+00:00",
+                    completed_at="1970-01-01T00:03:23.100000+00:00",
+                ),
+            ],
+        ),
+        evidence_status="paused",
+    )
+    terminal = _receipt(
+        "drained",
+        resume_token="resume",
+        pages=[
+            _page(
+                _entry("c"),
+                requested="resume",
+                requested_at="1970-01-01T00:03:24+00:00",
+                completed_at="1970-01-01T00:03:24.100000+00:00",
+            )
+        ],
+    )
+    overlap_first = _EPOCH + timedelta(seconds=251)
+    overlap_last = _EPOCH + timedelta(seconds=252)
+    overlap = replace(
+        _receipt(
+            "overlap",
+            logical_start_second=200,
+            pages=[
+                _page(
+                    next_cursor="p2",
+                    requested_at=overlap_first.isoformat(),
+                    completed_at=(overlap_first + timedelta(microseconds=50)).isoformat(),
+                ),
+                _page(
+                    _entry("final", ledger_time_text="220.999999999999999999999999999"),
+                    requested="p2",
+                    requested_at=overlap_last.isoformat(),
+                    completed_at=(overlap_last + timedelta(microseconds=50)).isoformat(),
+                ),
+            ],
+        ),
+        window_start=199,
+        window_end=220,
+        started_at=_STARTED + timedelta(seconds=50),
+        completed_at=_COMPLETED + timedelta(seconds=50),
+    )
+
+    proof = certify_native_window(
+        (_resume(root, terminal), _chain(overlap)),
+        wallet_public_id=_WALLET.upper().replace("-", ""),
+        expected_scope=_SCOPE,
+    )
+
+    assert proof.certified is True
+    assert proof.reason is None
+    assert (proof.wallet_public_id, proof.exchange, proof.mode) == (_WALLET, "kraken", "live")
+    assert proof.scope == _SCOPE
+    assert (proof.logical_start_second, proof.wire_end_second) == (100, 220)
+    assert proof.chain_terminal_ids == ("drained", "overlap")
+    assert proof.terminal_observation_id == "overlap"
+    assert proof.first_requested_at == overlap_first
+    assert proof.terminal_requested_at == overlap_last
+    assert [row.venue_ledger_id for row in proof.postings] == ["b", "a", "c", "final"]
+    assert [row.observation_id for row in proof.postings] == ["root", "root", "drained", "overlap"]
+    assert proof.postings[0] == replace(
+        _stored(), venue_ledger_id="b", observed_at=root.started_at, observation_id="root"
+    )
+
+
+def test_accepts_equal_wire_ends_and_independent_cursor_tokens() -> None:
+    """Reset cursor history for complete chains with valid overlap."""
+    pages = [_page(next_cursor="same"), _page(requested="same")]
+    chains = (_chain(_receipt("first", pages=pages)), _chain(_receipt("second", pages=pages)))
+
+    proof = certify_native_window(chains, wallet_public_id=_WALLET)
+
+    assert proof.certified is True
+    assert proof.wire_end_second == 200
+    assert proof.chain_terminal_ids == ("first", "second")
+    assert proof.postings == ()
+
+
+@pytest.mark.parametrize(
+    ("chains", "wallet_id", "reason"),
+    [
+        ((), "invalid", "missing_native_chains"),
+        ((_chain(_receipt()),), "invalid", "invalid_observation_chain"),
+        ((NativeWindowChain((_receipt(),), ""),), _WALLET, "missing_terminal_observation"),
+        ((NativeWindowChain((), "missing"),), _WALLET, "missing_terminal_observation"),
+        (
+            (NativeWindowChain((_receipt(), _receipt()), "terminal"),),
+            _WALLET,
+            "invalid_observation_chain",
+        ),
+        (
+            (_chain(replace(_receipt(), previous_observation_id="none")),),
+            _WALLET,
+            "missing_previous_observation",
+        ),
+        (
+            (_resume(replace(_receipt("root"), previous_observation_id="terminal"), _receipt()),),
+            _WALLET,
+            "observation_chain_cycle",
+        ),
+    ],
+)
+def test_refuses_unprovable_receipt_links(
+    chains: tuple[NativeWindowChain, ...], wallet_id: str, reason: str
+) -> None:
+    """Report each linking failure without supplying partial coverage."""
+    proof = certify_native_window(chains, wallet_public_id=wallet_id)
+
+    assert proof.certified is False
+    assert proof.reason == reason
+    assert proof.scope is None
+    assert proof.logical_start_second is None
+    assert proof.wire_end_second is None
+    assert proof.terminal_observation_id is None
+    assert proof.first_requested_at is None
+    assert proof.terminal_requested_at is None
+    assert proof.chain_terminal_ids == proof.postings == ()
+
+
+@pytest.mark.parametrize(
+    ("receipt", "reason"),
+    [
+        (replace(_receipt(), wallet_public_id=_OTHER_WALLET), "observation_scope_mismatch"),
+        (replace(_receipt(), mode="paper"), "observation_scope_mismatch"),
+        (replace(_receipt(), exchange="other"), "observation_scope_mismatch"),
+        (replace(_receipt(), window_start=-1), "window_bounds_mismatch"),
+        (replace(_receipt(), window_end=98), "window_bounds_mismatch"),
+        (replace(_receipt(), window_start=True), "window_bounds_mismatch"),
+        (replace(_receipt(), window_end=True), "window_bounds_mismatch"),
+        (
+            replace(_receipt(), started_at=_COMPLETED, completed_at=_STARTED),
+            "window_bounds_mismatch",
+        ),
+        (
+            replace(_receipt(), completed_at=_COMPLETED.replace(tzinfo=None)),
+            "window_bounds_mismatch",
+        ),
+        (replace(_receipt(), evidence_status="paused"), "terminal_evidence_unreconciled"),
+    ],
+)
+def test_validates_observation_scope_bounds_and_status(
+    receipt: NativeWindowReceipt, reason: str
+) -> None:
+    """Reject inconsistent wallet, metadata, or terminal reconciliation."""
+    assert _prove(receipt).reason == reason
+
+
+def test_exchange_and_mode_options_bind_the_observation() -> None:
+    """Permit the requested mode and require Kraken even for matching exchange strings."""
+    simulated = certify_native_window(
+        (_chain(replace(_receipt(), mode="paper")),),
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="paper",
+    )
+    non_kraken = certify_native_window(
+        (_chain(replace(_receipt(), exchange="other")),),
+        wallet_public_id=_WALLET,
+        exchange="other",
+    )
+
+    assert simulated.certified is True
+    assert simulated.mode == "paper"
+    assert non_kraken.reason == "observation_scope_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("root", "reason"),
+    [
+        (replace(_receipt("root"), window_end=201), "window_bounds_mismatch"),
+        (_receipt("root", logical_start_second=101), "window_bounds_mismatch"),
+        (
+            _receipt("root", scope=_scope(credential_timestamp="updated")),
+            "credential_scope_mismatch",
+        ),
+        (replace(_receipt("root"), mode="different"), "observation_scope_mismatch"),
+    ],
+)
+def test_checks_metadata_on_linked_predecessors(root: NativeWindowReceipt, reason: str) -> None:
+    """Apply the frozen bounds and credential scope to every linked receipt."""
+    proof = certify_native_window((_resume(root, _receipt()),), wallet_public_id=_WALLET)
+
+    assert proof.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("value", "reason"),
+    [
+        ("[]", "legacy_offset_receipt_not_native"),
+        ("null", "malformed_pages_json"),
+        ("{}", "malformed_pages_json"),
+        ("{", "malformed_pages_json"),
+        (
+            _receipt().pages_json.replace(
+                '"account_id": "account-1"', '"account_id": "account-1", "account_id": "other"'
+            ),
+            "malformed_pages_json",
+        ),
+        (
+            _receipt(pages=[_page(_entry())]).pages_json.replace(
+                '"asset": "USD"', '"asset": "USD", "asset": "USD"'
+            ),
+            "malformed_pages_json",
+        ),
+        (
+            _receipt(pages=[_page(_entry())]).pages_json.replace(
+                '"amount_text": "1.00"', '"amount_text": NaN'
+            ),
+            "malformed_pages_json",
+        ),
+    ],
+)
+def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> None:
+    """Distinguish legacy lists and reject ambiguous or invalid JSON."""
+    assert _prove(replace(_receipt(), pages_json=value)).reason == reason
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"format": "future"}, "unsupported_receipt_format"),
+        ({"format": 1}, "malformed_pages_json"),
+        ({"first_offset": 0}, "malformed_pages_json"),
+        ({"reported_count": 1}, "malformed_pages_json"),
+        ({"logical_start_second": True}, "window_bounds_mismatch"),
+        ({"logical_start_second": 100.0}, "window_bounds_mismatch"),
+        ({"logical_start_second": -1}, "window_bounds_mismatch"),
+        ({"logical_start_second": 98}, "window_bounds_mismatch"),
+        ({"logical_start_second": 201}, "window_bounds_mismatch"),
+        ({"scope": []}, "credential_scope_mismatch"),
+        ({"scope": {"account_id": "account-1"}}, "credential_scope_mismatch"),
+        ({"scope": _scope(other="field")}, "credential_scope_mismatch"),
+        ({"scope": _scope(account_id="")}, "credential_scope_mismatch"),
+        ({"scope": _scope(credential_public_id=" id")}, "credential_scope_mismatch"),
+        ({"scope": _scope(credential_timestamp=1)}, "credential_scope_mismatch"),
+        ({"pages": {}}, "malformed_pages_json"),
+        ({"pages": []}, "malformed_pages_json"),
+        ({"pages": [None]}, "malformed_pages_json"),
+        ({"pages": [{"requested_cursor": None, "entries": []}]}, "malformed_pages_json"),
+        ({"pages": [dict(_page(), reported_count=0)]}, "malformed_pages_json"),
+        ({"pages": [dict(_page(), entries={})]}, "malformed_pages_json"),
+        ({"pages": [_page(requested_at="not-a-timestamp")]}, "malformed_pages_json"),
+        ({"pages": [_page(requested_at="1970-01-01T00:03:21")]}, "malformed_pages_json"),
+        ({"pages": [_page(requested_at="1970-01-01T01:03:21+01:00")]}, "malformed_pages_json"),
+        ({"pages": [_page(completed_at="1970-01-01T00:03:21")]}, "malformed_pages_json"),
+        (
+            {
+                "pages": [
+                    _page(
+                        requested_at="1970-01-01T00:03:22+00:00",
+                        completed_at="1970-01-01T00:03:21+00:00",
+                    )
+                ]
+            },
+            "window_bounds_mismatch",
+        ),
+    ],
+)
+def test_refuses_invalid_schema(fields: JsonObject, reason: str) -> None:
+    """Require the exact native field shapes and integer logical bounds."""
+    assert _prove(_receipt(**fields)).reason == reason
+
+
+@pytest.mark.parametrize(
+    ("fields", "reason"),
+    [
+        ({"resume_token": "unlinked"}, "incomplete_window_start"),
+        ({"resume_token": ""}, "cursor_chain_break"),
+        ({"next_token": 10}, "cursor_chain_break"),
+        ({"next_token": "right "}, "cursor_chain_break"),
+        ({"pages": [_page(requested="unlinked")]}, "cursor_chain_break"),
+        ({"pages": [_page(), _page()]}, "cursor_chain_break"),
+        ({"pages": [_page(next_cursor="next"), _page(requested="wrong")]}, "cursor_chain_break"),
+        ({"pages": [_page(next_cursor="next")]}, "cursor_chain_break"),
+        ({"pages": [_page(next_cursor=True)]}, "cursor_chain_break"),
+        ({"next_token": "next", "pages": [_page(next_cursor="next")]}, "incomplete_terminal_page"),
+        (
+            {"pages": [_page(next_cursor="same"), _page(requested="same", next_cursor="same")]},
+            "cursor_cycle_detected",
+        ),
+    ],
+)
+def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> None:
+    """Reject broken, opaque, or unfinished pagination evidence."""
+    assert _prove(_receipt(**fields)).reason == reason
+
+
+@pytest.mark.parametrize(
+    ("root", "terminal", "reason"),
+    [
+        (_receipt("root"), _receipt(), "cursor_chain_break"),
+        (
+            _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+            _receipt(resume_token="wrong", pages=[_page(requested="wrong")]),
+            "cursor_chain_break",
+        ),
+        (
+            _receipt(
+                "root",
+                next_token="resume",
+                pages=[_page(next_cursor="old"), _page(requested="old", next_cursor="resume")],
+            ),
+            _receipt(
+                resume_token="resume",
+                next_token="old",
+                pages=[_page(requested="resume", next_cursor="old")],
+            ),
+            "cursor_cycle_detected",
+        ),
+    ],
+)
+def test_requires_native_resume_continuity(
+    root: NativeWindowReceipt, terminal: NativeWindowReceipt, reason: str
+) -> None:
+    """Reject missing resume tokens, mismatched resume tokens, and cross-receipt cycles."""
+    assert (
+        certify_native_window((_resume(root, terminal),), wallet_public_id=_WALLET).reason == reason
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "reason"),
+    [(201, 202, "window_chain_gap"), (150, 199, "window_chain_order_invalid")],
+)
+def test_rejects_bad_stitching(start: int, end: int, reason: str) -> None:
+    """Check the supplied chain order and every adjacent overlap."""
+    previous = _chain(_receipt("previous"))
+    current = _chain(replace(_receipt(logical_start_second=start), window_end=end))
+
+    proof = certify_native_window((previous, current), wallet_public_id=_WALLET)
+
+    assert proof.reason == reason
+    assert proof.chain_terminal_ids == ()
+
+
+def test_checks_expected_credential_and_cross_chain_credential() -> None:
+    """Refuse otherwise complete coverage under a different credential identity."""
+    first = _chain(_receipt("first"))
+    second = _chain(_receipt("second", scope=_scope(credential_public_id="new revision")))
+
+    from_wrong_credential = certify_native_window(
+        (first,), wallet_public_id=_WALLET, expected_scope=replace(_SCOPE, account_id="another")
+    )
+    across_credentials = certify_native_window((first, second), wallet_public_id=_WALLET)
+
+    assert from_wrong_credential.reason == across_credentials.reason == "credential_scope_mismatch"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        None,
+        _entry(extra="field"),
+        {key: value for key, value in _entry().items() if key != "aclass"},
+        _entry(asset=None),
+        _entry(venue_ledger_id=""),
+        _entry(venue_ledger_id=" posting"),
+        _entry(ledger_time_text="1e2"),
+        _entry(ledger_time_text=" 150"),
+        _entry(ledger_time_text="150."),
+        _entry(ledger_time_text="١٥٠"),
+        _entry(ledger_time_text="150." + "0" * 61),
+    ],
+)
+def test_rejects_malformed_posting_fields(entry: JsonValue) -> None:
+    """Reject extra, missing, non-string, padded, and malformed wire fields."""
+    assert _prove(_receipt(pages=[_page(entry)])).reason == "malformed_pages_json"
+
+
+@pytest.mark.parametrize(
+    ("stamp", "reason"),
+    [
+        ("-1.0", "entry_outside_window"),
+        ("98.99999999999999999999999999999999999999", "entry_outside_window"),
+        ("99", None),
+        ("99.0000", None),
+        ("99.00000000000000000000000000000000000001", None),
+        ("200", None),
+        ("200." + "9" * 60, None),
+        ("201", "entry_outside_window"),
+        ("201.00001", "entry_outside_window"),
+    ],
+)
+def test_uses_inclusive_wire_start_and_end_second_window(stamp: str, reason: str | None) -> None:
+    """Match Kraken's ``[start, end + 1)`` decimal window at both edges."""
+    proof = _prove(_receipt(pages=[_page(_entry(ledger_time_text=stamp))]))
+
+    assert proof.reason == reason
+
+
+def test_deduplicates_across_chains_in_first_seen_order() -> None:
+    """Preserve the first posting provenance independently of replay order."""
+    first = _chain(_receipt("first", pages=[_page(_entry("later-repeat"), _entry("posting"))]))
+    second = _chain(
+        _receipt(
+            "second", pages=[_page(_entry("posting"), _entry("later-repeat"), _entry("posting"))]
+        )
+    )
+    proof = certify_native_window(
+        (first, second), wallet_public_id=_WALLET, stored_entries=(_stored(),)
+    )
+
+    assert proof.certified is True
+    assert proof.duplicate_ids == ("later-repeat", "posting")
+    assert tuple(row.venue_ledger_id for row in proof.postings) == ("later-repeat", "posting")
+    assert tuple(row.observation_id for row in proof.postings) == ("first", "first")
+    assert proof.conflicting_ids == ()
+
+
+@pytest.mark.parametrize(
+    "changed_field",
+    [
+        {"refid": "different"},
+        {"ledger_time_text": "150.25"},
+        {"ledger_type": "margin"},
+        {"subtype": ""},
+        {"aclass": "token"},
+        {"asset": "CAD"},
+        {"amount_text": "1.0"},
+        {"fee_text": "0.0010"},
+        {"balance_text": "3.01"},
+    ],
+)
+def test_compares_all_nine_source_strings_verbatim(changed_field: JsonObject) -> None:
+    """Flag even numerically equivalent time and amount text as conflicting versions."""
+    chain = _chain(_receipt(pages=[_page(_entry(**changed_field))]))
+
+    proof = certify_native_window((chain,), wallet_public_id=_WALLET, stored_entries=(_stored(),))
+
+    assert proof.certified is False
+    assert proof.reason == "source_version_conflict"
+    assert proof.conflicting_ids == ("posting",)
+    assert proof.duplicate_ids == ()
+
+
+def test_ignores_out_of_scope_stored_rows_and_retains_all_same_scope_versions() -> None:
+    """Compare every stored version for the requested wallet, exchange and mode."""
+    chain = _chain(_receipt(pages=[_page(_entry())]))
+    changed = replace(_stored(), amount_text="2")
+    other_scope = (
+        replace(changed, wallet_public_id=_OTHER_WALLET),
+        replace(changed, exchange="other"),
+        replace(changed, mode="paper"),
+    )
+
+    ignored = certify_native_window((chain,), wallet_public_id=_WALLET, stored_entries=other_scope)
+    detected = certify_native_window(
+        (chain,), wallet_public_id=_WALLET, stored_entries=(changed, *other_scope, _stored())
+    )
+
+    assert ignored.certified is True
+    assert detected.reason == "source_version_conflict"
+    assert detected.conflicting_ids == ("posting",)
+
+
+def test_prioritizes_conflict_and_classifies_discarded_versions() -> None:
+    """Report all diagnostics even when one posting has multiple versions."""
+    flexline = _entry("posting", ledger_type="flexlineinterest", subtype="")
+    original = _entry()
+    first = _chain(_receipt("first", pages=[_page(original)]))
+    second = _chain(_receipt("second", pages=[_page(flexline, flexline, original)]))
+
+    proof = certify_native_window((first, second), wallet_public_id=_WALLET)
+
+    assert proof.reason == "source_version_conflict"
+    assert proof.certified is False
+    assert proof.conflicting_ids == proof.duplicate_ids == ("posting",)
+    assert proof.flexline_ids == proof.unsupported_ids == ("posting",)
+    assert proof.postings == (replace(_stored(), observed_at=_STARTED, observation_id="first"),)
+
+
+def test_reports_duplicates_of_a_conflicting_version() -> None:
+    """Track a repeat even when the repeated version was absent from the first-seen copy."""
+    changed = _entry(amount_text="2")
+    proof = _prove(_receipt(pages=[_page(_entry(), changed, changed)]))
+
+    assert proof.reason == "source_version_conflict"
+    assert proof.duplicate_ids == proof.conflicting_ids == ("posting",)
+
+
+@pytest.mark.parametrize("kind", ["flexlinetransfer", "flexlineinterest"])
+def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None:
+    """Keep both diagnostic lists even when the flexline reason takes priority."""
+    deposit = _entry("deposit", ledger_type="deposit", subtype="")
+    flexline = _entry("flexline", ledger_type=kind, subtype="")
+    proof = _prove(_receipt(pages=[_page(deposit, flexline)]))
+
+    assert proof.reason == "flexline_posting_unsupported"
+    assert proof.flexline_ids == ("flexline",)
+    assert proof.unsupported_ids == ("deposit", "flexline")
+
+
+@pytest.mark.parametrize(
+    ("ledger_type", "subtype", "reason"),
+    [
+        ("trade", "tradespot", None),
+        ("margin", "", None),
+        ("collateralconversion", "", None),
+        ("rollover", "", None),
+        ("settled", "", None),
+        ("trade", "", "unsupported_posting"),
+        ("margin", "tradespot", "unsupported_posting"),
+        ("deposit", "", "unsupported_posting"),
+    ],
+)
+def test_applies_the_posting_type_subtype_allowlist(
+    ledger_type: str, subtype: str, reason: str | None
+) -> None:
+    """Apply the supported posting pairs without normalizing type or subtype."""
+    proof = _prove(_receipt(pages=[_page(_entry(ledger_type=ledger_type, subtype=subtype))]))
+
+    assert proof.reason == reason
+    assert proof.certified is (reason is None)
+
+
+@pytest.mark.parametrize(
+    "timing",
+    [
+        replace(_timing(), last_account_read_completed_at=_STARTED.replace(tzinfo=None)),
+        replace(_timing(), balance_started_at=_STARTED.replace(tzinfo=None)),
+        replace(_timing(), first_requested_at=_STARTED.replace(tzinfo=None)),
+        replace(_timing(), terminal_requested_at=_STARTED.replace(tzinfo=None)),
+        replace(
+            _timing(),
+            balance_started_at=_EPOCH + timedelta(seconds=201),
+            last_account_read_completed_at=_EPOCH + timedelta(seconds=200),
+        ),
+        replace(
+            _timing(),
+            first_requested_at=_EPOCH + timedelta(seconds=202),
+            terminal_requested_at=_EPOCH + timedelta(seconds=201),
+        ),
+        replace(_timing(), balance_started_at=cast(datetime, None)),
+        replace(_timing(), settle_margin_seconds=cast(Decimal, "0.5")),
+        replace(_timing(), settle_margin_seconds=Decimal("NaN")),
+        replace(_timing(), settle_margin_seconds=Decimal("sNaN")),
+        replace(_timing(), settle_margin_seconds=Decimal("Infinity")),
+        replace(_timing(), settle_margin_seconds=Decimal("-0.0001")),
+        replace(_timing(), wire_end_second=-1),
+        replace(_timing(), wire_end_second=True),
+        replace(_timing(), watermark_before=True),
+        replace(_timing(), watermark_after=False),
+    ],
+)
+def test_rejects_invalid_timing_inputs_first(timing: CutTimingInput) -> None:
+    """Require timezone-aware reads and finite, nonnegative timing inputs."""
+    assert check_cut_timing(timing) == "invalid_cut_timing"
+
+
+@pytest.mark.parametrize(
+    ("timing", "reason"),
+    [
+        (
+            replace(
+                _timing(), watermark_after=33, wire_end_second=199, posting_times_text=("NaN",)
+            ),
+            "cut_local_prefix_moved",
+        ),
+        (
+            replace(_timing(), last_account_read_completed_at=_EPOCH + timedelta(seconds=201)),
+            "cut_window_before_balance",
+        ),
+        (
+            replace(
+                _timing(),
+                first_requested_at=_timing().first_requested_at - timedelta(microseconds=1),
+            ),
+            "cut_window_not_settled",
+        ),
+        (
+            replace(
+                _timing(),
+                first_requested_at=_timing().first_requested_at - timedelta(microseconds=1),
+                terminal_requested_at=_timing().terminal_requested_at + timedelta(seconds=10),
+            ),
+            "cut_window_not_settled",
+        ),
+        (
+            replace(_timing(), settle_margin_seconds=Decimal("1.25000000000000000000000000001")),
+            "cut_window_not_settled",
+        ),
+        (_timing(), None),
+    ],
+)
+def test_closing_cut_gate_order_and_exact_settle_boundary(
+    timing: CutTimingInput, reason: str | None
+) -> None:
+    """Evaluate the watermark before coverage and require the exact settling margin."""
+    assert check_cut_timing(timing) == reason
+
+
+@pytest.mark.parametrize(
+    ("stamps", "reason"),
+    [
+        (("197.99999999999999999999999999999999999999999", "201", "202.25"), None),
+        (("198",), "cut_not_quiescent"),
+        (("201", "200.99999999999999999999999999999999999999999"), "cut_not_quiescent"),
+        (("200",), "cut_not_quiescent"),
+        (("NaN", "198"), "invalid_decimal"),
+        (("198", "NaN"), "cut_not_quiescent"),
+        (("1e2",), "invalid_decimal"),
+        ((cast(str, 198),), "invalid_decimal"),
+    ],
+)
+def test_quiet_band_includes_start_and_final_second(
+    stamps: tuple[str, ...], reason: str | None
+) -> None:
+    """Use exact half-open bounds and return the first offending posting."""
+    with localcontext() as context:
+        context.prec = 3
+        assert check_cut_timing(replace(_timing(), posting_times_text=stamps)) == reason
+
+
+def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
+    """Retain the last microsecond of a far-future second and floor pre-epoch reads."""
+    far_end = datetime(9999, 12, 31, 23, 59, 57, tzinfo=UTC)
+    offset = timezone(timedelta(hours=-2))
+    delta = far_end - _EPOCH
+    far_second = delta.days * 86_400 + delta.seconds
+    far_read = (far_end + timedelta(microseconds=999_999)).astimezone(offset)
+    far_timing = replace(
+        _timing(),
+        wire_end_second=far_second,
+        last_account_read_completed_at=far_read,
+        first_requested_at=far_end + timedelta(microseconds=1),
+        terminal_requested_at=far_end + timedelta(microseconds=1),
+        settle_margin_seconds=Decimal("0.000001"),
+        balance_started_at=far_end,
+        posting_times_text=(f"{far_second - 1}.999999",),
+    )
+    pre_epoch = replace(
+        _timing(),
+        wire_end_second=0,
+        last_account_read_completed_at=_EPOCH - timedelta(microseconds=1),
+        balance_started_at=_EPOCH - timedelta(microseconds=1),
+        first_requested_at=_EPOCH,
+        terminal_requested_at=_EPOCH,
+        settle_margin_seconds=Decimal("0"),
+        posting_times_text=("-0.000002", "1.000"),
+    )
+
+    assert check_cut_timing(far_timing) == "cut_not_quiescent"
+    assert (
+        check_cut_timing(
+            replace(far_timing, last_account_read_completed_at=far_end + timedelta(seconds=1))
+        )
+        == "cut_window_before_balance"
+    )
+    assert check_cut_timing(pre_epoch) is None
