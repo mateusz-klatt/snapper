@@ -1404,11 +1404,14 @@ Key properties:
     are queued. An empty window is never forward-filled in this mode; the empty
     window that has just ended is queued for the same repair while the symbol
     traded within the forward-fill horizon, and older or later empties are not.
-    The trade-built 1m plane holds the same line on its own side: when a stream
-    awaits its replay or is claimed for dark recovery, the trade builder forgets
-    the symbol's history, so the first minute that streams again, which may lack
-    earlier trades, is withheld exactly as after a cold start and left for the
-    native catchup to insert. A minute that begins after Kraken's answer to the
+    The trade builder forgets a symbol's history on replay. During a Spot
+    recovery probe it keeps that history in reserve. Only a timely
+    `Already subscribed` reply to the first probe on the same connection,
+    for the same symbol and request ID, restores it. A minute closed while
+    confirmation is pending is left for native catchup. A new subscription or
+    a trade before confirmation starts a fresh stream. The builder withholds
+    its first partial minute as it would after a cold start.
+    A minute that begins after Kraken's answer to the
     subscription lacks nothing, so the first trade of a pair that was quiet until
     then gets its candle. Kraken's own time in the answer counts, not the local
     clock, and only if the builder is older than the answer. The minute that was open when

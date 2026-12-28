@@ -726,9 +726,12 @@ class ExchangeClientBase(ABC):
             None.
         """
         for entry in tracker.list_due_dark_recovery():
+            previous_start = entry.live_since
             if not tracker.mark_dark_recovery(entry.channel, entry.symbol, expected=entry):
                 continue
-            self._on_dark_recovery_claimed(entry.channel, entry.symbol)
+            self._on_dark_recovery_claimed(
+                entry.channel, entry.symbol, previous_start=previous_start
+            )
             logger.info(
                 "{}: dark-recovery re-subscribe {}/{} (attempt {})",
                 self.exchange_name,
@@ -738,7 +741,9 @@ class ExchangeClientBase(ABC):
             )
             await self._rate_limited_retry_subscribe(tracker, entry.channel, entry.symbol)
 
-    def _on_dark_recovery_claimed(self, channel: str, symbol: str) -> None:
+    def _on_dark_recovery_claimed(
+        self, channel: str, symbol: str, *, previous_start: float | None = None
+    ) -> None:
         """React to a stream claimed for dark recovery, before it is re-subscribed.
 
         The base client keeps no per-symbol state that a dark stretch invalidates.
@@ -746,8 +751,9 @@ class ExchangeClientBase(ABC):
         Args:
             channel: Tracker channel key of the claimed stream.
             symbol: Wire-format symbol of the claimed stream.
+            previous_start: Live start before the claim withdrew confirmation, if any.
         """
-        del channel, symbol
+        del channel, symbol, previous_start
 
     async def _rate_limited_retry_subscribe(
         self, tracker: SubscriptionHealthTracker, channel: str, symbol: str

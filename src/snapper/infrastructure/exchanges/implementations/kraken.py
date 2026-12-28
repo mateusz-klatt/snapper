@@ -47,6 +47,7 @@ from datetime import timedelta
 from decimal import Decimal
 from decimal import InvalidOperation
 from decimal import localcontext
+from functools import cached_property
 from functools import partial
 from time import monotonic
 from typing import Any
@@ -81,6 +82,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.repository import Repository
 from snapper.infrastructure.exchanges._subscription_health import SubscriptionHealthTracker
+from snapper.infrastructure.exchanges._subscription_health import _SymbolEntry
 from snapper.infrastructure.exchanges._subscription_health import interval_to_label
 from snapper.infrastructure.exchanges._subscription_health import label_to_interval
 from snapper.infrastructure.exchanges._subscription_request import SubscriptionRequest
@@ -1047,6 +1049,21 @@ def _optional_position_text(info: dict[str, object], field: str) -> str | None:
     return value
 
 
+_TRADE_RETRY_ID_BASE = 1_000_000_000
+"""Single-symbol trade retries use their own increasing IDs across WS replacements."""
+
+
+@dataclass(frozen=True, slots=True)
+class _TradeRetry:
+    """One outstanding Spot trade request and the evidence it could restore."""
+
+    socket: SpotWSClient
+    entry: _SymbolEntry
+    previous_start: float | None
+    request_id: int | None = None
+    requested_at: float | None = None
+
+
 class KrakenExchangeClient(ExchangeClientBase):
     """Kraken exchange client with REST and WebSocket support.
 
@@ -1064,6 +1081,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         sandbox: Whether to use sandbox/demo environment.
     """
 
+    _last_trade_retry_id = _TRADE_RETRY_ID_BASE
     _trade_candle_stream_owner: object | None = None
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
@@ -1591,6 +1609,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             builder is replaced, and the new generation.
         """
         brk = self._take_trade_candle_break(TradeCandleBreakReason.RESET, builder_kept=False)
+        self._trade_retries.clear()
         self._trade_built_candle_builder = TradeCandleBuilder(interval_seconds=60)
         self._trade_candle_fold_since = time.monotonic()
         return brk
@@ -1790,9 +1809,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _trade_minutes_complete_from(self, ws_symbol: str | None) -> datetime | None:
         """Return the first whole minute of which the builder has received every trade.
 
-        A quiet pair is subscribed again and again, and each time its history is
-        forgotten. Without this boundary the first minute with a trade after that
-        would never get a candle, however long the new subscription had been live.
+        A genuinely new subscription has no trade history. Without this boundary
+        the first minute with a trade after that would never get a candle, however
+        long the new subscription had been live.
 
         The boundary is in Kraken's time, like the trades, so an error of the local
         clock can't move it. An answer from before the current builder proves nothing,
@@ -3629,6 +3648,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 ws_symbols = [native_to_kraken_websocket(symbol) for symbol in symbols]
             logger.info(f"Subscribing to ticks: {symbols} -> {ws_symbols}")
             async with self._ws_client as ws:
+                self._reserve_subscription_id(req_id)
                 params = KrakenTickerSubscribeParamsSchema(symbol=ws_symbols).as_params()
                 req = SubscriptionRequest(
                     channel="ticker",
@@ -3684,17 +3704,63 @@ class KrakenExchangeClient(ExchangeClientBase):
             How many confirmed trade entries now await their replay.
         """
         for ws_symbol in ws_symbols:
+            self._trade_retries.pop(ws_symbol, None)
             self._forget_trade_history(ws_symbol)
         return self._health_tracker.await_replay("trade", ws_symbols)
 
-    def _on_dark_recovery_claimed(self, channel: str, symbol: str) -> None:
-        """Withhold a dark trade stream's first minute after its re-subscribe.
+    @cached_property
+    def _caller_subscription_ids(self) -> set[int]:
+        """Return IDs in the retry range already used by explicit subscriptions."""
+        return set()
+
+    def _reserve_subscription_id(self, request_id: int | None) -> None:
+        """Exclude caller IDs from retry correlation, even on a concurrent request.
+
+        Args:
+            request_id: Explicit subscription ID, when supplied.
+
+        Raises:
+            ValueError: If a trade retry already owns this ID. Delayed ACKs from
+                that retry must remain distinguishable after a replay.
+        """
+        if request_id is not None and request_id > _TRADE_RETRY_ID_BASE:
+            if (
+                request_id <= self._last_trade_retry_id
+                and request_id not in self._caller_subscription_ids
+            ):
+                raise ValueError("Request ID already used by a Spot trade retry")
+            self._caller_subscription_ids.add(request_id)
+
+    @cached_property
+    def _trade_retries(self) -> dict[str, _TradeRetry]:
+        """Return the outstanding per-symbol requests owned by this Spot client."""
+        return {}
+
+    def _on_dark_recovery_claimed(
+        self, channel: str, symbol: str, *, previous_start: float | None = None
+    ) -> None:
+        """Hold history in reserve until Kraken answers the first trade probe.
 
         Args:
             channel: Tracker channel key of the claimed stream.
             symbol: Wire-format symbol of the claimed stream.
+            previous_start: Live start before the claim withdrew confirmation.
         """
-        if channel == "trade":
+        if channel != "trade":
+            return
+        entry = self._health_tracker.pending_attempt(channel, symbol)
+        if previous_start is None or self._ws_client is None or entry is None:
+            self._forget_trade_history(symbol)
+            return
+        self._trade_retries[symbol] = _TradeRetry(self._ws_client, entry, previous_start)
+
+    def _discard_trade_retry(self, symbol: str) -> None:
+        """Withhold the first traded minute if a pending probe lost its proof.
+
+        Args:
+            symbol: Wire-format symbol whose continuity is now uncertain.
+        """
+        if self._trade_retries.pop(symbol, None) is not None:
             self._forget_trade_history(symbol)
 
     def _forget_trade_history(self, ws_symbol: str) -> None:
@@ -4264,6 +4330,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             None.
         """
+        self._reserve_subscription_id(req_id)
         for index in range(0, len(ws_symbols), _CANDLE_SUBSCRIBE_CHUNK_SIZE):
             chunk = ws_symbols[index : index + _CANDLE_SUBSCRIBE_CHUNK_SIZE]
             params = cast(
@@ -4399,6 +4466,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             None.
         """
+        self._reserve_subscription_id(req_id)
         for index in range(0, len(ws_symbols), _TRADE_SUBSCRIBE_CHUNK_SIZE):
             chunk = ws_symbols[index : index + _TRADE_SUBSCRIBE_CHUNK_SIZE]
             params = cast(
@@ -4407,6 +4475,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             )
             self._cache_subscription("trade", chunk, params)
             for ws_symbol in chunk:
+                self._discard_trade_retry(ws_symbol)
                 self._health_tracker.mark_pending("trade", ws_symbol)
             chunk_req_id = req_id if index == 0 else None
             await ws.subscribe(params=params, req_id=chunk_req_id)
@@ -4615,13 +4684,66 @@ class KrakenExchangeClient(ExchangeClientBase):
         try:
             if not isinstance(message, dict):
                 return
-            if message.get("method") == "subscribe" and isinstance(message.get("result"), dict):
-                self._handle_subscription_ack(message)
+            if message.get("method") == "subscribe":
+                if not self._handle_trade_retry_ack(message) and isinstance(
+                    message.get("result"), dict
+                ):
+                    self._handle_subscription_ack(message)
                 return
             if "channel" in message and "data" in message:
                 await self._handle_channel_data(message)
         except Exception as e:
             logger.error(f"Error processing WebSocket message: {e}")
+
+    def _handle_trade_retry_ack(self, message: dict[str, Any]) -> bool:
+        """Consume replies to single-symbol trade retries, including stale replies.
+
+        A duplicate has a top-level symbol and no channel or result. A ticker
+        subscription can name the very same symbol, so never guess the channel.
+
+        Args:
+            message: Kraken subscribe control frame.
+
+        Returns:
+            Whether the ID belongs to an issued trade retry.
+        """
+        request_id = message.get("req_id")
+        if (
+            type(request_id) is not int
+            or not _TRADE_RETRY_ID_BASE < request_id <= self._last_trade_retry_id
+            or request_id in self._caller_subscription_ids
+        ):
+            return False
+        result = message.get("result", message)
+        if not isinstance(result, dict):
+            return True
+        if result.get("channel", "trade") != "trade":
+            return result.get("channel") != "executions"
+        symbol = result.get("symbol")
+        if not isinstance(symbol, str):
+            return True
+        retry = self._trade_retries.get(symbol)
+        if retry is None or retry.request_id != request_id or retry.socket is not self._ws_client:
+            return True
+        if (
+            self._health_tracker.pending_attempt("trade", symbol) is not retry.entry
+            or retry.requested_at != retry.entry.requested_at
+        ):
+            return True
+        if "result" in message and (
+            result.get("channel") != "trade"
+            or message.get("symbol", symbol) != symbol
+            or message.get("channel", "trade") != "trade"
+        ):
+            return True
+        if message.get("success") is False and message.get("error") == _ALREADY_SUBSCRIBED_ERROR:
+            self._trade_retries.pop(symbol)
+            self._health_tracker.mark_confirmed(
+                "trade", symbol, continuous_since=retry.previous_start
+            )
+        elif "result" in message:
+            self._handle_trade_subscription_ack(message, result)
+        return True
 
     def _handle_subscription_ack(self, message: dict[str, Any]) -> None:
         """Process subscription acknowledgement messages by channel type.
@@ -4701,6 +4823,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             if not isinstance(symbol, str):
                 logger.debug("Received trade control message without symbol: {}", message)
                 return
+            retry = self._trade_retries.get(symbol)
+            if retry is not None and message.get("req_id") != retry.request_id:
+                return
+            self._discard_trade_retry(symbol)
             if _subscription_ack_confirms(trade_ack.success, trade_ack.error):
                 self._health_tracker.mark_confirmed(
                     "trade", symbol, venue_time=_read_venue_time(trade_ack.time_out)
@@ -4995,6 +5121,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 lost.extend([wire_symbol] if wire_symbol in tracked else tracked)
                 continue
             if wire_symbol is not None:
+                self._discard_trade_retry(wire_symbol)
                 self._health_tracker.mark_data_seen("trade", wire_symbol)
             for trade_data in trades:
                 _enqueue_or_drop_oldest(self._trade_queue, trade_data, "trade")
@@ -5279,6 +5406,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             if health_channel == "ticker" and symbol == "*":
                 self._seed_ticker_health(["*"])
                 continue
+            if health_channel == "trade":
+                self._discard_trade_retry(symbol)
             self._health_tracker.mark_pending(
                 health_channel,
                 symbol,
@@ -5303,6 +5432,40 @@ class KrakenExchangeClient(ExchangeClientBase):
                 continue
         self._health_tracker.set_fast_dark_recovery("trade", frozenset(wire))
 
+    def _start_trade_retry(self, socket: SpotWSClient, symbol: str) -> int | None:
+        """Bind a unique ID to the pending attempt before sending the request.
+
+        Only the first probe can prove continuity. After a lost ACK, even a
+        duplicate might refer to a new subscription established by that probe.
+
+        Args:
+            socket: Current Spot WebSocket client.
+            symbol: Wire-format symbol of the sole requested trade stream.
+
+        Returns:
+            The request ID, or None for a call without a pending entry.
+        """
+        entry = self._health_tracker.pending_attempt("trade", symbol)
+        retry = self._trade_retries.get(symbol)
+        if entry is None:
+            self._discard_trade_retry(symbol)
+            return None
+        if (
+            retry is None
+            or retry.request_id is not None
+            or retry.entry is not entry
+            or retry.socket is not socket
+        ):
+            self._discard_trade_retry(symbol)
+            retry = _TradeRetry(socket, entry, None)
+        self._last_trade_retry_id += 1
+        while self._last_trade_retry_id in self._caller_subscription_ids:
+            self._last_trade_retry_id += 1
+        self._trade_retries[symbol] = replace(
+            retry, request_id=self._last_trade_retry_id, requested_at=entry.requested_at
+        )
+        return self._last_trade_retry_id
+
     async def _retry_subscribe(self, channel: str, symbol: str) -> None:
         """Retry a single Spot subscription without updating replay cache.
 
@@ -5325,6 +5488,9 @@ class KrakenExchangeClient(ExchangeClientBase):
             params = KrakenTickerSubscribeParamsSchema(symbol=[symbol]).as_params()
         elif channel == "trade":
             params = KrakenTradeSubscribeParamsSchema(symbol=[symbol]).as_params()
+            request_id = self._start_trade_retry(self._ws_client, symbol)
+            await self._ws_client.subscribe(params=params, req_id=request_id)
+            return
         elif channel.startswith("ohlc:"):
             interval = label_to_interval(channel.removeprefix("ohlc:"))
             params = KrakenOhlcSubscribeParamsSchema(symbol=[symbol], interval=interval).as_params()

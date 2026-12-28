@@ -17,6 +17,8 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.implementations import kraken as kraken_module
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitter
+from snapper.messaging.publishers.minute_completion import confirmed_trade_symbols
 
 
 def _ws_mock(client: KrakenExchangeClient) -> AsyncMock:
@@ -1113,3 +1115,307 @@ async def test_a_lost_trade_voids_the_answer() -> None:
         client._handle_trade_data([_raw_trade(_at("21:19:18"), 2)])
         client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
     assert _minutes(client) == [20]
+
+
+def _spot_stream(clock: MagicMock) -> KrakenExchangeClient:
+    """Start a Spot trade stream with both an ACK and a trade on this connection."""
+    client = KrakenExchangeClient()
+    client._ws_client = AsyncMock(spec=SpotWSClient)
+    client._health_tracker = SubscriptionHealthTracker(
+        dark_recovery_channels=frozenset({"trade"}), retry_subscribe_spacing_s=0.0
+    )
+    clock.time.return_value = clock.monotonic.return_value = _at("18:00:00").timestamp()
+    client._health_tracker.mark_confirmed("trade", "BTC/EUR", venue_time=_at("18:00:00"))
+    client._health_tracker.mark_data_seen("trade", "BTC/EUR")
+    return client
+
+
+def _duplicate(client: KrakenExchangeClient) -> dict[str, object]:
+    """Use the Kraken v2 public reply observed on 28 December 2026, without a result."""
+    request_id = _ws_mock(client).subscribe.await_args.kwargs["req_id"]
+    assert isinstance(request_id, int)
+    return {
+        "method": "subscribe",
+        "success": False,
+        "req_id": request_id,
+        "symbol": "BTC/EUR",
+        "error": "Already subscribed",
+        "time_in": "2026-12-28T15:49:36.649889Z",
+        "time_out": "2026-12-28T15:49:36.649934Z",
+    }
+
+
+async def _probe(clock: MagicMock) -> KrakenExchangeClient:
+    """Send a single dark-recovery request, leaving its reply pending."""
+    client = _spot_stream(clock)
+    clock.time.return_value = clock.monotonic.return_value = _at("21:19:00").timestamp()
+    await client._recover_dark_subscriptions(client._health_tracker)
+    assert client.trade_live_since("BTC/EUR") is None
+    return client
+
+
+@pytest.mark.parametrize("sweep_pending", [False, True])
+async def test_two_quiet_hours_across_real_duplicate_replies(sweep_pending: bool) -> None:
+    """A stream still subscribed on its original connection keeps the same close and proof.
+
+    Given: One real bar and two hours of a witnessed, quiet Spot trade stream.
+    When: The health loop periodically asks Kraken to resubscribe and gets a duplicate.
+    Then: Every minute except a sweep while unconfirmed has its flat candle, and proof survives.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _spot_stream(clock)
+        tracker = client._health_tracker
+        answer = tracker.live_answer("trade", "BTC/EUR")
+        emitter = MinuteCompletionEmitter(
+            roster=lambda: confirmed_trade_symbols(
+                client.subscription_health_snapshot(), lambda name: name.replace("/", "-")
+            ),
+            enabled=lambda: True,
+            settle_seconds=12.0,
+        )
+        emitter.observe_real_bar(
+            CandleUpdate(
+                symbol="BTC-EUR",
+                interval_begin=_at("18:01:00"),
+                interval=60,
+                complete=True,
+                open=10.0,
+                high=10.0,
+                low=10.0,
+                close=10.0,
+                vwap=10.0,
+                trades=1,
+                volume=1.0,
+            )
+        )
+        start = int(_at("18:02:00").timestamp())
+        assert emitter.due_flat_bars(start + 12) == []
+        confirmed_ids: set[object] = set()
+        skipped: list[int] = []
+        with patch.object(client._trade_built_candle_builder, "forget_symbol_history") as forget:
+            for minute in range(start, start + 120 * 60, 60):
+                for stamp in range(minute - 5, minute + 61, 5):
+                    emitter.observe_feed_frame(stamp)
+                clock.time.return_value = clock.monotonic.return_value = float(minute + 71)
+                await client._recover_dark_subscriptions(tracker)
+                if client.trade_live_since("BTC/EUR") is None:
+                    reply = _duplicate(client)
+                    assert reply["req_id"] not in confirmed_ids
+                    if sweep_pending and not confirmed_ids:
+                        assert emitter.due_flat_bars(minute + 72) == []
+                        skipped.append(minute)
+                        clock.time.return_value = clock.monotonic.return_value = float(minute + 73)
+                    confirmed_ids.add(reply["req_id"])
+                    await client._on_message(reply)
+                if minute in skipped:
+                    continue
+                bars = emitter.due_flat_bars(minute + 72)
+                assert [
+                    (bar.interval_begin.timestamp(), bar.close, bar.trades) for bar in bars
+                ] == [(minute, 10.0, 0)]
+            forget.assert_not_called()
+        assert len(skipped) == int(sweep_pending)
+        assert len(confirmed_ids) >= 2
+        assert client.trade_live_since("BTC/EUR") == _at("18:00:00").timestamp()
+        assert tracker.live_answer("trade", "BTC/EUR") == answer
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"req_id": None},
+        {"req_id": 12},
+        {**_answer("BTC/EUR", "2026-12-23T18:00:00Z"), "req_id": 12},
+        {"req_id": True},
+        {"symbol": None},
+        {"symbol": "ETH/EUR"},
+        {"channel": "ticker"},
+        {"result": {"channel": "ticker", "symbol": "BTC/EUR"}},
+        {"symbol": "ETH/EUR", "result": {"channel": "trade", "symbol": "BTC/EUR"}},
+        {"result": None},
+        {"result": {"symbol": "BTC/EUR"}},
+        {"success": True},
+        {"error": "denied"},
+    ],
+)
+async def test_a_duplicate_must_identify_the_pending_trade_request(
+    change: dict[str, object],
+) -> None:
+    """A top-level symbol on its own cannot identify the channel or the attempt.
+
+    Given: A trade probe for a symbol that also has a pending ticker.
+    When: A malformed or unrelated reply arrives.
+    Then: Neither stream is confirmed and the correlated reply still works.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = await _probe(clock)
+        client._health_tracker.mark_pending("ticker", "BTC/EUR")
+        reply = _duplicate(client)
+        await client._on_message({**reply, **change})
+        assert client.trade_live_since("BTC/EUR") is None
+        assert client.trade_live_since("ETH/EUR") is None
+        await client._on_message(reply)
+        assert client.trade_live_since("BTC/EUR") == _at("18:00:00").timestamp()
+        assert client._health_tracker.live_since("ticker", "BTC/EUR") is None
+
+
+@pytest.mark.parametrize(
+    "event", ["socket", "replay", "reset", "replacement", "expiry", "failed", "renewed"]
+)
+async def test_an_old_duplicate_cannot_confirm_a_later_attempt(event: str) -> None:
+    """Only the live request on the original connection can certify continuity.
+
+    Given: A pending dark recovery.
+    When: A feed break, replacement, elapsed ACK window or failure precedes the duplicate.
+    Then: The old answer cannot restore the live start or the venue answer.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = await _probe(clock)
+        reply = _duplicate(client)
+        match event:
+            case "socket":
+                client._ws_client = AsyncMock(spec=SpotWSClient)
+            case "replay":
+                client.await_trade_replay(["BTC/EUR"])
+            case "reset":
+                client.reset_trade_candle_epoch()
+            case "replacement":
+                client._health_tracker.mark_pending("trade", "BTC/EUR", preserve_retry_count=True)
+            case "expiry":
+                clock.monotonic.return_value += client._health_tracker.ack_timeout_s
+            case "renewed":
+                clock.monotonic.return_value += client._health_tracker.ack_timeout_s
+                assert client._health_tracker.mark_retry_attempt("trade", "BTC/EUR")
+            case "failed":
+                client._health_tracker.mark_failed("trade", "BTC/EUR", "denied")
+        await client._on_message(reply)
+        assert client.trade_live_since("BTC/EUR") is None
+        assert client._health_tracker.live_answer("trade", "BTC/EUR") is None
+
+
+async def test_a_duplicate_after_a_lost_reply_starts_a_fresh_stretch() -> None:
+    """The first probe might already have re-established a lost subscription.
+
+    Given: A dark trade probe whose answer timed out.
+    When: A delayed answer to the first attempt arrives followed by a duplicate to the retry.
+    Then: The first reply is ignored and the second confirms only from now.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = await _probe(clock)
+        first = _duplicate(client)
+        clock.time.return_value = clock.monotonic.return_value = _at("21:20:00").timestamp()
+        assert client._health_tracker.mark_retry_attempt("trade", "BTC/EUR")
+        await client._retry_subscribe("trade", "BTC/EUR")
+        second = _duplicate(client)
+        assert first["req_id"] != second["req_id"]
+        await client._on_message(first)
+        assert client.trade_live_since("BTC/EUR") is None
+        await client._on_message(second)
+        assert client.trade_live_since("BTC/EUR") == clock.time.return_value
+        assert client._health_tracker.live_answer("trade", "BTC/EUR") is None
+
+
+@pytest.mark.usefixtures("local_clock")
+@pytest.mark.parametrize("trade_first", [False, True])
+async def test_new_subscription_or_data_before_proof_withholds_the_first_minute(
+    trade_first: bool,
+) -> None:
+    """The original history cannot establish a full minute after a genuine gap.
+
+    Given: A dark stream with a previously warm candle builder.
+    When: A new subscription is accepted, or a trade arrives before the duplicate.
+    Then: The old history is discarded before that first trade is folded.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _spot_stream(clock)
+        client._trade_built_candles_enabled = True
+        client._trade_candle_fold_since = 0.0
+        client._handle_trade_data([_raw_trade(_at("18:01:00"), 1)])
+        clock.time.return_value = clock.monotonic.return_value = _at("21:19:00").timestamp()
+        await client._recover_dark_subscriptions(client._health_tracker)
+        reply = _duplicate(client)
+        if not trade_first:
+            await client._on_message(
+                {**_answer("BTC/EUR", "2026-12-23T21:19:01Z"), "req_id": reply["req_id"]}
+            )
+            assert client.trade_live_since("BTC/EUR") == clock.time.return_value
+        await client._on_message(
+            {"channel": "trade", "type": "update", "data": [_raw_trade(_at("21:19:18"), 2)]}
+        )
+        await client._on_message(reply)
+        client._handle_trade_data([_raw_trade(_at("21:20:18"), 3)])
+        assert _minutes(client) == [20]
+
+
+@pytest.mark.parametrize("replay", [False, True])
+async def test_an_explicit_subscribe_retires_the_dark_probe(replay: bool) -> None:
+    """A later subscription owns the next ACK.
+
+    Given: A Spot trade probe still awaiting its answer.
+    When: A fresh subscribe or a reconnect replay replaces it before the duplicate arrives.
+    Then: The duplicate has no effect, and a fresh ACK starts a new stretch.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = await _probe(clock)
+        duplicate = _duplicate(client)
+        ws = _ws_mock(client)
+        if replay:
+            await client._replay_one_subscription(
+                ws, SubscriptionRequest(channel="trade", symbols=("BTC/EUR",), parameters_json="{}")
+            )
+        else:
+            await client._subscribe_trade_chunks(ws, ["BTC/EUR"], None)
+        await client._on_message(duplicate)
+        assert client.trade_live_since("BTC/EUR") is None
+        await client._on_message(_answer("BTC/EUR", "2026-12-23T21:19:01Z"))
+        assert client.trade_live_since("BTC/EUR") == _at("21:19:00").timestamp()
+
+
+async def test_a_caller_id_never_reclassifies_a_stale_trade_reply() -> None:
+    """A late trade result cannot become a fresh ACK after a ticker request.
+
+    Given: The caller named the next automatic retry ID on an OHLC request.
+    When: A ticker request names the eventual retry ID before an answer arrives.
+    Then: The client skips the first ID and refuses reuse of a retry ID, even after replay.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = _spot_stream(clock)
+        ws = _ws_mock(client)
+        first = client._last_trade_retry_id + 1
+        clock.time.return_value = clock.monotonic.return_value = _at("21:19:00").timestamp()
+        await client._subscribe_candle_chunks(ws, ["BTC/EUR"], 1, "ohlc:1m", first)
+        await client._recover_dark_subscriptions(client._health_tracker)
+        request_id = _duplicate(client)["req_id"]
+        assert isinstance(request_id, int) and request_id != first
+        ws.__aenter__.return_value = ws
+        with patch.object(client, "_ensure_ws_connected", AsyncMock()):
+            ticks = client.subscribe_ticks(["BTC-EUR"], req_id=request_id)
+            with pytest.raises(ValueError, match="already used by a Spot trade retry"):
+                await anext(ticks)
+        client.await_trade_replay(["BTC/EUR"])
+        await client._subscribe_trade_chunks(ws, ["BTC/EUR"], first)
+        await client._on_message(
+            {**_answer("BTC/EUR", "2026-12-23T21:19:01Z"), "req_id": request_id}
+        )
+        assert client.trade_live_since("BTC/EUR") is None
+        await client._on_message({**_answer("BTC/EUR", "2026-12-23T21:19:02Z"), "req_id": first})
+        assert client.trade_live_since("BTC/EUR") == _at("21:19:00").timestamp()
+
+
+async def test_correlated_duplicate_with_a_nested_result_keeps_trade_history() -> None:
+    """An attributed duplicate has the same meaning in both Kraken response forms.
+
+    Given: An established stream with a pending trade probe.
+    When: Its exact duplicate ACK names the symbol inside a trade result.
+    Then: Its timed answer and original live start survive without a cold start.
+    """
+    with patch("snapper.infrastructure.exchanges._subscription_health.time") as clock:
+        client = await _probe(clock)
+        reply = _duplicate(client)
+        reply["result"] = {"channel": "trade", "symbol": reply.pop("symbol")}
+        with patch.object(client._trade_built_candle_builder, "forget_symbol_history") as forget:
+            await client._on_message(reply)
+            forget.assert_not_called()
+        assert client.trade_live_since("BTC/EUR") == _at("18:00:00").timestamp()
+        answer = client._health_tracker.live_answer("trade", "BTC/EUR")
+        assert answer is not None and answer.sent_at == _at("18:00:00")
