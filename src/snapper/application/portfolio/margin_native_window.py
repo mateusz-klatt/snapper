@@ -77,7 +77,12 @@ class NativeWindowChain:
 
 @dataclass(frozen=True, slots=True)
 class NativeWindowProof:
-    """Report coverage and posting diagnostics for the requested wallet."""
+    """Report coverage, lower-overfetch evidence, and posting diagnostics.
+
+    ``postings`` covers ``[logical_start_second, wire_end_second]`` while
+    ``overfetch_postings`` retains legal lower-overfetch rows in
+    ``(window_start, logical_start_second)`` for quiet-band checks.
+    """
 
     certified: bool
     reason: str | None
@@ -92,8 +97,10 @@ class NativeWindowProof:
     terminal_requested_at: datetime | None = None
     chain_terminal_ids: tuple[str, ...] = ()
     postings: tuple[VenueLedgerEntryRecord, ...] = ()
+    overfetch_postings: tuple[VenueLedgerEntryRecord, ...] = ()
     duplicate_ids: tuple[str, ...] = ()
     conflicting_ids: tuple[str, ...] = ()
+    missing_stored_ids: tuple[str, ...] = ()
     flexline_ids: tuple[str, ...] = ()
     unsupported_ids: tuple[str, ...] = ()
 
@@ -103,8 +110,8 @@ class CutTimingInput:
     """Supply account-read times, page request clocks, and local prefix evidence.
 
     Callers pass the closing chain's initial and terminal ``pages[].requested_at``
-    clocks from ``NativeWindowProof``. Earlier stitched chains must be checked
-    against their own ``wire_end_second`` separately when they supply postings.
+    clocks from ``NativeWindowProof``. ``certify_native_window`` independently
+    checks settlement on every stitched chain against its own ``wire_end_second``.
     """
 
     wire_end_second: int
@@ -167,11 +174,12 @@ class _ChainEvidence:
 
 @dataclass(frozen=True, slots=True)
 class _ChainPages:
-    """Carry stitched postings alongside the chain's initial and terminal page clocks."""
+    """Carry stitched postings alongside the chain's monotonic page clocks."""
 
     postings: tuple[VenueLedgerEntryRecord, ...]
     first_requested_at: datetime
     terminal_requested_at: datetime
+    last_completed_at: datetime
 
 
 class _InvalidEvidenceError(ValueError):
@@ -277,17 +285,24 @@ def _read_utc_timestamp(value: JsonValue) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _read_page_timestamps(page: JsonObject) -> tuple[datetime, datetime]:
-    """Validate one page's ordered UTC request and completion timestamps."""
+def _read_page_timestamps(
+    page: JsonObject, receipt: NativeWindowReceipt, previous_completed_at: datetime | None
+) -> tuple[datetime, datetime]:
+    """Validate one page's monotonic UTC clocks inside its receipt envelope."""
     requested_at = _read_utc_timestamp(page["requested_at"])
     completed_at = _read_utc_timestamp(page["completed_at"])
-    if requested_at > completed_at:
-        raise _InvalidEvidenceError("window_bounds_mismatch")
+    if (
+        requested_at > completed_at
+        or requested_at < receipt.started_at
+        or completed_at > receipt.completed_at
+        or (previous_completed_at is not None and requested_at < previous_completed_at)
+    ):
+        raise _InvalidEvidenceError("page_clock_order")
     return requested_at, completed_at
 
 
 def _read_posting(value: JsonValue, receipt: NativeWindowReceipt) -> VenueLedgerEntryRecord:
-    """Validate a posting's immutable fields and inclusive-start wire interval."""
+    """Validate a posting's immutable fields and native ``(start, end]`` window."""
     reason = "malformed_pages_json"
     if not isinstance(value, dict) or value.keys() != _PostingFields.__required_keys__:
         raise _InvalidEvidenceError(reason)
@@ -298,7 +313,7 @@ def _read_posting(value: JsonValue, receipt: NativeWindowReceipt) -> VenueLedger
     stamp = _posting_time(fields["ledger_time_text"])
     if stamp is None:
         raise _InvalidEvidenceError(reason)
-    if not Decimal(receipt.window_start) <= stamp < Decimal(receipt.window_end + 1):
+    if not Decimal(receipt.window_start) < stamp <= Decimal(receipt.window_end):
         raise _InvalidEvidenceError("entry_outside_window")
     return VenueLedgerEntryRecord(
         wallet_public_id=receipt.wallet_public_id,
@@ -311,13 +326,17 @@ def _read_posting(value: JsonValue, receipt: NativeWindowReceipt) -> VenueLedger
 
 
 def _read_pages(
-    receipt: NativeWindowReceipt, payload: _NativePayload, requested: set[str]
+    receipt: NativeWindowReceipt,
+    payload: _NativePayload,
+    requested: set[str],
+    previous_completed_at: datetime | None,
 ) -> _ChainPages:
     """Verify page cursor links, UTC page clocks, and raw postings in response order."""
     expected = payload.resume_token
     postings: list[VenueLedgerEntryRecord] = []
     first_requested_at: datetime | None = None
     terminal_requested_at: datetime | None = None
+    last_completed_at = previous_completed_at
     for index, page in enumerate(payload.pages):
         if not isinstance(page, dict) or page.keys() != _PAGE_KEYS:
             raise _InvalidEvidenceError("malformed_pages_json")
@@ -329,18 +348,27 @@ def _read_pages(
         expected = _read_cursor(page["next_cursor"])
         if expected is not None and expected in requested:
             raise _InvalidEvidenceError("cursor_cycle_detected")
-        page_requested_at, _ = _read_page_timestamps(page)
+        page_requested_at, page_completed_at = _read_page_timestamps(
+            page, receipt, last_completed_at
+        )
         if first_requested_at is None:
             first_requested_at = page_requested_at
         terminal_requested_at = page_requested_at
+        last_completed_at = page_completed_at
         entries = page["entries"]
         if not isinstance(entries, list):
             raise _InvalidEvidenceError("malformed_pages_json")
         postings.extend(_read_posting(entry, receipt) for entry in entries)
     if expected != payload.next_token:
         raise _InvalidEvidenceError("cursor_chain_break")
-    assert first_requested_at is not None and terminal_requested_at is not None
-    return _ChainPages(tuple(postings), first_requested_at, terminal_requested_at)
+    assert (
+        first_requested_at is not None
+        and terminal_requested_at is not None
+        and last_completed_at is not None
+    )
+    return _ChainPages(
+        tuple(postings), first_requested_at, terminal_requested_at, last_completed_at
+    )
 
 
 def _linked_receipts(chain: NativeWindowChain) -> list[NativeWindowReceipt]:
@@ -386,11 +414,11 @@ def _validate_receipt(
         or bounds != (terminal.window_start, terminal.window_end)
     ):
         raise _InvalidEvidenceError("window_bounds_mismatch")
-    try:
-        in_order = receipt.started_at <= receipt.completed_at
-    except TypeError as exc:
-        raise _InvalidEvidenceError("window_bounds_mismatch") from exc
-    if not in_order:
+    if (
+        not _aware(receipt.started_at)
+        or not _aware(receipt.completed_at)
+        or receipt.started_at > receipt.completed_at
+    ):
         raise _InvalidEvidenceError("window_bounds_mismatch")
 
 
@@ -406,6 +434,7 @@ def _chain_postings(
     postings: list[VenueLedgerEntryRecord] = []
     first_requested_at: datetime | None = None
     terminal_requested_at: datetime | None = None
+    last_completed_at: datetime | None = None
     for index, (receipt, payload) in enumerate(zip(receipts, payloads, strict=True)):
         if payload.scope != first.scope:
             raise _InvalidEvidenceError("credential_scope_mismatch")
@@ -417,16 +446,23 @@ def _chain_postings(
             raise _InvalidEvidenceError("window_bounds_mismatch")
         if index > 0 and (previous_cursor is None or payload.resume_token != previous_cursor):
             raise _InvalidEvidenceError("cursor_chain_break")
-        page_batch = _read_pages(receipt, payload, requested)
+        page_batch = _read_pages(receipt, payload, requested, last_completed_at)
         if first_requested_at is None:
             first_requested_at = page_batch.first_requested_at
         terminal_requested_at = page_batch.terminal_requested_at
+        last_completed_at = page_batch.last_completed_at
         postings.extend(page_batch.postings)
         previous_cursor = payload.next_token
     if previous_cursor is not None:
         raise _InvalidEvidenceError("incomplete_terminal_page")
-    assert first_requested_at is not None and terminal_requested_at is not None
-    return _ChainPages(tuple(postings), first_requested_at, terminal_requested_at)
+    assert (
+        first_requested_at is not None
+        and terminal_requested_at is not None
+        and last_completed_at is not None
+    )
+    return _ChainPages(
+        tuple(postings), first_requested_at, terminal_requested_at, last_completed_at
+    )
 
 
 def _read_chain(
@@ -469,10 +505,14 @@ def _signature(row: VenueLedgerEntryRecord) -> _PostingSignature:
     )
 
 
-def _posting_reason(conflicts: set[str], flexline: set[str], unsupported: set[str]) -> str | None:
-    """Prioritize source-version evidence over posting classifications."""
+def _posting_reason(
+    conflicts: set[str], missing_stored: tuple[str, ...], flexline: set[str], unsupported: set[str]
+) -> str | None:
+    """Prioritize version conflicts and missing stored rows over posting types."""
     if conflicts:
         return "source_version_conflict"
+    if missing_stored:
+        return "stored_posting_missing"
     if flexline:
         return "flexline_posting_unsupported"
     if unsupported:
@@ -480,13 +520,15 @@ def _posting_reason(conflicts: set[str], flexline: set[str], unsupported: set[st
     return None
 
 
-def _diagnose_postings(
-    proof: NativeWindowProof,
-    rows: list[VenueLedgerEntryRecord],
+def _collect_stored(
     stored_entries: Sequence[VenueLedgerEntryRecord],
-) -> NativeWindowProof:
-    """Deduplicate by ledger ID and classify every observed posting version."""
+    proof: NativeWindowProof,
+    logical_start: Decimal,
+    wire_end: Decimal,
+) -> tuple[dict[str, set[_PostingSignature]], tuple[str, ...]]:
+    """Index same-scope stored versions and list IDs required in coverage."""
     stored: dict[str, set[_PostingSignature]] = {}
+    required: list[str] = []
     for row in stored_entries:
         if (row.wallet_public_id, row.exchange, row.mode) == (
             proof.wallet_public_id,
@@ -494,8 +536,26 @@ def _diagnose_postings(
             proof.mode,
         ):
             stored.setdefault(row.venue_ledger_id, set()).add(_signature(row))
+            stamp = _posting_time(row.ledger_time_text)
+            if stamp is None or logical_start <= stamp <= wire_end:
+                required.append(row.venue_ledger_id)
+    return stored, tuple(dict.fromkeys(required))
+
+
+def _diagnose_postings(
+    proof: NativeWindowProof,
+    rows: list[VenueLedgerEntryRecord],
+    stored_entries: Sequence[VenueLedgerEntryRecord],
+) -> NativeWindowProof:
+    """Deduplicate by ledger ID, cross-check stored rows, and split overfetch."""
+    assert proof.logical_start_second is not None and proof.wire_end_second is not None
+    logical_start = Decimal(proof.logical_start_second)
+    wire_end = Decimal(proof.wire_end_second)
+    stored, required_ids = _collect_stored(stored_entries, proof, logical_start, wire_end)
     first: dict[str, VenueLedgerEntryRecord] = {}
     versions: dict[str, set[_PostingSignature]] = {}
+    covered_ids: set[str] = set()
+    overfetch_ids: set[str] = set()
     duplicates: set[str] = set()
     conflicts: set[str] = set()
     flexline: set[str] = set()
@@ -511,36 +571,58 @@ def _diagnose_postings(
         stored_versions = stored.get(ledger_id)
         if len(observed) > 1 or (stored_versions is not None and stored_versions != {signature}):
             conflicts.add(ledger_id)
-        if row.ledger_type in _FLEXLINE_TYPES:
-            flexline.add(ledger_id)
-        if (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS:
-            unsupported.add(ledger_id)
-    reason = _posting_reason(conflicts, flexline, unsupported)
+        stamp = _posting_time(row.ledger_time_text)
+        assert stamp is not None
+        if stamp >= logical_start:
+            covered_ids.add(ledger_id)
+            if row.ledger_type in _FLEXLINE_TYPES:
+                flexline.add(ledger_id)
+            if (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS:
+                unsupported.add(ledger_id)
+        else:
+            overfetch_ids.add(ledger_id)
+    missing_stored = tuple(ledger_id for ledger_id in required_ids if ledger_id not in first)
+    reason = _posting_reason(conflicts, missing_stored, flexline, unsupported)
     return replace(
         proof,
         certified=reason is None,
         reason=reason,
-        postings=tuple(first.values()),
+        postings=tuple(row for ledger_id, row in first.items() if ledger_id in covered_ids),
+        overfetch_postings=tuple(
+            row for ledger_id, row in first.items() if ledger_id in overfetch_ids
+        ),
         duplicate_ids=tuple(ledger_id for ledger_id in first if ledger_id in duplicates),
         conflicting_ids=tuple(ledger_id for ledger_id in first if ledger_id in conflicts),
+        missing_stored_ids=missing_stored,
         flexline_ids=tuple(ledger_id for ledger_id in first if ledger_id in flexline),
         unsupported_ids=tuple(ledger_id for ledger_id in first if ledger_id in unsupported),
     )
 
 
+def _valid_settle_margin(value: Decimal) -> bool:
+    """Require a finite, nonnegative Decimal settle margin."""
+    return isinstance(value, Decimal) and value.is_finite() and value >= 0
+
+
 def _stitch_chains(
     chains: Sequence[NativeWindowChain],
     proof: NativeWindowProof,
+    settle_margin_seconds: Decimal,
     expected_scope: NativeLedgerScope | None,
     stored_entries: Sequence[VenueLedgerEntryRecord],
 ) -> NativeWindowProof:
-    """Require overlapping logical coverage through each successive wire end."""
+    """Require settled, overlapping logical coverage through each wire end."""
     identity = (proof.wallet_public_id, proof.exchange, proof.mode)
     scope = expected_scope
     windows: list[_ChainEvidence] = []
     postings: list[VenueLedgerEntryRecord] = []
     for chain in chains:
         current = _read_chain(chain, identity, scope)
+        if (
+            _decimal_seconds(current.first_requested_at - _UNIX_EPOCH, current.terminal.window_end)
+            < settle_margin_seconds
+        ):
+            raise _InvalidEvidenceError("window_chain_not_settled")
         if windows:
             previous_end = windows[-1].terminal.window_end
             if current.logical_start_second > previous_end:
@@ -569,9 +651,10 @@ def certify_native_window(
     chains: Sequence[NativeWindowChain],
     *,
     wallet_public_id: str,
+    settle_margin_seconds: Decimal,
     **options: Unpack[_NativeWindowOptions],
 ) -> NativeWindowProof:
-    """Certify ordered, scope-bound Kraken receipt chains and their postings."""
+    """Certify settled, ordered, scope-bound Kraken receipt chains and postings."""
     proof = NativeWindowProof(
         False,
         None,
@@ -579,6 +662,8 @@ def certify_native_window(
         options.get("exchange", "kraken"),
         options.get("mode", "live"),
     )
+    if not _valid_settle_margin(settle_margin_seconds):
+        return replace(proof, reason="invalid_cut_timing")
     if not chains:
         return replace(proof, reason="missing_native_chains")
     try:
@@ -588,7 +673,11 @@ def certify_native_window(
     proof = replace(proof, wallet_public_id=wallet)
     try:
         return _stitch_chains(
-            chains, proof, options.get("expected_scope"), options.get("stored_entries", ())
+            chains,
+            proof,
+            settle_margin_seconds,
+            options.get("expected_scope"),
+            options.get("stored_entries", ()),
         )
     except _InvalidEvidenceError as exc:
         return replace(proof, reason=str(exc))
@@ -608,9 +697,7 @@ def _valid_timing(timing: CutTimingInput) -> bool:
         and _aware(timing.terminal_requested_at)
         and timing.balance_started_at <= timing.last_account_read_completed_at
         and timing.first_requested_at <= timing.terminal_requested_at
-        and isinstance(timing.settle_margin_seconds, Decimal)
-        and timing.settle_margin_seconds.is_finite()
-        and timing.settle_margin_seconds >= 0
+        and _valid_settle_margin(timing.settle_margin_seconds)
         and type(timing.wire_end_second) is int
         and timing.wire_end_second >= 0
         and type(timing.watermark_before) is int
@@ -635,16 +722,17 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
 
     Both the initial and terminal page requests must satisfy the settle margin
     because ``_valid_timing`` enforces ``first_requested_at <= terminal_requested_at``.
-    Compare the exact gap between the balance start and a posting against the
-    caller's margin. The working precision covers the longest wire lexeme plus
-    the datetime's twelve whole-second digits and six fractional digits.
+    ``wire_end_second`` is the exact inclusive upper bound of Kraken's native
+    ``(start, end]`` wire window, so ``last_account_read_completed_at`` is
+    compared at microsecond precision rather than floored to a whole second.
     """
     if not _valid_timing(timing):
         return "invalid_cut_timing"
     if timing.watermark_before != timing.watermark_after:
         return "cut_local_prefix_moved"
     end = timing.wire_end_second
-    if end < _whole_seconds(timing.last_account_read_completed_at - _UNIX_EPOCH):
+    quiet_end = Decimal(end)
+    if quiet_end < _decimal_seconds(timing.last_account_read_completed_at - _UNIX_EPOCH):
         return "cut_window_before_balance"
     first_gap = _decimal_seconds(timing.first_requested_at - _UNIX_EPOCH, end)
     margin = timing.settle_margin_seconds
@@ -652,12 +740,11 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
         return "cut_window_not_settled"
 
     balance = _decimal_seconds(timing.balance_started_at - _UNIX_EPOCH)
-    quiet_end = Decimal(end + 1)
     context = Context(prec=_MAX_TIME_TEXT_LENGTH + 18)
     for text in timing.posting_times_text:
         stamp = _posting_time(text)
         if stamp is None:
             return "invalid_decimal"
-        if stamp < quiet_end and context.subtract(balance, stamp) <= margin:
+        if stamp <= quiet_end and context.subtract(balance, stamp) <= margin:
             return "cut_not_quiescent"
     return None

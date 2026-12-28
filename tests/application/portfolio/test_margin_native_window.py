@@ -53,7 +53,7 @@ def _page(
     requested: JsonValue = None,
     next_cursor: JsonValue = None,
     requested_at: JsonValue = "1970-01-01T00:03:21+00:00",
-    completed_at: JsonValue = "1970-01-01T00:03:21.000100+00:00",
+    completed_at: JsonValue = "1970-01-01T00:03:21.000050+00:00",
 ) -> JsonObject:
     """Build an ordered raw page with explicit cursor boundaries and UTC clocks."""
     return {
@@ -63,6 +63,19 @@ def _page(
         "completed_at": completed_at,
         "entries": list(entries),
     }
+
+
+def _second_page(
+    *entries: JsonValue, requested: JsonValue = None, next_cursor: JsonValue = None
+) -> JsonObject:
+    """Build a follow-on page inside the default receipt envelope."""
+    return _page(
+        *entries,
+        requested=requested,
+        next_cursor=next_cursor,
+        requested_at="1970-01-01T00:03:21.000060+00:00",
+        completed_at="1970-01-01T00:03:21.000100+00:00",
+    )
 
 
 def _scope(**fields: JsonValue) -> JsonObject:
@@ -114,9 +127,15 @@ def _resume(root: NativeWindowReceipt, terminal: NativeWindowReceipt) -> NativeW
     )
 
 
-def _prove(receipt: NativeWindowReceipt) -> NativeWindowProof:
+def _prove(
+    receipt: NativeWindowReceipt, settle_margin_seconds: Decimal = Decimal("1")
+) -> NativeWindowProof:
     """Certify one receipt under the default wallet options."""
-    return certify_native_window((_chain(receipt),), wallet_public_id=_WALLET)
+    return certify_native_window(
+        (_chain(receipt),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=settle_margin_seconds,
+    )
 
 
 def _stored() -> VenueLedgerEntryRecord:
@@ -145,7 +164,7 @@ def _timing() -> CutTimingInput:
     settled = _EPOCH + timedelta(seconds=201, microseconds=250_000)
     return CutTimingInput(
         wire_end_second=200,
-        last_account_read_completed_at=_EPOCH + timedelta(seconds=200, microseconds=999_999),
+        last_account_read_completed_at=_EPOCH + timedelta(seconds=200),
         balance_started_at=_EPOCH + timedelta(seconds=199, microseconds=250_000),
         first_requested_at=settled,
         terminal_requested_at=settled,
@@ -179,18 +198,24 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
             ],
         ),
         evidence_status="paused",
+        started_at=_EPOCH + timedelta(seconds=202),
+        completed_at=_EPOCH + timedelta(seconds=204),
     )
-    terminal = _receipt(
-        "drained",
-        resume_token="resume",
-        pages=[
-            _page(
-                _entry("c"),
-                requested="resume",
-                requested_at="1970-01-01T00:03:24+00:00",
-                completed_at="1970-01-01T00:03:24.100000+00:00",
-            )
-        ],
+    terminal = replace(
+        _receipt(
+            "drained",
+            resume_token="resume",
+            pages=[
+                _page(
+                    _entry("c"),
+                    requested="resume",
+                    requested_at="1970-01-01T00:03:24+00:00",
+                    completed_at="1970-01-01T00:03:24.100000+00:00",
+                )
+            ],
+        ),
+        started_at=_EPOCH + timedelta(seconds=204),
+        completed_at=_EPOCH + timedelta(seconds=205),
     )
     overlap_first = _EPOCH + timedelta(seconds=251)
     overlap_last = _EPOCH + timedelta(seconds=252)
@@ -205,7 +230,7 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
                     completed_at=(overlap_first + timedelta(microseconds=50)).isoformat(),
                 ),
                 _page(
-                    _entry("final", ledger_time_text="220.999999999999999999999999999"),
+                    _entry("final", ledger_time_text="220"),
                     requested="p2",
                     requested_at=overlap_last.isoformat(),
                     completed_at=(overlap_last + timedelta(microseconds=50)).isoformat(),
@@ -214,13 +239,14 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
         ),
         window_start=199,
         window_end=220,
-        started_at=_STARTED + timedelta(seconds=50),
-        completed_at=_COMPLETED + timedelta(seconds=50),
+        started_at=overlap_first,
+        completed_at=overlap_last + timedelta(microseconds=100),
     )
 
     proof = certify_native_window(
         (_resume(root, terminal), _chain(overlap)),
         wallet_public_id=_WALLET.upper().replace("-", ""),
+        settle_margin_seconds=Decimal("2"),
         expected_scope=_SCOPE,
     )
 
@@ -242,10 +268,12 @@ def test_stitches_caller_order_and_keeps_source_provenance() -> None:
 
 def test_accepts_equal_wire_ends_and_independent_cursor_tokens() -> None:
     """Reset cursor history for complete chains with valid overlap."""
-    pages = [_page(next_cursor="same"), _page(requested="same")]
+    pages = [_page(next_cursor="same"), _second_page(requested="same")]
     chains = (_chain(_receipt("first", pages=pages)), _chain(_receipt("second", pages=pages)))
 
-    proof = certify_native_window(chains, wallet_public_id=_WALLET)
+    proof = certify_native_window(
+        chains, wallet_public_id=_WALLET, settle_margin_seconds=Decimal("1")
+    )
 
     assert proof.certified is True
     assert proof.wire_end_second == 200
@@ -281,7 +309,9 @@ def test_refuses_unprovable_receipt_links(
     chains: tuple[NativeWindowChain, ...], wallet_id: str, reason: str
 ) -> None:
     """Report each linking failure without supplying partial coverage."""
-    proof = certify_native_window(chains, wallet_public_id=wallet_id)
+    proof = certify_native_window(
+        chains, wallet_public_id=wallet_id, settle_margin_seconds=Decimal("1")
+    )
 
     assert proof.certified is False
     assert proof.reason == reason
@@ -291,7 +321,20 @@ def test_refuses_unprovable_receipt_links(
     assert proof.terminal_observation_id is None
     assert proof.first_requested_at is None
     assert proof.terminal_requested_at is None
-    assert proof.chain_terminal_ids == proof.postings == ()
+    assert proof.chain_terminal_ids == proof.postings == proof.overfetch_postings == ()
+    assert proof.missing_stored_ids == ()
+
+
+@pytest.mark.parametrize(
+    "margin",
+    [cast(Decimal, "1"), Decimal("NaN"), Decimal("Infinity"), Decimal("-0.01")],
+)
+def test_refuses_invalid_settle_margin_on_certify(margin: Decimal) -> None:
+    """Fail closed before reading chains when the caller passes an invalid margin."""
+    proof = _prove(_receipt(), settle_margin_seconds=margin)
+
+    assert proof.certified is False
+    assert proof.reason == "invalid_cut_timing"
 
 
 @pytest.mark.parametrize(
@@ -327,12 +370,14 @@ def test_exchange_and_mode_options_bind_the_observation() -> None:
     simulated = certify_native_window(
         (_chain(replace(_receipt(), mode="paper")),),
         wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
         exchange="kraken",
         mode="paper",
     )
     non_kraken = certify_native_window(
         (_chain(replace(_receipt(), exchange="other")),),
         wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
         exchange="other",
     )
 
@@ -355,7 +400,11 @@ def test_exchange_and_mode_options_bind_the_observation() -> None:
 )
 def test_checks_metadata_on_linked_predecessors(root: NativeWindowReceipt, reason: str) -> None:
     """Apply the frozen bounds and credential scope to every linked receipt."""
-    proof = certify_native_window((_resume(root, _receipt()),), wallet_public_id=_WALLET)
+    proof = certify_native_window(
+        (_resume(root, _receipt()),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
 
     assert proof.reason == reason
 
@@ -424,12 +473,51 @@ def test_decodes_only_unique_valid_json_envelopes(value: str, reason: str) -> No
             {
                 "pages": [
                     _page(
-                        requested_at="1970-01-01T00:03:22+00:00",
-                        completed_at="1970-01-01T00:03:21+00:00",
+                        requested_at="1970-01-01T00:03:21.000080+00:00",
+                        completed_at="1970-01-01T00:03:21.000020+00:00",
                     )
                 ]
             },
-            "window_bounds_mismatch",
+            "page_clock_order",
+        ),
+        (
+            {
+                "pages": [
+                    _page(
+                        requested_at="1970-01-01T00:03:20.999999+00:00",
+                        completed_at="1970-01-01T00:03:21.000050+00:00",
+                    )
+                ]
+            },
+            "page_clock_order",
+        ),
+        (
+            {
+                "pages": [
+                    _page(
+                        requested_at="1970-01-01T00:03:21+00:00",
+                        completed_at="1970-01-01T00:03:21.000101+00:00",
+                    )
+                ]
+            },
+            "page_clock_order",
+        ),
+        (
+            {
+                "pages": [
+                    _page(
+                        next_cursor="p2",
+                        requested_at="1970-01-01T00:03:21+00:00",
+                        completed_at="1970-01-01T00:03:21.000060+00:00",
+                    ),
+                    _page(
+                        requested="p2",
+                        requested_at="1970-01-01T00:03:21.000059+00:00",
+                        completed_at="1970-01-01T00:03:21.000090+00:00",
+                    ),
+                ]
+            },
+            "page_clock_order",
         ),
     ],
 )
@@ -446,13 +534,21 @@ def test_refuses_invalid_schema(fields: JsonObject, reason: str) -> None:
         ({"next_token": 10}, "cursor_chain_break"),
         ({"next_token": "right "}, "cursor_chain_break"),
         ({"pages": [_page(requested="unlinked")]}, "cursor_chain_break"),
-        ({"pages": [_page(), _page()]}, "cursor_chain_break"),
-        ({"pages": [_page(next_cursor="next"), _page(requested="wrong")]}, "cursor_chain_break"),
+        ({"pages": [_page(), _second_page()]}, "cursor_chain_break"),
+        (
+            {"pages": [_page(next_cursor="next"), _second_page(requested="wrong")]},
+            "cursor_chain_break",
+        ),
         ({"pages": [_page(next_cursor="next")]}, "cursor_chain_break"),
         ({"pages": [_page(next_cursor=True)]}, "cursor_chain_break"),
         ({"next_token": "next", "pages": [_page(next_cursor="next")]}, "incomplete_terminal_page"),
         (
-            {"pages": [_page(next_cursor="same"), _page(requested="same", next_cursor="same")]},
+            {
+                "pages": [
+                    _page(next_cursor="same"),
+                    _second_page(requested="same", next_cursor="same"),
+                ]
+            },
             "cursor_cycle_detected",
         ),
     ],
@@ -475,23 +571,55 @@ def test_requires_native_page_continuity(fields: JsonObject, reason: str) -> Non
             _receipt(
                 "root",
                 next_token="resume",
-                pages=[_page(next_cursor="old"), _page(requested="old", next_cursor="resume")],
+                pages=[
+                    _page(next_cursor="old"),
+                    _second_page(requested="old", next_cursor="resume"),
+                ],
             ),
-            _receipt(
-                resume_token="resume",
-                next_token="old",
-                pages=[_page(requested="resume", next_cursor="old")],
+            replace(
+                _receipt(
+                    resume_token="resume",
+                    next_token="old",
+                    pages=[
+                        _page(
+                            requested="resume",
+                            next_cursor="old",
+                            requested_at="1970-01-01T00:03:21.000100+00:00",
+                            completed_at="1970-01-01T00:03:21.000150+00:00",
+                        )
+                    ],
+                ),
+                completed_at=_EPOCH + timedelta(seconds=201, microseconds=200),
             ),
             "cursor_cycle_detected",
+        ),
+        (
+            _receipt("root", next_token="resume", pages=[_page(next_cursor="resume")]),
+            _receipt(
+                resume_token="resume",
+                pages=[
+                    _page(
+                        requested="resume",
+                        requested_at="1970-01-01T00:03:21.000049+00:00",
+                        completed_at="1970-01-01T00:03:21.000080+00:00",
+                    )
+                ],
+            ),
+            "page_clock_order",
         ),
     ],
 )
 def test_requires_native_resume_continuity(
     root: NativeWindowReceipt, terminal: NativeWindowReceipt, reason: str
 ) -> None:
-    """Reject missing resume tokens, mismatched resume tokens, and cross-receipt cycles."""
+    """Reject broken resume tokens, cross-receipt cycles, and regressed page clocks."""
     assert (
-        certify_native_window((_resume(root, terminal),), wallet_public_id=_WALLET).reason == reason
+        certify_native_window(
+            (_resume(root, terminal),),
+            wallet_public_id=_WALLET,
+            settle_margin_seconds=Decimal("1"),
+        ).reason
+        == reason
     )
 
 
@@ -502,12 +630,76 @@ def test_requires_native_resume_continuity(
 def test_rejects_bad_stitching(start: int, end: int, reason: str) -> None:
     """Check the supplied chain order and every adjacent overlap."""
     previous = _chain(_receipt("previous"))
-    current = _chain(replace(_receipt(logical_start_second=start), window_end=end))
+    settled_at = _EPOCH + timedelta(seconds=end + 1)
+    current = _chain(
+        replace(
+            _receipt(
+                logical_start_second=start,
+                pages=[
+                    _page(
+                        requested_at=settled_at.isoformat(),
+                        completed_at=(settled_at + timedelta(microseconds=50)).isoformat(),
+                    )
+                ],
+            ),
+            window_end=end,
+            started_at=settled_at,
+            completed_at=settled_at + timedelta(microseconds=100),
+        )
+    )
 
-    proof = certify_native_window((previous, current), wallet_public_id=_WALLET)
+    proof = certify_native_window(
+        (previous, current), wallet_public_id=_WALLET, settle_margin_seconds=Decimal("1")
+    )
 
     assert proof.reason == reason
     assert proof.chain_terminal_ids == ()
+
+
+def test_refuses_unsettled_earlier_stitched_chain() -> None:
+    """Check settlement against each stitched chain's own wire end."""
+    early_at = _EPOCH + timedelta(seconds=120)
+    earlier = _chain(
+        replace(
+            _receipt(
+                "earlier",
+                pages=[
+                    _page(
+                        requested_at=early_at.isoformat(),
+                        completed_at=(early_at + timedelta(microseconds=50)).isoformat(),
+                    )
+                ],
+            ),
+            started_at=early_at,
+            completed_at=early_at + timedelta(microseconds=100),
+        )
+    )
+    late_at = _EPOCH + timedelta(seconds=250)
+    later = _chain(
+        replace(
+            _receipt(
+                "later",
+                logical_start_second=200,
+                pages=[
+                    _page(
+                        requested_at=late_at.isoformat(),
+                        completed_at=(late_at + timedelta(microseconds=50)).isoformat(),
+                    )
+                ],
+            ),
+            window_start=199,
+            window_end=220,
+            started_at=late_at,
+            completed_at=late_at + timedelta(microseconds=100),
+        )
+    )
+
+    proof = certify_native_window(
+        (earlier, later), wallet_public_id=_WALLET, settle_margin_seconds=Decimal("1")
+    )
+
+    assert proof.certified is False
+    assert proof.reason == "window_chain_not_settled"
 
 
 def test_checks_expected_credential_and_cross_chain_credential() -> None:
@@ -516,9 +708,14 @@ def test_checks_expected_credential_and_cross_chain_credential() -> None:
     second = _chain(_receipt("second", scope=_scope(credential_public_id="new revision")))
 
     from_wrong_credential = certify_native_window(
-        (first,), wallet_public_id=_WALLET, expected_scope=replace(_SCOPE, account_id="another")
+        (first,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        expected_scope=replace(_SCOPE, account_id="another"),
     )
-    across_credentials = certify_native_window((first, second), wallet_public_id=_WALLET)
+    across_credentials = certify_native_window(
+        (first, second), wallet_public_id=_WALLET, settle_margin_seconds=Decimal("1")
+    )
 
     assert from_wrong_credential.reason == across_credentials.reason == "credential_scope_mismatch"
 
@@ -549,20 +746,90 @@ def test_rejects_malformed_posting_fields(entry: JsonValue) -> None:
     [
         ("-1.0", "entry_outside_window"),
         ("98.99999999999999999999999999999999999999", "entry_outside_window"),
-        ("99", None),
-        ("99.0000", None),
+        ("99", "entry_outside_window"),
+        ("99.0000", "entry_outside_window"),
         ("99.00000000000000000000000000000000000001", None),
         ("200", None),
-        ("200." + "9" * 60, None),
+        ("200.0000", None),
+        ("200.001", "entry_outside_window"),
         ("201", "entry_outside_window"),
-        ("201.00001", "entry_outside_window"),
     ],
 )
-def test_uses_inclusive_wire_start_and_end_second_window(stamp: str, reason: str | None) -> None:
-    """Match Kraken's ``[start, end + 1)`` decimal window at both edges."""
+def test_uses_native_exclusive_start_and_inclusive_end_window(
+    stamp: str, reason: str | None
+) -> None:
+    """Match Kraken's native ``(start, end]`` decimal window at both edges."""
     proof = _prove(_receipt(pages=[_page(_entry(ledger_time_text=stamp))]))
 
     assert proof.reason == reason
+
+
+def test_separates_lower_overfetch_from_coverage_and_still_detects_conflict() -> None:
+    """Retain lower-overfetch rows without counting them as replay coverage."""
+    overfetch_deposit = _entry(
+        "prior-deposit", ledger_time_text="99.5", ledger_type="deposit", subtype=""
+    )
+    covered_trade = _entry("posting", ledger_time_text="100")
+    chain = _chain(_receipt(pages=[_page(overfetch_deposit, covered_trade)]))
+    outside_stored = replace(_stored(), venue_ledger_id="old", ledger_time_text="99.5")
+    mutated_overfetch = replace(
+        _stored(),
+        venue_ledger_id="prior-deposit",
+        ledger_time_text="99.5",
+        ledger_type="deposit",
+        subtype="",
+        amount_text="2.00",
+    )
+
+    clean = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(outside_stored,),
+    )
+    conflict = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(mutated_overfetch,),
+    )
+
+    assert clean.certified is True
+    assert [row.venue_ledger_id for row in clean.postings] == ["posting"]
+    assert [row.venue_ledger_id for row in clean.overfetch_postings] == ["prior-deposit"]
+    assert clean.unsupported_ids == ()
+    assert conflict.certified is False
+    assert conflict.reason == "source_version_conflict"
+    assert conflict.conflicting_ids == ("prior-deposit",)
+
+
+def test_refuses_missing_stored_posting_in_covered_interval() -> None:
+    """Fail closed when a stored posting in ``[logical_start, wire_end]`` is absent."""
+    chain = _chain(_receipt(pages=[_page(_entry("posting"))]))
+    missing = replace(_stored(), venue_ledger_id="missing-row", ledger_time_text="150")
+    bad_time = replace(_stored(), venue_ledger_id="bad-time", ledger_time_text="not-a-decimal")
+    flexline = _chain(
+        _receipt(pages=[_page(_entry("flex", ledger_type="flexlineinterest", subtype=""))])
+    )
+
+    absent = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(_stored(), missing, bad_time),
+    )
+    over_flex = certify_native_window(
+        (flexline,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(missing,),
+    )
+
+    assert absent.certified is False
+    assert absent.reason == "stored_posting_missing"
+    assert absent.missing_stored_ids == ("missing-row", "bad-time")
+    assert over_flex.reason == "stored_posting_missing"
+    assert over_flex.flexline_ids == ("flex",)
 
 
 def test_deduplicates_across_chains_in_first_seen_order() -> None:
@@ -574,7 +841,10 @@ def test_deduplicates_across_chains_in_first_seen_order() -> None:
         )
     )
     proof = certify_native_window(
-        (first, second), wallet_public_id=_WALLET, stored_entries=(_stored(),)
+        (first, second),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(_stored(),),
     )
 
     assert proof.certified is True
@@ -602,7 +872,12 @@ def test_compares_all_nine_source_strings_verbatim(changed_field: JsonObject) ->
     """Flag even numerically equivalent time and amount text as conflicting versions."""
     chain = _chain(_receipt(pages=[_page(_entry(**changed_field))]))
 
-    proof = certify_native_window((chain,), wallet_public_id=_WALLET, stored_entries=(_stored(),))
+    proof = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(_stored(),),
+    )
 
     assert proof.certified is False
     assert proof.reason == "source_version_conflict"
@@ -620,9 +895,17 @@ def test_ignores_out_of_scope_stored_rows_and_retains_all_same_scope_versions() 
         replace(changed, mode="paper"),
     )
 
-    ignored = certify_native_window((chain,), wallet_public_id=_WALLET, stored_entries=other_scope)
+    ignored = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=other_scope,
+    )
     detected = certify_native_window(
-        (chain,), wallet_public_id=_WALLET, stored_entries=(changed, *other_scope, _stored())
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(changed, *other_scope, _stored()),
     )
 
     assert ignored.certified is True
@@ -637,7 +920,9 @@ def test_prioritizes_conflict_and_classifies_discarded_versions() -> None:
     first = _chain(_receipt("first", pages=[_page(original)]))
     second = _chain(_receipt("second", pages=[_page(flexline, flexline, original)]))
 
-    proof = certify_native_window((first, second), wallet_public_id=_WALLET)
+    proof = certify_native_window(
+        (first, second), wallet_public_id=_WALLET, settle_margin_seconds=Decimal("1")
+    )
 
     assert proof.reason == "source_version_conflict"
     assert proof.certified is False
@@ -734,7 +1019,18 @@ def test_rejects_invalid_timing_inputs_first(timing: CutTimingInput) -> None:
             "cut_local_prefix_moved",
         ),
         (
-            replace(_timing(), last_account_read_completed_at=_EPOCH + timedelta(seconds=201)),
+            replace(
+                _timing(),
+                last_account_read_completed_at=_EPOCH
+                + timedelta(seconds=200, microseconds=800_000),
+            ),
+            "cut_window_before_balance",
+        ),
+        (
+            replace(
+                _timing(),
+                last_account_read_completed_at=_EPOCH + timedelta(seconds=200, microseconds=1),
+            ),
             "cut_window_before_balance",
         ),
         (
@@ -769,32 +1065,32 @@ def test_closing_cut_gate_order_and_exact_settle_boundary(
 @pytest.mark.parametrize(
     ("stamps", "reason"),
     [
-        (("197.99999999999999999999999999999999999999999", "201", "202.25"), None),
+        (("197.99999999999999999999999999999999999999999", "200.000001", "202.25"), None),
         (("198",), "cut_not_quiescent"),
-        (("201", "200.99999999999999999999999999999999999999999"), "cut_not_quiescent"),
-        (("200",), "cut_not_quiescent"),
+        (("200.000001", "200"), "cut_not_quiescent"),
+        (("199.99999999999999999999999999999999999999999",), "cut_not_quiescent"),
         (("NaN", "198"), "invalid_decimal"),
         (("198", "NaN"), "cut_not_quiescent"),
         (("1e2",), "invalid_decimal"),
         ((cast(str, 198),), "invalid_decimal"),
     ],
 )
-def test_quiet_band_includes_start_and_final_second(
+def test_quiet_band_includes_start_and_exact_wire_end(
     stamps: tuple[str, ...], reason: str | None
 ) -> None:
-    """Use exact half-open bounds and return the first offending posting."""
+    """Use exact closed upper bound ``wire_end_second`` and return first refusal."""
     with localcontext() as context:
         context.prec = 3
         assert check_cut_timing(replace(_timing(), posting_times_text=stamps)) == reason
 
 
 def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
-    """Retain the last microsecond of a far-future second and floor pre-epoch reads."""
+    """Compare remote dates and pre-epoch reads at exact microsecond precision."""
     far_end = datetime(9999, 12, 31, 23, 59, 57, tzinfo=UTC)
     offset = timezone(timedelta(hours=-2))
     delta = far_end - _EPOCH
     far_second = delta.days * 86_400 + delta.seconds
-    far_read = (far_end + timedelta(microseconds=999_999)).astimezone(offset)
+    far_read = far_end.astimezone(offset)
     far_timing = replace(
         _timing(),
         wire_end_second=far_second,
@@ -813,13 +1109,13 @@ def test_epoch_arithmetic_handles_remote_dates_and_timezone_offsets() -> None:
         first_requested_at=_EPOCH,
         terminal_requested_at=_EPOCH,
         settle_margin_seconds=Decimal("0"),
-        posting_times_text=("-0.000002", "1.000"),
+        posting_times_text=("-0.000002", "0.000001"),
     )
 
     assert check_cut_timing(far_timing) == "cut_not_quiescent"
     assert (
         check_cut_timing(
-            replace(far_timing, last_account_read_completed_at=far_end + timedelta(seconds=1))
+            replace(far_timing, last_account_read_completed_at=far_end + timedelta(microseconds=1))
         )
         == "cut_window_before_balance"
     )
