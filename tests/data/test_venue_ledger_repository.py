@@ -406,12 +406,13 @@ async def test_native_completion_requires_a_terminal_page(
 
 
 @pytest.mark.parametrize("repeated_amount", ["1.2500", "1.25", "9.0000"])
-async def test_native_resume_requires_unchanged_provider_postings(
-    repository: SQLAlchemyRepository, repeated_amount: str
+@pytest.mark.parametrize("prior_pass", ["resumed", "restarted", "legacy"])
+async def test_native_pass_requires_unchanged_provider_postings(
+    repository: SQLAlchemyRepository, repeated_amount: str, prior_pass: str
 ) -> None:
     """Verify exact provider fields across persisted native passes.
 
-    Given: A partial pass with one posting and a continuation.
+    Given: Earlier evidence from a continued walk, a restarted walk, or legacy pagination.
     When: The terminal pass repeats that ID with the same or changed provider text.
     Then: Exact repeats are idempotent and changed text rolls back the entire terminal pass.
     """
@@ -430,35 +431,56 @@ async def test_native_resume_requires_unchanged_provider_postings(
     first = replace(
         _cursor(second=100, as_of=_NOW, status="ledger_backlog"),
         reported_count=None,
-        window_read=first_window,
+        window_read=None if prior_pass == "legacy" else first_window,
     )
     assert await repository.commit_venue_ledger_pass([original], first) == 1
     later = _NOW + timedelta(minutes=1)
+    previous_id, observation_id = _OBSERVATION, _SECOND_OBSERVATION
+    known_receipts = [] if prior_pass == "legacy" else [_OBSERVATION]
+    if prior_pass == "restarted":
+        gap = replace(
+            first,
+            observation_id=_SECOND_OBSERVATION,
+            evidence_status="ledger_cursor_gap",
+            window_read=replace(
+                first_window,
+                completed_at=later,
+                resume_token="continue",
+                next_token=None,
+                pages=(),
+                previous_observation_id=_OBSERVATION,
+                expected_previous_observation_id=_OBSERVATION,
+                seen_tokens=(),
+            ),
+        )
+        assert await repository.commit_venue_ledger_pass([], gap) == 0
+        previous_id, observation_id = _SECOND_OBSERVATION, _THIRD_OBSERVATION
+        known_receipts.append(previous_id)
+    token = "continue" if prior_pass == "resumed" else None
     repeat: VenueLedgerInsertRow = {
         **original,
-        "observation_id": _SECOND_OBSERVATION,
+        "observation_id": observation_id,
         "observed_at": later,
         "amount_text": repeated_amount,
     }
     new_posting: VenueLedgerInsertRow = {
-        **_entry("N2", "2.0", _SECOND_OBSERVATION),
+        **_entry("N2", "2.0", observation_id),
         "ledger_time_text": "120.0",
     }
     terminal = replace(
         _cursor(second=200, as_of=_NOW),
-        observation_id=_SECOND_OBSERVATION,
+        observation_id=observation_id,
         pass_started_at=later,
         reported_count=None,
         window_read=replace(
             first_window,
             completed_at=later,
-            resume_token="continue",
+            resume_token=token,
             next_token=None,
-            pages=(
-                VenueLedgerNativePageRead("continue", None, (repeat, new_posting), later, later),
-            ),
-            previous_observation_id=_OBSERVATION,
-            expected_previous_observation_id=_OBSERVATION,
+            pages=(VenueLedgerNativePageRead(token, None, (repeat, new_posting), later, later),),
+            previous_observation_id=previous_id if token is not None else None,
+            expected_previous_observation_id=previous_id,
+            seen_tokens=first_window.seen_tokens if token is not None else (),
         ),
     )
     entries = [repeat, new_posting]
@@ -473,7 +495,7 @@ async def test_native_resume_requires_unchanged_provider_postings(
     stored = await repository.get_venue_ledger_cursor(_WALLET, "kraken", "live")
     assert stored is not None
     assert stored.cursor_second == (200 if same else 100)
-    assert stored.observation_id == (_SECOND_OBSERVATION if same else _OBSERVATION)
+    assert stored.observation_id == (observation_id if same else previous_id)
     postings = await repository.list_venue_ledger_entries(_WALLET, "kraken", "live")
     assert [row.venue_ledger_id for row in postings] == (["N1", "N2"] if same else ["N1"])
     assert postings[0].amount_text == original["amount_text"]
@@ -486,7 +508,7 @@ async def test_native_resume_requires_unchanged_provider_postings(
                 )
             )
         ).all()
-    assert receipts == ([_OBSERVATION, _SECOND_OBSERVATION] if same else [_OBSERVATION])
+    assert receipts == (known_receipts + [observation_id] if same else known_receipts)
 
 
 @pytest.mark.parametrize("existing", [False, True])

@@ -34,7 +34,7 @@ _NATIVE_FORMAT = "kraken_native_cursor_v1"
 
 
 class VenueLedgerPostingChangedError(ValueError):
-    """A posting in a resumed native window contradicts an earlier stored version."""
+    """A posting in a native window contradicts an earlier stored version."""
 
 
 def _canonical_wallet(wallet_public_id: str) -> str:
@@ -318,7 +318,7 @@ async def _write_native_pass(
         None if expected is None else str(UUID(expected))
     ):
         raise ValueError("Stale venue ledger cursor")
-    if window.resume_token is not None and entries:
+    if entries:
         await _check_native_posting_versions(session, cursor, entries)
     inserted = await _insert_entries(session, dialect, entries)
     if existing is None:
@@ -332,7 +332,7 @@ async def _write_native_pass(
 async def _check_native_posting_versions(
     session: AsyncSession, cursor: VenueLedgerCursorWrite, entries: Sequence[VenueLedgerInsertRow]
 ) -> None:
-    """Reject conflicting provider fields before a resumed pass publishes progress."""
+    """Reject conflicting provider fields before a native pass publishes progress."""
     incoming = {entry["venue_ledger_id"]: entry for entry in entries}
     stored = await session.scalars(
         select(VenueLedgerEntry).where(

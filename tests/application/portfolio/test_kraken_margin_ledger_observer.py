@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -24,6 +25,7 @@ from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.config.credentials import CredentialVersion
 from snapper.core.types import ExchangeEnum
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
 from snapper.data.venue_ledger_store import VenueLedgerCursorRecord
@@ -934,6 +936,68 @@ async def test_conflict_with_a_stored_posting_preserves_the_prior_coverage() -> 
     assert window.expected_previous_observation_id == partial.observation_id
     assert window.next_token is None
     assert window.pages[0].entries[0]["venue_ledger_id"] == "DIFFERENT"
+
+
+async def test_conflicting_native_restart_keeps_confirmed_coverage(tmp_path: Path) -> None:
+    """Keep the original coverage until a restarted ledger returns consistent evidence.
+
+    Given: A stored posting from a partial walk whose resumed terminal page contradicts it.
+    When: The token is cleared and the same changed posting is returned on a tokenless read.
+    Then: Both reads save a gap and only a later consistent terminal page advances coverage.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'ledger.db'}")
+    await repo.create_all()
+    config = _Repo("margin_ledger_replay")
+    first = _entry("KEEP", _START)
+    original = _entry("SAME-ID", _END)
+    changed = replace(original, amount="9.0000")
+    other = _entry("NEW", _END - 1)
+
+    async def observe(reader: _Reader, started: datetime = _PASS) -> None:
+        """Read Kraken through the scripted client and write through the real repository."""
+        await run_kraken_margin_ledger_observation(
+            replace(_request(config, reader), repository=repo, pass_started_at=started)
+        )
+
+    try:
+        with patch.object(
+            repo,
+            "get_active_portfolio_reconciliation_method_config",
+            side_effect=config.get_active_portfolio_reconciliation_method_config,
+        ):
+            await observe(_Reader([_page(first)]), _BOUNDARY_AT)
+            await observe(_BusySecondPageReader([_page(original, cursor="continue")]))
+            for attempt, token in enumerate(("continue", None), start=1):
+                reader = _Reader([_page(changed, other)])
+                await observe(reader, _PASS + timedelta(minutes=attempt))
+                assert reader.calls == [(_START - 1, _END, token)]
+                cursor = await repo.get_venue_ledger_cursor(_WALLET, "kraken", "live")
+                assert cursor is not None and cursor.native_resume is not None
+                assert cursor.evidence_status == "ledger_cursor_gap"
+                assert cursor.native_resume.next_token is None
+                assert cursor.cursor_second == _START and cursor.cursor_ids == ("KEEP",)
+                async with repo.session() as session:
+                    receipt = await session.get(VenueLedgerWindowObservation, cursor.observation_id)
+                assert receipt is not None
+                raw_page = json.loads(receipt.pages_json)["pages"][0]
+                assert raw_page["requested_cursor"] == token
+                assert [row["amount_text"] for row in raw_page["entries"]] == ["9.0000", "1.0000"]
+                postings = await repo.list_venue_ledger_entries(_WALLET, "kraken", "live")
+                assert {row.venue_ledger_id: row.amount_text for row in postings} == {
+                    "KEEP": "1.0000",
+                    "SAME-ID": "1.0000",
+                }
+
+            recovered = _Reader([_page(original, other, first)])
+            await observe(recovered, _PASS + timedelta(minutes=3))
+            assert recovered.calls == [(_START - 1, _END, None)]
+            cursor = await repo.get_venue_ledger_cursor(_WALLET, "kraken", "live")
+            assert cursor is not None and cursor.evidence_status is None
+            assert cursor.cursor_second == _END and cursor.cursor_ids == ("SAME-ID",)
+            postings = await repo.list_venue_ledger_entries(_WALLET, "kraken", "live")
+            assert {row.venue_ledger_id for row in postings} == {"KEEP", "SAME-ID", "NEW"}
+    finally:
+        await repo.engine.dispose()
 
 
 @pytest.mark.asyncio

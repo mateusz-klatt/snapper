@@ -1316,9 +1316,9 @@ financing cost remains unavailable until native posting evidence is supported;
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
 private `Ledgers` and `TradeBalance` evidence on the same 240-second
 account-observer cycle. Reads use the executor's Kraken client, private REST
-lock, nonce and call counter. A pass reserves budget for `GetApiKeyInfo`
-when the client has not cached its Kraken account ID, one `TradeBalance`
-request, and at most two `Ledgers` pages. The shared per-key limiter charges
+lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
+even when the Kraken account ID is cached, one point for `TradeBalance`, and
+budget for at most two `Ledgers` pages. The shared per-key limiter charges
 actual calls and applies the configured Kraken account tier. Observation
 gives order submissions and busy private REST work priority. An open resting
 order alone does not pause collection.
@@ -1333,7 +1333,7 @@ in the receipt but excludes it from newly accepted postings.
 
 A resumed pass reuses the same bounds and opaque token for the same Kraken
 account and loaded credential revision. An invalid or repeated token,
-inconsistent page, or changed posting during a resume records
+inconsistent page, or changed stored posting on any native pass records
 `ledger_cursor_gap` and restarts the fixed window while preserving confirmed
 coverage. Unfinished legacy offset walks restart at the original reconciliation
 boundary. A different account or credential rebuilds coverage from that boundary.
@@ -1344,12 +1344,14 @@ still require the owner to reset the cursor evidence after granting permission.
 The same transaction appends a receipt to `venue_ledger_window_observations`.
 It records the fixed bounds, credential scope, request and response tokens, the
 predecessor when resuming, each parsed page's request and completion times, and
-its postings before filtering. The receipt format distinguishes a terminal empty
-page from a pass that received no page. It preserves conflicting and repeated
-IDs for independent checks. The stored `TradeBalance` time comes from the
-response. The mutable checkpoint and these ledger receipts are inputs to a
-separate cut and completeness proof. They cannot establish account
-reconciliation on their own. Retained receipts have no automatic expiration.
+its postings before filtering. The native receipt's received count describes
+accepted postings in the terminal pass and is zero on other passes. The receipt
+format distinguishes a terminal empty page from a pass that received no page.
+It preserves conflicting and repeated IDs for independent checks. The stored
+`TradeBalance` time comes from the response. The mutable checkpoint and these
+ledger receipts are inputs to a separate cut and completeness proof. They cannot
+establish account reconciliation on their own. Retained receipts have no
+automatic expiration.
 
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
