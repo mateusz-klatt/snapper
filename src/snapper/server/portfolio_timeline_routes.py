@@ -133,12 +133,6 @@ _INTERNAL_ERROR_DETAIL: Final[str] = "Failed to build P&L series"
 
 _INTERNAL_TIMELINE_ERROR_DETAIL: Final[str] = "Failed to build P&L timeline"
 
-_BAD_REQUEST_DESCRIPTION: Final[str] = (
-    "Missing or invalid scope/window/horizon parameters, or a read that took too long"
-)
-
-_BUSY_DESCRIPTION: Final[str] = "Another P&L read is still running"
-
 _LEGACY_IOS_PNL_REASONS: Final[dict[PnlIncompletenessReason, PnlIncompletenessReason]] = {
     "instrument_sum_unrepresentable": "instrument_reconciliation_failed",
     "attribution_sum_unrepresentable": "attribution_reconciliation_failed",
@@ -575,9 +569,8 @@ def _marker_data(marker: PnlTimelineMarker) -> PnlTimelineMarkerData:
     "/pnl/series",
     dependencies=[Depends(set_client_contract_response_headers)],
     responses={
-        400: {"description": _BAD_REQUEST_DESCRIPTION},
+        400: {"description": "Missing or invalid scope/window/horizon parameters"},
         500: {"description": _INTERNAL_ERROR_DETAIL},
-        503: {"description": _BUSY_DESCRIPTION},
     },
 )
 @observe_pnl_read("series")
@@ -729,9 +722,8 @@ async def get_pnl_series(
 @router.get(
     "/pnl/timeline",
     responses={
-        400: {"description": _BAD_REQUEST_DESCRIPTION},
+        400: {"description": "Missing or invalid scope/window/horizon parameters"},
         500: {"description": _INTERNAL_TIMELINE_ERROR_DETAIL},
-        503: {"description": _BUSY_DESCRIPTION},
     },
 )
 @observe_pnl_read("timeline")
