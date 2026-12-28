@@ -2676,10 +2676,11 @@ executor also compares a kept order with the venue. The decision changes to
 cancel if the side differs, the quantity is larger, or the reduce-only flag is
 missing on a product where the venue enforces it.
 
-The follow-up alert lists the kept orders. If the decision changes from keep to
-cancel, the owners of that wallet and users with `reset:live_halt` get a
-separate alert. Confirm the outcome at the venue before replacing protection.
-The decisions are stored as `live-halt-order-decision` control records.
+The follow-up alert lists the kept orders, or calls them unknown if they
+couldn't be read. If the decision changes from keep to cancel, the owners of
+that wallet and users with `reset:live_halt` get a separate alert. Confirm the
+outcome at the venue before replacing protection. The decisions are stored as
+`live-halt-order-decision` control records.
 
 ### Orders while the latch is set
 

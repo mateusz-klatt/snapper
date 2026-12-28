@@ -205,6 +205,30 @@ async def test_a_stop_reads_its_details_without_the_writer_lock(
     assert budgets == [5.0]
 
 
+async def test_a_stop_keeps_its_cancels_when_the_details_fail(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never report a finished sweep as failed because of the details that follow it.
+
+    Given: A resting order, and details that fail as a whole and not in a single read.
+    When: The operator stops live trading.
+    Then: The report has the requested cancel, no error of the sweep and incomplete details.
+    """
+    await add_rows(halt_repo, halt_order("resting"))
+    monkeypatch.setattr(
+        live_halt_sweep, "read_halt_protection", AsyncMock(side_effect=RuntimeError)
+    )
+
+    report = await stop(halt_repo)
+
+    assert report.state.latched
+    assert [(result.client_order_id, result.outcome) for result in report.results] == [
+        ("resting", "requested")
+    ]
+    assert report.sweep_error is None
+    assert report.protection == IncompleteHaltProtection()
+
+
 async def test_a_stop_that_is_released_at_once_has_no_details(
     halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
 ) -> None:

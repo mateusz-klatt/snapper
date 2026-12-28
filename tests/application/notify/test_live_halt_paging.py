@@ -780,7 +780,8 @@ def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
         kept reducing orders, plus one single oversized order identifier.
     When: ``_protection_body`` formats each summary.
     Then: Every summary stays at most 500 characters, retains its section
-        headers and remainder counts, and leaves short positions intact.
+        headers and remainder counts, leaves short positions intact and names
+        kept orders that could not be read.
     """
     cancels = tuple(
         HaltProtectiveCancel(
@@ -791,7 +792,7 @@ def test_protection_body_caps_long_lists_while_keeping_all_sections() -> None:
     one_pos = (HaltOpenPosition(HALT_WALLET, "BTC-EUR", "short", 2.5),)
     body = live_halt_paging._protection_body(HaltProtection("known", cancels, one_pos))
     assert len(body) <= 500
-    assert "Open positions: BTC-EUR short 2.5." in body
+    assert body.endswith("Open positions: BTC-EUR short 2.5. Kept reducing orders: unknown.")
     assert "(+" in body and "more)" in body
 
     many_pos = tuple(

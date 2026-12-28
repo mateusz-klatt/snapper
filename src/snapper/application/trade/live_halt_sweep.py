@@ -44,6 +44,7 @@ from snapper.application.trade.live_halt_keep import KeepEpisodeContext
 from snapper.application.trade.live_halt_keep import decide_working_orders
 from snapper.application.trade.live_halt_keep import record_order_decisions
 from snapper.application.trade.live_halt_protection import HaltProtection
+from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.application.trade.live_halt_protection import read_halt_protection
 from snapper.application.trade.live_loss_watch import watch_live_loss
 from snapper.core.json_types import JsonObject
@@ -155,7 +156,8 @@ async def stop_live_trading(
 
     Owns every session it uses. The latch is committed before the sweep
     starts, so a sweep failure is reported and never undoes the stop. The
-    details are read last, when the sweep has released the writer lock.
+    details are read last, when the sweep has released the writer lock. If
+    that fails, the result of the sweep stays.
 
     Args:
         repository: Repository for the configured database.
@@ -170,7 +172,6 @@ async def stop_live_trading(
     )
     try:
         report = await sweep_live_halt(repository, actor)
-        protection = await _protection_after_sweep(repository, report.state)
     except Exception as exc:
         logger.critical("Live halt sweep failed; the latch stays set: {}", type(exc).__name__)
         return LiveHaltSweepReport(
@@ -179,17 +180,22 @@ async def stop_live_trading(
             results=(),
             sweep_error=type(exc).__name__,
         )
+    protection = await _protection_after_sweep(repository, report.state)
     return replace(report, already_latched=latch.already_latched, protection=protection)
 
 
 async def _protection_after_sweep(repository: Repository, state: LiveHaltState) -> HaltProtection:
-    """Look up the details for the answer to an explicit stop."""
+    """Look up the details for the answer to an explicit stop, whatever goes wrong."""
     if not state.latched:
         return HaltProtection()
-    async with repository.session() as session:
-        return await read_halt_protection(
-            session, *_episode(state), detail_timeout_seconds=_STOP_DETAILS_TIMEOUT_SECONDS
-        )
+    try:
+        async with repository.session() as session:
+            return await read_halt_protection(
+                session, *_episode(state), detail_timeout_seconds=_STOP_DETAILS_TIMEOUT_SECONDS
+            )
+    except Exception as exc:
+        logger.warning("Live halt details unavailable after the stop: {}", type(exc).__name__)
+        return IncompleteHaltProtection()
 
 
 async def sweep_live_halt(

@@ -101,7 +101,8 @@ def build_live_halt_alert_row(
         user_public_id: Recipient.
         operator_public_id: Owning operator of the recipient, when known.
         protection: Details available for the follow-up page.
-        kept_orders: Working orders intentionally kept during this halt episode.
+        kept_orders: Working orders intentionally kept during this halt episode, or
+            None when they could not be read.
 
     Returns:
         The alert row for the normal persistence and delivery path.
@@ -379,7 +380,10 @@ def _protection_content(
     *,
     kept_orders: tuple[HaltKeptOrder, ...] | None = None,
 ) -> tuple[str, JsonObject]:
-    """Summarize confirmed cancels, kept reducing orders and projected positions."""
+    """Summarize confirmed cancels, kept reducing orders and projected positions.
+
+    Details that could not be read are named as unknown. That includes kept orders of None.
+    """
     order_items = tuple(
         f"{order.instrument} {order.order_type}"
         f"{' reduce-only' if order.reduce_only else ''}"
@@ -399,9 +403,10 @@ def _protection_content(
     state = protection.protective_cancels_state
     has_orders = bool(order_items)
     empty_positions = "unknown" if protection.open_positions is None else "none"
+    empty_kept = "unknown" if kept_orders is None else None
     orders_full = ", ".join(order_items)
     positions_full = ", ".join(position_items) or empty_positions
-    kept_full = ", ".join(kept_items) if kept_items else None
+    kept_full = ", ".join(kept_items) or empty_kept
     full = _render_protection_summary(
         _orders_clause(orders_full, state, has_orders=has_orders),
         positions_full,
@@ -420,7 +425,7 @@ def _protection_content(
     fixed = _render_protection_summary(
         _orders_clause("", state, has_orders=has_orders),
         "" if position_items else empty_positions,
-        "" if kept_items else None,
+        "" if kept_items else empty_kept,
     )
     sections = [
         (name, items)
@@ -441,7 +446,7 @@ def _protection_content(
         remaining = max(0, remaining - len(text))
     capped_orders = rendered.get("orders", "")
     capped_positions = rendered.get("positions", empty_positions)
-    capped_kept = rendered.get("kept")
+    capped_kept = rendered.get("kept", empty_kept)
     return (
         _cap_alert_body(
             _render_protection_summary(
@@ -672,7 +677,7 @@ class LiveHaltPagingScanner:
             )
         if not self._worth_a_page(episode, protection, kept_orders, now):
             return
-        incomplete = protection.protective_cancels_state != "known"
+        incomplete = protection.protective_cancels_state != "known" or kept_orders is None
         owners = await _wallet_recipients(
             self._repo, _protected_wallets(protection, kept_orders), now
         )

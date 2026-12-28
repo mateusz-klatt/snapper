@@ -97,7 +97,8 @@ async def test_a_failed_read_after_the_release_pages_nobody(
     ("details", "kept_orders", "says"),
     [
         (IncompleteHaltProtection(), (), "Open positions: unknown."),
-        (_POSITION, None, "Open positions: BTC-USD long 1.5."),
+        (_POSITION, None, "Open positions: BTC-USD long 1.5. Kept reducing orders: unknown."),
+        (_NOTHING, None, "Open positions: none. Kept reducing orders: unknown."),
     ],
 )
 async def test_an_active_stop_reports_failed_reads_after_five_minutes_in_a_row(
