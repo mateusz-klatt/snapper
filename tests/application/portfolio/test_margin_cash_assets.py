@@ -248,23 +248,37 @@ def test_a_posting_one_unit_off_is_reported_as_a_difference() -> None:
 
 
 @pytest.mark.parametrize(
-    ("quantity", "cost"),
-    [("5.00000000", "4.8814"), ("5.00000000", "4.8815"), ("4.00000000", "-4.8814")],
-    ids=["wrong direction near a half", "wrong direction", "wrong quantity beside a half"],
+    ("quantity", "fee", "cost"),
+    [
+        ("5.00000000", "0.00000000", "4.8814"),
+        ("5.00000000", "0.00000000", "4.8815"),
+        ("4.00000000", "0.00000000", "-4.8814"),
+        ("5.00000000", "0.00100000", "-4.8814"),
+        ("5.00000000", "0.00000001", "-4.8814"),
+    ],
+    ids=[
+        "wrong direction near a half",
+        "wrong direction",
+        "wrong quantity beside a half",
+        "extra fee beside a half",
+        "smallest extra fee beside a half",
+    ],
 )
-def test_a_real_difference_wins_over_open_rounding(quantity: str, cost: str) -> None:
+def test_a_real_difference_wins_over_open_rounding(quantity: str, fee: str, cost: str) -> None:
     """Never hide a proven difference behind the rounding of an amount.
 
     Given: A purchase of 5 XRP for 4.88145 EUR, with balances that fit its postings.
-    When: A posting has the wrong direction or quantity, and the cost may be on a half.
+    When: A posting has the wrong direction or quantity, or takes a fee that the trade
+        doesn't name, and the cost may be on a half.
     Then: The certificate reports the difference.
     """
     euros = f"{Decimal('100.0000') + Decimal(cost) - Decimal('0.0195')}"
+    ripples = f"{Decimal(quantity) - Decimal(fee)}"
     request = replace(
         _REQUEST,
-        closing_balances=(CashBalance(_EUR, euros), CashBalance(_XRP, quantity)),
+        closing_balances=(CashBalance(_EUR, euros), CashBalance(_XRP, ripples)),
         postings=(
-            _posting("XXRP", quantity, "0.00000000", quantity),
+            _posting("XXRP", quantity, fee, ripples),
             _posting("ZEUR", cost, "0.0195", euros),
         ),
     )

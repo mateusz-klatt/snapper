@@ -13,17 +13,20 @@ up, because the recorded trades fit that:
 - Ten fees went to the nearest unit.
 
 The posting itself decides every trade. It is what really moved, so nothing is open
-when it has the half up value. A correct posting can also miss this value. The report
-may have been rounded itself and only look like an exact half, and an asset with more
-decimals than the report has digits that the report never showed.
+when it has the half up value. That settles this one amount. It proves no general rule
+of Kraken, neither for the next trade nor for another asset. A correct posting can also
+miss this value. The report may have been rounded itself and only look like an exact
+half, and an asset with more decimals than the report has digits that the report never
+showed.
 
 So each amount has a range of postings that rounding can explain. It starts from the
 report, give or take one unit of its eighth decimal. The quantity is exact and gets
-no such margin. Both ends are then rounded to the decimals of the posting: to the
-nearest unit for euros, which the recorded trades prove, and outwards for all other
-assets. An interval with a posting inside this range is refused. A posting outside of
-it, or in the wrong direction, is a difference that the comparison has to report, even
-if the rounding of another amount is open.
+no such margin, and neither does the fee of the asset that paid none, which has to be
+zero. Both ends are then rounded to the decimals of the posting: to the nearest unit
+for euros, which the recorded trades prove, and outwards for all other assets. An
+interval with a posting inside this range is refused. A posting outside of it, or in
+the wrong direction, is a difference that the comparison has to report, even if the
+rounding of another amount is open.
 
 Sources:
     https://docs.kraken.com/api-reference/market-data/get-asset-info
@@ -344,7 +347,7 @@ def _legs(
     names: dict[str, _Listed],
     ledger: _Ledger,
 ) -> Iterator[_Leg]:
-    """Put the quantity, the cost and the fee of a trade beside their postings.
+    """Put the quantity, the cost and both fees of a trade beside their postings.
 
     Amounts count in the direction in which the trade moves them, so a posting in the
     other direction is negative. A trade without its postings has no legs. The
@@ -359,8 +362,9 @@ def _legs(
     texts = (row.size_decimal, row.counter_amount_decimal, row.fee_decimal)
     size, cost, fee = (Decimal(_amount(text, "missing_execution_text")) for text in texts)
     direction = 1 if row.side == "buy" else -1
+    exact = Decimal(0)
     for listed, reported, margin, sign in (
-        (pair[0], size, Decimal(0), direction),
+        (pair[0], size, exact, direction),
         (pair[1], cost, _REPORT_UNIT, -direction),
     ):
         moved = ledger.moved.get((row.refid, listed.asset.asset))
@@ -368,6 +372,8 @@ def _legs(
             yield _Leg(listed, reported, margin, sign * moved.amount)
             if listed == charged:
                 yield _Leg(listed, fee, _REPORT_UNIT, moved.fee)
+            else:
+                yield _Leg(listed, Decimal(0), exact, moved.fee)
 
 
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
