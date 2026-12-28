@@ -11,6 +11,7 @@ import threading
 import weakref
 from collections.abc import Awaitable
 from collections.abc import Callable
+from concurrent.futures import Future
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from pathlib import Path
@@ -454,6 +455,25 @@ async def test_a_read_stopped_before_its_start_never_starts() -> None:
     assert thread._work_queue.qsize() == 1
     busy.set()
     assert await following
+    assert not never.started.is_set()
+
+
+async def test_a_read_stopped_at_the_last_moment_never_starts() -> None:
+    """Even a read that the thread has already scheduled can still be called off.
+
+    Given: A read that the thread's loop is about to start.
+    When: Its request ends before the loop gets to it.
+    Then: The read never starts.
+    """
+    never = _EndlessRead()
+    stop: Future[None] = Future()
+    reading = asyncio.create_task(pnl_read_guard._read_until_stopped(_NO_REPOSITORY, never, stop))
+    await asyncio.sleep(0)
+
+    stop.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await reading
     assert not never.started.is_set()
 
 

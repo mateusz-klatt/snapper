@@ -290,20 +290,24 @@ def _interruptible_calculation() -> Iterator[None]:
 async def _read_until_stopped[R](
     repo: Repository, read: Callable[[Repository], Awaitable[R]], stop: Future[None]
 ) -> R:
-    """Read until the answer is there or the request cancels ``stop``.
-
-    The request may have done that before the thread got here. Then nothing is read at all.
-    """
+    """Read until the answer is there or the request cancels ``stop``."""
     stopped = asyncio.wrap_future(stop)
     async with _own_connections(repo) as own:
-        if stop.cancelled():
-            raise asyncio.CancelledError
-        work = asyncio.ensure_future(read(own))
+        work = asyncio.ensure_future(_read_if_wanted(own, read, stop))
         await _first_of(work, stopped)
         work.cancel()
         await asyncio.wait({work})
         stopped.cancel()
         return work.result()
+
+
+async def _read_if_wanted[R](
+    own: Repository, read: Callable[[Repository], Awaitable[R]], stop: Future[None]
+) -> R:
+    """Start the read, unless the request has cancelled ``stop`` by now."""
+    if stop.cancelled():
+        raise asyncio.CancelledError
+    return await read(own)
 
 
 @asynccontextmanager
