@@ -955,6 +955,27 @@ def test_fill_only_validation_order_and_leading_rollover_guard() -> None:
         ),
         "unsupported_posting",
     )
+    settled_entry = replace(entry, ledger_type="settled", subtype="")
+    bad_leave = replace(leave, ledger_time_text="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(leading_rollover, settled_entry, bad_leave)
+            ),
+        ),
+        "unsupported_posting",
+    )
+    bad_rollover_time = replace(leading_rollover, ledger_time_text="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(bad_rollover_time, entry, leave)
+            ),
+        ),
+        "margin_rollover_unproven",
+    )
     matched = compare_margin_cash(
         replace(
             request,

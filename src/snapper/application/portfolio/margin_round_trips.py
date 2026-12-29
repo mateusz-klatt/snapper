@@ -69,6 +69,7 @@ Sources:
 """
 
 import math
+import re
 from collections import Counter
 from collections.abc import Iterable
 from collections.abc import Mapping
@@ -78,7 +79,6 @@ from dataclasses import field
 from decimal import ROUND_HALF_UP
 from decimal import Context
 from decimal import Decimal
-from decimal import InvalidOperation
 from decimal import localcontext
 from fractions import Fraction
 from typing import Final
@@ -112,6 +112,10 @@ _MODULAR_PRECHECKS: Final = (64, 9, 25)
 """Prime-power moduli checked before exact search to prune modular obstructions."""
 _MAX_MOD_RESIDUES: Final = 4_096
 """Maximum distinct residues tracked per modulus during modular subset-sum prechecks."""
+_PLAIN_DECIMAL: Final = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+"""Bounded plain decimal lexeme matching cash replay rules."""
+_PLAIN_NONNEGATIVE: Final = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+"""Bounded nonnegative timestamp lexeme matching cash replay rules."""
 
 type _SubsetStatus = Literal["found", "absent", "exhausted"]
 type _StepKey = tuple[int, Decimal, int, int, str, str, str]
@@ -244,6 +248,15 @@ class _ScheduledRollover:
 
 
 @dataclass(frozen=True)
+class _ScheduledClosingBatch:
+    """One chronologically scheduled closing batch bound check for a multi-fill position."""
+
+    side: Literal["buy", "sell"]
+    batch: _ClosingBatch
+    reason: str
+
+
+@dataclass(frozen=True)
 class _TimelineStep:
     """One chronological settlement step, rollover charge, multi-fill position, or refusal."""
 
@@ -253,6 +266,7 @@ class _TimelineStep:
     doubt: Decimal = Decimal(0)
     refusal: str | None = None
     check_event: _Event | None = None
+    check_batch: _ScheduledClosingBatch | None = None
     position: _Position | None = None
     rollover: _ScheduledRollover | None = None
 
@@ -312,12 +326,28 @@ def _unit(asset: str, request: RoundTripRequest) -> Decimal:
 
 
 def _try_decimal(text: str) -> Decimal | None:
-    """Parse one finite decimal text, returning None when malformed."""
-    try:
-        value = Decimal(text)
-    except InvalidOperation:
-        return None
-    return value if value.is_finite() else None
+    """Parse one bounded plain decimal text, returning None when malformed."""
+    if isinstance(text, str) and len(text) <= 64 and _PLAIN_DECIMAL.fullmatch(text) is not None:
+        return Decimal(text)
+    return None
+
+
+def _try_nonnegative_time(text: str) -> Decimal | None:
+    """Parse one bounded nonnegative ledger timestamp, returning None when malformed."""
+    if isinstance(text, str) and len(text) <= 64 and _PLAIN_NONNEGATIVE.fullmatch(text) is not None:
+        return Decimal(text)
+    return None
+
+
+def _validate_rollover_times(postings: Sequence[VenueLedgerEntryRecord]) -> None:
+    """Validate bounded timestamps on rollover requests before grouping or arithmetic."""
+    rollover_refs = frozenset(row.refid for row in postings if row.ledger_type == "rollover")
+    for row in postings:
+        if _try_nonnegative_time(row.ledger_time_text) is None:
+            is_rollover = row.ledger_type == "rollover" or (
+                row.ledger_type == "collateralconversion" and row.refid in rollover_refs
+            )
+            raise _RefusedError("margin_rollover_unproven" if is_rollover else "invalid_decimal")
 
 
 def _rollover_group(
@@ -609,6 +639,8 @@ def _events(request: RoundTripRequest) -> _PreparedEvents:
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(not (trades.keys() - rows.keys()), "unattributed_trade_legs")
     has_rollovers = any(row.ledger_type == "rollover" for row in request.postings)
+    if has_rollovers:
+        _validate_rollover_times(request.postings)
     extra_refs = rows.keys() - trades.keys()
     if extra_refs and not has_rollovers:
         raise _RefusedError("unattributed_trade_legs")
@@ -1110,7 +1142,7 @@ def _settle_rollover_step(
     unit = _unit(rollover.charge.asset, request)
     fee = Decimal(rollover.charge.fee_text)
     max_fee = owner.trade.cost * _ROLLOVER_RATE_LIMIT + unit
-    _require(fee % unit == 0 and fee <= max_fee, "margin_rollover_unproven")
+    _require(fee <= max_fee and fee % unit == 0, "margin_rollover_unproven")
     comparison.move(rollover.charge.asset, -fee)
     _convert_rollover(rollover, request, comparison)
 
@@ -1325,6 +1357,7 @@ def _check_fee_and_convert(
     comparison: _Comparison,
     *,
     canonical_order: bool = False,
+    enforce_grid: bool = False,
 ) -> None:
     """Check one fill's posted fee, record its movement, and validate its conversion."""
     trade, charge = event.trade, event.charge
@@ -1332,7 +1365,13 @@ def _check_fee_and_convert(
         trade.fee, Decimal(charge.fee_text), _unit(charge.asset, request), _REPORT_UNIT
     )
     comparison.move(charge.asset, -expected_fee)
-    _convert(event, request, comparison, canonical_order=canonical_order)
+    _convert(
+        event,
+        request,
+        comparison,
+        canonical_order=canonical_order,
+        enforce_grid=enforce_grid,
+    )
 
 
 def _settle_single_event(
@@ -1341,6 +1380,7 @@ def _settle_single_event(
     comparison: _Comparison,
     *,
     canonical_order: bool = False,
+    enforce_grid: bool = False,
 ) -> None:
     """Apply exact #1290 per-event validation and movement booking."""
     assert step.event is not None
@@ -1350,11 +1390,42 @@ def _settle_single_event(
         step.reported, Decimal(charge.amount_text), _unit(charge.asset, request), step.doubt
     )
     comparison.move(charge.asset, expected)
-    _check_fee_and_convert(step.event, request, comparison, canonical_order=canonical_order)
+    _check_fee_and_convert(
+        step.event,
+        request,
+        comparison,
+        canonical_order=canonical_order,
+        enforce_grid=enforce_grid,
+    )
 
 
-def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason: str) -> None:
-    """Check sum and exact per-fill rational opening-price bounds for a multi-fill position."""
+def _check_closing_batch_bounds(
+    side: Literal["buy", "sell"],
+    batch: _ClosingBatch,
+    request: RoundTripRequest,
+    reason: str,
+) -> None:
+    """Check exact per-fill rational opening-price bounds for one closing batch."""
+    excesses: list[Fraction] = []
+    for event in batch.events:
+        trade, charge = event.trade, event.charge
+        trade_cost, trade_size = Fraction(trade.cost), Fraction(trade.size)
+        if side == "buy":
+            low = trade_cost - batch.max_open_price * trade_size
+            high = trade_cost - batch.min_open_price * trade_size
+        else:
+            low = batch.min_open_price * trade_size - trade_cost
+            high = batch.max_open_price * trade_size - trade_cost
+        half_unit = Fraction(_unit(charge.asset, request)) / 2
+        posted = Fraction(Decimal(charge.amount_text))
+        excesses.append(max(Fraction(0), (low - half_unit) - posted, posted - (high + half_unit)))
+    excesses.sort()
+    for offset, excess in enumerate(excesses, start=1):
+        _require(excess <= Fraction(_REPORT_UNIT) * (batch.prior_fills + offset), reason)
+
+
+def _check_closing_sum_bounds(position: _Position, request: RoundTripRequest, reason: str) -> None:
+    """Check total result sum and zero opening amounts for a multi-fill position."""
     closings = position.closings
     open_cost = sum((event.trade.cost for event in position.openings), Decimal(0))
     close_cost = sum((event.trade.cost for event in closings), Decimal(0))
@@ -1366,25 +1437,13 @@ def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason
     sum_allowance = sum((_unit(event.charge.asset, request) / 2 for event in closings), Decimal(0))
     _require(abs(total_posted - total_expected) <= sum_allowance, reason)
     _require(all(Decimal(event.charge.amount_text) == 0 for event in position.openings), reason)
+
+
+def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason: str) -> None:
+    """Check sum and exact per-fill rational opening-price bounds for a multi-fill position."""
+    _check_closing_sum_bounds(position, request, reason)
     for batch in position.closing_batches:
-        excesses: list[Fraction] = []
-        for event in batch.events:
-            trade, charge = event.trade, event.charge
-            trade_cost, trade_size = Fraction(trade.cost), Fraction(trade.size)
-            if position.side == "buy":
-                low = trade_cost - batch.max_open_price * trade_size
-                high = trade_cost - batch.min_open_price * trade_size
-            else:
-                low = batch.min_open_price * trade_size - trade_cost
-                high = batch.max_open_price * trade_size - trade_cost
-            half_unit = Fraction(_unit(charge.asset, request)) / 2
-            posted = Fraction(Decimal(charge.amount_text))
-            excesses.append(
-                max(Fraction(0), (low - half_unit) - posted, posted - (high + half_unit))
-            )
-        excesses.sort()
-        for offset, excess in enumerate(excesses, start=1):
-            _require(excess <= Fraction(_REPORT_UNIT) * (batch.prior_fills + offset), reason)
+        _check_closing_batch_bounds(position.side, batch, request, reason)
 
 
 def _settle_multi_position(
@@ -1406,7 +1465,10 @@ def _settle_multi_position(
     reason = (
         "margin_partial_close_unproven" if len(closings) > 1 else "margin_split_opening_unproven"
     )
-    _check_closing_bounds(position, request, reason)
+    if fees_checked:
+        _check_closing_sum_bounds(position, request, reason)
+    else:
+        _check_closing_bounds(position, request, reason)
     for opening in position.openings:
         comparison.move(opening.charge.asset, Decimal(0))
         if not fees_checked:
@@ -1472,6 +1534,7 @@ def _convert(
     comparison: _Comparison,
     *,
     canonical_order: bool = False,
+    enforce_grid: bool = False,
 ) -> None:
     """Check what Kraken took to pay for a row in EURC, and take it over from the ledger."""
     trade, charge = event.trade, event.charge
@@ -1487,6 +1550,8 @@ def _convert(
     for row in taken:
         _require(row.asset in (trade.quote, trade.base), "margin_third_asset_conversion_unproven")
         amount = -Decimal(row.amount_text)
+        if enforce_grid:
+            _require(amount % _unit(row.asset, request) == 0, "margin_conversion_unproven")
         if row.asset == trade.quote:
             value += amount
             allowance += _unit(row.asset, request) / 2 + _unit(charge.asset, request)
@@ -1516,10 +1581,30 @@ def _append_closed_position_steps(
         )
         return
     if canonical:
+        reason = (
+            "margin_partial_close_unproven"
+            if position.closing_count > 1
+            else "margin_split_opening_unproven"
+        )
+        lead = position.openings[0]
         for event in (*position.openings, *position.closings):
             timeline.append(_TimelineStep(_event_canonical_key(event), check_event=event))
+        for batch in position.closing_batches:
+            timeline.append(
+                _TimelineStep(
+                    (
+                        0,
+                        batch.events[0].time,
+                        1,
+                        0,
+                        lead.trade.base,
+                        lead.trade.quote,
+                        lead.trade.refid,
+                    ),
+                    check_batch=_ScheduledClosingBatch(position.side, batch, reason),
+                )
+            )
         last_close = position.closing_batches[-1].events[0]
-        lead = position.openings[0]
         timeline.append(
             _TimelineStep(
                 (0, last_close.time, 2, 0, lead.trade.base, lead.trade.quote, lead.trade.refid),
@@ -1528,6 +1613,45 @@ def _append_closed_position_steps(
         )
         return
     timeline.append(_TimelineStep(_multi_position_key(position), position=position))
+
+
+def _run_timeline_step(
+    step: _TimelineStep,
+    request: RoundTripRequest,
+    comparison: _Comparison,
+    *,
+    canonical: bool,
+) -> None:
+    """Execute one chronologically ordered settlement step."""
+    if step.rollover is not None:
+        _settle_rollover_step(step.rollover, request, comparison)
+    elif step.refusal is not None:
+        if step.event is not None:
+            _require_result_asset(step.event)
+        raise _RefusedError(step.refusal)
+    elif step.check_batch is not None:
+        _check_closing_batch_bounds(
+            step.check_batch.side, step.check_batch.batch, request, step.check_batch.reason
+        )
+    elif step.position is not None:
+        _settle_multi_position(step.position, request, comparison, fees_checked=canonical)
+    elif step.check_event is not None:
+        _require_result_asset(step.check_event)
+        _check_fee_and_convert(
+            step.check_event,
+            request,
+            comparison,
+            canonical_order=True,
+            enforce_grid=canonical,
+        )
+    else:
+        _settle_single_event(
+            step,
+            request,
+            comparison,
+            canonical_order=canonical,
+            enforce_grid=canonical,
+        )
 
 
 def _evaluate(request: RoundTripRequest) -> RoundTripResult:
@@ -1540,19 +1664,7 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     for position in collected.closed:
         _append_closed_position_steps(position, timeline, canonical=canonical)
     for step in sorted(timeline, key=lambda item: item.sort_key):
-        if step.rollover is not None:
-            _settle_rollover_step(step.rollover, request, comparison)
-        elif step.refusal is not None:
-            if step.event is not None:
-                _require_result_asset(step.event)
-            raise _RefusedError(step.refusal)
-        elif step.position is not None:
-            _settle_multi_position(step.position, request, comparison, fees_checked=canonical)
-        elif step.check_event is not None:
-            _require_result_asset(step.check_event)
-            _check_fee_and_convert(step.check_event, request, comparison, canonical_order=True)
-        else:
-            _settle_single_event(step, request, comparison, canonical_order=canonical)
+        _run_timeline_step(step, request, comparison, canonical=canonical)
     agrees = "different" not in comparison.findings
     _require(not agrees or "open" not in comparison.findings, "rounding_unproven")
     return RoundTripResult(None, agrees, comparison.movements)

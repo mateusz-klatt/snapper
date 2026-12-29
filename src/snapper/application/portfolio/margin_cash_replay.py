@@ -429,10 +429,10 @@ def _native_legs(
         for posting in replay.postings
         if posting.entry.ledger_type == "rollover"
     )
-    rollover_moments = frozenset(
+    margin_moments = frozenset(
         (posting.entry.refid, parsed)
         for posting in replay.postings
-        if posting.entry.ledger_type == "rollover"
+        if posting.entry.ledger_type == "margin"
         and (parsed := _try_nonnegative_time(posting.entry.ledger_time_text)) is not None
     )
     has_rollover = bool(rollover_refs)
@@ -450,14 +450,18 @@ def _native_legs(
             replay.interval.margin_free,
             allow_leveraged_posting=leveraged_non_margin,
         )
-        stamp = _posting_stamp(row, rollover_refs)
+        stamp = (
+            _posting_stamp(row, rollover_refs) if has_rollover else _number(row.ledger_time_text)
+        )
         _require(start < stamp <= end and last <= stamp, "native_ordering_unproven")
         last = stamp
         if row.ledger_type in LEVERAGE_TYPES or leveraged_non_margin:
-            is_rollover_group = row.ledger_type == "rollover" or (
-                row.ledger_type == "collateralconversion" and (row.refid, stamp) in rollover_moments
+            is_rollover_evidence = row.ledger_type == "rollover" or (
+                row.ledger_type == "collateralconversion"
+                and row.refid in rollover_refs
+                and (row.refid, stamp) not in margin_moments
             )
-            malformed = "margin_rollover_unproven" if is_rollover_group else "invalid_decimal"
+            malformed = "margin_rollover_unproven" if is_rollover_evidence else "invalid_decimal"
             _apply_posting(
                 row,
                 asset,
@@ -474,7 +478,15 @@ def _native_legs(
             continue
         _require(key not in legs, "ambiguous_trade_legs")
         _require(trade_times.setdefault(row.refid, stamp) == stamp, "split_trade_time")
-        legs[key] = _apply_posting(row, asset, ledger)
+        leg = _apply_posting(
+            row,
+            asset,
+            ledger,
+            defer_negative_fee=has_rollover and replay.interval.margin_free is not True,
+        )
+        legs[key] = leg
+        if leg.fee < 0:
+            leveraged.append(posting)
     return legs, leveraged
 
 

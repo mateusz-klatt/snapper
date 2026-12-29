@@ -72,6 +72,13 @@ def _require(proven: bool, reason: str) -> None:
         raise _IncompleteCashComparisonError(reason)
 
 
+def _try_time(text: str) -> Decimal | None:
+    """Return parsed exact nonnegative ledger second or None when malformed."""
+    if isinstance(text, str) and len(text) <= 64 and _LEDGER_TIME.fullmatch(text) is not None:
+        return Decimal(text)
+    return None
+
+
 def _time(text: str, *, reason: str = "invalid_decimal") -> Decimal:
     """Read an exact nonnegative ledger second without float conversion."""
     _require(
@@ -168,8 +175,12 @@ def _interval_postings(
     rollover_refs = frozenset(
         row.refid for row in request.native_window.postings if row.ledger_type == "rollover"
     )
-    has_rollover_window = bool(rollover_refs)
-    has_rollover = False
+    has_interval_rollover = any(
+        row.ledger_type == "rollover"
+        and (parsed := _try_time(row.ledger_time_text)) is not None
+        and start < parsed <= end
+        for row in request.native_window.postings
+    )
     for row in request.native_window.postings:
         _require(
             (row.wallet_public_id, row.exchange, row.mode) == (wallet, *_LIVE_SPOT),
@@ -183,19 +194,10 @@ def _interval_postings(
             _require(
                 (row.ledger_type, row.subtype) == ("trade", "tradespot")
                 or row.ledger_type in LEVERAGE_TYPES
-                or (has_rollover_window and row.refid in leveraged_refs),
+                or (has_interval_rollover and row.refid in leveraged_refs),
                 "unsupported_posting",
             )
-            if row.ledger_type == "rollover":
-                has_rollover = True
             postings.append(row)
-    if has_rollover_window and not has_rollover:
-        for row in postings:
-            _require(
-                (row.ledger_type, row.subtype) == ("trade", "tradespot")
-                or row.ledger_type in LEVERAGE_TYPES,
-                "unsupported_posting",
-            )
     return tuple(postings)
 
 
