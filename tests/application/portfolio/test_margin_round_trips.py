@@ -1767,6 +1767,11 @@ def test_affine_and_meet_in_the_middle_exact_subset_sum_at_default_budget() -> N
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
     assert _subset_search([1] * 16_000 + [2] * 16_000 + [3] * 16_000, 80_001) == "found"
+    assert (
+        _meet_in_the_middle([(301, 1_085), (300, 445), (100, 445)], 326_585, 65_536, 200_000)
+        is None
+    )
+    assert _subset_search([301] * 1_085 + [300] * 445 + [100] * 445, 326_585) == "found"
     assert _expand_half_sums([(10, 1), (3, 1)], 5, 16, 16) == ({0, 3}, 1)
     assert _expand_half_sums([(2, 5)], 10, 16, 2) is None
     assert _reachable_mod([(32, 2)], 1, 64) is False
@@ -1838,6 +1843,41 @@ def test_exhausted_search_validation_order_and_chronological_scaling(
     )
     assert evaluate_round_trips(
         RoundTripRequest(trades=cap_trades, postings=cap_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    split_cap_trades = (
+        LeveragedTrade("o1", "XXRP", "ZEUR", "buy", Decimal("1.5"), Decimal(50), Decimal("0.01")),
+        LeveragedTrade(
+            "o2", "XXRP", "ZEUR", "buy", Decimal("1.50101"), Decimal(50), Decimal("0.01")
+        ),
+        *cap_trades[1:],
+    )
+    split_cap_postings = (
+        _posting("o1", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("o2", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        *cap_postings[1:],
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=split_cap_trades, postings=split_cap_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    earlier_multi_trades = (
+        LeveragedTrade("eo1", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("eo2", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("ec1", "XETH", "ZEUR", "sell", Decimal(2), Decimal(102), Decimal("0.01")),
+        *cap_trades,
+    )
+    earlier_multi_postings = (
+        _posting("eo1", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("eo2", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("ec1", "1.5", "margin", "ZEUR", ("2.0000", "0.0100")),
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        *cap_postings[1:],
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=earlier_multi_trades, postings=earlier_multi_postings, decimals=_DECIMALS
+        )
     ) == RoundTripResult("margin_conversion_unproven", False, {})
 
     eth_e1 = LeveragedTrade("e1", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))

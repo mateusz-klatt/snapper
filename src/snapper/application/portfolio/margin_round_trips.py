@@ -38,8 +38,10 @@ Other shapes or failed bounds are refused under their own name:
 - ``margin_split_opening_unproven``: a position with several openings and one closing fails
   the result sum or opening-price bounds.
 - ``margin_partial_close_unproven``: a closing fill exceeds the open position, a single
-  closing fill leaves a residual open position, or a position with several closings fails the
-  result sum or opening-price bounds.
+  opening and single closing fill leave a residual open position, or a position with several
+  closings fails the result sum or opening-price bounds.
+- ``margin_position_open``: a position remains open at the end of the interval in any other
+  residual shape (for example, an unclosed opening or multiple fills leaving a residual).
 - ``margin_fill_order_unproven``: fills of one market at the same time mix purchases and
   sales, end a position while another fill of that market has the same time, or exceed the
   open position without proving within ``_SUBSET_STEP_LIMIT`` that no subset ended it.
@@ -181,13 +183,15 @@ class _Position:
 
 @dataclass(frozen=True)
 class _TimelineStep:
-    """One chronological singleton event settlement or deferred collection refusal."""
+    """One chronological settlement step, multi-fill position, or deferred refusal."""
 
     sort_key: _StepKey
     event: _Event | None = None
     reported: Decimal = Decimal(0)
     doubt: Decimal = Decimal(0)
     refusal: str | None = None
+    check_event: _Event | None = None
+    position: _Position | None = None
 
 
 @dataclass
@@ -229,7 +233,6 @@ class _RefusedError(Exception):
     def __init__(self, reason: str, *, upfront: bool = False) -> None:
         """Store the refusal reason and whether it precedes chronological settlement."""
         super().__init__(reason)
-        self.reason = reason
         self.upfront = upfront
 
 
@@ -515,8 +518,18 @@ def _meet_in_the_middle(
     right_res = _expand_half_sums(right, target, half_limit, work_limit - used)
     if right_res is None:
         return None
-    right_sums, _ = right_res
-    return "found" if any((target - item) in left_sums for item in right_sums) else "absent"
+    right_sums, right_used = right_res
+    probe_sums, lookup_sums = (
+        (left_sums, right_sums) if len(left_sums) <= len(right_sums) else (right_sums, left_sums)
+    )
+    remaining = work_limit - used - right_used
+    for item in probe_sums:
+        remaining -= 1
+        if remaining < 0:
+            return None
+        if (target - item) in lookup_sums:
+            return "found"
+    return "absent"
 
 
 def _next_subset_frame(
@@ -677,18 +690,33 @@ def _batch_refusal_key(batch: Sequence[_Event]) -> _StepKey:
     return (0, lead.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
 
 
-def _record_singleton_opening(position: _Position, steps: list[_TimelineStep]) -> None:
-    """Enqueue an unclosed singleton opening so #1290 checks precede a later refusal."""
+def _event_canonical_key(event: _Event) -> _StepKey:
+    """Return a storage-order-independent sort key for one multi-fill event."""
+    return (0, event.time, 1, 0, event.trade.base, event.trade.quote, event.trade.refid)
+
+
+def _multi_position_key(position: _Position) -> _StepKey:
+    """Return a storage-order-independent completion key for one closed multi-fill position."""
+    last_close = position.closing_batches[-1].events[0]
+    lead = position.openings[0]
+    return (0, last_close.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
+
+
+def _record_prior_events(position: _Position, steps: list[_TimelineStep]) -> None:
+    """Enqueue prior opening/closing checks so earlier settlement precedes a later refusal."""
     if len(position.openings) == 1 and position.closing_count <= 1:
         opening = position.openings[0]
         steps.append(_TimelineStep(_singleton_key(opening), opening))
+        return
+    for event in (*position.openings, *position.closings):
+        steps.append(_TimelineStep(_event_canonical_key(event), check_event=event))
 
 
 def _record_batch_refusal(
     result: _Collection, position: _Position, batch: Sequence[_Event], reason: str
 ) -> None:
-    """Record a chronological batch refusal after any single opening preceding it."""
-    _record_singleton_opening(position, result.steps)
+    """Record a chronological batch refusal after any prior events preceding it."""
+    _record_prior_events(position, result.steps)
     singleton_close = (
         batch[0]
         if len(position.openings) == 1 and not position.closing_batches and len(batch) == 1
@@ -719,10 +747,10 @@ def _collect_market_positions(
         except _RefusedError as exc:
             if exc.upfront:
                 raise
-            _record_batch_refusal(result, active, batch, exc.reason)
+            _record_batch_refusal(result, active, batch, str(exc))
             return
     if position is not None:
-        _record_singleton_opening(position, result.steps)
+        _record_prior_events(position, result.steps)
         if len(position.openings) == 1 and position.closing_count == 1:
             closing = position.closing_batches[0].events[0]
             result.steps.append(
@@ -921,7 +949,6 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     comparison = _Comparison()
     collected = _collect_positions(_events(request))
     timeline = list(collected.steps)
-    multi_positions: list[_Position] = []
     for position in collected.closed:
         if len(position.openings) == 1 and position.closing_count == 1:
             opening = position.openings[0]
@@ -936,16 +963,20 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
                 )
             )
         else:
-            multi_positions.append(position)
+            timeline.append(_TimelineStep(_multi_position_key(position), position=position))
     for step in sorted(timeline, key=lambda item: item.sort_key):
         if step.refusal is not None:
             if step.event is not None:
                 _require_result_asset(step.event)
             raise _RefusedError(step.refusal)
-        assert step.event is not None
-        _settle_single_event(step.event, step.reported, step.doubt, request, comparison)
-    for position in multi_positions:
-        _settle_multi_position(position, request, comparison)
+        if step.position is not None:
+            _settle_multi_position(step.position, request, comparison)
+        elif step.check_event is not None:
+            _require_result_asset(step.check_event)
+            _check_fee_and_convert(step.check_event, request, comparison, canonical_order=True)
+        else:
+            assert step.event is not None
+            _settle_single_event(step.event, step.reported, step.doubt, request, comparison)
     agrees = "different" not in comparison.findings
     _require(not agrees or "open" not in comparison.findings, "rounding_unproven")
     return RoundTripResult(None, agrees, comparison.movements)
