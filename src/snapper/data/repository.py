@@ -312,6 +312,10 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
+from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
+from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -730,9 +734,11 @@ __all__ = [
     "where_active",
     "where_active_now",
     "ENV_VARS",
+    "MARGIN_CASH_WRITE_TIMEOUT_S",
     "SYMBOL_UPDATER_LOCK_IDENTITY",
 ]
 
+MARGIN_CASH_WRITE_TIMEOUT_S: float = 1.0
 SYMBOL_UPDATER_LOCK_IDENTITY: Final[str] = "symbol_updater\x1fcatalog"
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
@@ -20516,12 +20522,21 @@ class SQLAlchemyRepository(Repository):
             raise NotImplementedError(
                 f"execution annulment fence is not implemented for dialect={dialect}"
             )
-        scope = "|".join((command.wallet_public_id, command.exchange, command.mode))
+        await self._lock_execution_annulment_scope(
+            s, command.wallet_public_id, command.exchange, command.mode
+        )
+        await s.execute(text("LOCK TABLE venue_events IN SHARE MODE"))
+
+    @staticmethod
+    async def _lock_execution_annulment_scope(
+        s: AsyncSession, wallet: str, exchange: str, mode: str
+    ) -> None:
+        """Serialize corrections and their dependent proofs on the same PostgreSQL key."""
+        scope = "|".join((wallet, exchange, mode))
         await s.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('execution_annulment'), hashtext(:scope))"),
             {"scope": scope},
         )
-        await s.execute(text("LOCK TABLE venue_events IN SHARE MODE"))
 
     @staticmethod
     def _execution_annulment_scope_matches(
@@ -38979,13 +38994,40 @@ class SQLAlchemyRepository(Repository):
             outcome,
             observation_id,
         )
-        return await self._append_portfolio_reconciliation_state(
+        state_id = await self._append_portfolio_reconciliation_state(
             s,
             evaluation,
             context,
             outcome,
             observation_id,
         )
+        if margin_evidence is not None and outcome.status == "matched":
+            await self._checkpoint_matched_cash(s, margin_evidence)
+        return state_id
+
+    @staticmethod
+    async def _checkpoint_matched_cash(s: AsyncSession, evidence: MarginCashVerdictWrite) -> None:
+        """Publish a due opening in the same transaction as the supporting comparison.
+
+        This runs only after a new match and its current state have been flushed.
+        A competing opening invalidates the entire attempt. The caller must let
+        that transaction roll back before recording a refusal for the poll.
+        """
+        cut = evidence.closing
+        scope = MarginCashOpeningScope(
+            cut["wallet_public_id"],
+            cut["method_config_public_id"],
+            cut["method_config_revision_id"],
+        )
+        try:
+            await advance_margin_cash_matched_checkpoint(
+                s,
+                scope,
+                certificate_public_id=evidence.certificate["public_id"],
+                now=datetime.now(UTC),
+            )
+        except MarginCashOpeningConflictError as exc:
+            raise RuntimeError("cash_checkpoint_conflict") from exc
 
     async def _try_record_portfolio_reconciliation(
         self,
@@ -39104,7 +39146,7 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("Margin cash verdict does not match the prepared writer evidence")
         key = (wallet, "kraken", "live")
         lock = self._portfolio_reconciliation_locks.setdefault(key, asyncio.Lock())
-        async with asyncio.timeout(1), lock:
+        async with asyncio.timeout(MARGIN_CASH_WRITE_TIMEOUT_S), lock:
             result = await self._try_record_portfolio_reconciliation(canonical, evidence)
             if isinstance(result, int):
                 return result
@@ -39132,7 +39174,7 @@ class SQLAlchemyRepository(Repository):
         lock = self._portfolio_reconciliation_locks.setdefault(
             (wallet, "kraken", "live"), asyncio.Lock()
         )
-        async with asyncio.timeout(1), lock, self.session() as s:
+        async with asyncio.timeout(MARGIN_CASH_WRITE_TIMEOUT_S), lock, self.session() as s:
             await self._begin_execution_insert_transaction(s)
             await lock_wallet_fence(s, self.dialect_name, wallet)
             await self._acquire_wallet_advisory_lock(s, wallet)
@@ -39164,8 +39206,16 @@ class SQLAlchemyRepository(Repository):
     async def _require_margin_cash_execution_prefix(
         self, s: AsyncSession, cut: MarginCashCutRow, previous_public_id: str | None
     ) -> None:
-        """Bind the prepared cut to the exact committed sequence and chain tip."""
+        """Pin the execution prefix and its corrections before checking native history.
+
+        A correction need not advance the fill watermark. On PostgreSQL take its
+        scope lock after the wallet fence and before rechecking the ledger cursor.
+        No venue-events table lock is needed here. SQLite already holds the
+        transaction's immediate write reservation.
+        """
         wallet = cut["wallet_public_id"]
+        if self.dialect_name == "postgresql":
+            await self._lock_execution_annulment_scope(s, wallet, "kraken", "live")
         committed = select(func.max(Execution.scope_sequence)).where(
             Execution.wallet_public_id == wallet,
             Execution.exchange == "kraken",
@@ -39177,10 +39227,11 @@ class SQLAlchemyRepository(Repository):
         prior = (
             await s.get(PortfolioMarginCashCut, previous_public_id) if previous_public_id else None
         )
-        if previous_public_id is not None and (
-            prior is None or prior.wallet_public_id != wallet or not prior.is_opening
-        ):
+        if previous_public_id is not None and (prior is None or prior.wallet_public_id != wallet):
             raise RuntimeError("The margin cash opening prefix is missing or foreign")
+        if prior is not None and not prior.is_opening:
+            if not await margin_cash_checkpoint_sources_are_current(s, prior):
+                raise RuntimeError("cash_checkpoint_source_revoked")
         from_watermark = prior.source_watermark if prior is not None else 0
         from_tip = (
             prior.source_chain_tip

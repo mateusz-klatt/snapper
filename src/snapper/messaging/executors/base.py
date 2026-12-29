@@ -233,6 +233,7 @@ from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.errors import PaperStopOrderUnsupportedError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
+from snapper.infrastructure.exchanges.implementations.kraken import background_private_reads
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -9488,7 +9489,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
-        exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        with background_private_reads():
+            exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
         exchange_by_id = {o.id: o for o in exchange_orders}
 
         await self._resolve_ambiguous_reconciliation_batch(exchange_name)
@@ -10079,7 +10081,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _warn_on_balance_mismatches(self, exchange_name: OrderExchange) -> None:
         """Log reconciliation balance mismatches beyond the configured threshold."""
         exchange_client = self._require_exchange_client()
-        balances = await exchange_client.get_balance()
+        with background_private_reads():
+            balances = await exchange_client.get_balance()
         threshold = self.settings.recon_balance_threshold
         for currency, bal in balances.items():
             if abs(bal.free + bal.used - bal.total) > threshold:

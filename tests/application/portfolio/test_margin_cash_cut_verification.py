@@ -5,6 +5,7 @@ import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import datetime
 from datetime import timedelta
 from uuid import uuid7
 
@@ -13,6 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.margin_cash_cut_verification import MarginCashContinuation
+from snapper.application.portfolio.margin_cash_cut_verification import (
+    verify_continued_margin_cash_cut,
+)
 from snapper.application.portfolio.margin_cash_cut_verification import (
     verify_persisted_margin_cash_cut,
 )
@@ -21,6 +26,7 @@ from snapper.application.portfolio.margin_cash_writer import prepare_pending_mar
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.data.margin_cash_cut_loan_store import MarginCashCreditLine
+from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
@@ -83,6 +89,21 @@ class _StoredCut:
     capture_public_id: str
     receipt: MarginLedgerPass
     baseline: MarginCashLoanBaseline
+    continuation: MarginCashContinuation | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointCase:
+    """Inputs and any expected refusal from a retained checkpoint history."""
+
+    reason: str | None = None
+    credit: str | None = None
+    posting_type: str | None = None
+    wrong_terminal: bool = False
+    baseline_account_hash: str | None = None
+    cutoff_override: datetime | None = None
+    history_gap_seconds: int = 0
+    has_baseline: bool = True
 
 
 @pytest.fixture
@@ -142,31 +163,62 @@ async def _seed(
     with_baseline: bool = True,
     credit: str | None = None,
     logical_start: int = 0,
+    checkpoint: _CheckpointCase | None = None,
 ) -> _StoredCut:
     """Commit a flat retained account and real native page containing an earlier trade."""
     async with session.begin():
-        scope = replace(await _seed_scope(session, _ORIGIN), account_scope=_RAW_ACCOUNT)
+        witness_age = timedelta(hours=25) if checkpoint is not None else timedelta()
+        scope = replace(
+            await _seed_scope(session, _ORIGIN - witness_age), account_scope=_RAW_ACCOUNT
+        )
         pending = await _store_pending(session, scope, credit)
+        account_hash = kraken_spot_loan_account_hash(scope.account_scope)
+        if checkpoint is not None and checkpoint.baseline_account_hash is not None:
+            account_hash = checkpoint.baseline_account_hash
         baseline = _baseline(
             MarginCashLoanBaselineScope(
                 scope.wallet_public_id,
-                kraken_spot_loan_account_hash(scope.account_scope),
+                account_hash,
                 scope.credential_public_id,
                 scope.credential_timestamp,
             ),
-            _ORIGIN + timedelta(seconds=130),
+            _ORIGIN - witness_age + timedelta(seconds=130),
         )
         if with_baseline:
-            assert await append_margin_cash_loan_baseline(session, baseline, now=_ACCOUNT_READ)
+            assert await append_margin_cash_loan_baseline(
+                session, baseline, now=_ACCOUNT_READ - witness_age
+            )
     native_scope = VenueLedgerNativeScope(
         scope.account_scope, scope.credential_public_id, scope.credential_timestamp
     )
+    previous = None
+    continuation = None
+    entries = (_trade("before-quiet-band", 20),)
+    if checkpoint is not None:
+        checkpoint_second = 130
+        previous = await _append(
+            session,
+            _Window(logical_start, checkpoint_second, entries, scope=native_scope),
+            wallet=scope.wallet_public_id,
+        )
+        continuation = MarginCashContinuation(
+            _ORIGIN + timedelta(seconds=checkpoint_second),
+            previous.observation_id,
+            MarginCashCutLoanEvidence(str(uuid7()), baseline.public_id, "a" * 64, "not_reported"),
+        )
+        logical_start = checkpoint_second + checkpoint.history_gap_seconds
+        entries = ()
+        if checkpoint.posting_type is not None:
+            entry = _trade("between-checkpoints", 160)
+            entry["ledger_type"], entry["subtype"] = checkpoint.posting_type, ""
+            entries = (entry,)
     receipt = await _append(
         session,
-        _Window(logical_start, _CUTOFF, (_trade("before-quiet-band", 20),), scope=native_scope),
+        _Window(logical_start, _CUTOFF, entries, scope=native_scope),
+        previous,
         wallet=scope.wallet_public_id,
     )
-    return _StoredCut(pending.public_id, receipt, baseline)
+    return _StoredCut(pending.public_id, receipt, baseline, continuation)
 
 
 async def _load_pending(session: AsyncSession, stored: _StoredCut) -> MarginCashPendingCapture:
@@ -212,6 +264,81 @@ async def test_actual_receipt_covers_quiet_account_and_loan_witnesses(
         separators=(",", ":"),
     ).encode("utf-8")
     assert cut.loan_evidence.native_history_ref == hashlib.sha256(digest_payload).hexdigest()
+
+
+@pytest.mark.parametrize(("credit", "classification"), [(None, "not_reported"), ("0.00", "zero")])
+async def test_continuation_keeps_exact_dated_baseline_after_the_day_limit(
+    session: AsyncSession, credit: str | None, classification: MarginCashCreditLine
+) -> None:
+    """Verify a local successor through its recent checkpoint with the original dated observation.
+
+    Given: Two retained receipts cover a recent opening through the current quiet cash cut.
+    When: The initial external loan observations have aged beyond the first-opening limit.
+    Then: The consecutive cash proof links their unchanged ID and uses the recorded credit field.
+    """
+    stored = await _seed(session, credit=credit, checkpoint=_CheckpointCase())
+    continuation = stored.continuation
+    assert continuation is not None
+    async with session.begin():
+        pending = await _load_pending(session, stored)
+        with pytest.raises(RuntimeError, match="cash_loan_baseline_missing"):
+            await verify_persisted_margin_cash_cut(
+                session, pending, stored.receipt, now=_NOW, pin=False
+            )
+        cut = await verify_continued_margin_cash_cut(
+            session, pending, stored.receipt, continuation, now=_NOW, pin=True
+        )
+    assert cut.loan_evidence.cut_public_id == pending.public_id
+    assert cut.loan_evidence.baseline_public_id == stored.baseline.public_id
+    assert cut.loan_evidence.native_history_ref != continuation.opening_loan.native_history_ref
+    assert cut.loan_evidence.trade_balance_credit_line == classification
+    assert cut.settled.authoritative_until == pending.authoritative_until
+    assert stored.baseline.observed_at < _NOW - timedelta(days=1)
+    assert cut.loan_history.witness_since is None
+    assert cut.loan_history.chain_terminal_ids == (
+        continuation.opening_terminal_id,
+        stored.receipt.observation_id,
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        _CheckpointCase("account_capture_credit_not_excluded", credit="0.01"),
+        _CheckpointCase("flexline_posting_unsupported", posting_type="flexlinetransfer"),
+        _CheckpointCase("unsupported_posting", posting_type="deposit"),
+        _CheckpointCase("cash_checkpoint_receipt_mismatch", wrong_terminal=True),
+        _CheckpointCase("cash_loan_baseline_missing", has_baseline=False),
+        _CheckpointCase("cash_loan_baseline_scope_mismatch", baseline_account_hash="f" * 64),
+        _CheckpointCase("cash_checkpoint_clock_mismatch", cutoff_override=_ACCOUNT_READ),
+        _CheckpointCase("window_chain_gap", history_gap_seconds=2),
+    ],
+    ids=lambda case: case.reason,
+)
+async def test_continuation_refuses_unsafe_or_unbound_cash_evidence(
+    session: AsyncSession, case: _CheckpointCase
+) -> None:
+    """Keep the old dated observation conditional on exact successor proof.
+
+    Given: A checkpoint and quiet account with missing or contradictory predecessor evidence.
+    When: A continuing close is verified from the durable receipts.
+    Then: The verifier refuses with the exact local reason.
+    """
+    stored = await _seed(
+        session, credit=case.credit, checkpoint=case, with_baseline=case.has_baseline
+    )
+    continuation = stored.continuation
+    assert continuation is not None
+    if case.wrong_terminal:
+        continuation = replace(continuation, opening_terminal_id=str(uuid7()))
+    if case.cutoff_override is not None:
+        continuation = replace(continuation, opening_cutoff=case.cutoff_override)
+    async with session.begin():
+        pending = await _load_pending(session, stored)
+        with pytest.raises(RuntimeError, match=f"^{case.reason}$"):
+            await verify_continued_margin_cash_cut(
+                session, pending, stored.receipt, continuation, now=_NOW, pin=False
+            )
 
 
 async def test_missing_native_pages_do_not_certify_an_empty_window(session: AsyncSession) -> None:
