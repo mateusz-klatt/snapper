@@ -4,11 +4,14 @@ Processes order requests, reports fills, and runs the read-only opening
 history and active-order scan for unanchored Walutomat FX accounts.
 """
 
+import asyncio
 import json
+import time
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from typing import ClassVar
+from typing import Final
 
 from loguru import logger
 
@@ -31,17 +34,36 @@ from snapper.infrastructure.exchanges.implementations.walutomat import Walutomat
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 
+_OPENING_SCAN_PASS_TIMEOUT_S: Final = 15.0
+"""Wall-clock time limit for a single read-only opening history scan pass."""
+
+_OPENING_SCAN_RETRY_COOLDOWN_S: Final = 600.0
+"""Minimum monotonic pause (10 minutes) after any incomplete or refused scan attempt."""
+
 
 def _native_balance_totals(entries: list[NativeBalanceEntry]) -> dict[str, Decimal]:
-    """Convert native balance entries into exact per-currency ``Decimal`` totals."""
-    return {
-        entry.currency: (
+    """Convert native balance entries into validated finite per-currency ``Decimal`` totals."""
+    totals: dict[str, Decimal] = {}
+    for entry in entries:
+        currency = entry.currency
+        if (
+            not currency
+            or not currency.isascii()
+            or not currency.isalpha()
+            or currency != currency.strip().upper()
+        ):
+            raise ValueError(f"Walutomat balance row has invalid currency {currency!r}")
+        if currency in totals:
+            raise ValueError(f"Walutomat balances returned duplicate currency {currency}")
+        amount = (
             Decimal(entry.total_decimal)
             if entry.total_decimal is not None
             else Decimal(str(entry.total))
         )
-        for entry in entries
-    }
+        if not amount.is_finite():
+            raise ValueError(f"Walutomat balance for {currency} is non-finite")
+        totals[currency] = amount
+    return totals
 
 
 @register_process(
@@ -62,7 +84,17 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
     """
 
     PRIVATE_TERMINAL_STREAM: ClassVar[bool] = False
-    _last_verified_scan_key: tuple[int, str | None] | None = None
+
+    def __init__(self, wallet_public_id: str = "") -> None:
+        """Initialize the Walutomat order executor and single-flight scan state.
+
+        Args:
+            wallet_public_id: Multi-tenant routing key for this wallet instance.
+        """
+        super().__init__(wallet_public_id=wallet_public_id)
+        self._last_verified_scan_key: tuple[int, str, str] | None = None
+        self._next_opening_scan_retry_at: float | None = None
+        self._opening_scan_in_flight: bool = False
 
     def _create_exchange_client(self) -> WalutomatExchangeClient:
         """Create the Walutomat exchange client.
@@ -131,7 +163,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         end_item_id: int | None = None,
         since: datetime = WALUTOMAT_SCAN_SINCE,
     ) -> WalutomatVenueScanReport:
-        """Run one read-only history and active-order scan through the executor's client.
+        """Run one time-bounded read-only history and active-order scan.
 
         Args:
             mode: Execution mode scope (``live`` or ``paper``).
@@ -147,22 +179,23 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         if client is None:
             raise RuntimeError("WalutomatOrderExecutor opening scan requires exchange_client")
         repository = self._require_sqlalchemy_repository()
-        tip_before_id, tip_after_id, balances, active_orders, history = (
-            await self._read_scan_venue_evidence(client, end_item_id, since.astimezone(UTC))
-        )
-        population = await repository.get_spot_anchor_owned_order_population(
-            self.wallet_public_id,
-            ExchangeEnum.WALUTOMAT.value,
-            mode,
-        )
-        credential_revision = self.loaded_credential_revision()
-        credential_public_id = (
-            None if credential_revision is None else credential_revision.public_id
-        )
+        since_utc = since.astimezone(UTC)
+        async with asyncio.timeout(_OPENING_SCAN_PASS_TIMEOUT_S):
+            tip_before_id, tip_after_id, balances, active_orders, history = (
+                await self._read_scan_venue_evidence(client, end_item_id, since_utc)
+            )
+            population = await repository.get_spot_anchor_owned_order_population(
+                self.wallet_public_id,
+                ExchangeEnum.WALUTOMAT.value,
+                mode,
+            )
+        revision = self.loaded_credential_revision()
         return evaluate_walutomat_venue_scan(
             WalutomatVenueScanInput(
                 wallet_public_id=self.wallet_public_id,
-                credential_public_id=credential_public_id,
+                credential_public_id=None if revision is None else revision.public_id,
+                credential_revision_timestamp=None if revision is None else revision.timestamp,
+                credential_type=None if revision is None else revision.credential_type,
                 mode=mode,
                 population=population,
                 tip_before_item_id=tip_before_id,
@@ -170,7 +203,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 venue_balances=balances,
                 active_orders=active_orders,
                 history=history,
-                since=since.astimezone(UTC),
+                since=since_utc,
             )
         )
 
@@ -209,16 +242,23 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         work: _PortfolioReconciliationWork,
         evaluated_at: datetime,
     ) -> None:
-        """Run the standard anchor bootstrap and log one verified opening scan per tip."""
+        """Run the standard anchor bootstrap and at most one single-flight opening scan."""
         await super()._maybe_bootstrap_spot_anchor(work, evaluated_at)
         capture = work.cursor_capture
-        if capture is None or not self.wallet_public_id:
+        revision = self.loaded_credential_revision()
+        if capture is None or not self.wallet_public_id or revision is None:
             return
-        credential_revision = self.loaded_credential_revision()
-        credential_id = None if credential_revision is None else credential_revision.public_id
-        scan_key = (capture.tip.item_id, credential_id)
-        if self._last_verified_scan_key == scan_key:
+        scan_key = (
+            capture.tip.item_id,
+            revision.public_id,
+            revision.timestamp.astimezone(UTC).isoformat(),
+        )
+        if self._last_verified_scan_key == scan_key or self._opening_scan_in_flight:
             return
+        retry_at = self._next_opening_scan_retry_at
+        if retry_at is not None and time.monotonic() < retry_at:
+            return
+        self._opening_scan_in_flight = True
         try:
             repository = self._require_sqlalchemy_repository()
             existing = await repository.get_spot_reconciliation_anchor(
@@ -228,16 +268,17 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             )
             if existing is not None:
                 self._last_verified_scan_key = scan_key
+                self._next_opening_scan_retry_at = None
                 return
             verified = await self.run_verified_opening_history_scan(
                 mode=work.identity[2],
                 end_item_id=capture.tip.item_id,
             )
-            if verified.repeat_digest_matched and "venue_history_advanced" not in (
-                *verified.first.refusals,
-                *verified.second.refusals,
-            ):
+            if verified.verified_clean:
                 self._last_verified_scan_key = scan_key
+                self._next_opening_scan_retry_at = None
+            else:
+                self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
             summary_json = json.dumps(
                 verified.to_public_log_summary(),
                 sort_keys=True,
@@ -245,4 +286,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
             )
             logger.info(f"[walutomat] opening history scan result: {summary_json}")
         except Exception as exc:
+            self._next_opening_scan_retry_at = time.monotonic() + _OPENING_SCAN_RETRY_COOLDOWN_S
             logger.warning(f"[walutomat] opening history scan degraded: {exc}")
+        finally:
+            self._opening_scan_in_flight = False

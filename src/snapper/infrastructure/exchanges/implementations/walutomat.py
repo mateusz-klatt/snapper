@@ -828,12 +828,54 @@ def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryIte
     )
 
 
+def _format_walutomat_utc(instant: datetime) -> str:
+    """Format an aware ``datetime`` as a canonical UTC ``Z`` wire timestamp."""
+    return instant.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
+    """Reject malformed identity, optional string, boolean, and detail fields at ingress."""
+    raw_id = row.get("historyItemId")
+    if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id <= 0:
+        raise ValueError("Walutomat account history item id must be a positive integer")
+    raw_ccy = row.get("currency")
+    if (
+        not isinstance(raw_ccy, str)
+        or not raw_ccy.isascii()
+        or not raw_ccy.isalpha()
+        or raw_ccy != raw_ccy.strip().upper()
+    ):
+        raise ValueError("Walutomat account history row has invalid currency")
+    raw_op = row.get("operationType")
+    if not isinstance(raw_op, str) or not raw_op.strip():
+        raise ValueError("Walutomat account history row has invalid operationType")
+    for optional_str_key in ("transactionId", "orderedBy", "submitId"):
+        value = row.get(optional_str_key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"Walutomat account history row has non-string {optional_str_key}")
+    correcting = row.get("correctingEntry")
+    if correcting is not None and not isinstance(correcting, bool):
+        raise ValueError("Walutomat account history row has non-boolean correctingEntry")
+    details = row.get("operationDetails")
+    if details is not None and (
+        not isinstance(details, list)
+        or any(
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("key"), str)
+            or not isinstance(entry.get("value"), str)
+            for entry in details
+        )
+    ):
+        raise ValueError("Walutomat account history row has malformed operationDetails")
+
+
 def _parse_timestamped_walutomat_history_item(
     row: object,
 ) -> WalutomatTimestampedHistoryItem:
-    """Parse one ``account/history`` row with a mandatory timezone-aware ``ts``."""
+    """Parse one ``account/history`` row with strict finite-amount and field validation."""
     if not isinstance(row, dict):
         raise ValueError("Walutomat account history row is not a dict")
+    _validate_raw_walutomat_history_fields(row)
     raw_ts = row.get("ts")
     if not isinstance(raw_ts, str):
         raise ValueError("Walutomat account history row is missing ts")
@@ -841,8 +883,8 @@ def _parse_timestamped_walutomat_history_item(
     if occurred_at.tzinfo is None:
         raise ValueError("Walutomat account history ts must be timezone-aware")
     item = _parse_walutomat_history_item(row)
-    if item.item_id <= 0:
-        raise ValueError("Walutomat account history item id must be positive")
+    if not item.operation_amount.is_finite() or not item.balance_after.is_finite():
+        raise ValueError("Walutomat account history row has non-finite decimal amount")
     return WalutomatTimestampedHistoryItem(
         item=item,
         occurred_at=occurred_at.astimezone(UTC),
@@ -3409,11 +3451,17 @@ class WalutomatExchangeClient(ExchangeClientBase):
         client: httpx.AsyncClient,
         cursor: int | None,
         item_limit: int,
+        date_from: str | None = None,
     ) -> list[WalutomatTimestampedHistoryItem]:
         """Fetch and parse one signed descending ``account/history`` page."""
-        query = f"itemLimit={item_limit}&sortOrder=DESC"
+        params: dict[str, int | str] = {}
         if cursor is not None:
-            query = f"continueFrom={cursor}&{query}"
+            params["continueFrom"] = cursor
+        if date_from is not None:
+            params["dateFrom"] = date_from
+        params["itemLimit"] = item_limit
+        params["sortOrder"] = "DESC"
+        query = urlencode(params)
         endpoint = f"/api/v2.0.0/account/history?{query}"
         url = f"{self.api_base_url}/account/history?{query}"
         await self._acquire_rest_slot()
@@ -3428,44 +3476,83 @@ class WalutomatExchangeClient(ExchangeClientBase):
             raise ValueError("Walutomat account history result is invalid")
         return [_parse_timestamped_walutomat_history_item(row) for row in payload]
 
+    async def _read_date_from_history_ids(
+        self,
+        client: httpx.AsyncClient,
+        since_utc: datetime,
+        item_limit: int,
+        max_pages: int,
+    ) -> tuple[frozenset[int], bool, int]:
+        """Page inclusive ``dateFrom`` descending history to cover all ``ts >= since_utc`` rows."""
+        wire_since = _format_walutomat_utc(since_utc)
+        seen_ids: set[int] = set()
+        cursor: int | None = None
+        pages_read = 0
+        for _page in range(max_pages):
+            page = await self._read_descending_history_page(
+                client, cursor, item_limit, date_from=wire_since
+            )
+            pages_read += 1
+            for entry in page:
+                if cursor is not None and entry.item.item_id >= cursor:
+                    raise ValueError("Walutomat dateFrom history ordering regressed")
+                if entry.occurred_at < since_utc:
+                    raise ValueError("Walutomat dateFrom history returned a row before dateFrom")
+                cursor = entry.item.item_id
+                seen_ids.add(entry.item.item_id)
+            if len(page) < item_limit:
+                return frozenset(seen_ids), True, pages_read
+        return frozenset(seen_ids), False, pages_read
+
     async def read_account_history_back_to(
         self,
         since: datetime,
         *,
         end_item_id: int | None = None,
         item_limit: int = 200,
-        max_pages: int = 250,
+        max_pages: int = 25,
     ) -> WalutomatHistoryWindowRead:
-        """Page descending ``account/history`` from tip back past ``since`` without gaps.
+        """Page ``dateFrom`` and unfiltered descending ``account/history`` without gaps.
 
         Args:
             since: Inclusive UTC lower timestamp bound.
             end_item_id: Optional inclusive upper ``historyItemId`` bound.
             item_limit: Per-page ``itemLimit`` (1..200).
-            max_pages: Hard page cap bounding the descending walk.
+            max_pages: Hard page cap per walk bounding REST load (1..250).
 
         Returns:
             Segmented descending history window read with boundary metadata.
         """
         if since.tzinfo is None:
             raise ValueError("Walutomat history scan requires a timezone-aware since bound")
-        if not 1 <= item_limit <= 200 or not 1 <= max_pages <= 1_000:
+        if not 1 <= item_limit <= 200 or not 1 <= max_pages <= 250:
             raise ValueError("Walutomat history scan page bounds are out of range")
         if end_item_id is not None and end_item_id <= 0:
             raise ValueError("Walutomat history scan end_item_id must be positive")
         client = self._require_authenticated()
         since_utc = since.astimezone(UTC)
+        date_from_ids, date_from_exhausted, df_pages = await self._read_date_from_history_ids(
+            client, since_utc, item_limit, max_pages
+        )
         newer_rows: list[WalutomatTimestampedHistoryItem] = []
         in_window_rows: list[WalutomatTimestampedHistoryItem] = []
         pre_since_rows: list[WalutomatTimestampedHistoryItem] = []
         effective_end = end_item_id
         end_found = False
         cursor: int | None = None
-        pages_read = 0
+        unfiltered_pages = 0
         for _page in range(max_pages):
             page = await self._read_descending_history_page(client, cursor, item_limit)
-            pages_read += 1
+            unfiltered_pages += 1
             if not page:
+                target_df_ids = frozenset(
+                    item_id
+                    for item_id in date_from_ids
+                    if effective_end is not None and item_id <= effective_end
+                )
+                df_ok = date_from_exhausted and target_df_ids == frozenset(
+                    row.item.item_id for row in in_window_rows
+                )
                 return WalutomatHistoryWindowRead(
                     rows=tuple(in_window_rows),
                     newer_rows=tuple(newer_rows),
@@ -3474,7 +3561,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
                     end_item_found=end_found or effective_end is None,
                     reached_before_since=bool(pre_since_rows),
                     reached_genesis=True,
-                    pages_read=pages_read,
+                    pages_read=df_pages + unfiltered_pages,
+                    date_from_complete=df_ok,
                 )
             if effective_end is None:
                 effective_end = page[0].item.item_id
@@ -3485,9 +3573,17 @@ class WalutomatExchangeClient(ExchangeClientBase):
             in_window_rows.extend(window)
             pre_since_rows.extend(older)
             end_found = end_found or saw_end
+            target_df_ids = frozenset(
+                item_id for item_id in date_from_ids if item_id <= effective_end
+            )
+            min_df_id = min(target_df_ids) if target_df_ids else None
+            reached_genesis = len(page) < item_limit
             reached_before_since = bool(pre_since_rows)
-            reached_genesis = len(page) < item_limit and not reached_before_since
-            if reached_before_since or len(page) < item_limit:
+            covered_df_bound = min_df_id is None or (cursor is not None and cursor <= min_df_id)
+            if reached_genesis or (reached_before_since and covered_df_bound):
+                df_ok = date_from_exhausted and target_df_ids == frozenset(
+                    row.item.item_id for row in in_window_rows
+                )
                 return WalutomatHistoryWindowRead(
                     rows=tuple(in_window_rows),
                     newer_rows=tuple(newer_rows),
@@ -3496,7 +3592,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
                     end_item_found=end_found,
                     reached_before_since=reached_before_since,
                     reached_genesis=reached_genesis,
-                    pages_read=pages_read,
+                    pages_read=df_pages + unfiltered_pages,
+                    date_from_complete=df_ok,
                 )
         return WalutomatHistoryWindowRead(
             rows=tuple(in_window_rows),
@@ -3506,7 +3603,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
             end_item_found=end_found,
             reached_before_since=False,
             reached_genesis=False,
-            pages_read=pages_read,
+            pages_read=df_pages + unfiltered_pages,
+            date_from_complete=False,
         )
 
     def get_supported_pairs(self) -> list[str]:
