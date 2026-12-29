@@ -28,8 +28,12 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import ROUND_FLOOR
+from decimal import ROUND_HALF_UP
+from decimal import Context
 from decimal import Decimal
+from decimal import Inexact
 from decimal import InvalidOperation
+from decimal import localcontext
 from itertools import batched
 from typing import Final
 from typing import Literal
@@ -38,6 +42,7 @@ from typing import cast
 from snapper.infrastructure.exchanges.contracts import ExecutionFeeBreakdown
 from snapper.infrastructure.exchanges.contracts import LiquidityIndicator
 from snapper.infrastructure.exchanges.contracts import VenueOrderFill
+from snapper.infrastructure.symbols.functions import kraken_rest_to_native
 
 KRAKEN_LEDGER_PASS_BUDGET_POINTS: Final = 6
 KRAKEN_LEDGER_CALL_COST: Final = 2
@@ -148,6 +153,8 @@ class _KrakenOrderTradeDetail:
     trade_number: int | None
     liquidity_ind: LiquidityIndicator | None
     ledger_ids: tuple[str, ...]
+    pair: str | None
+    nominal_fee_text: str | None
 
 
 @dataclass(frozen=True)
@@ -589,9 +596,9 @@ async def read_oneshot_quote_fee_evidence(
 
 
 def _order_executed_trade_ids(
-    orders: Mapping[str, object], order_id: str
-) -> tuple[Decimal, tuple[str, ...]] | None:
-    """Read a positive executed quantity and unique trade IDs from QueryOrders."""
+    orders: Mapping[str, object], order_id: str, *, confirmed_margin_close: bool
+) -> tuple[Decimal, tuple[str, ...], bool] | None:
+    """Read the executed quantity, unique trade IDs, and explicit margin status."""
     raw = orders.get(order_id)
     if raw is None:
         return None
@@ -600,7 +607,23 @@ def _order_executed_trade_ids(
     trade_ids = _lookup_ids(order.get("trades"))
     if vol_exec <= 0 or not trade_ids:
         return None
-    return vol_exec, trade_ids
+    description = order.get("descr")
+    leverage = description.get("leverage") if isinstance(description, Mapping) else None
+    return vol_exec, trade_ids, confirmed_margin_close or _explicit_margin_leverage(leverage)
+
+
+def _explicit_margin_leverage(leverage: object) -> bool:
+    """Only a whole Kraken margin ratio unlocks margin-ledger recovery."""
+    if not isinstance(leverage, str):
+        return False
+    numerator, _, denominator = leverage.partition(":")
+    return (
+        denominator == "1"
+        and len(numerator) <= 3
+        and numerator.isascii()
+        and numerator.isdecimal()
+        and int(numerator) >= 2
+    )
 
 
 def _parse_optional_trade_number(raw: object) -> int | None:
@@ -641,7 +664,7 @@ def _unix_decimal_to_utc(time_dec: Decimal) -> datetime | None:
 
 
 def _parse_kraken_order_trade(
-    txid: str, raw: object, order_id: str
+    txid: str, raw: object, order_id: str, *, margin_order: bool
 ) -> _KrakenOrderTradeDetail | None:
     """Validate one QueryTrades payload for ``order_id``."""
     trade = _as_mapping(raw, "Kraken trade details are malformed")
@@ -654,7 +677,9 @@ def _parse_kraken_order_trade(
     quantity = Decimal(size_text)
     price_dec = Decimal(price_text)
     time_dec = Decimal(time_text)
-    if len(ledger_ids) < 2 or quantity <= 0 or price_dec <= 0 or time_dec <= 0:
+    ledger_count = len(ledger_ids)
+    valid_ledger_count = ledger_count not in (0, 2) if margin_order else ledger_count >= 2
+    if not valid_ledger_count or quantity <= 0 or price_dec <= 0 or time_dec <= 0:
         return None
     timestamp = _unix_decimal_to_utc(time_dec)
     if timestamp is None:
@@ -663,6 +688,8 @@ def _parse_kraken_order_trade(
     cost_text = _decimal_text(raw_cost, "cost") if raw_cost is not None else None
     if cost_text is not None and Decimal(cost_text) < 0:
         return None
+    pair = trade.get("pair")
+    raw_fee = trade.get("fee")
     return _KrakenOrderTradeDetail(
         txid=txid,
         quantity=quantity,
@@ -673,11 +700,15 @@ def _parse_kraken_order_trade(
         trade_number=_parse_optional_trade_number(trade.get("trade_id")),
         liquidity_ind=_parse_maker_flag(trade.get("maker")),
         ledger_ids=ledger_ids,
+        pair=pair if isinstance(pair, str) else None,
+        nominal_fee_text=(
+            _decimal_text(raw_fee, "fee") if margin_order and raw_fee is not None else None
+        ),
     )
 
 
 async def _read_kraken_order_trades(
-    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...]
+    read: KrakenPrivateLookup, order_id: str, trade_ids: tuple[str, ...], *, margin_order: bool
 ) -> list[_KrakenOrderTradeDetail]:
     """Read and validate QueryTrades batches with ledger references for ``order_id``."""
     details: list[_KrakenOrderTradeDetail] = []
@@ -686,7 +717,9 @@ async def _read_kraken_order_trades(
         if set(response) != set(batch):
             return []
         for txid in batch:
-            parsed = _parse_kraken_order_trade(txid, response[txid], order_id)
+            parsed = _parse_kraken_order_trade(
+                txid, response[txid], order_id, margin_order=margin_order
+            )
             if parsed is None:
                 return []
             details.append(parsed)
@@ -724,21 +757,159 @@ def _resolve_trade_fee_breakdown(
     return tuple(fees) if len(seen_assets) >= 2 else None
 
 
+def _resolve_margin_trade_fee_breakdown(
+    ledgers: Mapping[str, object],
+    detail: _KrakenOrderTradeDetail,
+    canonical_asset: Callable[[str], str],
+    quote_asset: str,
+) -> tuple[ExecutionFeeBreakdown, ...] | None:
+    """Verify native postings and book the same nominal quote fee as the live fill."""
+    margin_postings: list[tuple[str, KrakenLedgerEntry]] = []
+    conversions: list[tuple[str, Decimal]] = []
+    for ledger_id in detail.ledger_ids:
+        raw = ledgers.get(ledger_id)
+        if raw is None:
+            return None
+        entry = _parse_ledger_entry(ledger_id, raw)
+        asset = canonical_asset(entry.asset).strip()
+        if not asset or entry.refid != detail.txid or entry.aclass != "currency" or entry.subtype:
+            return None
+        if entry.ledger_type == "margin":
+            margin_postings.append((asset, entry))
+        elif entry.ledger_type == "collateralconversion" and Decimal(entry.fee) == 0:
+            conversions.append((asset, Decimal(entry.amount)))
+        else:
+            return None
+    if len(margin_postings) != 1:
+        return None
+    asset, margin = margin_postings[0]
+    fee = Decimal(margin.fee)
+    if conversions and not _margin_conversion_matches(
+        conversions, asset, fee, Decimal(margin.amount)
+    ):
+        return None
+    return _book_nominal_margin_fee(
+        margin, detail.nominal_fee_text, asset, quote_asset, bool(conversions)
+    )
+
+
+def _book_nominal_margin_fee(
+    margin: KrakenLedgerEntry,
+    nominal_fee_text: str | None,
+    asset: str,
+    quote_asset: str,
+    has_conversion: bool,
+) -> tuple[ExecutionFeeBreakdown, ...] | None:
+    """Use the nominal fee once the native posting corroborates it."""
+    if nominal_fee_text is None or Decimal(margin.fee) < 0:
+        return None
+    nominal_fee = Decimal(nominal_fee_text)
+    quantity = float(nominal_fee)
+    if nominal_fee < 0 or not math.isfinite(quantity) or (quantity == 0 and nominal_fee != 0):
+        return None
+    if not _margin_fee_matches_nominal(margin, nominal_fee, asset, quote_asset, has_conversion):
+        return None
+    if nominal_fee == 0:
+        return ()
+    return (
+        ExecutionFeeBreakdown(
+            asset=quote_asset, quantity=quantity, quantity_decimal=nominal_fee_text
+        ),
+    )
+
+
+def _margin_fee_matches_nominal(
+    margin: KrakenLedgerEntry,
+    nominal_fee: Decimal,
+    asset: str,
+    quote_asset: str,
+    has_conversion: bool,
+) -> bool:
+    """Accept exact same-asset evidence or the witnessed Kraken EUR posting rule.
+
+    The comparison corroborates the reported fee for the same execution. The
+    collateral ledger retains the actual debit and its currency.
+    """
+    fee = Decimal(margin.fee)
+    if asset == quote_asset and fee == nominal_fee:
+        return True
+    if quote_asset != "EUR":
+        return False
+    if margin.asset == "ZEUR" and asset == "EUR":
+        quantum = Decimal("0.0001")
+    elif margin.asset == "EURC" and asset == "EURC" and has_conversion:
+        quantum = Decimal("0.000001")
+    else:
+        return False
+    try:
+        with localcontext(Context(prec=160, traps=[InvalidOperation])):
+            return fee == nominal_fee.quantize(quantum, rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        return False
+
+
+def _margin_quote_asset(
+    trades: list[_KrakenOrderTradeDetail],
+    resolve_pair: Callable[[str], str | None],
+) -> str | None:
+    """Identify the same quote asset for every fill from Kraken's spot symbol aliases."""
+    expected_pair = ""
+    for trade in trades:
+        if not trade.pair:
+            return None
+        try:
+            pair = resolve_pair(trade.pair)
+        except ValueError:
+            return None
+        if not pair or (expected_pair and pair != expected_pair):
+            return None
+        expected_pair = pair
+    base, separator, quote = expected_pair.partition("-")
+    return quote if base and separator and quote and "-" not in quote else None
+
+
+def _margin_conversion_matches(
+    conversions: list[tuple[str, Decimal]], asset: str, fee: Decimal, settlement: Decimal
+) -> bool:
+    """Verify one settlement credit funded by debits in distinct collateral assets."""
+    debits = dict(conversions)
+    credit = debits.pop(asset, Decimal(0))
+    if (
+        credit <= 0
+        or len(debits) + 1 != len(conversions)
+        or any(amount >= 0 for amount in debits.values())
+    ):
+        return False
+    try:
+        with localcontext(Context(prec=160, traps=[Inexact])):
+            return credit == fee - settlement
+    except Inexact:
+        return False
+
+
 async def read_kraken_order_fills(
     read: KrakenPrivateLookup,
     order_id: str,
     canonical_asset: Callable[[str], str],
+    *,
+    resolve_pair: Callable[[str], str | None] = kraken_rest_to_native,
+    confirmed_margin_close: bool = False,
 ) -> list[VenueOrderFill] | None:
-    """Read complete per-fill records and ledger-backed per-asset fees for ``order_id``.
+    """Read complete per-fill records and ledger-backed fees for ``order_id``.
 
     Fails closed (returns ``None``) whenever Kraken's order, trade, or ledger
     views have not yet materialized the complete executed volume and every
-    linked trade ledger posting.
+    linked trade ledger posting. A margin posting can prove fees only when the
+    order reports leverage or is already tracked as a leveraged reduce-only
+    order. The ledger verifies the charge, while the fill carries the
+    quote-denominated fee reported in QueryTrades.
 
     Args:
         read: Authenticated private Kraken REST lookup function.
         order_id: Exchange order identifier (``txid``).
         canonical_asset: Kraken currency code normalizer.
+        resolve_pair: Resolver for Kraken REST spot pair aliases in this order.
+        confirmed_margin_close: Local tracked request was leveraged and reduce-only.
 
     Returns:
         Chronologically ordered :class:`VenueOrderFill` records, or ``None``
@@ -747,20 +918,29 @@ async def read_kraken_order_fills(
     orders = await read(
         "QueryOrders", {"txid": order_id, "trades": True, "consolidate_taker": False}
     )
-    executed = _order_executed_trade_ids(orders, order_id)
+    executed = _order_executed_trade_ids(
+        orders, order_id, confirmed_margin_close=confirmed_margin_close
+    )
     if executed is None:
         return None
-    vol_exec, trade_ids = executed
-    details = await _read_kraken_order_trades(read, order_id, trade_ids)
+    vol_exec, trade_ids, margin_order = executed
+    details = await _read_kraken_order_trades(read, order_id, trade_ids, margin_order=margin_order)
     if not details or sum((item.quantity for item in details), Decimal(0)) != vol_exec:
         return None
     refs = [KrakenTradeLedgerRefs(item.txid, item.quantity, item.ledger_ids) for item in details]
     postings = await _read_oneshot_ledger_postings(read, refs)
     if not postings:
         return None
+    quote_asset = _margin_quote_asset(details, resolve_pair) if margin_order else None
+    if margin_order and quote_asset is None:
+        return None
     indexed_fills: list[tuple[datetime, int, VenueOrderFill]] = []
     for idx, item in enumerate(details):
-        fees = _resolve_trade_fee_breakdown(postings, item, canonical_asset)
+        fees = (
+            _resolve_margin_trade_fee_breakdown(postings, item, canonical_asset, quote_asset)
+            if quote_asset is not None
+            else _resolve_trade_fee_breakdown(postings, item, canonical_asset)
+        )
         if fees is None:
             return None
         indexed_fills.append(
