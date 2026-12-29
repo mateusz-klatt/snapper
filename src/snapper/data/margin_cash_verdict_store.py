@@ -164,9 +164,10 @@ class MarginCashBoundAccountSnapshot:
 def _account_positions_flat(payload: str | None) -> bool:
     """Require a retained empty positions response."""
     try:
-        return json.loads(payload or "null") == []
+        positions: object = json.loads(payload or "null")
     except ValueError:
         return False
+    return positions == []
 
 
 def _account_balances_agree(earlier: str | None, later: str | None) -> bool:

@@ -20,6 +20,7 @@ from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.trade.command_request import order_request_from_command
 from snapper.application.trade.live_halt_admission import LiveHaltOrder
 from snapper.application.trade.live_halt_admission import require_live_halt_admission
+from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.reconciler import ReconciliationLoop
@@ -420,7 +421,7 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
     Given: A Kraken executor with a repository and its loaded credential.
     When: The executor creates its supervised tasks.
     Then: The evidence worker invokes the collector on that client, and the loss worker
-        exits with it when stopped.
+        sees live order and REST contention and can resume after either clears.
     """
     run = await _roundtrip(repo, monkeypatch)
     monkeypatch.setattr(
@@ -442,9 +443,33 @@ async def test_supervised_executor_starts_private_evidence_for_loaded_scope(
 
     proof = AsyncMock(side_effect=collect)
     monkeypatch.setattr("snapper.messaging.executors.kraken.refresh_venue_evidence", proof)
+    workers: list[LiveLossSampler] = []
+
+    def make_sampler(
+        repository: SQLAlchemyRepository,
+        client: KrakenExchangeClient,
+        revision: CredentialVersion,
+        busy: Callable[[], bool],
+    ) -> LiveLossSampler:
+        worker = LiveLossSampler(repository, client, revision, busy)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr("snapper.messaging.executors.kraken.LiveLossSampler", make_sampler)
     tasks = run.executor._create_supervised_tasks(False)
     assert len(tasks) == 2
     await asyncio.gather(*tasks)
+    (worker,) = workers
+    busy = MagicMock(return_value=False)
+    monkeypatch.setattr(run.venue.client, "private_rest_busy", busy)
+    assert not worker.busy()
+    run.executor._order_inflight_started = 1.0
+    assert worker.busy()
+    run.executor._order_inflight_started = None
+    busy.return_value = True
+    assert worker.busy()
+    busy.return_value = False
+    assert not worker.busy()
     proof.assert_awaited_once()
     run.executor._credential_version = None
     assert run.executor._create_supervised_tasks(False) == []
