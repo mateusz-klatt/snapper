@@ -106,6 +106,7 @@ from snapper.core.live_order_risk import LIVE_MARKET_ORDER_NOTIONAL_BUFFER
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_order_risk import LIVE_NOTIONAL_DEFAULTS
 from snapper.core.live_wallet_risk import LIVE_WALLET_DEFAULTS
+from snapper.data import repository as repository_module
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import LiveHaltLatch
@@ -303,6 +304,12 @@ def relax_halt_read_bound(request: pytest.FixtureRequest, monkeypatch: pytest.Mo
         ):
             assert fn.__kwdefaults__ is not None
             monkeypatch.setitem(fn.__kwdefaults__, "timeout", HALT_READ_TEST_BOUND_SECONDS)
+
+
+@pytest.fixture(autouse=True)
+def relax_margin_cash_write_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give margin-cash writer locks 10 seconds in tests while production keeps 1 second."""
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
 
 
 @pytest.fixture(autouse=True)

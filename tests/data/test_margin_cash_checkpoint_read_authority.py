@@ -24,7 +24,6 @@ from snapper.application.portfolio import margin_cash_processing
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
 from snapper.data import margin_cash_verdict_store
-from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
 from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
@@ -51,14 +50,6 @@ from tests.application.portfolio.test_margin_cash_processing_integration import 
 from tests.data.test_margin_cash_verdict_store import _seed_scope
 
 _SIX_HOURS = 21_600
-
-
-@pytest.fixture(autouse=True)
-def generous_cash_write_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Give margin-cash writer locks generous headroom on shared CI runners."""
-    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
-
-
 _ROLLBACK_READ = """
 import asyncio
 import json
