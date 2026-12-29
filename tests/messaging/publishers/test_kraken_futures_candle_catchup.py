@@ -1211,3 +1211,71 @@ async def test_futures_catchup_runner_repairs_missing_4h_on_complete_1m_grid(
         raced_spot_committed.assert_not_awaited()
     finally:
         await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_futures_unchanged_catchup_skips_recheck_until_new_close_or_historical_1m_commit(
+    tmp_path: Path,
+) -> None:
+    """Unchanged Futures catchup passes avoid redundant reads until history closes or commits.
+
+    Given: A Futures publisher with complete 1m and matching synthesized 5m/15m history.
+    When: Unchanged catchup reconciles across identical and 1-minute advancing ticks,
+        a live 1m bar commits beyond the closed frontier, a new 5m window closes,
+        and finally a historical 1m bar commits inside the cached 5m window.
+    Then: Unchanged intra-window passes execute zero DB reads, the new 5m boundary reads
+        only the newly closed 5m timeframe, live post-frontier commits preserve earlier clean
+        bounds, and historical 1m commits invalidate affected timeframes cleanly.
+    """
+    repo, instrument_id = await _init_repo(tmp_path)
+    try:
+        rows = [_minute_row(instrument_id, _at(idx)) for idx in range(25)]
+        rows.extend(
+            [
+                _minute_row(
+                    instrument_id,
+                    _at(begin_min),
+                    {"timeframe": "5m", "source": "synthesized", "volume": 5.0},
+                )
+                for begin_min in (0, 5, 10, 15, 20)
+            ]
+        )
+        rows.append(
+            _minute_row(
+                instrument_id,
+                _at(0),
+                {"timeframe": "15m", "source": "synthesized", "volume": 15.0},
+            )
+        )
+        await repo.upsert_candles(rows)
+
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        publisher = _configured_publisher(repo, client, timeframes=["1m", "5m", "15m"])
+        publisher._candle_aggregator = CandleAggregator(["5m", "15m"], forward_fill=False)
+        publisher._instrument_id_to_symbol[instrument_id] = _SYMBOL
+
+        with patch.object(repo, "get_candles", wraps=repo.get_candles) as wrapped_reads:
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(16), frozenset())
+            first_pass_calls = wrapped_reads.await_count
+            assert first_pass_calls == 3
+
+            wrapped_reads.reset_mock()
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(16), frozenset())
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(1), _at(17), frozenset())
+            publisher._mark_candle_writes_committed([rows[20]])
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(18), frozenset())
+            wrapped_reads.assert_not_awaited()
+
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(20), frozenset())
+            assert [call.args[1] for call in wrapped_reads.await_args_list] == ["1m", "5m"]
+            assert wrapped_reads.await_args_list[0].args[2] == _at(15)
+
+            wrapped_reads.reset_mock()
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(21), frozenset())
+            wrapped_reads.assert_not_awaited()
+
+            publisher._mark_candle_writes_committed([rows[14]])
+            await publisher._reconcile_catchup_repairs(_SYMBOL, _at(2), _at(21), frozenset())
+            assert [call.args[1] for call in wrapped_reads.await_args_list] == ["1m", "5m", "15m"]
+    finally:
+        await repo.engine.dispose()
