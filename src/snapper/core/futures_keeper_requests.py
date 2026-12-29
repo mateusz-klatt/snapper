@@ -284,14 +284,11 @@ def canonical_decimal_text(value: Decimal, label: str) -> str:
         raise KeeperRequestValidationError(
             REQUEST_INVALID_PAYLOAD, f"{label} must be positive and finite"
         )
-    first_nz = 0
-    while digits[first_nz] == 0:
-        first_nz += 1
     last_nz = len(digits)
-    while last_nz > first_nz and exponent < 0 and digits[last_nz - 1] == 0:
+    while last_nz > 1 and exponent < 0 and digits[last_nz - 1] == 0:
         last_nz -= 1
         exponent += 1
-    sig_len = last_nz - first_nz
+    sig_len = last_nz
     if exponent >= 0:
         width = sig_len + exponent
     elif sig_len + exponent > 0:
@@ -303,7 +300,7 @@ def canonical_decimal_text(value: Decimal, label: str) -> str:
             REQUEST_INVALID_PAYLOAD,
             f"{label} canonical text exceeds {MAX_AMOUNT_TEXT_LENGTH} characters",
         )
-    sig = "".join(str(digit) for digit in digits[first_nz:last_nz])
+    sig = "".join(str(digit) for digit in digits[:last_nz])
     if exponent >= 0:
         return f"{sig}{'0' * exponent}"
     split = sig_len + exponent
