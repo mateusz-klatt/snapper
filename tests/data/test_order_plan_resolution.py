@@ -1,7 +1,7 @@
 """Tests for resolving absent ``orders.plan_public_id`` from durable CREATE commands.
 
-Exercises write-time stamping in ``SQLAlchemyRepository.insert_order`` and
-read-time fallback in ``get_orders`` and ``get_order_by_command_public_id``,
+Exercises read-time resolution in ``get_orders`` and
+``get_order_by_command_public_id`` without modifying ``insert_order``,
 alongside end-to-end REST (``POST /api/orders`` -> ``GET /api/orders``) and MCP
 (``list_orders``, ``get_order_status``) paths.
 """
@@ -21,9 +21,9 @@ from fastapi import FastAPI
 from mcp.server import MCPServer
 from mcp.types import CallToolResult
 from mcp.types import TextContent
-from sqlalchemy import and_
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy.dialects import postgresql
 
 from snapper.auth.dependencies import require_authentication
 from snapper.auth.dependencies import validate_csrf_token
@@ -40,10 +40,9 @@ from snapper.data.models import Symbol
 from snapper.data.models import SymbolExchangeCapability
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
-from snapper.data.models import where_current_revision
-from snapper.data.order_plan_resolution import OrderInsertPlanLookup
+from snapper.data.order_plan_resolution import build_create_command_lookup_query
+from snapper.data.order_plan_resolution import build_plan_evidence_lookup_query
 from snapper.data.order_plan_resolution import resolve_order_plan_public_ids
-from snapper.data.order_plan_resolution import resolve_plan_public_id_for_order_insert
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import OrderInsertRow
 from snapper.mcp.tools import register_mcp_tools
@@ -469,10 +468,10 @@ async def _assert_mcp_surfaces(
         assert status_details["order"]["plan_public_id"] == expected_plan
 
 
-async def test_manual_order_rest_path_stamps_and_surfaces_plan_public_id(
+async def test_manual_order_rest_path_resolves_plan_public_id_on_read_without_touching_insert(
     tmp_path: Path,
 ) -> None:
-    """Resolve and persist plan_public_id across POST /api/orders, insert_order, REST, and MCP.
+    """Resolve plan_public_id strictly on reads across REST and MCP without touching insert_order.
 
     Given: A real SQLite repository seeded with a live Kraken BTC/USD instrument
         and wallet, where a manual order is submitted via ``POST /api/orders``
@@ -481,10 +480,11 @@ async def test_manual_order_rest_path_stamps_and_surfaces_plan_public_id(
         ``plan_public_id`` (even with minor negative venue clock skew), updates
         its status, and callers read REST ``GET /api/orders``, MCP ``list_orders``,
         and MCP ``get_order_status``.
-    Then: The inserted order row stores ``plan_public_id`` durably, both creator
-        and non-creator readers see ``plan_public_id`` while only the creator sees
-        ``idempotency_key``, and MCP ``list_orders`` and ``get_order_status`` both
-        surface the plan ID.
+    Then: ``insert_order`` leaves the stored ``orders.plan_public_id`` as ``None``
+        (never adding a lookup to the write path), while both creator and
+        non-creator readers see ``plan_public_id`` (and only the creator sees
+        ``idempotency_key``), and MCP ``list_orders`` and ``get_order_status``
+        both surface the plan ID.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'manual_rest.db'}")
     await repo.create_all()
@@ -551,7 +551,7 @@ async def test_manual_order_rest_path_stamps_and_surfaces_plan_public_id(
                         )
                     )
                 ).scalar_one()
-                assert persisted.plan_public_id == plan_public_id
+                assert persisted.plan_public_id is None
 
             await repo.update_order(
                 order_id=order_id,
@@ -969,19 +969,6 @@ async def test_mismatched_plan_scope_missing_plan_and_blank_keys_fail_closed(
 
         async with repo.session() as session:
             assert await resolve_order_plan_public_ids(session, []) == {}
-            assert (
-                await resolve_plan_public_id_for_order_insert(
-                    session,
-                    OrderInsertPlanLookup(
-                        client_order_id="",
-                        exchange_order_id=None,
-                        wallet_public_id=_WALLET_A,
-                        mode="live",
-                        instrument_public_id=_INST_KRAKEN_BTC,
-                    ),
-                )
-                is None
-            )
             unknown_order = (
                 await session.execute(select(Order).where(Order.public_id == unknown_inst_pid))
             ).scalar_one()
@@ -994,93 +981,109 @@ async def test_mismatched_plan_scope_missing_plan_and_blank_keys_fail_closed(
         await repo.engine.dispose()
 
 
-async def test_insert_order_persists_without_plan_when_plan_lookup_fails(
+async def test_read_fallback_failure_or_timeout_still_returns_orders_without_plan(
     tmp_path: Path,
 ) -> None:
-    """Keep order persistence working when the best-effort plan lookup errors or times out.
+    """Return loaded orders without plan_public_id when the read-time plan lookup fails.
 
-    Given: A SQLite repository where ``trade_commands`` is unavailable (producing a
-        real SQLite ``OperationalError``) and a second call whose lookup raises
-        ``TimeoutError``.
-    When: ``insert_order`` persists accepted orders without an explicit
-        ``plan_public_id``.
-    Then: Both orders commit durably with ``plan_public_id=None`` instead of
-        failing the insert transaction.
+    Given: A persisted order lacking ``plan_public_id`` with a matching active
+        ``create`` command and plan.
+    When: ``get_orders`` and ``get_order_by_command_public_id`` run while the
+        fallback lookup raises ``TimeoutError`` or encounters a real SQLite
+        ``OperationalError`` (dropped ``execution_plans`` table).
+    Then: Both order reads still succeed and return the order row with
+        ``plan_public_id=None`` instead of failing the request.
     """
-    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'lookup_failure.db'}")
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'read_fallback_fail.db'}")
     await repo.create_all()
     t0 = datetime.now(UTC) - timedelta(hours=1)
     scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, t0 + timedelta(minutes=5))
     await _seed_catalog(repo, t0)
     try:
         async with repo.session() as session:
-            await session.execute(text("DROP TABLE trade_commands"))
-            await session.commit()
-
-        _, sql_fail_pid = await repo.insert_order(
-            **_order_insert_row("cid-sql-fail", scope, exchange_order_id="ex-sql-fail")
-        )
-        with patch(
-            "snapper.data.repository.resolve_plan_public_id_for_order_insert",
-            side_effect=TimeoutError("lookup timed out"),
-        ):
-            _, timeout_pid = await repo.insert_order(
-                **_order_insert_row("cid-timeout-fail", scope, exchange_order_id="ex-timeout-fail")
+            session.add_all(
+                [
+                    _plan_orm(_PLAN_A, scope),
+                    _command_orm(_CMD_CREATE_A, "cid-read-fail", scope, _PLAN_A),
+                ]
             )
+            await session.commit()
+        await repo.insert_order(
+            **_order_insert_row("cid-read-fail", scope, exchange_order_id="ex-read-fail")
+        )
+
+        now = datetime.now(UTC)
+        with patch(
+            "snapper.data.repository.resolve_order_plan_public_ids",
+            side_effect=TimeoutError("plan lookup timed out"),
+        ):
+            timed_out_list = await repo.get_orders(limit=10, offset=0, as_of=now)
+            assert [(r["client_order_id"], r["plan_public_id"]) for r in timed_out_list] == [
+                ("cid-read-fail", None)
+            ]
+            timed_out_single = await repo.get_order_by_command_public_id(_CMD_CREATE_A, as_of=now)
+            assert timed_out_single is not None
+            assert timed_out_single["plan_public_id"] is None
 
         async with repo.session() as session:
-            saved = (
-                await session.execute(
-                    select(Order.public_id, Order.plan_public_id).where(
-                        Order.public_id.in_([sql_fail_pid, timeout_pid])
-                    )
-                )
-            ).all()
-            assert dict(saved) == {sql_fail_pid: None, timeout_pid: None}
+            await session.execute(text("DROP TABLE execution_plans"))
+            await session.commit()
+
+        sql_fail_list = await repo.get_orders(limit=10, offset=0, as_of=now)
+        assert [(r["client_order_id"], r["plan_public_id"]) for r in sql_fail_list] == [
+            ("cid-read-fail", None)
+        ]
+        sql_fail_single = await repo.get_order_by_command_public_id(_CMD_CREATE_A, as_of=now)
+        assert sql_fail_single is not None
+        assert sql_fail_single["plan_public_id"] is None
     finally:
         await repo.engine.dispose()
 
 
-async def test_contradicting_exchange_order_id_refuses_plan_link(tmp_path: Path) -> None:
-    """Refuse to link a plan when order and command disagree on ``exchange_order_id``.
+async def test_contradicting_exchange_order_id_and_later_command_evidence_refuse_plan_link(
+    tmp_path: Path,
+) -> None:
+    """Refuse to link when order and command disagree, including after a later command revision.
 
-    Given: Active ``create`` commands carrying ``exchange_order_id="ex-cmd-1"``,
-        ``exchange_order_id="ex-cmd-2"``, and blank ``exchange_order_id="   "``.
-    When: Orders are inserted and read with matching, conflicting, and blank
-        venue order IDs.
-    Then: Conflicting non-blank ``exchange_order_id`` values link nothing on both
-        insert and read fallback, while matching or one-sided blank venue IDs
-        still resolve the plan.
+    Given: Active ``create`` commands carrying matching, conflicting, blank, and
+        initially null ``exchange_order_id`` values.
+    When: Orders are read before and after a later SCD2 ``TradeCommand`` revision
+        records a conflicting venue order ID.
+    Then: Conflicting non-blank ``exchange_order_id`` values link nothing on read
+        (and a later conflicting revision immediately drops the resolved link),
+        while matching or one-sided blank venue IDs resolve the plan.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'ex_conflict.db'}")
     await repo.create_all()
     t0 = datetime.now(UTC) - timedelta(hours=1)
-    scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, t0 + timedelta(minutes=5))
+    t1 = t0 + timedelta(minutes=5)
+    t2 = t0 + timedelta(minutes=10)
+    scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, t1)
+    scope_later = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, t2)
     await _seed_catalog(repo, t0)
     try:
-        cmd_conflict_hist = _command_orm(_CMD_CREATE_A, "cid-ex-conflict-hist", scope, _PLAN_A)
-        cmd_conflict_hist.exchange_order_id = "ex-cmd-1"
-        cmd_conflict_insert = _command_orm(
-            "0194f000-0000-7000-8000-00000000c031", "cid-ex-conflict-insert", scope, _PLAN_A
-        )
-        cmd_conflict_insert.exchange_order_id = "ex-cmd-1b"
+        cmd_conflict = _command_orm(_CMD_CREATE_A, "cid-ex-conflict", scope, _PLAN_A)
+        cmd_conflict.exchange_order_id = "ex-cmd-1"
         cmd_match = _command_orm(_CMD_CREATE_B, "cid-ex-match", scope, _PLAN_A)
         cmd_match.exchange_order_id = "ex-cmd-2"
         cmd_blank = _command_orm(
             "0194f000-0000-7000-8000-00000000c030", "cid-ex-blank-cmd", scope, _PLAN_A
         )
         cmd_blank.exchange_order_id = "   "
+        cmd_evolving = _command_orm(
+            "0194f000-0000-7000-8000-00000000c031", "cid-ex-evolving", scope, _PLAN_A
+        )
         async with repo.session() as session:
             session.add_all(
                 [
                     _plan_orm(_PLAN_A, scope),
-                    cmd_conflict_hist,
-                    cmd_conflict_insert,
+                    cmd_conflict,
                     cmd_match,
                     cmd_blank,
+                    cmd_evolving,
                     _historical_order_orm(
                         "0194f000-0000-7000-8000-000000005031",
-                        "cid-ex-conflict-hist",
+                        "cid-ex-conflict",
                         scope,
                         exchange_order_id="ex-other-venue-id",
                     ),
@@ -1088,43 +1091,50 @@ async def test_contradicting_exchange_order_id_refuses_plan_link(tmp_path: Path)
             )
             await session.commit()
 
-        _, conflict_pid = await repo.insert_order(
-            **_order_insert_row(
-                "cid-ex-conflict-insert", scope, exchange_order_id="ex-wrong-insert"
-            )
-        )
-        _, match_pid = await repo.insert_order(
+        await repo.insert_order(
             **_order_insert_row("cid-ex-match", scope, exchange_order_id="  ex-cmd-2  ")
         )
-        _, blank_cmd_pid = await repo.insert_order(
+        await repo.insert_order(
             **_order_insert_row("cid-ex-blank-cmd", scope, exchange_order_id="ex-live-3")
         )
-
-        async with repo.session() as session:
-            persisted = dict(
-                (
-                    await session.execute(
-                        select(Order.public_id, Order.plan_public_id).where(
-                            Order.public_id.in_([conflict_pid, match_pid, blank_cmd_pid])
-                        )
-                    )
-                ).all()
-            )
-            assert persisted == {
-                conflict_pid: None,
-                match_pid: _PLAN_A,
-                blank_cmd_pid: _PLAN_A,
-            }
+        await repo.insert_order(
+            **_order_insert_row("cid-ex-evolving", scope, exchange_order_id="ex-order-X")
+        )
 
         now = datetime.now(UTC)
-        rows = await repo.get_orders(limit=20, offset=0, as_of=now)
-        by_ex = {row["exchange_order_id"]: row["plan_public_id"] for row in rows}
-        assert by_ex == {
+        before_update = {
+            row["exchange_order_id"]: row["plan_public_id"]
+            for row in await repo.get_orders(limit=20, offset=0, as_of=now)
+        }
+        assert before_update == {
             "ex-other-venue-id": None,
-            "ex-wrong-insert": None,
             "  ex-cmd-2  ": _PLAN_A,
             "ex-live-3": _PLAN_A,
+            "ex-order-X": _PLAN_A,
         }
+
+        async with repo.session() as session:
+            old_cmd = (
+                await session.execute(
+                    select(TradeCommand).where(
+                        TradeCommand.public_id == "0194f000-0000-7000-8000-00000000c031",
+                        TradeCommand.known_to == KNOWN_TO_MAX,
+                    )
+                )
+            ).scalar_one()
+            old_cmd.known_to = t2
+            new_cmd = _command_orm(
+                "0194f000-0000-7000-8000-00000000c031", "cid-ex-evolving", scope_later, _PLAN_A
+            )
+            new_cmd.exchange_order_id = "ex-order-Y"
+            session.add(new_cmd)
+            await session.commit()
+
+        after_update = {
+            row["exchange_order_id"]: row["plan_public_id"]
+            for row in await repo.get_orders(limit=20, offset=0, as_of=now)
+        }
+        assert after_update["ex-order-X"] is None
 
         by_cmd = await repo.get_order_by_command_public_id(_CMD_CREATE_A, as_of=now)
         assert by_cmd is not None
@@ -1133,52 +1143,77 @@ async def test_contradicting_exchange_order_id_refuses_plan_link(tmp_path: Path)
         await repo.engine.dispose()
 
 
-async def test_plan_resolution_uses_indexes_on_large_table_via_explain(tmp_path: Path) -> None:
-    """Prove indexed seeks on large plan, command, and historical-order tables via EXPLAIN.
+async def _seed_bulk_orders_and_plans(
+    repo: SQLAlchemyRepository,
+    t0: datetime,
+    total: int,
+) -> dict[str, str]:
+    """Seed ``total`` multi-revision plans, commands, and unlinked orders.
+
+    Args:
+        repo: Real SQLite repository under test.
+        t0: Base timestamp preceding all seeded rows.
+        total: Number of logical plans, commands, and orders to insert.
+
+    Returns:
+        Mapping from ``client_order_id`` to its expected ``ExecutionPlan.public_id``.
+    """
+    expected_plans: dict[str, str] = {}
+    async with repo.session() as session:
+        batch_rows: list[ExecutionPlan | TradeCommand | Order] = []
+        for idx in range(total):
+            ts = t0 + timedelta(minutes=idx + 1)
+            ts_closed = ts + timedelta(seconds=30)
+            scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, ts_closed)
+            plan_id = f"0194f000-0000-7000-8100-{idx:012x}"
+            cmd_id = f"0194f000-0000-7000-8200-{idx:012x}"
+            ord_id = f"0194f000-0000-7000-8300-{idx:012x}"
+            cid = f"cid-bulk-{idx:04d}"
+            expected_plans[cid] = plan_id
+
+            closed_plan = _plan_orm(
+                plan_id, _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, ts)
+            )
+            closed_plan.known_to = ts_closed
+            closed_plan.status = "active"
+            closed_plan.idempotency_key = f"idem-old-{idx}"
+            current_plan = _plan_orm(plan_id, scope)
+            current_plan.idempotency_key = f"idem-cur-{idx}"
+
+            batch_rows.extend(
+                [
+                    closed_plan,
+                    current_plan,
+                    _command_orm(cmd_id, cid, scope, plan_id),
+                    _historical_order_orm(ord_id, cid, scope),
+                ]
+            )
+        session.add_all(batch_rows)
+        await session.commit()
+    return expected_plans
+
+
+async def test_plan_resolution_uses_indexes_and_inlined_active_literals(tmp_path: Path) -> None:
+    """Prove indexed seeks via EXPLAIN and inlined active-revision literals on PostgreSQL.
 
     Given: 250 historical ``ExecutionPlan`` rows (each with a closed SCD2 revision
         and a current open revision), 250 active ``create`` ``TradeCommand`` rows,
         and 250 historical ``Order`` rows persisted with ``plan_public_id=None``.
-    When: A deep page of old orders is read via ``get_orders`` and ``EXPLAIN QUERY PLAN``
-        inspects the exact current-revision lookup queries.
-    Then: All paged old orders resolve their exact plans, and ``EXPLAIN QUERY PLAN``
+    When: A deep page of old orders is read via ``get_orders``, ``EXPLAIN QUERY PLAN``
+        inspects the real lookup queries from ``order_plan_resolution``, and both
+        queries are compiled for PostgreSQL without ``literal_binds``.
+    Then: All paged old orders resolve their exact plans, SQLite ``EXPLAIN QUERY PLAN``
         confirms indexed ``SEARCH`` via ``ix_trade_commands_client_order_id``,
-        ``ix_ep_public_id``, and ``ix_instruments_public_id`` with zero table ``SCAN``.
+        ``ix_ep_public_id``, and ``ix_instruments_public_id`` with zero table ``SCAN``,
+        and PostgreSQL SQL inlines the active sentinel literal so generic plans match
+        the partial active indexes.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'explain_large.db'}")
     await repo.create_all()
     t0 = datetime.now(UTC) - timedelta(days=30)
     await _seed_catalog(repo, t0)
     try:
-        total = 250
-        expected_plans: dict[str, str] = {}
-        async with repo.session() as session:
-            batch_rows: list[ExecutionPlan | TradeCommand | Order] = []
-            for idx in range(total):
-                ts = t0 + timedelta(minutes=idx + 1)
-                ts_closed = ts + timedelta(seconds=30)
-                scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, ts_closed)
-                plan_id = f"0194f000-0000-7000-8100-{idx:012x}"
-                cmd_id = f"0194f000-0000-7000-8200-{idx:012x}"
-                ord_id = f"0194f000-0000-7000-8300-{idx:012x}"
-                cid = f"cid-bulk-{idx:04d}"
-                expected_plans[cid] = plan_id
-
-                closed_plan = _plan_orm(
-                    plan_id, _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, ts)
-                )
-                closed_plan.known_to = ts_closed
-                closed_plan.status = "active"
-                closed_plan.idempotency_key = f"idem-old-{idx}"
-                current_plan = _plan_orm(plan_id, scope)
-                current_plan.idempotency_key = f"idem-cur-{idx}"
-
-                batch_rows.append(closed_plan)
-                batch_rows.append(current_plan)
-                batch_rows.append(_command_orm(cmd_id, cid, scope, plan_id))
-                batch_rows.append(_historical_order_orm(ord_id, cid, scope))
-            session.add_all(batch_rows)
-            await session.commit()
+        expected_plans = await _seed_bulk_orders_and_plans(repo, t0, total=250)
 
         page = await repo.get_orders(limit=50, offset=180, as_of=datetime.now(UTC))
         assert len(page) == 50
@@ -1187,42 +1222,23 @@ async def test_plan_resolution_uses_indexes_on_large_table_via_explain(tmp_path:
 
         sample_cids = [f"cid-bulk-{i:04d}" for i in range(10)]
         sample_plans = [f"0194f000-0000-7000-8100-{i:012x}" for i in range(10)]
-        cmd_query = select(
-            TradeCommand.client_order_id,
-            TradeCommand.wallet_public_id,
-            TradeCommand.exchange,
-            TradeCommand.mode,
-            TradeCommand.plan_public_id,
-            TradeCommand.exchange_order_id,
-        ).where(
-            TradeCommand.command_type == "create",
-            TradeCommand.client_order_id.in_(sample_cids),
-            TradeCommand.wallet_public_id.in_([_WALLET_A]),
-            TradeCommand.exchange.in_(["kraken"]),
-            TradeCommand.mode.in_(["live"]),
-            where_current_revision(TradeCommand.known_to),
+        cmd_query = build_create_command_lookup_query(
+            sample_cids, [_WALLET_A], ["kraken"], ["live"]
         )
-        plan_query = (
-            select(
-                ExecutionPlan.public_id,
-                ExecutionPlan.wallet_public_id,
-                ExecutionPlan.exchange,
-                ExecutionPlan.mode,
-                ExecutionPlan.instrument_public_id,
-                Instrument.symbol_public_id,
-            )
-            .join(
-                Instrument,
-                and_(
-                    Instrument.public_id == ExecutionPlan.instrument_public_id,
-                    where_current_revision(Instrument.known_to),
-                ),
-            )
-            .where(
-                ExecutionPlan.public_id.in_(sample_plans),
-                where_current_revision(ExecutionPlan.known_to),
-            )
+        plan_query = build_plan_evidence_lookup_query(sample_plans)
+
+        pg_dialect = postgresql.dialect()
+        pg_cmd_sql = str(
+            cmd_query.compile(dialect=pg_dialect, compile_kwargs={"render_postcompile": True})
         )
+        pg_plan_sql = str(
+            plan_query.compile(dialect=pg_dialect, compile_kwargs={"render_postcompile": True})
+        )
+        assert "9999-12-31" in pg_cmd_sql
+        assert "9999-12-31" in pg_plan_sql
+        assert "execution_plans.known_to = %" not in pg_plan_sql
+        assert "instruments.known_to = %" not in pg_plan_sql
+
         async with repo.engine.connect() as conn:
             cmd_sql = str(
                 cmd_query.compile(
