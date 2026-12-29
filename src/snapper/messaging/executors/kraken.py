@@ -38,6 +38,7 @@ from loguru import logger
 from snapper.application.oneshot_roundtrip.venue import keep_venue_evidence
 from snapper.application.oneshot_roundtrip.venue import refresh_venue_evidence
 from snapper.application.process_manager.registry import register_process
+from snapper.application.trade.live_halt_admission import may_only_reduce
 from snapper.application.trade.live_loss_sampler import LiveLossSampler
 from snapper.application.trade.live_wallet_reconciliation import WalletSafetyIssue
 from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
@@ -66,6 +67,7 @@ A held wallet fence can use up a pass. The orders behind it wait for the next on
 """
 
 _NEVER_SENT_ERROR = "command was never sent to Kraken"
+_UNSENT_EXIT_GUIDANCE = "Check whether the position is still open before submitting another close"
 _NOT_SENT_BECAUSE = {
     LIVE_WALLET_EXIT_CONTESTED: (
         "an earlier order for this quantity is not settled yet."
@@ -390,6 +392,21 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
             else:
                 self._unsent_closure_failing_since.setdefault(client_id, time.monotonic())
 
+    def _unsent_rejection_reason(
+        self, order: OrderRequestData, pending: PendingOrderState | None
+    ) -> str:
+        """Build the rejection text for an order that provably never left Snapper."""
+        held_because = None if pending is None else pending.held_because
+        reason = _NEVER_SENT_ERROR
+        if held_because is not None:
+            cause = _NOT_SENT_BECAUSE.get(held_because, held_because)
+            reason = f"{reason}: {cause}"
+        if held_because != LIVE_WALLET_EXIT_CONTESTED and may_only_reduce(
+            self._live_halt_order(order, self._get_exchange_name())
+        ):
+            reason = f"{reason}. {_UNSENT_EXIT_GUIDANCE}"
+        return reason
+
     async def _reject_unsent_order(
         self, order: OrderRequestData, pending: PendingOrderState | None
     ) -> None:
@@ -399,10 +416,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
         order was held, it also says why and what to do.
         """
         client_id = order.client_order_id
-        reason = _NEVER_SENT_ERROR
-        if pending is not None and pending.held_because is not None:
-            cause = _NOT_SENT_BECAUSE.get(pending.held_because, pending.held_because)
-            reason = f"{reason}: {cause}"
+        reason = self._unsent_rejection_reason(order, pending)
         if not await self._publish_order_status(order, OrderEventEnum.REJECTED, reason=reason):
             logger.warning("Rejection of unsent Kraken order {} is not published yet", client_id)
             return
