@@ -212,12 +212,20 @@ class LiveExitIntent(BaseModel):
 
     @property
     def document(self) -> JsonObject:
-        """Return the JSON representation stored under ``futures_keeper_live_exit``."""
+        """Return the JSON representation stored under ``futures_keeper_live_exit``.
+
+        Returns:
+            JSON-serializable dict for persistence in the settings table.
+        """
         return self.model_dump(mode="json")
 
     @property
     def reason(self) -> str:
-        """Return the record note naming the operator who asked for no position."""
+        """Return the record note naming the operator who asked for no position.
+
+        Returns:
+            Human-readable close note attributed to ``asked_by``.
+        """
         return f"{self.asked_by} asked for no position"
 
     def matches_round(self, scope: KeeperScope, current: KeeperRound) -> bool:
