@@ -76,6 +76,11 @@ class CashCertificateRequest:
     in any order, because their times and running balances prove it. Execution
     rows can include adjacent sequences from the same scope and must retain the
     order of the certified prefix.
+
+    ``execution_leverage_proven`` says that the leverage of every execution comes
+    from its stored order. The interval can then contain trades with leverage, and
+    it needs no separate proof that it is free of them: each one leaves rows in the
+    complete ledger, and rows without their execution are refused.
     """
 
     anchor: CashCutInput | None
@@ -96,6 +101,7 @@ class CashCertificateRequest:
     liabilities_absent: bool
     account_scope_proven: bool
     posting_rules: tuple[CashHalfUpPolicy, ...] = ()
+    execution_leverage_proven: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,7 +170,13 @@ def _check_proofs(request: CashCertificateRequest, anchor: CashCutInput) -> None
         ),
         ((request.anchor_flat_proven, anchor.flat_confirmed), "anchor_not_flat"),
         ((request.current_flat_proven, current.flat_confirmed), "current_not_flat"),
-        ((request.interval_margin_free_proven,), "interval_margin_not_excluded"),
+        (
+            (
+                request.interval_margin_free_proven is True
+                or request.execution_leverage_proven is True,
+            ),
+            "interval_margin_not_excluded",
+        ),
     ):
         _require(all(flag is True for flag in flags), reason)
     _required_text(anchor.attempt_id, "missing_anchor_attempt_id")
@@ -230,8 +242,7 @@ def _postings(
 
 
 def _fill(row: LocalCashExecutionRow, request: CashCertificateRequest) -> CashFill:
-    """Map a cash execution using explicit asset identities and exact venue amounts."""
-    _require(row.leverage is None, "margin_execution")
+    """Map an execution using explicit asset identities and exact venue amounts."""
     side = row.side
     if side != "buy" and side != "sell":
         raise _IncompleteError("invalid_side")
@@ -258,6 +269,7 @@ def _fill(row: LocalCashExecutionRow, request: CashCertificateRequest) -> CashFi
         counter_amount_text=cost,
         fee_text=fee,
         fee_asset=fee_asset,
+        leverage=row.leverage,
     )
 
 
@@ -296,6 +308,7 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         certified=request.window_history_proven,
         margin_free=request.interval_margin_free_proven,
         posting_rules=request.posting_rules,
+        leverage_proven=request.execution_leverage_proven,
     )
     return CashReplay(opening, closing, interval, postings, _fills(request, opening, closing))
 
