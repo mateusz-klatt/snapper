@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import BLIND_LOOKS
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
@@ -31,8 +32,10 @@ from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import find_troubles
+from snapper.core.futures_target_keeper import parse_close_deadline
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
+from snapper.core.futures_target_keeper import with_close_deadline
 from snapper.core.types import TradeSide
 from snapper.core.types import TradeSideEnum
 
@@ -1161,3 +1164,40 @@ def test_order_needs_real_numbers(changes: dict[str, int]) -> None:
     """
     with pytest.raises(ValueError, match="counted from"):
         replace(KeeperOrder(SCOPE, DAY, 0, "open", 1), **changes)
+
+
+def test_expired_and_refused_closes_keep_blind_retries_while_empty_stops_them() -> None:
+    """Keep retrying journal closes after ``EXPIRED``/``REFUSED`` when ``openpositions`` fails.
+
+    Given: An open round whose position reads are unavailable (``blind_looks == BLIND_LOOKS``)
+        and a first closing attempt that resolved as ``EXPIRED``, ``REFUSED``, or ``EMPTY``.
+    When: ``read_rounds`` and ``decide`` evaluate the next step after the order pause.
+    Then: ``EXPIRED`` and ``REFUSED`` leave ``unproven == possible`` and trigger a second
+        closing order from the journal, whereas ``EMPTY`` clears ``unproven`` and waits.
+    """
+    blind = replace(_look("15:05", None), blind_looks=BLIND_LOOKS)
+    for outcome in (EXPIRED, REFUSED):
+        [round_item] = read_rounds([*_held(), *_closing(outcome, "0", clock="15:01")])
+        assert round_item.unproven == LOT
+        step = decide(PLAN, [round_item], blind)
+        assert isinstance(step, KeeperRecord)
+        assert step.order.purpose == "close" and step.order.attempt == 2 and step.size == LOT
+
+    [empty_round] = read_rounds([*_held(), *_closing(EMPTY, "0", clock="15:01")])
+    assert empty_round.unproven == NOTHING
+    assert isinstance(decide(PLAN, [empty_round], blind), KeeperWait)
+
+
+def test_close_deadline_tag_round_trips_and_rejects_malformed_reasons() -> None:
+    """Encode and decode persisted ``processBefore`` deadlines in closing ``reason`` text.
+
+    Given: Closing reasons with and without a ``processBefore`` tag plus malformed text.
+    When: ``with_close_deadline`` and ``parse_close_deadline`` run.
+    Then: Valid deadlines round-trip to exact UTC timestamps and missing/malformed tags return None.
+    """
+    deadline = _at("15:03")
+    tagged = with_close_deadline("the time of the position is over", deadline)
+    assert parse_close_deadline(tagged) == deadline
+    assert parse_close_deadline(with_close_deadline("", deadline)) == deadline
+    assert parse_close_deadline("master-era close without tag") is None
+    assert parse_close_deadline("[processBefore=not-a-timestamp]") is None

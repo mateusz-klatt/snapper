@@ -169,7 +169,7 @@ async def _simulate(seed: int) -> _Day:
     return day
 
 
-@pytest.mark.parametrize("block", [2, 3, 4, 5])
+@pytest.mark.parametrize("block", [1, 2, 3, 5])
 async def test_every_bad_day_ends_without_a_position(block: int) -> None:
     """Keep every promise on 30 days with random faults.
 

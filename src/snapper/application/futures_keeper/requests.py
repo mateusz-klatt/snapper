@@ -31,7 +31,12 @@ from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
+from snapper.core.futures_keeper_requests import OPERATOR_FLAT_REASON
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_keeper_requests import canonical_uuid
@@ -356,6 +361,22 @@ class KeeperDesk:
             self.say(f"The records can't be read ({type(error).__name__}). Trying again.")
             return None
 
+    async def _look_rounds(
+        self, mode: KeeperMode, instrument: str
+    ) -> tuple[KeeperRound, ...] | None:
+        """Read rounds directly from ``futures_keeper_records`` without touching requests."""
+        try:
+            loaded = await self.tables.load(mode)
+        except Exception as error:
+            self.say(f"The records can't be read ({type(error).__name__}). Trying again.")
+            return None
+        return tuple(
+            item
+            for scope, records in loaded.items()
+            if scope.instrument == instrument
+            for item in read_rounds(records)
+        )
+
     async def _look_live_request(self, public_id: str) -> LiveManualRequest | None:
         """Read one durable live request, reporting transient DB errors without aborting."""
         try:
@@ -566,6 +587,7 @@ class KeeperDesk:
         request: KeeperRequest,
         *,
         wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
         request_id: str | None = None,
         idempotency_key: str | None = None,
     ) -> str:
@@ -574,6 +596,7 @@ class KeeperDesk:
         Args:
             request: The request, without a side and a size.
             wallet_public_id: Optional target wallet UUID for live mode.
+            environment: Optional explicit venue environment for live mode.
             request_id: Optional originating manual open UUID for live mode.
             idempotency_key: Optional caller idempotency key for live mode.
 
@@ -587,6 +610,7 @@ class KeeperDesk:
             return await self._close_live_round(
                 request,
                 wallet_public_id=wallet_public_id,
+                environment=environment,
                 request_id=request_id,
                 idempotency_key=idempotency_key,
             )
@@ -611,11 +635,35 @@ class KeeperDesk:
             "health of the futures executor"
         )
 
+    async def _resolve_live_exit_account(
+        self,
+        *,
+        wallet_public_id: str | None,
+        environment: KeeperRequestEnvironment | None,
+        request_id: str | None,
+    ) -> tuple[KeeperAccountBinding | None, KeeperAccountBinding | KeeperVerifiedAccount]:
+        """Resolve stored exit binding, falling back to verified running account for strategy flat."""
+        try:
+            binding = await self.tables.resolve_live_exit_binding(
+                wallet_public_id=wallet_public_id, environment=environment
+            )
+            return binding, binding
+        except Exception as error:
+            if request_id is None:
+                running = await self.tables.resolve_live_running_account(
+                    wallet_public_id=wallet_public_id, environment=environment
+                )
+                if running is not None:
+                    return None, running
+            if isinstance(error, KeeperRequestStoreError):
+                raise KeeperRequestError(f"Nothing was asked for: {error}") from error
+            raise _unknown(error) from error
+
     async def _resolve_live_close_target(
         self,
         request: KeeperRequest,
-        wallet_public_id: str,
-        environment: str,
+        account: KeeperAccountBinding | KeeperVerifiedAccount,
+        binding: KeeperAccountBinding | None,
         request_id: str | None,
     ) -> str | KeeperRound | None:
         """Resolve the durable manual open UUID or scoped open live round to close.
@@ -623,9 +671,9 @@ class KeeperDesk:
         A request that is named by its ID has to be a test of the named contract. Otherwise a
         wrong ID would close the position in the other one. Without an explicit request ID,
         an open durable manual handle (including a bound ``claimed`` handle with a committed
-        ``SENT`` record) takes precedence; if none exists, an open strategy or pre-cutover
-        manual round owned by ``wallet_public_id`` is returned for wallet- and round-scoped
-        reduce-only exit.
+        ``SENT`` record) takes precedence when the request table is readable; otherwise an
+        open strategy or pre-cutover round owned by ``account.wallet_public_id`` is returned
+        from ``futures_keeper_records`` for account- and round-scoped reduce-only exit.
         """
         if request_id is not None:
             named = await self.tables.get_live_request(request_id)
@@ -636,16 +684,23 @@ class KeeperDesk:
                     f"Nothing was asked for: this request ID is a test of {named.instrument}"
                 )
             return named.public_id
-        active = await self.tables.list_active_live_requests(
-            wallet_public_id,
-            "production" if environment == "production" else "demo",
-        )
-        rounds = (await self.read()).of("live", request.instrument)
+        loaded = await self.tables.load("live")
         open_rounds = [
             item
-            for item in rounds
-            if not item.is_over and item.first.scope.wallet_public_id == wallet_public_id
+            for scope, records in loaded.items()
+            if scope.instrument == request.instrument
+            and scope.wallet_public_id == account.wallet_public_id
+            for item in read_rounds(records)
+            if not item.is_over
         ]
+        active: tuple[LiveManualRequest, ...] = ()
+        if binding is not None:
+            try:
+                active = await self.tables.list_active_live_requests(
+                    account.wallet_public_id, account.environment
+                )
+            except Exception:
+                active = ()
         sent_cids = {item.openings[0].order.client_order_id for item in open_rounds}
         open_match = next(
             (
@@ -653,6 +708,7 @@ class KeeperDesk:
                 for item in active
                 if item.action == "open"
                 and item.instrument == request.instrument
+                and item.is_on(account)
                 and item.first_sent_client_order_id is not None
                 and (
                     item.status in ("open", "closing", "venue_unknown")
@@ -665,11 +721,41 @@ class KeeperDesk:
             return open_match.public_id
         return open_rounds[0] if open_rounds else None
 
+    async def _refuse_unsent_manual_opens(
+        self,
+        request: KeeperRequest,
+        account: KeeperAccountBinding | KeeperVerifiedAccount,
+        cutoff_at: datetime,
+    ) -> None:
+        """Refuse any older unsent queued or unbound-claimed manual opens on ``account``."""
+        try:
+            active = await self.tables.list_active_live_requests(
+                account.wallet_public_id, account.environment
+            )
+        except Exception:
+            return
+        for item in active:
+            if (
+                item.action != "open"
+                or item.instrument != request.instrument
+                or not item.is_on(account)
+                or item.first_sent_client_order_id is not None
+                or item.created_at > cutoff_at
+            ):
+                continue
+            try:
+                await self.tables.mark_live_refused(
+                    item.public_id, OPERATOR_FLAT_REASON, now=cutoff_at
+                )
+            except (KeeperRequestConflictError, Exception):
+                continue
+
     async def _close_live_round(
         self,
         request: KeeperRequest,
         *,
         wallet_public_id: str | None,
+        environment: KeeperRequestEnvironment | None,
         request_id: str | None,
         idempotency_key: str | None,
     ) -> str:
@@ -681,53 +767,38 @@ class KeeperDesk:
             idempotency_key=idempotency_key,
         )
         if first is not None:
-            if (
-                first.action == "close"
-                and first.status in ACTIVE_CLOSE_STATUSES
-                and first.trading_day is not None
-                and first.round_number is not None
-                and first.first_sent_client_order_id is not None
-            ):
-                await self.tables.save_live_exit(
-                    LiveExitIntent(
-                        wallet_public_id=first.wallet_public_id,
-                        native_account_id=first.native_account_id,
-                        environment=first.environment,
-                        instrument=first.instrument,
-                        trading_day=first.trading_day,
-                        round_number=first.round_number,
-                        first_sent_client_order_id=first.first_sent_client_order_id,
-                        asked_at=first.created_at,
-                        asked_by=first.requested_by_user_public_id,
-                    )
-                )
+            await self._repair_live_exit_fallback(first)
             return await self._wait_live_close(first.public_id)
+        binding, account = await self._resolve_live_exit_account(
+            wallet_public_id=wallet_public_id,
+            environment=environment,
+            request_id=request_id,
+        )
         try:
-            binding = await self.tables.resolve_live_exit_binding(wallet_public_id=wallet_public_id)
-            target = await self._resolve_live_close_target(
-                request, binding.wallet_public_id, binding.environment, request_id
-            )
+            target = await self._resolve_live_close_target(request, account, binding, request_id)
         except KeeperRequestStoreError as error:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
         if target is None:
+            cutoff_at = self.clock()
             cutoff = LiveExitIntent(
-                wallet_public_id=binding.wallet_public_id,
-                native_account_id=binding.native_account_id,
-                environment=binding.environment,
+                wallet_public_id=account.wallet_public_id,
+                native_account_id=account.native_account_id,
+                environment=account.environment,
                 instrument=request.instrument,
-                asked_at=self.clock(),
+                asked_at=cutoff_at,
                 asked_by=request.asked_by,
             )
             try:
                 await self.tables.save_live_exit(cutoff)
             except Exception as error:
                 raise _unknown(error) from error
+            await self._refuse_unsent_manual_opens(request, account, cutoff_at)
             return "Nothing was open."
         if isinstance(target, KeeperRound):
             intent = LiveExitIntent(
-                wallet_public_id=binding.wallet_public_id,
-                native_account_id=binding.native_account_id,
-                environment=binding.environment,
+                wallet_public_id=account.wallet_public_id,
+                native_account_id=account.native_account_id,
+                environment=account.environment,
                 instrument=request.instrument,
                 trading_day=target.first.trading_day,
                 round_number=target.first.round_number,
@@ -740,6 +811,7 @@ class KeeperDesk:
             except Exception as error:
                 raise _unknown(error) from error
             return await self._wait_live_round_exit(request, target)
+        assert binding is not None
         try:
             close_req = NewKeeperCloseRequest(
                 binding=binding,
@@ -756,6 +828,29 @@ class KeeperDesk:
             raise _unknown(error) from error
         return await self._wait_live_close(stored.public_id)
 
+    async def _repair_live_exit_fallback(self, first: LiveManualRequest) -> None:
+        """Re-stage an active child close's fallback exit intent under locked merge."""
+        if (
+            first.action == "close"
+            and first.status in ACTIVE_CLOSE_STATUSES
+            and first.trading_day is not None
+            and first.round_number is not None
+            and first.first_sent_client_order_id is not None
+        ):
+            await self.tables.save_live_exit(
+                LiveExitIntent(
+                    wallet_public_id=first.wallet_public_id,
+                    native_account_id=first.native_account_id,
+                    environment=first.environment,
+                    instrument=first.instrument,
+                    trading_day=first.trading_day,
+                    round_number=first.round_number,
+                    first_sent_client_order_id=first.first_sent_client_order_id,
+                    asked_at=first.created_at,
+                    asked_by=first.requested_by_user_public_id,
+                )
+            )
+
     async def _wait_live_round_exit(self, request: KeeperRequest, target: KeeperRound) -> str:
         """Poll records until one scoped strategy or pre-cutover manual round finishes."""
         self.say("Waiting until the loop has closed the position, about two minutes.")
@@ -763,7 +858,7 @@ class KeeperDesk:
         target_cid = target.first.client_order_id
         while self.clock() - started_at < ANSWER_PATIENCE:
             await self.sleep(POLL_SECONDS)
-            rounds = await self._look(request)
+            rounds = await self._look_rounds("live", request.instrument)
             if rounds is None:
                 continue
             still_open = any(

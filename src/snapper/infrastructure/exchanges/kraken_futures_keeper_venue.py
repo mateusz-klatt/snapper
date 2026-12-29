@@ -47,7 +47,6 @@ from loguru import logger
 from requests import Response
 
 from snapper.core.futures_target_keeper import ACCEPTED
-from snapper.core.futures_target_keeper import CLOSE_DEADLINE
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
@@ -62,6 +61,7 @@ from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import parse_close_deadline
 from snapper.core.futures_target_keeper_venue import ID_IN_USE
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
@@ -82,10 +82,16 @@ type _Json = dict[str, _Json] | list[_Json] | str | Decimal | bool | None
 _API: Final[str] = "/derivatives/api/v3/"
 _KEY_CHECK_PATH: Final[str] = "/api/auth/v1/api-keys/v3/check"
 _FILLS_PAGE_SIZE: Final[int] = 100
+_MAX_FILL_HISTORY_PAGES: Final[int] = 10
 _NOT_LISTED_STATUSES: Final[frozenset[str]] = frozenset({"notfound", "invalidorderid"})
-_TERMINAL_UNFILLED_STATUSES: Final[frozenset[str]] = frozenset(
-    {"cancelled", "canceled", "rejected", "expired", "wouldnotreduceposition"}
-)
+_TERMINAL_UNFILLED_OUTCOMES: Final[Mapping[str, str]] = {
+    "wouldnotreduceposition": EMPTY,
+    "expired": EXPIRED,
+    "wouldprocessafterspecifiedtime": EXPIRED,
+    "cancelled": REFUSED,
+    "canceled": REFUSED,
+    "rejected": REFUSED,
+}
 
 _TIME_LIMIT: Final[timedelta] = timedelta(seconds=40)
 """Longest wait for one request, from the call to the reply, with the wait for its turn.
@@ -512,19 +518,56 @@ def _request(
     return cast(Response, reply)
 
 
-def _fills_reach_back(fill_rows: Sequence[_Part], sent_at: datetime) -> bool:
-    """Report whether Kraken's newest fills cover back past ``sent_at``."""
-    if len(fill_rows) < _FILLS_PAGE_SIZE:
+def _request_with_query(
+    client: FuturesClient,
+    path: str,
+    query: dict[str, str],
+) -> Response:
+    """Make one authenticated GET request with explicit URL query parameters."""
+    uri = path if path.startswith("/") else f"{_API}{path}"
+    reply = client.request("GET", uri, query_params=query, auth=True)
+    return cast(Response, reply)
+
+
+def _append_unique_fills(
+    page_rows: Sequence[_Part], collected: list[_Part], seen_ids: set[str]
+) -> None:
+    """Append fill rows deduplicated by ``fill_id`` when present."""
+    for row in page_rows:
+        fill_id = row.fields.get("fill_id")
+        if isinstance(fill_id, str):
+            if fill_id in seen_ids:
+                continue
+            seen_ids.add(fill_id)
+        collected.append(row)
+
+
+def _page_oldest_fill_time(fill_rows: Sequence[_Part]) -> tuple[datetime, str] | None:
+    """Return the oldest valid ``(datetime, raw_text)`` in a non-empty fills page, or None."""
+    oldest_dt: datetime | None = None
+    oldest_raw = ""
+    for row in fill_rows:
+        text = row.fields.get("fillTime")
+        if not isinstance(text, str):
+            return None
+        parsed = _read_time(text)
+        if parsed is None:
+            return None
+        if oldest_dt is None or parsed < oldest_dt:
+            oldest_dt = parsed
+            oldest_raw = text
+    return None if oldest_dt is None else (oldest_dt, oldest_raw)
+
+
+def _fills_cover_sent_at(
+    oldest_time: datetime | None, reached_beginning: bool, sent_at: datetime
+) -> bool:
+    """Report whether the audited fill history reaches back past ``sent_at``."""
+    if reached_beginning:
         return True
-    times = [
-        _read_time(text)
-        for row in fill_rows
-        if isinstance((text := row.fields.get("fillTime")), str)
-    ]
-    parsed = [moment for moment in times if moment is not None]
-    if len(parsed) != len(fill_rows):
+    if oldest_time is None:
         return False
-    return min(parsed) + SETTLE_TIME <= sent_at.astimezone(UTC)
+    return oldest_time + SETTLE_TIME <= sent_at.astimezone(UTC)
 
 
 def _is_not_listed_entry(entry: _Part, client_id: str, symbol: str) -> bool:
@@ -544,10 +587,18 @@ def _is_not_listed_entry(entry: _Part, client_id: str, symbol: str) -> bool:
     )
 
 
-def _terminal_unfilled_reason(entry: _Part, client_id: str, symbol: str) -> str | None:
-    """Return a safe reason word if ``entry`` proves terminal zero-fill status for ``client_id``."""
+def _terminal_unfilled_outcome(entry: _Part, client_id: str, symbol: str) -> tuple[str, str] | None:
+    """Return ``(event, reason)`` if ``entry`` proves terminal zero-fill status for ``client_id``.
+
+    Reserves ``EMPTY`` exclusively for Kraken's ``wouldNotReducePosition`` evidence that
+    nothing remained to reduce; maps other terminal zero-execution statuses to ``EXPIRED``
+    or ``REFUSED`` so blind journal close retries continue while a position may remain open.
+    """
     status = entry.fields.get("status")
-    if not isinstance(status, str) or status.strip().lower() not in _TERMINAL_UNFILLED_STATUSES:
+    if not isinstance(status, str):
+        return None
+    event = _TERMINAL_UNFILLED_OUTCOMES.get(status.strip().lower())
+    if event is None:
         return None
     raw_order = entry.fields.get("order")
     if not isinstance(raw_order, dict) or not raw_order:
@@ -560,37 +611,30 @@ def _terminal_unfilled_reason(entry: _Part, client_id: str, symbol: str) -> str 
     filled = raw_order.get("filled")
     if isinstance(filled, bool) or not isinstance(filled, Decimal) or filled != 0:
         return None
-    return status.strip()
+    return event, status.strip()
 
 
-def _reconcile_closing_reply(
-    sent: KeeperRecord,
-    reply: _Part,
-    fill_rows: Sequence[_Part],
-) -> KeeperRecord | None:
-    """Interpret ``orders/status`` and ``fills`` for one unanswered closing order, failing closed."""
+def _inspect_closing_status(
+    sent: KeeperRecord, reply: _Part
+) -> tuple[KeeperRecord | None, datetime, bool]:
+    """Extract an immediate terminal record or not-listed flag from ``orders/status``."""
     symbol = _SYMBOLS[sent.order.scope.instrument]
     client_id = sent.order.client_order_id
     server_time = reply.time("serverTime")
     orders = reply.rows("orders")
     if len(orders) == 1:
-        reason = _terminal_unfilled_reason(orders[0], client_id, symbol)
-        if reason is not None:
-            return KeeperRecord(sent.order, EMPTY, sent.side, _NOTHING, server_time, reason=reason)
+        terminal = _terminal_unfilled_outcome(orders[0], client_id, symbol)
+        if terminal is not None:
+            event, reason = terminal
+            return (
+                KeeperRecord(sent.order, event, sent.side, _NOTHING, server_time, reason=reason),
+                server_time,
+                False,
+            )
     is_absent = not orders or (
         len(orders) == 1 and _is_not_listed_entry(orders[0], client_id, symbol)
     )
-    deadline = sent.happened_at.astimezone(UTC) + CLOSE_DEADLINE
-    if is_absent and server_time > deadline and _fills_reach_back(fill_rows, sent.happened_at):
-        return KeeperRecord(
-            sent.order,
-            EMPTY,
-            sent.side,
-            _NOTHING,
-            server_time,
-            reason="not_found_after_deadline",
-        )
-    return None
+    return None, server_time, is_absent
 
 
 class KrakenFuturesKeeperVenue(KeeperVenue):
@@ -728,43 +772,121 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
     ) -> tuple[KeeperRecord, ...]:
         """Seek exact terminal venue evidence for unanswered closing orders.
 
-        Queries Kraken's fills first and then ``orders/status`` for each remaining closing
-        order. Emits ``EMPTY`` only when Kraken returns explicit terminal zero-fill status or
-        authoritative not-listed absence strictly after ``sent.happened_at + CLOSE_DEADLINE``
-        with complete fill-history coverage. Fails closed on any ambiguity or error.
+        Queries ``orders/status`` first and ``fills`` (with bounded ``lastFillTime``
+        historical pagination) strictly afterward so a fill arriving between the two reads
+        cannot be missed. Emits ``EMPTY`` only on explicit ``wouldNotReducePosition``; emits
+        ``REFUSED``/``EXPIRED`` on other explicit terminal zero-fill statuses; and emits
+        ``EXPIRED`` on not-listed absence only when the closing record persisted an explicit
+        ``processBefore`` deadline, both status and fills server timestamps passed that
+        deadline, and audited fill history reached back past the order's send timestamp.
 
         Args:
             closings: Unanswered closing ``SENT`` records to reconcile.
 
         Returns:
-            Proven fill or ``EMPTY`` records for the reconciled closing orders.
+            Proven fill, ``EMPTY``, ``REFUSED``, or ``EXPIRED`` records.
 
         Raises:
-            KeeperVenueError: When Kraken's fills reply cannot be read.
+            KeeperVenueError: When the initial fills query fails.
         """
         if not closings:
             return ()
-        _, fills_reply = await self._read("fills")
-        fill_rows = fills_reply.rows("fills")
-        by_cid = {sent.order.client_order_id: sent for sent in closings}
+        settled: list[KeeperRecord] = []
+        pending: list[tuple[KeeperRecord, datetime | None, bool]] = []
+        for sent in closings:
+            if sent.order.scope.instrument not in _SYMBOLS:
+                continue
+            status_reply = await self._read_order_status(sent.order.client_order_id)
+            if status_reply is None:
+                pending.append((sent, None, False))
+                continue
+            terminal, status_time, is_absent = _inspect_closing_status(sent, status_reply)
+            if terminal is not None:
+                settled.append(terminal)
+            else:
+                pending.append((sent, status_time, is_absent))
+        if not pending:
+            return tuple(settled)
+        earliest_sent = min(item[0].happened_at for item in pending)
+        fills_time, fill_rows, oldest_covered, reached_beginning = await self._read_fills_history(
+            earliest_sent
+        )
+        by_cid = {sent.order.client_order_id: sent for sent, _, _ in pending}
         found_fills = [
             _read_fill(row, by_cid[name].order)
             for row in fill_rows
             if isinstance((name := row.fields.get("cliOrdId")), str) and name in by_cid
         ]
+        settled.extend(found_fills)
         filled_cids = {record.order.client_order_id for record in found_fills}
-        settled: list[KeeperRecord] = list(found_fills)
-        for sent in closings:
-            cid = sent.order.client_order_id
-            if cid in filled_cids or sent.order.scope.instrument not in _SYMBOLS:
+        for sent, checked_at, is_absent in pending:
+            if sent.order.client_order_id in filled_cids or not is_absent or checked_at is None:
                 continue
-            status_reply = await self._read_order_status(cid)
-            if status_reply is None:
-                continue
-            outcome = _reconcile_closing_reply(sent, status_reply, fill_rows)
-            if outcome is not None:
-                settled.append(outcome)
+            deadline = parse_close_deadline(sent.reason)
+            if (
+                deadline is not None
+                and checked_at > deadline
+                and fills_time > deadline
+                and _fills_cover_sent_at(oldest_covered, reached_beginning, sent.happened_at)
+            ):
+                settled.append(
+                    KeeperRecord(
+                        sent.order,
+                        EXPIRED,
+                        sent.side,
+                        _NOTHING,
+                        checked_at,
+                        reason="not_found_after_deadline",
+                    )
+                )
         return tuple(settled)
+
+    async def _read_fills_history(
+        self, earliest_sent: datetime
+    ) -> tuple[datetime, list[_Part], datetime | None, bool]:
+        """Read newest fills and paginate backwards via ``lastFillTime`` up to page limit."""
+        _, first_reply = await self._read("fills")
+        fills_server_time = first_reply.time("serverTime")
+        collected: list[_Part] = []
+        seen_ids: set[str] = set()
+        page_rows = first_reply.rows("fills")
+        oldest_covered: datetime | None = None
+        cursor_dt: datetime | None = None
+        for page_index in range(_MAX_FILL_HISTORY_PAGES):
+            _append_unique_fills(page_rows, collected, seen_ids)
+            if len(page_rows) < _FILLS_PAGE_SIZE:
+                return fills_server_time, collected, oldest_covered, True
+            oldest = _page_oldest_fill_time(page_rows)
+            if oldest is None:
+                return fills_server_time, collected, None, False
+            page_oldest_dt, page_oldest_raw = oldest
+            if cursor_dt is not None and page_oldest_dt >= cursor_dt:
+                return fills_server_time, collected, oldest_covered, False
+            cursor_dt = page_oldest_dt
+            oldest_covered = page_oldest_dt
+            if page_oldest_dt + SETTLE_TIME <= earliest_sent.astimezone(UTC):
+                break
+            if page_index + 1 < _MAX_FILL_HISTORY_PAGES:
+                next_reply = await self._read_fills_page(page_oldest_raw)
+                if next_reply is None:
+                    break
+                page_rows = next_reply.rows("fills")
+        return fills_server_time, collected, oldest_covered, False
+
+    async def _read_fills_page(self, last_fill_time: str) -> _Part | None:
+        """Fetch one historical ``fills`` page before ``last_fill_time``, returning None on error."""
+
+        def ask(client: FuturesClient) -> Response:
+            """Request one historical Kraken Futures fills page."""
+            return _request_with_query(client, "fills", {"lastFillTime": last_fill_time})
+
+        response = await self._call("fills", "private_idempotent_read", ask)
+        if isinstance(response, _NoReply):
+            return None
+        try:
+            return _open_reply("fills", response)
+        except KeeperVenueError:
+            return None
 
     async def _read_order_status(self, client_order_id: str) -> _Part | None:
         """Query ``orders/status`` for one client order ID, returning None on any error."""

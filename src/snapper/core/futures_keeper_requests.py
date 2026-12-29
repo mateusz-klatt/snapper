@@ -81,6 +81,7 @@ MAX_AMOUNT_TEXT_LENGTH: Final[int] = 80
 DEFAULT_OPEN_EXPIRY: Final[timedelta] = TEST_PATIENCE
 
 STRATEGY_CONFLICT_REASON: Final[str] = "strategy_conflict"
+OPERATOR_FLAT_REASON: Final[str] = "operator_flat"
 KEY_CHANGED_REASON: Final[str] = "key_changed"
 """The executor signs with another key than the one that the request was made with."""
 

@@ -34,6 +34,8 @@ from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_fenced_live_halt
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import EXPIRED
@@ -629,3 +631,128 @@ async def test_enqueue_live_close_persists_child_and_exit_intent_atomically(
     assert parsed is not None
     assert parsed.first_sent_client_order_id == order.client_order_id
     assert await real_tables.replace_rehearsal(_request(), None) is True
+
+
+async def test_concurrent_flat_preserves_other_contract_exit_and_monotonic_repair(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Preserve competing contract exits under locked merge and prevent stale same-key overwrite.
+
+    Given: A real ``SettingsService`` and ``KeeperTables`` with an ETH live exit at 10:05.
+    When: A competing BTC cutoff writes via ``save_live_exit`` at 10:06 and a delayed ETH
+        repair tries to write an older 10:02 intent.
+    Then: Both ETH (10:05) and BTC (10:06) intents remain stored and the stale 10:02 ETH
+        write does not regress the newer 10:05 ETH exit.
+    """
+    real_settings = SettingsService(repository.db_url, "")
+    real_tables = KeeperTables(repository, real_settings)
+    binding = default_live_binding()
+    eth_new = LiveExitIntent(
+        wallet_public_id=binding.wallet_public_id,
+        native_account_id=binding.native_account_id,
+        environment="production",
+        instrument=ETH,
+        asked_at=at("10:05"),
+        asked_by=OWNER_ACTOR,
+    )
+    btc_cut = LiveExitIntent(
+        wallet_public_id=binding.wallet_public_id,
+        native_account_id=binding.native_account_id,
+        environment="production",
+        instrument=BTC,
+        asked_at=at("10:06"),
+        asked_by=OWNER_ACTOR,
+    )
+    eth_old = eth_new.model_copy(update={"asked_at": at("10:02")})
+    await asyncio.gather(
+        real_tables.save_live_exit(eth_new),
+        real_tables.save_live_exit(btc_cut),
+    )
+    await real_tables.save_live_exit(eth_old)
+    raw = await real_settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT)
+    assert read_live_exit(raw, KeeperScope(binding.wallet_public_id, "live", ETH)) == eth_new
+    assert read_live_exit(raw, KeeperScope(binding.wallet_public_id, "live", BTC)) == btc_cut
+
+
+async def test_resolve_live_running_account_supports_custom_and_direct_verification(
+    repository: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify running-account fallback via custom resolver and direct Kraken key verification.
+
+    Given: A ``KeeperTables`` instance with (1) an injected custom resolver and (2) the
+        default direct credential + venue ``read_account_uid`` path across valid, mismatched,
+        invalid-environment, missing-secret, and failing venue responses.
+    When: ``resolve_live_running_account`` runs for each case.
+    Then: Valid verifications return ``KeeperVerifiedAccount`` and every invalid or failing
+        case degrades cleanly to None without raising.
+    """
+    binding = default_live_binding()
+    expected = KeeperVerifiedAccount(
+        binding.wallet_public_id, binding.native_account_id, "production"
+    )
+
+    async def custom_resolver(
+        _wallet: str | None, _env: KeeperRequestEnvironment | None
+    ) -> KeeperVerifiedAccount | None:
+        """Return a fixed verified running account."""
+        return expected
+
+    tables_custom = KeeperTables(
+        repository, FakeSettings(), running_account_resolver=custom_resolver
+    )
+    assert await tables_custom.resolve_live_running_account() == expected
+
+    tables_direct = KeeperTables(repository, FakeSettings())
+    monkeypatch.setattr(
+        database,
+        "resolve_single_live_wallet_id",
+        lambda _session, _wallet: asyncio.sleep(0, result=binding.wallet_public_id),
+    )
+    creds_box: list[dict[str, str]] = [
+        {"api_key": "k", "api_secret": "s", "environment": "production"}
+    ]
+
+    class _FakeCredResolver:
+        """Stub credential resolver returning controlled envelopes."""
+
+        def __init__(self, _repo: object) -> None:
+            """Ignore repository."""
+
+        async def get_credentials(self, **_kwargs: object) -> dict[str, str]:
+            """Return the current test credential dict."""
+            return creds_box[0]
+
+    uid_box: list[str | Exception] = [binding.native_account_id]
+
+    class _FakeVenue:
+        """Stub Kraken Futures keeper venue for direct key verification."""
+
+        def __init__(self, _k: str, _s: str, *, sandbox: bool = False) -> None:
+            """Ignore API keys."""
+            _ = sandbox
+
+        async def read_account_uid(self) -> str:
+            """Return the configured UID or raise the configured error."""
+            outcome = uid_box[0]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        def close(self) -> None:
+            """No-op close."""
+
+    monkeypatch.setattr(database, "CredentialResolver", _FakeCredResolver)
+    monkeypatch.setattr(database, "KrakenFuturesKeeperVenue", _FakeVenue)
+    assert await tables_direct.resolve_live_running_account() == expected
+    assert await tables_direct.resolve_live_running_account(environment="demo") is None
+
+    creds_box[0] = {"api_key": "k", "api_secret": "s", "environment": "staging"}
+    assert await tables_direct.resolve_live_running_account() is None
+
+    creds_box[0] = {"api_key": "", "api_secret": "s", "environment": "production"}
+    assert await tables_direct.resolve_live_running_account() is None
+
+    creds_box[0] = {"api_key": "k", "api_secret": "s", "environment": "production"}
+    uid_box[0] = RuntimeError("network down")
+    assert await tables_direct.resolve_live_running_account() is None

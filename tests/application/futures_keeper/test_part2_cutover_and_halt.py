@@ -74,6 +74,7 @@ from snapper.data.futures_keeper_halt_store import LIVE_HALT_KEEPER_REFUSAL_CODE
 from snapper.data.futures_keeper_halt_store import refuse_live_pre_send_manual_opens
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_exit_binding
+from snapper.data.futures_keeper_halt_store import resolve_single_live_wallet_id
 from snapper.data.futures_keeper_halt_store import unknown_live_keeper_openings_to_page
 from snapper.data.futures_keeper_halt_store import unsettled_live_keeper_openings
 from snapper.data.futures_target_keeper_store import insert_keeper_records
@@ -1160,3 +1161,176 @@ async def test_close_journal_save_failure_and_restart_recovers_exact_close_ident
     final_close = await tables.get_live_request(close_req.public_id)
     assert final_open is not None and final_open.status == "closed"
     assert final_close is not None and final_close.status == "closed"
+
+
+async def _seed_identity_proof(
+    sqlite_repo: SQLAlchemyRepository,
+    selection: ExecutionClientSelection,
+    account_uid: str,
+    sequence_id: int,
+) -> None:
+    """Persist one verified native account identity proof for ``selection``."""
+    att_id, proof_id = str(uuid7()), str(uuid7())
+    att = await begin_native_account_read(
+        sqlite_repo,
+        selection,
+        ExecutionEvidenceIdentity(
+            public_id=att_id, session_id=str(uuid7()), sequence_id=sequence_id
+        ),
+    )
+    await retain_native_account_identity(
+        sqlite_repo,
+        att_id,
+        NativeAccountPublicIdentity(
+            client_selection=selection,
+            account_uid=account_uid,
+            general_access="FULL_ACCESS",
+            transfer_access="NO_ACCESS",
+            request_started_at=att.payload.started_at,
+            observed_at=att.payload.started_at,
+        ),
+        ExecutionEvidenceIdentity(
+            public_id=proof_id, session_id=str(uuid7()), sequence_id=sequence_id + 100
+        ),
+    )
+
+
+async def _replace_active_cred(
+    sqlite_repo: SQLAlchemyRepository,
+    wallet_id: str,
+    cred_id: str,
+    ts: datetime,
+    seq: int,
+) -> None:
+    """Close the current active credential row and insert a replacement revision."""
+    async with sqlite_repo.session() as session:
+        cur = (
+            await session.scalars(
+                select(WalletCredential).where(
+                    WalletCredential.wallet_public_id == wallet_id,
+                    WalletCredential.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).one()
+        cur.known_to = ts
+        session.add(
+            WalletCredential(
+                public_id=cred_id,
+                session_id=str(uuid7()),
+                sequence_id=seq,
+                timestamp=ts,
+                wallet_public_id=wallet_id,
+                exchange="kraken_futures",
+                credential_type="api_key_secret",
+                encrypted_payload="rotated-fixture",
+            )
+        )
+        await session.commit()
+
+
+async def test_demo_to_production_switch_selects_production_exit_and_scopes_cutoffs(
+    sqlite_repo: SQLAlchemyRepository,
+) -> None:
+    """Resolve production exit binding after a demo-to-production switch and isolate cutoffs.
+
+    Given: A wallet that accumulated two ``demo`` identity proofs (``family_sequence=2``) and
+        then switched to ``production`` (``family_sequence=1``), plus a closed demo manual
+        close row recorded before the switch.
+    When: ``resolve_live_keeper_exit_binding`` runs both with the active production credential
+        and after rotating the production credential without a fresh proof, and
+        ``latest_live_close_times`` queries production vs demo.
+    Then: Exit binding resolution always chooses the production proof rather than the higher
+        demo sequence, and demo close timestamps never leak into the production account.
+    """
+    wallet_id, demo_cred, prod_cred = str(uuid7()), str(uuid7()), str(uuid7())
+    demo_uid, prod_uid = str(uuid7()), str(uuid7())
+    t0 = datetime.now(UTC) - timedelta(hours=3)
+    await _insert_wallet_with_cred(sqlite_repo, wallet_id, demo_cred, t0)
+    async with sqlite_repo.session() as session:
+        assert await resolve_single_live_wallet_id(session, wallet_id) == wallet_id
+        with pytest.raises(KeeperRequestValidationError):
+            await resolve_live_keeper_exit_binding(session, wallet_public_id=wallet_id)
+    demo_sel = ExecutionClientSelection(
+        wallet_public_id=wallet_id,
+        exchange="kraken_futures",
+        mode="live",
+        environment="demo",
+        credential_public_id=demo_cred,
+        credential_timestamp=t0,
+        public_api_origin="https://demo-futures.kraken.com",
+    )
+    for seq in (1, 2):
+        await _seed_identity_proof(sqlite_repo, demo_sel, demo_uid, seq)
+    prod_ts = t0 + timedelta(hours=1)
+    await _replace_active_cred(sqlite_repo, wallet_id, prod_cred, prod_ts, 20)
+    prod_sel = ExecutionClientSelection(
+        wallet_public_id=wallet_id,
+        exchange="kraken_futures",
+        mode="live",
+        environment="production",
+        credential_public_id=prod_cred,
+        credential_timestamp=prod_ts,
+        public_api_origin="https://futures.kraken.com",
+    )
+    await _seed_identity_proof(sqlite_repo, prod_sel, prod_uid, 21)
+    async with sqlite_repo.session() as session:
+        chosen = await resolve_live_keeper_exit_binding(session, wallet_public_id=wallet_id)
+    assert chosen.environment == "production" and chosen.native_account_id == prod_uid
+
+    await _replace_active_cred(sqlite_repo, wallet_id, prod_cred, t0 + timedelta(hours=2), 23)
+    async with sqlite_repo.session() as session:
+        after_rot = await resolve_live_keeper_exit_binding(session, wallet_public_id=wallet_id)
+    assert after_rot.environment == "production" and after_rot.native_account_id == prod_uid
+
+    tables = KeeperTables(sqlite_repo, _live_settings())
+    demo_binding = KeeperAccountBinding(
+        wallet_public_id=wallet_id,
+        native_account_id=demo_uid,
+        environment="demo",
+        credential_public_id=demo_cred,
+        credential_timestamp=t0,
+        identity_proof_public_id=str(uuid7()),
+        identity_proof_digest="d" * 64,
+    )
+    demo_open = await tables.enqueue_live_open(
+        NewKeeperOpenRequest(
+            binding=demo_binding,
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            instrument=ETH,
+            side=TradeSideEnum.BUY,
+            size=Decimal("0.005"),
+            reference_price=Decimal(1600),
+            reference_price_at=t0,
+            idempotency_key=f"demo-open-{uuid7()}",
+        ),
+        now=t0,
+    )
+    await tables.claim_live_request(demo_binding.account_slot("live"), wallet_id, now=t0)
+    d_order = KeeperOrder(KeeperScope(wallet_id, "live", ETH), t0.date(), 1, "open", 1)
+    d_sent = KeeperRecord(
+        d_order, SENT, TradeSideEnum.BUY, Decimal("0.005"), t0, Decimal(1600), ends_at=t0
+    )
+    assert await tables.claim_live_opening(
+        d_sent, manual_request_id=demo_open.public_id, key=demo_binding, now=t0
+    )
+    await tables.mark_live_open(demo_open.public_id, now=t0)
+    await tables.enqueue_live_close(
+        NewKeeperCloseRequest(
+            binding=demo_binding,
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            parent_open_public_id=demo_open.public_id,
+            idempotency_key=f"demo-close-{uuid7()}",
+        ),
+        now=t0 + timedelta(minutes=5),
+    )
+    assert (
+        await tables.latest_live_close_times(
+            wallet_id, native_account_id=prod_uid, environment="production"
+        )
+        == {}
+    )
+    assert ETH in await tables.latest_live_close_times(
+        wallet_id, native_account_id=demo_uid, environment="demo"
+    )

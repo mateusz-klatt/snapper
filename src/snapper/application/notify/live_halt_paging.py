@@ -49,6 +49,8 @@ LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
 """Total monotonic time budget for all protection-detail reads in one scan pass."""
+_KEEPER_PAGING_TIMEOUT_SECONDS: Final[float] = 2.0
+"""Time budget for optional unknown-keeper-opening paging after ordinary follow-ups."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -663,17 +665,18 @@ class LiveHaltPagingScanner:
                     episode.latched_at,
                 )
         await self._page_contradicted(reference)
-        try:
-            await self._page_unknown_keeper_openings(
-                reference, halt_latched=any(ep.active for ep in episodes)
-            )
-        except Exception as exc:
-            logger.error(
-                "live_halt_paging: keeper opening scan failed, continuing ordinary follow-up: {}",
-                type(exc).__name__,
-            )
         if recipients:
             await self._follow_up(episodes, recipients, reference)
+        try:
+            async with asyncio.timeout(_KEEPER_PAGING_TIMEOUT_SECONDS):
+                await self._page_unknown_keeper_openings(
+                    reference, halt_latched=any(ep.active for ep in episodes)
+                )
+        except Exception as exc:
+            logger.error(
+                "live_halt_paging: keeper opening scan failed after ordinary follow-up: {}",
+                type(exc).__name__,
+            )
 
     async def _follow_up(
         self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime

@@ -323,33 +323,32 @@ async def unknown_live_keeper_openings_to_page(
     ]
 
 
-async def _read_proven_binding(
+async def _latest_env_proof_row(
     session: AsyncSession,
     wallet_public_id: str,
-    environment: KeeperRequestEnvironment | None,
-) -> KeeperAccountBinding:
-    """Rebuild the newest proof of the account that a key of the wallet belongs to."""
-    proof_filters = [
-        NativeAccountIdentityProof.wallet_public_id == wallet_public_id,
-        NativeAccountIdentityProof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
-        NativeAccountIdentityProof.mode == "live",
-    ]
-    if environment is not None:
-        proof_filters.append(NativeAccountIdentityProof.environment == environment)
-    proof_row = await session.scalar(
+    environment: KeeperRequestEnvironment,
+) -> NativeAccountIdentityProof | None:
+    """Return the newest identity proof row within one wallet and environment."""
+    return await session.scalar(
         select(NativeAccountIdentityProof)
-        .where(*proof_filters)
+        .where(
+            NativeAccountIdentityProof.wallet_public_id == wallet_public_id,
+            NativeAccountIdentityProof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
+            NativeAccountIdentityProof.mode == "live",
+            NativeAccountIdentityProof.environment == environment,
+        )
         .order_by(
             NativeAccountIdentityProof.family_sequence.desc(),
             NativeAccountIdentityProof.id.desc(),
         )
         .limit(1)
     )
-    if proof_row is None:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_IDENTITY,
-            "no verified Kraken Futures native account identity proof exists for this wallet",
-        )
+
+
+async def _bind_proof_row(
+    session: AsyncSession, proof_row: NativeAccountIdentityProof
+) -> KeeperAccountBinding:
+    """Verify and project one stored identity proof row into a :class:`KeeperAccountBinding`."""
     try:
         bound = await get_bound_native_account_identity(session, proof_row.public_id)
     except NativeAccountIdentityBindingError as exc:
@@ -358,6 +357,41 @@ async def _read_proven_binding(
             "stored Kraken Futures native account identity proof failed verification",
         ) from exc
     return KeeperAccountBinding.from_identity_proof(bound.public_id, bound.payload)
+
+
+async def _read_proven_binding(
+    session: AsyncSession,
+    wallet_public_id: str,
+    environment: KeeperRequestEnvironment | None,
+    *,
+    preferred_credential: WalletCredential | None = None,
+) -> KeeperAccountBinding:
+    """Rebuild the newest proof of the account that a key of the wallet belongs to."""
+    if environment is not None:
+        proof_row = await _latest_env_proof_row(session, wallet_public_id, environment)
+        if proof_row is None:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY,
+                "no verified Kraken Futures native account identity proof exists for this wallet",
+            )
+        return await _bind_proof_row(session, proof_row)
+    candidates: list[tuple[NativeAccountIdentityProof, KeeperAccountBinding]] = []
+    for env in ("production", "demo"):
+        row = await _latest_env_proof_row(session, wallet_public_id, env)
+        if row is not None:
+            candidates.append((row, await _bind_proof_row(session, row)))
+    if not candidates:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY,
+            "no verified Kraken Futures native account identity proof exists for this wallet",
+        )
+    if preferred_credential is not None:
+        target = (preferred_credential.public_id, preferred_credential.timestamp.astimezone(UTC))
+        for _, binding in candidates:
+            if (binding.credential_public_id, binding.credential_timestamp) == target:
+                return binding
+    _, newest = max(candidates, key=lambda item: (item[0].observed_at.astimezone(UTC), item[0].id))
+    return newest
 
 
 async def resolve_credential_binding(
@@ -412,6 +446,21 @@ async def _resolve_single_live_credential(
         )
         raise KeeperRequestValidationError(REQUEST_INVALID_IDENTITY, detail)
     return credentials[0]
+
+
+async def resolve_single_live_wallet_id(
+    session: AsyncSession, wallet_public_id: str | None = None
+) -> str:
+    """Resolve the canonical wallet UUID holding the single active Kraken Futures credential.
+
+    Args:
+        session: Caller-owned database session.
+        wallet_public_id: Optional target wallet UUID.
+
+    Returns:
+        Canonical wallet UUID owning the active Kraken Futures credential.
+    """
+    return (await _resolve_single_live_credential(session, wallet_public_id)).wallet_public_id
 
 
 async def resolve_live_keeper_account_binding(
@@ -480,4 +529,9 @@ async def resolve_live_keeper_exit_binding(
             native account identity proof exists for the wallet.
     """
     credential = await _resolve_single_live_credential(session, wallet_public_id)
-    return await _read_proven_binding(session, credential.wallet_public_id, environment)
+    return await _read_proven_binding(
+        session,
+        credential.wallet_public_id,
+        environment,
+        preferred_credential=credential,
+    )

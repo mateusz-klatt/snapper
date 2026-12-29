@@ -1228,32 +1228,46 @@ async def latest_wallet_close_times(
     session: AsyncSession,
     wallet_public_id: str,
     mode: KeeperMode,
+    *,
+    native_account_id: str | None = None,
+    environment: KeeperRequestEnvironment | None = None,
 ) -> dict[str, datetime]:
-    """Return the latest non-refused close request timestamp per contract for a wallet.
+    """Return the latest non-refused close request timestamp per contract for an account scope.
 
     Used so a manual ``flat`` continues ignoring strategy signals decided at or before
-    the click even after the close request reaches ``closed`` or the keeper restarts.
+    the click even after the close request reaches ``closed`` or the keeper restarts,
+    without leaking cutoffs across different native accounts or environments.
 
     Args:
         session: Caller-owned database session.
         wallet_public_id: Local wallet UUID owned by the consuming keeper.
         mode: ``live`` or ``dry_run``.
+        native_account_id: Optional verified Kraken Futures native account UUID filter.
+        environment: Optional explicit ``production`` or ``demo`` filter.
 
     Returns:
         Mapping from contract symbol to the newest aware UTC ``created_at`` timestamp.
     """
     canonical = canonical_uuid(wallet_public_id, "wallet_public_id")
+    filters = [
+        FuturesKeeperRequest.wallet_public_id == canonical,
+        FuturesKeeperRequest.mode == mode,
+        FuturesKeeperRequest.action == "close",
+        FuturesKeeperRequest.status.notin_(("refused", "expired")),
+    ]
+    if native_account_id is not None:
+        filters.append(
+            FuturesKeeperRequest.native_account_id
+            == canonical_uuid(native_account_id, "native_account_id")
+        )
+    if environment is not None:
+        filters.append(FuturesKeeperRequest.environment == environment)
     statement = (
         select(
             FuturesKeeperRequest.instrument,
             func.max(FuturesKeeperRequest.created_at),
         )
-        .where(
-            FuturesKeeperRequest.wallet_public_id == canonical,
-            FuturesKeeperRequest.mode == mode,
-            FuturesKeeperRequest.action == "close",
-            FuturesKeeperRequest.status.notin_(("refused", "expired")),
-        )
+        .where(*filters)
         .group_by(FuturesKeeperRequest.instrument)
     )
     rows = (await session.execute(statement)).all()

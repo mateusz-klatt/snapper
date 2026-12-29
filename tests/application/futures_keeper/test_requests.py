@@ -23,7 +23,10 @@ from snapper.application.futures_keeper.requests import KeeperRequestUnknownErro
 from snapper.application.futures_keeper.requests import describe
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
+from snapper.core.futures_keeper_requests import OPERATOR_FLAT_REASON
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
@@ -47,6 +50,7 @@ from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeTables
 from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import default_live_binding
 from tests.application.futures_keeper.fakes import scope_of
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
@@ -1006,3 +1010,104 @@ async def test_clock_change_does_not_shorten_the_time_before_the_strategy(
             await office.desk.hand_in_test(office.request())
     else:
         await office.desk.hand_in_test(office.request())
+
+
+async def test_live_flat_cancels_queued_and_fences_raced_manual_open(
+    office: Office, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Block unsent queued and fence-raced live manual opens after operator ``flat``.
+
+    Given: First, a queued real-money manual open followed by ``KeeperDesk.close`` before
+        the loop claims it; second, a claimed manual open racing against ``flat`` right
+        at the ``_may_open`` send fence.
+    When: ``KeeperDesk.close`` and ``FuturesTargetKeeper.make_pass`` run.
+    Then: Both unsent opens are refused with ``operator_flat`` and zero orders reach Kraken.
+    """
+    office.clock.move_to("12:00")
+    queued = await office.tables.enqueue_live_open(
+        NewKeeperOpenRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            instrument=ETH,
+            side=BUY,
+            size=SIZE,
+            reference_price=PRICE,
+            reference_price_at=at("12:00"),
+            idempotency_key="flat-cancels-queued-1",
+        ),
+        now=at("12:00"),
+    )
+    office.clock.move_to("12:00:05")
+    assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
+    refused = await office.tables.get_live_request(queued.public_id)
+    assert refused is not None and refused.status == "refused"
+    assert refused.refusal_code == OPERATOR_FLAT_REASON
+    await office.loop.make_pass()
+    assert office.kraken.sent == []
+
+    office.clock.move_to("12:01:00")
+    raced = await office.tables.enqueue_live_open(
+        NewKeeperOpenRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            instrument=ETH,
+            side=BUY,
+            size=SIZE,
+            reference_price=PRICE,
+            reference_price_at=at("12:01:00"),
+            idempotency_key="flat-fences-raced-2",
+        ),
+        now=at("12:01:00"),
+    )
+    real_claim = office.tables.claim_live_opening
+    raced_flat = False
+
+    async def flat_at_manual_fence(
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        key: KeeperAccountBinding | None = None,
+        now: KeeperNow | None = None,
+    ) -> bool:
+        """Click ``flat`` right before manual opening ``SENT`` commits, then let send fence run."""
+        nonlocal raced_flat
+        if not raced_flat:
+            raced_flat = True
+            office.clock.move_to("12:01:02")
+            office.tables.failures.add("list_active_live_requests")
+            assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
+            office.tables.failures.discard("list_active_live_requests")
+        return await real_claim(record, manual_request_id=manual_request_id, key=key, now=now)
+
+    monkeypatch.setattr(office.tables, "claim_live_opening", flat_at_manual_fence)
+    await office.loop.make_pass()
+    assert office.kraken.sent == []
+    settled = await office.tables.get_live_request(raced.public_id)
+    assert settled is not None and settled.status == "refused"
+    assert settled.refusal_code == OPERATOR_FLAT_REASON
+
+
+async def test_live_flat_closes_strategy_round_without_stored_proof_or_request_table(
+    office: Office,
+) -> None:
+    """Close an open strategy round via verified running account when proof and request tables fail.
+
+    Given: An open live strategy round (``round_number=0``) while ``resolve_live_exit_binding``,
+        ``list_active_live_requests``, and ``latest_live_request`` all fail, and
+        ``tables.running_account`` verifies the active production account directly.
+    When: An operator runs ``KeeperDesk.close`` in live mode.
+    Then: ``close`` falls back to ``resolve_live_running_account``, persists the round-scoped
+        ``LiveExitIntent``, polls ``futures_keeper_records`` directly, and closes the position.
+    """
+    office.clock.move_to("09:05")
+    office.book("09:05", mode="live")
+    office.tables.running_account = KeeperVerifiedAccount(
+        WALLET, default_live_binding().native_account_id, "production"
+    )
+    office.tables.failures.update(
+        {"resolve_live_exit_binding", "list_active_live_requests", "latest_live_request"}
+    )
+    assert await office.desk.close(office.request(None, mode="live")) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0

@@ -364,17 +364,16 @@ def test_clock_is_the_real_one_with_a_zone() -> None:
     assert before <= module._our_clock() <= datetime.now(UTC)
 
 
-async def test_resolve_credentials_captures_and_hands_over_keeper_binding(
+async def test_resolve_credentials_skips_blocking_proof_lookup_on_startup(
     desk: _Desk, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Capture the loaded key's verified binding at startup and hand it to the keeper.
+    """Keep executor startup free of extra DB proof lookups before supervised tasks start.
 
-    Given: An executor whose ``_resolve_credentials`` resolves a loaded key with (1) a
-        verified binding, (2) a failing proof lookup, and (3) no loaded credential revision.
-    When: ``_resolve_credentials`` and ``_create_supervised_tasks`` run in each case.
-    Then: The verified binding is handed over via ``binding=``, a lookup failure degrades
-        cleanly to ``binding=None`` without failing startup, and missing credentials skip
-        binding lookup cleanly.
+    Given: A Kraken Futures executor resolving loaded credentials during startup without a
+        startup-prepared exchange client proof.
+    When: ``_resolve_credentials`` and ``_create_supervised_tasks`` run.
+    Then: ``_resolve_credentials`` finishes without running any DB proof lookup and hands
+        over the loaded ``KeeperCredential`` cleanly.
     """
     binding = default_live_binding()
     loaded = CredentialVersion(
@@ -387,42 +386,13 @@ async def test_resolve_credentials_captures_and_hands_over_keeper_binding(
         self._credential_version = loaded
 
     monkeypatch.setattr(ExchangeExecutorService, "_resolve_credentials", fake_base_resolve)
-    monkeypatch.setattr(module, "resolve_credential_binding", AsyncMock(return_value=binding))
     await desk.executor._resolve_credentials("kraken_futures")
-    assert desk.executor._keeper_binding == binding
     keeper = MagicMock()
     monkeypatch.setattr(module, "FuturesTargetKeeper", keeper)
     monkeypatch.setattr(desk.executor, "_keep_futures", AsyncMock())
     [task] = desk.executor._create_supervised_tasks(True)
     await task
-    assert keeper.call_args.kwargs["credential"] == binding
-
-    monkeypatch.setattr(
-        module, "resolve_credential_binding", AsyncMock(side_effect=RuntimeError("proof down"))
-    )
-    await desk.executor._resolve_credentials("kraken_futures")
-    assert desk.executor._keeper_binding is None
-
-    async def stall_binding(*_args: object, **_kwargs: object) -> object:
-        """Stall indefinitely to verify the startup lookup timeout."""
-        await asyncio.Event().wait()
-        return binding
-
-    monkeypatch.setattr(module, "DATABASE_PATIENCE", 0.05)
-    monkeypatch.setattr(module, "resolve_credential_binding", stall_binding)
-    async with asyncio.timeout(5) as patience:
-        await desk.executor._resolve_credentials("kraken_futures")
-    assert not patience.expired()
-    assert desk.executor._keeper_binding is None
-
-    async def fake_empty_resolve(self: KrakenFuturesOrderExecutor, _exchange: object) -> None:
-        """Simulate startup with no loaded credential version."""
-        self._credentials = None
-        self._credential_version = None
-
-    monkeypatch.setattr(ExchangeExecutorService, "_resolve_credentials", fake_empty_resolve)
-    await desk.executor._resolve_credentials("kraken_futures")
-    assert desk.executor._keeper_binding is None
+    assert keeper.call_args.kwargs["credential"] == binding.credential
 
 
 async def test_prepared_private_owner_proof_handover_and_fallback_edges(

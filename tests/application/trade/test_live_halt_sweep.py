@@ -730,3 +730,76 @@ async def test_keeper_lookup_failure_never_rolls_back_ordinary_stop_cancels(
         if row.client_order_id == "retry-during-keeper-outage"
     ]
     assert len(retries) == 2
+
+
+async def test_stalled_keeper_lookup_never_delays_ordinary_stop_recovery_or_status(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Complete ordinary stop cancels, protection reads, and held-cancel work before keeper timeout.
+
+    Given: Working live orders and genuinely stalled keeper lookups (never resolving until
+        cancelled by timeout) across ``stop_live_trading``, ``LiveHaltSweeper.run_once``,
+        and ``live_halt_status``.
+    When: Each entry point runs with ``_KEEPER_HALT_TIMEOUT_SECONDS`` bounded to 50 ms.
+    Then: Ordinary stop cancels, held-cancel hydration, and protection reads finish BEFORE
+        the keeper query begins stalling, and each call finishes promptly within the bound.
+    """
+    monkeypatch.setattr(live_halt_sweep, "_KEEPER_HALT_TIMEOUT_SECONDS", 0.05)
+    events: list[str] = []
+
+    async def stalled_keeper(_session: object) -> list[object]:
+        """Record entry and block indefinitely until cancelled by the keeper timeout."""
+        events.append("keeper_stalled")
+        await asyncio.Event().wait()
+        return []
+
+    real_protection = live_halt_sweep.read_halt_protection
+
+    async def traced_protection(*args: object, **kwargs: object) -> object:
+        """Record ordinary protection read completion ahead of keeper lookups."""
+        result = await real_protection(*args, **kwargs)
+        events.append("protection_done")
+        return result
+
+    monkeypatch.setattr(live_halt_sweep, "unsettled_live_keeper_openings", stalled_keeper)
+    monkeypatch.setattr(live_halt_sweep, "has_live_pre_send_manual_opens", stalled_keeper)
+    monkeypatch.setattr(live_halt_sweep, "read_halt_protection", traced_protection)
+
+    held_target = halt_order("stalled-keeper-ordinary", status="created")
+    await add_rows(halt_repo, held_target)
+
+    async with asyncio.timeout(2.0):
+        report = await stop(halt_repo, "Stop despite stalled keeper")
+    assert report.state.latched is True
+    assert report.sweep_error == "TimeoutError"
+    assert [row.client_order_id for row in report.results] == ["stalled-keeper-ordinary"]
+    assert events.index("protection_done") < events.index("keeper_stalled")
+
+    own = halt_event("stalled-keeper-ordinary", event_type="order_accepted")
+    own.command_public_id = held_target.public_id
+    own.exchange_order_id = "venue-oid-stalled"
+    await add_rows(halt_repo, own)
+    events.clear()
+    sweeper = LiveHaltSweeper(halt_repo)
+    real_advance = sweeper._advance_held_cancels
+
+    async def traced_advance(episode_id: str) -> None:
+        """Record held-cancel hydration before the keeper phase stalls."""
+        await real_advance(episode_id)
+        events.append("held_hydrated")
+
+    monkeypatch.setattr(sweeper, "_advance_held_cancels", traced_advance)
+    async with asyncio.timeout(2.0):
+        await sweeper.run_once()
+    assert events == ["held_hydrated", "keeper_stalled"]
+    hydrated = next(
+        row for row in await _cancels(halt_repo) if row.client_order_id == "stalled-keeper-ordinary"
+    )
+    assert hydrated.exchange_order_id == "venue-oid-stalled"
+
+    events.clear()
+    async with asyncio.timeout(2.0), halt_repo.session() as session:
+        status = await live_halt_sweep.live_halt_status(session)
+    assert events == ["protection_done", "keeper_stalled"]
+    assert [row.client_order_id for row in status.results] == ["stalled-keeper-ordinary"]

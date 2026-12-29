@@ -2144,3 +2144,47 @@ async def test_keeper_opening_scan_failure_never_skips_ordinary_halt_follow_up(
     await scanner.run_once(datetime.now(UTC) + timedelta(minutes=5))
     emitted_keys = [str(call.args[0]["dedup_key"]) for call in emit.await_args_list]
     assert f"live_halt.{episode}.protection" in emitted_keys
+
+
+async def test_stalled_keeper_paging_scan_never_delays_ordinary_protection_follow_ups(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Emit ordinary protection follow-ups before a genuinely stalled keeper scan times out.
+
+    Given: A latched live halt episode with an open position and a keeper opening query that
+        blocks indefinitely until cancelled.
+    When: ``LiveHaltPagingScanner.run_once`` runs with ``_KEEPER_PAGING_TIMEOUT_SECONDS`` set
+        to 50 ms.
+    Then: Ordinary halt and protection follow-up pages emit BEFORE the keeper query starts
+        stalling, and the scan finishes promptly within the bounded timeout.
+    """
+    monkeypatch.setattr(live_halt_paging, "_KEEPER_PAGING_TIMEOUT_SECONDS", 0.05)
+    await seed_position(halt_repo, 1.0)
+    episode = await _latch(halt_repo)
+    timeline: list[str] = []
+
+    async def traced_emit(payload: dict[str, object], _now: object = None) -> None:
+        """Record each emitted dedup key in order."""
+        timeline.append(str(payload["dedup_key"]))
+
+    async def stalled_keeper_scan(*_args: object, **_kwargs: object) -> list[object]:
+        """Record keeper scan entry and block indefinitely until timeout cancels it."""
+        timeline.append("keeper_stalled")
+        await asyncio.Event().wait()
+        return []
+
+    scanner = _scanner(halt_repo, monkeypatch, AsyncMock(side_effect=traced_emit))
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
+    monkeypatch.setattr(
+        live_halt_paging, "unknown_live_keeper_openings_to_page", stalled_keeper_scan
+    )
+    async with asyncio.timeout(2.0):
+        await scanner.run_once(datetime.now(UTC) + timedelta(minutes=5))
+    protection_key = f"live_halt.{episode}.protection"
+    assert protection_key in timeline
+    assert timeline.index(protection_key) < timeline.index("keeper_stalled")

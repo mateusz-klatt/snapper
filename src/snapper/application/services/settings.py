@@ -81,6 +81,29 @@ from snapper.messaging.topics.builders import system_topic
 REFRESH_TIMEOUT_SECONDS: Final[float] = 2.0
 """Longest wait for one setting in a loop that also takes orders and signals."""
 
+
+def _parse_iso_utc(value: object) -> datetime | None:
+    """Parse an aware ISO-8601 timestamp from a stored exit intent, or return None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return None if parsed.utcoffset() is None else parsed.astimezone(UTC)
+
+
+def _should_replace_live_exit(current: JsonValue, incoming: JsonObject) -> bool:
+    """Prevent an older delayed exit write from regressing a newer entry for the same contract."""
+    if not isinstance(current, dict):
+        return True
+    current_at = _parse_iso_utc(current.get("asked_at"))
+    incoming_at = _parse_iso_utc(incoming.get("asked_at"))
+    if current_at is None or incoming_at is None:
+        return True
+    return incoming_at >= current_at
+
+
 CREDENTIAL_KEY_PATTERNS: tuple[str, ...] = (
     "*_api_key",
     "*_api_secret",
@@ -631,6 +654,12 @@ class SettingsService:
             """Merge ``intent`` under ``instrument`` inside the current SCD2 lock."""
             stored = None if existing is None else self._parse_value(existing.value)
             mapping: JsonObject = dict(stored) if isinstance(stored, dict) else {}
+            current = mapping.get(instrument)
+            if not _should_replace_live_exit(current, intent):
+                text = existing.value if existing is not None else self._serialize_value(mapping)
+                merged_box.clear()
+                merged_box.append((mapping, text))
+                return None
             mapping[instrument] = intent
             text = self._serialize_value(mapping)
             merged_box.clear()

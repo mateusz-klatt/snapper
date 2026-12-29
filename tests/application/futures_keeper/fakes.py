@@ -41,6 +41,7 @@ from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -216,6 +217,7 @@ class FakeTables(KeeperTables):
         self.manual_requests: dict[str, LiveManualRequest] = {}
         self.live_binding = default_live_binding()
         self.exit_binding: KeeperAccountBinding | None = None
+        self.running_account: KeeperVerifiedAccount | None = None
         self.proofs = [default_live_binding()]
         self.failures: set[str] = set()
         self.stop_latched = False
@@ -337,6 +339,24 @@ class FakeTables(KeeperTables):
         """Return the configured exit binding (falling back to ``live_binding``)."""
         self.answer("resolve_live_exit_binding")
         return self.exit_binding if self.exit_binding is not None else self.live_binding
+
+    @override
+    async def resolve_live_running_account(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperVerifiedAccount | None:
+        """Return the configured verified running account when set by a test."""
+        self.answer("resolve_live_running_account")
+        account = self.running_account
+        if account is None:
+            return None
+        if wallet_public_id is not None and account.wallet_public_id != wallet_public_id:
+            return None
+        if environment is not None and account.environment != environment:
+            return None
+        return account
 
     @override
     async def resolve_loaded_binding(
@@ -539,13 +559,21 @@ class FakeTables(KeeperTables):
         return tuple(sorted(active, key=lambda row: (row.created_at, row.public_id)))
 
     @override
-    async def latest_live_close_times(self, wallet_public_id: str) -> dict[str, datetime]:
+    async def latest_live_close_times(
+        self,
+        wallet_public_id: str,
+        *,
+        native_account_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> dict[str, datetime]:
         """Return latest non-refused in-memory live close timestamp per contract."""
         self.answer("latest_live_close_times")
         latest: dict[str, datetime] = {}
         for row in self.manual_requests.values():
             if (
                 row.wallet_public_id == wallet_public_id
+                and native_account_id in (None, row.native_account_id)
+                and environment in (None, row.environment)
                 and row.mode == "live"
                 and row.action == "close"
                 and row.status not in ("refused", "expired")

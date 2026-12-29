@@ -82,6 +82,9 @@ _STOP_DETAILS_TIMEOUT_SECONDS: Final[float] = 5.0
 The stop is committed by then and nothing waits for these reads but its answer.
 """
 
+_KEEPER_HALT_TIMEOUT_SECONDS: Final[float] = 2.0
+"""Time budget of optional phase-two keeper halt reads and refusals."""
+
 _SWEEPER: Final[LiveHaltActor] = LiveHaltActor("system", "live halt sweeper", "system")
 
 CancelOutcome = Literal["requested", "pending", "failed", "unrequested"]
@@ -176,7 +179,7 @@ async def stop_live_trading(
         repository, partial(latch_live_halt, reason=reason, actor=actor)
     )
     try:
-        report = await sweep_live_halt(repository, actor)
+        report = await _sweep_ordinary_live_halt(repository, actor)
     except Exception as exc:
         logger.critical("Live halt sweep failed; the latch stays set: {}", type(exc).__name__)
         return LiveHaltSweepReport(
@@ -186,7 +189,16 @@ async def stop_live_trading(
             sweep_error=type(exc).__name__,
         )
     protection = await _protection_after_sweep(repository, report.state)
-    return replace(report, already_latched=latch.already_latched, protection=protection)
+    keeper_results, keeper_error = (
+        await _safe_sweep_live_keeper(repository, actor) if report.state.latched else ((), None)
+    )
+    return replace(
+        report,
+        already_latched=latch.already_latched,
+        results=(*report.results, *keeper_results),
+        protection=protection,
+        sweep_error=keeper_error,
+    )
 
 
 async def _protection_after_sweep(repository: Repository, state: LiveHaltState) -> HaltProtection:
@@ -222,6 +234,21 @@ async def sweep_live_halt(
         The latch state and one result per working order slated for cancel,
         without the protection details. Results are empty when the latch is not set.
     """
+    ordinary = await _sweep_ordinary_live_halt(repository, actor, retry_after=retry_after)
+    if not ordinary.state.latched:
+        return ordinary
+    keeper_results, keeper_error = await _safe_sweep_live_keeper(repository, actor)
+    return replace(
+        ordinary,
+        results=(*ordinary.results, *keeper_results),
+        sweep_error=keeper_error,
+    )
+
+
+async def _sweep_ordinary_live_halt(
+    repository: Repository, actor: LiveHaltActor, *, retry_after: timedelta = timedelta(0)
+) -> LiveHaltSweepReport:
+    """Commit ordinary working-order keep/wait/cancel decisions and cancels first."""
     pre_state, decisions = await _decide_before_lock(repository)
     if not pre_state.latched:
         return LiveHaltSweepReport(state=pre_state, already_latched=False, results=())
@@ -255,12 +282,10 @@ async def sweep_live_halt(
             )
         if changed or acted:
             await session.commit()
-    keeper_results, keeper_error = await _safe_sweep_live_keeper(repository, actor)
     return LiveHaltSweepReport(
         state=state,
         already_latched=True,
-        results=(*results, *keeper_results),
-        sweep_error=keeper_error,
+        results=tuple(results),
     )
 
 
@@ -268,9 +293,10 @@ async def _safe_sweep_live_keeper(
     repository: Repository,
     actor: LiveHaltActor,
 ) -> tuple[tuple[LiveHaltCancelResult, ...], str | None]:
-    """Run phase-two keeper halt work without discarding committed ordinary cancel results."""
+    """Run bounded phase-two keeper halt work without discarding committed ordinary cancels."""
     try:
-        return await _sweep_live_keeper(repository, actor), None
+        async with asyncio.timeout(_KEEPER_HALT_TIMEOUT_SECONDS):
+            return await _sweep_live_keeper(repository, actor), None
     except Exception as exc:
         logger.critical(
             "Live halt keeper sweep failed; ordinary cancels remain committed: {}",
@@ -434,7 +460,8 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     """Read the latch and the sweep state of every order the stop must cancel.
 
     Orders with a persisted ``keep`` or ``wait`` decision and no requested
-    cancel are excluded from cancel results.
+    cancel are excluded from cancel results. Ordinary cancel and protection
+    reads always finish before bounded keeper opening lookups run.
 
     Args:
         session: Caller-owned session.
@@ -442,19 +469,20 @@ async def live_halt_status(session: AsyncSession) -> LiveHaltSweepReport:
     Returns:
         The current state. Results are empty when the latch is not set.
     """
-    report = await _cancel_status(session)
+    report = await _ordinary_cancel_status(session)
     if not report.state.latched:
         return report
     protection = await read_halt_protection(session, *_episode(report.state))
-    return replace(report, protection=protection)
+    keeper = await _safe_unsettled_keeper_results(session)
+    return replace(report, results=(*report.results, *keeper), protection=protection)
 
 
 async def _safe_unsettled_keeper_results(
     session: AsyncSession,
 ) -> tuple[LiveHaltCancelResult, ...]:
-    """Read unsettled live keeper openings inside a savepoint so failures stay isolated."""
+    """Read unsettled live keeper openings inside a bounded savepoint so failures stay isolated."""
     try:
-        async with session.begin_nested():
+        async with asyncio.timeout(_KEEPER_HALT_TIMEOUT_SECONDS), session.begin_nested():
             openings = await unsettled_live_keeper_openings(session)
     except Exception as exc:
         logger.warning(
@@ -465,8 +493,8 @@ async def _safe_unsettled_keeper_results(
     return tuple(_keeper_opening_result(opening) for opening in openings)
 
 
-async def _cancel_status(session: AsyncSession) -> LiveHaltSweepReport:
-    """Read the latch and the cancels only, which is all the background sweep needs."""
+async def _ordinary_cancel_status(session: AsyncSession) -> LiveHaltSweepReport:
+    """Read the latch and ordinary cancels only, never blocking on keeper tables."""
     state = await read_live_halt(session)
     if not state.latched:
         return LiveHaltSweepReport(state=state, already_latched=False, results=())
@@ -479,8 +507,7 @@ async def _cancel_status(session: AsyncSession) -> LiveHaltSweepReport:
         or decisions.get(order.target.public_id) is None
         or decisions[order.target.public_id].decision == "cancel"
     )
-    keeper = await _safe_unsettled_keeper_results(session)
-    return LiveHaltSweepReport(state=state, already_latched=True, results=(*ordinary, *keeper))
+    return LiveHaltSweepReport(state=state, already_latched=True, results=ordinary)
 
 
 def _keeper_opening_result(opening: UnsettledKeeperOpening) -> LiveHaltCancelResult:
@@ -708,30 +735,41 @@ class LiveHaltSweeper:
     async def run_once(self) -> None:
         """Recheck kept/waiting orders and request missing cancels, then advance held ones.
 
-        Held cancels are advanced after a reset too, so a cancel that still
-        waited for its venue id is not stranded.
+        Ordinary stop recovery and held-cancel hydration always run ahead of bounded
+        keeper halt work so a stalled keeper lookup never delays ordinary stop cancels.
         """
         async with self._repository.session() as session:
-            report = await _cancel_status(session)
+            report = await _ordinary_cancel_status(session)
             has_working = (
                 bool(await working_live_orders(session, report.state.episode_id))
                 if report.state.latched and report.state.episode_id is not None
                 else False
             )
-        has_pre_send_keeper = False
-        if report.state.latched:
-            try:
-                async with self._repository.session() as keeper_session:
-                    has_pre_send_keeper = await has_live_pre_send_manual_opens(keeper_session)
-            except Exception as exc:
-                logger.warning(
-                    "Live halt keeper pre-send check failed; continuing ordinary sweep: {}",
-                    type(exc).__name__,
-                )
-        if report.failed or has_working or has_pre_send_keeper:
-            await sweep_live_halt(self._repository, _SWEEPER, retry_after=BACKGROUND_RETRY_DELAY)
+        if report.failed or has_working:
+            await _sweep_ordinary_live_halt(
+                self._repository, _SWEEPER, retry_after=BACKGROUND_RETRY_DELAY
+            )
         if report.state.episode_id is not None:
             await self._advance_held_cancels(report.state.episode_id)
+        if report.state.latched:
+            await self._sweep_keeper_phase()
+
+    async def _sweep_keeper_phase(self) -> None:
+        """Run bounded pre-send manual-open refusal after ordinary stop recovery finishes."""
+        has_pre_send_keeper = False
+        try:
+            async with (
+                asyncio.timeout(_KEEPER_HALT_TIMEOUT_SECONDS),
+                self._repository.session() as keeper_session,
+            ):
+                has_pre_send_keeper = await has_live_pre_send_manual_opens(keeper_session)
+        except Exception as exc:
+            logger.warning(
+                "Live halt keeper pre-send check failed; continuing ordinary sweep: {}",
+                type(exc).__name__,
+            )
+        if has_pre_send_keeper:
+            await _safe_sweep_live_keeper(self._repository, _SWEEPER)
 
     async def _advance_held_cancels(self, episode_id: str) -> None:
         """Dispatch held cancels whose venue id is known and end the moot ones."""

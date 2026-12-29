@@ -61,6 +61,7 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
+from snapper.core.futures_target_keeper import with_close_deadline
 from snapper.core.futures_target_keeper_venue import ID_IN_USE
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.futures_target_keeper_venue import REDUCE_ONLY_IGNORED
@@ -262,7 +263,7 @@ class _LocalKraken(BaseAdapter):
     @staticmethod
     def _name(request: PreparedRequest) -> str:
         """Return the path behind the version of the interface."""
-        return request.path_url.removeprefix("/derivatives/api/v3/")
+        return request.path_url.split("?")[0].removeprefix("/derivatives/api/v3/")
 
 
 @dataclass
@@ -1977,9 +1978,9 @@ async def test_closing_order_with_expires_at_and_reconcile_closings(scene: _Scen
         fills, working status, and transport errors.
     When: ``send(..., expires_at=...)`` and ``reconcile_closings(...)`` run.
     Then: Live closes send both ``reduceOnly=true`` and ``processBefore`` (or expire before
-        send if already past ``expires_at``), and ``reconcile_closings`` produces ``EMPTY``
-        only on explicit terminal zero-fill evidence or post-deadline absence with complete
-        fill coverage.
+        send if already past ``expires_at``), ``orders/status`` runs before ``fills``, and
+        ``reconcile_closings`` maps ``wouldNotReducePosition`` to ``EMPTY``, ``cancelled``
+        to ``REFUSED``, and post-deadline absence to ``EXPIRED``.
     """
     scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5, reduce_only=True)))
     deadline = _NOW + CLOSE_DEADLINE
@@ -1995,79 +1996,210 @@ async def test_closing_order_with_expires_at_and_reconcile_closings(scene: _Scen
     assert expired.record is not None and expired.record.event == EXPIRED
     assert not scene.kraken.requests
 
-    sent_close = _sent(_CLOSE)
+    sent_close = replace(_sent(_CLOSE), reason=with_close_deadline("close", deadline))
     cid = sent_close.order.client_order_id
     with _as_executor():
         assert await scene.venue.reconcile_closings(()) == ()
 
-    scene.reply("fills", _ok(fills=[]))
-    scene.reply(
-        "orders/status",
-        _ok(
-            orders=[
-                {
-                    "status": "cancelled",
-                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0},
-                }
-            ]
-        ),
-    )
-    with _as_executor():
-        [term] = await scene.venue.reconcile_closings([sent_close])
-    assert (term.order, term.event, term.size, term.reason) == (
-        _CLOSE,
-        EMPTY,
-        Decimal(0),
-        "cancelled",
-    )
+    for status_word, expected_event in (
+        ("wouldNotReducePosition", EMPTY),
+        ("cancelled", REFUSED),
+        ("expired", EXPIRED),
+    ):
+        scene.reply(
+            "orders/status",
+            _ok(
+                orders=[
+                    {
+                        "status": status_word,
+                        "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0},
+                    }
+                ]
+            ),
+        )
+        with _as_executor():
+            [term] = await scene.venue.reconcile_closings([sent_close])
+        assert (term.order, term.event, term.size, term.reason) == (
+            _CLOSE,
+            expected_event,
+            Decimal(0),
+            status_word,
+        )
 
-    scene.reply("orders/status", _ok(orders=[]))
-    with _as_executor():
-        assert await scene.venue.reconcile_closings([sent_close]) == ()
-
-    after_deadline = (_NOW + CLOSE_DEADLINE + timedelta(seconds=1)).strftime(
-        "%Y-%m-%dT%H:%M:%S.%fZ"
-    )
+    after_deadline = (deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    scene.kraken.requests.clear()
     scene.reply(
         "orders/status",
         {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
     )
+    scene.reply("fills", {"result": "success", "serverTime": after_deadline, "fills": []})
     with _as_executor():
         [absent] = await scene.venue.reconcile_closings([sent_close])
     assert (absent.order, absent.event, absent.reason) == (
         _CLOSE,
-        EMPTY,
+        EXPIRED,
         "not_found_after_deadline",
     )
-
-    newer_fills = [
-        _fill(
-            fill_id=f"other-{idx}",
-            cliOrdId=f"other-cid-{idx}",
-            fillTime="2026-01-05T08:31:00.000Z",
-        )
-        for idx in range(100)
-    ]
-    scene.reply("fills", _ok(fills=newer_fills))
-    with _as_executor():
-        assert await scene.venue.reconcile_closings([sent_close]) == ()
-
-    older_fills = [
-        *newer_fills[:-1],
-        _fill(fill_id="older-99", cliOrdId="older-cid", fillTime="2026-01-05T08:20:00.000Z"),
-    ]
-    scene.reply("fills", _ok(fills=older_fills))
-    with _as_executor():
-        [covered] = await scene.venue.reconcile_closings([sent_close])
-    assert covered.event == EMPTY
+    assert scene.kraken.paths == ["orders/status", "fills"]
 
     scene.reply(
         "fills",
-        _ok(fills=[_fill(fill_id="close-fill", cliOrdId=cid, side="sell", size=0.018)]),
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "fills": [_fill(fill_id="close-fill", cliOrdId=cid, side="sell", size=0.018)],
+        },
     )
     with _as_executor():
         [filled] = await scene.venue.reconcile_closings([sent_close])
     assert filled.event == "fill:close-fill"
+
+
+async def test_reconcile_closings_enforces_persisted_deadline_and_paginates_fills(
+    scene: _Scene,
+) -> None:
+    """Keep master-era and pre-deadline closes unsettled and paginate older fill history.
+
+    Given: A master-era closing record without ``processBefore``, a closing record with a
+        persisted deadline facing a pre-deadline ``fills`` snapshot, and >100 newer fills
+        followed by a second historical ``lastFillTime`` page.
+    When: ``reconcile_closings`` runs against each sequence of replies.
+    Then: Master-era and pre-deadline ``fills`` snapshots stay unsettled, historical
+        pagination recovers an older fill or proves absence past ``sent_at``, and a failed
+        or stagnant historical page fails closed.
+    """
+    deadline = _NOW + CLOSE_DEADLINE
+    after_deadline = (deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    master_era = _sent(_CLOSE)
+    bounded = replace(master_era, reason=with_close_deadline("close", deadline))
+    cid = bounded.order.client_order_id
+
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    scene.reply("fills", {"result": "success", "serverTime": after_deadline, "fills": []})
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([master_era]) == ()
+
+    scene.reply("fills", _ok(fills=[]))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    page_one: list[JsonValue] = [
+        _fill(
+            fill_id=f"p1-{idx}",
+            cliOrdId=f"other-1-{idx}",
+            fillTime="2026-01-05T08:31:00.000Z",
+        )
+        for idx in range(100)
+    ]
+    page_two_with_fill: list[JsonValue] = [
+        _fill(
+            fill_id="p1-99",
+            cliOrdId="other-1-99",
+            fillTime="2026-01-05T08:31:00.000Z",
+        ),
+        _fill(
+            fill_id="older-close-fill",
+            cliOrdId=cid,
+            side="sell",
+            size=0.018,
+            fillTime="2026-01-05T08:30:20.000Z",
+        ),
+    ]
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": page_one},
+        {"result": "success", "serverTime": after_deadline, "fills": page_two_with_fill},
+    )
+    scene.kraken.requests.clear()
+    with _as_executor():
+        [recovered] = await scene.venue.reconcile_closings([bounded])
+    assert recovered.event == "fill:older-close-fill"
+    assert "lastFillTime=2026-01-05T08%3A31%3A00.000Z" in (scene.kraken.requests[-1].url or "")
+
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": page_one},
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "fills": [
+                _fill(
+                    fill_id=f"p2-{idx}",
+                    cliOrdId=f"other-2-{idx}",
+                    fillTime="2026-01-05T08:20:00.000Z",
+                )
+                for idx in range(100)
+            ],
+        },
+    )
+    with _as_executor():
+        [expired_after_pages] = await scene.venue.reconcile_closings([bounded])
+    assert expired_after_pages.event == EXPIRED
+
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": page_one},
+        {"result": "success", "serverTime": after_deadline, "fills": page_one},
+    )
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": page_one},
+        {"result": "error", "error": "unavailable"},
+    )
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+
+async def test_reconcile_closings_stops_at_page_cap_and_handles_page_transport_failure(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail closed when historical fill pagination hits the page cap or a transport error.
+
+    Given: An unanswered closing order with a persisted deadline and either an endless
+        stream of newer full fills pages or a transport exception on page two.
+    When: ``reconcile_closings`` runs with ``_MAX_FILL_HISTORY_PAGES`` capped at 2.
+    Then: Neither path records ``EXPIRED`` when history did not reach ``sent_at``.
+    """
+    deadline = _NOW + CLOSE_DEADLINE
+    after_deadline = (deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    bounded = replace(_sent(_CLOSE), reason=with_close_deadline("close", deadline))
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    monkeypatch.setattr(module, "_MAX_FILL_HISTORY_PAGES", 2)
+    page_1: JsonObject = {
+        "result": "success",
+        "serverTime": after_deadline,
+        "fills": [
+            _fill(fill_id=None, cliOrdId="x", fillTime="2026-01-05T08:31:49.000Z"),
+            *(
+                _fill(fill_id=f"c-1-{idx}", cliOrdId="x", fillTime="2026-01-05T08:31:49.000Z")
+                for idx in range(99)
+            ),
+        ],
+    }
+    page_2: JsonObject = {
+        "result": "success",
+        "serverTime": after_deadline,
+        "fills": [
+            _fill(fill_id=f"c-2-{idx}", cliOrdId="x", fillTime="2026-01-05T08:31:48.000Z")
+            for idx in range(100)
+        ],
+    }
+    scene.reply("fills", page_1, page_2)
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    scene.reply("fills", page_1, RequestsConnectionError("page two failed"))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
 
 
 async def test_reconcile_closings_fails_closed_on_ambiguous_replies(scene: _Scene) -> None:
@@ -2079,12 +2211,12 @@ async def test_reconcile_closings_fails_closed_on_ambiguous_replies(scene: _Scen
     When: ``reconcile_closings`` inspects each reply.
     Then: Every ambiguous reply returns no settled outcome.
     """
-    sent_close = _sent(_CLOSE)
+    sent_close = replace(_sent(_CLOSE), reason=with_close_deadline("close", _NOW + CLOSE_DEADLINE))
     cid = sent_close.order.client_order_id
     after_deadline = (_NOW + CLOSE_DEADLINE + timedelta(seconds=1)).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
-    malformed_fills = [
+    malformed_fills: list[JsonValue] = [
         *[
             _fill(
                 fill_id=f"other-{idx}",
@@ -2095,13 +2227,31 @@ async def test_reconcile_closings_fails_closed_on_ambiguous_replies(scene: _Scen
         ],
         _fill(fill_id="bad-99", cliOrdId="bad-cid", fillTime="not-a-timestamp"),
     ]
-    scene.reply("fills", _ok(fills=malformed_fills))
+    scene.reply(
+        "fills", {"result": "success", "serverTime": after_deadline, "fills": malformed_fills}
+    )
     scene.reply("orders/status", {"result": "success", "serverTime": after_deadline, "orders": []})
     with _as_executor():
         assert await scene.venue.reconcile_closings([sent_close]) == ()
 
-    scene.reply("fills", _ok(fills=[]))
+    non_str_fills: list[JsonValue] = [
+        *malformed_fills[:-1],
+        _fill(fill_id="none-99", cliOrdId="bad-cid", fillTime=None),
+    ]
+    scene.reply(
+        "fills", {"result": "success", "serverTime": after_deadline, "fills": non_str_fills}
+    )
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([sent_close]) == ()
+
+    unknown_scope = KeeperScope(sent_close.order.scope.wallet_public_id, "live", "UNKNOWN-USD-PERP")
+    unknown_close = replace(sent_close, order=replace(sent_close.order, scope=unknown_scope))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([unknown_close]) == ()
+
+    scene.reply("fills", {"result": "success", "serverTime": after_deadline, "fills": []})
     for ambiguous in (
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": 123}]},
         {
             "result": "success",
             "serverTime": after_deadline,

@@ -26,11 +26,13 @@ A round knows its own end. So it can be closed after a restart without any setti
 another process can tell from the records alone that it is still open.
 """
 
+import re
 from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC
 from datetime import date
 from datetime import datetime
 from datetime import time
@@ -153,6 +155,42 @@ _NOTHING: Final[Decimal] = Decimal(0)
 _NO_TIME: Final[timedelta] = timedelta(0)
 
 _ANSWERS: Final[tuple[str, ...]] = (ACCEPTED, EXPIRED, REFUSED, EMPTY)
+_CLOSE_DEADLINE_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r" \[processBefore=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)\]$"
+)
+
+
+def with_close_deadline(reason: str, deadline: datetime) -> str:
+    """Append the exact venue ``processBefore`` deadline sent with a closing order.
+
+    Args:
+        reason: Human-readable reason on the closing ``SENT`` record.
+        deadline: Exact aware UTC ``processBefore`` deadline transmitted to Kraken.
+
+    Returns:
+        Reason string carrying the canonical ``[processBefore=...]`` suffix.
+    """
+    base = _CLOSE_DEADLINE_PATTERN.sub("", reason)
+    stamp = deadline.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return f"{base} [processBefore={stamp}]"
+
+
+def parse_close_deadline(reason: str) -> datetime | None:
+    """Extract the persisted venue ``processBefore`` deadline of a closing order, if any.
+
+    Master-era closing orders carried no venue processing deadline and return None so
+    reconciliation never clears the same-side opening gate from a not-listed status alone.
+
+    Args:
+        reason: Stored reason string of a closing ``SENT`` record.
+
+    Returns:
+        Exact aware UTC deadline persisted on the closing order, or None when unbounded.
+    """
+    match = _CLOSE_DEADLINE_PATTERN.search(reason)
+    if match is None:
+        return None
+    return datetime.strptime(match.group(1), "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
 
 
 def _is_execution(event: str) -> bool:
@@ -562,6 +600,7 @@ class KeeperOrderState:
         value_usd: Value of that size at the price it was executed at.
         fee_usd: Fee for it.
         ends_at: When the position of an opening order has to be closed.
+        reason: Stored reason from the order's earliest record (including any close deadline).
     """
 
     order: KeeperOrder
@@ -574,6 +613,7 @@ class KeeperOrderState:
     value_usd: Decimal
     fee_usd: Decimal
     ends_at: datetime | None
+    reason: str = ""
 
     @property
     def possible(self) -> Decimal:
@@ -759,6 +799,7 @@ def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> Keep
         value_usd=sum((record.value_usd for record in best), _NOTHING),
         fee_usd=sum((record.fee_usd for record in best), _NOTHING),
         ends_at=first.ends_at,
+        reason=first.reason,
     )
 
 

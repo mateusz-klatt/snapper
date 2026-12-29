@@ -25,6 +25,7 @@ from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import is_strategy_window_active
 from snapper.core.futures_keeper_requests import KEY_CHANGED_REASON
+from snapper.core.futures_keeper_requests import OPERATOR_FLAT_REASON
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
@@ -120,6 +121,7 @@ class ManualSyncContext:
         now: Time of this pass.
         key: Proven account of the loaded key, or None while nobody knows it.
         ended: First orders of all rounds whose end the database has.
+        flat_cutoff: Newest verified operator ``flat`` timestamp for this account and contract.
     """
 
     scope: KeeperScope
@@ -132,6 +134,7 @@ class ManualSyncContext:
     now: datetime
     key: KeeperAccountBinding | None
     ended: frozenset[str]
+    flat_cutoff: datetime | None = None
 
 
 def _about(req: LiveManualRequest | None, order: KeeperOrder) -> LiveManualRequest | None:
@@ -249,6 +252,9 @@ async def _claim_if_queued(
     if is_unsent and not req.is_made_with(ctx.key):
         if ctx.key is not None:
             await tables.mark_live_refused(req.public_id, KEY_CHANGED_REASON, now=ctx.now)
+        return None
+    if is_unsent and ctx.flat_cutoff is not None and req.created_at <= ctx.flat_cutoff:
+        await tables.mark_live_refused(req.public_id, OPERATOR_FLAT_REASON, now=ctx.now)
         return None
     if req.status != "queued":
         return req

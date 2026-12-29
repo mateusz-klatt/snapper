@@ -5,6 +5,8 @@ closing a position in time.
 """
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
@@ -13,6 +15,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Final
 from typing import cast
+
+from loguru import logger
 
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
@@ -29,6 +33,7 @@ from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.config.credentials import CredentialResolver
 from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
@@ -55,6 +60,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_halt_store import resolve_credential_binding
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_exit_binding
+from snapper.data.futures_keeper_halt_store import resolve_single_live_wallet_id
 from snapper.data.futures_keeper_request_store import KeeperNow
 from snapper.data.futures_keeper_request_store import bind_open_round
 from snapper.data.futures_keeper_request_store import claim_next_request
@@ -79,6 +85,13 @@ from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRequest
 from snapper.data.repository import Repository
 from snapper.data.repository import begin_scd2_write
+from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
+from snapper.infrastructure.network.egress_context import egress_identity
+
+type RunningAccountResolver = Callable[
+    [str | None, KeeperRequestEnvironment | None],
+    Awaitable[KeeperVerifiedAccount | None],
+]
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
@@ -251,15 +264,24 @@ class KeeperTables:
     Every method raises whatever goes wrong, and ``TimeoutError`` when it takes too long.
     """
 
-    def __init__(self, repository: Repository, settings: SettingsService) -> None:
+    def __init__(
+        self,
+        repository: Repository,
+        settings: SettingsService,
+        *,
+        running_account_resolver: RunningAccountResolver | None = None,
+    ) -> None:
         """Remember where to read and write.
 
         Args:
             repository: Database of signals, records, manual requests, and the stop.
             settings: Settings, always read from the database and never from the cache.
+            running_account_resolver: Optional callback verifying the active Kraken
+                Futures account directly when stored identity proofs are unavailable.
         """
         self._repository = repository
         self._settings = settings
+        self._running_account_resolver = running_account_resolver
 
     async def read_instructions(self) -> KeeperInstructions:
         """Read the active keeper settings, the trading mode, and the stop.
@@ -290,20 +312,29 @@ class KeeperTables:
             )
 
     async def save_live_exit(self, intent: LiveExitIntent) -> None:
-        """Persist an account- and round-scoped early live exit intent alongside settings.
+        """Persist an account- and round-scoped early live exit intent under the SCD2 lock.
 
         Args:
             intent: Validated account- and round-scoped reduce-only exit intent.
         """
-        async with asyncio.timeout(DATABASE_PATIENCE):
-            existing = await self._settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT)
-            mapping: JsonObject = dict(existing) if isinstance(existing, dict) else {}
-            mapping[intent.instrument] = intent.document
-            await self._settings.update_setting(
-                FUTURES_KEEPER_LIVE_EXIT,
-                mapping,
-                updated_by=intent.asked_by,
+        commit_now = datetime.now(UTC)
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            staged_mapping, staged_text = await self._settings.stage_futures_keeper_live_exit(
+                session,
+                intent.instrument,
+                intent.document,
+                intent.asked_by,
+                now=commit_now,
             )
+            await session.commit()
+        await self._settings.publish_staged_setting(
+            FUTURES_KEEPER_LIVE_EXIT,
+            staged_mapping,
+            staged_text,
+            intent.asked_by,
+            now=commit_now,
+        )
 
     async def _read_obstacle(self) -> str | None:
         """Return why the platform allows no live opening order."""
@@ -528,6 +559,69 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             return await resolve_credential_binding(session, wallet_public_id, credential)
 
+    async def resolve_live_running_account(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperVerifiedAccount | None:
+        """Verify the active Kraken Futures account directly when stored proofs are unavailable.
+
+        Args:
+            wallet_public_id: Optional target wallet UUID.
+            environment: Optional explicit environment filter.
+
+        Returns:
+            Directly verified :class:`KeeperVerifiedAccount`, or None if unavailable.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            if self._running_account_resolver is not None:
+                return await self._running_account_resolver(wallet_public_id, environment)
+            return await self._verify_running_account_direct(wallet_public_id, environment)
+
+    async def _verify_running_account_direct(
+        self,
+        wallet_public_id: str | None,
+        environment: KeeperRequestEnvironment | None,
+    ) -> KeeperVerifiedAccount | None:
+        """Verify the wallet's active Kraken Futures credential directly against Kraken."""
+        try:
+            async with self._repository.session() as session:
+                resolved_wallet = await resolve_single_live_wallet_id(session, wallet_public_id)
+            creds = await CredentialResolver(self._repository).get_credentials(
+                exchange=ExchangeEnum.KRAKEN_FUTURES.value,
+                wallet_public_id=resolved_wallet,
+            )
+            raw_env = creds.get("environment", "production")
+            if raw_env not in ("production", "demo"):
+                return None
+            resolved_env = cast(KeeperRequestEnvironment, raw_env)
+            if environment is not None and resolved_env != environment:
+                return None
+            api_key, api_secret = creds.get("api_key"), creds.get("api_secret")
+            if not api_key or not api_secret:
+                return None
+            with egress_identity(
+                exchange=ExchangeEnum.KRAKEN_FUTURES.value,
+                traffic_class="private",
+                owner="futures_keeper_flat",
+                operation="read_account_uid",
+            ):
+                venue = KrakenFuturesKeeperVenue(
+                    api_key, api_secret, sandbox=resolved_env == "demo"
+                )
+                try:
+                    uid = await venue.read_account_uid()
+                finally:
+                    venue.close()
+            return KeeperVerifiedAccount(resolved_wallet, uid, resolved_env)
+        except Exception as exc:
+            logger.warning(
+                "Futures keeper: direct running-account verification failed: {}",
+                type(exc).__name__,
+            )
+            return None
+
     async def enqueue_live_open(
         self, request: NewKeeperOpenRequest, *, now: datetime | None = None
     ) -> LiveManualRequest:
@@ -558,6 +652,7 @@ class KeeperTables:
             Detached snapshot of the stored or replayed close request.
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
             row = await enqueue_close_request(session, request, now=now)
             snapshot = _snapshot(row)
             assert (
@@ -651,17 +746,31 @@ class KeeperTables:
             rows = await list_active_wallet_requests(session, wallet_public_id, environment, "live")
             return tuple(_snapshot(row) for row in rows)
 
-    async def latest_live_close_times(self, wallet_public_id: str) -> dict[str, datetime]:
-        """Return the latest non-refused live close timestamp per contract for a wallet.
+    async def latest_live_close_times(
+        self,
+        wallet_public_id: str,
+        *,
+        native_account_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> dict[str, datetime]:
+        """Return the latest non-refused live close timestamp per contract for an account.
 
         Args:
             wallet_public_id: Local wallet UUID owned by the keeper.
+            native_account_id: Optional verified native Kraken Futures account UID filter.
+            environment: Optional explicit venue environment filter.
 
         Returns:
             Mapping from contract symbol to the newest aware UTC close click time.
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
-            return await latest_wallet_close_times(session, wallet_public_id, "live")
+            return await latest_wallet_close_times(
+                session,
+                wallet_public_id,
+                "live",
+                native_account_id=native_account_id,
+                environment=environment,
+            )
 
     async def claim_live_request(
         self,

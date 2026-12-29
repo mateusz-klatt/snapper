@@ -1,7 +1,9 @@
 """Edge-case and branch coverage tests for #1150 Part 2 cutover modules."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -68,6 +70,7 @@ from snapper.data.futures_keeper_request_store import mark_request_closing
 from snapper.data.futures_keeper_request_store import mark_request_open
 from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import LOT
@@ -900,9 +903,15 @@ async def test_live_flat_send_fence_checks_durable_close_unproven_and_foreign_ex
     t_close.signal = KeeperWish(BUY, at("09:03"), "strategy buy")
     close_calls = 0
 
-    async def late_close_times(_wallet: str) -> dict[str, object]:
+    async def late_close_times(
+        _wallet: str,
+        *,
+        native_account_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> dict[str, object]:
         """Return empty at pass start and a superseding close at the send fence."""
         nonlocal close_calls
+        _ = (native_account_id, environment)
         close_calls += 1
         return {} if close_calls == 1 else {ETH: at("09:04")}
 
@@ -1033,3 +1042,190 @@ async def test_requests_rehearsal_describe_waiting_obstacle_and_live_close_repla
 
     with pytest.raises(KeeperRequestValidationError, match="production or demo"):
         KeeperVerifiedAccount(WALLET, str(uuid7()), cast(KeeperRequestEnvironment, "staging"))
+
+
+async def test_due_scheduled_close_dispatches_before_stalled_request_and_proof_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dispatch due scheduled closes without waiting behind stalled request or proof lookups.
+
+    Given: First, a due live strategy round (``round_number=0``) on startup whose request,
+        cutoff, and proof queries record entry; second, a due manual round with startup
+        verified account handover facing a stalled request table and stalled cutoff table.
+    When: ``FuturesTargetKeeper.make_pass`` runs at the scheduled exit time.
+    Then: The strategy close reaches Kraken BEFORE any request, cutoff, or proof query runs,
+        and the manual close dispatches promptly within the short due-close request bound
+        without waiting for cutoff or proof queries.
+    """
+    clock = FakeClock(at("15:01"))
+    tables = FakeTables()
+    order = KeeperOrder(scope_of(), at("09:05").date(), 0, "open", 1)
+    tables.records.extend(
+        [
+            KeeperRecord(order, SENT, BUY, SIZE, at("09:05"), PRICE, ends_at=at("15:00")),
+            KeeperRecord(order, ACCEPTED, BUY, SIZE, at("09:05"), PRICE),
+        ]
+    )
+    kraken = FakeKraken(tables, clock)
+    kraken.sizes[ETH] = SIZE
+    trace: list[str] = []
+    real_send = kraken.send
+
+    async def traced_send(
+        record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
+        """Record the moment Kraken receives the due reduce-only close."""
+        trace.append(f"send:{record.order.purpose}")
+        return await real_send(record, expires_at=expires_at)
+
+    async def traced_requests(*_args: object, **_kwargs: object) -> tuple[LiveManualRequest, ...]:
+        """Record active-request read ordering."""
+        trace.append("list_active_live_requests")
+        return ()
+
+    async def traced_flats(*_args: object, **_kwargs: object) -> dict[str, datetime]:
+        """Record close-cutoff read ordering."""
+        trace.append("latest_live_close_times")
+        return {}
+
+    monkeypatch.setattr(kraken, "send", traced_send)
+    monkeypatch.setattr(tables, "list_active_live_requests", traced_requests)
+    monkeypatch.setattr(tables, "latest_live_close_times", traced_flats)
+    await FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED).make_pass()
+    assert kraken.sizes[ETH] == 0
+    assert trace[0] == "send:close"
+
+    monkeypatch.setattr(loop_module, "_DUE_CLOSE_REQUEST_PATIENCE", 0.05)
+    t_manual = FakeTables()
+    t_manual.instructions = replace(t_manual.instructions, switch="off")
+    m_order = KeeperOrder(scope_of(), at("12:00").date(), 5, "open", 1)
+    t_manual.records.extend(
+        [
+            KeeperRecord(m_order, SENT, BUY, SIZE, at("12:00"), PRICE, ends_at=at("13:00")),
+            KeeperRecord(m_order, ACCEPTED, BUY, SIZE, at("12:00"), PRICE),
+        ]
+    )
+    k_manual = FakeKraken(t_manual, FakeClock(at("13:01")))
+    k_manual.sizes[ETH] = SIZE
+    stalled = asyncio.Event()
+
+    async def stall_forever(*_args: object, **_kwargs: object) -> object:
+        """Stall until timeout cancels the optional request lookup."""
+        await stalled.wait()
+        return ()
+
+    monkeypatch.setattr(t_manual, "list_active_live_requests", stall_forever)
+    monkeypatch.setattr(t_manual, "latest_live_close_times", stall_forever)
+    loop_manual = FuturesTargetKeeper(
+        t_manual, k_manual, WALLET, FakeClock(at("13:01")), credential=default_live_binding()
+    )
+    async with asyncio.timeout(0.5):
+        await loop_manual.make_pass()
+    assert k_manual.sizes[ETH] == 0
+    assert len(k_manual.sent) == 1
+    assert "[processBefore=" in k_manual.sent[0].reason
+
+
+async def test_round3_edge_branches_across_loop_manual_sync_and_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cover remaining Round 3 branches in ``loop``, ``manual_sync``, and ``requests``.
+
+    Given: (1) Both ETH and BTC holding due strategy rounds so no remaining contracts stay
+        for ``_read_tests``; (2) ``_live_flat_clear_at_fence`` called with no signal/open and
+        with an unproven key; (3) ``sync_live_manual_requests`` receiving an unsent queued
+        open older than ``flat_cutoff``; and (4) ``KeeperDesk.close`` encountering a non-store
+        binding error, a ``_look_rounds`` error, an unmatched/conflicting unsent open on
+        ``_refuse_unsent_manual_opens``, and a store error from ``_resolve_live_close_target``.
+    When: Each helper runs.
+    Then: Every fail-closed, fast-path, and error branch executes cleanly.
+    """
+    clock = FakeClock(at("15:01"))
+    t_both = FakeTables()
+    for name in (ETH, BTC):
+        ord_i = KeeperOrder(scope_of(name), at("09:05").date(), 0, "open", 1)
+        t_both.records.extend(
+            [
+                KeeperRecord(ord_i, SENT, BUY, SIZE, at("09:05"), PRICE, ends_at=at("15:00")),
+                KeeperRecord(ord_i, ACCEPTED, BUY, SIZE, at("09:05"), PRICE),
+            ]
+        )
+    k_both = FakeKraken(t_both, clock)
+    k_both.sizes[ETH] = SIZE
+    k_both.sizes[BTC] = SIZE
+    loop_both = FuturesTargetKeeper(t_both, k_both, WALLET, clock, credential=None)
+    await loop_both.make_pass()
+    assert k_both.sizes[ETH] == 0 and k_both.sizes[BTC] == 0
+
+    desk_live = loop_both._desks["live"]
+    book_eth = desk_live.books[ETH]
+    ctx_none = loop_module._StepContext(
+        t_both.instructions,
+        loop_module._Brief(None, None, False),
+        None,
+        loop_module.ActiveManualPlan(),
+    )
+    assert await loop_both._live_flat_clear_at_fence(
+        desk_live, book_eth, t_both.instructions, ctx_none
+    )
+    ctx_sig = replace(ctx_none, signal=KeeperWish(BUY, at("09:03"), "sig"))
+    assert not await loop_both._live_flat_clear_at_fence(
+        desk_live, book_eth, t_both.instructions, ctx_sig
+    )
+
+    t_sync = FakeTables()
+    queued = await t_sync.enqueue_live_open(_open_req(), now=at("12:00"))
+    plan = await sync_live_manual_requests(
+        t_sync,
+        (queued,),
+        ManualSyncContext(
+            scope=scope_of(),
+            target=read_target(t_sync.instructions.targets, scope_of()),
+            is_wrong=False,
+            rounds=(),
+            signal=None,
+            instructions=t_sync.instructions,
+            result_usd=Decimal(0),
+            now=at("12:00:10"),
+            key=default_live_binding(),
+            ended=frozenset(),
+            flat_cutoff=at("12:00:05"),
+        ),
+    )
+    assert plan.open_request is None
+    assert t_sync.manual_requests[queued.public_id].refusal_code == "operator_flat"
+
+    t_req = FakeTables()
+    desk = KeeperDesk(t_req, FakeClock(at("12:05")), AsyncMock(), lambda _line: None)
+    t_req.failures.add("load")
+    assert await desk._look_rounds("live", ETH) is None
+    t_req.failures.clear()
+
+    t_req.failures.add("resolve_live_exit_binding")
+    with pytest.raises(KeeperRequestUnknownError):
+        await desk.close(_keeper_request(None))
+    t_req.failures.clear()
+
+    other_open = await t_req.enqueue_live_open(
+        replace(_open_req(), instrument=BTC, size=Decimal("0.0005")), now=at("12:00")
+    )
+    assert await desk.close(_keeper_request(None)) == "Nothing was open."
+    assert t_req.manual_requests[other_open.public_id].status == "queued"
+
+    t_raced = FakeTables()
+    raced_desk = KeeperDesk(t_raced, FakeClock(at("12:05")), AsyncMock(), lambda _line: None)
+    raced_eth = await t_raced.enqueue_live_open(_open_req(), now=at("12:00"))
+    monkeypatch.setattr(
+        t_raced, "mark_live_refused", AsyncMock(side_effect=KeeperRequestConflictError("bound"))
+    )
+    assert await raced_desk.close(_keeper_request(None)) == "Nothing was open."
+    assert t_raced.manual_requests[raced_eth.public_id].status == "queued"
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        t_req,
+        "get_live_request",
+        AsyncMock(side_effect=KeeperRequestConflictError("store_err")),
+    )
+    with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
+        await desk.close(_keeper_request(None), request_id=str(uuid7()))
