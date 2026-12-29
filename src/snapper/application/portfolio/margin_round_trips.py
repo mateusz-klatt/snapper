@@ -57,6 +57,7 @@ Sources:
 """
 
 import math
+from collections import Counter
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -80,7 +81,9 @@ _REPORT_UNIT: Final = Decimal("0.00001")
 _PRICE_LIMIT: Final = Decimal("0.01")
 """How far the price in a conversion may be from the price of the trade."""
 _BITSET_TARGET_LIMIT: Final = 65_536
-"""Maximum reduced integer target evaluated via bitset DP before exact suffix-pruned DFS."""
+"""Maximum reduced integer target evaluated via bitset DP before iterative pruned search."""
+_SUBSET_MEMO_LIMIT: Final = 65_536
+"""Maximum failed ``(group_index, remaining)`` states retained during subset search."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +135,7 @@ class _Event:
     trade: LeveragedTrade
     charge: VenueLedgerEntryRecord
     conversion: tuple[VenueLedgerEntryRecord, ...]
+    input_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -202,7 +206,7 @@ def _unit(asset: str, request: RoundTripRequest) -> Decimal:
     return Decimal(1).scaleb(-request.decimals[asset])
 
 
-def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord]) -> _Event:
+def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord], input_index: int) -> _Event:
     """Find the one ``margin`` row of a fill. All of its rows have to have the same time."""
     charges = [row for row in rows if row.ledger_type == "margin"]
     others = tuple(row for row in rows if row.ledger_type != "margin")
@@ -214,7 +218,7 @@ def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord]) -> _Event:
         and not any(row.subtype for row in rows),
         "unsupported_posting",
     )
-    return _Event(times.pop(), trade, charges[0], others)
+    return _Event(times.pop(), trade, charges[0], others, input_index)
 
 
 def _events(request: RoundTripRequest) -> list[_Event]:
@@ -226,9 +230,12 @@ def _events(request: RoundTripRequest) -> list[_Event]:
     for row in request.postings:
         rows.setdefault(row.refid, []).append(row)
     trades = {trade.refid: trade for trade in request.trades}
+    input_order = {trade.refid: idx for idx, trade in enumerate(request.trades)}
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
-    return [_event(trade, rows[refid]) for refid, trade in sorted(trades.items())]
+    return [
+        _event(trade, rows[refid], input_order[refid]) for refid, trade in sorted(trades.items())
+    ]
 
 
 def _decimal_scale(value: Decimal) -> int:
@@ -238,35 +245,64 @@ def _decimal_scale(value: Decimal) -> int:
     return max(0, -exponent)
 
 
-def _subset_dfs(values: Sequence[int], target: int) -> bool:
-    """Return True iff some subset of ``values`` sums to ``target`` without target-sized DP."""
-    ordered = sorted(values, reverse=True)
-    count = len(ordered)
+def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
+    """Group equal integer sizes and place GCD-breaking values first, then largest first."""
+    base = sorted(Counter(values).items(), reverse=True)
+    count = len(base)
+    prefix = [0] * (count + 1)
+    for idx, (value, _) in enumerate(base):
+        prefix[idx + 1] = math.gcd(prefix[idx], value)
     suffix = [0] * (count + 1)
     for idx in range(count - 1, -1, -1):
-        suffix[idx] = suffix[idx + 1] + ordered[idx]
-    dead: set[tuple[int, int]] = set()
+        suffix[idx] = math.gcd(suffix[idx + 1], base[idx][0])
+    ranked = [
+        (-math.gcd(prefix[idx], suffix[idx + 1]), -value, value, mult)
+        for idx, (value, mult) in enumerate(base)
+    ]
+    ranked.sort()
+    return [(value, mult) for _, _, value, mult in ranked]
 
-    def search(idx: int, remaining: int) -> bool:
+
+def _subset_search(
+    values: Sequence[int], target: int, *, memo_limit: int = _SUBSET_MEMO_LIMIT
+) -> bool:
+    """Return True iff some subset of ``values`` sums to ``target`` via iterative search."""
+    groups = _order_subset_groups(values)
+    count = len(groups)
+    suffix_sum = [0] * (count + 1)
+    suffix_gcd = [0] * (count + 1)
+    for idx in range(count - 1, -1, -1):
+        value, mult = groups[idx]
+        suffix_sum[idx] = suffix_sum[idx + 1] + value * mult
+        suffix_gcd[idx] = math.gcd(suffix_gcd[idx + 1], value)
+    dead: set[tuple[int, int]] = set()
+    stack: list[tuple[int, int, int, int]] = []
+
+    def push_frame(idx: int, remaining: int) -> bool:
         if remaining == 0:
             return True
-        if remaining < 0 or remaining > suffix[idx]:
+        if remaining > suffix_sum[idx] or remaining % suffix_gcd[idx] != 0:
             return False
-        state = (idx, remaining)
-        if state in dead:
+        if (idx, remaining) in dead:
             return False
-        value = ordered[idx]
-        if search(idx + 1, remaining - value):
-            return True
-        skip = idx + 1
-        while skip < count and ordered[skip] == value:
-            skip += 1
-        if search(skip, remaining):
-            return True
-        dead.add(state)
+        value, mult = groups[idx]
+        low = max(0, (remaining - suffix_sum[idx + 1] + value - 1) // value)
+        high = min(mult, remaining // value)
+        stack.append((idx, remaining, high, low))
         return False
 
-    return search(0, target)
+    push_frame(0, target)
+    while stack:
+        idx, remaining, take, low = stack[-1]
+        if take < low:
+            stack.pop()
+            if len(dead) < memo_limit:
+                dead.add((idx, remaining))
+            continue
+        stack[-1] = (idx, remaining, take - 1, low)
+        if push_frame(idx + 1, remaining - take * groups[idx][0]):
+            return True
+    return False
 
 
 def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> bool:
@@ -288,7 +324,7 @@ def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> bool:
         for value in reduced:
             bits |= (bits << value) & mask
         return bool((bits >> reduced_target) & 1)
-    return _subset_dfs(reduced, reduced_target)
+    return _subset_search(reduced, reduced_target)
 
 
 def _apply_opening_batch(
@@ -515,29 +551,19 @@ def _convert(
 def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     """Follow the position of each market. A clear difference wins over an open rounding."""
     comparison = _Comparison()
-    single_steps: list[tuple[Decimal, str, str, str, _Event, Decimal, Decimal]] = []
+    single_steps: list[tuple[Decimal, int, _Event, Decimal, Decimal]] = []
     multi_positions: list[_Position] = []
     for position in _collect_positions(_events(request)):
         if len(position.openings) == 1 and len(position.closings) == 1:
             opening = position.openings[0]
             closing = position.closings[0]
             single_steps.append(
-                (
-                    opening.time,
-                    opening.trade.base,
-                    opening.trade.quote,
-                    opening.trade.refid,
-                    opening,
-                    Decimal(0),
-                    Decimal(0),
-                )
+                (opening.time, opening.input_index, opening, Decimal(0), Decimal(0))
             )
             single_steps.append(
                 (
                     closing.time,
-                    closing.trade.base,
-                    closing.trade.quote,
-                    closing.trade.refid,
+                    closing.input_index,
                     closing,
                     _single_result(opening.trade, closing.trade),
                     2 * _REPORT_UNIT,
@@ -545,7 +571,7 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
             )
         else:
             multi_positions.append(position)
-    for _, _, _, _, event, reported, doubt in sorted(single_steps, key=lambda item: item[:4]):
+    for _, _, event, reported, doubt in sorted(single_steps, key=lambda item: (item[0], item[1])):
         _settle_single_event(event, reported, doubt, request, comparison)
     for position in multi_positions:
         _settle_multi_position(position, request, comparison)

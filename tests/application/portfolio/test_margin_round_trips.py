@@ -15,6 +15,7 @@ import pytest
 from snapper.application.portfolio.margin_round_trips import LeveragedTrade
 from snapper.application.portfolio.margin_round_trips import RoundTripRequest
 from snapper.application.portfolio.margin_round_trips import RoundTripResult
+from snapper.application.portfolio.margin_round_trips import _subset_search
 from snapper.application.portfolio.margin_round_trips import evaluate_round_trips
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from tests.helpers.margin_ledger_contract import margin_ledger_contract
@@ -1205,4 +1206,106 @@ def test_single_fill_conversion_row_validation_order_matches_1290() -> None:
     )
     assert evaluate_round_trips(req) == RoundTripResult(
         "margin_third_asset_conversion_unproven", False, {}
+    )
+
+
+def test_subset_search_handles_deep_multiplicity_and_modular_obstruction_without_recursion() -> (
+    None
+):
+    """Solve 1,100-fill and 63-fill modular-obstruction over-closes iteratively in constant time.
+
+    Given: (1) Open 1,100 with 1,100 same-time closes of 1 plus one close of 1.00000001,
+        (2) the 63-fill mod-4 obstruction batch (30 x 4*(K+2^i), 32 x 4*K, 1 x 1 vs
+        124*K + 2 in 1e-8 units), and (3) a direct bounded-memo call with ``memo_limit=1``.
+    When: Evaluated via ``evaluate_round_trips`` and ``_subset_search``.
+    Then: Case (1) returns ``margin_fill_order_unproven`` without hitting Python's recursion
+        limit, case (2) returns ``margin_partial_close_unproven`` via GCD-breaker pruning,
+        and case (3) respects the bounded memo cap.
+    """
+    deep_trades: list[LeveragedTrade] = [
+        LeveragedTrade(
+            "open", "XETH", "ZEUR", "buy", Decimal(1100), Decimal(110000), Decimal("0.01")
+        )
+    ]
+    deep_postings: list[VenueLedgerEntryRecord] = [
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))
+    ]
+    for idx in range(1100):
+        refid = f"c-{idx}"
+        deep_trades.append(
+            LeveragedTrade(refid, "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal("0.01"))
+        )
+        deep_postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    deep_trades.append(
+        LeveragedTrade(
+            "c-extra", "XETH", "ZEUR", "sell", Decimal("1.00000001"), Decimal(100), Decimal("0.01")
+        )
+    )
+    deep_postings.append(_posting("c-extra", "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=deep_trades, postings=deep_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
+
+    unit8 = Decimal("0.00000001")
+    k_val = 2**30
+    mod_open = Decimal(124 * k_val + 2) * unit8
+    mod_sizes = [
+        *[Decimal(4 * (k_val + 2**i)) * unit8 for i in range(30)],
+        *[Decimal(4 * k_val) * unit8 for _ in range(32)],
+        unit8,
+    ]
+    mod_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", mod_open, Decimal(100), Decimal("0.01"))
+    ]
+    mod_postings = [_posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))]
+    for idx, size in enumerate(mod_sizes):
+        refid = f"m-{idx}"
+        mod_trades.append(
+            LeveragedTrade(refid, "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+        )
+        mod_postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=mod_trades, postings=mod_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    assert (
+        _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, memo_limit=1)
+        is False
+    )
+
+
+def test_single_fill_tied_cross_market_precedence_preserves_request_order() -> None:
+    """Preserve #1290 input-order tie-breaking for single-fill markets at one ledger time.
+
+    Given: An XRP/EUR trade with an unsupported ZUSD margin row and an ETH/EUR trade with
+        an EURC fee lacking a conversion, both opening at t=1 and closing at t=2.
+    When: XRP/EUR appears before ETH/EUR in ``request.trades``, and then in reversed order.
+    Then: The earlier trade in ``request.trades`` determines the refusal reason, matching
+        #1290's stable sort on ledger time.
+    """
+    xrp_open = LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01"))
+    xrp_close = LeveragedTrade(
+        "x-c", "XXRP", "ZEUR", "sell", Decimal(5), Decimal(6), Decimal("0.01")
+    )
+    eth_open = LeveragedTrade(
+        "e-o", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01")
+    )
+    eth_close = LeveragedTrade(
+        "e-c", "XETH", "ZEUR", "sell", Decimal(1), Decimal(101), Decimal("0.01")
+    )
+    postings = (
+        _posting("x-o", "1", "margin", "ZUSD", ("0.0000", "0.0100")),
+        _posting("x-c", "2", "margin", "ZEUR", ("1.0000", "0.0100")),
+        _posting("e-o", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("e-c", "2", "margin", "ZEUR", ("1.0000", "0.0100")),
+    )
+    xrp_first = RoundTripRequest(
+        trades=(xrp_open, eth_open, xrp_close, eth_close), postings=postings, decimals=_DECIMALS
+    )
+    eth_first = RoundTripRequest(
+        trades=(eth_open, xrp_open, eth_close, xrp_close), postings=postings, decimals=_DECIMALS
+    )
+    assert evaluate_round_trips(xrp_first) == RoundTripResult("unsupported_result_asset", False, {})
+    assert evaluate_round_trips(eth_first) == RoundTripResult(
+        "margin_conversion_unproven", False, {}
     )
