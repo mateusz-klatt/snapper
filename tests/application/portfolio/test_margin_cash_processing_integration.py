@@ -33,8 +33,6 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
-from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
-from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingScope
@@ -393,14 +391,7 @@ async def test_promoted_checkpoint_prepares_and_reverifies_a_close_after_the_ini
     certificate_id = result.evaluation.get("margin_certificate_public_id")
     assert certificate_id is not None
     async with run.repository.session() as session, session.begin():
-        checkpoint = await advance_margin_cash_matched_checkpoint(
-            session,
-            MarginCashOpeningScope(
-                wallet, run.scope.method_config_public_id, run.scope.method_config_revision_id
-            ),
-            certificate_public_id=certificate_id,
-            now=current_time,
-        )
+        checkpoint = await get_margin_cash_opening_head(session, wallet)
         assert (
             checkpoint is not None
             and checkpoint.opening_cut_public_id == candidate.pending.public_id
@@ -433,6 +424,14 @@ async def test_promoted_checkpoint_prepares_and_reverifies_a_close_after_the_ini
         verified = await prepared.evidence.reverify(session, final.pending, current_time)
     assert verified.loan_evidence == prepared.evidence.loan_evidence
     assert verified.native_manifest_ref == prepared.evidence.certificate["native_manifest_ref"]
+    await run.repository.record_certified_margin_cash_verdict(
+        prepared.evaluation, prepared.evidence
+    )
+    (context,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+    view = build_portfolio_reconciliation_view(context, current_time)
+    assert view.effective_status == "matched" and view.is_authoritative
+    assert view.anchor_public_id == candidate.pending.public_id
+    assert view.venue_account_observation_id == final.pending.venue_account_observation_id
 
 
 async def _assert_opening(run: _Run, first: _RecordedCycle) -> None:

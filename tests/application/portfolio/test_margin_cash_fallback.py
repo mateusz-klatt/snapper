@@ -73,6 +73,8 @@ def test_fallback_only_declassifies_known_reason_codes() -> None:
         "ledger_cursor_gap",
         "order_interrupted_capture",
         "missing_ledger_receipt",
+        "cash_checkpoint_conflict",
+        "cash_checkpoint_source_revoked",
     ):
         assert _incomplete(replace(request, reason=reason), now)["error"] == reason
     unsafe = replace(request, reason="ledger_cursor_gap: private upstream payload")
@@ -319,14 +321,17 @@ async def test_fallback_rechecks_the_current_certificate_source(
     assert not view.is_authoritative and view.difference is None
 
 
-@pytest.mark.parametrize("reason", ["unattributed_trade_legs", "margin_rollover_unproven"])
-async def test_an_unknown_trade_with_leverage_ends_a_verdict_that_is_still_valid(
+@pytest.mark.parametrize(
+    "reason",
+    ["unattributed_trade_legs", "margin_rollover_unproven", "cash_checkpoint_source_revoked"],
+)
+async def test_contradictory_evidence_ends_a_verdict_that_is_still_valid(
     cash_verdict: fixtures._PreparedVerdict, reason: str
 ) -> None:
-    """A row without its fill contradicts the verdict, although no local source has moved.
+    """Revoke a prior verdict when its supporting evidence becomes unreliable.
 
     Given: A full verdict before its deadline.
-    When: Kraken's ledger shows a trade or a charge that Snapper has no fill for.
+    When: An unlinked posting, unsupported charge or revoked checkpoint is confirmed.
     Then: The page shows this reason at once and no longer the old verdict.
     """
     repo = cash_verdict.repository

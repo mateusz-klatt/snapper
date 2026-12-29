@@ -312,6 +312,10 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
+from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
+from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -38890,13 +38894,40 @@ class SQLAlchemyRepository(Repository):
             outcome,
             observation_id,
         )
-        return await self._append_portfolio_reconciliation_state(
+        state_id = await self._append_portfolio_reconciliation_state(
             s,
             evaluation,
             context,
             outcome,
             observation_id,
         )
+        if margin_evidence is not None and outcome.status == "matched":
+            await self._checkpoint_matched_cash(s, margin_evidence)
+        return state_id
+
+    @staticmethod
+    async def _checkpoint_matched_cash(s: AsyncSession, evidence: MarginCashVerdictWrite) -> None:
+        """Publish a due opening in the same transaction as the supporting comparison.
+
+        This runs only after a new match and its current state have been flushed.
+        A competing opening invalidates the entire attempt. The caller must let
+        that transaction roll back before recording a refusal for the poll.
+        """
+        cut = evidence.closing
+        scope = MarginCashOpeningScope(
+            cut["wallet_public_id"],
+            cut["method_config_public_id"],
+            cut["method_config_revision_id"],
+        )
+        try:
+            await advance_margin_cash_matched_checkpoint(
+                s,
+                scope,
+                certificate_public_id=evidence.certificate["public_id"],
+                now=datetime.now(UTC),
+            )
+        except MarginCashOpeningConflictError as exc:
+            raise RuntimeError("cash_checkpoint_conflict") from exc
 
     async def _try_record_portfolio_reconciliation(
         self,
@@ -39096,10 +39127,11 @@ class SQLAlchemyRepository(Repository):
         prior = (
             await s.get(PortfolioMarginCashCut, previous_public_id) if previous_public_id else None
         )
-        if previous_public_id is not None and (
-            prior is None or prior.wallet_public_id != wallet or not prior.is_opening
-        ):
+        if previous_public_id is not None and (prior is None or prior.wallet_public_id != wallet):
             raise RuntimeError("The margin cash opening prefix is missing or foreign")
+        if prior is not None and not prior.is_opening:
+            if not await margin_cash_checkpoint_sources_are_current(s, prior):
+                raise RuntimeError("cash_checkpoint_source_revoked")
         from_watermark = prior.source_watermark if prior is not None else 0
         from_tip = (
             prior.source_chain_tip
