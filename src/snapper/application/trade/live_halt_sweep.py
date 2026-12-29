@@ -51,7 +51,12 @@ from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_halt_risk import live_halt_cancel_attempt
 from snapper.core.live_halt_risk import live_halt_cancel_key
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeCommandStatusEnum
+from snapper.data.futures_keeper_halt_store import UnsettledKeeperOpening
+from snapper.data.futures_keeper_halt_store import has_live_pre_send_manual_opens
+from snapper.data.futures_keeper_halt_store import refuse_live_pre_send_manual_opens
+from snapper.data.futures_keeper_halt_store import unsettled_live_keeper_openings
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -240,11 +245,25 @@ async def sweep_live_halt(
             for order in orders
             if effective[order.target.public_id].decision == "cancel"
         ]
-        if any(r.outcome in ("requested", "unrequested") for r in results):
-            audit_live_halt(session, "live-halt-sweep", _sweep_document(state, results), write)
-        if changed or any(r.outcome in ("requested", "unrequested") for r in results):
+        refused_manual = await refuse_live_pre_send_manual_opens(session, now=write.now)
+        keeper_results = [
+            _keeper_opening_result(opening)
+            for opening in await unsettled_live_keeper_openings(session)
+        ]
+        refused_ids = [row.public_id for row in refused_manual]
+        acted = any(r.outcome in ("requested", "unrequested") for r in results)
+        if acted or refused_ids:
+            audit_live_halt(
+                session,
+                "live-halt-sweep",
+                _sweep_document(state, results, refused_manual_ids=refused_ids),
+                write,
+            )
+        if changed or acted or refused_ids:
             await session.commit()
-        return LiveHaltSweepReport(state=state, already_latched=True, results=tuple(results))
+        return LiveHaltSweepReport(
+            state=state, already_latched=True, results=(*results, *keeper_results)
+        )
 
 
 async def _decide_before_lock(
@@ -392,14 +411,36 @@ async def _cancel_status(session: AsyncSession) -> LiveHaltSweepReport:
         return LiveHaltSweepReport(state=state, already_latched=False, results=())
     episode_id, _ = _episode(state)
     decisions = await latest_order_decisions(session, episode_id)
-    results = tuple(
-        order.result()
-        for order in await _episode_orders(session, state)
-        if order.cancel is not None
-        or decisions.get(order.target.public_id) is None
-        or decisions[order.target.public_id].decision == "cancel"
+    results = (
+        *(
+            order.result()
+            for order in await _episode_orders(session, state)
+            if order.cancel is not None
+            or decisions.get(order.target.public_id) is None
+            or decisions[order.target.public_id].decision == "cancel"
+        ),
+        *(
+            _keeper_opening_result(opening)
+            for opening in await unsettled_live_keeper_openings(session)
+        ),
     )
     return LiveHaltSweepReport(state=state, already_latched=True, results=results)
+
+
+def _keeper_opening_result(opening: UnsettledKeeperOpening) -> LiveHaltCancelResult:
+    """Project an unsettled live futures keeper opening as a pending halt target."""
+    return LiveHaltCancelResult(
+        target_command_public_id=opening.request_public_id or opening.client_order_id,
+        client_order_id=opening.client_order_id,
+        exchange=ExchangeEnum.KRAKEN_FUTURES.value,
+        instrument=opening.instrument,
+        target_status=opening.request_status or "sent",
+        cancel_command_public_id=None,
+        cancel_status=None,
+        cancel_error=None,
+        attempt=0,
+        outcome="pending",
+    )
 
 
 def _episode(state: LiveHaltState) -> tuple[str, datetime]:
@@ -551,7 +592,12 @@ class _Sweep:
         )
 
 
-def _sweep_document(state: LiveHaltState, results: Sequence[LiveHaltCancelResult]) -> JsonObject:
+def _sweep_document(
+    state: LiveHaltState,
+    results: Sequence[LiveHaltCancelResult],
+    *,
+    refused_manual_ids: Sequence[str] = (),
+) -> JsonObject:
     """Encode the orders this sweep acted on for the audit row."""
     acted = [r for r in results if r.outcome in ("requested", "unrequested")]
     cancels: list[JsonValue] = [
@@ -567,11 +613,14 @@ def _sweep_document(state: LiveHaltState, results: Sequence[LiveHaltCancelResult
         for r in acted
     ]
     failures = sum(r.outcome == "unrequested" for r in acted)
-    return {
+    document: JsonObject = {
         "episode_id": state.episode_id,
         "error": f"{failures} cancels could not be written" if failures else None,
         "cancels": cancels,
     }
+    if refused_manual_ids:
+        document["refused_manual_keeper_requests"] = list(refused_manual_ids)
+    return document
 
 
 class LiveHaltSweeper:
@@ -613,7 +662,10 @@ class LiveHaltSweeper:
                 if report.state.latched and report.state.episode_id is not None
                 else False
             )
-        if report.failed or has_working:
+            has_pre_send_keeper = (
+                await has_live_pre_send_manual_opens(session) if report.state.latched else False
+            )
+        if report.failed or has_working or has_pre_send_keeper:
             await sweep_live_halt(self._repository, _SWEEPER, retry_after=BACKGROUND_RETRY_DELAY)
         if report.state.episode_id is not None:
             await self._advance_held_cancels(report.state.episode_id)

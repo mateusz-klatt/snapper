@@ -19,6 +19,7 @@ from typing import Final
 
 from loguru import logger
 
+from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFIX
 from snapper.application.notify.portfolio_drift_paging import (
     resolve_portfolio_drift_recipient_operators,
 )
@@ -34,6 +35,8 @@ from snapper.auth.domain.permissions import Permission
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import ExchangeEnum
+from snapper.data.futures_keeper_halt_store import UnsettledKeeperOpening
+from snapper.data.futures_keeper_halt_store import unknown_live_keeper_openings_to_page
 from snapper.data.live_halt_store import ContradictedOrder
 from snapper.data.live_halt_store import LatchedEpisode
 from snapper.data.live_halt_store import contradicted_orders
@@ -267,6 +270,47 @@ def build_contradicted_order_alert_row(
         },
         dedup_key=f"live_halt.contradicted.{order.wallet_public_id}.{order.client_order_id}",
         thread_key=f"snapper.order.{order.client_order_id}",
+        source_topic=None,
+    )
+
+
+def build_unknown_keeper_opening_alert_row(
+    opening: UnsettledKeeperOpening,
+    user_public_id: str,
+    operator_public_id: str | None,
+) -> AlertEventInsertRow:
+    """Build one deduplicated safety-critical page for an unknown live keeper opening.
+
+    Args:
+        opening: Unsettled live futures keeper opening without authoritative venue proof.
+        user_public_id: Recipient owning the wallet or able to reset the live halt.
+        operator_public_id: Owning operator of the recipient, when known.
+
+    Returns:
+        The alert row for the normal persistence and delivery path.
+    """
+    return AlertEventInsertRow(
+        user_public_id=user_public_id,
+        operator_public_id=operator_public_id,
+        wallet_public_id=None,
+        alert_type="critical_system_error",
+        priority="high",
+        is_safety_critical=True,
+        title="Futures keeper opening outcome unknown",
+        body=_cap_alert_body(
+            f"Kraken Futures keeper opening {opening.instrument} ({opening.client_order_id}) "
+            "has no confirmed venue outcome and will not auto-expire. Check the Kraken Futures "
+            f"account for wallet {opening.wallet_public_id} before resetting live halt or retrying."
+        ),
+        payload={
+            "client_order_id": opening.client_order_id,
+            "live_wallet_public_id": opening.wallet_public_id,
+            "instrument": opening.instrument,
+            "request_public_id": opening.request_public_id,
+            "body_suppressed": False,
+        },
+        dedup_key=f"{LIVE_WALLET_PAGE_PREFIX}keeper_opening_unknown.{opening.client_order_id}",
+        thread_key=f"snapper.futures_keeper.{opening.client_order_id}",
         source_topic=None,
     )
 
@@ -619,6 +663,9 @@ class LiveHaltPagingScanner:
                     episode.latched_at,
                 )
         await self._page_contradicted(reference)
+        await self._page_unknown_keeper_openings(
+            reference, halt_latched=any(ep.active for ep in episodes)
+        )
         if recipients:
             await self._follow_up(episodes, recipients, reference)
 
@@ -656,6 +703,27 @@ class LiveHaltPagingScanner:
         for order in contradicted:
             for user, operator in sorted((resetters | owners[order.wallet_public_id]).items()):
                 row = build_contradicted_order_alert_row(order, user, operator)
+                await self._page(row, now, _ORDER_DEDUP_SINCE)
+
+    async def _page_unknown_keeper_openings(self, now: datetime, *, halt_latched: bool) -> None:
+        """Page once per unsettled unknown live keeper opening to wallet owners and resetters."""
+        async with self._repo.session() as session:
+            unknown = await unknown_live_keeper_openings_to_page(
+                session, now=now, halt_latched=halt_latched
+            )
+        if not unknown:
+            return
+        wallets = sorted({opening.wallet_public_id for opening in unknown})
+        owners = {
+            wallet: await resolve_portfolio_drift_recipient_operators(
+                repo=self._repo, wallet_public_id=wallet, now=now
+            )
+            for wallet in wallets
+        }
+        resetters: dict[str, str | None] = dict.fromkeys(await self._resetters())
+        for opening in unknown:
+            for user, operator in sorted((resetters | owners[opening.wallet_public_id]).items()):
+                row = build_unknown_keeper_opening_alert_row(opening, user, operator)
                 await self._page(row, now, _ORDER_DEDUP_SINCE)
 
     async def _resetters(self) -> set[str]:

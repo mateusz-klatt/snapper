@@ -16,6 +16,7 @@ from snapper.api.schemas.settings import SettingRead
 from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import SettingUpdateBody
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
@@ -197,6 +198,7 @@ class TestSettingsRoutes:
         "key",
         [
             CREDENTIALS_KEY,
+            FUTURES_KEEPER_REQUEST,
             "process_strategy",
             "oneshot-cash-wallet",
             "oneshot-buy-probe",

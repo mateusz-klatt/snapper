@@ -6,12 +6,15 @@ closing a position in time.
 
 import asyncio
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC
+from datetime import date
 from datetime import datetime
+from decimal import Decimal
 from typing import Final
+from typing import cast
 
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
-from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
@@ -21,23 +24,185 @@ from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
+from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperRequestAction
+from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestStatus
+from snapper.core.futures_keeper_requests import KeeperRoundBinding
+from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
+from snapper.data.futures_keeper_request_store import bind_open_round
+from snapper.data.futures_keeper_request_store import claim_next_request
+from snapper.data.futures_keeper_request_store import enqueue_close_request
+from snapper.data.futures_keeper_request_store import enqueue_open_request
+from snapper.data.futures_keeper_request_store import get_request_by_id
+from snapper.data.futures_keeper_request_store import latest_request_for_mode
+from snapper.data.futures_keeper_request_store import list_active_wallet_requests
+from snapper.data.futures_keeper_request_store import mark_request_closed
+from snapper.data.futures_keeper_request_store import mark_request_closing
+from snapper.data.futures_keeper_request_store import mark_request_expired
+from snapper.data.futures_keeper_request_store import mark_request_open
+from snapper.data.futures_keeper_request_store import mark_request_refused
+from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
+from snapper.data.futures_keeper_request_store import settle_sent_request_no_execution
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.futures_target_keeper_store import store_records
+from snapper.data.models import FuturesKeeperRequest
 from snapper.data.repository import Repository
 from snapper.data.repository import begin_scd2_write
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
+
+
+@dataclass(frozen=True, slots=True)
+class LiveManualRequest:
+    """Detached immutable view of one durable ``futures_keeper_requests`` row.
+
+    Attributes:
+        public_id: Durable UUID handle of the request.
+        parent_open_public_id: Originating open UUID for ``close`` rows, else None.
+        wallet_public_id: Local wallet UUID owning the keeper account.
+        native_account_id: Verified Kraken Futures native account UID.
+        environment: Explicit venue environment (``production`` or ``demo``).
+        credential_public_id: Pinned credential UUID.
+        credential_timestamp: Exact revision timestamp of the pinned credential.
+        identity_proof_public_id: Retained native identity proof UUID.
+        identity_proof_digest: SHA-256 digest of the retained identity proof.
+        requested_by_user_public_id: Requesting owner or operator UUID.
+        mode: ``live`` or ``dry_run``.
+        instrument: Canonical keeper perpetual contract.
+        action: ``open`` or ``close``.
+        idempotency_key: Caller idempotency key.
+        side: Opening trade side for ``open`` rows, else None.
+        size: Requested contract size for ``open`` rows, else None.
+        reference_price: Reference price for ``open`` rows, else None.
+        reference_price_at: Aware timestamp of ``reference_price``, else None.
+        trading_day: Bound round trading day, or None before binding.
+        round_number: Bound positive manual round number, or None before binding.
+        first_sent_client_order_id: Bound opening ``SENT`` client order ID, or None.
+        status: Current durable lifecycle state.
+        refusal_code: Machine-readable refusal code when ``status == 'refused'``.
+        created_at: Aware creation timestamp.
+        expires_at: Hard opening expiry timestamp for ``open`` rows, else None.
+        claimed_at: Aware claim timestamp, or None while ``queued``.
+        opened_at: Immutable timestamp when an ``open`` became filled, else None.
+        resolved_at: Aware terminal resolution timestamp, or None while active.
+    """
+
+    public_id: str
+    parent_open_public_id: str | None
+    wallet_public_id: str
+    native_account_id: str
+    environment: KeeperRequestEnvironment
+    credential_public_id: str
+    credential_timestamp: datetime
+    identity_proof_public_id: str
+    identity_proof_digest: str
+    requested_by_user_public_id: str
+    mode: KeeperMode
+    instrument: str
+    action: KeeperRequestAction
+    idempotency_key: str
+    side: TradeSideEnum | None
+    size: Decimal | None
+    reference_price: Decimal | None
+    reference_price_at: datetime | None
+    trading_day: date | None
+    round_number: int | None
+    first_sent_client_order_id: str | None
+    status: KeeperRequestStatus
+    refusal_code: str | None
+    created_at: datetime
+    expires_at: datetime | None
+    claimed_at: datetime | None
+    opened_at: datetime | None
+    resolved_at: datetime | None
+
+    @property
+    def slot(self) -> KeeperAccountSlot:
+        """Return the stable native-account concurrency slot of this request.
+
+        Returns:
+            Canonical :class:`KeeperAccountSlot`.
+        """
+        return KeeperAccountSlot(self.native_account_id, self.environment, self.mode)
+
+    def to_status_dict(self) -> JsonObject:
+        """Project safe public status fields for operator JSON output.
+
+        Returns:
+            JSON-serializable status summary without credentials or secrets.
+        """
+        return {
+            "public_id": self.public_id,
+            "parent_open_public_id": self.parent_open_public_id,
+            "wallet_public_id": self.wallet_public_id,
+            "environment": self.environment,
+            "mode": self.mode,
+            "instrument": self.instrument,
+            "action": self.action,
+            "side": None if self.side is None else self.side.value,
+            "size": None if self.size is None else str(self.size),
+            "status": self.status,
+            "refusal_code": self.refusal_code,
+            "round_number": self.round_number,
+            "created_at": self.created_at.isoformat(),
+            "expires_at": None if self.expires_at is None else self.expires_at.isoformat(),
+            "resolved_at": None if self.resolved_at is None else self.resolved_at.isoformat(),
+        }
+
+
+def _snapshot(row: FuturesKeeperRequest) -> LiveManualRequest:
+    """Copy ORM columns into a detached :class:`LiveManualRequest`."""
+    return LiveManualRequest(
+        public_id=row.public_id,
+        parent_open_public_id=row.parent_open_public_id,
+        wallet_public_id=row.wallet_public_id,
+        native_account_id=row.native_account_id,
+        environment=cast(KeeperRequestEnvironment, row.environment),
+        credential_public_id=row.credential_public_id,
+        credential_timestamp=row.credential_timestamp.astimezone(UTC),
+        identity_proof_public_id=row.identity_proof_public_id,
+        identity_proof_digest=row.identity_proof_digest,
+        requested_by_user_public_id=row.requested_by_user_public_id,
+        mode=cast(KeeperMode, row.mode),
+        instrument=row.instrument,
+        action=cast(KeeperRequestAction, row.action),
+        idempotency_key=row.idempotency_key,
+        side=None if row.side is None else TradeSideEnum(row.side),
+        size=None if row.size is None else Decimal(row.size),
+        reference_price=None if row.reference_price is None else Decimal(row.reference_price),
+        reference_price_at=(
+            None if row.reference_price_at is None else row.reference_price_at.astimezone(UTC)
+        ),
+        trading_day=row.trading_day,
+        round_number=row.round_number,
+        first_sent_client_order_id=row.first_sent_client_order_id,
+        status=cast(KeeperRequestStatus, row.status),
+        refusal_code=row.refusal_code,
+        created_at=row.created_at.astimezone(UTC),
+        expires_at=None if row.expires_at is None else row.expires_at.astimezone(UTC),
+        claimed_at=None if row.claimed_at is None else row.claimed_at.astimezone(UTC),
+        opened_at=None if row.opened_at is None else row.opened_at.astimezone(UTC),
+        resolved_at=None if row.resolved_at is None else row.resolved_at.astimezone(UTC),
+    )
 
 
 class KeeperTables:
@@ -50,24 +215,27 @@ class KeeperTables:
         """Remember where to read and write.
 
         Args:
-            repository: Database of signals, records and the stop.
+            repository: Database of signals, records, manual requests, and the stop.
             settings: Settings, always read from the database and never from the cache.
         """
         self._repository = repository
         self._settings = settings
 
     async def read_instructions(self) -> KeeperInstructions:
-        """Read the settings of the keeper, the trading mode and the stop.
+        """Read the active keeper settings, the trading mode, and the stop.
+
+        Never reads the retired ``futures_keeper_request`` setting; live manual
+        requests come exclusively from ``futures_keeper_requests``.
 
         Returns:
-            What they say right now.
+            What the settings and stop say right now.
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             fresh = self._settings.get_setting_fresh
             return KeeperInstructions(
                 switch=read_switch(await fresh(FUTURES_KEEPER_SWITCH)),
                 targets=await fresh(FUTURES_KEEPER_TARGETS),
-                request=await fresh(FUTURES_KEEPER_REQUEST),
+                request=None,
                 obstacle=await self._read_obstacle(),
                 rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
             )
@@ -131,11 +299,23 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE):
             return await store_records(self._repository, records)
 
-    async def claim_live_opening(self, record: KeeperRecord) -> bool:
-        """Commit a new live opening record while holding the stop latch steady.
+    async def claim_live_opening(
+        self,
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Commit a new live opening record (and optional manual binding) under the stop fence.
+
+        Acquires locks in strict global order: shared ``snapper.live_halt`` first,
+        then ``futures_keeper_account`` and ``futures_keeper_wallet`` when binding a
+        durable manual open request.
 
         Args:
             record: The live opening order's ``sent`` record.
+            manual_request_id: Optional claimed manual open UUID to bind atomically.
+            now: Optional explicit aware UTC timestamp for expiry verification.
 
         Returns:
             Whether this transaction committed the claim for a new order.
@@ -149,19 +329,49 @@ class KeeperTables:
             await begin_scd2_write(session)
             if (await read_fenced_live_halt(session)).latched:
                 return False
+            if manual_request_id is not None:
+                binding = KeeperRoundBinding(
+                    record.order.trading_day,
+                    record.order.round_number,
+                    record.order.client_order_id,
+                )
+                try:
+                    bound = await bind_open_round(session, manual_request_id, binding, now=now)
+                except KeeperRequestConflictError as exc:
+                    if exc.code == REQUEST_EXPIRED:
+                        await mark_request_expired(session, manual_request_id, now=now)
+                        await session.commit()
+                    else:
+                        await session.rollback()
+                    return False
+                if (
+                    bound.wallet_public_id != record.order.scope.wallet_public_id
+                    or bound.instrument != record.order.scope.instrument
+                    or bound.side != record.side.value
+                ):
+                    await session.rollback()
+                    return False
             inserted = await insert_keeper_records(session, [record])
+            if inserted != 1:
+                await session.rollback()
+                return False
             await session.commit()
-        return inserted == 1
+        return True
 
     async def save_request(self, request: KeeperRequest) -> None:
-        """Store what an operator asks for. It replaces the last request for the same mode.
+        """Store a rehearsal request in ``futures_keeper_rehearsal``.
 
         Args:
-            request: The new request.
+            request: The new rehearsal request.
+
+        Raises:
+            ValueError: If called with ``mode='live'`` (retired setting path).
         """
+        if request.mode == "live":
+            raise ValueError("Live manual keeper requests must use the durable request store")
         async with asyncio.timeout(DATABASE_PATIENCE):
             await self._settings.update_setting(
-                FUTURES_KEEPER_REQUEST if request.mode == "live" else FUTURES_KEEPER_REHEARSAL,
+                FUTURES_KEEPER_REHEARSAL,
                 request.document,
                 updated_by=request.asked_by,
             )
@@ -189,3 +399,239 @@ class KeeperTables:
             await self._settings.update_setting(
                 FUTURES_KEEPER_SWITCH, "off", updated_by="futures_keeper"
             )
+
+    async def resolve_live_binding(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperAccountBinding:
+        """Resolve and verify the active Kraken Futures live account binding.
+
+        Args:
+            wallet_public_id: Optional target wallet UUID.
+            environment: Optional explicit environment filter.
+
+        Returns:
+            Verified :class:`KeeperAccountBinding`.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await resolve_live_keeper_account_binding(
+                session, wallet_public_id=wallet_public_id, environment=environment
+            )
+
+    async def enqueue_live_open(
+        self, request: NewKeeperOpenRequest, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Store one durable live manual open request and commit.
+
+        Args:
+            request: Validated manual open request.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Detached snapshot of the stored or replayed request.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await enqueue_open_request(session, request, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def enqueue_live_close(
+        self, request: NewKeeperCloseRequest, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Store one durable live child close request and commit.
+
+        Args:
+            request: Validated manual close request bound to an open handle.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Detached snapshot of the stored or replayed close request.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await enqueue_close_request(session, request, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def get_live_request(self, public_id: str) -> LiveManualRequest | None:
+        """Fetch one durable manual request by UUID.
+
+        Args:
+            public_id: Durable request UUID.
+
+        Returns:
+            Detached snapshot, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await get_request_by_id(session, public_id)
+            return None if row is None else _snapshot(row)
+
+    async def latest_live_request(self) -> LiveManualRequest | None:
+        """Return the newest durable live manual request for status reporting.
+
+        Returns:
+            Detached snapshot of the latest live request, or None.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await latest_request_for_mode(session, "live")
+            return None if row is None else _snapshot(row)
+
+    async def list_active_live_requests(
+        self, wallet_public_id: str, environment: KeeperRequestEnvironment
+    ) -> tuple[LiveManualRequest, ...]:
+        """Return active live manual requests owned by one wallet and environment.
+
+        Args:
+            wallet_public_id: Local wallet UUID owned by the keeper.
+            environment: Explicit venue environment.
+
+        Returns:
+            Tuple of detached active request snapshots, oldest first.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            rows = await list_active_wallet_requests(session, wallet_public_id, environment, "live")
+            return tuple(_snapshot(row) for row in rows)
+
+    async def claim_live_request(
+        self,
+        slot: KeeperAccountSlot,
+        wallet_public_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> LiveManualRequest | None:
+        """Claim the next waiting live manual request for ``wallet_public_id`` in ``slot``.
+
+        Args:
+            slot: Stable native-account concurrency slot.
+            wallet_public_id: Local wallet UUID owned by the claiming keeper.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Detached snapshot of the claimed request, or None when nothing waits.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await claim_next_request(
+                session, slot, wallet_public_id=wallet_public_id, now=now
+            )
+            await session.commit()
+            return None if row is None else _snapshot(row)
+
+    async def mark_live_open(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Mark a bound live manual open request ``open`` and commit.
+
+        Args:
+            public_id: Durable open request UUID.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_open(session, public_id, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def mark_live_closing(self, public_id: str) -> LiveManualRequest:
+        """Mark a live close child (and parent) or auto-closing open parent ``closing``.
+
+        Args:
+            public_id: Durable close or open request UUID.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_closing(session, public_id)
+            await session.commit()
+            return _snapshot(row)
+
+    async def mark_live_venue_unknown(self, public_id: str) -> LiveManualRequest:
+        """Mark an in-flight live manual request ``venue_unknown`` and commit.
+
+        Args:
+            public_id: Durable open or closing close request UUID.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_venue_unknown(session, public_id)
+            await session.commit()
+            return _snapshot(row)
+
+    async def mark_live_closed(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Mark a finished live manual round or child close ``closed`` and commit.
+
+        Args:
+            public_id: Durable close or open request UUID.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_closed(session, public_id, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def mark_live_refused(
+        self, public_id: str, refusal_code: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Mark a pre-send live manual request terminally ``refused`` and commit.
+
+        Args:
+            public_id: Durable pre-send request UUID.
+            refusal_code: Stable machine-readable refusal reason.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_refused(session, public_id, refusal_code, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def mark_live_expired(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Mark an overdue unbound live manual open ``expired`` and commit.
+
+        Args:
+            public_id: Durable unbound open request UUID.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await mark_request_expired(session, public_id, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def settle_live_open_no_execution(
+        self,
+        public_id: str,
+        evidence: ConclusiveNoExecutionEvidence,
+        *,
+        now: datetime | None = None,
+    ) -> LiveManualRequest:
+        """Settle a bound live open request with conclusive negative evidence and commit.
+
+        Args:
+            public_id: Durable bound open request UUID.
+            evidence: Verified conclusive no-execution proof.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated terminal detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await settle_sent_request_no_execution(session, public_id, evidence, now=now)
+            await session.commit()
+            return _snapshot(row)

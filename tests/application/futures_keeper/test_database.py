@@ -149,18 +149,19 @@ async def _store(repository: SQLAlchemyRepository, *signals: Signal) -> None:
 async def test_instructions_come_from_the_database(
     tables: KeeperTables, settings: FakeSettings
 ) -> None:
-    """Read the three settings as they are, without the cache.
+    """Read active settings from the database while ignoring retired ``futures_keeper_request``.
 
-    Given: A switch, targets and a request in the database, and a platform that is ready.
+    Given: Switch, targets, rehearsal, and a legacy ``futures_keeper_request`` in settings.
     When: The instructions are read.
-    Then: They have the raw values, and nothing speaks against a live order.
+    Then: Switch, targets, and rehearsal are returned, and the legacy live request is ignored.
     """
     settings.values |= {
         FUTURES_KEEPER_SWITCH: "on",
         FUTURES_KEEPER_TARGETS: {ETH: TARGET},
         FUTURES_KEEPER_REQUEST: {"side": "buy"},
+        FUTURES_KEEPER_REHEARSAL: {"side": "sell"},
     }
-    expected = KeeperInstructions("on", {ETH: TARGET}, {"side": "buy"}, None)
+    expected = KeeperInstructions("on", {ETH: TARGET}, None, None, {"side": "sell"})
     assert await tables.read_instructions() == expected
 
 
@@ -416,20 +417,20 @@ def _request() -> KeeperRequest:
 
 
 async def test_request_can_be_read_again(tables: KeeperTables, settings: FakeSettings) -> None:
-    """Store a request in the form that the loop reads.
+    """Store rehearsal requests in settings and refuse live writes to the retired setting.
 
     Given: No request.
-    When: An operator's test is stored.
-    Then: The instructions have the same request, and the setting names the operator. A
-        request with real money gets a setting of its own.
+    When: A dry-run rehearsal request is stored, followed by a live request via ``save_request``.
+    Then: The rehearsal persists in ``futures_keeper_rehearsal`` and the live write raises ValueError.
     """
     await tables.save_request(_request())
     stored = (await tables.read_instructions()).rehearsal
     assert read_request(stored, scope_of(mode="dry_run")) == _request()
     assert settings.writers == {FUTURES_KEEPER_REHEARSAL: "desk"}
     real = _request().model_copy(update={"mode": "live"})
-    await tables.save_request(real)
-    assert read_request((await tables.read_instructions()).request, scope_of()) == real
+    with pytest.raises(ValueError, match="durable request store"):
+        await tables.save_request(real)
+    assert FUTURES_KEEPER_REQUEST not in settings.values
     assert (await tables.read_instructions()).rehearsal == stored
 
 

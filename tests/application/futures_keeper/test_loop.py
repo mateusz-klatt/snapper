@@ -658,20 +658,24 @@ async def test_ignored_reduce_only_stops_everything(world: _World) -> None:
 
 
 @pytest.mark.parametrize(
-    "instructions",
+    ("mode", "instructions"),
     [
-        KeeperInstructions("on", {ETH: {**TARGET, "value_usd": "26"}}, None, None),
-        KeeperInstructions("on", {ETH: TARGET}, "close everything", None),
+        ("live", KeeperInstructions("on", {ETH: {**TARGET, "value_usd": "26"}}, None, None)),
+        ("dry_run", KeeperInstructions("dry_run", {ETH: TARGET}, None, None, "close everything")),
     ],
-    ids=["target", "request"],
+    ids=["target", "rehearsal"],
 )
-async def test_wrong_settings_are_reported(world: _World, instructions: KeeperInstructions) -> None:
-    """Tell the owner about a wrong setting, and still close.
+async def test_wrong_settings_are_reported(
+    world: _World, mode: str, instructions: KeeperInstructions
+) -> None:
+    """Tell the owner about a wrong target or rehearsal setting, and still close.
 
-    Given: An open position, and then a target or a request that isn't valid.
+    Given: An open position, and then a target or rehearsal request that isn't valid.
     When: The position's end comes.
-    Then: It is closed, and the setting is reported.
+    Then: It is closed, and the wrong setting is reported.
     """
+    if mode == "dry_run":
+        world.tables.instructions = replace(world.tables.instructions, switch="dry_run")
     await world.passes("09:03")
     world.tables.instructions = instructions
     await world.passes("15:00")
@@ -707,7 +711,6 @@ async def test_no_setting_can_keep_a_position_open(
         pytest.param(KeeperInstructions("off", {ETH: TARGET}, None, None), id="switch"),
         pytest.param(KeeperInstructions("on", {ETH: TARGET}, None, "the stop is set"), id="stop"),
         pytest.param(KeeperInstructions("on", {}, None, None), id="target"),
-        pytest.param(KeeperInstructions("on", {ETH: TARGET}, "close", None), id="request"),
         pytest.param(None, id="unreadable"),
     ],
 )
@@ -798,18 +801,17 @@ def test_waiting_times_fit_together() -> None:
 
 
 async def test_wrong_request_opens_nothing(world: _World) -> None:
-    """Don't open a position while nobody knows what the operator wanted.
+    """Ignore corrupt legacy live requests while blocking dry-run on corrupt rehearsals.
 
-    Given: A strategy that wants a position, and a request that can't be read.
-    When: A pass looks in the opening time, and again after the request was corrected.
-    Then: The first one opens nothing and says why. The second one opens.
+    Given: A corrupt legacy ``request`` in live mode, and a corrupt ``rehearsal`` in dry-run.
+    When: Passes look in opening time.
+    Then: Dry-run opens nothing until repaired, while live ignores the retired setting.
     """
-    allowed = world.tables.instructions
-    world.tables.instructions = replace(allowed, request={"side": "close"})
+    allowed_dry = replace(world.tables.instructions, switch="dry_run")
+    world.tables.instructions = replace(allowed_dry, rehearsal={"side": "close"})
     assert await world.passes("09:03") == ["a setting is wrong"]
     assert world.troubles() == (loop.BAD_SETTINGS,)
-    assert world.kraken.sent == []
-    world.tables.instructions = allowed
+    world.tables.instructions = replace(world.tables.instructions, switch="on", request={"bad": 1})
     await world.passes("09:04")
     assert len(world.kraken.sent) == 1
 
@@ -925,18 +927,19 @@ async def test_rehearsal_sends_nothing(world: _World) -> None:
 
 
 async def test_request_to_close_ends_the_round(world: _World) -> None:
-    """Close at once when an operator asks for no position.
+    """Close at once when an operator asks for no position in a rehearsal.
 
-    Given: An open position that the strategy wants to keep.
-    When: An operator asks for no position.
+    Given: An open dry-run position that the strategy wants to keep.
+    When: An operator asks for no position in ``rehearsal``.
     Then: It is closed, and nothing is opened again on that day.
     """
+    world.tables.instructions = replace(world.tables.instructions, switch="dry_run")
     await world.passes("09:03", "09:30")
     world.tables.instructions = replace(
         world.tables.instructions,
-        request={
+        rehearsal={
             "instrument": ETH,
-            "mode": "live",
+            "mode": "dry_run",
             "side": None,
             "size": None,
             "asked_at": at("09:31").isoformat(),
@@ -949,7 +952,7 @@ async def test_request_to_close_ends_the_round(world: _World) -> None:
     world.tables.signal = KeeperWish(BUY, at("09:33"), "a newer signal")
     notes = await world.passes("09:34")
     assert notes == ["the opening order of this round has already been sent"]
-    assert world.kraken.sizes[ETH] == 0
+    assert world.keeper.statuses[1].size == 0
 
 
 @pytest.mark.parametrize(("switch", "pause"), [("on", 15.0), ("off", 60.0)])

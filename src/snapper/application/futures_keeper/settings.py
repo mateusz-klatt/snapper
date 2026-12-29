@@ -1,14 +1,14 @@
 """Settings of the futures target keeper.
 
-Four settings steer the keeper:
+Three settings steer the keeper, while live manual open/close requests live in
+the durable ``futures_keeper_requests`` table:
 
 - ``futures_keeper_switch``: ``off``, ``dry_run`` or ``on``. Everything else counts as off.
 - ``futures_keeper_targets``: which strategy each contract follows, how much and when. It is
   one JSON object with a :class:`KeeperTargetSetting` per contract.
-- ``futures_keeper_request``: the last thing that an operator asked for with real money, a test
-  by hand or no position, as one :class:`KeeperRequest`.
-- ``futures_keeper_rehearsal``: the same for the mode ``dry_run``. It is apart, so that a
-  rehearsal never replaces or delays anything with real money.
+- ``futures_keeper_rehearsal``: the last rehearsal request for ``dry_run``, as one
+  :class:`KeeperRequest`. It is apart so a rehearsal never delays real money.
+- ``futures_keeper_request``: retired legacy key blocked for direct writes; ignored in live mode.
 
 A missing or wrong value never opens a position, and it never keeps one open: a round knows
 its own end.
@@ -19,8 +19,10 @@ from collections.abc import Iterable
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
+from datetime import UTC
 from datetime import datetime
 from datetime import time
+from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import Literal
@@ -34,7 +36,9 @@ from pydantic import ConfigDict
 from pydantic import Field
 from pydantic import model_validator
 
+from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import TEST_DURATION
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperPlan
@@ -51,6 +55,8 @@ FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
 FUTURES_KEEPER_REHEARSAL: Final[str] = "futures_keeper_rehearsal"
+LONGEST_MANUAL_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
+"""Time from a manual open request until nothing of it can remain before a strategy window."""
 
 _STRICT: Final[ConfigDict] = ConfigDict(
     extra="forbid", strict=True, frozen=True, hide_input_in_errors=True
@@ -183,24 +189,27 @@ class KeeperInstructions:
     rehearsal: JsonValue = None
 
     def request_for(self, mode: KeeperMode) -> JsonValue:
-        """Return the last request for a mode as it is stored.
+        """Return the last setting-backed request for ``dry_run``, or None for ``live``.
 
-        Older versions stored rehearsals together with real money. Such a request still counts
-        until the first one is stored in the new place.
+        Live manual requests use the durable ``futures_keeper_requests`` table and always
+        ignore the retired ``futures_keeper_request`` setting. Older rehearsal rows stored
+        under ``request`` still count for ``dry_run`` until replaced in ``rehearsal``.
 
         Args:
             mode: ``live`` or ``dry_run``.
 
         Returns:
-            The request, not checked yet, or None if nobody has asked for anything.
+            The rehearsal request, not checked yet, or None.
         """
-        if mode == "live" or self.rehearsal is not None:
-            return self.request if mode == "live" else self.rehearsal
+        if mode == "live":
+            return None
+        if self.rehearsal is not None:
+            return self.rehearsal
         is_old = isinstance(self.request, dict) and self.request.get("mode") == "dry_run"
         return self.request if is_old else None
 
     def seen_by(self, mode: KeeperMode) -> Self:
-        """Leave out the request that a mode doesn't look at.
+        """Leave out the request settings that a mode doesn't look at.
 
         Args:
             mode: ``live`` or ``dry_run``.
@@ -209,7 +218,7 @@ class KeeperInstructions:
             Instructions that are equal as long as nothing changes for the mode.
         """
         if mode == "live":
-            return replace(self, rehearsal=None)
+            return replace(self, request=None, rehearsal=None)
         return replace(self, request=None, rehearsal=self.request_for("dry_run"))
 
     def allows(self, mode: KeeperMode) -> bool:
@@ -324,6 +333,30 @@ def is_ending(rounds: Iterable[KeeperRound], request: KeeperRequest) -> bool:
         for item in rounds
         if not item.is_over
     )
+
+
+def is_strategy_window_active(target: KeeperTarget, now: datetime) -> bool:
+    """Return True when a manual test starting at ``now`` could overlap the strategy window.
+
+    Uses UTC differences across today and tomorrow in the target's timezone so DST
+    transitions never shorten the buffer before ``open_from``.
+
+    Args:
+        target: Contract strategy plan.
+        now: Current aware timestamp.
+
+    Returns:
+        True when ``now`` falls inside ``(open_from - LONGEST_MANUAL_TEST, open_until)``.
+    """
+    plan = target.plan
+    now_utc = now.astimezone(UTC)
+    today = now_utc.astimezone(plan.zone).date()
+    for day in (today, today + timedelta(days=1)):
+        starts_at = plan.moment(day, plan.open_from).astimezone(UTC)
+        ends_at = plan.moment(day, plan.open_until).astimezone(UTC)
+        if starts_at - LONGEST_MANUAL_TEST < now_utc < ends_at:
+            return True
+    return False
 
 
 def choose_wish(

@@ -10,13 +10,29 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import override
+from uuid import uuid7
 from zoneinfo import ZoneInfo
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.database import LiveManualRequest
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.services.settings import SettingsService
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
+from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
+from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_INVALID_STATE_TRANSITION
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FILL_PREFIX
@@ -36,6 +52,10 @@ from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 
 WALLET: Final = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
+NATIVE_ACCOUNT: Final = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+CREDENTIAL: Final = "01975a8b-3c7d-7000-8000-cccccccccccc"
+IDENTITY_PROOF: Final = "01975a8b-3c7d-7000-8000-dddddddddddd"
+OWNER_ACTOR: Final = "01975a8b-3c7d-7000-8000-eeeeeeeeeeee"
 ZONE: Final = ZoneInfo("Europe/Berlin")
 MIDNIGHT: Final = datetime(2026, 12, 16, tzinfo=ZONE).astimezone(UTC)
 ETH: Final = "ETH-USD-PERP"
@@ -53,6 +73,19 @@ TARGET: Final[JsonObject] = {
     "equity_floor_usd": "50",
     "loss_limit_usd": "20",
 }
+
+
+def default_live_binding() -> KeeperAccountBinding:
+    """Return a synthetic verified Kraken Futures production account binding for tests."""
+    return KeeperAccountBinding(
+        wallet_public_id=WALLET,
+        native_account_id=NATIVE_ACCOUNT,
+        environment="production",
+        credential_public_id=CREDENTIAL,
+        credential_timestamp=MIDNIGHT - timedelta(hours=1),
+        identity_proof_public_id=IDENTITY_PROOF,
+        identity_proof_digest="a" * 64,
+    )
 
 
 def at(clock: str) -> datetime:
@@ -118,9 +151,11 @@ class FakeTables(KeeperTables):
     Attributes:
         instructions: What the settings say.
         signal: What the strategy has decided.
-        records: The table.
+        records: The keeper journal table.
+        manual_requests: Durable live manual open/close rows keyed by UUID.
+        live_binding: Active verified Kraken Futures account binding.
         failures: Names of the methods that fail right now.
-        stop_latched: The stop at the live send claim, independent of the earlier instructions.
+        stop_latched: The stop at the live send claim, independent of earlier instructions.
     """
 
     def __init__(self) -> None:
@@ -128,6 +163,8 @@ class FakeTables(KeeperTables):
         self.instructions = KeeperInstructions("on", {ETH: TARGET}, None, None)
         self.signal: KeeperWish | None = None
         self.records: list[KeeperRecord] = []
+        self.manual_requests: dict[str, LiveManualRequest] = {}
+        self.live_binding = default_live_binding()
         self.failures: set[str] = set()
         self.stop_latched = False
         self.is_turned_off = False
@@ -166,17 +203,43 @@ class FakeTables(KeeperTables):
         return len(news)
 
     @override
-    async def claim_live_opening(self, record: KeeperRecord) -> bool:
-        """Store the opening record only if the stop lets it through."""
-        return not self.stop_latched and await self.save([record]) == 1
+    async def claim_live_opening(
+        self,
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """Store the opening record and optional manual round binding if the stop lets it through."""
+        if self.stop_latched:
+            return False
+        if manual_request_id is not None:
+            row = self.manual_requests.get(manual_request_id)
+            if row is None or row.status != "claimed":
+                return False
+            check_now = (now or datetime.now(UTC)).astimezone(UTC)
+            if row.expires_at is not None and check_now >= row.expires_at:
+                self.manual_requests[manual_request_id] = replace(
+                    row, status="expired", resolved_at=check_now
+                )
+                return False
+            if await self.save([record]) != 1:
+                return False
+            self.manual_requests[manual_request_id] = replace(
+                row,
+                trading_day=record.order.trading_day,
+                round_number=record.order.round_number,
+                first_sent_client_order_id=record.order.client_order_id,
+            )
+            return True
+        return await self.save([record]) == 1
 
     async def save_request(self, request: KeeperRequest) -> None:
-        """Store the request of an operator in the instructions."""
+        """Store a rehearsal request in instructions."""
         self.answer("save_request")
         if request.mode == "live":
-            self.instructions = replace(self.instructions, request=request.document)
-        else:
-            self.instructions = replace(self.instructions, rehearsal=request.document)
+            raise ValueError("Live manual keeper requests must use the durable request store")
+        self.instructions = replace(self.instructions, rehearsal=request.document)
 
     async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:
         """Store a rehearsal unless another one arrived since it was read."""
@@ -191,6 +254,308 @@ class FakeTables(KeeperTables):
         self.answer("turn_off")
         self.is_turned_off = True
 
+    @override
+    async def resolve_live_binding(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperAccountBinding:
+        """Return the configured synthetic binding."""
+        self.answer("resolve_live_binding")
+        return self.live_binding
+
+    @override
+    async def enqueue_live_open(
+        self, request: NewKeeperOpenRequest, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Store one in-memory live manual open request."""
+        self.answer("enqueue_live_open")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        slot = request.binding.account_slot(request.mode)
+        for existing in self.manual_requests.values():
+            if (
+                existing.slot == slot
+                and existing.action == "open"
+                and existing.status == "queued"
+                and existing.expires_at is not None
+                and existing.expires_at <= current
+            ):
+                self.manual_requests[existing.public_id] = replace(
+                    existing, status="expired", resolved_at=current
+                )
+        for existing in self.manual_requests.values():
+            if (
+                existing.requested_by_user_public_id == request.requested_by_user_public_id
+                and existing.idempotency_key == request.idempotency_key
+            ):
+                return existing
+        if any(
+            row.slot == slot and row.action == "open" and row.status in ACTIVE_OPEN_STATUSES
+            for row in self.manual_requests.values()
+        ):
+            raise KeeperRequestConflictError(REQUEST_ACCOUNT_ACTIVE)
+        row = LiveManualRequest(
+            public_id=str(uuid7()),
+            parent_open_public_id=None,
+            wallet_public_id=request.binding.wallet_public_id,
+            native_account_id=request.binding.native_account_id,
+            environment=request.binding.environment,
+            credential_public_id=request.binding.credential_public_id,
+            credential_timestamp=request.binding.credential_timestamp,
+            identity_proof_public_id=request.binding.identity_proof_public_id,
+            identity_proof_digest=request.binding.identity_proof_digest,
+            requested_by_user_public_id=request.requested_by_user_public_id,
+            mode=request.mode,
+            instrument=request.instrument,
+            action="open",
+            idempotency_key=request.idempotency_key,
+            side=request.side,
+            size=request.size,
+            reference_price=request.reference_price,
+            reference_price_at=request.reference_price_at,
+            trading_day=None,
+            round_number=None,
+            first_sent_client_order_id=None,
+            status="queued",
+            refusal_code=None,
+            created_at=current,
+            expires_at=current + request.valid_for,
+            claimed_at=None,
+            opened_at=None,
+            resolved_at=None,
+        )
+        self.manual_requests[row.public_id] = row
+        return row
+
+    @override
+    async def enqueue_live_close(
+        self, request: NewKeeperCloseRequest, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Store one in-memory live child close request."""
+        self.answer("enqueue_live_close")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        parent = self.manual_requests.get(request.parent_open_public_id)
+        if parent is None or parent.action != "open":
+            raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_FOUND)
+        if parent.status != "open":
+            raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
+        if any(
+            row.parent_open_public_id == parent.public_id
+            and row.action == "close"
+            and row.status in ACTIVE_CLOSE_STATUSES
+            for row in self.manual_requests.values()
+        ):
+            raise KeeperRequestConflictError(REQUEST_CLOSE_ALREADY_ACTIVE)
+        row = LiveManualRequest(
+            public_id=str(uuid7()),
+            parent_open_public_id=parent.public_id,
+            wallet_public_id=parent.wallet_public_id,
+            native_account_id=parent.native_account_id,
+            environment=parent.environment,
+            credential_public_id=request.binding.credential_public_id,
+            credential_timestamp=request.binding.credential_timestamp,
+            identity_proof_public_id=request.binding.identity_proof_public_id,
+            identity_proof_digest=request.binding.identity_proof_digest,
+            requested_by_user_public_id=request.requested_by_user_public_id,
+            mode=parent.mode,
+            instrument=parent.instrument,
+            action="close",
+            idempotency_key=request.idempotency_key,
+            side=None,
+            size=None,
+            reference_price=None,
+            reference_price_at=None,
+            trading_day=parent.trading_day,
+            round_number=parent.round_number,
+            first_sent_client_order_id=parent.first_sent_client_order_id,
+            status="queued",
+            refusal_code=None,
+            created_at=current,
+            expires_at=None,
+            claimed_at=None,
+            opened_at=None,
+            resolved_at=None,
+        )
+        self.manual_requests[row.public_id] = row
+        return row
+
+    @override
+    async def get_live_request(self, public_id: str) -> LiveManualRequest | None:
+        """Return one in-memory live manual request."""
+        self.answer("get_live_request")
+        return self.manual_requests.get(public_id)
+
+    @override
+    async def latest_live_request(self) -> LiveManualRequest | None:
+        """Return the newest in-memory live manual request."""
+        self.answer("latest_live_request")
+        live = [row for row in self.manual_requests.values() if row.mode == "live"]
+        if not live:
+            return None
+        return max(live, key=lambda row: (row.created_at, row.public_id))
+
+    @override
+    async def list_active_live_requests(
+        self, wallet_public_id: str, environment: KeeperRequestEnvironment
+    ) -> tuple[LiveManualRequest, ...]:
+        """Return active in-memory live manual requests for ``wallet_public_id``."""
+        self.answer("list_active_live_requests")
+        active = [
+            row
+            for row in self.manual_requests.values()
+            if row.wallet_public_id == wallet_public_id
+            and row.environment == environment
+            and row.mode == "live"
+            and (
+                (row.action == "open" and row.status in ACTIVE_OPEN_STATUSES)
+                or (row.action == "close" and row.status in ACTIVE_CLOSE_STATUSES)
+            )
+        ]
+        return tuple(sorted(active, key=lambda row: (row.created_at, row.public_id)))
+
+    @override
+    async def claim_live_request(
+        self,
+        slot: KeeperAccountSlot,
+        wallet_public_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> LiveManualRequest | None:
+        """Claim the oldest queued request matching ``slot`` and ``wallet_public_id``."""
+        self.answer("claim_live_request")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        queued = sorted(
+            (
+                row
+                for row in self.manual_requests.values()
+                if row.slot == slot
+                and row.wallet_public_id == wallet_public_id
+                and row.status == "queued"
+            ),
+            key=lambda row: (row.created_at, row.public_id),
+        )
+        if not queued:
+            return None
+        claimed = replace(queued[0], status="claimed", claimed_at=current)
+        self.manual_requests[claimed.public_id] = claimed
+        return claimed
+
+    @override
+    async def mark_live_open(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Transition a bound manual open to ``open``."""
+        self.answer("mark_live_open")
+        row = self.manual_requests[public_id]
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        updated = replace(row, status="open", opened_at=row.opened_at or current)
+        self.manual_requests[public_id] = updated
+        return updated
+
+    @override
+    async def mark_live_closing(self, public_id: str) -> LiveManualRequest:
+        """Transition a manual close (and parent) or open parent to ``closing``."""
+        self.answer("mark_live_closing")
+        row = self.manual_requests[public_id]
+        updated = replace(row, status="closing")
+        self.manual_requests[public_id] = updated
+        if row.action == "close" and row.parent_open_public_id is not None:
+            parent = self.manual_requests[row.parent_open_public_id]
+            self.manual_requests[parent.public_id] = replace(parent, status="closing")
+        return updated
+
+    @override
+    async def mark_live_venue_unknown(self, public_id: str) -> LiveManualRequest:
+        """Transition an in-flight manual request to ``venue_unknown``."""
+        self.answer("mark_live_venue_unknown")
+        updated = replace(self.manual_requests[public_id], status="venue_unknown")
+        self.manual_requests[public_id] = updated
+        return updated
+
+    @override
+    async def mark_live_closed(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Transition a manual close (and parent) or open parent to ``closed``."""
+        self.answer("mark_live_closed")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        row = self.manual_requests[public_id]
+        updated = replace(row, status="closed", resolved_at=current)
+        self.manual_requests[public_id] = updated
+        if row.action == "close" and row.parent_open_public_id is not None:
+            parent = self.manual_requests[row.parent_open_public_id]
+            self.manual_requests[parent.public_id] = replace(
+                parent, status="closed", resolved_at=current
+            )
+        elif row.action == "open":
+            for child in list(self.manual_requests.values()):
+                if (
+                    child.parent_open_public_id == row.public_id
+                    and child.status in ACTIVE_CLOSE_STATUSES
+                ):
+                    self.manual_requests[child.public_id] = replace(
+                        child,
+                        status="closed",
+                        claimed_at=child.claimed_at or current,
+                        resolved_at=current,
+                    )
+        return updated
+
+    @override
+    async def mark_live_refused(
+        self, public_id: str, refusal_code: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Transition a pre-send manual request to ``refused``."""
+        self.answer("mark_live_refused")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        updated = replace(
+            self.manual_requests[public_id],
+            status="refused",
+            refusal_code=refusal_code,
+            resolved_at=current,
+        )
+        self.manual_requests[public_id] = updated
+        return updated
+
+    @override
+    async def mark_live_expired(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """Transition an overdue unbound manual open to ``expired``."""
+        self.answer("mark_live_expired")
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        updated = replace(
+            self.manual_requests[public_id],
+            status="expired",
+            resolved_at=current,
+        )
+        self.manual_requests[public_id] = updated
+        return updated
+
+    @override
+    async def settle_live_open_no_execution(
+        self,
+        public_id: str,
+        evidence: ConclusiveNoExecutionEvidence,
+        *,
+        now: datetime | None = None,
+    ) -> LiveManualRequest:
+        """Settle a bound open request with conclusive negative evidence."""
+        self.answer("settle_live_open_no_execution")
+        row = self.manual_requests[public_id]
+        if row.action != "open" or row.first_sent_client_order_id != evidence.client_order_id:
+            raise KeeperRequestConflictError(REQUEST_INVALID_STATE_TRANSITION)
+        current = (now or datetime.now(UTC)).astimezone(UTC)
+        updated = replace(
+            row,
+            status="expired" if evidence.kind == "venue_expired" else "refused",
+            refusal_code=None if evidence.kind == "venue_expired" else evidence.reason,
+            resolved_at=current,
+        )
+        self.manual_requests[public_id] = updated
+        return updated
+
 
 class FakeKraken:
     """A Kraken that executes every order at one price.
@@ -198,6 +563,7 @@ class FakeKraken:
     Attributes:
         sizes: Positions, below zero for short ones.
         sent: Orders that arrived.
+        sent_deadlines: Request expiries passed with each sent order.
         forbidden: Orders that should never have arrived. The loop catches every error of
             its venue, so an exception here would look like a lost reply. Every test has to
             check this list instead.
@@ -214,6 +580,7 @@ class FakeKraken:
         self.tables, self.clock = tables, clock
         self.sizes = {ETH: NOTHING, BTC: NOTHING}
         self.sent: list[KeeperRecord] = []
+        self.sent_deadlines: list[datetime | None] = []
         self.forbidden: list[KeeperRecord] = []
         self.accounts_read = 0
         self.asked: list[list[KeeperOrder]] = []
@@ -243,12 +610,15 @@ class FakeKraken:
         self.asked.append(list(orders))
         return tuple(fill for fill in self.fills if fill.order in orders)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Execute an order. The record of an opening order has to be stored already."""
         is_stored = record.order.purpose == "close" or record in self.tables.records
         if record.event != SENT or not is_stored:
             self.forbidden.append(record)
         self.sent.append(record)
+        self.sent_deadlines.append(expires_at)
         if "send" in self.failures:
             raise RuntimeError("a mistake in the venue")
         size = self._execute(record)

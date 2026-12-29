@@ -10,6 +10,8 @@ import os
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid7
 
@@ -19,10 +21,11 @@ from sqlalchemy.engine import make_url
 
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
-from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
@@ -33,9 +36,16 @@ from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.models import FuturesKeeperRecord
+from snapper.data.models import FuturesKeeperRequest
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.futures_keeper.fakes import CREDENTIAL
 from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import IDENTITY_PROOF
+from tests.application.futures_keeper.fakes import MIDNIGHT
+from tests.application.futures_keeper.fakes import NATIVE_ACCOUNT
 from tests.application.futures_keeper.fakes import NOTHING
+from tests.application.futures_keeper.fakes import OWNER_ACTOR
+from tests.application.futures_keeper.fakes import PRICE
 from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeKraken
@@ -65,11 +75,13 @@ class _Kraken(FakeKraken):
         super().__init__(FakeTables(), FakeClock())
         self.repository, self.scope = repository, scope
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Read the records, let the other loop go on, and execute the order."""
         self.tables.records = (await load_records(self.repository, "live"))[self.scope]
         await asyncio.sleep(0)
-        return await super().send(record)
+        return await super().send(record, expires_at=expires_at)
 
 
 @dataclass(slots=True)
@@ -127,6 +139,9 @@ async def world(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator
     finally:
         async with repositories[0].session() as session:
             await session.execute(
+                delete(FuturesKeeperRequest).where(FuturesKeeperRequest.wallet_public_id == wallet)
+            )
+            await session.execute(
                 delete(FuturesKeeperRecord).where(FuturesKeeperRecord.wallet_public_id == wallet)
             )
             await session.commit()
@@ -154,24 +169,40 @@ async def test_two_loops_hold_one_position(world: _World) -> None:
 
 @pytest.mark.parametrize("attempt", range(5))
 async def test_different_wishes_never_open_two_positions(world: _World, attempt: int) -> None:
-    """Open at most one position, although the orders have different IDs.
+    """Open at most one position when a durable manual open competes with the strategy.
 
-    An operator asks for a test, and only one loop has read that already.
-
-    Given: Two loops of which one follows the strategy and the other one the operator.
-    When: Both want to open in the same moment, and then go on until everything is over.
-    Then: At most one order arrives for each round, never two positions are held at once, and
-        nothing is left in the evening.
+    Given: Two loops running against the same wallet while both the strategy and a
+        queued durable manual open request exist.
+    When: Both loops run side by side through the day.
+    Then: Strategy priority refuses the competing manual open, at most one opening
+        order leaves, never two positions are held, and nothing is left in the evening.
     """
     assert attempt >= 0
-    world.settings[1].values[FUTURES_KEEPER_REQUEST] = {
-        "instrument": ETH,
-        "mode": "live",
-        "side": "buy",
-        "size": "0.001",
-        "asked_at": at("9:03").isoformat(),
-        "asked_by": "somebody",
-    }
+    wallet = world.kraken.scope.wallet_public_id
+    binding = KeeperAccountBinding(
+        wallet_public_id=wallet,
+        native_account_id=NATIVE_ACCOUNT,
+        environment="production",
+        credential_public_id=CREDENTIAL,
+        credential_timestamp=MIDNIGHT - timedelta(hours=1),
+        identity_proof_public_id=IDENTITY_PROOF,
+        identity_proof_digest="a" * 64,
+    )
+    tables = KeeperTables(world.kraken.repository, world.settings[1])
+    await tables.enqueue_live_open(
+        NewKeeperOpenRequest(
+            binding=binding,
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            instrument=ETH,
+            side=TradeSideEnum.BUY,
+            size=Decimal("0.001"),
+            reference_price=PRICE,
+            reference_price_at=at("9:03"),
+            idempotency_key=f"two-loops-{attempt}-{uuid7()}",
+        ),
+        now=at("9:03"),
+    )
     held = []
     for moment in ("9:03:01", "9:03:20", "9:04:10", "9:05", "10:04", "10:05", "10:06", "15:00"):
         await world.passes(moment)

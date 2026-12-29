@@ -23,6 +23,7 @@ from sqlalchemy.orm import aliased
 
 from snapper.core.live_halt_risk import LIVE_HALT_SCOPE
 from snapper.core.live_halt_risk import LIVE_HALT_STATE_LATCHED
+from snapper.data.futures_keeper_halt_store import unsettled_live_keeper_openings
 from snapper.data.live_halt_store import TERMINAL_COMMAND_STATUSES
 from snapper.data.live_halt_store import StoredOrderDecision
 from snapper.data.live_halt_store import latch_cancel_commands
@@ -789,6 +790,8 @@ async def unresolved_halt_orders(
     )
     if unknown:
         targets.append("unknown-venue-order")
+    for opening in await unsettled_live_keeper_openings(session):
+        targets.append(f"{opening.wallet_public_id}:kraken_futures:{opening.client_order_id}")
     return targets
 
 

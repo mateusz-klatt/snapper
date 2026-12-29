@@ -10,8 +10,11 @@ import asyncio
 import json
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from decimal import Decimal
+from decimal import InvalidOperation
 from typing import Annotated
 
 import typer
@@ -46,6 +49,22 @@ _Size = Annotated[str, typer.Option(help="Size in BTC or ETH. The plan can only 
 _RealMoney = Annotated[
     bool,
     typer.Option("--confirm-real-money", help="Trade live. Without it the test is only played"),
+]
+_Wallet = Annotated[
+    str | None,
+    typer.Option(help="Local wallet UUID (required when multiple live futures wallets exist)"),
+]
+_ReferencePrice = Annotated[
+    str | None,
+    typer.Option(help="Positive USD reference price verifying the 25 USD cap for a live test"),
+]
+_RequestId = Annotated[
+    str | None,
+    typer.Option(help="Originating manual open request UUID to close in live mode"),
+]
+_IdempotencyKey = Annotated[
+    str | None,
+    typer.Option(help="Optional caller idempotency key for live durable request retries"),
 ]
 
 
@@ -146,19 +165,83 @@ def status() -> None:
     _run(read)
 
 
+@dataclass(slots=True)
+class _LiveCliOptions:
+    """Shared optional durable live request parameters supplied on the command group."""
+
+    wallet: str | None = None
+    reference_price: Decimal | None = None
+    idempotency_key: str | None = None
+
+
+_CLI_OPTIONS = _LiveCliOptions()
+
+
+def _parse_reference_price(raw: str | None) -> Decimal | None:
+    """Parse an optional positive finite reference price, refusing malformed text early."""
+    if raw is None:
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        refuse("refused: reference_price must be a valid decimal")
+    if not value.is_finite() or value <= 0:
+        refuse("refused: reference_price must be positive and finite")
+    return value
+
+
+@futures_keeper_app.callback()
+def configure(
+    wallet: _Wallet = None,
+    reference_price: _ReferencePrice = None,
+    idempotency_key: _IdempotencyKey = None,
+) -> None:
+    """Configure optional durable live request parameters for subcommands.
+
+    Args:
+        wallet: Optional local wallet UUID for live mode.
+        reference_price: Positive USD reference price verifying the 25 USD cap.
+        idempotency_key: Optional caller idempotency key for live retries.
+    """
+    _CLI_OPTIONS.wallet = wallet
+    _CLI_OPTIONS.reference_price = _parse_reference_price(reference_price)
+    _CLI_OPTIONS.idempotency_key = idempotency_key
+
+
 @futures_keeper_app.command("flat")
-def flat(instrument: _Instrument, mode: _Mode, operator: _Operator) -> None:
+def flat(
+    instrument: _Instrument,
+    mode: _Mode,
+    operator: _Operator,
+    request_id: _RequestId = None,
+) -> None:
     """Close what the loop holds in one contract, and wait until it is closed.
 
-    It also works while the switch is off. In the mode live it sends a closing order.
+    It also works while the switch is off. In live mode it enqueues a scoped child close
+    against the originating manual open handle and sends a reduce-only closing order.
 
     Args:
         instrument: Canonical name of the contract.
         mode: The mode whose position ends.
         operator: Public id or username of an admin.
+        request_id: Optional originating manual open request UUID for live mode.
     """
     document: JsonObject = {"instrument": instrument, "mode": mode, "side": None, "size": None}
-    _ask(operator, document, KeeperDesk.close)
+    wallet = _CLI_OPTIONS.wallet
+    idempotency_key = _CLI_OPTIONS.idempotency_key
+
+    async def pass_on(desk: KeeperDesk, request: KeeperRequest) -> str:
+        """Delegate to KeeperDesk.close with optional durable live parameters."""
+        if wallet is None and request_id is None and idempotency_key is None:
+            return await desk.close(request)
+        return await desk.close(
+            request,
+            wallet_public_id=wallet,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
+
+    _ask(operator, document, pass_on)
 
 
 @futures_keeper_app.command("test-target")
@@ -182,5 +265,20 @@ def test_target(
         real_money: Send real orders. Otherwise the loop plays the test in ``dry_run``.
     """
     mode = "live" if real_money else "dry_run"
+    wallet = _CLI_OPTIONS.wallet
+    parsed_price = _CLI_OPTIONS.reference_price
+    idempotency_key = _CLI_OPTIONS.idempotency_key
     document: JsonObject = {"instrument": instrument, "mode": mode, "side": side, "size": size}
-    _ask(operator, document, KeeperDesk.start_test)
+
+    async def pass_on(desk: KeeperDesk, request: KeeperRequest) -> str:
+        """Delegate to KeeperDesk.start_test with optional durable live parameters."""
+        if wallet is None and parsed_price is None and idempotency_key is None:
+            return await desk.start_test(request)
+        return await desk.start_test(
+            request,
+            wallet_public_id=wallet,
+            reference_price=parsed_price,
+            idempotency_key=idempotency_key,
+        )
+
+    _ask(operator, document, pass_on)

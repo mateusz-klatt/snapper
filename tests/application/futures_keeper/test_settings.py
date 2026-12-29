@@ -462,19 +462,19 @@ def test_only_the_end_of_a_test_has_a_new_field() -> None:
 
 
 def test_each_mode_sees_only_its_own_request() -> None:
-    """Keep rehearsals and real money apart.
+    """Ignore the retired live request setting while keeping rehearsals separate.
 
-    Given: Instructions with a request for each mode.
-    When: Each mode looks at them.
-    Then: It finds its own request, and a change of the other one changes nothing for it.
+    Given: Instructions carrying both a retired ``request`` value and a ``rehearsal`` value.
+    When: Live and dry-run modes read their setting-backed request.
+    Then: Live mode ignores the retired setting, while dry-run reads only its rehearsal.
     """
     before = KeeperInstructions("on", None, "real", None, "played")
-    assert (before.request_for("live"), before.request_for("dry_run")) == ("real", "played")
+    assert (before.request_for("live"), before.request_for("dry_run")) == (None, "played")
     played, real = replace(before, rehearsal="new"), replace(before, request="new")
     assert played.seen_by("live") == before.seen_by("live")
     assert played.seen_by("dry_run") != before.seen_by("dry_run")
     assert real.seen_by("dry_run") == before.seen_by("dry_run")
-    assert real.seen_by("live") != before.seen_by("live")
+    assert real.seen_by("live") == before.seen_by("live")
 
 
 def test_rehearsal_of_an_older_version_still_counts() -> None:

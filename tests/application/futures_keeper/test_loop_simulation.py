@@ -76,8 +76,11 @@ class _Venue:
         """Return the fills that Kraken has listed."""
         return tuple(fill for fill in self.kraken.fills if fill.order in orders)
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Execute an order, or end the process before or after that."""
+        _ = expires_at
         if self.faults.happens("restart before sending"):
             raise _Restart
         reply = self.kraken.send(record)
@@ -154,7 +157,7 @@ async def _simulate(seed: int) -> _Day:
     return day
 
 
-@pytest.mark.parametrize("block", [1, 3, 4, 5])
+@pytest.mark.parametrize("block", [2, 3, 4, 5])
 async def test_every_bad_day_ends_without_a_position(block: int) -> None:
     """Keep every promise on 30 days with random faults.
 

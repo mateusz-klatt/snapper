@@ -15,6 +15,7 @@ Two rules hold for every implementation:
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final
 from typing import Protocol
 
@@ -92,7 +93,9 @@ class KeeperVenue(Protocol):
             is no proof that nothing was executed, because the list may be late.
         """
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
         Every problem on the way ends in the answer, never in an exception. The caller has
@@ -100,6 +103,7 @@ class KeeperVenue(Protocol):
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Optional hard request expiry clamping an opening order's venue deadline.
 
         Returns:
             What Kraken did with the order, as far as that is certain.

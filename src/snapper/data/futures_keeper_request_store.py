@@ -521,6 +521,7 @@ async def claim_next_request(
     session: AsyncSession,
     slot: KeeperAccountSlot,
     *,
+    wallet_public_id: str | None = None,
     now: datetime | None = None,
 ) -> FuturesKeeperRequest | None:
     """Claim the next waiting ``queued`` request for ``slot`` after expiring stale opens.
@@ -528,6 +529,8 @@ async def claim_next_request(
     Args:
         session: Caller-owned transaction session.
         slot: Stable native account, environment, and mode slot.
+        wallet_public_id: Optional wallet filter so an executor only claims requests
+            bound to its own local wallet while still locking the shared native account.
         now: Optional explicit aware UTC timestamp.
 
     Returns:
@@ -537,14 +540,20 @@ async def claim_next_request(
     current = await _clock(session, now)
     await _expire_stale_queued_opens(session, slot, current)
 
+    filters = [
+        FuturesKeeperRequest.native_account_id == slot.native_account_id,
+        FuturesKeeperRequest.environment == slot.environment,
+        FuturesKeeperRequest.mode == slot.mode,
+        FuturesKeeperRequest.status == "queued",
+    ]
+    if wallet_public_id is not None:
+        filters.append(
+            FuturesKeeperRequest.wallet_public_id
+            == canonical_uuid(wallet_public_id, "wallet_public_id")
+        )
     queued = await session.scalar(
         select(FuturesKeeperRequest)
-        .where(
-            FuturesKeeperRequest.native_account_id == slot.native_account_id,
-            FuturesKeeperRequest.environment == slot.environment,
-            FuturesKeeperRequest.mode == slot.mode,
-            FuturesKeeperRequest.status == "queued",
-        )
+        .where(*filters)
         .order_by(FuturesKeeperRequest.created_at.asc(), FuturesKeeperRequest.public_id.asc())
         .limit(1)
         .execution_options(populate_existing=True)
@@ -1033,3 +1042,67 @@ async def list_active_requests(
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).all()
+
+
+async def list_active_wallet_requests(
+    session: AsyncSession,
+    wallet_public_id: str,
+    environment: KeeperRequestEnvironment,
+    mode: KeeperMode,
+) -> Sequence[FuturesKeeperRequest]:
+    """Return active open and close requests bound to one wallet, environment, and mode.
+
+    Args:
+        session: Caller-owned database session.
+        wallet_public_id: Local wallet UUID owned by the consuming keeper.
+        environment: Explicit Kraken Futures environment (``production`` or ``demo``).
+        mode: ``live`` or ``dry_run``.
+
+    Returns:
+        Active rows ordered oldest first.
+    """
+    canonical = canonical_uuid(wallet_public_id, "wallet_public_id")
+    statement = (
+        select(FuturesKeeperRequest)
+        .where(
+            FuturesKeeperRequest.wallet_public_id == canonical,
+            FuturesKeeperRequest.environment == environment,
+            FuturesKeeperRequest.mode == mode,
+            or_(
+                and_(
+                    FuturesKeeperRequest.action == "open",
+                    FuturesKeeperRequest.status.in_(ACTIVE_OPEN_STATUSES),
+                ),
+                and_(
+                    FuturesKeeperRequest.action == "close",
+                    FuturesKeeperRequest.status.in_(ACTIVE_CLOSE_STATUSES),
+                ),
+            ),
+        )
+        .order_by(FuturesKeeperRequest.created_at.asc(), FuturesKeeperRequest.public_id.asc())
+        .execution_options(populate_existing=True)
+    )
+    return (await session.scalars(statement)).all()
+
+
+async def latest_request_for_mode(
+    session: AsyncSession,
+    mode: KeeperMode,
+) -> FuturesKeeperRequest | None:
+    """Return the most recently created durable request for ``mode``, or None.
+
+    Args:
+        session: Caller-owned database session.
+        mode: ``live`` or ``dry_run``.
+
+    Returns:
+        Newest :class:`FuturesKeeperRequest` row, or None when the table has none.
+    """
+    statement = (
+        select(FuturesKeeperRequest)
+        .where(FuturesKeeperRequest.mode == mode)
+        .order_by(FuturesKeeperRequest.created_at.desc(), FuturesKeeperRequest.public_id.desc())
+        .limit(1)
+        .execution_options(populate_existing=True)
+    )
+    return await session.scalar(statement)

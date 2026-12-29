@@ -195,3 +195,86 @@ def test_unexpected_error_shows_no_details(monkeypatch: pytest.MonkeyPatch) -> N
     assert result.exit_code == 1
     assert "Could not complete the futures keeper command: RuntimeError" in result.stderr
     assert "fake-secret" not in result.output
+
+
+def test_group_options_forward_durable_live_parameters_and_reject_bad_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward optional wallet, reference price, idempotency key, and request handle to KeeperDesk.
+
+    Given: Valid and invalid optional durable live flags on the ``futures-keeper`` command group.
+    When: ``test-target --confirm-real-money`` and ``flat --mode live --request-id`` execute.
+    Then: Valid options forward to ``KeeperDesk`` and malformed reference prices fail before DB access.
+    """
+    captured: list[dict[str, object]] = []
+
+    async def start_test(self: KeeperDesk, request: KeeperRequest, **kwargs: object) -> str:
+        """Record forwarded durable live open options."""
+        captured.append({"op": "open", "mode": request.mode, **kwargs})
+        return "ok"
+
+    async def close(self: KeeperDesk, request: KeeperRequest, **kwargs: object) -> str:
+        """Record forwarded durable live close options."""
+        captured.append({"op": "close", "mode": request.mode, **kwargs})
+        return "closed"
+
+    monkeypatch.setattr(KeeperDesk, "start_test", start_test)
+    monkeypatch.setattr(KeeperDesk, "close", close)
+    wallet, req_id = str(uuid7()), str(uuid7())
+
+    res_open = CliRunner().invoke(
+        app,
+        [
+            "futures-keeper",
+            "--wallet",
+            wallet,
+            "--reference-price",
+            "2500.5",
+            "--idempotency-key",
+            "k-open",
+            "test-target",
+            "--instrument",
+            "ETH-USD-PERP",
+            "--side",
+            "buy",
+            "--size",
+            "0.005",
+            "--operator",
+            "admin",
+            "--confirm-real-money",
+        ],
+    )
+    assert res_open.exit_code == 0, res_open.stderr
+    res_close = CliRunner().invoke(
+        app,
+        [
+            "futures-keeper",
+            "--wallet",
+            wallet,
+            "--idempotency-key",
+            "k-close",
+            "flat",
+            "--instrument",
+            "ETH-USD-PERP",
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--request-id",
+            req_id,
+        ],
+    )
+    assert res_close.exit_code == 0, res_close.stderr
+    assert len(captured) == 2
+    assert captured[0]["wallet_public_id"] == wallet
+    assert str(captured[0]["reference_price"]) == "2500.5"
+    assert captured[0]["idempotency_key"] == "k-open"
+    assert captured[1]["request_id"] == req_id
+
+    for bad_price in ("not-a-number", "0", "-5", "NaN"):
+        bad = CliRunner().invoke(
+            app,
+            ["futures-keeper", "--reference-price", bad_price, "status"],
+        )
+        assert bad.exit_code == 1
+        assert "refused:" in bad.stderr

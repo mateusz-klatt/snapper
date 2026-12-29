@@ -795,6 +795,30 @@ async def test_an_opening_order_has_a_deadline(scene: _Scene) -> None:
     )
 
 
+async def test_opening_order_clamps_deadline_to_request_expiry(scene: _Scene) -> None:
+    """Carry manual request expiry into ``processBefore`` and refuse sends past expiry.
+
+    Given: A manual opening order whose request expires in three seconds, and another
+        whose expiry has already passed.
+    When: Both are sent through ``KrakenFuturesKeeperVenue.send``.
+    Then: The first clamps ``processBefore`` to the three-second request expiry, and the
+        second returns ``EXPIRED`` without invoking HTTP ``sendorder``.
+    """
+    scene.clock.now = _NOW
+    early_expiry = _NOW + timedelta(seconds=3)
+    with _as_executor():
+        await scene.venue.send(_sent(), expires_at=early_expiry)
+    [request] = scene.kraken.requests
+    assert "processBefore=2026-01-05T08%3A30%3A18.250000Z" in str(request.body)
+
+    scene.kraken.requests.clear()
+    with _as_executor():
+        dropped = await scene.venue.send(_sent(), expires_at=_NOW)
+    assert scene.kraken.requests == []
+    assert dropped.record is not None
+    assert dropped.record.event == EXPIRED
+
+
 async def test_a_closing_order_can_only_reduce(scene: _Scene) -> None:
     """The texts of a closing order are exactly these.
 

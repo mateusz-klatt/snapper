@@ -146,13 +146,16 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         credentials, repository = self._credentials, self.repository
         settings, wallet = self._settings_service, self.wallet_public_id
         if wallet and credentials and repository is not None and settings is not None:
+            environment = _credential_environment(credentials)
             venue = KrakenFuturesKeeperVenue(
                 credentials["api_key"],
                 credentials["api_secret"],
-                sandbox=_credential_environment(credentials) == "demo",
+                sandbox=environment == "demo",
             )
             tables = KeeperTables(repository, settings)
-            self._futures_keeper = FuturesTargetKeeper(tables, venue, wallet, _our_clock)
+            self._futures_keeper = FuturesTargetKeeper(
+                tables, venue, wallet, _our_clock, environment=environment
+            )
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
         return tasks
 

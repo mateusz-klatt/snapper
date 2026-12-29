@@ -354,7 +354,13 @@ def _check_identity() -> None:
         raise ValueError("an order may only leave inside a private egress identity")
 
 
-def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, str]:
+def _order_form(
+    record: KeeperRecord,
+    symbol: str,
+    now: datetime,
+    *,
+    expires_at: datetime | None = None,
+) -> dict[str, str]:
     """Return the texts that Kraken gets with an order.
 
     Everything is written here, because the library would send ``True`` with a capital letter
@@ -368,7 +374,10 @@ def _order_form(record: KeeperRecord, symbol: str, now: datetime) -> dict[str, s
         "cliOrdId": record.order.client_order_id,
     }
     if record.order.purpose == "open":
-        deadline = (now + ORDER_DEADLINE).astimezone(UTC)
+        deadline = now + ORDER_DEADLINE
+        if expires_at is not None:
+            deadline = min(deadline, expires_at.astimezone(UTC))
+        deadline = deadline.astimezone(UTC)
         return form | {"processBefore": f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"}
     return form | {"reduceOnly": "true"}
 
@@ -610,16 +619,20 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             if isinstance(name, str) and name in wanted
         )
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Send one live order and wait for Kraken's reply.
 
-        An opening order that couldn't leave within the send window is dropped. If a first try
-        failed before that, the order doesn't count as dropped but as unknown. A closing order
-        leaves at any age, as long as its turn comes within the time limit. After that limit or
-        a cancellation nobody knows whether the order has left.
+        An opening order that couldn't leave within the send window or before its request
+        expiry is dropped. If a first try failed before that, the order doesn't count as
+        dropped but as unknown. A closing order leaves at any age, as long as its turn comes
+        within the time limit. After that limit or a cancellation nobody knows whether the
+        order has left.
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Optional hard request expiry clamping an opening order's deadline.
 
         Returns:
             What Kraken did with the order, as far as that is certain.
@@ -636,7 +649,7 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         def post(client: FuturesClient) -> Response | None:
             """Count the try and send the order."""
             tries.append(self._clock())
-            return self._post_order(client, record, symbol)
+            return self._post_order(client, record, symbol, expires_at=expires_at)
 
         response = await self._call("sendorder", "private_mutation", post)
         if isinstance(response, _NoReply):
@@ -659,7 +672,12 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             return KeeperAnswer(None, UNCLEAR_REPLY)
 
     def _post_order(
-        self, client: FuturesClient, record: KeeperRecord, symbol: str
+        self,
+        client: FuturesClient,
+        record: KeeperRecord,
+        symbol: str,
+        *,
+        expires_at: datetime | None = None,
     ) -> Response | None:
         """Send an order now, or return None if its turn came too late.
 
@@ -667,9 +685,14 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         is checked for every try and each one gets its own deadline.
         """
         now = self._clock()
-        if record.order.purpose == "open" and now - record.happened_at > SEND_WINDOW:
+        if record.order.purpose == "open" and (
+            now - record.happened_at > SEND_WINDOW
+            or (expires_at is not None and now.astimezone(UTC) >= expires_at.astimezone(UTC))
+        ):
             return None
-        return _request(client, "POST", "sendorder", _order_form(record, symbol, now))
+        return _request(
+            client, "POST", "sendorder", _order_form(record, symbol, now, expires_at=expires_at)
+        )
 
     async def _read(self, request: str, symbol: str | None = None) -> tuple[datetime, _Part]:
         """Return a complete reply, and our clock right before its request left.

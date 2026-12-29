@@ -7,6 +7,7 @@ reply, an old price or a clock that is wrong. Only the position and the orders a
 from collections.abc import Callable
 from collections.abc import Collection
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Final
 
@@ -74,15 +75,19 @@ class RehearsalVenue:
         """
         return ()
 
-    async def send(self, record: KeeperRecord) -> KeeperAnswer:
+    async def send(
+        self, record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
         """Execute an order at Kraken's last price.
 
         Args:
             record: The ``sent`` record of the order.
+            expires_at: Ignored in rehearsal mode.
 
         Returns:
             The execution, or no reply if the price could not be read.
         """
+        _ = expires_at
         order = record.order
         try:
             account = await self._kraken.read_account(order.scope.instrument)
