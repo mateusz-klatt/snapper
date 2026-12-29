@@ -410,6 +410,10 @@ from snapper.data.order_locks import begin_serialised
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_locks import lock_orders
 from snapper.data.order_locks import lock_wallet_fence
+from snapper.data.order_plan_resolution import OrderPlanLookupKey
+from snapper.data.order_plan_resolution import order_plan_lookup_key
+from snapper.data.order_plan_resolution import resolve_order_plan_public_ids
+from snapper.data.order_plan_resolution import resolved_order_plan_public_id
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
@@ -6959,9 +6963,10 @@ class Repository(ABC):
         the user. Only the creator sees a key: another reader of the same
         wallet gets nothing for that order.
 
-        The executor never stamps ``orders.plan_public_id``, so each order is
-        resolved to its plan through its ``create`` trade command, matched on
-        client order ID, wallet, mode and the instrument's exchange like
+        Historical rows and unlinked executor inserts can leave
+        ``orders.plan_public_id`` null, so each order is resolved to its plan
+        through its ``create`` trade command, matched on client order ID,
+        wallet, mode and the instrument's exchange like
         :meth:`get_order_by_command_public_id`.
 
         Args:
@@ -19007,37 +19012,75 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(Order.status == status)
             query = query.order_by(desc(Order.created_at)).offset(offset).limit(limit)
             result = await s.execute(query)
-            return [
-                {
-                    "public_id": order.public_id,
-                    "timestamp": order.timestamp,
-                    "session_id": order.session_id,
-                    "sequence_id": order.sequence_id,
-                    "instrument": sym.native_symbol,
-                    "exchange": inst.exchange,
-                    "mode": order.mode,
-                    "client_order_id": order.client_order_id or "",
-                    "exchange_order_id": order.exchange_order_id,
-                    "created_at": order.created_at,
-                    "updated_at": order.updated_at,
-                    "side": order.side,
-                    "order_type": order.order_type,
-                    "price": order.price,
-                    "size": order.size,
-                    "filled_size": order.filled_size,
-                    "average_price": order.average_price,
-                    "status": order.status,
-                    "time_in_force": order.time_in_force,
-                    "error": order.error,
-                    "leverage": order.leverage,
-                    "reduce_only": order.reduce_only,
-                    "post_only": order.post_only,
-                    "wallet_public_id": order.wallet_public_id,
-                    "operator_public_id": order.operator_public_id,
-                    "plan_public_id": order.plan_public_id,
-                }
-                for order, inst, sym in result.all()
-            ]
+            rows = result.all()
+        resolved_plans = await self._best_effort_resolve_plans_for_rows(
+            [(order, inst) for order, inst, _sym in rows]
+        )
+        return [
+            {
+                "public_id": order.public_id,
+                "timestamp": order.timestamp,
+                "session_id": order.session_id,
+                "sequence_id": order.sequence_id,
+                "instrument": sym.native_symbol,
+                "exchange": inst.exchange,
+                "mode": order.mode,
+                "client_order_id": order.client_order_id or "",
+                "exchange_order_id": order.exchange_order_id,
+                "created_at": order.created_at,
+                "updated_at": order.updated_at,
+                "side": order.side,
+                "order_type": order.order_type,
+                "price": order.price,
+                "size": order.size,
+                "filled_size": order.filled_size,
+                "average_price": order.average_price,
+                "status": order.status,
+                "time_in_force": order.time_in_force,
+                "error": order.error,
+                "leverage": order.leverage,
+                "reduce_only": order.reduce_only,
+                "post_only": order.post_only,
+                "wallet_public_id": order.wallet_public_id,
+                "operator_public_id": order.operator_public_id,
+                "plan_public_id": resolved_order_plan_public_id(order, inst, resolved_plans),
+            }
+            for order, inst, sym in rows
+        ]
+
+    async def _best_effort_resolve_plans_for_rows(
+        self,
+        rows: Sequence[tuple[Order, Instrument]],
+    ) -> dict[OrderPlanLookupKey, str]:
+        """Resolve absent ``plan_public_id`` values in a bounded, isolated read session.
+
+        If the fallback lookup fails or times out, logs a warning and returns an
+        empty mapping so order reads still return the already-loaded order rows
+        without a plan link.
+
+        Args:
+            rows: Sequence of ``(Order, Instrument)`` pairs loaded by an order query.
+
+        Returns:
+            Mapping from lookup keys to verified ``ExecutionPlan.public_id`` values.
+        """
+        keys = [
+            key for order, inst in rows if (key := order_plan_lookup_key(order, inst)) is not None
+        ]
+        if not keys:
+            return {}
+        try:
+            async with asyncio.timeout(1.0):
+                async with self.session() as lookup_session:
+                    return await resolve_order_plan_public_ids(lookup_session, keys)
+        except Exception as exc:
+            logger.warning(
+                "Best-effort read-time plan_public_id lookup failed for {} order(s): {} — "
+                "returning orders without resolved plan_public_id",
+                len(keys),
+                type(exc).__name__,
+            )
+            return {}
 
     async def get_owned_idempotency_keys(
         self, order_public_ids: Sequence[str], owner_user_id: str, as_of: datetime
@@ -19194,34 +19237,35 @@ class SQLAlchemyRepository(Repository):
             if row is None:
                 return None
             order, inst, sym = row
-            return {
-                "public_id": order.public_id,
-                "timestamp": order.timestamp,
-                "session_id": order.session_id,
-                "sequence_id": order.sequence_id,
-                "instrument": sym.native_symbol,
-                "exchange": inst.exchange,
-                "mode": order.mode,
-                "client_order_id": order.client_order_id or "",
-                "exchange_order_id": order.exchange_order_id,
-                "created_at": order.created_at,
-                "updated_at": order.updated_at,
-                "side": order.side,
-                "order_type": order.order_type,
-                "price": order.price,
-                "size": order.size,
-                "filled_size": order.filled_size,
-                "average_price": order.average_price,
-                "status": order.status,
-                "time_in_force": order.time_in_force,
-                "error": order.error,
-                "leverage": order.leverage,
-                "reduce_only": order.reduce_only,
-                "post_only": order.post_only,
-                "wallet_public_id": order.wallet_public_id,
-                "operator_public_id": order.operator_public_id,
-                "plan_public_id": order.plan_public_id,
-            }
+        resolved_plans = await self._best_effort_resolve_plans_for_rows([(order, inst)])
+        return {
+            "public_id": order.public_id,
+            "timestamp": order.timestamp,
+            "session_id": order.session_id,
+            "sequence_id": order.sequence_id,
+            "instrument": sym.native_symbol,
+            "exchange": inst.exchange,
+            "mode": order.mode,
+            "client_order_id": order.client_order_id or "",
+            "exchange_order_id": order.exchange_order_id,
+            "created_at": order.created_at,
+            "updated_at": order.updated_at,
+            "side": order.side,
+            "order_type": order.order_type,
+            "price": order.price,
+            "size": order.size,
+            "filled_size": order.filled_size,
+            "average_price": order.average_price,
+            "status": order.status,
+            "time_in_force": order.time_in_force,
+            "error": order.error,
+            "leverage": order.leverage,
+            "reduce_only": order.reduce_only,
+            "post_only": order.post_only,
+            "wallet_public_id": order.wallet_public_id,
+            "operator_public_id": order.operator_public_id,
+            "plan_public_id": resolved_order_plan_public_id(order, inst, resolved_plans),
+        }
 
     async def get_trade_command_by_public_id(
         self,
