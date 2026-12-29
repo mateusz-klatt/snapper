@@ -19,6 +19,7 @@ from uuid import NAMESPACE_URL
 from uuid import UUID
 from uuid import uuid5
 
+from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -246,14 +247,14 @@ async def _opening(
         raise _IncompleteProcessingError("cash_opening_evidence_missing")
     if not _opening_capture_matches(row, original, scope):
         raise _IncompleteProcessingError("cash_opening_scope_changed")
-    promoted = await load_margin_cash_opening_promotion(session, row)
-    if promoted is None and not (row.is_opening and row.opening_generation_public_id == cut_id):
-        raise _IncompleteProcessingError("cash_checkpoint_provenance_unavailable")
-    if promoted is not None and not await margin_cash_checkpoint_sources_are_current(session, row):
-        raise _IncompleteProcessingError("cash_checkpoint_source_revoked")
     cutoff = int(row.cutoff_text)
     if cutoff < 0 or str(cutoff) != row.cutoff_text:
         raise _IncompleteProcessingError("invalid_cash_opening_cutoff")
+    promoted = await load_margin_cash_opening_promotion(session, row)
+    if promoted is None and not (row.is_opening and row.opening_generation_public_id == cut_id):
+        raise _IncompleteProcessingError("cash_checkpoint_provenance_unavailable")
+    if not await margin_cash_checkpoint_sources_are_current(session, row):
+        raise _IncompleteProcessingError("cash_checkpoint_source_revoked")
     capture = restore_pending_margin_cash_capture(original)
     cutoff_at = datetime.fromtimestamp(cutoff, UTC)
     return _HistoricalOpening(
@@ -608,9 +609,12 @@ async def _committed_replay(
     )
 
 
-def _reason(reason: str) -> str:
-    """Return a stable diagnostic without echoing database or venue error text."""
-    return reason if _REASON.fullmatch(reason) else "cash_receipt_processing_failed"
+def _reason(reason: str, *, step: str, error_type: str) -> str:
+    """Return a stable diagnostic and log one warning for hidden failures without text."""
+    if _REASON.fullmatch(reason):
+        return reason
+    logger.warning("Kraken cash receipt processing failed at {} ({})", step, error_type)
+    return "cash_receipt_processing_failed"
 
 
 async def process_margin_cash_receipt(
@@ -633,11 +637,16 @@ async def process_margin_cash_receipt(
         The committed opening or cash verdict, or an incomplete result with no publication.
     """
     if receipt.evidence_status is not None:
-        return MarginCashProcessingResult("incomplete", _reason(receipt.evidence_status))
+        return MarginCashProcessingResult(
+            "incomplete",
+            _reason(receipt.evidence_status, step="receipt_status", error_type="evidence_status"),
+        )
     now = datetime.now(UTC)
+    step = "validate_event"
     try:
         wallet = str(UUID(wallet_public_id))
         _validate_event(receipt, options, now)
+        step = "replay"
         replay = await _committed_replay(repository, wallet, receipt, options)
         if replay is not None:
             return replay
@@ -645,10 +654,13 @@ async def process_margin_cash_receipt(
         if catalog is None:
             return MarginCashProcessingResult("incomplete", "native_cash_asset_catalog_missing")
         request = _Processing(repository, wallet, receipt, now, options, catalog)
+        step = "prepare"
         prepared = await _prepare(request)
         if isinstance(prepared, MarginCashOpeningWrite):
+            step = "write_opening"
             await repository.record_certified_margin_cash_opening(prepared)
             return MarginCashProcessingResult("opening_recorded")
+        step = "write_verdict"
         state_id = await repository.record_certified_margin_cash_verdict(
             prepared.evaluation, prepared.evidence
         )
@@ -658,6 +670,13 @@ async def process_margin_cash_receipt(
             state_id,
             prepared.evaluation,
         )
+    except TimeoutError as exc:
+        logger.warning(
+            "Kraken cash receipt processing timed out at {} ({})",
+            step,
+            type(exc).__name__,
+        )
+        return MarginCashProcessingResult("incomplete", "cash_write_timed_out")
     except (
         RuntimeError,
         ValueError,
@@ -665,6 +684,8 @@ async def process_margin_cash_receipt(
         ExecutionChainError,
         OverflowError,
         SQLAlchemyError,
-        TimeoutError,
     ) as exc:
-        return MarginCashProcessingResult("incomplete", _reason(str(exc)))
+        return MarginCashProcessingResult(
+            "incomplete",
+            _reason(str(exc), step=step, error_type=type(exc).__name__),
+        )

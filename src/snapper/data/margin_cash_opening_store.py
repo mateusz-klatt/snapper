@@ -456,7 +456,9 @@ async def _checkpoint_interval_unchanged(
         ExecutionAnnulment.scope_sequence <= closing.source_watermark,
     )
     return (
-        not await _has_late_gap(session, check_closing, _cutoff(opening), end)
+        not await _has_late_gap(
+            session, check_closing, Decimal(check_opening.window_start + 1), end
+        )
         and await session.scalar(annulment.limit(1)) is None
         and not await margin_cash_interval_has_late_postings(
             session, check_closing, start=check_opening.window_start, end=end
@@ -493,11 +495,17 @@ async def _initial_witness_interval_unchanged(
         -6
     )
     end = _cutoff(opening)
+    gap_start = Decimal(min(ceil(start), terminal.window_start + 1))
+    posting_start = min(start, Decimal(terminal.window_start))
     return (
         0 <= start <= end
-        and not await _has_late_gap(session, terminal, start, end)
+        and not await _has_late_gap(session, terminal, gap_start, end)
         and not await margin_cash_interval_has_late_postings(
-            session, terminal, start=start, end=end, include_start=True
+            session,
+            terminal,
+            start=posting_start,
+            end=end,
+            include_start=start <= terminal.window_start,
         )
     )
 

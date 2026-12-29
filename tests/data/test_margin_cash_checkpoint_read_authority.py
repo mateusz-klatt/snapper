@@ -21,15 +21,22 @@ from sqlalchemy import text
 from sqlalchemy import update
 
 from snapper.application.portfolio import margin_cash_processing
+from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data import margin_cash_verdict_store
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
+from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
 from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import PortfolioMarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.models import PortfolioMarginCashCertificate
+from snapper.data.models import PortfolioMarginCashCut
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.portfolio.test_margin_cash_processing_integration import _CATALOG
 from tests.application.portfolio.test_margin_cash_processing_integration import _baseline
@@ -44,6 +51,14 @@ from tests.application.portfolio.test_margin_cash_processing_integration import 
 from tests.data.test_margin_cash_verdict_store import _seed_scope
 
 _SIX_HOURS = 21_600
+
+
+@pytest.fixture(autouse=True)
+def generous_cash_write_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give margin-cash writer locks generous headroom on shared CI runners."""
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
+
+
 _ROLLBACK_READ = """
 import asyncio
 import json
@@ -449,3 +464,195 @@ async def test_invalid_checkpoint_provenance_fails_closed(
     view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
     assert view.effective_status == "corrupt"
     assert not view.is_authoritative
+
+
+async def _run_with_witness_inside_quiet_band(tmp_path: Path) -> tuple[_Run, _RecordedCycle]:
+    """Create an initial opening A whose first witness (t=+80 s) follows obs_A.window_start (t=0)."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'pre-witness-quiet.db'}")
+    await repo.create_all()
+    origin = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=_SIX_HOURS + 400)
+    async with repo.session() as session, session.begin():
+        scope = await _seed_scope(session, origin)
+        baseline_id = await _baseline(session, scope, origin + timedelta(seconds=70))
+    run = _Run(repo, scope, origin, baseline_id, str(uuid7()))
+    opening = await _record_cycle(run, _Cycle(1, account_read=95, logical_start=1, end=115))
+    published_at = opening.receipt.observed_at + timedelta(seconds=1)
+    with (
+        patch(
+            "snapper.application.portfolio.margin_cash_processing.datetime", wraps=datetime
+        ) as app_clock,
+        patch("snapper.data.repository.datetime", wraps=datetime) as repository_clock,
+    ):
+        app_clock.now.return_value = repository_clock.now.return_value = published_at
+        outcome = await _process(run, opening.receipt, opening.pending.public_id, 1)
+    assert outcome.status == "opening_recorded", outcome.reason
+    return run, opening
+
+
+def _pre_witness_gap_row(
+    run: _Run, *, started_at: datetime, end_offset_s: int = 79
+) -> VenueLedgerWindowObservation:
+    """Build a native gap receipt inside A's quiet band before first_witness (t=+80 s)."""
+    base = int(run.origin.timestamp())
+    scope = run.scope
+    pages_doc = json.dumps(
+        {
+            "format": "kraken_native_cursor_v1",
+            "account_id": scope.account_scope,
+            "credential_public_id": scope.credential_public_id,
+            "credential_timestamp": scope.credential_timestamp.isoformat(),
+            "pages": [],
+        }
+    )
+    return VenueLedgerWindowObservation(
+        observation_id=str(uuid7()),
+        wallet_public_id=scope.wallet_public_id,
+        exchange=scope.exchange,
+        mode=scope.mode,
+        window_start=base,
+        window_end=base + end_offset_s,
+        first_offset=0,
+        next_offset=0,
+        previous_observation_id=None,
+        reported_count=None,
+        received_count=0,
+        evidence_status="ledger_cursor_gap",
+        started_at=started_at,
+        completed_at=started_at + timedelta(milliseconds=50),
+        pages_json=pages_doc,
+    )
+
+
+async def test_late_gap_in_pre_witness_quiet_band_revokes_unpromoted_opening(
+    tmp_path: Path,
+) -> None:
+    """A late gap in the opening's pre-witness quiet band revokes the unpromoted opening.
+
+    Given: An initial opening ``A`` whose terminal window starts at ``t=0`` with
+        ``first_witness`` at ``t=80`` inside ``A``'s quiet band, and nothing promoted yet.
+    When: A later ledger pass before ``obs_B`` reports a gap on ``(0, 79]``.
+    Then: Processing ``B`` refuses ``A`` with ``cash_checkpoint_source_revoked``
+        and the opening head never moves from ``A``.
+    """
+    run, opening = await _run_with_witness_inside_quiet_band(tmp_path)
+    try:
+        gap_started = opening.receipt.pass_started_at + timedelta(seconds=20)
+        async with run.repository.session() as session, session.begin():
+            session.add(_pre_witness_gap_row(run, started_at=gap_started))
+            cut = await session.get(PortfolioMarginCashCut, opening.pending.public_id)
+            assert cut is not None
+            assert not await margin_cash_checkpoint_sources_are_current(session, cut)
+
+        closing = await _record_cycle(
+            run, _Cycle(2, _SIX_HOURS + 180, 115, _SIX_HOURS + 195), opening
+        )
+        result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+        assert result == MarginCashProcessingResult("incomplete", "cash_checkpoint_source_revoked")
+        async with run.repository.session() as session, session.begin():
+            head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+            assert head is not None and head.opening_cut_public_id == opening.pending.public_id
+    finally:
+        await run.repository.engine.dispose()
+
+
+async def test_late_posting_in_pre_witness_quiet_band_revokes_unpromoted_opening(
+    tmp_path: Path,
+) -> None:
+    """A late ledger row in the opening's pre-witness quiet band revokes the unpromoted opening.
+
+    Given: An initial opening ``A`` whose terminal window starts at ``t=0`` with
+        ``first_witness`` at ``t=80`` inside ``A``'s quiet band, and nothing promoted yet.
+    When: A later native pass before ``obs_B`` discovers a posting at ``t=50`` (before
+        ``first_witness`` and inside ``A``'s quiet band).
+    Then: Processing ``B`` refuses ``A`` with ``cash_checkpoint_source_revoked``
+        and the opening head never moves from ``A``.
+    """
+    run, opening = await _run_with_witness_inside_quiet_band(tmp_path)
+    try:
+        late_receipt = await _ledger_receipt(
+            run,
+            _Cycle(2, 0, 1, 120, posting=_Posting(50, "10.0000")),
+            opening,
+        )
+        async with run.repository.session() as session, session.begin():
+            cut = await session.get(PortfolioMarginCashCut, opening.pending.public_id)
+            assert cut is not None
+            assert not await margin_cash_checkpoint_sources_are_current(session, cut)
+
+        closing = await _record_cycle(
+            run,
+            _Cycle(3, _SIX_HOURS + 180, 120, _SIX_HOURS + 195),
+            _RecordedCycle(opening.pending, late_receipt),
+        )
+        result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+        assert result == MarginCashProcessingResult("incomplete", "cash_checkpoint_source_revoked")
+        async with run.repository.session() as session, session.begin():
+            head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+            assert head is not None and head.opening_cut_public_id == opening.pending.public_id
+    finally:
+        await run.repository.engine.dispose()
+
+
+async def test_late_gap_in_pre_witness_quiet_band_after_closing_receipt_starts_blocks_promotion(
+    tmp_path: Path,
+) -> None:
+    """A pre-witness quiet-band gap arriving after ``obs_B`` starts revokes ``B`` and blocks promotion.
+
+    Given: An initial opening ``A`` (``window_start=0``, ``first_witness=80``) and a
+        matched six-hour closing ``B`` whose terminal receipt ``obs_B`` already ran.
+    When: A gap on ``(0, 79]`` arrives with ``started_at > obs_B.started_at`` before
+        checkpoint promotion runs.
+    Then: Both ``_native_source_is_current`` and ``margin_cash_checkpoint_sources_are_current``
+        report False, read authority demotes to ``incomplete``, and
+        ``advance_margin_cash_matched_checkpoint`` refuses to move the opening from ``A``.
+    """
+    run, opening = await _run_with_witness_inside_quiet_band(tmp_path)
+    try:
+        closing = await _record_cycle(
+            run, _Cycle(2, _SIX_HOURS + 180, 115, _SIX_HOURS + 195), opening
+        )
+        with patch(
+            "snapper.data.repository.advance_margin_cash_matched_checkpoint",
+            return_value=None,
+        ):
+            result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+        assert result.status == "matched", result.reason
+
+        after_obs_b = closing.receipt.pass_started_at + timedelta(seconds=10)
+        async with run.repository.session() as session, session.begin():
+            session.add(_pre_witness_gap_row(run, started_at=after_obs_b))
+            certificate = (await session.scalars(select(PortfolioMarginCashCertificate))).one()
+            lineage = await margin_cash_verdict_store.load_margin_cash_certificate_lineage(
+                session, certificate.public_id
+            )
+            assert lineage is not None
+            assert not await margin_cash_verdict_store._native_source_is_current(session, lineage)
+            cut = await session.get(PortfolioMarginCashCut, opening.pending.public_id)
+            assert cut is not None
+            assert not await margin_cash_checkpoint_sources_are_current(session, cut)
+            with pytest.raises(
+                MarginCashOpeningConflictError, match="source margin cash checkpoint was revoked"
+            ):
+                await advance_margin_cash_matched_checkpoint(
+                    session,
+                    MarginCashOpeningScope(
+                        run.scope.wallet_public_id,
+                        run.scope.method_config_public_id,
+                        run.scope.method_config_revision_id,
+                    ),
+                    certificate_public_id=certificate.public_id,
+                    now=datetime.now(UTC),
+                )
+            head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+            assert head is not None and head.opening_cut_public_id == opening.pending.public_id
+
+        (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
+            [run.scope.wallet_public_id]
+        )
+        authority = context["margin_authority"]
+        assert authority is not None and not authority.source_is_current
+        view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
+        assert view.effective_status == "incomplete"
+        assert not view.is_authoritative
+    finally:
+        await run.repository.engine.dispose()

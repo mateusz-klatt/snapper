@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
 from snapper.application.portfolio.reconciliation_view import PORTFOLIO_RECONCILIATION_STALE_AFTER
 from snapper.application.portfolio.reconciliation_view import _evaluation_for_observation
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_verdict_store import load_margin_cash_read_authority
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import VenueAccountObservation
@@ -88,6 +89,7 @@ _PUBLIC_REASONS = _CONTRADICTORY_REASONS | frozenset(
         "cash_loan_observation_expired",
         "cash_native_history_unproven",
         "cash_primary_cut_unproven",
+        "cash_write_timed_out",
         "cut_local_prefix_moved",
         "cut_window_before_balance",
         "ledger_backlog",
@@ -257,7 +259,11 @@ async def record_margin_cash_fallback(
     evaluation = _incomplete(request, evaluated_at)
     key = request.wallet_public_id, "kraken", "live"
     lock = repository._portfolio_reconciliation_locks.setdefault(key, asyncio.Lock())
-    async with asyncio.timeout(1), lock, repository.session() as session:
+    async with (
+        asyncio.timeout(repository_module.MARGIN_CASH_WRITE_TIMEOUT_S),
+        lock,
+        repository.session() as session,
+    ):
         context = await repository._load_portfolio_reconciliation_write_context(
             session, evaluation, lock_execution=True
         )

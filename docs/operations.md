@@ -742,14 +742,25 @@ Keep the image from [#1290](https://github.com/mateusz-klatt/snapper/pull/1290)
 as the emergency rollback target for the checkpoint release
 [#1289](https://github.com/mateusz-klatt/snapper/issues/1289). Deploy the base
 image and verify it before deploying checkpoints. Record the first opening only
-after the checkpoint release passes its production checks.
+after the checkpoint release passes its production checks. Migration `0094`
+(shipped in #1290; #1289 adds no further schema migration) creates the cash
+writer tables and, on existing tables, adds the nullable
+`margin_certificate_public_id` column, foreign key
+`fk_portfolio_recon_obs_margin_certificate`, and check
+`ck_portfolio_recon_obs_margin_certificate` on
+`portfolio_reconciliation_observations` while updating the method-status and
+non-full-evidence `CHECK` constraints on both
+`portfolio_reconciliation_observations` and `portfolio_reconciliation_states`
+to admit certified `margin_ledger_replay` verdicts.
 
 An exact `matched` comparison can move the opening after six hours. The
 durable transition keeps the original closing cut and its source certificate.
 The #1290 image cannot use a promoted closing cut as an opening. Rolling back
 from #1289 to #1290 after an opening has moved therefore makes the accounts
 page report `"not reconciled"` (`incomplete`) or `"corrupt"`, and never a false
-`matched`. Immediately after an `A -> B` match is promoted, a still-fresh read
+`matched` (including `"corrupt"` for a few seconds during a rolling container
+swap back to #1290 while an older reader sees promoted state before containers
+settle). Immediately after an `A -> B` match is promoted, a still-fresh read
 on #1290 reports `"not reconciled"` (`incomplete` with
 `margin_cash_authority_unavailable`), and subsequent #1290 cash polls publish
 balance snapshots and `"not reconciled"` (`incomplete` with

@@ -730,9 +730,11 @@ __all__ = [
     "where_active",
     "where_active_now",
     "ENV_VARS",
+    "MARGIN_CASH_WRITE_TIMEOUT_S",
     "SYMBOL_UPDATER_LOCK_IDENTITY",
 ]
 
+MARGIN_CASH_WRITE_TIMEOUT_S: float = 1.0
 SYMBOL_UPDATER_LOCK_IDENTITY: Final[str] = "symbol_updater\x1fcatalog"
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
@@ -39046,7 +39048,7 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("Margin cash verdict does not match the prepared writer evidence")
         key = (wallet, "kraken", "live")
         lock = self._portfolio_reconciliation_locks.setdefault(key, asyncio.Lock())
-        async with asyncio.timeout(1), lock:
+        async with asyncio.timeout(MARGIN_CASH_WRITE_TIMEOUT_S), lock:
             result = await self._try_record_portfolio_reconciliation(canonical, evidence)
             if isinstance(result, int):
                 return result
@@ -39074,7 +39076,7 @@ class SQLAlchemyRepository(Repository):
         lock = self._portfolio_reconciliation_locks.setdefault(
             (wallet, "kraken", "live"), asyncio.Lock()
         )
-        async with asyncio.timeout(1), lock, self.session() as s:
+        async with asyncio.timeout(MARGIN_CASH_WRITE_TIMEOUT_S), lock, self.session() as s:
             await self._begin_execution_insert_transaction(s)
             await lock_wallet_fence(s, self.dialect_name, wallet)
             await self._acquire_wallet_advisory_lock(s, wallet)

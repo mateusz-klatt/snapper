@@ -713,13 +713,14 @@ async def _native_source_is_current(
         not 0 <= cut.cutoff <= cut.terminal_receipt.window_end for cut in (opening, closing)
     ):
         return False
+    gap_start = min(ceil(opening.cutoff), opening.terminal_receipt.window_start + 1)
     gap = select(VenueLedgerWindowObservation.observation_id).where(
         VenueLedgerWindowObservation.wallet_public_id == closing.wallet_public_id,
         VenueLedgerWindowObservation.exchange == "kraken",
         VenueLedgerWindowObservation.mode == "live",
         VenueLedgerWindowObservation.started_at > terminal.started_at,
         VenueLedgerWindowObservation.window_start < ceil(closing.cutoff),
-        VenueLedgerWindowObservation.window_end >= ceil(opening.cutoff),
+        VenueLedgerWindowObservation.window_end >= gap_start,
         VenueLedgerWindowObservation.evidence_status.is_not(None),
     )
     return await session.scalar(gap.limit(1)) is None and not await margin_cash_has_late_postings(

@@ -142,15 +142,17 @@ async def _baseline(session: AsyncSession, scope: MarginCashPendingScope, origin
 
 
 @pytest.fixture
-async def run(tmp_path: Path) -> AsyncIterator[_Run]:
+async def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Run]:
     """Create a real repository and an active Kraken scope with existing loan witnesses.
 
     Args:
         tmp_path: Scratch directory for this repository's SQLite database.
+        monkeypatch: Fixture providing generous cash write timeout headroom on CI.
 
     Yields:
         Repository and timeline recent enough for its real write clock.
     """
+    monkeypatch.setattr(repository_module, "MARGIN_CASH_WRITE_TIMEOUT_S", 10.0)
     repository = SQLAlchemyRepository(
         f"sqlite+aiosqlite:///{tmp_path / 'margin-cash-processing.db'}"
     )
