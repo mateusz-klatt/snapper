@@ -406,6 +406,7 @@ from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueEvent
 from snapper.data.models import VenueFeeSchedule
+from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.models import WalletOperatorScopeGrant
@@ -743,6 +744,35 @@ __all__ = [
 ]
 
 MARGIN_CASH_WRITE_TIMEOUT_S: float = 1.0
+MARGIN_CASH_REOPEN_WITH_WINDOW: Final[frozenset[str]] = frozenset(
+    {
+        "unsupported_posting",
+        "flexline_posting_unsupported",
+        "unattributed_trade_legs",
+        "margin_conversion_rate_unproven",
+        "margin_conversion_unproven",
+        "margin_fill_order_unproven",
+        "margin_partial_close_unproven",
+        "margin_rollover_unproven",
+        "margin_split_opening_unproven",
+        "margin_third_asset_conversion_unproven",
+    }
+)
+MARGIN_CASH_REOPEN_WITHOUT_WINDOW: Final[frozenset[str]] = frozenset(
+    {
+        "cash_opening_scope_changed",
+        "witness_outside_window",
+        "receipt_history_limit_exceeded",
+        "receipt_posting_limit_exceeded",
+        "stored_posting_limit_exceeded",
+        "cash_history_gap",
+        "window_chain_gap",
+        "cash_checkpoint_source_revoked",
+    }
+)
+MARGIN_CASH_LASTING_REFUSALS: Final[frozenset[str]] = (
+    MARGIN_CASH_REOPEN_WITH_WINDOW | MARGIN_CASH_REOPEN_WITHOUT_WINDOW
+)
 SYMBOL_UPDATER_LOCK_IDENTITY: Final[str] = "symbol_updater\x1fcatalog"
 _DB_POOL_SIZE_ENV: Final[str] = "DB_POOL_SIZE"
 _DB_MAX_OVERFLOW_ENV: Final[str] = "DB_MAX_OVERFLOW"
@@ -39234,6 +39264,56 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("operator_review_required")
 
     @staticmethod
+    async def require_margin_cash_reopen_refusal_stored(
+        session: AsyncSession, wallet: str, previous_public_id: str
+    ) -> None:
+        """Require the newest stored reconciliation result for the current opening to be a lasting refusal.
+
+        Args:
+            session: Preparation session or wallet-fenced write transaction.
+            wallet: Live Kraken Spot wallet UUID.
+            previous_public_id: Current opening or promoted checkpoint cut.
+
+        Raises:
+            RuntimeError: When the newest stored state is missing, stale, or not a lasting refusal.
+        """
+        previous = await session.get(PortfolioMarginCashCut, previous_public_id)
+        if previous is None:
+            raise RuntimeError("cash_opening_evidence_missing")
+        state = PortfolioReconciliationState
+        current = (
+            await session.scalars(
+                select(state).where(
+                    state.wallet_public_id == wallet,
+                    state.exchange == "kraken",
+                    state.mode == "live",
+                    state.method == "margin_ledger_replay",
+                    where_current_revision(state.known_to),
+                )
+            )
+        ).one_or_none()
+        if (
+            current is None
+            or current.current_evaluation_status != "incomplete"
+            or current.error not in MARGIN_CASH_LASTING_REFUSALS
+        ):
+            raise RuntimeError("cash_reopen_requires_stored_refusal")
+        cutoff = datetime.fromtimestamp(int(previous.cutoff_text), UTC)
+        obs_time = await session.scalar(
+            select(VenueAccountObservation.timestamp).where(
+                VenueAccountObservation.id == previous.venue_account_observation_id
+            )
+        )
+        receipt_time = await session.scalar(
+            select(VenueLedgerWindowObservation.completed_at).where(
+                VenueLedgerWindowObservation.observation_id == previous.terminal_receipt_id
+            )
+        )
+        floor = max(t for t in (cutoff, obs_time, receipt_time) if t is not None)
+        if current.timestamp <= floor:
+            raise RuntimeError("cash_reopen_requires_stored_refusal")
+
+    @staticmethod
     async def require_new_margin_cash_loan_baseline(
         session: AsyncSession, previous_public_id: str, baseline_public_id: str
     ) -> MarginCashLoanBaseline:
@@ -39281,6 +39361,8 @@ class SQLAlchemyRepository(Repository):
         if head is None or head.opening_cut_public_id not in (previous, write.opening["public_id"]):
             raise MarginCashOpeningConflictError("cash_checkpoint_conflict")
         await self.require_margin_cash_reopen_review_clear(session, wallet, previous)
+        if head.opening_cut_public_id == previous:
+            await self.require_margin_cash_reopen_refusal_stored(session, wallet, previous)
         await self.require_new_margin_cash_loan_baseline(
             session, previous, write.loan_evidence.baseline_public_id
         )

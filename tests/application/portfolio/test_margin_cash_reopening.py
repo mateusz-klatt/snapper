@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from unittest.mock import AsyncMock
 from unittest.mock import patch
 from uuid import uuid7
@@ -15,9 +17,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio import margin_cash_processing as processing
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
 from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
+from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
+from snapper.application.portfolio.margin_cash_processing import process_margin_cash_receipt
+from snapper.application.portfolio.margin_cash_writer import MarginCashCaptureAttempt
+from snapper.application.portfolio.margin_cash_writer import prepare_pending_margin_cash_capture
+from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
+from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
@@ -26,19 +35,30 @@ from snapper.data.margin_cash_opening_store import load_margin_cash_opening_prom
 from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
-from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
+from snapper.data.margin_cash_pending import append_margin_cash_pending
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerification
 from snapper.data.margin_cash_verdict_store import _cut_row
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Execution
+from snapper.data.models import Instrument
+from snapper.data.models import Order
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import PortfolioReconciliationState
+from snapper.data.models import Symbol
+from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import WalletCredential
 from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
+from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+from tests.application.portfolio.test_margin_cash_processing_integration import _AUTHORITY
 from tests.application.portfolio.test_margin_cash_processing_integration import _CATALOG
 from tests.application.portfolio.test_margin_cash_processing_integration import _baseline
 from tests.application.portfolio.test_margin_cash_processing_integration import _Cycle
@@ -48,14 +68,31 @@ from tests.application.portfolio.test_margin_cash_processing_integration import 
 from tests.application.portfolio.test_margin_cash_processing_integration import _record_cycle
 from tests.application.portfolio.test_margin_cash_processing_integration import _RecordedCycle
 from tests.application.portfolio.test_margin_cash_processing_integration import _Run
+from tests.application.portfolio.test_margin_cash_processing_integration import (
+    _store_ordinary_account,
+)
 from tests.application.portfolio.test_margin_cash_processing_integration import run as _run_fixture
 from tests.data.test_margin_cash_checkpoint_read_authority import _SIX_HOURS
 from tests.data.test_margin_cash_checkpoint_read_authority import _Checkpoint
 from tests.data.test_margin_cash_checkpoint_read_authority import checkpoint as _checkpoint_fixture
 from tests.data.test_margin_cash_verdict_store import _SESSION
+from tests.data.test_venue_ledger_repository import _cursor
+from tests.data.test_venue_ledger_repository import _entry
 
 processing_run = _run_fixture
-checkpoint = _checkpoint_fixture
+raw_checkpoint = _checkpoint_fixture
+
+
+@pytest.fixture
+async def checkpoint(raw_checkpoint: _Checkpoint) -> _Checkpoint:
+    """Align promoted checkpoint state session with the physical account poll's session."""
+    async with raw_checkpoint.run.repository.session() as session, session.begin():
+        state = (await session.scalars(select(PortfolioReconciliationState))).one()
+        obs = await session.get(PortfolioReconciliationObservation, state.current_observation_id)
+        assert obs is not None
+        state.session_id = _SESSION
+        obs.session_id = _SESSION
+    return replace(raw_checkpoint, run=replace(raw_checkpoint.run, evaluation_session_id=_SESSION))
 
 
 @pytest.fixture
@@ -266,13 +303,18 @@ async def test_deposit_on_or_after_first_new_look_stays_refused(
         The deposit refusal survives and the active opening is unchanged.
     """
     first = await _open(run)
-    await _new_looks(run, 112)
-    closing = await _record_cycle(
+    refused = await _record_cycle(
         run,
         _Cycle(2, 145, 105, 160, posting=_Posting(deposit_second, "10.0000", "deposit", "")),
         first,
     )
-    assert await _process(run, closing.receipt, closing.pending.public_id, 2) == (
+    assert await _process(run, refused.receipt, refused.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
+    await _new_looks(run, 112)
+    closing = await _record_cycle(run, _Cycle(3, 185, 125, 200), refused)
+    assert await _process(run, closing.receipt, closing.pending.public_id, 3) == (
         MarginCashProcessingResult("incomplete", "unsupported_posting")
     )
     await _assert_head(run, first)
@@ -295,21 +337,28 @@ async def test_unattributed_spot_trade_sets_the_reopening_boundary(
     window = await _ledger_receipt(
         run, _Cycle(0, 0, 105, 120, posting=_Posting(110, "10.9900")), first
     )
+    blocked = await _record_cycle(
+        run, _Cycle(2, 175, 111, 185, "10.9900", "10.9900"), _RecordedCycle(first.pending, window)
+    )
+    assert await _process(run, blocked.receipt, blocked.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+    )
+    assert await _fallback(run, blocked, "unattributed_trade_legs", blocked.receipt.observed_at)
     await _new_looks(run, first_look)
     closing = await _record_cycle(
         run,
         _Cycle(
-            2,
-            175,
-            111,
-            190,
+            3,
+            195,
+            112,
+            205,
             "10.9900",
             "10.9900",
-            posting=_Posting(140, "45.0000", "derivativesfuturestrade", "", "ZUSD"),
+            posting=_Posting(186, "45.0000", "derivativesfuturestrade", "", "ZUSD"),
         ),
-        _RecordedCycle(first.pending, window),
+        blocked,
     )
-    result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+    result = await _process(run, closing.receipt, closing.pending.public_id, 3)
     expected = (
         MarginCashProcessingResult("opening_recorded")
         if opens
@@ -318,7 +367,7 @@ async def test_unattributed_spot_trade_sets_the_reopening_boundary(
     assert result == expected
 
 
-@pytest.mark.parametrize("defect", ["old-look", "margin-posting"])
+@pytest.mark.parametrize("defect", ["old-look", "margin-posting", "deposit-posting"])
 async def test_reopen_without_comparison_window_requires_later_clean_looks(
     run: _Run, defect: str
 ) -> None:
@@ -327,27 +376,29 @@ async def test_reopen_without_comparison_window_requires_later_clean_looks(
     Given:
         A lasting history gap and a distinct newer baseline.
     When:
-        The first look predates the opening cutoff or the new history includes a margin posting.
+        The first look predates the opening cutoff or the new history includes a non-Spot posting.
     Then:
         No replacement is written and the original history gap is returned.
     """
     first = await _open(run)
-    prior = first
     if defect == "old-look":
+        refused = await _record_cycle(run, _Cycle(2, 145, 105, 160), first)
         await _new_looks(run, 105)
-        logical_start = 105
     else:
-        await _new_looks(run, 107)
+        ledger_type = "margin" if defect == "margin-posting" else "deposit"
         native = await _ledger_receipt(
-            run, _Cycle(0, 0, 105, 125, posting=_Posting(110, "10.0000", "margin", "")), first
+            run, _Cycle(0, 0, 105, 125, posting=_Posting(110, "10.0000", ledger_type, "")), first
         )
-        prior = _RecordedCycle(first.pending, native)
-        logical_start = 111
-    closing = await _record_cycle(run, _Cycle(2, 175, logical_start, 190), prior)
+        refused = await _record_cycle(
+            run, _Cycle(2, 145, 111, 160), _RecordedCycle(first.pending, native)
+        )
+        await _new_looks(run, 107)
+    assert await _fallback(run, refused, "cash_history_gap", refused.receipt.observed_at)
+    closing = await _record_cycle(run, _Cycle(3, 185, 115, 200), refused)
     with patch.object(
         processing, "_prepare_comparison", side_effect=RuntimeError("cash_history_gap")
     ):
-        result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+        result = await _process(run, closing.receipt, closing.pending.public_id, 3)
     assert result == MarginCashProcessingResult("incomplete", "cash_history_gap")
     await _assert_head(run, first)
 
@@ -460,13 +511,18 @@ async def test_mismatch_and_drift_veto_reopening_at_prepare_and_under_the_fence(
             )
     result = await _process(run, closing.receipt, closing.pending.public_id, count + 2)
     assert result == MarginCashProcessingResult("incomplete", "operator_review_required")
-    with patch.object(
-        SQLAlchemyRepository, "require_margin_cash_reopen_review_clear", return_value=None
+    with (
+        patch.object(
+            SQLAlchemyRepository, "require_margin_cash_reopen_review_clear", return_value=None
+        ),
+        patch.object(
+            SQLAlchemyRepository, "require_margin_cash_reopen_refusal_stored", return_value=None
+        ),
     ):
         prepared = await processing._prepare(_request(run, closing, count + 2))
-    assert isinstance(prepared, MarginCashOpeningWrite)
+    assert isinstance(prepared, processing._PreparedOpening)
     with pytest.raises(RuntimeError, match="^operator_review_required$"):
-        await run.repository.record_certified_margin_cash_opening(prepared)
+        await run.repository.record_certified_margin_cash_opening(prepared.write)
     await _assert_head(run, first)
     assert (
         await _fallback(run, closing, "operator_review_required", closing.receipt.observed_at)
@@ -522,6 +578,7 @@ async def test_reopening_after_a_promoted_checkpoint(checkpoint: _Checkpoint, ca
     assert await _process(run, blocked.receipt, blocked.pending.public_id, 3) == (
         MarginCashProcessingResult("incomplete", reason)
     )
+    assert await _fallback(run, blocked, reason, blocked.receipt.observed_at)
     baseline_id = await _new_looks(run, _SIX_HOURS + 243)
     reopened = await _record_cycle(
         run, _Cycle(4, _SIX_HOURS + 285, _SIX_HOURS + 211, _SIX_HOURS + 300), blocked
@@ -569,6 +626,9 @@ async def test_new_credential_reopens_after_scoped_looks(run: _Run) -> None:
     assert await _process(rotated, blocked.receipt, blocked.pending.public_id, 2) == (
         MarginCashProcessingResult("incomplete", "cash_opening_scope_changed")
     )
+    assert await _fallback(
+        rotated, blocked, "cash_opening_scope_changed", blocked.receipt.observed_at
+    )
     baseline_id = await _new_looks(rotated, 172)
     reopened = await _record_cycle(rotated, _Cycle(3, 197, 108, 205), blocked)
     assert await _process(rotated, reopened.receipt, reopened.pending.public_id, 3) == (
@@ -590,8 +650,19 @@ async def test_reopening_after_old_history_exceeds_a_day(run: _Run) -> None:
     first = await _open(run)
     end = 86_400 + 180
     baseline_id = await _new_looks(run, end - 45)
-    reopened = await _record_cycle(run, _Cycle(2, end - 15, end - 85, end), first)
-    now = reopened.receipt.observed_at + timedelta(seconds=1)
+    blocked = await _record_cycle(run, _Cycle(2, end - 25, end - 90, end - 10), first)
+    now = blocked.receipt.observed_at + timedelta(seconds=1)
+    with (
+        patch.object(processing, "datetime", wraps=datetime) as app_clock,
+        patch("snapper.data.repository.datetime", wraps=datetime) as writer_clock,
+    ):
+        app_clock.now.return_value = writer_clock.now.return_value = now
+        assert await _process(run, blocked.receipt, blocked.pending.public_id, 2) == (
+            MarginCashProcessingResult("incomplete", "witness_outside_window")
+        )
+    assert await _fallback(run, blocked, "witness_outside_window", blocked.receipt.observed_at)
+    reopened = await _record_cycle(run, _Cycle(3, end - 15, end - 85, end), blocked)
+    now_reopen = reopened.receipt.observed_at + timedelta(seconds=1)
     with (
         patch.object(processing, "datetime", wraps=datetime) as app_clock,
         patch("snapper.data.repository.datetime", wraps=datetime) as writer_clock,
@@ -599,8 +670,8 @@ async def test_reopening_after_old_history_exceeds_a_day(run: _Run) -> None:
             processing, "_prepare_reopening", wraps=processing._prepare_reopening
         ) as prepare,
     ):
-        app_clock.now.return_value = writer_clock.now.return_value = now
-        assert await _process(run, reopened.receipt, reopened.pending.public_id, 2) == (
+        app_clock.now.return_value = writer_clock.now.return_value = now_reopen
+        assert await _process(run, reopened.receipt, reopened.pending.public_id, 3) == (
             MarginCashProcessingResult("opening_recorded")
         )
         assert prepare.call_args.args[-1].reason == "witness_outside_window"
@@ -618,18 +689,20 @@ async def test_concurrent_reopen_writers_only_publish_one_replacement(run: _Run)
         The newest candidate commits, and the other sees a conflict with no partial write.
     """
     first = await _open(run)
-    deposit = await _ledger_receipt(
-        run, _Cycle(0, 0, 105, 115, posting=_Posting(110, "10.0000", "deposit", "")), first
+    refused = await _record_cycle(
+        run, _Cycle(2, 150, 105, 165, posting=_Posting(110, "10.0000", "deposit", "")), first
     )
+    assert await _process(run, refused.receipt, refused.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
     await _new_looks(run, 120)
-    earlier = await _record_cycle(
-        run, _Cycle(2, 171, 111, 180), _RecordedCycle(first.pending, deposit)
-    )
-    loser = await processing._prepare(_request(run, earlier, 2))
-    assert isinstance(loser, MarginCashOpeningWrite)
-    later = await _record_cycle(run, _Cycle(3, 190, 112, 205), earlier)
-    winner = await processing._prepare(_request(run, later, 3))
-    assert isinstance(winner, MarginCashOpeningWrite)
+    earlier = await _record_cycle(run, _Cycle(3, 175, 111, 185), refused)
+    loser = await processing._prepare(_request(run, earlier, 3))
+    assert isinstance(loser, processing._PreparedOpening)
+    later = await _record_cycle(run, _Cycle(4, 190, 112, 205), earlier)
+    winner = await processing._prepare(_request(run, later, 4))
+    assert isinstance(winner, processing._PreparedOpening)
     entered = asyncio.Event()
 
     async def verify(
@@ -646,7 +719,7 @@ async def test_concurrent_reopen_writers_only_publish_one_replacement(run: _Run)
             The revalidated opening evidence.
         """
         entered.set()
-        return await winner.reverify(session, pending, now)
+        return await winner.write.reverify(session, pending, now)
 
     async def compete(peer: SQLAlchemyRepository) -> None:
         """Try to publish the losing candidate once the winner holds the fence.
@@ -656,16 +729,19 @@ async def test_concurrent_reopen_writers_only_publish_one_replacement(run: _Run)
         """
         await entered.wait()
         with pytest.raises(MarginCashOpeningConflictError, match="^cash_checkpoint_conflict$"):
-            await peer.record_certified_margin_cash_opening(loser)
+            await peer.record_certified_margin_cash_opening(loser.write)
 
     peer = SQLAlchemyRepository(run.repository.db_url, caller_disposes=True)
     try:
         committed, _ = await asyncio.gather(
-            run.repository.record_certified_margin_cash_opening(replace(winner, reverify=verify)),
+            run.repository.record_certified_margin_cash_opening(
+                replace(winner.write, reverify=verify)
+            ),
             compete(peer),
         )
         assert committed == later.pending.public_id
-        assert await peer.record_certified_margin_cash_opening(winner) == committed
+        assert await _fallback(run, later, "awaiting_closing_capture", later.receipt.observed_at)
+        assert await peer.record_certified_margin_cash_opening(winner.write) == committed
     finally:
         await peer.engine.dispose()
     await _assert_head(run, later)
@@ -688,15 +764,17 @@ async def test_pinned_reopen_recheck_preserves_refusal_when_baseline_moves(run: 
         The verifier pins the proof again, preserves the first reason and writes nothing.
     """
     first = await _open(run)
-    deposit = await _ledger_receipt(
-        run, _Cycle(0, 0, 105, 115, posting=_Posting(110, "10.0000", "deposit", "")), first
+    refused = await _record_cycle(
+        run, _Cycle(2, 150, 105, 165, posting=_Posting(110, "10.0000", "deposit", "")), first
     )
+    assert await _process(run, refused.receipt, refused.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
     await _new_looks(run, 120)
-    closing = await _record_cycle(
-        run, _Cycle(2, 175, 111, 190), _RecordedCycle(first.pending, deposit)
-    )
-    prepared = await processing._prepare(_request(run, closing, 2))
-    assert isinstance(prepared, MarginCashOpeningWrite)
+    closing = await _record_cycle(run, _Cycle(3, 180, 111, 195), refused)
+    prepared = await processing._prepare(_request(run, closing, 3))
+    assert isinstance(prepared, processing._PreparedOpening)
     await _new_looks(run, 135)
     with (
         patch.object(
@@ -706,7 +784,7 @@ async def test_pinned_reopen_recheck_preserves_refusal_when_baseline_moves(run: 
         ) as verify,
         pytest.raises(RuntimeError, match="^unsupported_posting$"),
     ):
-        await run.repository.record_certified_margin_cash_opening(prepared)
+        await run.repository.record_certified_margin_cash_opening(prepared.write)
     assert verify.await_args is not None and verify.await_args.kwargs["pin"] is True
     await _assert_head(run, first)
     async with run.repository.session() as session:
@@ -724,18 +802,40 @@ async def test_last_refusal_stays_visible_when_the_full_window_cannot_be_loaded(
         The candidate stays unconsumed and the original posting refusal is returned.
     """
     first = await _open(run)
+    refused = await _record_cycle(run, _Cycle(2, 145, 105, 160), first)
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
     await _new_looks(run, 120)
-    closing = await _record_cycle(run, _Cycle(2, 175, 105, 190), first)
+    closing = await _record_cycle(run, _Cycle(3, 185, 115, 200), refused)
     proof = NativeWindowProof(
         False, "window_chain_gap", run.scope.wallet_public_id, "kraken", "live"
     )
+    real_load = processing.load_margin_receipt_proof
+
+    async def fail_reopen_window(
+        session: AsyncSession,
+        wallet_public_id: str,
+        receipt: MarginLedgerPass,
+        *,
+        settle_margin_seconds: Decimal,
+        cash_since: datetime | None = None,
+    ) -> NativeWindowProof:
+        """Fail only the full-window reopen loader while letting loan verification pass."""
+        if cash_since is not None:
+            return proof
+        return await real_load(
+            session,
+            wallet_public_id,
+            receipt,
+            settle_margin_seconds=settle_margin_seconds,
+        )
+
     with (
         patch.object(
             processing, "_prepare_comparison", side_effect=RuntimeError("unsupported_posting")
         ),
-        patch.object(processing, "load_margin_receipt_proof", return_value=proof),
+        patch.object(processing, "load_margin_receipt_proof", side_effect=fail_reopen_window),
     ):
-        result = await _process(run, closing.receipt, closing.pending.public_id, 2)
+        result = await _process(run, closing.receipt, closing.pending.public_id, 3)
     assert result == MarginCashProcessingResult("incomplete", "unsupported_posting")
     await _assert_head(run, first)
 
@@ -771,3 +871,574 @@ async def test_reopening_requires_the_retained_predecessor_cut(run: _Run) -> Non
             processing._Reopening(first.pending.public_id, "cash_history_gap"),
             pin=False,
         )
+
+
+async def test_first_poll_stores_refusal_before_next_poll_can_reopen(run: _Run) -> None:
+    """Require the lasting refusal to be stored before a subsequent poll may reopen.
+
+    Given:
+        A healthy opening followed by a deposit and two fresh looks already in place.
+    When:
+        The first poll runs before any lasting refusal is stored, fallback stores the
+        refusal, and a second poll runs afterwards.
+    Then:
+        The first poll refuses with ``unsupported_posting`` without replacing the opening,
+        and only the second poll commits the independent replacement.
+    """
+    first = await _open(run)
+    deposit = await _ledger_receipt(
+        run, _Cycle(0, 0, 105, 115, posting=_Posting(110, "11.0000", "deposit", "")), first
+    )
+    baseline_id = await _new_looks(run, 120)
+    poll_one = await _record_cycle(
+        run, _Cycle(2, 175, 111, 185, "11.0000", "11.0000"), _RecordedCycle(first.pending, deposit)
+    )
+    assert await _process(run, poll_one.receipt, poll_one.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    await _assert_head(run, first)
+    assert await _fallback(run, poll_one, "unsupported_posting", poll_one.receipt.observed_at)
+    poll_two = await _record_cycle(run, _Cycle(3, 190, 116, 205, "11.0000", "11.0000"), poll_one)
+    assert await _process(run, poll_two.receipt, poll_two.pending.public_id, 3) == (
+        MarginCashProcessingResult("opening_recorded")
+    )
+    await _assert_reopening(run, poll_two, first, baseline_id, "11.0000")
+
+
+async def test_promoted_checkpoint_rejects_pre_cutoff_look_on_window_reopen(
+    checkpoint: _Checkpoint,
+) -> None:
+    """Enforce ``first_look > previous.cutoff`` even on window-backed reopenings.
+
+    Given:
+        A promoted checkpoint carrying its ancestor's older baseline, a stored
+        ``unattributed_trade_legs`` refusal, and a newer baseline whose first look
+        still predates the promoted checkpoint's cutoff.
+    When:
+        A later clean capture attempts to reopen on the window-backed refusal.
+    Then:
+        Reopening is refused and the promoted checkpoint stays current.
+    """
+    run = checkpoint.run
+    previous = checkpoint.promoted
+    await _new_looks(run, 120)
+    blocked = await _record_cycle(
+        run,
+        _Cycle(
+            3,
+            _SIX_HOURS + 225,
+            _SIX_HOURS + 195,
+            _SIX_HOURS + 240,
+            "10.0000",
+            "10.0000",
+            posting=_Posting(_SIX_HOURS + 210, "10.0000"),
+        ),
+        previous,
+    )
+    with patch.object(
+        processing, "_prepare_comparison", side_effect=RuntimeError("unattributed_trade_legs")
+    ):
+        assert await _process(run, blocked.receipt, blocked.pending.public_id, 3) == (
+            MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+        )
+    assert await _fallback(run, blocked, "unattributed_trade_legs", blocked.receipt.observed_at)
+    reattempt = await _record_cycle(
+        run, _Cycle(4, _SIX_HOURS + 265, _SIX_HOURS + 240, _SIX_HOURS + 280), blocked
+    )
+    with (
+        patch.object(
+            processing, "_prepare_comparison", side_effect=RuntimeError("unattributed_trade_legs")
+        ),
+        patch.object(
+            processing,
+            "verify_persisted_margin_cash_cut",
+            wraps=processing.verify_persisted_margin_cash_cut,
+        ),
+    ):
+        assert await _process(run, reattempt.receipt, reattempt.pending.public_id, 4) == (
+            MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+        )
+    await _assert_head(run, previous)
+
+
+@dataclass(frozen=True, slots=True)
+class _FillCase:
+    """One local fill scenario and its expected reopening outcome."""
+
+    name: str
+    leverage: int | None
+    second_offset: int | None
+    legs: tuple[dict[str, object], ...]
+    opens: bool
+    refid: str = "TABCDE-12345-678901"
+    side: str = "buy"
+    scope_sequence: int = 1
+
+
+async def _seed_local_fill(run: _Run, spec: _FillCase, executed_at: datetime | None) -> None:
+    """Seed one committed live Kraken execution with temporal symbol and order lineage."""
+    symbol_id, instrument_id, order_id = str(uuid7()), str(uuid7()), str(uuid7())
+    seeded_at = run.origin
+    async with run.repository.session() as session, session.begin():
+        session.add_all(
+            [
+                Symbol(
+                    public_id=symbol_id,
+                    native_symbol="BTC-EUR",
+                    base="BTC",
+                    quote="EUR",
+                    created_at=seeded_at,
+                    timestamp=seeded_at,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=run.evaluation_session_id,
+                    sequence_id=100 + spec.scope_sequence * 4,
+                ),
+                Instrument(
+                    public_id=instrument_id,
+                    symbol_public_id=symbol_id,
+                    exchange="kraken",
+                    timestamp=seeded_at,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=run.evaluation_session_id,
+                    sequence_id=101 + spec.scope_sequence * 4,
+                ),
+                Order(
+                    public_id=order_id,
+                    wallet_public_id=run.scope.wallet_public_id,
+                    instrument_public_id=instrument_id,
+                    mode="live",
+                    side=spec.side,
+                    order_type="market",
+                    size=1.0,
+                    status="filled",
+                    leverage=spec.leverage,
+                    created_at=seeded_at,
+                    timestamp=seeded_at,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=run.evaluation_session_id,
+                    sequence_id=102 + spec.scope_sequence * 4,
+                ),
+                Execution(
+                    public_id=str(uuid7()),
+                    order_public_id=order_id,
+                    wallet_public_id=run.scope.wallet_public_id,
+                    exchange="kraken",
+                    mode="live",
+                    scope_sequence=spec.scope_sequence,
+                    exec_id=spec.refid,
+                    trade_id=f"trade-{spec.scope_sequence}",
+                    side=spec.side,
+                    status="filled",
+                    price=10.0,
+                    size=0.1,
+                    fee=0.0,
+                    price_decimal="10.0000",
+                    size_decimal="0.10000000",
+                    counter_amount_decimal="1.0000",
+                    fee_decimal="0.0000",
+                    fee_asset="EUR",
+                    numeric_provenance="venue_raw",
+                    executed_at=executed_at,
+                    timestamp=seeded_at,
+                    known_to=KNOWN_TO_MAX,
+                    session_id=run.evaluation_session_id,
+                    sequence_id=103 + spec.scope_sequence * 4,
+                ),
+            ]
+        )
+
+
+async def _record_cycle_with_watermark(
+    run: _Run,
+    cycle: _Cycle,
+    prior: _RecordedCycle,
+    *,
+    watermark: int,
+    native_entries: tuple[dict[str, object], ...] = (),
+) -> _RecordedCycle:
+    """Persist a pending capture at ``watermark`` with optional custom native postings."""
+    scope = run.scope
+    read_at = run.origin + timedelta(seconds=cycle.account_read)
+    authority = read_at + _AUTHORITY
+    balances = {"ZEUR": {"balance": cycle.native_total, "hold_trade": "0.0000"}}
+    if cycle.extra_balances:
+        balances.update(cycle.extra_balances)
+    async with run.repository.session() as session, session.begin():
+        account = await _store_ordinary_account(
+            session, cycle.attempt, read_at, cycle.observed_total, prior
+        )
+        if cycle.extra_balances:
+            rows = json.loads(account.balances_json or "[]")
+            for asset_code, entry in cycle.extra_balances.items():
+                norm = "BTC" if asset_code == "XXBT" else asset_code
+                rows.append(
+                    {
+                        "currency": norm,
+                        "total": float(entry["balance"]),
+                        "free": float(entry["balance"]),
+                        "used": 0.0,
+                        "total_decimal": entry["balance"],
+                    }
+                )
+            account.balances_json = json.dumps(rows)
+            obs = await session.get(VenueAccountObservation, account.current_attempt_observation_id)
+            assert obs is not None
+            obs.balances_json = account.balances_json
+            await session.flush()
+        capture = MarginCutCapture(
+            wallet_public_id=scope.wallet_public_id,
+            scope=NativeLedgerScope(
+                scope.account_scope,
+                scope.credential_public_id,
+                scope.credential_timestamp.isoformat(),
+            ),
+            watermark_before=watermark,
+            watermark_after=watermark,
+            started_at=read_at + timedelta(seconds=1),
+            completed_at=read_at + timedelta(seconds=5),
+            balances_json=json.dumps(balances, sort_keys=True),
+            trade_balance=KrakenTradeBalance(
+                cycle.native_total, cycle.native_total, "0", "0", "0", "0", None, "0.00"
+            ),
+            position_ids=(),
+            order_ids=(),
+        )
+        pending = prepare_pending_margin_cash_capture(
+            capture,
+            scope,
+            MarginCashCaptureAttempt(
+                str(uuid7()),
+                account.id,
+                account.public_id,
+                account.current_attempt_observation_id,
+                authority,
+            ),
+        )
+        assert await append_margin_cash_pending(session, pending)
+    if not native_entries:
+        return _RecordedCycle(pending, await _ledger_receipt(run, cycle, prior))
+    native = VenueLedgerNativeScope(
+        scope.account_scope, scope.credential_public_id, scope.credential_timestamp
+    )
+    started_at = run.origin + timedelta(seconds=cycle.end + 61)
+    requested_at = started_at + timedelta(milliseconds=10)
+    completed_at = requested_at + timedelta(milliseconds=100)
+    terminal_id = str(uuid7())
+    logical_start = int(run.origin.timestamp()) + cycle.logical_start
+    wire_end = int(run.origin.timestamp()) + cycle.end
+    built = []
+    for spec in native_entries:
+        row = _entry(str(uuid7()), str(spec["amount"]), terminal_id)
+        row["wallet_public_id"] = scope.wallet_public_id
+        row["refid"] = str(spec["refid"])
+        row["ledger_time_text"] = str(int(run.origin.timestamp()) + int(str(spec["second"])))
+        row["observed_at"] = completed_at
+        row["ledger_type"] = str(spec["ledger_type"])
+        row["subtype"] = str(spec["subtype"])
+        row["asset"] = str(spec["asset"])
+        row["balance_text"] = str(spec["balance"])
+        built.append(row)
+    entries = tuple(built)
+    window = VenueLedgerNativeWindowRead(
+        start_second=logical_start - 1,
+        end_second=wire_end,
+        logical_start_second=logical_start,
+        completed_at=completed_at,
+        scope=native,
+        resume_token=None,
+        next_token=None,
+        pages=(VenueLedgerNativePageRead(None, None, entries, requested_at, completed_at),),
+        expected_previous_observation_id=prior.receipt.observation_id,
+    )
+    cursor = replace(
+        _cursor(second=wire_end, as_of=run.origin, session_id=run.evaluation_session_id),
+        wallet_public_id=scope.wallet_public_id,
+        boundary_watermark=0,
+        reported_count=None,
+        ingested_count=len(entries),
+        pass_started_at=started_at,
+        observed_at=completed_at,
+        observation_id=terminal_id,
+        trade_balance_json=None,
+        trade_balance_observed_at=None,
+        window_read=window,
+    )
+    assert await run.repository.commit_venue_ledger_pass(entries, cursor) == len(entries)
+    return _RecordedCycle(
+        pending,
+        MarginLedgerPass(terminal_id, native, wire_end, None, started_at, completed_at),
+    )
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        _FillCase("leveraged-no-legs", 2, 152, (), False),
+        _FillCase("spot-no-legs", None, 152, (), False),
+        _FillCase("spot-missing-time", None, None, (), False),
+        _FillCase(
+            "spot-partial-leg",
+            None,
+            152,
+            (
+                {
+                    "refid": "TABCDE-12345-678901",
+                    "second": 152,
+                    "ledger_type": "trade",
+                    "subtype": "tradespot",
+                    "asset": "ZEUR",
+                    "amount": "-1.0000",
+                    "balance": "10.0000",
+                },
+            ),
+            False,
+        ),
+        _FillCase("pre-look-unattributed", 2, 138, (), True),
+        _FillCase(
+            "post-look-matched-buy",
+            None,
+            152,
+            (
+                {
+                    "refid": "TABCDE-12345-678901",
+                    "second": 152,
+                    "ledger_type": "trade",
+                    "subtype": "tradespot",
+                    "asset": "XXBT",
+                    "amount": "0.10000000",
+                    "balance": "0.10000000",
+                },
+                {
+                    "refid": "TABCDE-12345-678901",
+                    "second": 152,
+                    "ledger_type": "trade",
+                    "subtype": "tradespot",
+                    "asset": "ZEUR",
+                    "amount": "-1.0000",
+                    "balance": "10.0000",
+                },
+            ),
+            True,
+        ),
+    ],
+    ids=[
+        "leveraged-no-legs",
+        "spot-no-legs",
+        "spot-missing-time",
+        "spot-partial-leg",
+        "pre-look-unattributed",
+        "post-look-matched-buy",
+    ],
+)
+async def test_reopen_requires_matching_native_legs_for_local_fills_since_first_look(
+    run: _Run, spec: _FillCase
+) -> None:
+    """Block reopening on unattributed, partial, unproven-time or leveraged fills since first look.
+
+    Given:
+        A stored lasting refusal after a deposit and two fresh looks starting at ``origin + 143s``.
+    When:
+        A local execution exists in ``(previous.watermark, closing.watermark]`` either after
+        the first look (leveraged, missing legs, partial leg, missing timestamp, or fully
+        matched plain Spot buy) or strictly before the first look.
+    Then:
+        Only a strictly pre-look fill or a plain Spot fill with both matching native legs
+        reopens; all other cases stay refused.
+    """
+    catalog = MarginCashAssetCatalog(
+        native_assets={
+            "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4, "status": "enabled"},
+            "XXBT": {"aclass": "currency", "altname": "XBT", "decimals": 8, "status": "enabled"},
+        },
+        native_pairs={"BTC-EUR": {"base": "XXBT", "quote": "ZEUR"}},
+        normalized_currency_codes={"ZEUR": "EUR", "XXBT": "BTC"},
+    )
+    first = await _open(run)
+    refused = await _record_cycle(
+        run,
+        _Cycle(
+            2, 135, 105, 142, "11.0000", "11.0000", posting=_Posting(110, "11.0000", "deposit", "")
+        ),
+        first,
+    )
+    assert await _process(run, refused.receipt, refused.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
+    await _new_looks(run, 143)
+    executed_at = (
+        None if spec.second_offset is None else run.origin + timedelta(seconds=spec.second_offset)
+    )
+    await _seed_local_fill(run, spec, executed_at)
+    extra_bal = (
+        {"XXBT": {"balance": "0.10000000", "hold_trade": "0.00000000"}}
+        if spec.name == "post-look-matched-buy"
+        else None
+    )
+    total_eur = "10.0000" if spec.legs else "11.0000"
+    attempt = await _record_cycle_with_watermark(
+        run,
+        _Cycle(3, 220, 115, 230, total_eur, total_eur, extra_balances=extra_bal),
+        refused,
+        watermark=1,
+        native_entries=spec.legs,
+    )
+    now = attempt.receipt.observed_at + timedelta(seconds=1)
+    with (
+        patch.object(processing, "datetime", wraps=datetime) as app_clock,
+        patch("snapper.data.repository.datetime", wraps=datetime) as writer_clock,
+    ):
+        app_clock.now.return_value = writer_clock.now.return_value = now
+        result = await process_margin_cash_receipt(
+            run.repository,
+            run.scope.wallet_public_id,
+            attempt.receipt,
+            pending_capture_public_id=attempt.pending.public_id,
+            evaluated_at=attempt.receipt.observed_at,
+            evaluation_session_id=run.evaluation_session_id,
+            evaluation_sequence_id=3,
+            asset_catalog=catalog,
+        )
+    if spec.opens:
+        assert result == MarginCashProcessingResult("opening_recorded")
+    else:
+        assert result.status == "incomplete"
+        await _assert_head(run, first)
+
+
+async def test_late_margin_posting_blocks_window_backed_reopening(run: _Run) -> None:
+    """Reject a window-backed reopening when a margin posting occurs on or after first look.
+
+    Given:
+        A stored window-backed refusal and a native margin posting at ``origin + 112s``.
+    When:
+        Two fresh looks start at ``origin + 110s`` and a clean later capture tries to reopen.
+    Then:
+        The late comparison blocker refuses reopening and keeps the previous opening active.
+    """
+    first = await _open(run)
+    native = await _ledger_receipt(
+        run, _Cycle(0, 0, 105, 125, posting=_Posting(112, "10.0000", "margin", "")), first
+    )
+    refused = await _record_cycle(
+        run, _Cycle(2, 175, 113, 185), _RecordedCycle(first.pending, native)
+    )
+    assert await _fallback(run, refused, "unattributed_trade_legs", refused.receipt.observed_at)
+    await _new_looks(run, 110)
+    closing = await _record_cycle(run, _Cycle(3, 195, 115, 205), refused)
+    with patch.object(
+        processing, "_prepare_comparison", side_effect=RuntimeError("unattributed_trade_legs")
+    ):
+        result = await _process(run, closing.receipt, closing.pending.public_id, 3)
+    assert result == MarginCashProcessingResult("incomplete", "unattributed_trade_legs")
+    await _assert_head(run, first)
+
+
+def test_reopen_pair_and_spot_leg_helpers_cover_all_mismatch_and_sell_paths() -> None:
+    """Verify Spot pair lookup and two-leg validation across sell, time, asset and catalog edges.
+
+    Given:
+        Synthetic catalog pairs and native Spot postings with matching sell legs, differing
+        timestamps, mismatched assets, or malformed catalog rows.
+    When:
+        Checked directly via ``_pair_assets`` and ``_spot_legs_match``.
+    Then:
+        Only exact two-leg same-time opposing base/quote pairs pass; all defects return False.
+    """
+    catalog = MarginCashAssetCatalog(
+        native_assets={},
+        native_pairs={
+            "BTC-EUR": {"base": "XXBT", "quote": "ZEUR"},
+            "BAD-DICT": "not-a-dict",
+            "BAD-FIELDS": {"base": 1, "quote": "ZEUR"},
+        },
+        normalized_currency_codes={},
+    )
+    assert processing._pair_assets(catalog, None) is None
+    assert processing._pair_assets(catalog, "BAD-DICT") is None
+    assert processing._pair_assets(catalog, "BAD-FIELDS") is None
+    assert processing._pair_assets(catalog, "BTC-EUR") == ("XXBT", "ZEUR")
+
+    now = datetime.now(UTC)
+
+    def _leg(asset: str, amount: str, stamp: str = "150") -> VenueLedgerEntryRecord:
+        """Create one minimal native Spot posting for helper verification."""
+        return VenueLedgerEntryRecord(
+            venue_ledger_id=str(uuid7()),
+            wallet_public_id=str(uuid7()),
+            exchange="kraken",
+            mode="live",
+            observation_id=str(uuid7()),
+            refid="TABCDE-12345-678901",
+            ledger_time_text=stamp,
+            ledger_type="trade",
+            subtype="tradespot",
+            aclass="currency",
+            asset=asset,
+            amount_text=amount,
+            fee_text="0",
+            balance_text="1",
+            observed_at=now,
+        )
+
+    assert processing._spot_legs_match(
+        (_leg("ZEUR", "10.0000"), _leg("XXBT", "-0.10000000")), ("XXBT", "ZEUR"), "sell"
+    )
+    assert not processing._spot_legs_match(
+        (_leg("XXBT", "-0.10000000", "150"), _leg("ZEUR", "10.0000", "151")),
+        ("XXBT", "ZEUR"),
+        "sell",
+    )
+    assert not processing._spot_legs_match(
+        (_leg("XXBT", "-0.10000000"), _leg("ZUSD", "10.0000")), ("XXBT", "ZEUR"), "sell"
+    )
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (
+            RuntimeError("The margin cash cut no longer has current certificate authority"),
+            "unsupported_posting",
+        ),
+        (MarginCashOpeningConflictError("cash_checkpoint_conflict"), "cash_checkpoint_conflict"),
+        (RuntimeError("operator_review_required"), "operator_review_required"),
+    ],
+    ids=["stale-prefix", "conflict", "operator-review"],
+)
+async def test_replacement_write_guard_failure_preserves_original_refusal(
+    run: _Run, error: Exception, expected: str
+) -> None:
+    """Preserve the original refusal on write-side replacement guard races while keeping conflict and review explicit.
+
+    Given:
+        A stored lasting deposit refusal and two fresh looks ready to commit a replacement.
+    When:
+        ``record_certified_margin_cash_opening`` raises a free-text stale-prefix guard error,
+        a ``MarginCashOpeningConflictError``, or ``operator_review_required``.
+    Then:
+        Free-text guard races return ``unsupported_posting`` instead of
+        ``cash_receipt_processing_failed``, while conflict and review codes stay explicit.
+    """
+    first = await _open(run)
+    refused = await _record_cycle(
+        run,
+        _Cycle(
+            2, 150, 105, 165, "11.0000", "11.0000", posting=_Posting(110, "11.0000", "deposit", "")
+        ),
+        first,
+    )
+    assert await _process(run, refused.receipt, refused.pending.public_id, 2) == (
+        MarginCashProcessingResult("incomplete", "unsupported_posting")
+    )
+    assert await _fallback(run, refused, "unsupported_posting", refused.receipt.observed_at)
+    await _new_looks(run, 135)
+    reopen_attempt = await _record_cycle(
+        run, _Cycle(3, 185, 111, 200, "11.0000", "11.0000"), refused
+    )
+    with patch.object(
+        SQLAlchemyRepository, "record_certified_margin_cash_opening", side_effect=error
+    ):
+        result = await _process(run, reopen_attempt.receipt, reopen_attempt.pending.public_id, 3)
+    assert result == MarginCashProcessingResult("incomplete", expected)
+    await _assert_head(run, first)

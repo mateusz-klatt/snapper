@@ -17,6 +17,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
+from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
+from snapper.application.portfolio.margin_cash_fallback import record_margin_cash_fallback
 from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
 from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
@@ -49,6 +51,7 @@ from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
@@ -644,15 +647,49 @@ async def test_margin_writer_refuses_changed_verification_under_the_fence(
     await _assert_verdict_rolled_back(verdict)
 
 
-async def _replacement_opening_write(verdict: _PreparedVerdict) -> MarginCashOpeningWrite:
+async def _seed_stored_refusal(
+    verdict: _PreparedVerdict, reason: str = "unsupported_posting"
+) -> None:
+    """Persist a lasting incomplete refusal after the fixture's current opening."""
+    async with verdict.repository.session() as session:
+        state = (
+            await session.scalars(
+                select(VenueAccountState).where(
+                    VenueAccountState.wallet_public_id == verdict.pending.scope.wallet_public_id,
+                    where_current_revision(VenueAccountState.known_to),
+                )
+            )
+        ).one()
+    evaluation = await record_margin_cash_fallback(
+        verdict.repository,
+        MarginCashFallback(
+            verdict.pending.scope.wallet_public_id,
+            state.id,
+            state.session_id,
+            state.sequence_id,
+            verdict.pending.scope.method_config_public_id,
+            verdict.pending.scope.method_config_revision_id,
+            reason,
+        ),
+        verdict.evaluation["bus_time"],
+    )
+    assert evaluation is not None
+
+
+async def _replacement_opening_write(
+    verdict: _PreparedVerdict, *, store_refusal: bool = True
+) -> MarginCashOpeningWrite:
     """Give the synthetic replacement a distinct, newer, stored loan baseline.
 
     Args:
         verdict: Earlier opening and a later retained capture.
+        store_refusal: Persist a lasting incomplete refusal on the active opening first.
 
     Returns:
         A replacement whose proof callback agrees with its prepared loan evidence.
     """
+    if store_refusal:
+        await _seed_stored_refusal(verdict)
     prepared = verdict.evidence
     async with verdict.repository.session() as session, session.begin():
         baseline = await _seed_loan_baseline(
