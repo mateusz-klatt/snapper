@@ -236,7 +236,7 @@ def test_upgrade_matches_the_model(dialect: str) -> None:
         }
         unique = {item["name"] for item in database.get_indexes(table.name) if item["unique"]}
         assert unique == {item.name for item in table.indexes if item.unique}
-        assert _MIGRATION.down_revision == "0093"
+        assert _MIGRATION.down_revision == "0094"
 
 
 @pytest.mark.parametrize("source", ["migration", "model"])
