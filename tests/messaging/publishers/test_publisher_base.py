@@ -79,6 +79,8 @@ from snapper.messaging.publishers.base import _CATCHUP_REPAIR_SOURCE_ROW_LIMIT
 from snapper.messaging.publishers.base import _DARK_FEED_EXIT_CEILING_S
 from snapper.messaging.publishers.base import _FEED_HEALTH_FLUSH_INTERVAL_S
 from snapper.messaging.publishers.base import _NATIVE_FINALIZE_INTERVAL_S
+from snapper.messaging.publishers.base import _PARKED_REPAIR_MAX_AGE_S
+from snapper.messaging.publishers.base import _PARKED_REPAIR_SLOW_RETRY_S
 from snapper.messaging.publishers.base import _SWEEP_YIELD_EVERY
 from snapper.messaging.publishers.base import _TRADE_ID_LRU_MAX_PER_SYMBOL
 from snapper.messaging.publishers.base import CompletionClock
@@ -14947,19 +14949,24 @@ async def test_missing_source_repair_parks_without_polling_and_wakes_on_source_c
     pub._schedule_seeded_incomplete_candle_repair_key(key, expected, historical_only=True)
     pub._candle_repair_event.clear()
 
+    before_park = base_module.monotonic()
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert get_candles.await_count == 1
     assert committed_rows == []
-    assert pub._next_candle_repair_at == float("inf")
-    assert not pub._candle_repair_event.is_set()
     pending = pub._pending_candle_repairs[key]
     assert pending.waiting_for_source is True
+    assert not pub._candle_repair_event.is_set()
+    assert min(pub._next_candle_repair_at, pending.recovery_retry_at) >= (
+        before_park + _PARKED_REPAIR_SLOW_RETRY_S
+    )
     assert key in pub._waiting_candle_repairs_by_symbol["BTC-USD"]
 
     pub._track_repair_plan_update(key, pending)
     pub._repair_round_dirty = False
     pub._track_repair_plan_update(key, pending)
-    assert not pub._has_cached_repair_round()
+    assert not pub._has_cached_repair_round() and (
+        pub._repair_round_next_ready_at >= before_park + _PARKED_REPAIR_SLOW_RETRY_S
+    )
 
     await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
     assert get_candles.await_count == 1
@@ -15164,67 +15171,80 @@ async def test_in_flight_1m_commit_race_during_repair_read_retries_without_parki
 
 @pytest.mark.asyncio
 async def test_catchup_clean_window_helpers_merge_shrink_and_respect_truncation() -> None:
-    """Catchup window coverage helpers handle merges, partial invalidation, and row limits.
+    """Catchup clean-window cache handles TTLs, pending exclusions, and truncated reads.
 
-    Given: Verified catchup bounds across multiple timeframes for a symbol.
-    When: Disjoint or contiguous bounds record, live or historical 1m commits arrive,
-        or a catchup read hits ``_CATCHUP_REPAIR_SOURCE_ROW_LIMIT``.
-    Then: Live post-horizon writes preserve clean windows, historical writes trim affected
-        windows accurately, and truncated reads are excluded from the clean cache.
+    Given: Verified clean higher-timeframe window pairs and catchup storage reads.
+    When: Clean windows expire or collide with pending or voided repairs, 1m commits
+        invalidate overlapping windows, or catchup hits the source row cap.
+    Then: Pending, voided, expired, invalidated, and truncated windows are excluded.
     """
     pub = DummyPublisher(symbols=["BTC-USD"])
     base_time = datetime(2026, 6, 14, 16, 0, tzinfo=UTC)
     assert pub._resolve_committed_candle_symbol("unknown") is None
-    pub._catchup_clean_windows["ALIAS-ID"] = {"5m": (base_time, base_time + timedelta(minutes=15))}
+    pub._catchup_clean_windows["ALIAS-ID"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
     assert pub._resolve_committed_candle_symbol("ALIAS-ID") == "ALIAS-ID"
 
+    pub._record_catchup_clean_windows("BTC-USD", set())
+    pending_key = _CandleRepairKey("BTC-USD", "15m", base_time)
+    pub._set_pending_candle_repair(pending_key, _PendingCandleRepair(expected_minute_count=15))
     pub._record_catchup_clean_windows(
         "BTC-USD",
         {
-            "5m": (base_time + timedelta(minutes=10), base_time + timedelta(minutes=20)),
-            "15m": (base_time, base_time + timedelta(minutes=15)),
+            ("5m", base_time + timedelta(minutes=10)),
+            ("5m", base_time + timedelta(minutes=15)),
+            ("15m", base_time),
+            ("15m", base_time + timedelta(minutes=30)),
         },
     )
-    pub._record_catchup_clean_windows(
-        "BTC-USD",
-        {
-            "5m": (base_time + timedelta(minutes=20), base_time + timedelta(minutes=25)),
-            "15m": (base_time + timedelta(minutes=30), base_time + timedelta(minutes=45)),
-        },
-    )
-    assert pub._catchup_clean_windows["BTC-USD"]["5m"] == (
-        base_time + timedelta(minutes=10),
-        base_time + timedelta(minutes=25),
-    )
-    assert pub._catchup_clean_windows["BTC-USD"]["15m"] == (
-        base_time + timedelta(minutes=30),
-        base_time + timedelta(minutes=45),
-    )
+    assert ("15m", base_time) not in pub._catchup_clean_windows["BTC-USD"]
+    assert ("5m", base_time + timedelta(minutes=10)) in pub._catchup_clean_windows["BTC-USD"]
+    assert ("15m", base_time + timedelta(minutes=30)) in pub._catchup_clean_windows["BTC-USD"]
 
     pub._invalidate_catchup_clean_windows("BTC-USD", {base_time + timedelta(minutes=50)})
     assert "BTC-USD" in pub._catchup_clean_windows
 
     pub._invalidate_catchup_clean_windows("BTC-USD", {base_time + timedelta(minutes=16)})
-    assert pub._catchup_clean_windows["BTC-USD"]["5m"] == (
-        base_time + timedelta(minutes=10),
-        base_time + timedelta(minutes=15),
-    )
-    assert "15m" not in pub._catchup_clean_windows["BTC-USD"]
+    assert ("5m", base_time + timedelta(minutes=15)) not in pub._catchup_clean_windows["BTC-USD"]
+    assert ("5m", base_time + timedelta(minutes=10)) in pub._catchup_clean_windows["BTC-USD"]
 
-    pub._invalidate_catchup_clean_windows("BTC-USD", {base_time + timedelta(minutes=5)})
+    pub._invalidate_catchup_clean_windows(
+        "BTC-USD",
+        {base_time + timedelta(minutes=10), base_time + timedelta(minutes=30)},
+    )
     assert "BTC-USD" not in pub._catchup_clean_windows
 
     pub._candle_aggregator = CandleAggregator(["5m"])
     pub.settings = SimpleNamespace(timeframes=["1m", "5m"])
-    pub._catchup_clean_windows["BTC-USD"] = {"5m": (base_time, base_time + timedelta(minutes=5))}
-    check_start, active, _bounds = pub._uncovered_catchup_windows(
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S,
+        ("5m", base_time + timedelta(minutes=5)): base_module.monotonic() - 1.0,
+    }
+    check_start, check_end, active, skip_windows = pub._uncovered_catchup_windows(
         "BTC-USD",
-        base_time - timedelta(minutes=5),
+        base_time,
         base_time + timedelta(minutes=10),
         ["5m"],
     )
     assert active == ["5m"]
-    assert check_start == base_time - timedelta(minutes=5)
+    assert (check_start, check_end) == (
+        base_time + timedelta(minutes=5),
+        base_time + timedelta(minutes=10),
+    )
+    assert skip_windows == {("5m", base_time)}
+
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
+    _cs, _ce, fully_clean_active, fully_clean_skip = pub._uncovered_catchup_windows(
+        "BTC-USD",
+        base_time,
+        base_time + timedelta(minutes=5),
+        ["5m"],
+    )
+    assert fully_clean_active == []
+    assert fully_clean_skip == {("5m", base_time)}
 
     truncated = [
         _persisted_candle_row(open_at=base_time + timedelta(minutes=idx))
@@ -15244,7 +15264,66 @@ async def test_catchup_clean_window_helpers_merge_shrink_and_respect_truncation(
     assert "ETH-USD" not in pub._catchup_clean_windows
 
     pub._waiting_candle_repairs_by_symbol["BTC-USD"] = set()
-    pub._catchup_clean_windows["BTC-USD"] = {"5m": (base_time, base_time + timedelta(minutes=5))}
+    pub._catchup_clean_windows["BTC-USD"] = {
+        ("5m", base_time): base_module.monotonic() + _PARKED_REPAIR_SLOW_RETRY_S
+    }
     pub._abandon_remaining_candle_repairs()
     assert pub._waiting_candle_repairs_by_symbol == {}
     assert pub._catchup_clean_windows == {}
+
+
+def test_parked_repair_slow_retry_age_limit_and_resume_helper(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Parked repair slow fallback retries preserve backoff budgets until the max age ceiling.
+
+    Given: A parked missing-source repair and a throttled non-waiting repair.
+    When: Slow fallback retries fire over time, an external commit races source verification,
+        or the parked repair exceeds ``_PARKED_REPAIR_MAX_AGE_S``.
+    Then: Non-parked repairs keep their backoff, slow checks avoid burning historical attempts,
+        raced commits trigger immediate unparking, and aged repairs are abandoned.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 16, 0, tzinfo=UTC)
+    now_holder = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_holder[0])
+
+    absent_key = _CandleRepairKey("BTC-USD", "5m", base_time)
+    assert pub._resume_parked_candle_repair(absent_key) is False
+
+    throttled_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=5))
+    throttled = _PendingCandleRepair(expected_minute_count=5, recovery_retry_at=1015.0)
+    pub._set_pending_candle_repair(throttled_key, throttled)
+    assert pub._resume_parked_candle_repair(throttled_key) is False
+    assert throttled.recovery_retry_at == 1015.0
+
+    window = base_time + timedelta(minutes=10)
+    key = _CandleRepairKey("BTC-USD", "5m", window)
+    pending = _PendingCandleRepair(
+        expected_minute_count=5,
+        expected_source_minutes=frozenset(window + timedelta(minutes=i) for i in range(5)),
+        historical_only=True,
+    )
+    pub._set_pending_candle_repair(key, pending)
+
+    assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
+    assert pending.waiting_for_source is True
+    assert pending.missing_source_attempts == 1
+    assert pending.first_missing_source_at == 1000.0
+
+    for step in range(3):
+        now_holder[0] = pending.recovery_retry_at + step
+        assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
+        assert pending.missing_source_attempts == 1
+        assert key in pub._pending_candle_repairs
+
+    now_holder[0] = 1000.0 + _PARKED_REPAIR_MAX_AGE_S + 1.0
+    assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
+    assert key not in pub._pending_candle_repairs
+
+    raced_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=15))
+    raced = _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+    pub._set_pending_candle_repair(raced_key, raced)
+    pub._candle_source_version_by_symbol["BTC-USD"] = 2
+    assert pub._record_missing_source_repair_failure(raced_key, raced, None, 1) is True
+    assert raced.waiting_for_source is False
