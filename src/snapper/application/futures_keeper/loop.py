@@ -242,11 +242,17 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     except Exception as error:
         logger.warning("Futures keeper: the target of {} is wrong: {}", scope.instrument, error)
         is_wrong = True
-    try:
-        request = read_request(instructions.request_for(scope.mode), scope)
-    except Exception as error:
-        logger.warning("Futures keeper: the last request is wrong: {}", error)
-        is_wrong = True
+    manual = instructions.active_manual_request(scope)
+    if manual is not None:
+        request = manual.to_keeper_request()
+    else:
+        try:
+            parsed = read_request(instructions.request_for(scope.mode), scope)
+            if scope.mode == "dry_run" or (parsed is not None and parsed.side is None):
+                request = parsed
+        except Exception as error:
+            logger.warning("Futures keeper: the last request is wrong: {}", error)
+            is_wrong = True
     return _Brief(target, request, is_wrong)
 
 
@@ -378,7 +384,8 @@ class FuturesTargetKeeper:
         """Handle all contracts of a mode, unless it is off and nothing is left to do."""
         await self._load(desk)
         is_done = all(book.is_done for book in desk.books.values())
-        if not desk.is_known or (is_done and not instructions.allows(desk.mode)):
+        has_manual = desk.mode == "live" and bool(instructions.manual_requests)
+        if not desk.is_known or (is_done and not instructions.allows(desk.mode) and not has_manual):
             return []
         return [await self._handle(desk, book, instructions) for book in desk.books.values()]
 
@@ -429,6 +436,11 @@ class FuturesTargetKeeper:
             step = KeeperWait("the keeper has stopped, because Kraken ignored reduce-only")
         if isinstance(step, KeeperRecord):
             await self._carry_out(desk, book, step, instructions)
+        if desk.mode == "live" and instructions.active_manual_request(book.scope) is not None:
+            await _ask(
+                "syncing manual requests",
+                self._tables.sync_manual_requests(book.scope, book.rounds, self._clock()),
+            )
         limit = None if brief.plan is None else -brief.plan.loss_limit_usd
         own = (
             (brief.is_wrong, BAD_SETTINGS),
@@ -519,8 +531,15 @@ class FuturesTargetKeeper:
         off or asked for something in this mode since the pass began.
         """
         if desk.mode == "live":
+            manual = (
+                instructions.active_manual_request(book.scope)
+                if step.order.round_number > 0
+                else None
+            )
+            manual_id = manual.public_id if manual is not None and manual.action == "open" else None
             claimed = await _ask(
-                "claiming a live opening order", self._tables.claim_live_opening(step)
+                "claiming a live opening order",
+                self._tables.claim_live_opening(step, manual_request_id=manual_id),
             )
         else:
             claimed = (

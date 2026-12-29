@@ -195,3 +195,97 @@ def test_unexpected_error_shows_no_details(monkeypatch: pytest.MonkeyPatch) -> N
     assert result.exit_code == 1
     assert "Could not complete the futures keeper command: RuntimeError" in result.stderr
     assert "fake-secret" not in result.output
+
+
+def test_live_cli_forwards_idempotency_key_and_reference_price(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pass explicit idempotency key and USD reference price through to ``KeeperDesk``.
+
+    Given:
+        Live ``test-target`` and ``flat`` CLI invocations with explicit idempotency keys
+        and a positive USD reference price, plus invalid reference-price / flag inputs.
+    When:
+        The Typer CLI parses and dispatches each command.
+    Then:
+        Valid arguments reach ``KeeperDesk`` intact and invalid flags fail before DB access.
+    """
+    seen_open: list[tuple[str | None, object]] = []
+    seen_close: list[str | None] = []
+
+    async def start_test(
+        self: KeeperDesk,
+        request: KeeperRequest,
+        *,
+        idempotency_key: str | None = None,
+        reference_price: object = None,
+    ) -> str:
+        """Capture forwarded live open arguments."""
+        seen_open.append((idempotency_key, reference_price))
+        return "The test holds"
+
+    async def close(
+        self: KeeperDesk, request: KeeperRequest, *, idempotency_key: str | None = None
+    ) -> str:
+        """Capture forwarded live close arguments."""
+        seen_close.append(idempotency_key)
+        return "The position is closed."
+
+    monkeypatch.setattr(KeeperDesk, "start_test", start_test)
+    monkeypatch.setattr(KeeperDesk, "close", close)
+    ok_open = CliRunner().invoke(
+        app,
+        [
+            *_TEST,
+            "--size",
+            "0.005",
+            "--operator",
+            "admin",
+            "--confirm-real-money",
+            "--idempotency-key",
+            "open-key-1",
+            "--reference-price",
+            "2000.5",
+        ],
+    )
+    assert (ok_open.exit_code, ok_open.stdout) == (0, "The test holds\n")
+    assert seen_open == [("open-key-1", seen_open[0][1])]
+    assert str(seen_open[0][1]) == "2000.5"
+
+    ok_close = CliRunner().invoke(
+        app,
+        [
+            "futures-keeper",
+            "flat",
+            "--instrument",
+            "ETH-USD-PERP",
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+            "--idempotency-key",
+            "close-key-1",
+        ],
+    )
+    assert (ok_close.exit_code, ok_close.stdout) == (0, "The position is closed.\n")
+    assert seen_close == ["close-key-1"]
+
+    for bad_args, expected in (
+        (
+            [*_TEST, "--size", "0.005", "--operator", "admin", "--reference-price", "abc"],
+            "valid decimal",
+        ),
+        (
+            [*_TEST, "--size", "0.005", "--operator", "admin", "--reference-price", "0"],
+            "greater than 0",
+        ),
+        (
+            [*_TEST, "--size", "0.005", "--operator", "admin", "--reference-price", "NaN"],
+            "greater than 0",
+        ),
+        (["futures-keeper", "test-target", "--unknown-flag"], "refused: "),
+    ):
+        bad = CliRunner().invoke(app, bad_args)
+        assert bad.exit_code == 1
+        assert expected in bad.stderr
+        assert "Target database" not in bad.stderr

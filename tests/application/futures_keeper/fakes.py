@@ -10,22 +10,34 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 from typing import override
+from uuid import uuid7
 from zoneinfo import ZoneInfo
 
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.application.services.settings import SettingsService
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
+from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
+from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
+from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
+from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
+from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper_venue import NO_REPLY
@@ -131,6 +143,18 @@ class FakeTables(KeeperTables):
         self.failures: set[str] = set()
         self.stop_latched = False
         self.is_turned_off = False
+        self.manual_requests: dict[str, ManualKeeperRequest] = {}
+        self.manual_keys: dict[tuple[str, str], str] = {}
+
+    def _active_manual_rows(self) -> tuple[ManualKeeperRequest, ...]:
+        """Return active live manual requests ordered oldest first."""
+        rows = [
+            row
+            for row in self.manual_requests.values()
+            if (row.action == "open" and row.status in ACTIVE_OPEN_STATUSES)
+            or (row.action == "close" and row.status in ACTIVE_CLOSE_STATUSES)
+        ]
+        return tuple(sorted(rows, key=lambda row: (row.asked_at, row.public_id)))
 
     def answer(self, method: str) -> None:
         """Fail if the test wants this method to fail."""
@@ -140,6 +164,8 @@ class FakeTables(KeeperTables):
     async def read_instructions(self) -> KeeperInstructions:
         """Return what the test has set."""
         self.answer("read_instructions")
+        if self.manual_requests:
+            return replace(self.instructions, manual_requests=self._active_manual_rows())
         return self.instructions
 
     async def read_wish(self, target: KeeperTarget, now: datetime) -> KeeperWish | None:
@@ -166,9 +192,236 @@ class FakeTables(KeeperTables):
         return len(news)
 
     @override
-    async def claim_live_opening(self, record: KeeperRecord) -> bool:
-        """Store the opening record only if the stop lets it through."""
-        return not self.stop_latched and await self.save([record]) == 1
+    async def claim_live_opening(
+        self, record: KeeperRecord, *, manual_request_id: str | None = None
+    ) -> bool:
+        """Store the opening record only if the stop and manual binding allow it."""
+        if self.stop_latched:
+            return False
+        if manual_request_id is not None:
+            row = self.manual_requests.get(manual_request_id)
+            if (
+                row is None
+                or row.action != "open"
+                or row.status not in ("queued", "claimed")
+                or (
+                    row.first_sent_client_order_id is not None
+                    and row.first_sent_client_order_id != record.order.client_order_id
+                )
+                or (row.expires_at is not None and record.happened_at >= row.expires_at)
+            ):
+                return False
+            self.manual_requests[row.public_id] = replace(
+                row,
+                status="claimed",
+                round_number=record.order.round_number,
+                first_sent_client_order_id=record.order.client_order_id,
+            )
+        return await self.save([record]) == 1
+
+    def _sync_bound_manual(
+        self,
+        open_row: ManualKeeperRequest,
+        close_row: ManualKeeperRequest | None,
+        matched: KeeperRound,
+        now: datetime,
+    ) -> None:
+        """Advance one bound in-memory manual open (and optional close child) from round facts."""
+        has_opened = (
+            matched.held > 0
+            or any(state.outcome == ACCEPTED for state in matched.openings)
+            or bool(matched.closings)
+        )
+        if has_opened:
+            new_status = (
+                "closed" if matched.is_over else ("closing" if matched.closings else "open")
+            )
+            self.manual_requests[open_row.public_id] = replace(open_row, status=new_status)
+            if close_row is not None:
+                close_status = (
+                    "closed" if matched.is_over else ("closing" if matched.closings else "claimed")
+                )
+                self.manual_requests[close_row.public_id] = replace(close_row, status=close_status)
+            return
+        if matched.is_over:
+            outcome = matched.openings[0].outcome
+            if outcome in (EXPIRED, None):
+                self.manual_requests[open_row.public_id] = replace(open_row, status="expired")
+            else:
+                self.manual_requests[open_row.public_id] = replace(
+                    open_row, status="refused", refusal_code=f"venue_{outcome}"
+                )
+        elif (
+            matched.openings[0].outcome is None
+            and open_row.status == "claimed"
+            and now - matched.openings[0].sent_at > SEND_WINDOW
+        ):
+            self.manual_requests[open_row.public_id] = replace(open_row, status="venue_unknown")
+
+    @override
+    async def sync_manual_requests(
+        self, scope: KeeperScope, rounds: Sequence[KeeperRound], now: datetime
+    ) -> None:
+        """Advance in-memory manual request rows from the current round facts."""
+        self.answer("sync_manual_requests")
+        active = [
+            row
+            for row in self._active_manual_rows()
+            if row.wallet_public_id == scope.wallet_public_id and row.instrument == scope.instrument
+        ]
+        open_row = next((row for row in active if row.action == "open"), None)
+        if open_row is None:
+            return
+        close_row = next(
+            (
+                row
+                for row in active
+                if row.action == "close" and row.parent_open_public_id == open_row.public_id
+            ),
+            None,
+        )
+        if open_row.first_sent_client_order_id is None:
+            if open_row.expires_at is not None and now >= open_row.expires_at:
+                self.manual_requests[open_row.public_id] = replace(open_row, status="expired")
+            elif any(
+                item.first.round_number == 0
+                and (not item.is_over or item.openings[0].sent_at >= open_row.asked_at)
+                for item in rounds
+            ):
+                self.manual_requests[open_row.public_id] = replace(
+                    open_row, status="refused", refusal_code=STRATEGY_CONFLICT_REASON
+                )
+            return
+        matched = next(
+            (
+                item
+                for item in rounds
+                if item.openings[0].order.client_order_id == open_row.first_sent_client_order_id
+            ),
+            None,
+        )
+        if matched is not None:
+            self._sync_bound_manual(open_row, close_row, matched, now)
+
+    @override
+    async def find_manual_request(
+        self, actor_user_public_id: str, idempotency_key: str
+    ) -> ManualKeeperRequest | None:
+        """Look up one in-memory manual request by ``(actor, idempotency_key)``."""
+        self.answer("find_manual_request")
+        public_id = self.manual_keys.get((actor_user_public_id, idempotency_key))
+        return None if public_id is None else self.manual_requests.get(public_id)
+
+    @override
+    async def get_manual_request(self, public_id: str) -> ManualKeeperRequest | None:
+        """Fetch one in-memory manual request by UUID."""
+        self.answer("get_manual_request")
+        return self.manual_requests.get(public_id)
+
+    @override
+    async def enqueue_manual_open(
+        self,
+        request: KeeperRequest,
+        *,
+        idempotency_key: str,
+        reference_price: Decimal | None,
+        now: datetime,
+    ) -> ManualKeeperRequest:
+        """Store one in-memory live manual open request or return its idempotent replay."""
+        self.answer("save_request")
+        self.answer("enqueue_manual_open")
+        for row in list(self.manual_requests.values()):
+            if (
+                row.action == "open"
+                and row.status == "queued"
+                and row.expires_at is not None
+                and now >= row.expires_at
+            ):
+                self.manual_requests[row.public_id] = replace(row, status="expired")
+        existing_id = self.manual_keys.get((request.asked_by, idempotency_key))
+        if existing_id is not None:
+            existing = self.manual_requests[existing_id]
+            if (
+                existing.action == "open"
+                and existing.instrument == request.instrument
+                and existing.side == request.side
+                and existing.size == request.size
+            ):
+                return existing
+            raise KeeperRequestConflictError(REQUEST_IDEMPOTENCY_CONFLICT)
+        if any(row.action == "open" for row in self._active_manual_rows()):
+            raise KeeperRequestConflictError(REQUEST_ACCOUNT_ACTIVE)
+        row = ManualKeeperRequest(
+            public_id=str(uuid7()),
+            parent_open_public_id=None,
+            wallet_public_id=WALLET,
+            instrument=request.instrument,
+            action="open",
+            status="queued",
+            side=request.side,
+            size=request.size,
+            asked_at=now,
+            asked_by=request.asked_by,
+            expires_at=now + TEST_PATIENCE,
+            round_number=None,
+            first_sent_client_order_id=None,
+        )
+        self.manual_requests[row.public_id] = row
+        self.manual_keys[(request.asked_by, idempotency_key)] = row.public_id
+        return row
+
+    @override
+    async def enqueue_manual_close(
+        self,
+        instrument: str,
+        asked_by: str,
+        *,
+        idempotency_key: str,
+        now: datetime,
+    ) -> ManualKeeperRequest | None:
+        """Store one in-memory live manual close child for an active manual open."""
+        self.answer("save_request")
+        self.answer("enqueue_manual_close")
+        existing_id = self.manual_keys.get((asked_by, idempotency_key))
+        if existing_id is not None:
+            existing = self.manual_requests[existing_id]
+            if existing.action == "close" and existing.instrument == instrument:
+                return existing
+            raise KeeperRequestConflictError(REQUEST_IDEMPOTENCY_CONFLICT)
+        open_row = next(
+            (
+                row
+                for row in self._active_manual_rows()
+                if row.action == "open" and row.instrument == instrument
+            ),
+            None,
+        )
+        if open_row is None:
+            return None
+        if open_row.status == "queued":
+            refused = replace(open_row, status="refused", refusal_code="operator_cancelled")
+            self.manual_requests[open_row.public_id] = refused
+            return refused
+        if open_row.status != "open":
+            return open_row
+        row = ManualKeeperRequest(
+            public_id=str(uuid7()),
+            parent_open_public_id=open_row.public_id,
+            wallet_public_id=open_row.wallet_public_id,
+            instrument=open_row.instrument,
+            action="close",
+            status="queued",
+            side=None,
+            size=None,
+            asked_at=now,
+            asked_by=asked_by,
+            expires_at=None,
+            round_number=open_row.round_number,
+            first_sent_client_order_id=open_row.first_sent_client_order_id,
+        )
+        self.manual_requests[row.public_id] = row
+        self.manual_keys[(asked_by, idempotency_key)] = row.public_id
+        return row
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""
