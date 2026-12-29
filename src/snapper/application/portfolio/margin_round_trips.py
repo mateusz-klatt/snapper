@@ -56,6 +56,7 @@ Sources:
     https://support.kraken.com/articles/202966956-settling-or-closing-a-spot-position-on-margin
 """
 
+import math
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -64,6 +65,7 @@ from decimal import ROUND_HALF_UP
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
+from fractions import Fraction
 from typing import Final
 from typing import Literal
 
@@ -77,8 +79,8 @@ _REPORT_UNIT: Final = Decimal("0.00001")
 """Kraken reports a cost or a fee with five decimals or more, and may have rounded it."""
 _PRICE_LIMIT: Final = Decimal("0.01")
 """How far the price in a conversion may be from the price of the trade."""
-_SUBSET_STATES_LIMIT: Final = 256
-"""Upper bound on subset-sum states checked for ambiguous same-time position closes."""
+_MEET_IN_MIDDLE_LIMIT: Final = 20
+"""Maximum batch size evaluated by meet-in-the-middle before exact bitset subset-sum."""
 
 
 @dataclass(frozen=True)
@@ -137,8 +139,8 @@ class _ClosingCheck:
     """One closing fill with the opening price range and fill count seen up to its time."""
 
     event: _Event
-    min_open_price: Decimal
-    max_open_price: Decimal
+    min_open_price: Fraction
+    max_open_price: Fraction
     fills_so_far: int
 
 
@@ -150,8 +152,8 @@ class _Position:
     open_size: Decimal = Decimal(0)
     openings: list[_Event] = field(default_factory=list)
     closings: list[_ClosingCheck] = field(default_factory=list)
-    min_open_price: Decimal | None = None
-    max_open_price: Decimal | None = None
+    min_open_price: Fraction | None = None
+    max_open_price: Fraction | None = None
 
 
 @dataclass
@@ -198,7 +200,12 @@ def _unit(asset: str, request: RoundTripRequest) -> Decimal:
 def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord]) -> _Event:
     """Find the one ``margin`` row of a fill. All of its rows have to have the same time."""
     charges = [row for row in rows if row.ledger_type == "margin"]
-    others = tuple(row for row in rows if row.ledger_type != "margin")
+    others = tuple(
+        sorted(
+            (row for row in rows if row.ledger_type != "margin"),
+            key=lambda row: (row.asset, row.venue_ledger_id, row.amount_text, row.fee_text),
+        )
+    )
     times = {Decimal(row.ledger_time_text) for row in rows}
     _require(len(charges) <= 1, "ambiguous_trade_legs")
     _require(
@@ -211,7 +218,7 @@ def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord]) -> _Event:
 
 
 def _events(request: RoundTripRequest) -> list[_Event]:
-    """Put every fill beside its rows and verify basic asset support."""
+    """Put every fill beside its rows in canonical trade-ID order."""
     _require(
         all(row.ledger_type != "rollover" for row in request.postings), "margin_rollover_unproven"
     )
@@ -221,26 +228,47 @@ def _events(request: RoundTripRequest) -> list[_Event]:
     trades = {trade.refid: trade for trade in request.trades}
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
-    events = [_event(trade, rows[refid]) for refid, trade in trades.items()]
-    for event in events:
-        _require(
-            event.charge.asset in _CHARGED_IN.get(event.trade.quote, ()),
-            "unsupported_result_asset",
-        )
-    return events
+    return [_event(trade, rows[refid]) for refid, trade in sorted(trades.items())]
+
+
+def _decimal_scale(value: Decimal) -> int:
+    """Return the non-negative decimal digit count needed to scale ``value`` to an integer."""
+    exponent = value.as_tuple().exponent
+    assert isinstance(exponent, int)
+    return max(0, -exponent)
+
+
+def _subset_sums(values: Sequence[int], limit: int) -> set[int]:
+    """Return all subset sums of ``values`` up to ``limit``."""
+    totals: set[int] = {0}
+    for value in values:
+        totals.update([total + value for total in totals if total + value <= limit])
+    return totals
 
 
 def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> bool:
-    """Return True if any non-empty subset of ``sizes`` sums to ``target`` (fail closed)."""
-    reachable: set[Decimal] = {Decimal(0)}
-    for size in sizes:
-        next_sums = {total + size for total in reachable if total + size <= target}
-        if target in next_sums:
-            return True
-        reachable.update(next_sums)
-        if len(reachable) > _SUBSET_STATES_LIMIT:
-            return True
-    return False
+    """Return True iff some non-empty subset of ``sizes`` sums exactly to ``target``."""
+    relevant = [size for size in sizes if size <= target]
+    if not relevant or sum(relevant, Decimal(0)) < target:
+        return False
+    scale = max(_decimal_scale(value) for value in (*relevant, target))
+    scaled = [int(value.scaleb(scale)) for value in relevant]
+    scaled_target = int(target.scaleb(scale))
+    divisor = math.gcd(*scaled)
+    if scaled_target % divisor != 0:
+        return False
+    reduced = [value // divisor for value in scaled]
+    reduced_target = scaled_target // divisor
+    if len(reduced) <= _MEET_IN_MIDDLE_LIMIT:
+        mid = len(reduced) // 2
+        left = _subset_sums(reduced[:mid], reduced_target)
+        right = _subset_sums(reduced[mid:], reduced_target)
+        return any((reduced_target - total) in left for total in right)
+    bits = 1
+    mask = (1 << (reduced_target + 1)) - 1
+    for value in reduced:
+        bits |= (bits << value) & mask
+    return bool((bits >> reduced_target) & 1)
 
 
 def _apply_opening_batch(
@@ -249,7 +277,7 @@ def _apply_opening_batch(
     """Add same-side opening fills to a new or open position regardless of storage order."""
     current = _Position(side=side) if position is None else position
     for event in batch:
-        price = event.trade.cost / event.trade.size
+        price = Fraction(event.trade.cost) / Fraction(event.trade.size)
         current.open_size += event.trade.size
         current.openings.append(event)
         if current.min_open_price is None or price < current.min_open_price:
@@ -290,9 +318,10 @@ def _collect_positions(events: Sequence[_Event]) -> list[_Position]:
         market = (event.trade.base, event.trade.quote)
         by_market.setdefault(market, {}).setdefault(event.time, []).append(event)
     closed: list[_Position] = []
-    for timed_batches in by_market.values():
+    for _, timed_batches in sorted(by_market.items()):
         position: _Position | None = None
-        for _, batch in sorted(timed_batches.items()):
+        for _, raw_batch in sorted(timed_batches.items()):
+            batch = sorted(raw_batch, key=lambda event: event.trade.refid)
             sides = {event.trade.side for event in batch}
             _require(len(sides) == 1, "margin_fill_order_unproven")
             side = sides.pop()
@@ -301,6 +330,14 @@ def _collect_positions(events: Sequence[_Event]) -> list[_Position]:
             else:
                 position = _apply_closing_batch(position, batch, closed)
         _require(position is None, "margin_position_open")
+    closed.sort(
+        key=lambda item: (
+            item.openings[0].time,
+            item.openings[0].trade.base,
+            item.openings[0].trade.quote,
+            item.openings[0].trade.refid,
+        )
+    )
     return closed
 
 
@@ -309,6 +346,14 @@ def _single_result(opening: LeveragedTrade, closing: LeveragedTrade) -> Decimal:
     if closing.side == "sell":
         return closing.cost - opening.cost
     return opening.cost - closing.cost
+
+
+def _require_result_asset(event: _Event) -> None:
+    """Verify the margin row is booked in an asset proven for its quote currency."""
+    _require(
+        event.charge.asset in _CHARGED_IN.get(event.trade.quote, ()),
+        "unsupported_result_asset",
+    )
 
 
 def _check_fee_and_convert(
@@ -323,33 +368,25 @@ def _check_fee_and_convert(
     _convert(event, request, comparison)
 
 
-def _settle_single_position(
-    position: _Position, request: RoundTripRequest, comparison: _Comparison
+def _settle_single_event(
+    event: _Event,
+    reported: Decimal,
+    doubt: Decimal,
+    request: RoundTripRequest,
+    comparison: _Comparison,
 ) -> None:
-    """Apply exact #1290 checks to a one-opening, one-closing position."""
-    opening = position.openings[0]
-    closing = position.closings[0].event
-    for event, reported, doubt in (
-        (opening, Decimal(0), Decimal(0)),
-        (closing, _single_result(opening.trade, closing.trade), 2 * _REPORT_UNIT),
-    ):
-        charge = event.charge
-        expected = comparison.rounded(
-            reported, Decimal(charge.amount_text), _unit(charge.asset, request), doubt
-        )
-        comparison.move(charge.asset, expected)
-        _check_fee_and_convert(event, request, comparison)
-
-
-def _settle_multi_position(
-    position: _Position, request: RoundTripRequest, comparison: _Comparison
-) -> None:
-    """Check total and per-closing result bounds for a multi-fill closed position."""
-    reason = (
-        "margin_partial_close_unproven"
-        if len(position.closings) > 1
-        else "margin_split_opening_unproven"
+    """Apply exact #1290 per-event validation and movement booking."""
+    _require_result_asset(event)
+    charge = event.charge
+    expected = comparison.rounded(
+        reported, Decimal(charge.amount_text), _unit(charge.asset, request), doubt
     )
+    comparison.move(charge.asset, expected)
+    _check_fee_and_convert(event, request, comparison)
+
+
+def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason: str) -> None:
+    """Check sum and exact rational opening-price bounds for a multi-fill position."""
     open_cost = sum((event.trade.cost for event in position.openings), Decimal(0))
     close_cost = sum((item.event.trade.cost for item in position.closings), Decimal(0))
     total_expected = close_cost - open_cost if position.side == "buy" else open_cost - close_cost
@@ -362,15 +399,37 @@ def _settle_multi_position(
     _require(abs(total_posted - total_expected) <= sum_allowance, reason)
     for item in position.closings:
         trade, charge = item.event.trade, item.event.charge
+        trade_cost = Fraction(trade.cost)
+        trade_size = Fraction(trade.size)
         if position.side == "buy":
-            low = trade.cost - item.max_open_price * trade.size
-            high = trade.cost - item.min_open_price * trade.size
+            low = trade_cost - item.max_open_price * trade_size
+            high = trade_cost - item.min_open_price * trade_size
         else:
-            low = item.min_open_price * trade.size - trade.cost
-            high = item.max_open_price * trade.size - trade.cost
-        allowance = _unit(charge.asset, request) / 2 + item.fills_so_far * _REPORT_UNIT
-        posted = Decimal(charge.amount_text)
+            low = item.min_open_price * trade_size - trade_cost
+            high = item.max_open_price * trade_size - trade_cost
+        allowance = (
+            Fraction(_unit(charge.asset, request)) / 2 + Fraction(_REPORT_UNIT) * item.fills_so_far
+        )
+        posted = Fraction(Decimal(charge.amount_text))
         _require(low - allowance <= posted <= high + allowance, reason)
+
+
+def _settle_multi_position(
+    position: _Position, request: RoundTripRequest, comparison: _Comparison
+) -> None:
+    """Check asset support, result bounds, fees, and conversions for a multi-fill position."""
+    all_events = sorted(
+        (*position.openings, *(item.event for item in position.closings)),
+        key=lambda event: (event.time, event.trade.refid),
+    )
+    for event in all_events:
+        _require_result_asset(event)
+    reason = (
+        "margin_partial_close_unproven"
+        if len(position.closings) > 1
+        else "margin_split_opening_unproven"
+    )
+    _check_closing_bounds(position, request, reason)
     for opening in position.openings:
         charge = opening.charge
         expected = comparison.rounded(
@@ -425,11 +484,40 @@ def _convert(event: _Event, request: RoundTripRequest, comparison: _Comparison) 
 def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     """Follow the position of each market. A clear difference wins over an open rounding."""
     comparison = _Comparison()
+    single_steps: list[tuple[Decimal, str, str, str, _Event, Decimal, Decimal]] = []
+    multi_positions: list[_Position] = []
     for position in _collect_positions(_events(request)):
         if len(position.openings) == 1 and len(position.closings) == 1:
-            _settle_single_position(position, request, comparison)
+            opening = position.openings[0]
+            closing = position.closings[0].event
+            single_steps.append(
+                (
+                    opening.time,
+                    opening.trade.base,
+                    opening.trade.quote,
+                    opening.trade.refid,
+                    opening,
+                    Decimal(0),
+                    Decimal(0),
+                )
+            )
+            single_steps.append(
+                (
+                    closing.time,
+                    closing.trade.base,
+                    closing.trade.quote,
+                    closing.trade.refid,
+                    closing,
+                    _single_result(opening.trade, closing.trade),
+                    2 * _REPORT_UNIT,
+                )
+            )
         else:
-            _settle_multi_position(position, request, comparison)
+            multi_positions.append(position)
+    for _, _, _, _, event, reported, doubt in sorted(single_steps, key=lambda item: item[:4]):
+        _settle_single_event(event, reported, doubt, request, comparison)
+    for position in multi_positions:
+        _settle_multi_position(position, request, comparison)
     agrees = "different" not in comparison.findings
     _require(not agrees or "open" not in comparison.findings, "rounding_unproven")
     return RoundTripResult(None, agrees, comparison.movements)

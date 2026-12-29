@@ -748,37 +748,59 @@ def test_same_time_same_side_fills_are_order_independent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("close_sizes", "expected_reason"),
+    ("open_size", "close_sizes", "expected_reason"),
     [
-        ((Decimal(2), Decimal(1)), "margin_fill_order_unproven"),
-        ((Decimal(1), Decimal(2)), "margin_fill_order_unproven"),
-        ((Decimal(1), Decimal(1), Decimal(1)), "margin_fill_order_unproven"),
-        ((Decimal("1.5"), Decimal("1.5")), "margin_partial_close_unproven"),
-        (tuple(Decimal(2 * (2**i)) for i in range(9)), "margin_fill_order_unproven"),
+        (Decimal(2), (Decimal(2), Decimal(1)), "margin_fill_order_unproven"),
+        (Decimal(2), (Decimal(1), Decimal(2)), "margin_fill_order_unproven"),
+        (Decimal(2), (Decimal(1), Decimal(1), Decimal(1)), "margin_fill_order_unproven"),
+        (Decimal(2), (Decimal("1.5"), Decimal("1.5")), "margin_partial_close_unproven"),
+        (Decimal(2), (Decimal(3), Decimal(3)), "margin_partial_close_unproven"),
+        (
+            Decimal(1001),
+            tuple(Decimal(2 * (2**i)) for i in range(9)),
+            "margin_partial_close_unproven",
+        ),
+        (
+            Decimal(510),
+            tuple(Decimal(2**i) for i in range(9)),
+            "margin_fill_order_unproven",
+        ),
+        (
+            Decimal(62),
+            (*([Decimal(3)] * 21), Decimal(2)),
+            "margin_fill_order_unproven",
+        ),
+        (
+            Decimal(64),
+            (*([Decimal(3)] * 21), Decimal(2)),
+            "margin_partial_close_unproven",
+        ),
     ],
     ids=[
         "exact-plus-extra",
         "extra-plus-exact",
         "two-end-plus-third",
         "no-subset-ends-overclose",
-        "state-limit-fail-closed",
+        "every-fill-exceeds-open",
+        "even-sizes-odd-target-impossible",
+        "powers-of-two-exact-subset",
+        "large-batch-bitset-reachable",
+        "large-batch-bitset-unreachable",
     ],
 )
 def test_same_time_closing_overclose_and_position_end_ambiguity(
-    close_sizes: tuple[Decimal, ...], expected_reason: str
+    open_size: Decimal, close_sizes: tuple[Decimal, ...], expected_reason: str
 ) -> None:
-    """Refuse same-time closing fills that exceed open size with the right reason.
+    """Refuse same-time closing fills that exceed open size with the exact right reason.
 
     Given: An open long position and multiple same-time closing sells whose total exceeds
         what is open.
-    When: Some subset equals the open size (ending the position while another fill shares
-        the timestamp) versus no subset ending the position, or subset tracking hits its
-        state limit on an even-sized batch with an odd open size.
-    Then: Subset-ending and state-limit batches fail with ``margin_fill_order_unproven``
-        regardless of storage order, while non-ending over-closes fail with
+    When: Some subset equals the open size versus no subset ending the position (including
+        provably impossible parity batches and >20-fill bitset batches).
+    Then: Subset-ending batches fail with ``margin_fill_order_unproven`` regardless of
+        storage order, while provably non-ending over-closes fail with
         ``margin_partial_close_unproven``.
     """
-    open_size = Decimal(1001) if len(close_sizes) > 4 else Decimal(2)
     trades: list[LeveragedTrade] = [
         LeveragedTrade("open", "XETH", "ZEUR", "buy", open_size, open_size * 100, Decimal("0.01"))
     ]
@@ -1007,3 +1029,95 @@ def test_three_hundred_random_positions_agree_and_reject_one_unit_beyond_limits(
             )
         else:
             _assert_per_closing_bound_rejected(steps, fifo_results, closing_ids, unit)
+
+
+def test_repeating_opening_price_boundary_exact_rational_agreement() -> None:
+    """Avoid rounding drift on repeating opening prices at the exact per-closing bound.
+
+    Given: Two openings of 3 units for 1 EUR each (exact price 1/3) and two closings of 3
+        units for 1.00008 EUR and 0.99992 EUR posting 0.0000 EUR (sitting at the exact
+        0.00005 + 3 * 0.00001 = 0.00008 allowance boundary).
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Exact rational comparison accepts the position with zero P&L net of fees.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(3), Decimal(1), Decimal("0.01"), "ZEUR"),
+        ("2", "buy", Decimal(3), Decimal(1), Decimal("0.01"), "ZEUR"),
+        ("3", "sell", Decimal(3), Decimal("1.00008"), Decimal("0.01"), "ZEUR"),
+        ("4", "sell", Decimal(3), Decimal("0.99992"), Decimal("0.01"), "ZEUR"),
+    ]
+    req = _build_multi_request(steps, {"f-2": Decimal("0.0000"), "f-3": Decimal("0.0000")})
+    assert evaluate_round_trips(req) == RoundTripResult(None, True, {"ZEUR": Decimal("-0.0400")})
+
+
+def test_same_time_refusal_reason_is_independent_of_storage_order() -> None:
+    """Return the same refusal reason regardless of trade/posting storage order at one time.
+
+    Given: Two same-time opening buys at t=1 in EURC where one lacks a conversion
+        (``margin_conversion_unproven``) and the other has an excessive EUR debit
+        (``margin_conversion_rate_unproven``), closed at t=2.
+    When: Evaluated in forward and reversed trade/posting storage orders.
+    Then: Both storage orders return the exact same refusal reason.
+    """
+    trades = (
+        LeveragedTrade("a", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("b", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("c", "XETH", "ZEUR", "sell", Decimal(2), Decimal(200), Decimal("0.02")),
+    )
+    postings = (
+        _posting("a", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("b", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("b", "1", "collateralconversion", "EURC", ("0.010000", "0.000000")),
+        _posting("b", "1", "collateralconversion", "ZEUR", ("-0.0200", "0.0000")),
+        _posting("c", "2", "margin", "ZEUR", ("0.0000", "0.0200")),
+    )
+    forward = RoundTripRequest(trades=trades, postings=postings, decimals=_DECIMALS)
+    backward = RoundTripRequest(
+        trades=tuple(reversed(trades)),
+        postings=tuple(reversed(postings)),
+        decimals=_DECIMALS,
+    )
+    expected = RoundTripResult("margin_conversion_unproven", False, {})
+    assert evaluate_round_trips(forward) == expected
+    assert evaluate_round_trips(backward) == expected
+
+
+def test_single_fill_failure_precedence_matches_1290_ledger_time_order() -> None:
+    """Preserve #1290 ledger-time precedence for flat single-open/single-close trips.
+
+    Given: An opening at t=1 with an EURC fee lacking a conversion and a closing at t=2
+        booked in an unsupported asset (ZUSD).
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: The earlier opening failure (``margin_conversion_unproven``) wins over the later
+        closing asset failure (``unsupported_result_asset``), matching #1290.
+    """
+    rows = (_EURC_ENTRY, replace(_EXIT, asset="ZUSD"))
+    assert evaluate_round_trips(replace(_TRIP, postings=rows)) == RoundTripResult(
+        "margin_conversion_unproven", False, {}
+    )
+
+
+def test_multi_fill_eurc_closing_result_and_mixed_eur_eurc_sum() -> None:
+    """Accept EURC closing results (including loss conversion) alongside EUR closings.
+
+    Given: A long opened in two legs (1 ETH @ 100 EUR, 1 ETH @ 120 EUR) and closed in two
+        legs: a gain in ZEUR (1 ETH @ 115 EUR, result +15.0000 ZEUR) and a loss in EURC
+        (1 ETH @ 110 EUR, result -10.000000 EURC, fee 0.020000 EURC, paid by EUR
+        collateral conversion of 10.0200 ZEUR).
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Euros and EURC count 1:1 in the total result check (+5 = 225 - 220), EURC nets
+        to zero, and ZEUR reflects all fees and the converted EURC loss.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("2", "buy", Decimal(1), Decimal(120), Decimal("0.01"), "ZEUR"),
+        ("3", "sell", Decimal(1), Decimal(115), Decimal("0.01"), "ZEUR"),
+        ("4", "sell", Decimal(1), Decimal(110), Decimal("0.02"), "EURC"),
+    ]
+    results = {"f-2": Decimal("15.0000"), "f-3": Decimal("-10.000000")}
+    req = _build_multi_request(steps, results)
+    assert evaluate_round_trips(req) == RoundTripResult(
+        None,
+        True,
+        {"ZEUR": Decimal("15.0000") - Decimal("0.0300") - Decimal("10.0200"), "EURC": Decimal(0)},
+    )
