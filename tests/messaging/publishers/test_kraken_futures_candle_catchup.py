@@ -33,6 +33,7 @@ from snapper.infrastructure.exchanges.kraken_futures_closed_candles import Futur
 from snapper.infrastructure.network.egress_context import _CURRENT_PUBLISHER
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
 from snapper.messaging.publishers.base import _CandleRepairKey
+from snapper.messaging.publishers.base import _PendingCandleRepair
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupCallbacks
 from snapper.messaging.publishers.kraken_candle_catchup import CatchupPolicy
@@ -1534,5 +1535,67 @@ async def test_parked_repair_wakes_when_unchanged_catchup_reads_complete_grid_an
         )
         await publisher._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
         assert key in publisher._pending_candle_repairs
+    finally:
+        await repo.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_restart_rediscovery_within_horizon_and_exact_three_attempt_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Restart rediscovery recovers bounded windows with a fresh three-attempt budget.
+
+    Given: A publisher with a parked 5m repair (minute 7 missing) and an older parked hole
+        outside the next bounded startup horizon, plus a non-seeded 3-attempt exact repair.
+    When: Slow 10-12m fallback checks fire before external minute 7 commits, and when a
+        fresh publisher starts against the same SQLite database and runs bounded catchup.
+    Then: The 3-attempt exact repair survives multiple 10-12m slow checks until source
+        commits, restart rediscovery schedules the in-horizon window with 3 fresh attempts,
+        and older holes outside the bounded lookback are left for manual backfill.
+    """
+    now_clock = [1000.0]
+    monkeypatch.setattr("snapper.messaging.publishers.base.monotonic", lambda: now_clock[0])
+    repo, instrument = await _init_repo(tmp_path)
+    try:
+        rows_1m = [_minute_row(instrument, _at(i)) for i in range(-120, 20) if i not in (-113, 7)]
+        await repo.upsert_candles(rows_1m)
+
+        client = MagicMock(spec=KrakenFuturesExchangeClient)
+        pub1 = _configured_publisher(repo, client, timeframes=["1m", "5m"])
+        pub1._candle_aggregator = CandleAggregator(["5m"], live_epoch=_at(-200), forward_fill=True)
+        pub1._instrument_id_to_symbol[instrument] = _SYMBOL
+
+        recent_key = _CandleRepairKey(_SYMBOL, "5m", _at(5))
+        older_key = _CandleRepairKey(_SYMBOL, "5m", _at(-115))
+        pub1._set_pending_candle_repair(
+            recent_key, _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+        )
+        pub1._set_pending_candle_repair(
+            older_key, _PendingCandleRepair(expected_minute_count=5, historical_only=True)
+        )
+        await _attempt_single_repair(pub1, recent_key)
+        await _attempt_single_repair(pub1, older_key)
+        assert pub1._pending_candle_repairs[recent_key].waiting_for_source is True
+
+        for _ in range(4):
+            now_clock[0] = pub1._pending_candle_repairs[recent_key].recovery_retry_at + 1.0
+            await _attempt_single_repair(pub1, recent_key)
+            assert recent_key in pub1._pending_candle_repairs
+            assert pub1._pending_candle_repairs[recent_key].attempts == 1
+
+        await repo.upsert_candles(
+            [_minute_row(instrument, _at(-113)), _minute_row(instrument, _at(7))]
+        )
+
+        pub2 = _configured_publisher(repo, client, timeframes=["1m", "5m"])
+        pub2._candle_aggregator = CandleAggregator(["5m"], forward_fill=False)
+        pub2._instrument_id_to_symbol[instrument] = _SYMBOL
+        await pub2._reconcile_catchup_repairs(_SYMBOL, _at(0), _at(20), frozenset())
+
+        assert recent_key in pub2._pending_candle_repairs
+        assert pub2._pending_candle_repairs[recent_key].attempts == 0
+        assert older_key not in pub2._pending_candle_repairs
+        await _attempt_single_repair(pub2, recent_key)
+        assert recent_key not in pub2._pending_candle_repairs
     finally:
         await repo.engine.dispose()

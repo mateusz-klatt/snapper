@@ -15311,9 +15311,10 @@ def test_parked_repair_slow_retry_age_limit_and_resume_helper(
     assert pending.missing_source_attempts == 1
     assert pending.first_missing_source_at == 1000.0
 
-    for step in range(3):
+    for step in range(4):
         now_holder[0] = pending.recovery_retry_at + step
         assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
+        assert pending.attempts == 1
         assert pending.missing_source_attempts == 1
         assert key in pub._pending_candle_repairs
 
@@ -15321,9 +15322,62 @@ def test_parked_repair_slow_retry_age_limit_and_resume_helper(
     assert pub._record_missing_source_repair_failure(key, pending, None, 0) is False
     assert key not in pub._pending_candle_repairs
 
+    exact_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=20))
+    exact_pending = _PendingCandleRepair(expected_minute_count=5)
+    pub._set_pending_candle_repair(exact_key, exact_pending)
+    now_holder[0] = 2000.0
+    assert pub._record_missing_source_repair_failure(exact_key, exact_pending, None, 0) is False
+    for step in range(4):
+        now_holder[0] = exact_pending.recovery_retry_at + step
+        assert pub._record_missing_source_repair_failure(exact_key, exact_pending, None, 0) is False
+        assert exact_pending.attempts == 1
+        assert exact_key in pub._pending_candle_repairs
+
     raced_key = _CandleRepairKey("BTC-USD", "5m", base_time + timedelta(minutes=15))
     raced = _PendingCandleRepair(expected_minute_count=5, historical_only=True)
     pub._set_pending_candle_repair(raced_key, raced)
     pub._candle_source_version_by_symbol["BTC-USD"] = 2
     assert pub._record_missing_source_repair_failure(raced_key, raced, None, 1) is True
     assert raced.waiting_for_source is False
+
+
+def test_clean_window_cache_evicts_expired_entries_over_two_days(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rolling catchup over two days evicts expired entries instead of growing unboundedly.
+
+    Given: A publisher running rolling hourly catchup scans over 48 simulated hours.
+    When: Each hourly scan checks uncovered windows and stores newly verified windows,
+        followed by an empty-verified pruning pass and final cleanup.
+    Then: Expired entries are evicted on every pass so the cache retains only live windows
+        and maintains per-symbol tracked timeframes without rescanning the full map.
+    """
+    pub = DummyPublisher(symbols=["BTC-USD"])
+    base_time = datetime(2026, 6, 14, 0, 0, tzinfo=UTC)
+    now_holder = [1000.0]
+    monkeypatch.setattr(base_module, "monotonic", lambda: now_holder[0])
+
+    for hour in range(48):
+        now_holder[0] = 1000.0 + hour * 3600.0
+        win_start = base_time + timedelta(hours=hour)
+        _cs, _ce, active, _skip = pub._uncovered_catchup_windows(
+            "BTC-USD",
+            win_start,
+            win_start + timedelta(minutes=5),
+            ["5m"],
+        )
+        assert active == ["5m"]
+        pub._record_catchup_clean_windows("BTC-USD", {("5m", win_start)})
+
+    assert len(pub._catchup_clean_windows["BTC-USD"]) == 1
+    assert pub._catchup_clean_timeframes["BTC-USD"] == {"5m"}
+
+    now_holder[0] += _PARKED_REPAIR_MAX_AGE_S
+    pub._record_catchup_clean_windows("BTC-USD", set())
+    assert "BTC-USD" not in pub._catchup_clean_windows
+    assert "BTC-USD" not in pub._catchup_clean_timeframes
+
+    pub._catchup_clean_windows["MANUAL-USD"] = {("5m", base_time): now_holder[0] + 60.0}
+    pub._invalidate_catchup_clean_windows("MANUAL-USD", {base_time + timedelta(minutes=2)})
+    assert "MANUAL-USD" not in pub._catchup_clean_windows
+    assert "MANUAL-USD" not in pub._catchup_clean_timeframes

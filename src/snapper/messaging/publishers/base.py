@@ -1068,6 +1068,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_source_version_by_symbol: dict[str, int] = {}
         self._waiting_candle_repairs_by_symbol: dict[str, set[_CandleRepairKey]] = {}
         self._catchup_clean_windows: dict[str, dict[tuple[str, datetime], float]] = {}
+        self._catchup_clean_timeframes: dict[str, set[str]] = {}
         self._next_candle_repair_at: float = math.inf
         self._candle_repair_backlog = False
         self._candle_repair_round = 0
@@ -3971,7 +3972,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         """Drop cached clean catchup windows intersecting any committed 1m minute.
 
         Live commits for open higher-timeframe windows match no closed cached
-        entry, leaving all previously verified clean history intact.
+        entry, leaving all previously verified clean history intact. Uses the
+        per-symbol tracked timeframe set to avoid scanning cached windows on
+        every committed minute.
 
         Args:
             symbol: Canonical symbol whose 1m data committed.
@@ -3980,13 +3983,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         clean = self._catchup_clean_windows.get(symbol)
         if not clean:
             return
-        cached_timeframes = {timeframe for timeframe, _begin in clean}
+        cached_timeframes = self._catchup_clean_timeframes.get(symbol)
+        if cached_timeframes is None:
+            cached_timeframes = {timeframe for timeframe, _begin in clean}
+            self._catchup_clean_timeframes[symbol] = cached_timeframes
         for minute in minutes:
             for timeframe in cached_timeframes:
                 window_begin = CandleAggregator._floor(minute, window_seconds(timeframe))
                 clean.pop((timeframe, window_begin), None)
         if not clean:
             del self._catchup_clean_windows[symbol]
+            self._catchup_clean_timeframes.pop(symbol, None)
 
     def _resolve_candle_repair_output(self, sequence: int, *, committed: bool) -> None:
         """Resolve one output acknowledgement without clearing a newer input generation."""
@@ -5214,10 +5221,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             True if a newer 1m commit raced with the read and requires an immediate retry,
             False once parked or abandoned.
         """
-        pending.attempts += 1
         now_mono = monotonic()
         slow_retry_fired = pending.waiting_for_source and now_mono >= pending.recovery_retry_at
         if not slow_retry_fired:
+            pending.attempts += 1
             pending.missing_source_attempts += 1
         total_max_attempts = (
             _SEEDED_INCOMPLETE_REPAIR_MAX_ATTEMPTS
@@ -5321,6 +5328,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_repair_output_keys.clear()
         self._waiting_candle_repairs_by_symbol.clear()
         self._catchup_clean_windows.clear()
+        self._catchup_clean_timeframes.clear()
         self._candle_write_sequence_by_row_id.clear()
         self._invalidate_candle_repair_plan()
 
@@ -5892,12 +5900,28 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         ):
             self._record_catchup_clean_windows(symbol, existing)
 
+    def _prune_expired_clean_windows(
+        self, symbol: str, now_mono: float
+    ) -> dict[tuple[str, datetime], float] | None:
+        """Evict expired clean-window entries for ``symbol`` and return remaining ones."""
+        cached = self._catchup_clean_windows.get(symbol)
+        if cached is None:
+            return None
+        expired = [win_key for win_key, expires_at in cached.items() if expires_at <= now_mono]
+        for win_key in expired:
+            del cached[win_key]
+        if not cached:
+            del self._catchup_clean_windows[symbol]
+            self._catchup_clean_timeframes.pop(symbol, None)
+            return None
+        return cached
+
     def _uncovered_catchup_windows(
         self, symbol: str, start: datetime, end: datetime, timeframes: list[str]
     ) -> tuple[datetime, datetime, list[str], set[tuple[str, datetime]]]:
         """Narrow an unchanged catchup pass to unverified or expired closed windows."""
-        cached = self._catchup_clean_windows.get(symbol)
         now_mono = monotonic()
+        cached = self._prune_expired_clean_windows(symbol, now_mono)
         min_start = end
         max_end = start
         active: list[str] = []
@@ -5914,7 +5938,6 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 expires_at = None if cached is None else cached.get(win_key)
                 is_clean = (
                     expires_at is not None
-                    and expires_at > now_mono
                     and repair_key not in self._pending_candle_repairs
                     and repair_key not in self._voided_candle_windows
                 )
@@ -5932,11 +5955,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _record_catchup_clean_windows(
         self, symbol: str, verified_windows: set[tuple[str, datetime]]
     ) -> None:
-        """Persist verified clean higher-timeframe windows with slow-check expiry."""
+        """Prune expired clean-window entries for ``symbol`` and record newly verified ones."""
+        now_mono = monotonic()
+        symbol_clean = self._prune_expired_clean_windows(symbol, now_mono)
         if not verified_windows:
             return
-        symbol_clean = self._catchup_clean_windows.setdefault(symbol, {})
-        expires_at = monotonic() + _CATCHUP_CLEAN_WINDOW_TTL_S + self._symbol_clean_spread_s(symbol)
+        if symbol_clean is None:
+            symbol_clean = self._catchup_clean_windows.setdefault(symbol, {})
+        tracked_timeframes = self._catchup_clean_timeframes.setdefault(symbol, set())
+        expires_at = now_mono + _CATCHUP_CLEAN_WINDOW_TTL_S + self._symbol_clean_spread_s(symbol)
         for timeframe, window_begin in verified_windows:
             repair_key = _CandleRepairKey(symbol, timeframe, window_begin)
             if (
@@ -5945,6 +5972,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             ):
                 continue
             symbol_clean[(timeframe, window_begin)] = expires_at
+            tracked_timeframes.add(timeframe)
 
     async def _existing_higher_tf_windows(
         self,
