@@ -6794,6 +6794,7 @@ async def test_read_account_history_tip_returns_descending_page_and_tip() -> Non
             "result": [
                 {
                     "historyItemId": 99,
+                    "ts": "2026-11-01T09:59:00Z",
                     "operationType": "MARKET_FX",
                     "operationAmount": "-30 PLN",
                     "balanceAfter": "70 PLN",
@@ -6804,6 +6805,7 @@ async def test_read_account_history_tip_returns_descending_page_and_tip() -> Non
                 },
                 {
                     "historyItemId": 100,
+                    "ts": "2026-11-01T10:00:00Z",
                     "operationType": "MARKET_FX",
                     "operationAmount": "6",
                     "balanceAfter": "106",
@@ -7259,6 +7261,7 @@ async def test_read_account_history_tip_full_page_is_not_genesis() -> None:
     rows = [
         {
             "historyItemId": item_id,
+            "ts": "2026-11-01T10:00:00Z",
             "operationType": "PAYIN",
             "operationAmount": "10",
             "balanceAfter": "10",
@@ -8786,7 +8789,7 @@ async def test_walutomat_read_account_history_back_to_pages_and_preserves_order(
     assert [row.item.item_id for row in window.pre_since_rows(since)] == [420, 400]
     assert window.date_from_complete is True
     assert window.reached_before_since is True
-    assert window.reached_genesis is True
+    assert window.reached_genesis is False
     assert window.pages_read == 5
 
     row_500_tampered = {**row_500, "submitId": "sub-refused"}
@@ -8859,9 +8862,20 @@ async def test_walutomat_read_account_history_back_to_handles_genesis_and_exhaus
         ]
     )
     short_with_old = await client.read_account_history_back_to(since, item_limit=3)
-    assert short_with_old.reached_genesis is True
+    assert short_with_old.reached_genesis is False
     assert short_with_old.reached_before_since is True
     assert short_with_old.date_from_complete is True
+
+    set_payloads(
+        [
+            {"success": True, "result": [row_100]},
+            {"success": True, "result": [row_100]},
+        ]
+    )
+    true_short_genesis = await client.read_account_history_back_to(since, item_limit=3)
+    assert true_short_genesis.reached_genesis is True
+    assert true_short_genesis.reached_before_since is False
+    assert true_short_genesis.date_from_complete is True
 
     set_payloads(
         [
@@ -8947,7 +8961,7 @@ async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and
         ),
         ({**row_100, "ts": None}, "missing ts"),
         ({**row_100, "ts": "2026-09-01T10:00:00"}, "timezone-aware"),
-        ({**row_100, "operationAmount": "NaN"}, "non-finite or out-of-bounds"),
+        ({**row_100, "operationAmount": "NaN"}, "invalid Walutomat amount"),
         ({**row_100, "operationAmount": "1" + ("0" * 39)}, "non-finite or out-of-bounds"),
         ({**row_100, "ts": "2026-07-18T00:00:00Z"}, "before dateFrom"),
     ]:
@@ -8984,6 +8998,7 @@ async def test_read_account_history_tip_strictly_validates_limit_and_duplicate_d
 
     valid_row = {
         "historyItemId": 490,
+        "ts": "2026-11-09T09:15:00Z",
         "operationType": "MARKET_FX",
         "operationAmount": "10.00 EUR",
         "balanceAfter": "139.90 EUR",
@@ -9010,7 +9025,10 @@ async def test_read_account_history_tip_strictly_validates_limit_and_duplicate_d
             "duplicate operationDetails key",
         ),
         (["not-a-dict"], 1, "not a dict"),
-        ([{**valid_row, "operationAmount": "NaN"}], 1, "non-finite or out-of-bounds"),
+        ([{**valid_row, "operationAmount": "NaN"}], 1, "invalid Walutomat amount"),
+        ([{**valid_row, "operationAmount": "1" + ("0" * 39)}], 1, "non-finite or out-of-bounds"),
+        ([{**valid_row, "ts": None}], 1, "missing ts"),
+        ([{**valid_row, "ts": "2026-11-09T09:15:00"}], 1, "timezone-aware"),
     ]
     for rows, limit, pattern in cases:
         resp = StubResponse({"success": True, "result": rows})
@@ -9118,3 +9136,180 @@ async def test_read_account_history_back_to_reads_each_in_window_currency_pre_si
     assert capped.reached_before_since is False
     assert capped.reached_genesis is False
     assert capped.date_from_complete is False
+
+
+def test_history_row_with_conflicting_top_level_and_detail_order_or_submit_id_raises() -> None:
+    """Conflicting top-level and operationDetails orderId or submitId raises ValueError.
+
+    Given: Walutomat ``account/history`` rows carrying ``orderId`` or ``submitId``
+        in both the row top-level object and ``operationDetails``, once with
+        identical values, once in only one location, once with non-string top-level
+        values, and once with conflicting values,
+    When: ``_parse_walutomat_history_item`` parses each row,
+    Then: Matching or single-location identities resolve cleanly, while non-string
+        or conflicting values raise ``ValueError``.
+    """
+    base_row: dict[str, Any] = {
+        "historyItemId": 500,
+        "ts": "2026-11-09T09:15:00+01:00",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "110.00 EUR",
+        "currency": "EUR",
+        "transactionId": "tx-500",
+        "orderedBy": "API/key",
+    }
+    matched = _parse_walutomat_history_item(
+        {
+            **base_row,
+            "orderId": "ord-1",
+            "submitId": "sub-1",
+            "operationDetails": [
+                {"key": "orderId", "value": "ord-1"},
+                {"key": "submitId", "value": "sub-1"},
+            ],
+        }
+    )
+    assert matched.order_id == "ord-1"
+    assert matched.submit_id == "sub-1"
+    assert matched.occurred_at == datetime(2026, 11, 9, 8, 15, tzinfo=UTC)
+
+    top_only = _parse_walutomat_history_item(
+        {**base_row, "orderId": "ord-top", "submitId": "sub-top"}
+    )
+    assert top_only.order_id == "ord-top"
+    assert top_only.submit_id == "sub-top"
+
+    detail_only = _parse_walutomat_history_item(
+        {
+            **base_row,
+            "operationDetails": [
+                {"key": "orderId", "value": "ord-detail"},
+                {"key": "submitId", "value": "sub-detail"},
+            ],
+        }
+    )
+    assert detail_only.order_id == "ord-detail"
+    assert detail_only.submit_id == "sub-detail"
+
+    with pytest.raises(ValueError, match="conflicting orderId"):
+        _parse_walutomat_history_item(
+            {
+                **base_row,
+                "orderId": "ord-top",
+                "operationDetails": [{"key": "orderId", "value": "ord-detail"}],
+            }
+        )
+
+    with pytest.raises(ValueError, match="conflicting submitId"):
+        _parse_walutomat_history_item(
+            {
+                **base_row,
+                "submitId": "sub-top",
+                "operationDetails": [{"key": "submitId", "value": "sub-detail"}],
+            }
+        )
+
+    with pytest.raises(ValueError, match="non-string orderId"):
+        _parse_walutomat_history_item({**base_row, "orderId": 123})
+
+    with pytest.raises(ValueError, match="non-string transactionId"):
+        walutomat_mod._parse_strict_walutomat_history_item({**base_row, "transactionId": 123})
+
+
+@pytest.mark.asyncio
+async def test_underscored_numbers_and_success_envelopes_with_errors_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Underscored or exponential numbers and success envelopes containing errors fail closed.
+
+    Given: Walutomat amount and balance payloads containing ``1_0 EUR``, ``1_0``,
+        ``1e2``, or booleans, and HTTP 200 envelopes containing
+        ``{"success": True, "errors": [{"key": "ERR"}], "result": ...}``,
+    When: ``_parse_walutomat_decimal``, ``read_native_balances``, and the authenticated
+        order/balance/history readers inspect them,
+    Then: Every malformed number raises ``ValueError`` and every ``errors``-bearing
+        envelope is rejected, whereas ``"errors": []`` is accepted.
+    """
+    for bad_amount in ("1_0", "1_0 EUR", "-1_0.50 PLN", "1e2", "1E-2 EUR", ".5", "5."):
+        with pytest.raises(ValueError, match="invalid Walutomat amount"):
+            _parse_walutomat_decimal(bad_amount)
+
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda *_args: {"X-API-Key": "k"})
+
+    for bad_balance in ("1_0", "1_0 EUR", "1e2", True, None):
+        resp = StubResponse(
+            {
+                "success": True,
+                "result": [
+                    {
+                        "currency": "EUR",
+                        "balanceTotal": bad_balance,
+                        "balanceAvailable": "1.00",
+                        "balanceReserved": "0.00",
+                    }
+                ],
+            }
+        )
+        client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[resp]))
+        with pytest.raises(ValueError, match="is not finite"):
+            await client.read_native_balances()
+
+    empty_errors_resp = StubResponse({"success": True, "errors": [], "result": []})
+    client._http_client = cast(
+        httpx.AsyncClient, StubAsyncClient(get_responses=[empty_errors_resp])
+    )
+    assert await client.read_native_balances() == []
+
+    err_list_env = {"success": True, "errors": [{"key": "PARTIAL_FAULT"}], "result": []}
+    for reader in (
+        lambda: client.read_active_orders_for_scan(),
+        lambda: client.get_balance(),
+        lambda: client.read_native_balances(),
+        lambda: client.read_account_history_tip(1),
+        lambda: client.read_account_history_range(0, 10),
+        lambda: client.read_account_history_back_to(datetime(2026, 7, 19, 0, 0, tzinfo=UTC)),
+        lambda: client.read_order_fill_legs("ord-1"),
+    ):
+        client._http_client = cast(
+            httpx.AsyncClient,
+            StubAsyncClient(get_responses=[StubResponse(err_list_env)]),
+        )
+        with pytest.raises(RuntimeError):
+            await reader()
+
+    client._http_client = cast(
+        httpx.AsyncClient,
+        StubAsyncClient(
+            get_responses=[
+                StubResponse(
+                    {
+                        "success": True,
+                        "errors": [{"key": "PARTIAL_FAULT"}],
+                        "result": [{"orderId": "ord-1"}],
+                    }
+                )
+            ]
+        ),
+    )
+    with pytest.raises(ValueError, match="not found"):
+        await client.get_order("ord-1")
+
+    client._http_client = cast(
+        httpx.AsyncClient,
+        StubAsyncClient(
+            post_responses=[
+                StubResponse(
+                    {
+                        "success": True,
+                        "errors": [{"key": "PARTIAL_FAULT"}],
+                        "result": {"orderId": "ord-1"},
+                    }
+                )
+            ]
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Order cancellation failed"):
+        await client.cancel_order("ord-1")

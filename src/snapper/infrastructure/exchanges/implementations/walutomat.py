@@ -34,19 +34,22 @@ import asyncio
 import base64
 import contextlib
 import math
+import re
 import time
 from collections import deque
 from collections.abc import AsyncGenerator
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
-from decimal import InvalidOperation
 from itertools import pairwise
 from typing import Any
 from typing import Final
+from typing import TypeGuard
 from typing import cast
 from urllib.parse import urlencode
 
@@ -59,9 +62,12 @@ from loguru import logger
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
-from snapper.application.portfolio.walutomat_venue_scan import history_pre_since_links_complete
+from snapper.application.portfolio.walutomat_venue_scan import (
+    history_all_currencies_have_pre_since_edge,
+)
 from snapper.application.portfolio.walutomat_venue_scan import history_walks_agree
 from snapper.application.portfolio.walutomat_venue_scan import is_supported_walutomat_decimal
+from snapper.application.portfolio.walutomat_venue_scan import trim_history_to_pre_since_edge
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import is_positive_finite
@@ -99,6 +105,7 @@ from snapper.infrastructure.network.egress_exceptions import AllRoutesQuarantine
 from snapper.infrastructure.network.egress_pool import get_egress_pool
 from snapper.infrastructure.network.egress_pool import public_egress_pool
 from snapper.infrastructure.network.pooled_httpx_transport import PooledAsyncTransport
+from snapper.infrastructure.rest.tracker import get_rest_call_tracker
 from snapper.infrastructure.symbols.functions import native_to_walutomat_rest
 from snapper.infrastructure.symbols.functions import native_to_walutomat_ws
 from snapper.infrastructure.symbols.functions import walutomat_rest_to_native
@@ -128,6 +135,30 @@ no terminal state is ever fabricated."""
 _EXEC_ID_BASIS_UNITS = 1e8
 _ACTIVE_ORDER_PAGE_SIZE = 100
 _ACTIVE_ORDER_MAX_PAGES = 25
+_WALUTOMAT_SCAN_MIN_FREE_SLOTS: Final = 5
+_PLAIN_WALUTOMAT_DECIMAL_RE: Final = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_WALUTOMAT_SCAN_READ: ContextVar[bool] = ContextVar("walutomat_scan_read", default=False)
+
+
+@contextlib.contextmanager
+def walutomat_scan_reads() -> Iterator[None]:
+    """Reserve ``_WALUTOMAT_SCAN_MIN_FREE_SLOTS`` REST slots during opening history scans."""
+    token = _WALUTOMAT_SCAN_READ.set(True)
+    try:
+        yield
+    finally:
+        _WALUTOMAT_SCAN_READ.reset(token)
+
+
+def _walutomat_envelope_succeeded(result: object) -> TypeGuard[dict[str, Any]]:
+    """Return whether a Walutomat JSON envelope reports ``success: true`` without ``errors``."""
+    return (
+        isinstance(result, dict)
+        and result.get("success") is True
+        and result.get("errors") in (None, [])
+    )
+
+
 _SUBMIT_REFUSAL_CODES = frozenset(
     {
         "AMOUNT_MUST_BE_INTEGER",
@@ -695,7 +726,12 @@ def _require_finite_balance_amount(balance_data: dict[str, Any], field: str) -> 
     """
     if field not in balance_data:
         raise ValueError(f"Walutomat balance row missing '{field}': {balance_data}")
-    amount = float(balance_data[field])
+    raw_value = balance_data[field]
+    if isinstance(raw_value, bool) or not isinstance(raw_value, (int, float, str)):
+        raise ValueError(f"Walutomat balance '{field}' is not finite: {balance_data}")
+    if isinstance(raw_value, str) and _PLAIN_WALUTOMAT_DECIMAL_RE.fullmatch(raw_value) is None:
+        raise ValueError(f"Walutomat balance '{field}' is not finite: {balance_data}")
+    amount = float(raw_value)
     if not math.isfinite(amount):
         raise ValueError(f"Walutomat balance '{field}' is not finite: {balance_data}")
     return amount
@@ -774,10 +810,9 @@ def _parse_walutomat_decimal(
         raise ValueError(f"ambiguous Walutomat amount: {raw!r}")
     if len(tokens) == 2 and expected_currency is not None and tokens[1] != expected_currency:
         raise ValueError("Walutomat amount unit does not match row currency")
-    try:
-        return Decimal(tokens[0])
-    except InvalidOperation as exc:
-        raise ValueError(f"invalid Walutomat amount: {raw!r}") from exc
+    if _PLAIN_WALUTOMAT_DECIMAL_RE.fullmatch(tokens[0]) is None:
+        raise ValueError(f"invalid Walutomat amount: {raw!r}")
+    return Decimal(tokens[0])
 
 
 def _walutomat_operation_detail(operation_details: object, key: str) -> str | None:
@@ -809,14 +844,35 @@ def _walutomat_operation_detail(operation_details: object, key: str) -> str | No
     return value if isinstance(value, str) else None
 
 
+def _parse_walutomat_history_ts(raw_ts: object) -> datetime:
+    """Parse a mandatory timezone-aware ISO-8601 ``ts`` string normalized to UTC."""
+    if not isinstance(raw_ts, str):
+        raise ValueError("Walutomat account history row is missing ts")
+    occurred_at = datetime.fromisoformat(raw_ts)
+    if occurred_at.tzinfo is None:
+        raise ValueError("Walutomat account history ts must be timezone-aware")
+    return occurred_at.astimezone(UTC)
+
+
+def _resolve_walutomat_row_identity(row: dict[str, Any], key: str) -> str | None:
+    """Resolve ``orderId`` or ``submitId`` across top-level fields and ``operationDetails``."""
+    top_value = row.get(key)
+    if top_value is not None and not isinstance(top_value, str):
+        raise ValueError(f"Walutomat account history row has non-string {key}")
+    detail_value = _walutomat_operation_detail(row.get("operationDetails"), key)
+    if top_value is not None and detail_value is not None and top_value != detail_value:
+        raise ValueError(f"Walutomat account history row has conflicting {key}")
+    return detail_value if detail_value is not None else top_value
+
+
 def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryItem:
     """Parse one Walutomat ``account/history`` row into a typed history item.
 
     ``operationAmount`` / ``balanceAfter`` are parsed exactly, tolerating both
     the bare-decimal and amount-plus-currency renderings the v2.0.0 spec shows.
-    ``order_id`` is pulled from the flat ``operationDetails`` key/value array
-    (absent on non-order rows); ``transaction_id`` groups a fill's two currency
-    legs (absent on non-order rows).
+    ``order_id`` and ``submit_id`` are resolved from ``operationDetails`` and
+    top-level fields, rejecting rows where both locations are present and
+    disagree; ``transaction_id`` groups a fill's two currency legs.
 
     Args:
         row: One ``account/history`` result row.
@@ -825,12 +881,13 @@ def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryIte
         The typed account-history item.
 
     Raises:
-        ValueError: If a required field is missing or an amount is malformed.
+        ValueError: If a required field is missing, an amount or timestamp is
+            malformed, or top-level and detail identities disagree.
     """
     currency = str(row["currency"])
     transaction_id = row.get("transactionId")
     ordered_by = row.get("orderedBy")
-    submit_id = row.get("submitId")
+    occurred_at = _parse_walutomat_history_ts(row["ts"]) if row.get("ts") is not None else None
     return VenueAccountHistoryItem(
         item_id=int(row["historyItemId"]),
         operation_type=str(row["operationType"]),
@@ -841,9 +898,10 @@ def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryIte
         currency=currency,
         transaction_id=transaction_id if isinstance(transaction_id, str) else None,
         ordered_by=ordered_by if isinstance(ordered_by, str) else "",
-        order_id=_walutomat_operation_detail(row.get("operationDetails"), "orderId"),
-        submit_id=submit_id if isinstance(submit_id, str) else None,
+        order_id=_resolve_walutomat_row_identity(row, "orderId"),
+        submit_id=_resolve_walutomat_row_identity(row, "submitId"),
         correcting_entry=row.get("correctingEntry") is True,
+        occurred_at=occurred_at,
     )
 
 
@@ -889,7 +947,7 @@ def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
         row.get("balanceAfter"), str
     ):
         raise ValueError("Walutomat account history row has non-string amount")
-    for optional_str_key in ("transactionId", "orderedBy", "submitId"):
+    for optional_str_key in ("transactionId", "orderedBy"):
         value = row.get(optional_str_key)
         if value is not None and not isinstance(value, str):
             raise ValueError(f"Walutomat account history row has non-string {optional_str_key}")
@@ -900,10 +958,11 @@ def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
 
 
 def _parse_strict_walutomat_history_item(row: object) -> VenueAccountHistoryItem:
-    """Parse one ``account/history`` row with strict field, unit, detail, and Decimal checks."""
+    """Parse one ``account/history`` row with strict field, unit, detail, ts, and Decimal checks."""
     if not isinstance(row, dict):
         raise ValueError("Walutomat account history row is not a dict")
     _validate_raw_walutomat_history_fields(row)
+    _parse_walutomat_history_ts(row.get("ts"))
     item = _parse_walutomat_history_item(row)
     if not is_supported_walutomat_decimal(
         item.operation_amount
@@ -917,16 +976,53 @@ def _parse_timestamped_walutomat_history_item(
 ) -> WalutomatTimestampedHistoryItem:
     """Parse one ``account/history`` row with strict finite-amount, field, and UTC ts checks."""
     item = _parse_strict_walutomat_history_item(row)
-    assert isinstance(row, dict)
-    raw_ts = row.get("ts")
-    if not isinstance(raw_ts, str):
-        raise ValueError("Walutomat account history row is missing ts")
-    occurred_at = datetime.fromisoformat(raw_ts)
-    if occurred_at.tzinfo is None:
-        raise ValueError("Walutomat account history ts must be timezone-aware")
+    assert item.occurred_at is not None
     return WalutomatTimestampedHistoryItem(
         item=item,
-        occurred_at=occurred_at.astimezone(UTC),
+        occurred_at=item.occurred_at,
+    )
+
+
+@dataclass(frozen=True)
+class _HistoryWalkProgress:
+    """Accumulated state across one ``read_account_history_back_to`` walk."""
+
+    unfiltered_rows: tuple[WalutomatTimestampedHistoryItem, ...]
+    date_from_rows: tuple[WalutomatTimestampedHistoryItem, ...]
+    effective_end: int | None
+    end_found: bool
+    pages_read: int
+    date_from_exhausted: bool
+
+
+def _finalize_history_window_read(
+    progress: _HistoryWalkProgress,
+    since_utc: datetime,
+    *,
+    reached_genesis: bool,
+) -> WalutomatHistoryWindowRead:
+    """Trim ``unfiltered_rows`` to the per-currency pre-``since`` edge and build the read."""
+    df_ok = progress.date_from_exhausted and history_walks_agree(
+        progress.unfiltered_rows, progress.date_from_rows, since_utc
+    )
+    trimmed, truncated = trim_history_to_pre_since_edge(
+        progress.unfiltered_rows, progress.effective_end, since_utc
+    )
+    trimmed_below = [
+        row
+        for row in trimmed
+        if progress.effective_end is not None and row.item.item_id <= progress.effective_end
+    ]
+    return WalutomatHistoryWindowRead(
+        unfiltered_rows=trimmed,
+        date_from_rows=progress.date_from_rows,
+        end_item_id=progress.effective_end,
+        end_item_found=progress.end_found or progress.effective_end is None,
+        reached_before_since=any(row.occurred_at < since_utc for row in trimmed_below),
+        reached_genesis=reached_genesis,
+        pages_read=progress.pages_read,
+        date_from_complete=df_ok,
+        truncated_currencies=truncated if reached_genesis else frozenset(),
     )
 
 
@@ -1455,6 +1551,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
         self._execution_idle_interval = 30.0
         self._execution_wake: asyncio.Event = asyncio.Event()
         self._disappeared_retry_counts: dict[str, int] = {}
+
+    async def _acquire_rest_slot(self) -> None:
+        """Acquire one Walutomat REST slot, keeping 5 slots free during opening scans."""
+        min_free = _WALUTOMAT_SCAN_MIN_FREE_SLOTS if _WALUTOMAT_SCAN_READ.get() else 1
+        await get_rest_call_tracker().acquire(self.exchange_name, min_free=min_free)
 
     def _require_connected(self) -> httpx.AsyncClient:
         """Verify HTTP client is connected and return it.
@@ -2924,7 +3025,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 ) from exc
             raise
         result = response.json()
-        if not result.get("success"):
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError(f"Order cancellation failed: {result}")
         logger.info("Cancelled order {}", order_id)
         return self._parse_walutomat_order(result["result"])
@@ -2955,7 +3056,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if not result.get("success") or not result.get("result"):
+        if not _walutomat_envelope_succeeded(result) or not result.get("result"):
             raise ValueError(f"Order {order_id} not found")
         return self._parse_walutomat_order(result["result"][0])
 
@@ -2991,7 +3092,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if result.get("success") is not True:
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError("Walutomat order fill legs envelope did not report success")
         rows = result.get("result")
         if not rows:
@@ -3260,7 +3361,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if not isinstance(result, dict) or result.get("success") is not True:
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError("Failed to fetch orders: Walutomat envelope did not report success")
         rows = result.get("result")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
@@ -3291,7 +3392,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if not result.get("success"):
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError(f"Failed to fetch balances: {result}")
         balances = {}
         for balance_data in result["result"]:
@@ -3337,7 +3438,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if result.get("success") is not True:
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError("Walutomat balances envelope did not report success")
         rows = result.get("result")
         if not isinstance(rows, list):
@@ -3384,7 +3485,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if result.get("success") is not True:
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError("Walutomat account history envelope did not report success")
         rows = result.get("result")
         if not isinstance(rows, list):
@@ -3440,7 +3541,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
             response = await client.get(url, headers=headers)
             response.raise_for_status()
             result = response.json()
-            if result.get("success") is not True:
+            if not _walutomat_envelope_succeeded(result):
                 raise RuntimeError("Walutomat account history envelope did not report success")
             payload = result.get("result")
             if not isinstance(payload, list):
@@ -3461,20 +3562,21 @@ class WalutomatExchangeClient(ExchangeClientBase):
             Validated active-order entries from the venue's confirmed prefix pages.
         """
         entries: list[WalutomatActiveOrderEntry] = []
-        async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
-            async for row in rows:
-                order_id = _active_order_id(row)
-                raw_submit_id = row.get("submitId")
-                if raw_submit_id is not None and not isinstance(raw_submit_id, str):
-                    raise ValueError("Walutomat active order has a non-string submitId")
-                submit_ts = _active_order_cursor(row.get("submitTs")).instant
-                entries.append(
-                    WalutomatActiveOrderEntry(
-                        order_id=order_id,
-                        submit_id=raw_submit_id,
-                        submit_ts=submit_ts,
+        with walutomat_scan_reads():
+            async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
+                async for row in rows:
+                    order_id = _active_order_id(row)
+                    raw_submit_id = row.get("submitId")
+                    if raw_submit_id is not None and not isinstance(raw_submit_id, str):
+                        raise ValueError("Walutomat active order has a non-string submitId")
+                    submit_ts = _active_order_cursor(row.get("submitTs")).instant
+                    entries.append(
+                        WalutomatActiveOrderEntry(
+                            order_id=order_id,
+                            submit_id=raw_submit_id,
+                            submit_ts=submit_ts,
+                        )
                     )
-                )
         return tuple(entries)
 
     async def _read_descending_history_page(
@@ -3500,7 +3602,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
         response = await client.get(url, headers=headers)
         response.raise_for_status()
         result = response.json()
-        if not isinstance(result, dict) or result.get("success") is not True:
+        if not _walutomat_envelope_succeeded(result):
             raise RuntimeError("Walutomat account history envelope did not report success")
         payload = result.get("result")
         if not isinstance(payload, list) or len(payload) > item_limit:
@@ -3562,78 +3664,68 @@ class WalutomatExchangeClient(ExchangeClientBase):
             raise ValueError("Walutomat history scan end_item_id must be positive")
         client = self._require_authenticated()
         since_utc = since.astimezone(UTC)
-        date_from_rows, date_from_exhausted, df_pages = await self._read_date_from_history_rows(
-            client, since_utc, item_limit, max_pages
-        )
-        min_df_id = date_from_rows[-1].item.item_id if date_from_rows else None
-        unfiltered_rows: list[WalutomatTimestampedHistoryItem] = []
-        effective_end = end_item_id
-        end_found = False
-        cursor: int | None = None
-        unfiltered_pages = 0
-        for _page in range(max_pages):
-            page = await self._read_descending_history_page(client, cursor, item_limit)
-            unfiltered_pages += 1
-            if not page:
-                at_or_below = [
-                    row
-                    for row in unfiltered_rows
-                    if effective_end is not None and row.item.item_id <= effective_end
-                ]
-                df_ok = date_from_exhausted and history_walks_agree(
-                    unfiltered_rows, date_from_rows, since_utc
-                )
-                return WalutomatHistoryWindowRead(
-                    unfiltered_rows=tuple(unfiltered_rows),
-                    date_from_rows=date_from_rows,
-                    end_item_id=effective_end,
-                    end_item_found=end_found or effective_end is None,
-                    reached_before_since=any(row.occurred_at < since_utc for row in at_or_below),
-                    reached_genesis=True,
-                    pages_read=df_pages + unfiltered_pages,
-                    date_from_complete=df_ok,
-                )
-            if effective_end is None:
-                effective_end = page[0].item.item_id
-            cursor, saw_end = _append_descending_history_page(
-                unfiltered_rows, page, cursor, effective_end
+        with walutomat_scan_reads():
+            date_from_rows, date_from_exhausted, df_pages = await self._read_date_from_history_rows(
+                client, since_utc, item_limit, max_pages
             )
-            end_found = end_found or saw_end
-            newer = [row for row in unfiltered_rows if row.item.item_id > effective_end]
-            at_or_below = [row for row in unfiltered_rows if row.item.item_id <= effective_end]
-            reached_genesis = len(page) < item_limit
-            reached_before_since = any(row.occurred_at < since_utc for row in at_or_below)
-            links_complete = history_pre_since_links_complete(
-                at_or_below,
-                newer,
-                since_utc,
-                reached_genesis=reached_genesis,
+            min_df_id = date_from_rows[-1].item.item_id if date_from_rows else None
+            unfiltered_rows: list[WalutomatTimestampedHistoryItem] = []
+            effective_end = end_item_id
+            end_found = False
+            cursor: int | None = None
+            unfiltered_pages = 0
+            for _page in range(max_pages):
+                page = await self._read_descending_history_page(client, cursor, item_limit)
+                unfiltered_pages += 1
+                if not page:
+                    return _finalize_history_window_read(
+                        _HistoryWalkProgress(
+                            unfiltered_rows=tuple(unfiltered_rows),
+                            date_from_rows=date_from_rows,
+                            effective_end=effective_end,
+                            end_found=end_found,
+                            pages_read=df_pages + unfiltered_pages,
+                            date_from_exhausted=date_from_exhausted,
+                        ),
+                        since_utc,
+                        reached_genesis=True,
+                    )
+                if effective_end is None:
+                    effective_end = page[0].item.item_id
+                cursor, saw_end = _append_descending_history_page(
+                    unfiltered_rows, page, cursor, effective_end
+                )
+                end_found = end_found or saw_end
+                newer = [row for row in unfiltered_rows if row.item.item_id > effective_end]
+                at_or_below = [row for row in unfiltered_rows if row.item.item_id <= effective_end]
+                all_anchored = history_all_currencies_have_pre_since_edge(
+                    at_or_below, newer, since_utc
+                )
+                short_page = len(page) < item_limit
+                covered_df_bound = min_df_id is None or cursor < min_df_id
+                if (all_anchored and covered_df_bound) or short_page:
+                    return _finalize_history_window_read(
+                        _HistoryWalkProgress(
+                            unfiltered_rows=tuple(unfiltered_rows),
+                            date_from_rows=date_from_rows,
+                            effective_end=effective_end,
+                            end_found=end_found,
+                            pages_read=df_pages + unfiltered_pages,
+                            date_from_exhausted=date_from_exhausted,
+                        ),
+                        since_utc,
+                        reached_genesis=short_page and not (all_anchored and covered_df_bound),
+                    )
+            return WalutomatHistoryWindowRead(
+                unfiltered_rows=tuple(unfiltered_rows),
+                date_from_rows=date_from_rows,
+                end_item_id=effective_end,
+                end_item_found=end_found,
+                reached_before_since=False,
+                reached_genesis=False,
+                pages_read=df_pages + unfiltered_pages,
+                date_from_complete=False,
             )
-            covered_df_bound = min_df_id is None or cursor < min_df_id
-            if reached_genesis or (links_complete and covered_df_bound):
-                df_ok = date_from_exhausted and history_walks_agree(
-                    unfiltered_rows, date_from_rows, since_utc
-                )
-                return WalutomatHistoryWindowRead(
-                    unfiltered_rows=tuple(unfiltered_rows),
-                    date_from_rows=date_from_rows,
-                    end_item_id=effective_end,
-                    end_item_found=end_found,
-                    reached_before_since=reached_before_since,
-                    reached_genesis=reached_genesis,
-                    pages_read=df_pages + unfiltered_pages,
-                    date_from_complete=df_ok,
-                )
-        return WalutomatHistoryWindowRead(
-            unfiltered_rows=tuple(unfiltered_rows),
-            date_from_rows=date_from_rows,
-            end_item_id=effective_end,
-            end_item_found=end_found,
-            reached_before_since=False,
-            reached_genesis=False,
-            pages_read=df_pages + unfiltered_pages,
-            date_from_complete=False,
-        )
 
     def get_supported_pairs(self) -> list[str]:
         """Get list of available trading pairs.

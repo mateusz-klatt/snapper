@@ -650,6 +650,7 @@ class VenueAccountHistoryItem:
     (from ``operationDetails``) and is absent on non-order rows. ``submit_id``
     is the caller-supplied placement identity echoed by Walutomat history.
     ``ordered_by`` attributes the event (an ``API/`` prefix marks our own key).
+    ``occurred_at`` carries the UTC event timestamp when parsed from ``ts``.
     """
 
     item_id: int
@@ -662,6 +663,7 @@ class VenueAccountHistoryItem:
     order_id: str | None
     submit_id: str | None = None
     correcting_entry: bool = False
+    occurred_at: datetime | None = None
 
 
 @dataclass(frozen=True)

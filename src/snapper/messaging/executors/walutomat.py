@@ -38,6 +38,7 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.exchanges.implementations.walutomat import _parse_walutomat_decimal
+from snapper.infrastructure.exchanges.implementations.walutomat import walutomat_scan_reads
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 
@@ -170,51 +171,52 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         since: datetime,
     ) -> _VenueScanEvidence:
         """Read bracketed history tip, balances, open orders, and history window."""
-        tip_read_failed = False
-        tip_before: VenueAccountHistoryTip | None = None
-        try:
-            tip_before = await client.read_account_history_tip(1)
-        except Exception as exc:
-            tip_read_failed = True
-            logger.warning(
-                f"[walutomat] opening history scan degraded: "
-                f"reason=tip_before_read_failed error_type={type(exc).__name__}"
-            )
-        tip_before_id = None if tip_before is None else tip_before.item_id
-        target_end = tip_before_id if end_item_id is None else end_item_id
-        balances: dict[str, WalutomatBalanceEntry] | None = None
-        try:
-            balances = _native_balance_snapshots(await client.read_native_balances())
-        except Exception as exc:
-            logger.warning(
-                f"[walutomat] opening history scan degraded: "
-                f"reason=balances_read_failed error_type={type(exc).__name__}"
-            )
-        active_orders: tuple[WalutomatActiveOrderEntry, ...] | None = None
-        try:
-            active_orders = await client.read_active_orders_for_scan()
-        except Exception as exc:
-            logger.warning(
-                f"[walutomat] opening history scan degraded: "
-                f"reason=active_orders_read_failed error_type={type(exc).__name__}"
-            )
-        history: WalutomatHistoryWindowRead | None = None
-        try:
-            history = await client.read_account_history_back_to(since, end_item_id=target_end)
-        except Exception as exc:
-            logger.warning(
-                f"[walutomat] opening history scan degraded: "
-                f"reason=history_read_failed error_type={type(exc).__name__}"
-            )
-        tip_after: VenueAccountHistoryTip | None = None
-        try:
-            tip_after = await client.read_account_history_tip(1)
-        except Exception as exc:
-            tip_read_failed = True
-            logger.warning(
-                f"[walutomat] opening history scan degraded: "
-                f"reason=tip_after_read_failed error_type={type(exc).__name__}"
-            )
+        with walutomat_scan_reads():
+            tip_read_failed = False
+            tip_before: VenueAccountHistoryTip | None = None
+            try:
+                tip_before = await client.read_account_history_tip(1)
+            except Exception as exc:
+                tip_read_failed = True
+                logger.warning(
+                    f"[walutomat] opening history scan degraded: "
+                    f"reason=tip_before_read_failed error_type={type(exc).__name__}"
+                )
+            tip_before_id = None if tip_before is None else tip_before.item_id
+            target_end = tip_before_id if end_item_id is None else end_item_id
+            balances: dict[str, WalutomatBalanceEntry] | None = None
+            try:
+                balances = _native_balance_snapshots(await client.read_native_balances())
+            except Exception as exc:
+                logger.warning(
+                    f"[walutomat] opening history scan degraded: "
+                    f"reason=balances_read_failed error_type={type(exc).__name__}"
+                )
+            active_orders: tuple[WalutomatActiveOrderEntry, ...] | None = None
+            try:
+                active_orders = await client.read_active_orders_for_scan()
+            except Exception as exc:
+                logger.warning(
+                    f"[walutomat] opening history scan degraded: "
+                    f"reason=active_orders_read_failed error_type={type(exc).__name__}"
+                )
+            history: WalutomatHistoryWindowRead | None = None
+            try:
+                history = await client.read_account_history_back_to(since, end_item_id=target_end)
+            except Exception as exc:
+                logger.warning(
+                    f"[walutomat] opening history scan degraded: "
+                    f"reason=history_read_failed error_type={type(exc).__name__}"
+                )
+            tip_after: VenueAccountHistoryTip | None = None
+            try:
+                tip_after = await client.read_account_history_tip(1)
+            except Exception as exc:
+                tip_read_failed = True
+                logger.warning(
+                    f"[walutomat] opening history scan degraded: "
+                    f"reason=tip_after_read_failed error_type={type(exc).__name__}"
+                )
         return _VenueScanEvidence(
             tip_before=tip_before,
             tip_after=tip_after,

@@ -1,6 +1,8 @@
 """Unit tests for WalutomatOrderExecutor and its read-only opening history scan."""
 
 import asyncio
+import time
+from collections import deque
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -11,6 +13,7 @@ from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
+import httpx
 import pytest
 from loguru import logger
 
@@ -23,10 +26,15 @@ from snapper.config.credentials import CredentialVersion
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import SpotOwnedOrderPopulation
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
+from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
+from snapper.infrastructure.exchanges.contracts import OrderSideEnum
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
+from snapper.infrastructure.rest.tracker import get_rest_call_tracker
+from snapper.infrastructure.rest.tracker import reset_rest_call_tracker_for_tests
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 from snapper.messaging.executors.base import _SpotAnchorCursorCapture
 from snapper.messaging.executors.walutomat import WalutomatOrderExecutor
@@ -120,8 +128,9 @@ def _sample_clean_population() -> SpotOwnedOrderPopulation:
 
 
 def _sample_history_window() -> tuple[VenueAccountHistoryTip, WalutomatHistoryWindowRead]:
-    """Return a matching history tip and descending history window read."""
-    item = VenueAccountHistoryItem(
+    """Return a matching history tip and descending two-leg history window read."""
+    ts = datetime(2026, 9, 1, 10, 0, tzinfo=UTC)
+    eur_item = VenueAccountHistoryItem(
         item_id=500,
         operation_type="MARKET_FX",
         operation_amount=Decimal("10.00"),
@@ -132,15 +141,43 @@ def _sample_history_window() -> tuple[VenueAccountHistoryTip, WalutomatHistoryWi
         order_id="ord-1",
         submit_id="sub-1",
         correcting_entry=False,
+        occurred_at=ts,
     )
-    entry = WalutomatTimestampedHistoryItem(
-        item=item,
-        occurred_at=datetime(2026, 9, 1, 10, 0, tzinfo=UTC),
+    pln_item = VenueAccountHistoryItem(
+        item_id=499,
+        operation_type="MARKET_FX",
+        operation_amount=Decimal("-40.00"),
+        balance_after=Decimal("0.00"),
+        currency="PLN",
+        transaction_id="tx-500",
+        ordered_by="API/key",
+        order_id="ord-1",
+        submit_id="sub-1",
+        correcting_entry=False,
+        occurred_at=ts,
     )
-    tip = VenueAccountHistoryTip(item_id=500, items=(item,), reached_genesis=True)
+    seed_pln = VenueAccountHistoryItem(
+        item_id=498,
+        operation_type="PAYIN",
+        operation_amount=Decimal("40.00"),
+        balance_after=Decimal("40.00"),
+        currency="PLN",
+        transaction_id=None,
+        ordered_by="",
+        order_id=None,
+        submit_id=None,
+        correcting_entry=False,
+        occurred_at=ts,
+    )
+    rows = (
+        WalutomatTimestampedHistoryItem(item=eur_item, occurred_at=ts),
+        WalutomatTimestampedHistoryItem(item=pln_item, occurred_at=ts),
+        WalutomatTimestampedHistoryItem(item=seed_pln, occurred_at=ts),
+    )
+    tip = VenueAccountHistoryTip(item_id=500, items=(eur_item,), reached_genesis=True)
     window = WalutomatHistoryWindowRead(
-        unfiltered_rows=(entry,),
-        date_from_rows=(entry,),
+        unfiltered_rows=rows,
+        date_from_rows=rows,
         end_item_id=500,
         end_item_found=True,
         reached_before_since=False,
@@ -175,7 +212,7 @@ def test_native_balance_snapshots_validates_currency_raw_decimals_and_bounds() -
         )
     with pytest.raises(ValueError, match="unit does not match"):
         _native_balance_snapshots([_native_balance_row("EUR", total="10.00 PLN")])
-    with pytest.raises(ValueError, match="non-finite or out of bounds"):
+    with pytest.raises(ValueError, match="invalid Walutomat amount"):
         _native_balance_snapshots(
             [
                 NativeBalanceEntry(
@@ -642,7 +679,9 @@ async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_
     assert client.read_account_history_back_to.await_count == 2
 
     clock["mono"] = 700.0
-    client.read_native_balances = AsyncMock(return_value=[_native_balance_row("EUR", "10.00")])
+    client.read_native_balances = AsyncMock(
+        return_value=[_native_balance_row("EUR", "10.00"), _native_balance_row("PLN", "0.00")]
+    )
     await executor._maybe_bootstrap_spot_anchor(work, now)
     assert executor._last_verified_scan_key == (
         500,
@@ -707,7 +746,9 @@ async def test_maybe_bootstrap_spot_anchor_enforces_single_flight(
         return tip
 
     client.read_account_history_tip = gated_tip
-    client.read_native_balances = AsyncMock(return_value=[_native_balance_row("EUR", "10.00")])
+    client.read_native_balances = AsyncMock(
+        return_value=[_native_balance_row("EUR", "10.00"), _native_balance_row("PLN", "0.00")]
+    )
     client.read_active_orders_for_scan = AsyncMock(return_value=())
     client.read_account_history_back_to = AsyncMock(return_value=window)
     repo = MagicMock(spec=SQLAlchemyRepository)
@@ -796,3 +837,92 @@ async def test_maybe_bootstrap_spot_anchor_caches_anchor_and_redacts_outer_error
     assert "reason=opening_scan_failed error_type=RuntimeError" in combined
     assert "reason=scan_timeout error_type=TimeoutError" in combined
     assert "LEAK_OUTER_4" not in combined
+
+
+async def test_scan_waits_when_fewer_than_five_requests_are_free_leaving_room_for_orders(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Opening scan reads wait below 5 free slots while create_order dispatches at once.
+
+    Given: A connected ``WalutomatExchangeClient`` inside ``WalutomatOrderExecutor``
+        with 16 recent Walutomat calls recorded in the 1 s window (only 4 of 20
+        request slots free),
+    When: ``run_opening_history_scan`` starts and a foreground ``create_order``
+        request arrives concurrently before the oldest calls age out,
+    Then: The scan waits until at least 5 request slots are free, while
+        ``create_order`` dispatches immediately without waiting on the scan.
+    """
+    reset_rest_call_tracker_for_tests()
+    try:
+        tracker = get_rest_call_tracker()
+        now = time.monotonic()
+        tracker._events["walutomat"] = deque(
+            [now - 0.80, now - 0.78, *[now - 0.05 for _ in range(14)]]
+        )
+
+        client = WalutomatExchangeClient(api_key="key")
+        client._private_key = object()
+        monkeypatch.setattr(client, "_get_auth_headers", lambda *_args: {"X-API-Key": "key"})
+        monkeypatch.setattr(client, "_log_order_to_db", AsyncMock(return_value=None))
+
+        events_order: list[str] = []
+
+        async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+            assert headers["X-API-Key"] == "key"
+            events_order.append(f"GET:{url.split('api/v2.0.0/', 1)[1]}")
+            payload: dict[str, object] = {"success": True, "result": []}
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+        async def fake_post(
+            url: str,
+            content: str,
+            headers: dict[str, str],
+        ) -> SimpleNamespace:
+            assert url and content and headers["X-API-Key"] == "key"
+            events_order.append("POST:market_fx/orders")
+            payload: dict[str, object] = {"success": True, "result": {"orderId": "ord-live-1"}}
+            return SimpleNamespace(
+                status_code=200,
+                raise_for_status=lambda: None,
+                json=lambda: payload,
+            )
+
+        client._http_client = cast(
+            httpx.AsyncClient,
+            SimpleNamespace(get=fake_get, post=fake_post),
+        )
+
+        executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
+        executor._credential_version = _sample_credential_version()
+        executor.exchange_client = client
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        repo.get_spot_anchor_owned_order_population = AsyncMock(
+            return_value=_sample_clean_population()
+        )
+        executor.repository = repo
+
+        scan_task = asyncio.create_task(executor.run_opening_history_scan())
+        await asyncio.sleep(0.02)
+        assert events_order == []
+
+        order_start = time.monotonic()
+        placed = await client.create_order(
+            ExchangeOrderRequest(
+                symbol="EUR-PLN",
+                side=OrderSideEnum.BUY,
+                type=ExchangeOrderTypeEnum.LIMIT,
+                amount=2.0,
+                price=4.25,
+                client_order_id="sub-live-1",
+            )
+        )
+        assert time.monotonic() - order_start < 0.05
+        assert placed.id == "ord-live-1"
+        assert events_order == ["POST:market_fx/orders"]
+
+        await scan_task
+        assert events_order[0] == "POST:market_fx/orders"
+        assert any(item.startswith("GET:account/history") for item in events_order[1:])
+    finally:
+        reset_rest_call_tracker_for_tests()

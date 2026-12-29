@@ -192,6 +192,7 @@ class WalutomatHistoryWindowRead:
     reached_genesis: bool
     pages_read: int
     date_from_complete: bool = True
+    truncated_currencies: frozenset[str] = frozenset()
 
     @property
     def newer_rows(self) -> tuple[WalutomatTimestampedHistoryItem, ...]:
@@ -475,6 +476,101 @@ def _exact_history_entry_key(
     return (_canonical_dt(entry.occurred_at), *_exact_history_item_key(entry.item))
 
 
+def _min_post_since_item_id_by_currency(
+    rows: Sequence[WalutomatTimestampedHistoryItem],
+    end_item_id: int,
+    since_utc: datetime,
+) -> dict[str, int]:
+    """Return the lowest ``item_id`` per currency among ``> end_item_id`` and ``>= since_utc`` rows."""
+    minimums: dict[str, int] = {}
+    for entry in rows:
+        above_end = entry.item.item_id > end_item_id
+        in_window = (
+            entry.occurred_at.tzinfo is not None and entry.occurred_at.astimezone(UTC) >= since_utc
+        )
+        if above_end or in_window:
+            currency = entry.item.currency
+            previous = minimums.get(currency)
+            minimums[currency] = (
+                entry.item.item_id if previous is None else min(previous, entry.item.item_id)
+            )
+    return minimums
+
+
+def trim_history_to_pre_since_edge(
+    rows: Sequence[WalutomatTimestampedHistoryItem],
+    end_item_id: int | None,
+    since_utc: datetime,
+) -> tuple[tuple[WalutomatTimestampedHistoryItem, ...], frozenset[str]]:
+    """Trim descending history so each active currency stops at its newest row before ``since_utc``.
+
+    Args:
+        rows: Contiguous descending unfiltered history rows.
+        end_item_id: Inclusive upper ``historyItemId`` bound, or ``None`` when empty.
+        since_utc: Inclusive UTC lower timestamp bound.
+
+    Returns:
+        Tuple of ``(trimmed_rows, truncated_currencies)`` independent of page size.
+    """
+    if end_item_id is None or not rows:
+        return (), frozenset()
+    min_post_id_by_ccy = _min_post_since_item_id_by_currency(rows, end_item_id, since_utc)
+    kept: list[WalutomatTimestampedHistoryItem] = []
+    seen_pre_since: set[str] = set()
+    truncated: set[str] = set()
+    for entry in rows:
+        currency = entry.item.currency
+        item_id = entry.item.item_id
+        min_post_id = min_post_id_by_ccy.get(currency)
+        if min_post_id is not None and item_id >= min_post_id:
+            kept.append(entry)
+        elif (min_post_id is not None and currency not in seen_pre_since) or (
+            not min_post_id_by_ccy and item_id == end_item_id
+        ):
+            kept.append(entry)
+            seen_pre_since.add(currency)
+        else:
+            truncated.add(currency)
+    return tuple(kept), frozenset(truncated)
+
+
+def history_all_currencies_have_pre_since_edge(
+    at_or_below_end_rows: Sequence[WalutomatTimestampedHistoryItem],
+    newer_rows: Sequence[WalutomatTimestampedHistoryItem],
+    since_utc: datetime,
+) -> bool:
+    """Return whether every active currency has an observed ``< since_utc`` anchor row below it.
+
+    Args:
+        at_or_below_end_rows: Descending unfiltered rows at or below ``end_item_id``.
+        newer_rows: Descending unfiltered rows strictly above ``end_item_id``.
+        since_utc: Inclusive UTC lower timestamp bound.
+
+    Returns:
+        Whether the walk can stop without depending on ``reached_genesis`` or page size.
+    """
+    if not at_or_below_end_rows:
+        return False
+    end_id = at_or_below_end_rows[0].item.item_id
+    combined = (*newer_rows, *at_or_below_end_rows)
+    min_post_id_by_ccy = _min_post_since_item_id_by_currency(combined, end_id, since_utc)
+    if not min_post_id_by_ccy:
+        return (
+            at_or_below_end_rows[0].occurred_at.tzinfo is not None
+            and at_or_below_end_rows[0].occurred_at.astimezone(UTC) < since_utc
+        )
+    return all(
+        any(
+            row.item.currency == currency
+            and row.item.item_id < min_post_id
+            and row.occurred_at.tzinfo is not None
+            and row.occurred_at.astimezone(UTC) < since_utc
+            for row in at_or_below_end_rows
+        )
+        for currency, min_post_id in min_post_id_by_ccy.items()
+    )
+
+
 def history_pre_since_links_complete(
     at_or_below_end_rows: Sequence[WalutomatTimestampedHistoryItem],
     newer_rows: Sequence[WalutomatTimestampedHistoryItem],
@@ -496,21 +592,10 @@ def history_pre_since_links_complete(
     """
     if reached_genesis:
         return True
-    if (
-        not at_or_below_end_rows
-        or at_or_below_end_rows[-1].occurred_at.astimezone(UTC) >= since_utc
-    ):
-        return False
-    required_currencies = {row.item.currency for row in newer_rows} | {
-        row.item.currency
-        for row in at_or_below_end_rows
-        if row.occurred_at.astimezone(UTC) >= since_utc
-    }
-    oldest_at_or_below = {row.item.currency: row for row in at_or_below_end_rows}
-    return all(
-        currency in oldest_at_or_below
-        and oldest_at_or_below[currency].occurred_at.astimezone(UTC) < since_utc
-        for currency in required_currencies
+    return history_all_currencies_have_pre_since_edge(
+        at_or_below_end_rows,
+        newer_rows,
+        since_utc,
     )
 
 
@@ -568,23 +653,26 @@ def _population_is_well_formed(population: SpotOwnedOrderPopulation) -> bool:
 
 
 def _history_item_is_well_formed(item: VenueAccountHistoryItem) -> bool:
-    """Return whether one history item satisfies positive-ID, currency, and Decimal bounds."""
+    """Return whether one history item satisfies positive-ID, currency, ts, and Decimal bounds."""
     return (
         item.item_id > 0
         and _is_canonical_currency(item.currency)
         and is_venue_order_id(item.operation_type)
         and is_supported_walutomat_decimal(item.operation_amount)
         and is_supported_walutomat_decimal(item.balance_after)
+        and (item.occurred_at is None or item.occurred_at.tzinfo is not None)
     )
 
 
 def _tip_is_well_formed(tip: VenueAccountHistoryTip | None) -> bool:
-    """Return whether an optional single-item scan tip satisfies structural invariants."""
+    """Return whether an optional single-item scan tip satisfies structural and ts invariants."""
     if tip is None:
         return True
     return (
         len(tip.items) == 1
         and tip.item_id == tip.items[0].item_id
+        and tip.items[0].occurred_at is not None
+        and tip.items[0].occurred_at.tzinfo is not None
         and _history_item_is_well_formed(tip.items[0])
     )
 
@@ -620,7 +708,12 @@ def _payload_is_well_formed(scan_input: WalutomatVenueScanInput) -> bool:
         return True
     all_rows = (*history.unfiltered_rows, *history.date_from_rows)
     return all(
-        entry.occurred_at.tzinfo is not None and _history_item_is_well_formed(entry.item)
+        entry.occurred_at.tzinfo is not None
+        and _history_item_is_well_formed(entry.item)
+        and (
+            entry.item.occurred_at is None
+            or _canonical_dt(entry.item.occurred_at) == _canonical_dt(entry.occurred_at)
+        )
         for entry in all_rows
     )
 
@@ -803,13 +896,16 @@ def _tip_matches_first_row(
     tip: VenueAccountHistoryTip | None,
     rows: Sequence[WalutomatTimestampedHistoryItem],
 ) -> bool:
-    """Return whether a single-item scan tip agrees with ``rows[0].item`` across all fields."""
+    """Return whether a single-item scan tip agrees with ``rows[0]`` across all fields and ``ts``."""
     if tip is None:
         return len(rows) == 0
     return (
         len(tip.items) == 1
         and tip.item_id == tip.items[0].item_id
+        and tip.items[0].occurred_at is not None
+        and tip.items[0].occurred_at.tzinfo is not None
         and bool(rows)
+        and _canonical_dt(tip.items[0].occurred_at) == _canonical_dt(rows[0].occurred_at)
         and _exact_history_item_key(tip.items[0]) == _exact_history_item_key(rows[0].item)
     )
 
@@ -830,6 +926,29 @@ def _tips_match_history_head(
     return True
 
 
+def _truncated_currencies_valid(
+    history: WalutomatHistoryWindowRead,
+    at_or_below: Sequence[WalutomatTimestampedHistoryItem],
+    since_utc: datetime,
+) -> bool:
+    """Validate ``truncated_currencies`` against genesis state and active-currency anchors."""
+    if not history.truncated_currencies:
+        return True
+    if not history.reached_genesis or any(
+        not _is_canonical_currency(ccy) for ccy in history.truncated_currencies
+    ):
+        return False
+    required_ccys = {row.item.currency for row in history.newer_rows} | {
+        row.item.currency for row in at_or_below if row.occurred_at.astimezone(UTC) >= since_utc
+    }
+    pre_since_ccys = {
+        row.item.currency for row in at_or_below if row.occurred_at.astimezone(UTC) < since_utc
+    }
+    return all(
+        ccy not in required_ccys or ccy in pre_since_ccys for ccy in history.truncated_currencies
+    )
+
+
 def _history_structure_valid(
     scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
@@ -847,14 +966,25 @@ def _history_structure_valid(
         return False
     rows = history.unfiltered_rows
     if scan_input.tip_after is None:
-        return history.end_item_id is None and not history.reached_before_since
+        return (
+            history.end_item_id is None
+            and not history.reached_before_since
+            and not history.truncated_currencies
+        )
     end_id = history.end_item_id
     if end_id is None or any(
         rows[index].item.item_id <= rows[index + 1].item.item_id for index in range(len(rows) - 1)
     ):
         return False
+    trimmed, _ = trim_history_to_pre_since_edge(rows, end_id, since_utc)
+    if rows != trimmed:
+        return False
     at_or_below = history.at_or_below_end_rows
-    if not at_or_below or at_or_below[0].item.item_id != end_id:
+    if (
+        not at_or_below
+        or at_or_below[0].item.item_id != end_id
+        or not _truncated_currencies_valid(history, at_or_below, since_utc)
+    ):
         return False
     has_pre_since = any(row.occurred_at.astimezone(UTC) < since_utc for row in at_or_below)
     if history.reached_before_since != has_pre_since:
@@ -911,7 +1041,11 @@ def _derive_target_balances_and_verify_chain(
     )
     if not window_ok:
         return target_at_end, None, False
-    if history.reached_genesis and any(amount != _ZERO for amount in seed_balances.values()):
+    if history.reached_genesis and any(
+        amount != _ZERO
+        for currency, amount in seed_balances.items()
+        if currency not in history.truncated_currencies
+    ):
         return target_at_end, seed_balances, False
     return target_at_end, seed_balances, True
 
@@ -1101,7 +1235,38 @@ def _collect_unique_items_and_extra_tips(
     return tuple(unique_items), tuple(extra_tip_items)
 
 
-def _fx_transaction_group_is_valid(legs: Sequence[VenueAccountHistoryItem]) -> bool:
+def _single_leg_allowed_item_ids(
+    scan_input: WalutomatVenueScanInput,
+    since_utc: datetime,
+    extra_tip_items: Sequence[VenueAccountHistoryItem],
+) -> frozenset[int]:
+    """Return ``item_id``s whose ``MARKET_FX`` partner leg can lie outside the scan."""
+    allowed: set[int] = {item.item_id for item in extra_tip_items}
+    history = scan_input.history
+    if history is None or not history.unfiltered_rows:
+        return frozenset(allowed)
+    rows = history.unfiltered_rows
+    tip_after = scan_input.tip_after
+    if tip_after is None or tip_after.item_id > rows[0].item.item_id:
+        allowed.add(rows[0].item.item_id)
+    if not history.reached_genesis or bool(history.truncated_currencies):
+        for entry in rows:
+            if (
+                entry.occurred_at.tzinfo is not None
+                and entry.occurred_at.astimezone(UTC) < since_utc
+            ):
+                allowed.add(entry.item.item_id)
+    if not history.reached_before_since and not history.reached_genesis:
+        allowed.add(rows[-1].item.item_id)
+        if not history.date_from_complete and history.date_from_rows:
+            allowed.add(history.date_from_rows[-1].item.item_id)
+    return frozenset(allowed)
+
+
+def _fx_transaction_group_is_valid(
+    legs: Sequence[VenueAccountHistoryItem],
+    single_leg_allowed_item_ids: frozenset[int],
+) -> bool:
     """Return whether observed ``MARKET_FX`` legs sharing one ``transaction_id`` cohere."""
     if (
         len(legs) > 2
@@ -1112,28 +1277,30 @@ def _fx_transaction_group_is_valid(legs: Sequence[VenueAccountHistoryItem]) -> b
         or len({leg.ordered_by for leg in legs}) > 1
     ):
         return False
-    if len(legs) == 2:
-        first_amt = legs[0].operation_amount
-        second_amt = legs[1].operation_amount
-        if not (
-            is_supported_walutomat_decimal(first_amt) and is_supported_walutomat_decimal(second_amt)
-        ):
-            return False
-        return (first_amt > _ZERO and second_amt < _ZERO) or (
-            first_amt < _ZERO and second_amt > _ZERO
-        )
-    return True
+    if len(legs) == 1:
+        return legs[0].item_id in single_leg_allowed_item_ids
+    first_amt = legs[0].operation_amount
+    second_amt = legs[1].operation_amount
+    if not (
+        is_supported_walutomat_decimal(first_amt) and is_supported_walutomat_decimal(second_amt)
+    ):
+        return False
+    return (first_amt > _ZERO and second_amt < _ZERO) or (first_amt < _ZERO and second_amt > _ZERO)
 
 
 def _inspect_market_fx_transactions(
     items: Sequence[VenueAccountHistoryItem],
+    single_leg_allowed_item_ids: frozenset[int],
 ) -> set[WalutomatScanRefusal]:
-    """Validate that observed ``MARKET_FX`` ``transaction_id`` groups never contradict."""
+    """Validate that observed ``MARKET_FX`` ``transaction_id`` groups have both legs unless bounded."""
     by_tx: dict[str, list[VenueAccountHistoryItem]] = {}
     for item in items:
         if item.operation_type == _MARKET_FX and is_venue_order_id(item.transaction_id):
             by_tx.setdefault(item.transaction_id, []).append(item)
-    if any(not _fx_transaction_group_is_valid(legs) for legs in by_tx.values()):
+    if any(
+        not _fx_transaction_group_is_valid(legs, single_leg_allowed_item_ids)
+        for legs in by_tx.values()
+    ):
         return {"market_fx_transaction_inconsistent"}
     return set()
 
@@ -1200,7 +1367,8 @@ def _inspect_rows_and_active_orders(
         refusals |= tip_refusals
         if tip_ext_submit:
             external_with_submit_id += 1
-    refusals |= _inspect_market_fx_transactions(unique_items)
+    single_leg_allowed = _single_leg_allowed_item_ids(scan_input, since_utc, extra_tip_items)
+    refusals |= _inspect_market_fx_transactions(unique_items, single_leg_allowed)
     active_refusals, active_ext_submit = _inspect_active_orders(
         scan_input.active_orders, owned_order_ids, blocked_order_ids, classification
     )
@@ -1353,7 +1521,9 @@ def _canonical_tip(tip: VenueAccountHistoryTip | None) -> JsonObject | None:
         return None
     return {
         "item_id": tip.item_id,
-        "items": [_canonical_history_item(item) for item in tip.items],
+        "items": [
+            [_canonical_dt(item.occurred_at), *_canonical_history_item(item)] for item in tip.items
+        ],
         "reached_genesis": tip.reached_genesis,
     }
 
@@ -1439,6 +1609,9 @@ def _canonical_scan_digest(
         "tip_after": _canonical_tip(scan_input.tip_after),
         "tip_before": _canonical_tip(scan_input.tip_before),
         "tip_read_failed": scan_input.tip_read_failed,
+        "truncated_currencies": (
+            [] if history is None else list[JsonValue](sorted(history.truncated_currencies))
+        ),
         "verdict": context.verdict,
         "wallet_public_id": scan_input.wallet_public_id,
     }

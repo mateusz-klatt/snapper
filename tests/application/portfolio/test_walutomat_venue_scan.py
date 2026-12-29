@@ -211,6 +211,34 @@ def _fx_entry(
             order_id=order_id,
             submit_id=submit_id,
             correcting_entry=False,
+            occurred_at=occurred_at,
+        ),
+        occurred_at=occurred_at,
+    )
+
+
+def _pln_fx_leg(
+    item_id: int,
+    occurred_at: datetime,
+    amount_and_balance: tuple[str, str],
+    tx_order_submit: tuple[str, str, str | None],
+) -> WalutomatTimestampedHistoryItem:
+    """Build the matching ``PLN`` ``MARKET_FX`` counter-leg for one fill."""
+    operation_amount, balance_after = amount_and_balance
+    tx_id, order_id, submit_id = tx_order_submit
+    return WalutomatTimestampedHistoryItem(
+        item=VenueAccountHistoryItem(
+            item_id=item_id,
+            operation_type="MARKET_FX",
+            operation_amount=Decimal(operation_amount),
+            balance_after=Decimal(balance_after),
+            currency="PLN",
+            transaction_id=tx_id,
+            ordered_by="API/key" if submit_id is not None else "",
+            order_id=order_id,
+            submit_id=submit_id,
+            correcting_entry=False,
+            occurred_at=occurred_at,
         ),
         occurred_at=occurred_at,
     )
@@ -237,6 +265,7 @@ def _with_item(
         order_id=item.order_id,
         submit_id=item.submit_id,
         correcting_entry=item.correcting_entry if correcting_entry is None else correcting_entry,
+        occurred_at=item.occurred_at,
     )
     return replace(entry, item=updated)
 
@@ -299,6 +328,12 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
             "ord-4",
             "sub-filled-4",
         ),
+        _pln_fx_leg(
+            489,
+            datetime(2026, 11, 9, 9, 15, tzinfo=UTC),
+            ("-43.00", "0.00"),
+            ("tx-490", "ord-4", "sub-filled-4"),
+        ),
         _with_item(
             _fx_entry(
                 480,
@@ -312,12 +347,24 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
         _fx_entry(
             470, datetime(2026, 10, 20, 12, 0, tzinfo=UTC), ("10.00", "130.00"), "ext-web-1", None
         ),
+        _pln_fx_leg(
+            469,
+            datetime(2026, 10, 20, 12, 0, tzinfo=UTC),
+            ("-43.00", "43.00"),
+            ("tx-470", "ext-web-1", None),
+        ),
         _fx_entry(
             460,
             datetime(2026, 10, 1, 10, 0, tzinfo=UTC),
             ("10.00", "120.00"),
             "ord-3",
             "sub-filled-3",
+        ),
+        _pln_fx_leg(
+            459,
+            datetime(2026, 10, 1, 10, 0, tzinfo=UTC),
+            ("-43.00", "86.00"),
+            ("tx-460", "ord-3", "sub-filled-3"),
         ),
         _fx_entry(
             450,
@@ -326,6 +373,12 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
             "ord-2",
             "sub-filled-2",
         ),
+        _pln_fx_leg(
+            449,
+            datetime(2026, 9, 15, 10, 0, tzinfo=UTC),
+            ("-43.00", "129.00"),
+            ("tx-450", "ord-2", "sub-filled-2"),
+        ),
         _fx_entry(
             440,
             datetime(2026, 9, 1, 10, 0, tzinfo=UTC),
@@ -333,13 +386,26 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
             "ord-1",
             "sub-filled-1",
         ),
+        _pln_fx_leg(
+            439,
+            datetime(2026, 9, 1, 10, 0, tzinfo=UTC),
+            ("-43.00", "172.00"),
+            ("tx-440", "ord-1", "sub-filled-1"),
+        ),
         _with_item(
             _fx_entry(430, datetime(2026, 7, 20, 8, 0, tzinfo=UTC), ("40.00", "90.00"), None, None),
             operation_type="PAYIN",
         ),
         _with_item(
             _fx_entry(
-                420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("50.00", "50.00"), None, None
+                420, datetime(2026, 7, 18, 23, 30, tzinfo=UTC), ("215.00", "215.00"), None, None
+            ),
+            operation_type="PAYIN",
+            currency="PLN",
+        ),
+        _with_item(
+            _fx_entry(
+                418, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("50.00", "50.00"), None, None
             ),
             operation_type="PAYIN",
         ),
@@ -386,8 +452,11 @@ def test_clean_scan_calibrates_all_four_filled_orders_and_records_external_fx_ti
     assert first.calibrated_owned_order_count == 4
     assert first.pre_venue_failed_command_count == 1
     assert first.scanned_refused_command_count == 2
-    assert first.external_market_fx_row_count == 1
-    assert first.external_market_fx_timestamps_utc == ("2026-10-20T12:00:00Z",)
+    assert first.external_market_fx_row_count == 2
+    assert first.external_market_fx_timestamps_utc == (
+        "2026-10-20T12:00:00Z",
+        "2026-10-20T12:00:00Z",
+    )
     assert first.external_rows_with_submit_id_count == 0
     assert first.website_or_external_trades_carry_submit_id is False
     assert first.boundary_before_since_item_id == 420
@@ -398,7 +467,10 @@ def test_clean_scan_calibrates_all_four_filled_orders_and_records_external_fx_ti
     first_summary = first.to_public_log_summary()
     assert summary["first_scan"] == first_summary
     assert first_summary["schema"] == WALUTOMAT_SCAN_SCHEMA
-    assert first_summary["external_market_fx_timestamps_utc"] == ["2026-10-20T12:00:00Z"]
+    assert first_summary["external_market_fx_timestamps_utc"] == [
+        "2026-10-20T12:00:00Z",
+        "2026-10-20T12:00:00Z",
+    ]
     rendered = str(summary)
     assert "wallet-test-1" not in rendered
     assert "ext-web-1" not in rendered
@@ -438,7 +510,11 @@ def test_date_from_and_unfiltered_row_content_mismatch_is_refused() -> None:
 
     timestamp_only_df_rows = tuple(
         (
-            replace(row, occurred_at=row.occurred_at + timedelta(seconds=1))
+            replace(
+                row,
+                occurred_at=row.occurred_at + timedelta(seconds=1),
+                item=replace(row.item, occurred_at=row.occurred_at + timedelta(seconds=1)),
+            )
             if row.item.item_id == 470
             else row
         )
@@ -491,7 +567,7 @@ def test_genesis_with_old_refused_command_and_pre_since_submit_id_echo_is_refuse
         datetime(2026, 7, 18, 22, 0, tzinfo=UTC),
     )
     pre_since_echo = _fx_entry(
-        420,
+        418,
         datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
         ("50.00", "50.00"),
         "ext-old-fx",
@@ -512,7 +588,7 @@ def test_genesis_with_old_refused_command_and_pre_since_submit_id_echo_is_refuse
     assert "refused_or_unsettled_submit_id_on_venue" in report.refusals
 
     in_window_cmd_on_old_row = _fx_entry(
-        420,
+        418,
         datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
         ("50.00", "50.00"),
         "ext-old-fx-2",
@@ -557,6 +633,18 @@ async def test_non_monotone_timestamp_adapter_read_passes_clean_in_true_descendi
         "orderedBy": "API/key",
         "operationDetails": [{"key": "orderId", "value": "ord-1"}],
     }
+    row_499_pln = {
+        "historyItemId": 499,
+        "ts": "2026-11-09T10:00:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "-43.00 PLN",
+        "balanceAfter": "0.00 PLN",
+        "currency": "PLN",
+        "transactionId": "tx-500",
+        "submitId": "sub-filled-1",
+        "orderedBy": "API/key",
+        "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+    }
     row_420_old = {
         "historyItemId": 420,
         "ts": "2026-07-18T23:59:59Z",
@@ -581,11 +669,20 @@ async def test_non_monotone_timestamp_adapter_read_passes_clean_in_true_descendi
         "balanceAfter": "50.00 EUR",
         "currency": "EUR",
     }
+    row_399_pln_old = {
+        "historyItemId": 399,
+        "ts": "2026-07-18T22:50:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "43.00 PLN",
+        "balanceAfter": "43.00 PLN",
+        "currency": "PLN",
+    }
     queue = [
-        {"success": True, "result": [row_500, row_410_in_window]},
-        {"success": True, "result": []},
-        {"success": True, "result": [row_500, row_420_old]},
-        {"success": True, "result": [row_410_in_window, row_400_old]},
+        {"success": True, "result": [row_500, row_499_pln]},
+        {"success": True, "result": [row_410_in_window]},
+        {"success": True, "result": [row_500, row_499_pln]},
+        {"success": True, "result": [row_420_old, row_410_in_window]},
+        {"success": True, "result": [row_400_old, row_399_pln_old]},
     ]
 
     async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
@@ -600,7 +697,7 @@ async def test_non_monotone_timestamp_adapter_read_passes_clean_in_true_descendi
     window = await client.read_account_history_back_to(
         WALUTOMAT_SCAN_SINCE, end_item_id=500, item_limit=2, max_pages=5
     )
-    assert [row.item.item_id for row in window.unfiltered_rows] == [500, 420, 410, 400]
+    assert [row.item.item_id for row in window.unfiltered_rows] == [500, 499, 420, 410, 400, 399]
     population: SpotOwnedOrderPopulation = {
         "owned_order_ids": frozenset({"ord-1"}),
         "resolved_orders": ({"order_public_id": "order-pub-1", "exchange_order_id": "ord-1"},),
@@ -622,7 +719,7 @@ async def test_non_monotone_timestamp_adapter_read_passes_clean_in_true_descendi
         population=population,
         tip_before=tip_500,
         tip_after=tip_500,
-        venue_balances={"EUR": _bal("100.00")},
+        venue_balances={"EUR": _bal("100.00"), "PLN": _bal("0.00")},
         active_orders=(),
         history=window,
     )
@@ -647,7 +744,7 @@ def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refu
     """
     base_input = _clean_four_order_scan_input()
     assert base_input.history is not None
-    pln_payout = _with_item(
+    usd_payout = _with_item(
         _fx_entry(
             475,
             datetime(2026, 10, 21, 9, 0, tzinfo=UTC),
@@ -656,9 +753,9 @@ def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refu
             None,
         ),
         operation_type="PAYOUT",
-        currency="PLN",
+        currency="USD",
     )
-    pln_pre_since = _with_item(
+    usd_pre_since = _with_item(
         _fx_entry(
             415,
             datetime(2026, 7, 18, 22, 0, tzinfo=UTC),
@@ -667,44 +764,44 @@ def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refu
             None,
         ),
         operation_type="PAYIN",
-        currency="PLN",
+        currency="USD",
     )
-    rows_with_pln_unlinked = (
-        *base_input.history.unfiltered_rows[:3],
-        pln_payout,
-        *base_input.history.unfiltered_rows[3:],
+    rows_with_usd_unlinked = (
+        *base_input.history.unfiltered_rows[:4],
+        usd_payout,
+        *base_input.history.unfiltered_rows[4:],
     )
-    unlinked_pln_report = evaluate_walutomat_venue_scan(
+    unlinked_usd_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "USD": _bal("0.00")},
+            history=_window(rows_with_usd_unlinked),
+        )
+    )
+    assert "history_gap_or_incomplete" in unlinked_usd_report.refusals
+
+    rows_with_usd = (*rows_with_usd_unlinked, usd_pre_since)
+    missing_usd_report = evaluate_walutomat_venue_scan(
         replace(
             base_input,
             venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00")},
-            history=_window(rows_with_pln_unlinked),
+            history=_window(rows_with_usd),
         )
     )
-    assert "history_gap_or_incomplete" in unlinked_pln_report.refusals
+    assert missing_usd_report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "history_balance_chain_mismatch" in missing_usd_report.refusals
 
-    rows_with_pln = (*rows_with_pln_unlinked, pln_pre_since)
-    missing_pln_report = evaluate_walutomat_venue_scan(
+    explicit_usd_report = evaluate_walutomat_venue_scan(
         replace(
             base_input,
-            venue_balances={"EUR": _bal("139.80")},
-            history=_window(rows_with_pln),
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "USD": _bal("0.00")},
+            history=_window(rows_with_usd),
         )
     )
-    assert missing_pln_report.verdict == WALUTOMAT_REFUSED_VERDICT
-    assert "history_balance_chain_mismatch" in missing_pln_report.refusals
-
-    explicit_pln_report = evaluate_walutomat_venue_scan(
-        replace(
-            base_input,
-            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00")},
-            history=_window(rows_with_pln),
-        )
-    )
-    assert explicit_pln_report.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert explicit_usd_report.verdict == WALUTOMAT_CLEAN_VERDICT
 
     negative_prior_row = _with_item(
-        _fx_entry(420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("80.00", "50.00"), None, None),
+        _fx_entry(418, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("80.00", "50.00"), None, None),
         operation_type="PAYIN",
     )
     neg_prior_report = evaluate_walutomat_venue_scan(
@@ -720,6 +817,7 @@ def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refu
             base_input,
             venue_balances={
                 "EUR": _bal("139.80"),
+                "PLN": _bal("0.00"),
                 "CHF": _bal("10.00", available="6.00", reserved="4.00"),
             },
             active_orders=(),
@@ -731,7 +829,10 @@ def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refu
     bad_split = evaluate_walutomat_venue_scan(
         replace(
             base_input,
-            venue_balances={"EUR": _bal("139.80", available="100.00", reserved="10.00")},
+            venue_balances={
+                "EUR": _bal("139.80", available="100.00", reserved="10.00"),
+                "PLN": _bal("0.00"),
+            },
         )
     )
     assert "balance_split_inconsistent" in bad_split.refusals
@@ -751,7 +852,7 @@ def test_pre_since_boundary_row_mutation_changes_scan_digest() -> None:
     first_input = _clean_four_order_scan_input()
     assert first_input.history is not None
     altered_boundary = _with_item(
-        _fx_entry(420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("30.00", "50.00"), None, None),
+        _fx_entry(418, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("30.00", "50.00"), None, None),
         operation_type="PAYIN",
     )
     second_input = replace(
@@ -786,6 +887,7 @@ def test_high_precision_balances_do_not_collide_under_narrow_ambient_context() -
                 base_input,
                 venue_balances={
                     "EUR": _bal("139.80"),
+                    "PLN": _bal("0.00"),
                     "CHF": _bal("10000000000000000000000000000"),
                 },
             )
@@ -795,6 +897,7 @@ def test_high_precision_balances_do_not_collide_under_narrow_ambient_context() -
                 base_input,
                 venue_balances={
                     "EUR": _bal("139.80"),
+                    "PLN": _bal("0.00"),
                     "CHF": _bal("10000000000000000000000000001"),
                 },
             )
@@ -802,13 +905,13 @@ def test_high_precision_balances_do_not_collide_under_narrow_ambient_context() -
         scientific_hundred = evaluate_walutomat_venue_scan(
             replace(
                 base_input,
-                venue_balances={"EUR": _bal("139.80"), "CHF": _bal("1E+2")},
+                venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "CHF": _bal("1E+2")},
             )
         )
         fixed_hundred = evaluate_walutomat_venue_scan(
             replace(
                 base_input,
-                venue_balances={"EUR": _bal("139.80"), "CHF": _bal("100.00")},
+                venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "CHF": _bal("100.00")},
             )
         )
     assert chf_low.verdict == WALUTOMAT_CLEAN_VERDICT
@@ -949,10 +1052,16 @@ def test_untouched_currency_balance_and_credential_revision_bind_into_digest() -
     """
     base_input = _clean_four_order_scan_input()
     chf_ten = evaluate_walutomat_venue_scan(
-        replace(base_input, venue_balances={"EUR": _bal("139.80"), "CHF": _bal("10.00")})
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "CHF": _bal("10.00")},
+        )
     )
     chf_twenty = evaluate_walutomat_venue_scan(
-        replace(base_input, venue_balances={"EUR": _bal("139.80"), "CHF": _bal("20.00")})
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00"), "CHF": _bal("20.00")},
+        )
     )
     verified = verify_two_walutomat_venue_scans(chf_ten, chf_twenty)
 
@@ -1066,7 +1175,7 @@ def test_pinned_end_behind_tip_refuses_clean_and_detects_refused_submit_id_in_ne
         base_input,
         tip_before=tip_510,
         tip_after=tip_510,
-        venue_balances={"EUR": _bal("144.80")},
+        venue_balances={"EUR": _bal("144.80"), "PLN": _bal("0.00")},
         history=_window((newer_payin, *base_input.history.unfiltered_rows), end_item_id=500),
     )
     report = evaluate_walutomat_venue_scan(behind_tip)
@@ -1118,7 +1227,7 @@ def test_genesis_window_including_short_page_with_pre_since_rows_enforces_zero_s
     assert evaluate_walutomat_venue_scan(genesis_with_pre_since).verdict == WALUTOMAT_CLEAN_VERDICT
 
     nonzero_prior_pre_since = _with_item(
-        _fx_entry(420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("30.00", "50.00"), None, None),
+        _fx_entry(418, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("30.00", "50.00"), None, None),
         operation_type="PAYIN",
     )
     bad_short_genesis = replace(
@@ -1654,64 +1763,453 @@ def test_market_fx_transaction_id_missing_or_contradictory_attribution_refuses()
     )
     assert "market_fx_missing_transaction_id" in missing_tx.refusals
 
-    same_sign_pln_leg = WalutomatTimestampedHistoryItem(
-        item=VenueAccountHistoryItem(
-            item_id=489,
-            operation_type="MARKET_FX",
-            operation_amount=Decimal("43.20"),
-            balance_after=Decimal("43.20"),
-            currency="PLN",
-            transaction_id="tx-490",
-            ordered_by="API/key",
-            order_id="ord-4",
-            submit_id="sub-filled-4",
-            correcting_entry=False,
-        ),
-        occurred_at=datetime(2026, 11, 9, 9, 15, tzinfo=UTC),
+    same_sign_rows = tuple(
+        (
+            replace(
+                row,
+                item=replace(
+                    row.item,
+                    operation_amount=Decimal("43.00"),
+                    balance_after=Decimal("86.00"),
+                ),
+            )
+            if row.item.item_id == 489
+            else row
+        )
+        for row in rows
     )
     same_sign = evaluate_walutomat_venue_scan(
         replace(
             base_input,
-            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("43.20")},
-            history=_window((*rows[:2], same_sign_pln_leg, *rows[2:]), reached_genesis=True),
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("86.00")},
+            history=_window(same_sign_rows, reached_genesis=True),
         )
     )
     assert "market_fx_transaction_inconsistent" in same_sign.refusals
 
-    nan_leg = replace(
-        same_sign_pln_leg,
-        item=replace(same_sign_pln_leg.item, operation_amount=Decimal("NaN")),
+    nan_rows = tuple(
+        (
+            replace(row, item=replace(row.item, operation_amount=Decimal("NaN")))
+            if row.item.item_id == 489
+            else row
+        )
+        for row in rows
     )
     nan_tx = evaluate_walutomat_venue_scan(
         replace(
             base_input,
-            history=_window((*rows[:2], nan_leg, *rows[2:]), reached_genesis=True),
+            history=_window(nan_rows, reached_genesis=True),
         )
     )
     assert "market_fx_transaction_inconsistent" in nan_tx.refusals
     assert "malformed_venue_payload" in nan_tx.refusals
 
-    valid_pln_leg = replace(
-        same_sign_pln_leg,
-        item=replace(
-            same_sign_pln_leg.item,
-            operation_amount=Decimal("-43.20"),
-            balance_after=Decimal("0.00"),
-        ),
-    )
-    pln_seed = _with_item(
-        _fx_entry(415, datetime(2026, 7, 18, 22, 0, tzinfo=UTC), ("43.20", "43.20"), None, None),
-        operation_type="PAYIN",
-        currency="PLN",
-    )
     valid_two_leg = evaluate_walutomat_venue_scan(
         replace(
             base_input,
-            history=_window(
-                (*rows[:2], valid_pln_leg, *rows[2:], pln_seed),
-                reached_genesis=True,
-            ),
+            history=_window(rows, reached_genesis=True),
         )
     )
     assert valid_two_leg.verdict == WALUTOMAT_CLEAN_VERDICT
     assert verify_two_walutomat_venue_scans(valid_two_leg, valid_two_leg).verified_clean is True
+
+
+@pytest.mark.asyncio
+async def test_history_oldest_edge_and_scan_digest_are_invariant_across_page_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oldest pre-since edge and scan digest stay identical across page sizes 1, 2, 3, 5, 200.
+
+    Given: A multi-currency ledger containing one in-window two-leg ``MARKET_FX``
+        fill (``500`` ``EUR``, ``499`` ``PLN``), each active currency's newest
+        pre-``since`` row (``450`` ``EUR``, ``440`` ``PLN``), an untouched currency's
+        pre-``since`` row (``445`` ``USD``), and older pre-``since`` rows below them
+        (``430`` ``EUR`` with ``correctingEntry=True`` and ``420`` ``PLN`` with
+        unsupported ``LEGACY_BONUS``),
+    When: ``read_account_history_back_to`` and ``evaluate_walutomat_venue_scan`` run
+        at ``item_limit`` 1, 2, 3, 5, and 200,
+    Then: Every page size keeps only ``[500, 499, 450, 440]``, ignores the older
+        pre-``since`` rows, reports ``reached_genesis=False``, and yields the exact
+        same ``WALUTOMAT_CLEAN_VERDICT`` and ``scan_digest``, while untrimmed
+        histories or invalid ``truncated_currencies`` fail closed.
+    """
+    full_ledger: list[dict[str, object]] = [
+        {
+            "historyItemId": 500,
+            "ts": "2026-11-09T10:00:00Z",
+            "operationType": "MARKET_FX",
+            "operationAmount": "10.00 EUR",
+            "balanceAfter": "60.00 EUR",
+            "currency": "EUR",
+            "transactionId": "tx-500",
+            "submitId": "sub-filled-1",
+            "orderedBy": "API/key",
+            "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+        },
+        {
+            "historyItemId": 499,
+            "ts": "2026-11-09T10:00:00Z",
+            "operationType": "MARKET_FX",
+            "operationAmount": "-43.00 PLN",
+            "balanceAfter": "57.00 PLN",
+            "currency": "PLN",
+            "transactionId": "tx-500",
+            "submitId": "sub-filled-1",
+            "orderedBy": "API/key",
+            "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+        },
+        {
+            "historyItemId": 450,
+            "ts": "2026-07-18T23:30:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "20.00 EUR",
+            "balanceAfter": "50.00 EUR",
+            "currency": "EUR",
+        },
+        {
+            "historyItemId": 445,
+            "ts": "2026-07-18T23:15:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "15.00 USD",
+            "balanceAfter": "15.00 USD",
+            "currency": "USD",
+        },
+        {
+            "historyItemId": 440,
+            "ts": "2026-07-18T23:00:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "30.00 PLN",
+            "balanceAfter": "100.00 PLN",
+            "currency": "PLN",
+        },
+        {
+            "historyItemId": 430,
+            "ts": "2026-07-17T10:00:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "30.00 EUR",
+            "balanceAfter": "30.00 EUR",
+            "currency": "EUR",
+            "correctingEntry": True,
+        },
+        {
+            "historyItemId": 420,
+            "ts": "2026-07-16T10:00:00Z",
+            "operationType": "LEGACY_BONUS",
+            "operationAmount": "70.00 PLN",
+            "balanceAfter": "70.00 PLN",
+            "currency": "PLN",
+        },
+    ]
+    in_window_ledger = [row for row in full_ledger if str(row["ts"]) >= "2026-07-19T00:00:00Z"]
+    client = WalutomatExchangeClient()
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        assert headers["X-API-Key"] == "k"
+        source = in_window_ledger if "dateFrom=" in url else full_ledger
+        cursor: int | None = None
+        limit = 200
+        for part in url.split("?", 1)[1].split("&"):
+            key, val = part.split("=", 1)
+            if key == "continueFrom":
+                cursor = int(val)
+            elif key == "itemLimit":
+                limit = int(val)
+        sliced = [
+            row for row in source if cursor is None or int(str(row["historyItemId"])) < cursor
+        ][:limit]
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "result": sliced},
+        )
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda *_args: {"X-API-Key": "k"})
+
+    population: SpotOwnedOrderPopulation = {
+        "owned_order_ids": frozenset({"ord-1"}),
+        "resolved_orders": ({"order_public_id": "order-pub-1", "exchange_order_id": "ord-1"},),
+        "unresolved_lineage": (),
+        "blocked_order_ids": frozenset(),
+        "other_exchange_unidentified_orders": (),
+        "commands": (_settled_command(1),),
+        "excluded_command_public_ids": frozenset(),
+        "excluded_client_order_ids": frozenset(),
+        "retired_command_public_ids": (),
+    }
+    digests: set[str] = set()
+    for page_size in (1, 2, 3, 5, 200):
+        window = await client.read_account_history_back_to(
+            WALUTOMAT_SCAN_SINCE,
+            end_item_id=500,
+            item_limit=page_size,
+            max_pages=20,
+        )
+        assert [row.item.item_id for row in window.unfiltered_rows] == [500, 499, 450, 440]
+        assert window.reached_genesis is False
+        assert window.reached_before_since is True
+        assert window.truncated_currencies == frozenset()
+        tip_500 = _tip(window.unfiltered_rows[0].item)
+        report = evaluate_walutomat_venue_scan(
+            WalutomatVenueScanInput(
+                wallet_public_id="wallet-test-1",
+                credential_public_id="cred-test-1",
+                credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+                credential_type="rsa_pem",
+                mode="live",
+                population=population,
+                tip_before=tip_500,
+                tip_after=tip_500,
+                venue_balances={
+                    "EUR": _bal("60.00"),
+                    "PLN": _bal("57.00"),
+                    "USD": _bal("15.00"),
+                },
+                active_orders=(),
+                history=window,
+            )
+        )
+        assert report.verdict == WALUTOMAT_CLEAN_VERDICT
+        digests.add(report.scan_digest)
+    assert len(digests) == 1
+
+    pinned_below_head = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE,
+        end_item_id=499,
+        item_limit=1,
+        max_pages=20,
+    )
+    assert [row.item.item_id for row in pinned_below_head.unfiltered_rows] == [500, 499, 450, 440]
+
+    extra_older = _with_item(
+        _fx_entry(410, datetime(2026, 7, 15, 10, 0, tzinfo=UTC), ("30.00", "30.00"), None, None),
+        operation_type="PAYIN",
+    )
+    untrimmed = replace(window, unfiltered_rows=(*window.unfiltered_rows, extra_older))
+    untrimmed_report = evaluate_walutomat_venue_scan(
+        WalutomatVenueScanInput(
+            wallet_public_id="wallet-test-1",
+            credential_public_id="cred-test-1",
+            credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+            credential_type="rsa_pem",
+            mode="live",
+            population=population,
+            tip_before=_tip(window.unfiltered_rows[0].item),
+            tip_after=_tip(window.unfiltered_rows[0].item),
+            venue_balances={"EUR": _bal("60.00"), "PLN": _bal("57.00")},
+            active_orders=(),
+            history=untrimmed,
+        )
+    )
+    assert "history_gap_or_incomplete" in untrimmed_report.refusals
+
+    forged_trunc = replace(
+        window,
+        unfiltered_rows=window.unfiltered_rows[:2],
+        reached_before_since=False,
+        reached_genesis=True,
+        truncated_currencies=frozenset({"EUR"}),
+    )
+    forged_report = evaluate_walutomat_venue_scan(
+        WalutomatVenueScanInput(
+            wallet_public_id="wallet-test-1",
+            credential_public_id="cred-test-1",
+            credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+            credential_type="rsa_pem",
+            mode="live",
+            population=population,
+            tip_before=_tip(window.unfiltered_rows[0].item),
+            tip_after=_tip(window.unfiltered_rows[0].item),
+            venue_balances={"EUR": _bal("60.00"), "PLN": _bal("57.00")},
+            active_orders=(),
+            history=forged_trunc,
+        )
+    )
+    assert "history_gap_or_incomplete" in forged_report.refusals
+
+    non_genesis_trunc = replace(window, truncated_currencies=frozenset({"EUR"}))
+    non_genesis_trunc_report = evaluate_walutomat_venue_scan(
+        WalutomatVenueScanInput(
+            wallet_public_id="wallet-test-1",
+            credential_public_id="cred-test-1",
+            credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+            credential_type="rsa_pem",
+            mode="live",
+            population=population,
+            tip_before=_tip(window.unfiltered_rows[0].item),
+            tip_after=_tip(window.unfiltered_rows[0].item),
+            venue_balances={"EUR": _bal("60.00"), "PLN": _bal("57.00")},
+            active_orders=(),
+            history=non_genesis_trunc,
+        )
+    )
+    assert "history_gap_or_incomplete" in non_genesis_trunc_report.refusals
+
+    idle_ledger = [full_ledger[2], full_ledger[4], full_ledger[5]]
+    in_window_ledger.clear()
+    full_ledger[:] = idle_ledger
+    idle_win_1 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, item_limit=1, max_pages=5
+    )
+    idle_win_3 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, item_limit=3, max_pages=5
+    )
+    assert [r.item.item_id for r in idle_win_1.unfiltered_rows] == [450]
+    assert [r.item.item_id for r in idle_win_3.unfiltered_rows] == [450]
+    assert idle_win_3.reached_genesis is False
+
+
+def test_in_window_market_fx_exchange_with_mismatched_transaction_ids_refuses() -> None:
+    """In-window single-leg or mismatched-transaction-id MARKET_FX rows refuse; edge anchor passes.
+
+    Given: The clean 4-order fixture where (a) the two legs of ``ord-4`` carry
+        distinct ``transaction_id`` values (``tx-490`` on ``EUR`` and ``tx-489-other``
+        on ``PLN``), (b) an untruncated ``reached_genesis=True`` scan has a 1-leg
+        pre-``since`` ``MARKET_FX`` row, and (c) a non-genesis pre-``since`` edge
+        has a 1-leg ``MARKET_FX`` anchor row whose partner lies older than the
+        other currency's cutoff,
+    When: ``evaluate_walutomat_venue_scan`` evaluates each case,
+    Then: Cases (a) and (b) refuse ``market_fx_transaction_inconsistent``, while
+        the pre-``since`` boundary anchor in (c) passes cleanly.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    rows = base_input.history.unfiltered_rows
+
+    split_tx_rows = tuple(
+        (
+            replace(row, item=replace(row.item, transaction_id="tx-489-other"))
+            if row.item.item_id == 489
+            else row
+        )
+        for row in rows
+    )
+    split_report = evaluate_walutomat_venue_scan(
+        replace(base_input, history=_window(split_tx_rows))
+    )
+    assert split_report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "market_fx_transaction_inconsistent" in split_report.refusals
+
+    boundary_fx_anchor = WalutomatTimestampedHistoryItem(
+        item=VenueAccountHistoryItem(
+            item_id=418,
+            operation_type="MARKET_FX",
+            operation_amount=Decimal("50.00"),
+            balance_after=Decimal("50.00"),
+            currency="EUR",
+            transaction_id="tx-old-boundary",
+            ordered_by="",
+            order_id="ext-pre-since-1",
+            submit_id=None,
+            correcting_entry=False,
+            occurred_at=datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
+        ),
+        occurred_at=datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
+    )
+    rows_with_boundary_fx = (*rows[:-1], boundary_fx_anchor)
+
+    genesis_single_leg = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            history=_window(rows_with_boundary_fx, reached_genesis=True),
+        )
+    )
+    assert genesis_single_leg.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "market_fx_transaction_inconsistent" in genesis_single_leg.refusals
+
+    non_genesis_boundary = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            history=_window(rows_with_boundary_fx, reached_genesis=False),
+        )
+    )
+    assert non_genesis_boundary.verdict == WALUTOMAT_CLEAN_VERDICT
+
+    capped_incomplete = replace(
+        base_input,
+        history=WalutomatHistoryWindowRead(
+            unfiltered_rows=rows[:2],
+            date_from_rows=rows[:2],
+            end_item_id=500,
+            end_item_found=True,
+            reached_before_since=False,
+            reached_genesis=False,
+            pages_read=1,
+            date_from_complete=False,
+        ),
+    )
+    capped_report = evaluate_walutomat_venue_scan(capped_incomplete)
+    assert "history_gap_or_incomplete" in capped_report.refusals
+    assert "market_fx_transaction_inconsistent" not in capped_report.refusals
+
+
+def test_tip_timestamp_missing_mismatched_or_rotated_refuses_and_changes_digest() -> None:
+    """Tip timestamp must be timezone-aware, match row 0, and participate in scan_digest.
+
+    Given: The clean 4-order fixture with (a) missing ``occurred_at`` on ``tip_after``,
+        (b) naive ``occurred_at`` on ``tip_after``, (c) ``entry.item.occurred_at``
+        disagreeing with ``entry.occurred_at``, (d) ``tip_after.items[0].occurred_at``
+        shifted by 1 second against ``rows[0].occurred_at``, and (e) ``tip_before``
+        advancing from a prior tip with two different ``occurred_at`` timestamps,
+    When: ``evaluate_walutomat_venue_scan`` runs on each case,
+    Then: Missing or naive timestamps refuse ``malformed_venue_payload``, a shifted
+        ``tip_after`` timestamp refuses ``history_gap_or_incomplete``, and changing
+        ``tip_before``'s timestamp changes ``scan_digest``.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    head_entry = base_input.history.unfiltered_rows[0]
+
+    missing_ts_tip = _tip(replace(head_entry.item, occurred_at=None))
+    missing_ts_report = evaluate_walutomat_venue_scan(
+        replace(base_input, tip_before=missing_ts_tip, tip_after=missing_ts_tip)
+    )
+    assert "malformed_venue_payload" in missing_ts_report.refusals
+    assert "history_gap_or_incomplete" in missing_ts_report.refusals
+
+    naive_ts_tip = _tip(replace(head_entry.item, occurred_at=datetime(2026, 11, 9, 9, 15)))
+    naive_ts_report = evaluate_walutomat_venue_scan(
+        replace(base_input, tip_before=naive_ts_tip, tip_after=naive_ts_tip)
+    )
+    assert "malformed_venue_payload" in naive_ts_report.refusals
+
+    inconsistent_entry = replace(
+        head_entry,
+        item=replace(head_entry.item, occurred_at=head_entry.occurred_at + timedelta(seconds=5)),
+    )
+    inconsistent_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            history=_window((inconsistent_entry, *base_input.history.unfiltered_rows[1:])),
+        )
+    )
+    assert "malformed_venue_payload" in inconsistent_report.refusals
+
+    shifted_tip = _tip(
+        replace(head_entry.item, occurred_at=head_entry.occurred_at + timedelta(seconds=1))
+    )
+    shifted_report = evaluate_walutomat_venue_scan(
+        replace(base_input, tip_before=shifted_tip, tip_after=shifted_tip)
+    )
+    assert shifted_report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert shifted_report.is_current_tip is False
+    assert shifted_report.reads_complete is False
+    assert "history_gap_or_incomplete" in shifted_report.refusals
+
+    older_tip_a = _tip(
+        replace(
+            head_entry.item,
+            item_id=499,
+            occurred_at=datetime(2026, 11, 9, 9, 14, 0, tzinfo=UTC),
+        )
+    )
+    older_tip_b = _tip(
+        replace(
+            head_entry.item,
+            item_id=499,
+            occurred_at=datetime(2026, 11, 9, 9, 14, 1, tzinfo=UTC),
+        )
+    )
+    adv_a = evaluate_walutomat_venue_scan(replace(base_input, tip_before=older_tip_a))
+    adv_b = evaluate_walutomat_venue_scan(replace(base_input, tip_before=older_tip_b))
+    assert adv_a.scan_digest != adv_b.scan_digest
