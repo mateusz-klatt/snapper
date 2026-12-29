@@ -544,9 +544,9 @@ def _spot_legs_match(
     """Confirm exact two-leg plain Spot posting match with opposing signed amounts."""
     if len(legs) != 2:
         return False
-    first_leg, second_leg = legs[0], legs[1]
-    if Decimal(first_leg.ledger_time_text) != Decimal(second_leg.ledger_time_text):
+    if len({Decimal(leg.ledger_time_text) for leg in legs}) != 1:
         return False
+    first_leg, second_leg = legs[0], legs[1]
     base_code, quote_code = pair
     if {first_leg.asset, second_leg.asset} != {base_code, quote_code}:
         return False
