@@ -31461,9 +31461,13 @@ class SQLAlchemyRepository(Repository):
             RuntimeError: When multiple active create/submit rows match.
         """
         async with self.session() as s:
-            effective_fill_scope = await self._with_resolved_fill_alert_mode(
-                s, exchange, fill_alert_scope
-            )
+            effective_fill_scope = fill_alert_scope
+            if fill_alert_scope is not None and fill_alert_scope.user_public_id is None:
+                effective_fill_scope = await self._with_resolved_fill_alert_mode(
+                    s, exchange, fill_alert_scope
+                )
+                if effective_fill_scope is None:
+                    return None
             result = await s.execute(
                 select(TradeCommand).where(
                     *_fill_alert_scope(effective_fill_scope, self.dialect_name),
@@ -31489,25 +31493,29 @@ class SQLAlchemyRepository(Repository):
         self,
         session: AsyncSession,
         exchange: str,
-        fill_alert_scope: FillAlertScope | None,
+        fill_alert_scope: FillAlertScope,
     ) -> FillAlertScope | None:
-        """Infer execution mode from venue or durable wallet metadata when omitted.
+        """Require a proven execution mode for user-less fill-alert command attribution.
+
+        Only called when ``fill_alert_scope.user_public_id`` is ``None`` so
+        normal authored fills execute the exact single-query ``master`` path
+        without touching ``wallets``.
 
         Args:
             session: Open caller-owned async session.
             exchange: Execution venue name.
-            fill_alert_scope: Optional fill-alert scope from ``OrderFillFullRule``.
+            fill_alert_scope: User-less fill-alert scope from ``OrderFillFullRule``.
 
         Returns:
-            Scope populated with ``mode`` when determinable from ``exchange`` or
-            the active ``Wallet`` row, otherwise the original scope unchanged.
+            Scope populated with a known ``mode``, or ``None`` (fail closed)
+            when the wallet's mode cannot be proven.
         """
-        if fill_alert_scope is None or fill_alert_scope.mode is not None:
+        if fill_alert_scope.mode is not None:
             return fill_alert_scope
         if exchange == ExchangeEnum.PAPER.value:
             return replace(fill_alert_scope, mode=ExecutionModeEnum.PAPER.value)
         if not fill_alert_scope.wallet_public_id:
-            return fill_alert_scope
+            return None
         is_paper = await session.scalar(
             select(Wallet.is_paper)
             .where(
@@ -31518,7 +31526,7 @@ class SQLAlchemyRepository(Repository):
             .limit(1)
         )
         if is_paper is None:
-            return fill_alert_scope
+            return None
         mode = ExecutionModeEnum.PAPER.value if is_paper else ExecutionModeEnum.LIVE.value
         return replace(fill_alert_scope, mode=mode)
 

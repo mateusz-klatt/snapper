@@ -361,6 +361,8 @@ async def test_restarted_executor_fill_alert_resolves_recipient_in_notify_withou
         ("other_instrument", [{"instrument": "ETH-EUR"}], False, {}),
         ("other_side", [{"side": "sell"}], False, {}),
         ("other_exchange_order_id", [{"exchange_order_id": "ex-other"}], False, {}),
+        ("unacknowledged_command", [{"exchange_order_id": None}], False, {}),
+        ("unknown_wallet_mode", [{}], None, {}),
         ("paper_command_for_live_wallet", [{"mode": "paper"}], False, {}),
         (
             "live_command_for_paper_wallet",
@@ -396,6 +398,21 @@ async def test_restarted_executor_fill_alert_resolves_recipient_in_notify_withou
             True,
             {"wallet_public_id": _PAPER_WALLET},
         ),
+        (
+            "ambiguous_acknowledged_and_unacknowledged",
+            [
+                {"public_id": _CMD_ID, "mode": "paper", "wallet_public_id": _PAPER_WALLET},
+                {
+                    "public_id": _CMD_ID_2,
+                    "mode": "paper",
+                    "wallet_public_id": _PAPER_WALLET,
+                    "exchange_order_id": None,
+                    "user_public_id": _OTHER_AUTHOR,
+                },
+            ],
+            True,
+            {"wallet_public_id": _PAPER_WALLET},
+        ),
     ],
     ids=lambda val: val if isinstance(val, str) else "",
 )
@@ -403,14 +420,14 @@ async def test_recovered_fill_alert_fails_closed_on_conflicting_scope_or_ambigui
     tmp_path: Path,
     scenario: str,
     commands: list[dict[str, object]],
-    wallet_is_paper: bool,
+    wallet_is_paper: bool | None,
     event_overrides: dict[str, object],
 ) -> None:
-    """Missing, conflicting, cross-mode, or ambiguous commands never substitute another user.
+    """Missing, unacknowledged, cross-mode, unknown-mode, or ambiguous commands fail closed.
 
     Given: A SQLite command journal populated with one of the negative provenance scenarios.
     When: ``OrderFillFullRule`` evaluates a recovered final execution lacking ``user_public_id``.
-    Then: It fails closed and returns no alert rows.
+    Then: It fails closed immediately in a single lookup and returns no alert rows.
     """
     del scenario
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'fail_closed.db'}")
@@ -418,68 +435,44 @@ async def test_recovered_fill_alert_fails_closed_on_conflicting_scope_or_ambigui
     try:
         wallet_id = str(event_overrides.get("wallet_public_id", _WALLET))
         async with repo.session() as session:
-            session.add(_wallet_row(public_id=wallet_id, label="target", is_paper=wallet_is_paper))
+            if wallet_is_paper is not None:
+                session.add(
+                    _wallet_row(public_id=wallet_id, label="target", is_paper=wallet_is_paper)
+                )
             for cmd in commands:
                 session.add(_create_command(cmd))
             await session.commit()
 
         fill = _recovered_fill_event(event_overrides)
-        with patch(
-            "snapper.application.notify.rules.order_fill_full.asyncio.sleep",
-            new=AsyncMock(),
-        ):
-            rows = await OrderFillFullRule().evaluate(_TOPIC, fill.publish_to(_TOPIC), repo, _NOW)
+        rows = await OrderFillFullRule().evaluate(_TOPIC, fill.publish_to(_TOPIC), repo, _NOW)
         assert rows == []
     finally:
         await repo.engine.dispose()
 
 
-async def test_recovered_fill_alert_handles_unacknowledged_command_and_late_conflict(
+async def test_authored_fill_takes_master_single_query_path_without_wallet_lookup(
     tmp_path: Path,
 ) -> None:
-    """Accept a sole unacknowledged command after retries, but reject a late venue-ID conflict.
+    """Fills that already carry a user never execute a second query against ``wallets``.
 
-    Given: A live wallet and one active CREATE command whose ``exchange_order_id`` is ``None``
-        when a recovered final execution with venue ID ``ex-1`` arrives.
-    When: First evaluated while the command remains sole and unacknowledged, and again when
-        a competing venue ID ``ex-other`` lands during the retry window.
-    Then: The sole unacknowledged command alerts ``_AUTHOR`` once, while the late conflicting
-        venue ID prevents alerting.
+    Given: A SQLite database with a matching authored CREATE command whose ``wallets``
+        table has been dropped.
+    When: ``OrderFillFullRule`` evaluates a final execution carrying ``user_public_id``.
+    Then: The rule resolves the command and emits one alert without touching ``wallets``.
     """
-    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'unack.db'}")
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'authored_single.db'}")
     await repo.create_all()
     try:
         async with repo.session() as session:
-            session.add(_wallet_row(public_id=_WALLET, label="live-main", is_paper=False))
-            session.add(_create_command({"exchange_order_id": None}))
+            session.add(_create_command())
+            await session.execute(text("DROP TABLE wallets"))
             await session.commit()
 
-        fill = _recovered_fill_event()
-        with patch(
-            "snapper.application.notify.rules.order_fill_full.asyncio.sleep",
-            new=AsyncMock(),
-        ):
-            rows = await OrderFillFullRule().evaluate(_TOPIC, fill.publish_to(_TOPIC), repo, _NOW)
-        assert [row["user_public_id"] for row in rows] == [_AUTHOR]
-
-        async def _write_conflicting_venue_id(_delay: float) -> None:
-            async with repo.session() as session:
-                await session.execute(
-                    text(
-                        "UPDATE trade_commands SET exchange_order_id = 'ex-other' WHERE public_id = :pid"
-                    ),
-                    {"pid": _CMD_ID},
-                )
-                await session.commit()
-
-        with patch(
-            "snapper.application.notify.rules.order_fill_full.asyncio.sleep",
-            new=AsyncMock(side_effect=_write_conflicting_venue_id),
-        ):
-            conflict_rows = await OrderFillFullRule().evaluate(
-                _TOPIC, fill.publish_to(_TOPIC), repo, _NOW
-            )
-        assert conflict_rows == []
+        fill = _recovered_fill_event({"user_public_id": _AUTHOR})
+        rows = await OrderFillFullRule().evaluate(_TOPIC, fill.publish_to(_TOPIC), repo, _NOW)
+        assert len(rows) == 1
+        assert rows[0]["user_public_id"] == _AUTHOR
+        assert rows[0]["dedup_key"] == f"order_fill_full.command.{_CMD_ID}"
     finally:
         await repo.engine.dispose()
 
@@ -499,6 +492,7 @@ async def test_command_lookup_failure_preserves_executor_fill_and_cancel_recover
     await repo.create_all()
     try:
         async with repo.session() as session:
+            session.add(_wallet_row(public_id=_WALLET, label="live-main", is_paper=False))
             await session.execute(text("DROP TABLE trade_commands"))
             await session.commit()
 
