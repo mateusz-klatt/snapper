@@ -731,57 +731,40 @@ def test_certificate_rejects_inconsistent_verdict_payloads() -> None:
         replace(matched, status="incomplete", reason="unexpected")
 
 
-def test_certificate_passes_reference_prices_to_leveraged_replay() -> None:
-    """Value an independently priced collateral debit through the certificate boundary.
+def test_certificate_settles_a_trade_with_leverage() -> None:
+    """Pass the leverage of every execution and its proof on to the comparison.
 
-    Given a leveraged round trip with an opening fee in EURC and collateral in XRP,
-    When the request supplies proof of leverage and a price for the exact debit,
-    Then the certificate matches, while the same debit without its price is refused.
+    Given a trade with leverage whose opening fee was booked in EURC and paid with its coin,
+    When the leverage of every execution is proven, or when it isn't,
+    Then the certificate matches with the coin that Kraken took, or it is refused.
     """
-    collateral = CashAsset("spot", "currency", "XXRP")
-    open_charge = replace(
-        _posting("open", "buy-ref", "110", _EURC, ("0", "0.02", "0")),
-        ledger_type="margin",
-        subtype="",
+    rows = (
+        ("close", "sell-ref", "120.125", _QUOTE, ("1", "0.03", "100.97")),
+        ("open", "buy-ref", "110", _EURC, ("0", "0.02", "500")),
+        ("debit", "buy-ref", "110.00", _BASE, ("-0.002", "0", "0.998")),
+        ("credit", "buy-ref", "110.0", _EURC, ("0.02", "0", "500.02")),
     )
-    close_charge = replace(
-        _posting("close", "sell-ref", "120.125", _QUOTE, ("1", "0.03", "100.97")),
-        ledger_type="margin",
-        subtype="",
+    postings = tuple(
+        replace(
+            _posting(*row),
+            ledger_type="margin" if row[0] in ("open", "close") else "collateralconversion",
+            subtype="",
+        )
+        for row in rows
     )
-    credit = replace(
-        _posting("credit", "buy-ref", "110.0", _EURC, ("0.02", "0", "0.02")),
-        ledger_type="collateralconversion",
-        subtype="",
-    )
-    debit = replace(
-        _posting("debit", "buy-ref", "110.00", collateral, ("-0.01", "0", "0.99")),
-        ledger_type="collateralconversion",
-        subtype="",
-    )
-    anchor = replace(
-        _ANCHOR,
-        balances=(
-            _ANCHOR.balances[0],
-            _ANCHOR.balances[1],
-            CashBalance(_EURC, "0"),
-            CashBalance(collateral, "1"),
-        ),
-    )
-    current = replace(
-        _CURRENT,
-        balances=(
-            _CURRENT.balances[0],
-            CashBalance(_QUOTE, "100.97"),
-            CashBalance(_EURC, "0"),
-            CashBalance(collateral, "0.99"),
-        ),
-    )
+    euros, coins, stable = Decimal("100.97"), Decimal("0.998"), Decimal(500)
     request = replace(
         _REQUEST,
-        anchor=anchor,
-        current=current,
-        ledger_rows=(close_charge, open_charge, debit, credit),
+        anchor=replace(_ANCHOR, balances=(CashBalance(_BASE, "1"), *_ANCHOR.balances[1:])),
+        current=replace(
+            _CURRENT,
+            balances=(
+                CashBalance(_BASE, "0.998"),
+                CashBalance(_QUOTE, "100.97"),
+                _CURRENT.balances[2],
+            ),
+        ),
+        ledger_rows=postings,
         execution_rows=(
             replace(
                 _BUY,
@@ -795,21 +778,21 @@ def test_certificate_passes_reference_prices_to_leveraged_replay() -> None:
         ),
         interval_margin_free_proven=False,
         execution_leverage_proven=True,
-        posting_streams={
-            **_REQUEST.posting_streams,
-            ("currency", "EURC"): "spot",
-            ("currency", "XXRP"): "spot",
-        },
+        posting_streams={**_REQUEST.posting_streams, ("currency", "EURC"): "spot"},
         posting_rules=(
-            *_REQUEST.posting_rules,
+            CashHalfUpPolicy(_BASE, 8, 8),
+            CashHalfUpPolicy(_QUOTE, 4, 4),
             CashHalfUpPolicy(_EURC, 6, 6),
-            CashHalfUpPolicy(collateral, 8, 8),
         ),
-        reference_prices={"debit": "2"},
     )
     result = certify_cash_cut(request)
     assert (result.status, result.reason) == ("matched", None)
-    total = Decimal("0.99")
-    assert CashComparison(collateral, total, total, total) in result.comparisons
-    _assert_incomplete(replace(request, reference_prices={}), "conversion_price_missing")
-    _assert_incomplete(replace(request, reference_prices={"debit": "2e0"}), "invalid_decimal")
+    assert set(result.venue_ledger_ids) == {"debit", "credit", "open", "close"}
+    assert result.comparisons == (
+        CashComparison(_BASE, coins, coins, coins),
+        CashComparison(_QUOTE, euros, euros, euros),
+        CashComparison(_EURC, stable, stable, stable),
+    )
+    _assert_incomplete(
+        replace(request, execution_leverage_proven=False), "interval_margin_not_excluded"
+    )

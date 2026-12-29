@@ -1,4 +1,4 @@
-"""Published Kraken examples and synthetic leveraged round trips."""
+"""Published Kraken examples and synthetic trades with leverage."""
 
 from dataclasses import replace
 from datetime import UTC
@@ -80,14 +80,12 @@ def _recorded_trips(aliases: tuple[str, ...]) -> RoundTripRequest:
         for row in fixture.ledgers
         if row.refid in aliases
     ]
-    return RoundTripRequest(trades=trades, postings=rows, decimals=_DECIMALS, reference_prices={})
+    return RoundTripRequest(trades=trades, postings=rows, decimals=_DECIMALS)
 
 
 _ENTRY = _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0200"))
 _EXIT = _posting("close", "30000", "margin", "ZEUR", ("1.0000", "0.0300"))
-_TRIP = RoundTripRequest(
-    trades=(_OPEN, _CLOSE), postings=(_ENTRY, _EXIT), decimals=_DECIMALS, reference_prices={}
-)
+_TRIP = RoundTripRequest(trades=(_OPEN, _CLOSE), postings=(_ENTRY, _EXIT), decimals=_DECIMALS)
 _EURC_ENTRY = replace(_ENTRY, asset="EURC", amount_text="0.000000", fee_text="0.020000")
 _CREDIT = _posting("open", "1.0", "collateralconversion", "EURC", ("0.020000", "0.000000"))
 _DEBIT = _posting("open", "1.00", "collateralconversion", "ZEUR", ("-0.0200", "0.0000"))
@@ -136,40 +134,84 @@ def test_interleaved_long_and_short_positions_at_the_same_time() -> None:
     assert evaluate_round_trips(request) == RoundTripResult(None, True, {"ZEUR": Decimal("1.90")})
 
 
+_HALF_OPEN = replace(_OPEN, size=Decimal(1), cost=Decimal(100))
+
+
 @pytest.mark.parametrize(
-    ("last_cost", "last_amount", "agrees", "stablecoin"),
+    ("trades", "rows", "reason"),
     [
-        ("65", "0.699951", True, "0.669951"),
-        ("65", "0.699949", False, "0.670000"),
-        ("65.00000054", "0.699950", True, "0.669950"),
-        ("65.00000055", "0.699950", False, "0.670001"),
+        (
+            (
+                replace(_OPEN, size=Decimal(2), cost=Decimal(200)),
+                replace(_CLOSE, refid="part", size=Decimal(1), cost=Decimal(110)),
+                replace(_CLOSE, size=Decimal(1), cost=Decimal(120)),
+            ),
+            (
+                _ENTRY,
+                replace(_EXIT, refid="part", ledger_time_text="2", amount_text="100.0000"),
+                replace(_EXIT, amount_text="-70.0000"),
+            ),
+            "margin_partial_close_unproven",
+        ),
+        (
+            (
+                _HALF_OPEN,
+                replace(_HALF_OPEN, refid="second"),
+                replace(_CLOSE, size=Decimal(2), cost=Decimal(201)),
+            ),
+            (_ENTRY, replace(_ENTRY, refid="second", ledger_time_text="2"), _EXIT),
+            "margin_split_opening_unproven",
+        ),
+        (
+            (_OPEN, replace(_CLOSE, size=Decimal("3.00001"))),
+            (_ENTRY, _EXIT),
+            "margin_partial_close_unproven",
+        ),
+        (
+            (_OPEN, replace(_CLOSE, size=Decimal("2.99999"))),
+            (_ENTRY, _EXIT),
+            "margin_partial_close_unproven",
+        ),
+        ((_OPEN, _CLOSE), (_ENTRY, _ROLLOVER, _EXIT), "margin_rollover_unproven"),
+        ((_OPEN,), (_ENTRY,), "margin_position_open"),
     ],
 )
-def test_split_opening_and_closing_use_aggregate_cost(
-    last_cost: str, last_amount: str, agrees: bool, stablecoin: str
+def test_shapes_without_a_recorded_example_are_refused(
+    trades: tuple[LeveragedTrade, ...], rows: tuple[VenueLedgerEntryRecord, ...], reason: str
 ) -> None:
-    """Check the sum across two closing fills and assign a correction to the last one.
+    """Only one fill that opens a position and one that closes all of it are recorded.
 
-    Given two buys for 95 and two sells for about 96 that close the same position,
-    When both closing postings together miss the result by just under or over what the
-        rounding of the postings and of the four reported costs can explain,
-    Then the expected movements retain the first close and correct only a clear difference.
+    Given two closings whose wrong results cancel out in the sum, two openings, a closing
+        with another size, a charge for an open position, or a position without a closing,
+    When the trades are compared with their rows,
+    Then the comparison is refused under the name of that shape, without any movements.
     """
-    trades = (
-        replace(_OPEN, size=Decimal(1), cost=Decimal(35)),
-        replace(_OPEN, refid="add", size=Decimal(2), cost=Decimal(60)),
-        replace(_CLOSE, refid="reduce", size=Decimal(1), cost=Decimal(31)),
-        replace(_CLOSE, size=Decimal(2), cost=Decimal(last_cost)),
-    )
-    rows = (
-        _ENTRY,
-        replace(_ENTRY, refid="add", ledger_time_text="2"),
-        replace(_EXIT, refid="reduce", ledger_time_text="3", amount_text="0.3000"),
-        replace(_EXIT, asset="EURC", amount_text=last_amount),
-    )
-    result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
-    assert result == RoundTripResult(
-        None, agrees, {"ZEUR": Decimal("0.2300"), "EURC": Decimal(stablecoin)}
+    request = replace(_TRIP, trades=trades, postings=rows)
+    assert evaluate_round_trips(request) == RoundTripResult(reason, False, {})
+
+
+def test_the_time_in_the_ledger_decides_which_fill_came_first() -> None:
+    """A missed fill is recovered later, so it can be stored after its successor.
+
+    Given a closing that was stored before the opening of the same position,
+    When both are compared with their rows,
+    Then the earlier row still belongs to the opening, and the result to the closing.
+    """
+    request = replace(_TRIP, trades=(_CLOSE, _OPEN))
+    assert evaluate_round_trips(request) == RoundTripResult(None, True, {"ZEUR": Decimal("0.95")})
+
+
+def test_an_opening_in_eurc_can_have_a_closing_in_euros() -> None:
+    """Kraken chooses the currency of the charge for each fill on its own.
+
+    Given an opening whose fee was booked in EURC and paid with the traded coin,
+    When its closing brings a gain that is booked in euros,
+    Then both rows agree with their fills, and the coin that Kraken took is a movement.
+    """
+    debit = replace(_DEBIT, asset="XETH", amount_text="-0.0006")
+    request = replace(_TRIP, postings=(debit, _EURC_ENTRY, _CREDIT, _EXIT))
+    assert evaluate_round_trips(request) == RoundTripResult(
+        None, True, {"EURC": Decimal(0), "XETH": Decimal("-0.0006"), "ZEUR": Decimal("0.97")}
     )
 
 
@@ -182,6 +224,12 @@ def test_split_opening_and_closing_use_aggregate_cost(
         ((_ENTRY, replace(_ENTRY, ledger_time_text="2"), _EXIT), "ambiguous_trade_legs"),
         ((replace(_ENTRY, subtype="settled"), _EXIT), "unsupported_posting"),
         ((_ENTRY, _EXIT, replace(_DEBIT, ledger_time_text="30001")), "unsupported_posting"),
+        (
+            (_CREDIT, replace(_DEBIT, ledger_type="trade"), _EURC_ENTRY, _EXIT),
+            "unsupported_posting",
+        ),
+        ((_CREDIT, replace(_DEBIT, subtype="future"), _EURC_ENTRY, _EXIT), "unsupported_posting"),
+        ((_CREDIT, _DEBIT, _EXIT), "unsupported_posting"),
         ((replace(_ENTRY, asset="XETH"), _EXIT), "unsupported_result_asset"),
     ],
 )
@@ -219,21 +267,6 @@ def test_duplicate_local_fills_cannot_share_a_charge() -> None:
     assert evaluate_round_trips(request).reason == "ambiguous_trade_legs"
 
 
-@pytest.mark.parametrize(
-    ("size", "reason"),
-    [("3.00001", "margin_position_crossed"), ("2.99999", "margin_position_open")],
-)
-def test_position_must_close_exactly_without_reversing(size: str, reason: str) -> None:
-    """Reject both an open remainder and a reversal within one fill.
-
-    Given a leveraged opening of three units and the usual closing posting,
-    When the local close is slightly larger or smaller than the opening,
-    Then the position is refused for the exact size problem.
-    """
-    request = replace(_TRIP, trades=(_OPEN, replace(_CLOSE, size=Decimal(size))))
-    assert evaluate_round_trips(request) == RoundTripResult(reason, False, {})
-
-
 def test_only_the_proven_quote_can_settle_the_result() -> None:
     """Use the table of proven result currencies.
 
@@ -246,31 +279,15 @@ def test_only_the_proven_quote_can_settle_the_result() -> None:
 
 
 @pytest.mark.parametrize("asset", ["ZEUR", "EURC"])
-def test_each_raw_asset_needs_its_posting_rule(asset: str) -> None:
-    """Require the scale of every posted currency.
+def test_each_charged_asset_needs_its_posting_rule(asset: str) -> None:
+    """Without the decimals of an asset nobody knows how its amounts are rounded.
 
-    Given a round trip with EURC settlement and EUR collateral,
-    When a needed raw currency is absent from the rules,
-    Then no movements are returned.
+    Given an opening in EURC that was paid with euros, and a closing in euros,
+    When the decimals of one of the two are unknown,
+    Then the comparison is refused without any movements.
     """
     decimals = {code: scale for code, scale in _DECIMALS.items() if code != asset}
     request = replace(_COLLATERAL, decimals=decimals)
-    assert evaluate_round_trips(request) == RoundTripResult("missing_posting_rule", False, {})
-
-
-def test_third_currency_needs_a_rule_before_its_value_can_be_checked() -> None:
-    """Include collateral currencies when checking the completeness of posting rules.
-
-    Given a trip whose collateral debit comes from a third currency,
-    When the request supplies neither its posting scale nor a reference price,
-    Then the missing posting scale is identified before the value check.
-    """
-    debit = replace(_DEBIT, asset="XXRP", amount_text="-0.01")
-    request = replace(
-        _COLLATERAL,
-        postings=(_CREDIT, debit, _EURC_ENTRY, _EXIT),
-        decimals={code: scale for code, scale in _DECIMALS.items() if code != "XXRP"},
-    )
     assert evaluate_round_trips(request) == RoundTripResult("missing_posting_rule", False, {})
 
 
@@ -297,26 +314,34 @@ def test_clear_fee_and_result_differences_keep_the_expected_amounts(
 
 
 @pytest.mark.parametrize(
-    ("trades", "rows"),
+    ("fee", "cost", "posted", "outcome"),
     [
-        (
-            (_OPEN, replace(_CLOSE, fee=Decimal("0.02995"))),
-            (_ENTRY, replace(_EXIT, fee_text="0.0299")),
-        ),
-        ((_OPEN, replace(_CLOSE, cost=Decimal("101.00005"))), (_ENTRY, _EXIT)),
+        ("0.02996", "101", ("1.0000", "0.0299"), (None, False)),
+        ("0.02995", "101", ("1.0000", "0.0299"), ("rounding_unproven", False)),
+        ("0.02995", "101", ("1.0000", "0.0300"), (None, True)),
+        ("0.03004", "101", ("1.0000", "0.0301"), ("rounding_unproven", False)),
+        ("0.03003", "101", ("1.0000", "0.0301"), (None, False)),
+        ("0.03", "101.00007", ("1.0000", "0.0300"), (None, False)),
+        ("0.03", "101.00006", ("1.0000", "0.0300"), ("rounding_unproven", False)),
+        ("0.03", "101.00005", ("1.0001", "0.0300"), (None, True)),
+        ("0.03", "101.00003", ("1.0001", "0.0300"), ("rounding_unproven", False)),
+        ("0.03", "101.00002", ("1.0001", "0.0300"), (None, False)),
     ],
 )
-def test_half_unit_boundary_can_leave_rounding_unproven(
-    trades: tuple[LeveragedTrade, ...], rows: tuple[VenueLedgerEntryRecord, ...]
+def test_a_rounded_report_can_leave_the_posted_amount_open(
+    fee: str, cost: str, posted: tuple[str, str], outcome: tuple[str | None, bool]
 ) -> None:
-    """The reported precision can obscure a real half unit.
+    """Kraken rounds what it reports too, so its last decimal can be off.
 
-    Given a fee or result apparently on a rounding boundary,
-    When a change in the last reported digit could explain the posting,
-    Then the comparison refuses without publishing movements.
+    Given a fee or a result close to the middle between two amounts that Kraken can post,
+    When the posted amount isn't the reported one, rounded half up,
+    Then it is only an open question if the last reported decimal can explain it. A result
+        has two of them, one for each cost.
     """
-    request = replace(_TRIP, trades=trades, postings=rows)
-    assert evaluate_round_trips(request) == RoundTripResult("rounding_unproven", False, {})
+    trades = (_OPEN, replace(_CLOSE, fee=Decimal(fee), cost=Decimal(cost)))
+    rows = (_ENTRY, replace(_EXIT, amount_text=posted[0], fee_text=posted[1]))
+    result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
+    assert (result.reason, result.agrees) == outcome
 
 
 def test_clear_difference_wins_over_rounding_doubt() -> None:
@@ -345,7 +370,6 @@ def test_clear_difference_wins_over_rounding_doubt() -> None:
         (_CREDIT, replace(_DEBIT, asset="EURC"), _EURC_ENTRY, _EXIT),
         (_CREDIT, _DEBIT, _DEBIT, _EURC_ENTRY, _EXIT),
         (_CREDIT, _CREDIT, _DEBIT, _EURC_ENTRY, _EXIT),
-        (_CREDIT, replace(_DEBIT, ledger_type="trade"), _EURC_ENTRY, _EXIT),
         (
             replace(_CREDIT, amount_text="0.000000"),
             replace(_DEBIT, amount_text="-0.0001"),
@@ -353,8 +377,8 @@ def test_clear_difference_wins_over_rounding_doubt() -> None:
             _EXIT,
         ),
         (_CREDIT, replace(_DEBIT, fee_text="0.0001"), _EURC_ENTRY, _EXIT),
-        (_CREDIT, replace(_DEBIT, subtype="future"), _EURC_ENTRY, _EXIT),
         (replace(_CREDIT, amount_text="0.020001"), _DEBIT, _EURC_ENTRY, _EXIT),
+        (_EURC_ENTRY, _EXIT),
     ],
 )
 def test_conversion_requires_one_credit_and_distinct_fee_free_debits(
@@ -363,60 +387,59 @@ def test_conversion_requires_one_credit_and_distinct_fee_free_debits(
     """Check the shape of the collateral conversion independently of its price.
 
     Given the rows of an otherwise complete round trip,
-    When a conversion has an unsupported type, amount, currency, fee or row count,
+    When a conversion has an unsupported amount, currency, fee or row count, or is missing,
     Then the conversion cannot be used to settle the event.
     """
     request = replace(_COLLATERAL, postings=rows)
-    assert evaluate_round_trips(request) == RoundTripResult("unsupported_posting", False, {})
+    assert evaluate_round_trips(request) == RoundTripResult("margin_conversion_unproven", False, {})
 
 
-@pytest.mark.parametrize(
-    ("taken", "euros", "coins"),
-    [("ZEUR", "0.0200", "-0.0200"), ("XETH", "0.0200", "-0.0006"), ("EURC", "0.0100", "-0.010000")],
-)
-def test_other_assets_can_pay_for_a_charge(taken: str, euros: str, coins: str) -> None:
-    """Kraken takes what the account holds, whatever the currency of the charge.
+def test_nothing_can_be_taken_when_nothing_is_due() -> None:
+    """Even a tiny amount needs a reason.
 
-    Given a fee in EURC that euros pay for, and one in euros that ETH or a part of it in
-        EURC pays for,
-    When the trades are compared with their rows,
-    Then the conversion is a movement of both assets, and everything agrees.
+    Given an opening in EURC without a fee,
+    When a conversion brings nothing for it and still takes a little of the traded coin,
+    Then the conversion is refused, although its value is close to zero.
     """
-    entry = _EURC_ENTRY if taken == "ZEUR" else _ENTRY
-    credit = replace(_CREDIT, asset=entry.asset, amount_text=euros)
-    debit = replace(_DEBIT, asset=taken, amount_text=coins)
-    result = evaluate_round_trips(replace(_TRIP, postings=(credit, debit, entry, _EXIT)))
-    paid = {entry.asset: Decimal(euros), taken: Decimal(coins)}
-    expected = {"ZEUR": Decimal("0.97")}
-    expected[entry.asset] = expected.get(entry.asset, Decimal(0)) - Decimal("0.02")
-    for asset, amount in paid.items():
-        expected[asset] = expected.get(asset, Decimal(0)) + amount
-    assert result == RoundTripResult(None, True, expected)
+    trades = (replace(_OPEN, fee=Decimal(0)), _CLOSE)
+    rows = (
+        replace(_CREDIT, amount_text="0.000000"),
+        replace(_DEBIT, asset="XETH", amount_text="-0.0000000001"),
+        replace(_EURC_ENTRY, fee_text="0.000000"),
+        _EXIT,
+    )
+    result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
+    assert result == RoundTripResult("margin_conversion_unproven", False, {})
 
 
 @pytest.mark.parametrize(
-    ("fee", "asset", "taken", "reason"),
+    ("fee", "taken", "reason"),
     [
-        ("0.001250", "ZEUR", "0.0013", None),
-        ("0.001250", "ZEUR", "0.0014", "conversion_rate_unproven"),
-        ("0.000020", "XETH", "0.00000062", None),
-        ("0.000020", "XETH", "0.00000065", "conversion_rate_unproven"),
+        ("0.020000", "0.0197", "margin_conversion_rate_unproven"),
+        ("0.020000", "0.0199", "margin_conversion_rate_unproven"),
+        ("0.020000", "0.0200", None),
+        ("0.020000", "0.0201", "margin_conversion_rate_unproven"),
+        ("0.020000", "0.0203", "margin_conversion_rate_unproven"),
+        ("0.020050", "0.0200", None),
+        ("0.020050", "0.0201", None),
+        ("0.020051", "0.0200", None),
+        ("0.020052", "0.0200", "margin_conversion_rate_unproven"),
+        ("0.020049", "0.0201", None),
+        ("0.020048", "0.0201", "margin_conversion_rate_unproven"),
     ],
 )
-def test_a_tiny_charge_can_only_be_paid_in_whole_units(
-    fee: str, asset: str, taken: str, reason: str | None
-) -> None:
-    """The last decimal of an asset is a large part of a tiny amount.
+def test_euros_are_exchanged_one_to_one(fee: str, taken: str, reason: str | None) -> None:
+    """Only the rounding can make a difference between euros and EURC.
 
-    Given a fee in EURC that is worth only a few units of the last decimal,
-    When the assets that Kraken took are worth up to one unit more than it, or more,
-    Then the rounding explains the difference of up to one unit, although it is over 2%.
+    Given a fee in EURC that euros pay for,
+    When Kraken takes the same amount, rounded to four decimals either way, or 1.5% more,
+    Then nothing but the rounding is accepted, with one unit of EURC for the fee itself.
     """
     trades = (replace(_OPEN, fee=Decimal(fee)), _CLOSE)
     rows = (
-        replace(_EURC_ENTRY, fee_text=fee),
         replace(_CREDIT, amount_text=fee),
-        replace(_DEBIT, asset=asset, amount_text=f"-{taken}"),
+        replace(_DEBIT, amount_text=f"-{taken}"),
+        replace(_EURC_ENTRY, fee_text=fee),
         _EXIT,
     )
     result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
@@ -426,30 +449,75 @@ def test_a_tiny_charge_can_only_be_paid_in_whole_units(
 @pytest.mark.parametrize(
     ("taken", "reason"),
     [
-        ("0.000587", "conversion_rate_unproven"),
-        ("0.000588", None),
-        ("0.000612", None),
-        ("0.000613", "conversion_rate_unproven"),
+        ("0.000594", "margin_conversion_rate_unproven"),
+        ("0.000595", None),
+        ("0.000606", None),
+        ("0.000607", "margin_conversion_rate_unproven"),
     ],
 )
 def test_the_traded_coin_has_the_price_of_its_trade(taken: str, reason: str | None) -> None:
     """The trade itself shows what its coin was worth at that moment.
 
     Given a fee of 0.02 EURC and a trade in which 0.0006 ETH were worth that much,
-    When Kraken takes up to two percent more or less than that, or even more or less,
-    Then only up to two percent are accepted.
+    When Kraken takes up to one percent more or less than that, or even more or less,
+    Then only up to one percent is accepted.
     """
     debit = replace(_DEBIT, asset="XETH", amount_text=f"-{taken}")
     result = evaluate_round_trips(replace(_TRIP, postings=(_CREDIT, debit, _EURC_ENTRY, _EXIT)))
     assert (result.reason, result.agrees) == (reason, reason is None)
 
 
-def test_collateral_in_the_traded_base_uses_its_fill_price() -> None:
-    """A repeating division must work under the caller's exact arithmetic trap.
+@pytest.mark.parametrize(
+    ("euros", "reason"),
+    [
+        ("0.0099", None),
+        ("0.0100", None),
+        ("0.0101", None),
+        ("0.0102", "margin_conversion_rate_unproven"),
+        ("0.0098", "margin_conversion_rate_unproven"),
+    ],
+)
+def test_euros_and_the_coin_can_pay_together(euros: str, reason: str | None) -> None:
+    """The limit for the price only applies to the part that was paid with the coin.
 
-    Given 0.0006 ETH of collateral and a fill of three ETH for 100 euros,
-    When the price is needed in an ambient context trapping inexact calculations,
-    Then the EURC fee is covered and the matching ETH debit remains visible.
+    Given a fee of 0.02 EURC, and a coin that Kraken took for half of it,
+    When euros pay for the other half, or for a little more or less,
+    Then one percent of the coin and the rounding of the euros are the limit.
+    """
+    coin = replace(_DEBIT, asset="XETH", amount_text="-0.0003", venue_ledger_id="coin")
+    rows = (_CREDIT, coin, replace(_DEBIT, amount_text=f"-{euros}"), _EURC_ENTRY, _EXIT)
+    result = evaluate_round_trips(replace(_TRIP, postings=rows))
+    assert (result.reason, result.agrees) == (reason, reason is None)
+
+
+@pytest.mark.parametrize(
+    "debits",
+    [
+        (replace(_DEBIT, asset="XXRP", amount_text="-0.01"),),
+        (_DEBIT, replace(_DEBIT, asset="XXRP", amount_text="-0.00000001")),
+    ],
+)
+def test_nothing_here_proves_the_price_of_another_asset(
+    debits: tuple[VenueLedgerEntryRecord, ...],
+) -> None:
+    """The trade shows the price of its own coin only.
+
+    Given a fee in EURC for a trade with ETH,
+    When Kraken takes XRP for it, alone or beside enough euros,
+    Then the conversion is refused, whatever the XRP was worth.
+    """
+    request = replace(_TRIP, postings=(_CREDIT, *debits, _EURC_ENTRY, _EXIT))
+    assert evaluate_round_trips(request) == RoundTripResult(
+        "margin_third_asset_conversion_unproven", False, {}
+    )
+
+
+def test_the_calculation_does_not_depend_on_the_context_of_the_caller() -> None:
+    """The price of the coin has endless decimals in most trades.
+
+    Given a caller who allows three digits and no inexact result,
+    When a fee is paid with ETH at a price of 100 euros for three,
+    Then the comparison calculates with its own precision and agrees.
     """
     debit = replace(_DEBIT, asset="XETH", amount_text="-0.0006")
     request = replace(_COLLATERAL, postings=(_CREDIT, debit, _EURC_ENTRY, _EXIT))
@@ -459,127 +527,3 @@ def test_collateral_in_the_traded_base_uses_its_fill_price() -> None:
     assert result == RoundTripResult(
         None, True, {"ZEUR": Decimal("0.9700"), "EURC": Decimal(0), "XETH": Decimal("-0.0006")}
     )
-    priced = replace(request, reference_prices={debit.venue_ledger_id: Decimal(40)})
-    assert evaluate_round_trips(priced).reason == "conversion_rate_unproven"
-
-
-@pytest.mark.parametrize(
-    ("price", "reason"),
-    [
-        (None, "conversion_price_missing"),
-        ("0", "conversion_rate_unproven"),
-        ("NaN", "conversion_rate_unproven"),
-        ("1.79", "conversion_rate_unproven"),
-        ("1.80", None),
-        ("2", None),
-        ("2.20", None),
-        ("2.21", "conversion_rate_unproven"),
-    ],
-)
-def test_third_currency_needs_a_reference_price_within_the_allowance(
-    price: str | None, reason: str | None
-) -> None:
-    """A third currency is valued by a reference price for the exact debit.
-
-    Given a debit of 0.01 XRP that paid for a 0.02 EURC credit,
-    When the reference is missing or impossible, or off by up to ten percent or more,
-    Then only a rate within ten percent proves the conversion, because Kraken charges for it.
-    """
-    debit = replace(_DEBIT, asset="XXRP", amount_text="-0.01")
-    prices = {} if price is None else {debit.venue_ledger_id: Decimal(price)}
-    request = replace(
-        _COLLATERAL, postings=(_CREDIT, debit, _EURC_ENTRY, _EXIT), reference_prices=prices
-    )
-    result = evaluate_round_trips(request)
-    assert (result.reason, result.agrees) == (reason, reason is None)
-    if reason is None:
-        assert result.movements["XXRP"] == Decimal("-0.01")
-    else:
-        assert result.movements == {}
-
-
-def test_a_negative_price_cannot_hide_behind_another_asset() -> None:
-    """Every price has to make sense on its own, not only the sum of the values.
-
-    Given a fee of 0.02 EURC and a conversion that takes 0.03 euros and 0.01 XRP for it,
-    When the reference price of XRP is one euro below zero,
-    Then the conversion is refused, although the sum of the values would fit.
-    """
-    coins = replace(_DEBIT, asset="XXRP", amount_text="-0.01", venue_ledger_id="coins")
-    rows = (_CREDIT, replace(_DEBIT, amount_text="-0.0300"), coins, _EURC_ENTRY, _EXIT)
-    request = replace(_TRIP, postings=rows, reference_prices={"coins": Decimal(-1)})
-    assert evaluate_round_trips(request).reason == "conversion_rate_unproven"
-
-
-def test_euro_rollover_fee_and_timing_use_the_opening_fill() -> None:
-    """Accept the first rollover and a second at the minimum elapsed time.
-
-    Given an opening fill of 100 euros and two euro rollover fees,
-    When the first fee equals the bound and the second is four hours after the opening,
-    Then both observed fees are included in the closing euro total.
-    """
-    second = replace(_ROLLOVER, ledger_time_text="14401", fee_text="0.05")
-    request = replace(_TRIP, postings=(_ENTRY, _ROLLOVER, second, _EXIT))
-    assert evaluate_round_trips(request) == RoundTripResult(None, True, {"ZEUR": Decimal("0.8499")})
-
-
-@pytest.mark.parametrize(
-    ("taken", "reason"),
-    [
-        ("0.00107", "conversion_rate_unproven"),
-        ("0.00109", None),
-        ("0.0012", None),
-        ("0.00131", None),
-        ("0.00133", "conversion_rate_unproven"),
-    ],
-)
-def test_stablecoin_rollover_conversion_uses_opening_price(taken: str, reason: str | None) -> None:
-    """The charge for an open position has no price of its own, only an older one.
-
-    Given a charge of 0.04 EURC, paid with ETH that was worth 0.0012 ETH at the opening,
-    When Kraken took up to ten percent more or less than that, or even more or less,
-    Then only up to ten percent are accepted, and the ETH stays visible in the movements.
-    """
-    rollover = replace(_ROLLOVER, asset="EURC", fee_text="0.040000")
-    credit = replace(_CREDIT, ledger_time_text="100", amount_text="0.040000")
-    debit = replace(_DEBIT, ledger_time_text="100", asset="XETH", amount_text=f"-{taken}")
-    result = evaluate_round_trips(replace(_TRIP, postings=(_ENTRY, rollover, credit, debit, _EXIT)))
-    assert (result.reason, result.agrees) == (reason, reason is None)
-    if reason is None:
-        assert result.movements == {
-            "ZEUR": Decimal("0.9500"),
-            "EURC": Decimal(0),
-            "XETH": -Decimal(taken),
-        }
-
-
-@pytest.mark.parametrize(
-    ("rows", "reason"),
-    [
-        ((_ENTRY, replace(_ROLLOVER, refid="unknown"), _EXIT), "unattributed_trade_legs"),
-        ((replace(_ROLLOVER, ledger_time_text="0"), _ENTRY, _EXIT), "unattributed_trade_legs"),
-        ((_ENTRY, _EXIT, replace(_ROLLOVER, ledger_time_text="30001")), "unattributed_trade_legs"),
-        (
-            (_ENTRY, _EXIT, replace(_ROLLOVER, refid="close", ledger_time_text="30001")),
-            "unattributed_trade_legs",
-        ),
-        ((_ENTRY, replace(_ROLLOVER, amount_text="0.0001"), _EXIT), "unsupported_posting"),
-        ((_ENTRY, replace(_ROLLOVER, fee_text="0"), _EXIT), "unsupported_posting"),
-        ((_ENTRY, replace(_ROLLOVER, fee_text="0.0502"), _EXIT), "rollover_unproven"),
-        (
-            (_ENTRY, _ROLLOVER, replace(_ROLLOVER, ledger_time_text="14400.999"), _EXIT),
-            "rollover_unproven",
-        ),
-    ],
-)
-def test_rollover_needs_an_active_opening_and_a_bounded_fee(
-    rows: tuple[VenueLedgerEntryRecord, ...], reason: str
-) -> None:
-    """A rollover must belong to an opening fill within the current position.
-
-    Given the fill postings and one or more claimed rollover charges,
-    When a charge uses the wrong reference, time, amount or fee,
-    Then the supplied rollovers do not prove a cash movement.
-    """
-    request = replace(_TRIP, postings=rows)
-    assert evaluate_round_trips(request) == RoundTripResult(reason, False, {})

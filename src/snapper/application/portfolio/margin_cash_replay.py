@@ -2,7 +2,7 @@
 
 A trade without leverage moves both assets of its pair. A trade with leverage
 only moves its fee, its result and what Kraken took to pay for them. It has to
-be opened and closed between the cuts.
+be opened and closed between the cuts, each in one fill.
 
 This is an offline comparison, not a certificate issuer or an account verdict.
 The caller proves complete inventory, source identity, order, freshness and
@@ -12,9 +12,7 @@ own time. No result validates history before the opening certificate.
 """
 
 import re
-from collections.abc import Mapping
 from dataclasses import dataclass
-from dataclasses import field
 from decimal import ROUND_HALF_UP
 from decimal import Context
 from decimal import Decimal
@@ -87,7 +85,7 @@ class CashRange:
     ``margin_free`` says that no position with leverage was open at any time in
     between. Any trace of one is then refused. ``leverage_proven`` says that the
     leverage of every fill comes from its stored order. Trades with leverage are
-    then compared too. ``reference_prices`` holds prices for ``RoundTripRequest``.
+    then compared too.
     """
 
     anchor_certificate_id: str
@@ -97,7 +95,6 @@ class CashRange:
     margin_free: bool
     posting_rules: tuple[CashHalfUpPolicy, ...] = ()
     leverage_proven: bool = False
-    reference_prices: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -397,13 +394,11 @@ def _leverage_movements(
     if not trades and not postings:
         return True
     assets = _assets_by_code(expected, rules, replay.fills)
-    prices = replay.interval.reference_prices
     result = evaluate_round_trips(
         RoundTripRequest(
             trades=trades,
             postings=[posting.entry for posting in postings],
             decimals=_decimals(rules),
-            reference_prices={row_id: _number(text) for row_id, text in prices.items()},
         )
     )
     if result.reason is not None:

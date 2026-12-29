@@ -3,7 +3,6 @@
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from dataclasses import field
 from dataclasses import replace
 from decimal import Decimal
 from typing import Literal
@@ -82,7 +81,6 @@ class CashCertificateRequest:
     from its stored order. The interval can then contain trades with leverage, and
     it needs no separate proof that it is free of them: each one leaves rows in the
     complete ledger, and rows without their execution are refused.
-    ``reference_prices`` holds prices for ``RoundTripRequest``.
     """
 
     anchor: CashCutInput | None
@@ -104,7 +102,6 @@ class CashCertificateRequest:
     account_scope_proven: bool
     posting_rules: tuple[CashHalfUpPolicy, ...] = ()
     execution_leverage_proven: bool = False
-    reference_prices: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -312,7 +309,6 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         margin_free=request.interval_margin_free_proven,
         posting_rules=request.posting_rules,
         leverage_proven=request.execution_leverage_proven,
-        reference_prices=request.reference_prices,
     )
     return CashReplay(opening, closing, interval, postings, _fills(request, opening, closing))
 
