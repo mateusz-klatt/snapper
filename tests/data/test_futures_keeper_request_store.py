@@ -1014,3 +1014,52 @@ async def test_postgres_concurrent_open_and_child_close_races(pg_cluster: _Clust
 
     after_close = await _attempt_open(pg_cluster.second, binding_alias, actor, "pg-after-close")
     assert after_close.startswith("ok:")
+
+
+async def test_reopen_preserves_opened_at_and_blocks_parent_close_while_child_closing(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """Preserve immutable ``opened_at`` on reopen and block parent auto-close during child close.
+
+    Given: An opened manual request transitioning ``open -> closing -> venue_unknown -> open``,
+        then gaining an active closing child request.
+    When: ``mark_request_open`` runs from ``venue_unknown`` and ``mark_request_closing`` runs on
+        the parent while the child close is in ``closing``.
+    Then: The original ``opened_at`` stays unchanged and the parent auto-close raises a conflict.
+    """
+    binding, actor = _binding(), str(uuid7())
+    slot = binding.account_slot("live")
+    async with sqlite_cluster.first.session() as session:
+        opened = await enqueue_open_request(
+            session, _open_req(binding, actor, "k-reopen"), now=_NOW
+        )
+        await claim_next_request(session, slot, now=_NOW)
+        await bind_open_round(
+            session, opened.public_id, KeeperRoundBinding(_NOW.date(), 5, str(uuid7())), now=_NOW
+        )
+        row = await mark_request_open(session, opened.public_id, now=_NOW + timedelta(seconds=5))
+        first_opened_at = row.opened_at
+        await mark_request_closing(session, opened.public_id)
+        await mark_request_venue_unknown(session, opened.public_id)
+        reopened = await mark_request_open(
+            session, opened.public_id, now=_NOW + timedelta(seconds=20)
+        )
+        assert reopened.opened_at == first_opened_at
+
+        close_child = await enqueue_close_request(
+            session,
+            NewKeeperCloseRequest(
+                binding=binding,
+                requested_by_user_public_id=actor,
+                mode="live",
+                parent_open_public_id=opened.public_id,
+                idempotency_key="k-child-closing",
+            ),
+            now=_NOW + timedelta(seconds=25),
+        )
+        await claim_next_request(session, slot, now=_NOW + timedelta(seconds=26))
+        await mark_request_closing(session, close_child.public_id)
+        await mark_request_venue_unknown(session, opened.public_id)
+        with pytest.raises(KeeperRequestConflictError, match="child close request is already"):
+            await mark_request_closing(session, opened.public_id)
+        await session.commit()
