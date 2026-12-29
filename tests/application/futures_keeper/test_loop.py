@@ -218,6 +218,27 @@ async def test_nothing_is_opened_while_the_stop_is_set(world: _World) -> None:
     assert len(world.kraken.sent) == 1
 
 
+async def test_stop_after_the_instructions_refuses_the_live_claim(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse the live claim when a stop arrives after the loop's first read.
+
+    Given: The strategy and the instructions allow an opening.
+    When: The stop gets set while the loop is reading the exchange account.
+    Then: The loop neither stores a sent record nor calls the exchange to open.
+    """
+    read_account = world.kraken.read_account
+
+    async def stop_and_read(instrument: str) -> KeeperAccount:
+        """Set the stop independently of the instructions the loop reads."""
+        world.tables.stop_latched = True
+        return await read_account(instrument)
+
+    monkeypatch.setattr(world.kraken, "read_account", stop_and_read)
+    await world.passes("09:03")
+    assert (world.kraken.sent, world.tables.records) == ([], [])
+
+
 async def test_open_position_is_closed_although_the_switch_is_off(world: _World) -> None:
     """Close a position whatever the switch says.
 
@@ -226,6 +247,7 @@ async def test_open_position_is_closed_although_the_switch_is_off(world: _World)
     Then: It is closed and finished. After that the loop rests.
     """
     await world.passes("09:03")
+    world.tables.stop_latched = True
     world.tables.instructions = KeeperInstructions("off", None, None, "the stop is set")
     world.restart()
     await world.passes("15:00", "15:01", "15:01:15")
