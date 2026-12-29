@@ -94,15 +94,15 @@ class _Account:
             return True
         return False
 
-    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
-        self._note(f"account id, queue={queue}")
+    async def read_cut_account_id(self) -> str:
+        self._note("cut account id")
         return "AA11"
 
     async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
         self._note(reply)
         return self.replies[reply]
 
-    async def read_trade_balance(self) -> KrakenTradeBalance:
+    async def read_cut_trade_balance(self) -> KrakenTradeBalance:
         self._note("TradeBalance")
         return self.trade_balance
 
@@ -164,7 +164,7 @@ async def test_everything_is_read_once_and_in_order() -> None:
     account = _Account()
     capture = await _captured(account)
     assert account.log == [
-        "account id, queue=False",
+        "cut account id",
         "watermark",
         "clock",
         "BalanceEx",
@@ -422,7 +422,7 @@ async def test_one_unclear_row_withholds_the_proof(
 @pytest.mark.parametrize(
     ("read", "reason", "last"),
     [
-        ("account id, queue=False", "account_identity_unavailable", 1),
+        ("cut account id", "account_identity_unavailable", 1),
         ("watermark", "watermark_unavailable", 2),
         ("BalanceEx", "balances_unavailable", 4),
         ("TradeBalance", "trade_balance_unavailable", 5),
@@ -468,7 +468,7 @@ async def test_a_read_starts_only_when_nobody_else_needs_the_connection(
     account = _Account()
     account.others = ["loss guard", "order"]
     await _captured(account)
-    assert account.log[:3] == ["order", "loss guard", "account id, queue=False"]
+    assert account.log[:3] == ["order", "loss guard", "cut account id"]
     assert waits == [0.25, 0.25]
 
 
@@ -509,7 +509,7 @@ async def test_an_attempt_ends_after_its_time_limit(hangs: bool) -> None:
 
     request = replace(account.request(), time_limit=timedelta(milliseconds=20))
     if hangs:
-        account.read_trade_balance = hang
+        account.read_cut_trade_balance = hang
     else:
         request = replace(request, busy=_never_free)
     result = await capture_margin_cut(request)

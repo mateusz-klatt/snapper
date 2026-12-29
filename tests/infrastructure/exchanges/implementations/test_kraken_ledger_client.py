@@ -464,9 +464,11 @@ async def test_account_reply_comes_back_as_kraken_sent_it(reply: KrakenAccountRe
     endpoint = AsyncMock(return_value={"error": [], "result": rows})
     name = f"privatePost{reply}"
     assert callable(getattr(ccxt.kraken(), name))
-    with patch.object(client._get_ledger_ccxt_client(), name, endpoint, create=True):
+    with patch.object(kr, "read_cut_payload", endpoint):
         assert await client.read_account_reply(reply) == rows
-    endpoint.assert_awaited_once_with({})
+    endpoint.assert_awaited_once_with(
+        client._get_ledger_ccxt_client(), reply, {}, started_at=client._private_rest_started
+    )
     client._shutdown_rest_pool()
 
 
@@ -481,9 +483,7 @@ async def test_account_reply_never_queues_before_an_order() -> None:
     endpoint = AsyncMock()
     await client._private_rest_lock.acquire()
     with (
-        patch.object(
-            client._get_ledger_ccxt_client(), "privatePostBalanceEx", endpoint, create=True
-        ),
+        patch.object(kr, "read_cut_payload", endpoint),
         pytest.raises(PrivateRestBusyError),
     ):
         await client.read_account_reply("BalanceEx")

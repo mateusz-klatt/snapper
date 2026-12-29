@@ -303,25 +303,24 @@ def _apply_posting(row: VenueLedgerEntryRecord, asset: CashAsset, ledger: _Balan
 
 
 def _native_legs(replay: CashReplay, anchor: CashCut, ledger: _Balances) -> _Legs:
-    """Replay the certified ordered manifest without sorting or silently deduplicating."""
+    """Replay the certified ordered manifest without sorting or silently deduplicating.
+
+    Several postings can share a time. Their running balances then prove the order.
+    """
     ids = tuple(p.entry.venue_ledger_id for p in replay.postings)
     _require(
         ids == replay.interval.venue_ledger_ids and len(set(ids)) == len(ids), "invalid_manifest"
     )
     start, end = _number(anchor.time_text), _number(replay.current.time_text)
     last = start
-    last_by_asset: dict[CashAsset, Decimal] = {}
     trade_times: dict[str, Decimal] = {}
     legs: _Legs = {}
     for posting in replay.postings:
         row = posting.entry
         asset = _native_key(posting, anchor.wallet_public_id)
         stamp = _number(row.ledger_time_text)
-        _require(
-            last <= stamp <= end and stamp > last_by_asset.get(asset, start),
-            "native_ordering_unproven",
-        )
-        last = last_by_asset[asset] = stamp
+        _require(start < stamp <= end and last <= stamp, "native_ordering_unproven")
+        last = stamp
         key = row.refid, asset
         _require(key not in legs, "ambiguous_trade_legs")
         _require(trade_times.setdefault(row.refid, stamp) == stamp, "split_trade_time")
