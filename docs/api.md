@@ -1606,6 +1606,12 @@ GET /api/positions
 The `position_cycle_public_id` field is `null` when no open position cycle exists
 for the position (e.g. flat positions or positions without cycle tracking).
 
+`realized_pnl` is cumulative for the `(instrument, mode, wallet)` position
+projection across its entire history (including prior closed cycles, execution
+fees, and funding accruals). It is not reset when a position returns to flat and
+is not scoped to `position_cycle_public_id`, which identifies only the currently
+open cycle.
+
 Truthful-valuation semantics: economic rows are written by the trader's
 position projection and NULLs are honest, never zero-coerced. Current reads
 overlay the stored event-time mark with the newest durable tick for the exact

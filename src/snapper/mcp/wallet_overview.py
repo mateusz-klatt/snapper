@@ -398,8 +398,11 @@ def register_wallet_overview_tool(
             With the status ``incomplete`` the value of the positions is
             missing, and ``incomplete_because`` says why.
             ``positions``: open positions from Snapper's own fills. P&L is in
-            the currency of each instrument, so don't add them up. With
-            ``mark_stale`` the price is old and must not drive a decision.
+            the currency of each instrument, so don't add them up.
+            ``realized_pnl`` is cumulative for each instrument in this wallet
+            across closed and open cycles, not scoped to the current open
+            cycle. With ``mark_stale`` the price is old and must not drive a
+            decision.
             ``accounts``: what each exchange reported, with balances, margin and
             positions. Trust it only when ``is_authoritative`` is true.
             ``kraken_exposure``: value in EUR of everything a live Kraken wallet
