@@ -487,7 +487,7 @@ async def test_preempted_before_wait_uses_actual_clock(cycle: _Cycle) -> None:
     ],
 )
 async def test_partial_or_foreign_receipt_cannot_support_a_cut(
-    cycle: _Cycle, case: str, reason: str
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, case: str, reason: str
 ) -> None:
     """Reject unsuitable terminal receipts.
 
@@ -495,6 +495,7 @@ async def test_partial_or_foreign_receipt_cannot_support_a_cut(
     When the observer evaluates it against a retained capture,
     Then the writer receives a refusal tied to the original pending ID.
     """
+    monkeypatch.setattr(observer, "_PENDING_WRITE_TIMEOUT_S", 10)
     receipt = cycle.receipt
     assert receipt is not None
     if case == "skip":
