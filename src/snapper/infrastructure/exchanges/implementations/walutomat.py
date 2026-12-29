@@ -59,6 +59,7 @@ from loguru import logger
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
+from snapper.application.portfolio.walutomat_venue_scan import history_pre_since_links_complete
 from snapper.application.portfolio.walutomat_venue_scan import history_walks_agree
 from snapper.application.portfolio.walutomat_venue_scan import is_supported_walutomat_decimal
 from snapper.core.json_types import JsonObject
@@ -795,11 +796,17 @@ def _walutomat_operation_detail(operation_details: object, key: str) -> str | No
     """
     if not isinstance(operation_details, list):
         return None
-    for detail in operation_details:
-        if isinstance(detail, dict) and detail.get("key") == key:
-            value = detail.get("value")
-            return value if isinstance(value, str) else None
-    return None
+    matches = [
+        detail
+        for detail in operation_details
+        if isinstance(detail, dict) and detail.get("key") == key
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Walutomat account history row has duplicate operationDetails key {key}")
+    if not matches:
+        return None
+    value = matches[0].get("value")
+    return value if isinstance(value, str) else None
 
 
 def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryItem:
@@ -845,6 +852,23 @@ def _format_walutomat_utc(instant: datetime) -> str:
     return instant.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
+def _validate_walutomat_operation_details(details: object) -> None:
+    """Reject malformed entries or duplicate keys in ``operationDetails``."""
+    if details is None:
+        return
+    if not isinstance(details, list) or any(
+        not isinstance(entry, dict)
+        or not isinstance(entry.get("key"), str)
+        or not entry["key"].strip()
+        or not isinstance(entry.get("value"), str)
+        for entry in details
+    ):
+        raise ValueError("Walutomat account history row has malformed operationDetails")
+    detail_keys = [entry["key"] for entry in details]
+    if len(set(detail_keys)) != len(detail_keys):
+        raise ValueError("Walutomat account history row has duplicate operationDetails key")
+
+
 def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
     """Reject malformed identity, optional string, boolean, and detail fields at ingress."""
     raw_id = row.get("historyItemId")
@@ -872,37 +896,34 @@ def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
     correcting = row.get("correctingEntry")
     if correcting is not None and not isinstance(correcting, bool):
         raise ValueError("Walutomat account history row has non-boolean correctingEntry")
-    details = row.get("operationDetails")
-    if details is not None and (
-        not isinstance(details, list)
-        or any(
-            not isinstance(entry, dict)
-            or not isinstance(entry.get("key"), str)
-            or not isinstance(entry.get("value"), str)
-            for entry in details
-        )
-    ):
-        raise ValueError("Walutomat account history row has malformed operationDetails")
+    _validate_walutomat_operation_details(row.get("operationDetails"))
+
+
+def _parse_strict_walutomat_history_item(row: object) -> VenueAccountHistoryItem:
+    """Parse one ``account/history`` row with strict field, unit, detail, and Decimal checks."""
+    if not isinstance(row, dict):
+        raise ValueError("Walutomat account history row is not a dict")
+    _validate_raw_walutomat_history_fields(row)
+    item = _parse_walutomat_history_item(row)
+    if not is_supported_walutomat_decimal(
+        item.operation_amount
+    ) or not is_supported_walutomat_decimal(item.balance_after):
+        raise ValueError("Walutomat account history row has non-finite or out-of-bounds decimal")
+    return item
 
 
 def _parse_timestamped_walutomat_history_item(
     row: object,
 ) -> WalutomatTimestampedHistoryItem:
-    """Parse one ``account/history`` row with strict finite-amount and field validation."""
-    if not isinstance(row, dict):
-        raise ValueError("Walutomat account history row is not a dict")
-    _validate_raw_walutomat_history_fields(row)
+    """Parse one ``account/history`` row with strict finite-amount, field, and UTC ts checks."""
+    item = _parse_strict_walutomat_history_item(row)
+    assert isinstance(row, dict)
     raw_ts = row.get("ts")
     if not isinstance(raw_ts, str):
         raise ValueError("Walutomat account history row is missing ts")
     occurred_at = datetime.fromisoformat(raw_ts)
     if occurred_at.tzinfo is None:
         raise ValueError("Walutomat account history ts must be timezone-aware")
-    item = _parse_walutomat_history_item(row)
-    if not is_supported_walutomat_decimal(
-        item.operation_amount
-    ) or not is_supported_walutomat_decimal(item.balance_after):
-        raise ValueError("Walutomat account history row has non-finite or out-of-bounds decimal")
     return WalutomatTimestampedHistoryItem(
         item=item,
         occurred_at=occurred_at.astimezone(UTC),
@@ -3353,6 +3374,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 returns a non-success envelope.
             ValueError: If the result payload is not a list or a row is malformed.
         """
+        if limit <= 0:
+            raise ValueError("Walutomat account history tip limit must be positive")
         client = self._require_authenticated()
         endpoint = f"/api/v2.0.0/account/history?itemLimit={limit}"
         headers = self._get_auth_headers(endpoint, "")
@@ -3366,9 +3389,13 @@ class WalutomatExchangeClient(ExchangeClientBase):
         rows = result.get("result")
         if not isinstance(rows, list):
             raise ValueError("Walutomat account history result is not a list")
+        if len(rows) > limit:
+            raise ValueError("Walutomat account history tip exceeded the requested limit")
         if not rows:
             return None
-        parsed = [_parse_walutomat_history_item(row) for row in rows]
+        parsed = [_parse_strict_walutomat_history_item(row) for row in rows]
+        if len({item.item_id for item in parsed}) != len(parsed):
+            raise ValueError("Walutomat account history tip returned duplicate item ids")
         items = tuple(sorted(parsed, key=lambda item: item.item_id, reverse=True))
         return VenueAccountHistoryTip(
             item_id=items[0].item_id, items=items, reached_genesis=len(rows) < limit
@@ -3572,12 +3599,18 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 unfiltered_rows, page, cursor, effective_end
             )
             end_found = end_found or saw_end
+            newer = [row for row in unfiltered_rows if row.item.item_id > effective_end]
             at_or_below = [row for row in unfiltered_rows if row.item.item_id <= effective_end]
             reached_genesis = len(page) < item_limit
             reached_before_since = any(row.occurred_at < since_utc for row in at_or_below)
-            tail_below_since = bool(at_or_below) and at_or_below[-1].occurred_at < since_utc
+            links_complete = history_pre_since_links_complete(
+                at_or_below,
+                newer,
+                since_utc,
+                reached_genesis=reached_genesis,
+            )
             covered_df_bound = min_df_id is None or cursor < min_df_id
-            if reached_genesis or (tail_below_since and covered_df_bound):
+            if reached_genesis or (links_complete and covered_df_bound):
                 df_ok = date_from_exhausted and history_walks_agree(
                     unfiltered_rows, date_from_rows, since_utc
                 )

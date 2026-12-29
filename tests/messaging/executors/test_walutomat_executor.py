@@ -1,6 +1,7 @@
 """Unit tests for WalutomatOrderExecutor and its read-only opening history scan."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -14,6 +15,7 @@ import pytest
 from loguru import logger
 
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_CLEAN_VERDICT
+from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_REFUSED_VERDICT
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.config.app import AppSettings
@@ -423,7 +425,12 @@ async def test_run_opening_history_scan_degrades_errors_without_leaking_exceptio
     """
     executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
     client = MagicMock(spec=WalutomatExchangeClient)
-    client.read_account_history_tip = AsyncMock(return_value=None)
+    client.read_account_history_tip = AsyncMock(
+        side_effect=[
+            RuntimeError("https://api.walutomat.pl/v2/history?secret=LEAK_TIP_BEFORE"),
+            ValueError("https://api.walutomat.pl/v2/history?secret=LEAK_TIP_AFTER"),
+        ]
+    )
     client.read_native_balances = AsyncMock(
         side_effect=RuntimeError("https://api.walutomat.pl/v2/balances?secret=LEAK_BAL_1")
     )
@@ -451,13 +458,130 @@ async def test_run_opening_history_scan_degrades_errors_without_leaking_exceptio
     assert "active_orders_incomplete" in report.refusals
     assert "history_gap_or_incomplete" in report.refusals
     combined = "\n".join(captured_logs)
+    assert "reason=tip_before_read_failed error_type=RuntimeError" in combined
+    assert "reason=tip_after_read_failed error_type=ValueError" in combined
     assert "reason=balances_read_failed error_type=RuntimeError" in combined
     assert "reason=active_orders_read_failed error_type=ValueError" in combined
     assert "reason=history_read_failed error_type=RuntimeError" in combined
+    assert "LEAK_TIP_BEFORE" not in combined
+    assert "LEAK_TIP_AFTER" not in combined
     assert "LEAK_BAL_1" not in combined
     assert "LEAK_ORD_2" not in combined
     assert "LEAK_DB_3" not in combined
     assert "https://" not in combined
+
+
+async def test_two_pass_scan_refuses_when_final_bracketing_tip_mutates_item_fields(
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Final bracketing tip carrying same ID with mutated fields invalidates verified_clean.
+
+    Given: A two-pass executor scan where Pass 1 and the first three reads of
+        Pass 2 see the clean tip ``500``, while the final ``tip_after`` of Pass 2
+        returns the same ID ``500`` with ``correcting_entry=True`` and refused
+        ``submit_id='sub-refused-30'``,
+    When: ``run_verified_opening_history_scan`` executes,
+    Then: Pass 1 is clean, Pass 2 refuses ``history_gap_or_incomplete``,
+        ``correcting_entry_present``, and ``refused_or_unsettled_submit_id_on_venue``,
+        and ``verified_clean`` is ``False``.
+    """
+    tip, window = _sample_history_window()
+    mutated_tip_item = replace(
+        tip.items[0],
+        correcting_entry=True,
+        submit_id="sub-refused-30",
+    )
+    mutated_tip = VenueAccountHistoryTip(
+        item_id=500,
+        items=(mutated_tip_item,),
+        reached_genesis=True,
+    )
+    population = _sample_clean_population()
+    refused_cmd = {
+        **population["commands"][0],
+        "public_id": "cmd-refused-30",
+        "row_id": 30,
+        "status": "rejected",
+        "exchange_order_id": None,
+        "client_order_id": "sub-refused-30",
+        "venue_client_id": "sub-refused-30",
+        "acked_at": None,
+        "candidate": {
+            "versions": (
+                {
+                    "row_id": 29,
+                    "status": "created",
+                    "exchange_order_id": None,
+                    "acked_at": None,
+                    "open_ended": False,
+                },
+                {
+                    "row_id": 30,
+                    "status": "rejected",
+                    "exchange_order_id": None,
+                    "acked_at": None,
+                    "open_ended": True,
+                },
+            ),
+            "venue_events": (
+                {
+                    "id": 300,
+                    "event_type": "order_rejected",
+                    "command_public_id": None,
+                    "client_order_id": "sub-refused-30",
+                    "exchange_order_id": None,
+                    "status": None,
+                    "error": "order_rejected",
+                    "received_at": datetime(2026, 8, 1, 10, 0, tzinfo=UTC),
+                },
+            ),
+            "order_row_count": 0,
+            "audit": {
+                "created_at": datetime(2026, 8, 1, 10, 0, tzinfo=UTC),
+                "dispatched_at": None,
+                "terminal_at": None,
+                "attempt_count": 1,
+                "last_error": "order_rejected",
+                "instrument": "EUR-PLN",
+                "side": "buy",
+                "order_type": "limit",
+                "quantity": 10.0,
+                "price": 4.30,
+            },
+        },
+    }
+    pop_with_refused: SpotOwnedOrderPopulation = {
+        **population,
+        "commands": (*population["commands"], refused_cmd),
+    }
+
+    executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
+    executor._credential_version = _sample_credential_version()
+    client = MagicMock(spec=WalutomatExchangeClient)
+    client.read_account_history_tip = AsyncMock(side_effect=[tip, tip, tip, mutated_tip])
+    client.read_native_balances = AsyncMock(
+        return_value=[_native_balance_row("EUR", "10.00"), _native_balance_row("PLN", "0.00")]
+    )
+    client.read_active_orders_for_scan = AsyncMock(return_value=())
+    client.read_account_history_back_to = AsyncMock(return_value=window)
+    repo = MagicMock(spec=SQLAlchemyRepository)
+    repo.get_spot_anchor_owned_order_population = AsyncMock(return_value=pop_with_refused)
+    executor.exchange_client = client
+    executor.repository = repo
+
+    verified = await executor.run_verified_opening_history_scan()
+    assert verified.first.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert verified.first.refusals == ()
+    assert verified.second.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert {
+        "correcting_entry_present",
+        "foreign_or_unknown_submit_id_on_venue",
+        "history_gap_or_incomplete",
+        "refused_or_unsettled_submit_id_on_venue",
+    }.issubset(set(verified.second.refusals))
+    assert verified.repeat_digest_matched is False
+    assert verified.both_passes_complete is False
+    assert verified.verified_clean is False
 
 
 async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_succeeds(

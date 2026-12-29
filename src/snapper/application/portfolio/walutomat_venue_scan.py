@@ -45,6 +45,7 @@ from snapper.data.repository_types import SpotNeverSubmittedCandidate
 from snapper.data.repository_types import SpotOwnedOrderPopulation
 from snapper.data.repository_types import SpotOwnedSubmitCommandRow
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
+from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 
 WALUTOMAT_SCAN_SCHEMA: Final = "snapper.walutomat_venue_scan.v1"
 """Schema identifier bound into every canonical Walutomat scan digest."""
@@ -91,6 +92,8 @@ type WalutomatScanRefusal = Literal[
     "history_gap_or_incomplete",
     "malformed_venue_payload",
     "market_fx_missing_order_id",
+    "market_fx_missing_transaction_id",
+    "market_fx_transaction_inconsistent",
     "non_trade_row_carries_order_id",
     "open_orders_present",
     "order_lineage_incomplete",
@@ -257,14 +260,15 @@ class WalutomatVenueScanInput:
     credential_public_id: str | None
     mode: str
     population: SpotOwnedOrderPopulation
-    tip_before_item_id: int | None
-    tip_after_item_id: int | None
+    tip_before: VenueAccountHistoryTip | None
+    tip_after: VenueAccountHistoryTip | None
     venue_balances: Mapping[str, WalutomatBalanceEntry] | None
     active_orders: tuple[WalutomatActiveOrderEntry, ...] | None
     history: WalutomatHistoryWindowRead | None
     since: datetime = WALUTOMAT_SCAN_SINCE
     credential_revision_timestamp: datetime | None = None
     credential_type: str | None = None
+    tip_read_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -448,14 +452,10 @@ def _is_canonical_currency(code: str) -> bool:
     return bool(code) and code.isascii() and code == code.strip().upper() and code.isalpha()
 
 
-def _exact_history_entry_key(
-    entry: WalutomatTimestampedHistoryItem,
-) -> tuple[object, ...]:
-    """Build an exact context-free comparison key across all fields of one row."""
-    item = entry.item
+def _exact_history_item_key(item: VenueAccountHistoryItem) -> tuple[object, ...]:
+    """Build an exact context-free comparison key across all typed item fields."""
     return (
         item.item_id,
-        _canonical_dt(entry.occurred_at),
         item.operation_type,
         item.currency,
         _canonical_decimal(item.operation_amount),
@@ -465,6 +465,52 @@ def _exact_history_entry_key(
         item.order_id,
         item.submit_id,
         item.correcting_entry,
+    )
+
+
+def _exact_history_entry_key(
+    entry: WalutomatTimestampedHistoryItem,
+) -> tuple[object, ...]:
+    """Build an exact context-free comparison key across all fields of one row."""
+    return (_canonical_dt(entry.occurred_at), *_exact_history_item_key(entry.item))
+
+
+def history_pre_since_links_complete(
+    at_or_below_end_rows: Sequence[WalutomatTimestampedHistoryItem],
+    newer_rows: Sequence[WalutomatTimestampedHistoryItem],
+    since_utc: datetime,
+    *,
+    reached_genesis: bool,
+) -> bool:
+    """Return whether every post-``since`` currency links to a pre-``since`` row or genesis.
+
+    Args:
+        at_or_below_end_rows: Descending unfiltered rows at or below ``end_item_id``.
+        newer_rows: Descending unfiltered rows strictly above ``end_item_id``.
+        since_utc: Inclusive UTC lower timestamp bound.
+        reached_genesis: Whether the unfiltered walk reached account genesis.
+
+    Returns:
+        Whether every currency touched in ``newer_rows`` or ``>= since_utc`` ends on
+        an observed pre-``since`` row below it, or the walk reached genesis.
+    """
+    if reached_genesis:
+        return True
+    if (
+        not at_or_below_end_rows
+        or at_or_below_end_rows[-1].occurred_at.astimezone(UTC) >= since_utc
+    ):
+        return False
+    required_currencies = {row.item.currency for row in newer_rows} | {
+        row.item.currency
+        for row in at_or_below_end_rows
+        if row.occurred_at.astimezone(UTC) >= since_utc
+    }
+    oldest_at_or_below = {row.item.currency: row for row in at_or_below_end_rows}
+    return all(
+        currency in oldest_at_or_below
+        and oldest_at_or_below[currency].occurred_at.astimezone(UTC) < since_utc
+        for currency in required_currencies
     )
 
 
@@ -521,13 +567,37 @@ def _population_is_well_formed(population: SpotOwnedOrderPopulation) -> bool:
     return True
 
 
+def _history_item_is_well_formed(item: VenueAccountHistoryItem) -> bool:
+    """Return whether one history item satisfies positive-ID, currency, and Decimal bounds."""
+    return (
+        item.item_id > 0
+        and _is_canonical_currency(item.currency)
+        and is_venue_order_id(item.operation_type)
+        and is_supported_walutomat_decimal(item.operation_amount)
+        and is_supported_walutomat_decimal(item.balance_after)
+    )
+
+
+def _tip_is_well_formed(tip: VenueAccountHistoryTip | None) -> bool:
+    """Return whether an optional single-item scan tip satisfies structural invariants."""
+    if tip is None:
+        return True
+    return (
+        len(tip.items) == 1
+        and tip.item_id == tip.items[0].item_id
+        and _history_item_is_well_formed(tip.items[0])
+    )
+
+
 def _payload_is_well_formed(scan_input: WalutomatVenueScanInput) -> bool:
-    """Validate identity, timestamp, currency, and supported-Decimal invariants."""
+    """Validate identity, timestamp, currency, tip, and supported-Decimal invariants."""
     if (
         not is_venue_order_id(scan_input.wallet_public_id)
         or not is_venue_order_id(scan_input.mode)
         or scan_input.since.tzinfo is None
         or not _population_is_well_formed(scan_input.population)
+        or not _tip_is_well_formed(scan_input.tip_before)
+        or not _tip_is_well_formed(scan_input.tip_after)
     ):
         return False
     if scan_input.venue_balances is not None and any(
@@ -550,12 +620,7 @@ def _payload_is_well_formed(scan_input: WalutomatVenueScanInput) -> bool:
         return True
     all_rows = (*history.unfiltered_rows, *history.date_from_rows)
     return all(
-        entry.occurred_at.tzinfo is not None
-        and entry.item.item_id > 0
-        and _is_canonical_currency(entry.item.currency)
-        and is_venue_order_id(entry.item.operation_type)
-        and is_supported_walutomat_decimal(entry.item.operation_amount)
-        and is_supported_walutomat_decimal(entry.item.balance_after)
+        entry.occurred_at.tzinfo is not None and _history_item_is_well_formed(entry.item)
         for entry in all_rows
     )
 
@@ -734,26 +799,57 @@ def _check_refused_command_ages(
     return refusals
 
 
+def _tip_matches_first_row(
+    tip: VenueAccountHistoryTip | None,
+    rows: Sequence[WalutomatTimestampedHistoryItem],
+) -> bool:
+    """Return whether a single-item scan tip agrees with ``rows[0].item`` across all fields."""
+    if tip is None:
+        return len(rows) == 0
+    return (
+        len(tip.items) == 1
+        and tip.item_id == tip.items[0].item_id
+        and bool(rows)
+        and _exact_history_item_key(tip.items[0]) == _exact_history_item_key(rows[0].item)
+    )
+
+
+def _tips_match_history_head(
+    scan_input: WalutomatVenueScanInput,
+    rows: Sequence[WalutomatTimestampedHistoryItem],
+) -> bool:
+    """Return whether the bracketing tips are valid and agree with ``rows[0].item``."""
+    if scan_input.tip_read_failed or not _tip_matches_first_row(scan_input.tip_after, rows):
+        return False
+    tip_before = scan_input.tip_before
+    tip_after = scan_input.tip_after
+    if tip_before is not None and tip_after is not None and tip_before.item_id == tip_after.item_id:
+        return tip_before.reached_genesis == tip_after.reached_genesis and _tip_matches_first_row(
+            tip_before, rows
+        )
+    return True
+
+
 def _history_structure_valid(
-    history: WalutomatHistoryWindowRead,
-    tip_after_item_id: int | None,
+    scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
 ) -> bool:
-    """Return whether the unfiltered and ``dateFrom`` walks form a valid descending prefix."""
+    """Return whether the unfiltered, ``dateFrom``, and tip reads form a valid prefix."""
+    history = scan_input.history
     if (
-        not history.date_from_complete
+        history is None
+        or not history.date_from_complete
         or not history.end_item_found
         or not (history.reached_before_since or history.reached_genesis)
         or not history_walks_agree(history.unfiltered_rows, history.date_from_rows, since_utc)
+        or not _tips_match_history_head(scan_input, history.unfiltered_rows)
     ):
         return False
     rows = history.unfiltered_rows
-    if tip_after_item_id is None:
-        return len(rows) == 0 and history.end_item_id is None and not history.reached_before_since
+    if scan_input.tip_after is None:
+        return history.end_item_id is None and not history.reached_before_since
     end_id = history.end_item_id
-    if end_id is None or not rows or rows[0].item.item_id != tip_after_item_id:
-        return False
-    if any(
+    if end_id is None or any(
         rows[index].item.item_id <= rows[index + 1].item.item_id for index in range(len(rows) - 1)
     ):
         return False
@@ -763,7 +859,12 @@ def _history_structure_valid(
     has_pre_since = any(row.occurred_at.astimezone(UTC) < since_utc for row in at_or_below)
     if history.reached_before_since != has_pre_since:
         return False
-    return history.reached_genesis or at_or_below[-1].occurred_at.astimezone(UTC) < since_utc
+    return history_pre_since_links_complete(
+        at_or_below,
+        history.newer_rows,
+        since_utc,
+        reached_genesis=history.reached_genesis,
+    )
 
 
 def _step_balances_backwards(
@@ -884,6 +985,8 @@ def _inspect_operation_order_id(
     if item.operation_type == _MARKET_FX:
         if not is_venue_order_id(item.order_id):
             refusals.add("market_fx_missing_order_id")
+        if not is_venue_order_id(item.transaction_id):
+            refusals.add("market_fx_missing_transaction_id")
     elif item.operation_type == _COMMISSION:
         if not is_venue_order_id(item.order_id):
             refusals.add("commission_missing_order_id")
@@ -972,14 +1075,77 @@ def _deduplicated_observed_rows(
     return tuple(collected)
 
 
+def _collect_unique_items_and_extra_tips(
+    inspected_rows: Sequence[WalutomatTimestampedHistoryItem],
+    tip_before: VenueAccountHistoryTip | None,
+    tip_after: VenueAccountHistoryTip | None,
+) -> tuple[tuple[VenueAccountHistoryItem, ...], tuple[VenueAccountHistoryItem, ...]]:
+    """Collect unique history items across rows and any distinct bracketing tip items."""
+    seen_item_keys: set[tuple[object, ...]] = set()
+    unique_items: list[VenueAccountHistoryItem] = []
+    for entry in inspected_rows:
+        key = _exact_history_item_key(entry.item)
+        if key not in seen_item_keys:
+            seen_item_keys.add(key)
+            unique_items.append(entry.item)
+    extra_tip_items: list[VenueAccountHistoryItem] = []
+    for tip in (tip_before, tip_after):
+        if tip is None:
+            continue
+        for item in tip.items:
+            key = _exact_history_item_key(item)
+            if key not in seen_item_keys:
+                seen_item_keys.add(key)
+                unique_items.append(item)
+                extra_tip_items.append(item)
+    return tuple(unique_items), tuple(extra_tip_items)
+
+
+def _fx_transaction_group_is_valid(legs: Sequence[VenueAccountHistoryItem]) -> bool:
+    """Return whether observed ``MARKET_FX`` legs sharing one ``transaction_id`` cohere."""
+    if (
+        len(legs) > 2
+        or len({leg.item_id for leg in legs}) != len(legs)
+        or len({leg.currency for leg in legs}) != len(legs)
+        or len({leg.order_id for leg in legs}) > 1
+        or len({leg.submit_id for leg in legs}) > 1
+        or len({leg.ordered_by for leg in legs}) > 1
+    ):
+        return False
+    if len(legs) == 2:
+        first_amt = legs[0].operation_amount
+        second_amt = legs[1].operation_amount
+        if not (
+            is_supported_walutomat_decimal(first_amt) and is_supported_walutomat_decimal(second_amt)
+        ):
+            return False
+        return (first_amt > _ZERO and second_amt < _ZERO) or (
+            first_amt < _ZERO and second_amt > _ZERO
+        )
+    return True
+
+
+def _inspect_market_fx_transactions(
+    items: Sequence[VenueAccountHistoryItem],
+) -> set[WalutomatScanRefusal]:
+    """Validate that observed ``MARKET_FX`` ``transaction_id`` groups never contradict."""
+    by_tx: dict[str, list[VenueAccountHistoryItem]] = {}
+    for item in items:
+        if item.operation_type == _MARKET_FX and is_venue_order_id(item.transaction_id):
+            by_tx.setdefault(item.transaction_id, []).append(item)
+    if any(not _fx_transaction_group_is_valid(legs) for legs in by_tx.values()):
+        return {"market_fx_transaction_inconsistent"}
+    return set()
+
+
 def _inspect_rows_and_active_orders(
-    history: WalutomatHistoryWindowRead | None,
+    scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
-    active_orders: Sequence[WalutomatActiveOrderEntry] | None,
-    population: SpotOwnedOrderPopulation,
     classification: _CommandClassification,
 ) -> _RowInspection:
-    """Inspect all observed rows (newer, in-window, pre-since, dateFrom) and active orders."""
+    """Inspect all observed rows (newer, in-window, pre-since, dateFrom, tips) and orders."""
+    history = scan_input.history
+    population = scan_input.population
     owned_order_ids = population["owned_order_ids"]
     blocked_order_ids = population["blocked_order_ids"]
     in_window_rows = () if history is None else history.in_window_rows(since_utc)
@@ -991,12 +1157,17 @@ def _inspect_rows_and_active_orders(
     if not control_ok:
         refusals.add("control_submit_id_echo_unproven")
     inspected_rows = _deduplicated_observed_rows(history)
+    unique_items, extra_tip_items = _collect_unique_items_and_extra_tips(
+        inspected_rows,
+        scan_input.tip_before,
+        scan_input.tip_after,
+    )
     external_market_fx_order_ids = frozenset(
-        entry.item.order_id
-        for entry in inspected_rows
-        if entry.item.operation_type == _MARKET_FX
-        and is_venue_order_id(entry.item.order_id)
-        and entry.item.order_id not in owned_order_ids
+        item.order_id
+        for item in unique_items
+        if item.operation_type == _MARKET_FX
+        and is_venue_order_id(item.order_id)
+        and item.order_id not in owned_order_ids
     )
     external_market_fx_timestamps_utc = tuple(
         entry.occurred_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
@@ -1018,8 +1189,20 @@ def _inspect_rows_and_active_orders(
         refusals |= row_refusals
         if ext_submit:
             external_with_submit_id += 1
+    for tip_item in extra_tip_items:
+        tip_refusals, tip_ext_submit = _inspect_single_history_row(
+            tip_item,
+            owned_order_ids,
+            blocked_order_ids,
+            external_market_fx_order_ids,
+            (classification, True),
+        )
+        refusals |= tip_refusals
+        if tip_ext_submit:
+            external_with_submit_id += 1
+    refusals |= _inspect_market_fx_transactions(unique_items)
     active_refusals, active_ext_submit = _inspect_active_orders(
-        active_orders, owned_order_ids, blocked_order_ids, classification
+        scan_input.active_orders, owned_order_ids, blocked_order_ids, classification
     )
     refusals |= active_refusals
     external_with_submit_id += active_ext_submit
@@ -1143,12 +1326,10 @@ def _canonical_population_evidence(population: SpotOwnedOrderPopulation) -> Json
     }
 
 
-def _canonical_history_row(entry: WalutomatTimestampedHistoryItem) -> list[JsonValue]:
-    """Serialize one timestamped history row deterministically for digest hashing."""
-    item = entry.item
+def _canonical_history_item(item: VenueAccountHistoryItem) -> list[JsonValue]:
+    """Serialize one typed history item deterministically for digest hashing."""
     return [
         item.item_id,
-        _canonical_dt(entry.occurred_at),
         item.operation_type,
         item.currency,
         _canonical_decimal(item.operation_amount),
@@ -1159,6 +1340,22 @@ def _canonical_history_row(entry: WalutomatTimestampedHistoryItem) -> list[JsonV
         item.submit_id,
         item.correcting_entry,
     ]
+
+
+def _canonical_history_row(entry: WalutomatTimestampedHistoryItem) -> list[JsonValue]:
+    """Serialize one timestamped history row deterministically for digest hashing."""
+    return [_canonical_dt(entry.occurred_at), *_canonical_history_item(entry.item)]
+
+
+def _canonical_tip(tip: VenueAccountHistoryTip | None) -> JsonObject | None:
+    """Serialize an optional bracketing history tip deterministically for digest hashing."""
+    if tip is None:
+        return None
+    return {
+        "item_id": tip.item_id,
+        "items": [_canonical_history_item(item) for item in tip.items],
+        "reached_genesis": tip.reached_genesis,
+    }
 
 
 def _canonical_decimal_map(values: Mapping[str, Decimal] | None) -> JsonObject | None:
@@ -1239,6 +1436,9 @@ def _canonical_scan_digest(
         "since": _canonical_dt(scan_input.since),
         "statement_sources": dict[str, JsonValue](WALUTOMAT_STATEMENT_SOURCES),
         "target_balances_at_end_item_id": _canonical_decimal_map(context.target_balances_at_end),
+        "tip_after": _canonical_tip(scan_input.tip_after),
+        "tip_before": _canonical_tip(scan_input.tip_before),
+        "tip_read_failed": scan_input.tip_read_failed,
         "verdict": context.verdict,
         "wallet_public_id": scan_input.wallet_public_id,
     }
@@ -1263,6 +1463,8 @@ def _evaluate_history_and_balances(
 ]:
     """Evaluate history contiguity, balance-chain continuity, and current-tip alignment."""
     refusals: set[WalutomatScanRefusal] = set()
+    if scan_input.tip_read_failed:
+        refusals.add("history_gap_or_incomplete")
     history = scan_input.history
     if history is None:
         refusals.add("history_gap_or_incomplete")
@@ -1270,26 +1472,25 @@ def _evaluate_history_and_balances(
             classification.scan_required_commands, (), since_utc
         )
         return refusals, (), None, None, None, False
+    tip_before_id = None if scan_input.tip_before is None else scan_input.tip_before.item_id
+    tip_after_id = None if scan_input.tip_after is None else scan_input.tip_after.item_id
     in_window_rows = history.in_window_rows(since_utc)
     pre_since_rows = history.pre_since_rows(since_utc)
     boundary_id = pre_since_rows[0].item.item_id if pre_since_rows else None
+    tips_match_head = _tips_match_history_head(scan_input, history.unfiltered_rows)
     is_current_tip = (
-        scan_input.tip_before_item_id == scan_input.tip_after_item_id == history.end_item_id
+        tips_match_head
+        and tip_before_id == tip_after_id == history.end_item_id
         and not history.newer_rows
     )
-    if bool(history.newer_rows) or scan_input.tip_after_item_id != history.end_item_id:
+    if bool(history.newer_rows) or tip_after_id != history.end_item_id:
         refusals.add("pinned_end_behind_history_tip")
     target_balances: dict[str, Decimal] | None = None
     seed_balances: dict[str, Decimal] | None = None
-    structure_ok = well_formed and _history_structure_valid(
-        history, scan_input.tip_after_item_id, since_utc
-    )
+    structure_ok = well_formed and _history_structure_valid(scan_input, since_utc)
     if not structure_ok:
         refusals.add("history_gap_or_incomplete")
-    elif (
-        scan_input.tip_before_item_id == scan_input.tip_after_item_id
-        and scan_input.venue_balances is not None
-    ):
+    elif tip_before_id == tip_after_id and scan_input.venue_balances is not None:
         target_balances, seed_balances, chain_ok = _derive_target_balances_and_verify_chain(
             history, scan_input.venue_balances
         )
@@ -1339,7 +1540,9 @@ def evaluate_walutomat_venue_scan(
         or scan_input.credential_revision_timestamp.tzinfo is None
     ):
         refusals.add("credential_revision_unavailable")
-    if scan_input.tip_before_item_id != scan_input.tip_after_item_id:
+    tip_before_id = None if scan_input.tip_before is None else scan_input.tip_before.item_id
+    tip_after_id = None if scan_input.tip_after is None else scan_input.tip_after.item_id
+    if tip_before_id != tip_after_id:
         refusals.add("venue_history_advanced")
     refusals |= _evaluate_balance_splits(scan_input.venue_balances)
     (
@@ -1352,10 +1555,8 @@ def evaluate_walutomat_venue_scan(
     ) = _evaluate_history_and_balances(scan_input, classification, since_utc, well_formed)
     refusals |= history_refusals
     inspection = _inspect_rows_and_active_orders(
-        scan_input.history,
+        scan_input,
         since_utc,
-        scan_input.active_orders,
-        scan_input.population,
         classification,
     )
     refusals |= inspection.refusals

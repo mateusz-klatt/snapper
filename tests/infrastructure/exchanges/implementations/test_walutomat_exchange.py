@@ -7071,6 +7071,20 @@ def test_walutomat_operation_detail_non_string_value_returns_none() -> None:
     assert _walutomat_operation_detail([{"key": "orderId", "value": 123}], "orderId") is None
 
 
+def test_walutomat_operation_detail_duplicate_key_raises() -> None:
+    """Given: An operationDetails array containing two ``orderId`` entries.
+
+    When: ``_walutomat_operation_detail`` resolves ``orderId``,
+    Then: ``ValueError`` is raised so conflicting duplicate identity keys cannot hide.
+    """
+    details = [
+        {"key": "orderId", "value": "ord-4"},
+        {"key": "orderId", "value": "foreign-ord"},
+    ]
+    with pytest.raises(ValueError, match="duplicate operationDetails key"):
+        _walutomat_operation_detail(details, "orderId")
+
+
 def test_parse_walutomat_history_item_full() -> None:
     """Given: A complete MARKET_FX account/history row.
 
@@ -8921,6 +8935,16 @@ async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and
         ({**row_100, "submitId": 99}, "non-string submitId"),
         ({**row_100, "correctingEntry": "no"}, "non-boolean correctingEntry"),
         ({**row_100, "operationDetails": ["bad"]}, "malformed operationDetails"),
+        (
+            {
+                **row_100,
+                "operationDetails": [
+                    {"key": "orderId", "value": "ord-4"},
+                    {"key": "orderId", "value": "foreign-ord"},
+                ],
+            },
+            "duplicate operationDetails key",
+        ),
         ({**row_100, "ts": None}, "missing ts"),
         ({**row_100, "ts": "2026-09-01T10:00:00"}, "timezone-aware"),
         ({**row_100, "operationAmount": "NaN"}, "non-finite or out-of-bounds"),
@@ -8943,3 +8967,154 @@ async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and
     )
     with pytest.raises(ValueError, match="ordering regressed"):
         await client.read_account_history_back_to(since, item_limit=2)
+
+
+async def test_read_account_history_tip_strictly_validates_limit_and_duplicate_details() -> None:
+    """Scan tip reader rejects invalid limits, extra rows, duplicate IDs, and duplicate keys.
+
+    Given: A connected authenticated WalutomatExchangeClient receiving non-positive
+        limits, extra tip rows above ``itemLimit=1``, duplicate ``historyItemId``s,
+        duplicate ``orderId`` entries in ``operationDetails``, and ``NaN`` amounts,
+    When: ``read_account_history_tip`` executes on each payload,
+    Then: Every invalid payload raises ``ValueError`` before returning a tip.
+    """
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    with pytest.raises(ValueError, match="limit must be positive"):
+        await client.read_account_history_tip(0)
+
+    valid_row = {
+        "historyItemId": 490,
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "139.90 EUR",
+        "currency": "EUR",
+        "transactionId": "tx-490",
+        "orderedBy": "API/key",
+        "submitId": "sub-filled-4",
+        "operationDetails": [{"key": "orderId", "value": "ord-4"}],
+    }
+    cases = [
+        ([valid_row, {**valid_row, "historyItemId": 489}], 1, "exceeded the requested limit"),
+        ([valid_row, valid_row], 2, "duplicate item ids"),
+        (
+            [
+                {
+                    **valid_row,
+                    "operationDetails": [
+                        {"key": "orderId", "value": "ord-4"},
+                        {"key": "orderId", "value": "foreign-ord"},
+                    ],
+                }
+            ],
+            1,
+            "duplicate operationDetails key",
+        ),
+        (["not-a-dict"], 1, "not a dict"),
+        ([{**valid_row, "operationAmount": "NaN"}], 1, "non-finite or out-of-bounds"),
+    ]
+    for rows, limit, pattern in cases:
+        resp = StubResponse({"success": True, "result": rows})
+        client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[resp]))
+        with pytest.raises(ValueError, match=pattern):
+            await client.read_account_history_tip(limit)
+
+
+async def test_read_account_history_back_to_reads_each_in_window_currency_pre_since_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unfiltered scan pages past unrelated pre-since rows until every in-window currency links.
+
+    Given: A history containing in-window ``EUR`` rows, an in-window ``PLN`` payout
+        ``475`` (``-100.00 PLN``, ``balanceAfter=0.00``), a pre-since ``EUR`` row
+        ``420``, and an older pre-since ``PLN`` payin ``400`` (``+90.00 PLN``,
+        ``balanceAfter=90.00``, contradicting implied ``100.00 PLN``),
+    When: ``read_account_history_back_to`` runs at ``item_limit=10`` and ``item_limit=12``
+        (plus ``max_pages=1`` at ``item_limit=10``),
+    Then: Both ``item_limit=10`` and ``item_limit=12`` read row ``400`` so the chain
+        mismatch is exposed identically, while ``max_pages=1`` reports incomplete.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    in_window_eur = [
+        {
+            "historyItemId": 500 - idx,
+            "ts": "2026-11-01T10:00:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "10.00",
+            "balanceAfter": f"{130 - (idx * 10)}.00",
+            "currency": "EUR",
+        }
+        for idx in range(8)
+    ]
+    pln_payout_475 = {
+        "historyItemId": 475,
+        "ts": "2026-10-21T09:00:00Z",
+        "operationType": "PAYOUT",
+        "operationAmount": "-100.00",
+        "balanceAfter": "0.00",
+        "currency": "PLN",
+    }
+    eur_boundary_420 = {
+        "historyItemId": 420,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00",
+        "balanceAfter": "50.00",
+        "currency": "EUR",
+    }
+    pln_mismatch_400 = {
+        "historyItemId": 400,
+        "ts": "2026-07-18T22:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "90.00",
+        "balanceAfter": "90.00",
+        "currency": "PLN",
+    }
+    full_ledger = sorted(
+        [*in_window_eur, pln_payout_475, eur_boundary_420, pln_mismatch_400],
+        key=lambda row: int(str(row["historyItemId"])),
+        reverse=True,
+    )
+    in_window_ledger = [row for row in full_ledger if str(row["ts"]) >= "2026-07-19T00:00:00Z"]
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        assert headers["X-API-Key"] == "k"
+        source = in_window_ledger if "dateFrom=" in url else full_ledger
+        cursor: int | None = None
+        limit = 200
+        for part in url.split("?", 1)[1].split("&"):
+            key, val = part.split("=", 1)
+            if key == "continueFrom":
+                cursor = int(val)
+            elif key == "itemLimit":
+                limit = int(val)
+        sliced = [
+            row for row in source if cursor is None or int(str(row["historyItemId"])) < cursor
+        ][:limit]
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "result": sliced},
+        )
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    win_10 = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=10, max_pages=5
+    )
+    win_12 = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=12, max_pages=5
+    )
+    assert [row.item.item_id for row in win_10.unfiltered_rows] == [
+        row.item.item_id for row in win_12.unfiltered_rows
+    ]
+    assert win_10.unfiltered_rows[-1].item.item_id == 400
+
+    capped = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=10, max_pages=1
+    )
+    assert capped.unfiltered_rows[-1].item.item_id == 420
+    assert capped.reached_before_since is False
+    assert capped.reached_genesis is False
+    assert capped.date_from_complete is False

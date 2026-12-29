@@ -7,6 +7,7 @@ history and active-order scan for unanchored Walutomat FX accounts.
 import asyncio
 import json
 import time
+from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -34,6 +35,7 @@ from snapper.core.types import ProcessModeEnum
 from snapper.core.types import ProcessRoleEnum
 from snapper.data.repository import get_repository
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
+from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryTip
 from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
 from snapper.infrastructure.exchanges.implementations.walutomat import _parse_walutomat_decimal
 from snapper.messaging.executors.base import ExchangeExecutorService
@@ -78,6 +80,18 @@ def _native_balance_snapshots(
             reserved=_parse_balance_component(entry.used_decimal, currency),
         )
     return snapshots
+
+
+@dataclass(frozen=True)
+class _VenueScanEvidence:
+    """Raw venue evidence collected during one bracketed opening scan pass."""
+
+    tip_before: VenueAccountHistoryTip | None
+    tip_after: VenueAccountHistoryTip | None
+    tip_read_failed: bool
+    balances: dict[str, WalutomatBalanceEntry] | None
+    active_orders: tuple[WalutomatActiveOrderEntry, ...] | None
+    history: WalutomatHistoryWindowRead | None
 
 
 def _scoped_walutomat_revision(
@@ -154,15 +168,18 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         client: WalutomatExchangeClient,
         end_item_id: int | None,
         since: datetime,
-    ) -> tuple[
-        int | None,
-        int | None,
-        dict[str, WalutomatBalanceEntry] | None,
-        tuple[WalutomatActiveOrderEntry, ...] | None,
-        WalutomatHistoryWindowRead | None,
-    ]:
+    ) -> _VenueScanEvidence:
         """Read bracketed history tip, balances, open orders, and history window."""
-        tip_before = await client.read_account_history_tip(1)
+        tip_read_failed = False
+        tip_before: VenueAccountHistoryTip | None = None
+        try:
+            tip_before = await client.read_account_history_tip(1)
+        except Exception as exc:
+            tip_read_failed = True
+            logger.warning(
+                f"[walutomat] opening history scan degraded: "
+                f"reason=tip_before_read_failed error_type={type(exc).__name__}"
+            )
         tip_before_id = None if tip_before is None else tip_before.item_id
         target_end = tip_before_id if end_item_id is None else end_item_id
         balances: dict[str, WalutomatBalanceEntry] | None = None
@@ -189,9 +206,23 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 f"[walutomat] opening history scan degraded: "
                 f"reason=history_read_failed error_type={type(exc).__name__}"
             )
-        tip_after = await client.read_account_history_tip(1)
-        tip_after_id = None if tip_after is None else tip_after.item_id
-        return tip_before_id, tip_after_id, balances, active_orders, history
+        tip_after: VenueAccountHistoryTip | None = None
+        try:
+            tip_after = await client.read_account_history_tip(1)
+        except Exception as exc:
+            tip_read_failed = True
+            logger.warning(
+                f"[walutomat] opening history scan degraded: "
+                f"reason=tip_after_read_failed error_type={type(exc).__name__}"
+            )
+        return _VenueScanEvidence(
+            tip_before=tip_before,
+            tip_after=tip_after,
+            tip_read_failed=tip_read_failed,
+            balances=balances,
+            active_orders=active_orders,
+            history=history,
+        )
 
     async def run_opening_history_scan(
         self,
@@ -222,9 +253,7 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         repository = self._require_sqlalchemy_repository()
         since_utc = since.astimezone(UTC)
         async with asyncio.timeout(_OPENING_SCAN_PASS_TIMEOUT_S):
-            tip_before_id, tip_after_id, balances, active_orders, history = (
-                await self._read_scan_venue_evidence(client_before, end_item_id, since_utc)
-            )
+            evidence = await self._read_scan_venue_evidence(client_before, end_item_id, since_utc)
             population = await repository.get_spot_anchor_owned_order_population(
                 wallet_before,
                 ExchangeEnum.WALUTOMAT.value,
@@ -247,11 +276,12 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
                 credential_type=None if revision is None else revision.credential_type,
                 mode=mode,
                 population=population,
-                tip_before_item_id=tip_before_id,
-                tip_after_item_id=tip_after_id,
-                venue_balances=balances,
-                active_orders=active_orders,
-                history=history,
+                tip_before=evidence.tip_before,
+                tip_after=evidence.tip_after,
+                tip_read_failed=evidence.tip_read_failed,
+                venue_balances=evidence.balances,
+                active_orders=evidence.active_orders,
+                history=evidence.history,
                 since=since_utc,
             )
         )
