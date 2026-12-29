@@ -1,9 +1,11 @@
 """Verify Kraken's authenticated evidence for one-shot spot orders and fill recovery."""
 
 import errno
+import json
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -850,6 +852,43 @@ async def test_read_kraken_order_fills_recovers_margin_fee_from_linked_postings(
         call("QueryTrades", {"txid": "T1", "ledgers": True}),
         call("QueryLedgers", {"id": ",".join(ledgers)}),
     ]
+
+
+@pytest.mark.parametrize("duplicate_debit", [False, True])
+async def test_read_kraken_order_fills_handles_multiple_collateral_assets(
+    duplicate_debit: bool,
+) -> None:
+    """Recover the recorded T7 shape where Kraken sold two collateral assets.
+
+    Given: The published T7 sample has one margin posting, one EURC credit and two debits.
+    When: Kraken returns their linked ledger shape, with or without a duplicate debit asset.
+    Then: The complete conversion proves the nominal quote fee and the duplicate defers it.
+    """
+    fixture_path = Path(__file__).parents[3] / "fixtures" / "margin_ledger_slice1.json"
+    sample = json.loads(fixture_path.read_text(encoding="utf-8"))
+    trade = next(row for row in sample["trades"] if row["alias"] == "T7")
+    ledgers: dict[str, object] = {
+        row["alias"]: {
+            **row,
+            "refid": "T1",
+            "time": "1700000001.0",
+            "asset": "ZEUR" if duplicate_debit and row["alias"] == "L16" else row["asset"],
+        }
+        for row in sample["ledgers"]
+        if row["refid"] == "T7"
+    }
+    nominal_fee = trade["fee_value"]
+    read = _margin_fill_lookup(
+        ledgers, {"leverage": "3:1"}, pair=trade["pair"], nominal_fee=nominal_fee
+    )
+    aliases = {"XXRPZEUR": "XRP-EUR"}
+    fills = await read_kraken_order_fills(read, "O1", _currency_code, resolve_pair=aliases.get)
+    if duplicate_debit:
+        assert fills is None
+        return
+    assert fills is not None
+    (fill,) = fills
+    assert [(fee.asset, fee.quantity_decimal) for fee in fill.fees] == [("EUR", nominal_fee)]
 
 
 @pytest.mark.parametrize(

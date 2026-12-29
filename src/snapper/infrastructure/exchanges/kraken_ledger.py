@@ -677,7 +677,8 @@ def _parse_kraken_order_trade(
     quantity = Decimal(size_text)
     price_dec = Decimal(price_text)
     time_dec = Decimal(time_text)
-    valid_ledger_count = len(ledger_ids) in (1, 3) if margin_order else len(ledger_ids) >= 2
+    ledger_count = len(ledger_ids)
+    valid_ledger_count = ledger_count not in (0, 2) if margin_order else ledger_count >= 2
     if not valid_ledger_count or quantity <= 0 or price_dec <= 0 or time_dec <= 0:
         return None
     timestamp = _unix_decimal_to_utc(time_dec)
@@ -824,7 +825,11 @@ def _margin_fee_matches_nominal(
     quote_asset: str,
     has_conversion: bool,
 ) -> bool:
-    """Accept exact same-asset evidence or the witnessed Kraken EUR posting rule."""
+    """Accept exact same-asset evidence or the witnessed Kraken EUR posting rule.
+
+    The comparison corroborates the reported fee for the same execution. The
+    collateral ledger retains the actual debit and its currency.
+    """
     fee = Decimal(margin.fee)
     if asset == quote_asset and fee == nominal_fee:
         return True
@@ -836,8 +841,6 @@ def _margin_fee_matches_nominal(
         quantum = Decimal("0.000001")
     else:
         return False
-    # This compares two representations of Kraken's fee for the same execution.
-    # The collateral ledger still owns the debit and its currency.
     try:
         with localcontext(Context(prec=160, traps=[InvalidOperation])):
             return fee == nominal_fee.quantize(quantum, rounding=ROUND_HALF_UP)
@@ -868,13 +871,18 @@ def _margin_quote_asset(
 def _margin_conversion_matches(
     conversions: list[tuple[str, Decimal]], asset: str, fee: Decimal, settlement: Decimal
 ) -> bool:
-    """Check that the conversion funds the fee and net settlement in the credited asset."""
-    credit, debit = sorted(conversions, key=lambda leg: leg[1], reverse=True)
-    if credit[0] != asset or debit[0] == asset or not credit[1] > 0 > debit[1]:
+    """Verify one settlement credit funded by debits in distinct collateral assets."""
+    debits = dict(conversions)
+    credit = debits.pop(asset, Decimal(0))
+    if (
+        credit <= 0
+        or len(debits) + 1 != len(conversions)
+        or any(amount >= 0 for amount in debits.values())
+    ):
         return False
     try:
         with localcontext(Context(prec=160, traps=[Inexact])):
-            return credit[1] == fee - settlement
+            return credit == fee - settlement
     except Inexact:
         return False
 
