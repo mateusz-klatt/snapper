@@ -1,4 +1,4 @@
-"""Verify Kraken's authenticated evidence for one-shot spot cash orders."""
+"""Verify Kraken's authenticated evidence for one-shot spot orders and fill recovery."""
 
 import errno
 from datetime import UTC
@@ -764,6 +764,141 @@ async def test_get_native_order_fills_returns_sorted_fills_with_ledger_fees() ->
     assert len(fills[1].fees) == 1
     assert fills[1].fees[0].asset == "EUR"
     assert fills[1].fees[0].quantity_decimal == "0.0100"
+
+
+def _margin_fill_lookup(ledgers: dict[str, object], descr: object) -> AsyncMock:
+    """Return one native fill with the supplied order description and linked ledger rows."""
+    order: dict[str, object] = {"status": "closed", "vol_exec": "0.00002000", "trades": ["T1"]}
+    if descr is not None:
+        order["descr"] = descr
+    trades = {
+        "T1": {
+            "ordertxid": "O1",
+            "vol": "0.00002000",
+            "price": "50000.0",
+            "cost": "1.0000",
+            "time": "1700000001.0",
+            "trade_id": 42,
+            "fee": "0.9000",
+            "ledgers": list(ledgers),
+        }
+    }
+    return AsyncMock(side_effect=[{"O1": order}, trades, ledgers])
+
+
+@pytest.mark.parametrize(
+    ("amount", "asset", "fee", "expected_fee_asset"),
+    [
+        pytest.param("0.0000", "ZEUR", "0.0399", "EUR", id="opening"),
+        pytest.param("0.0012", "ZEUR", "0.0390", "EUR", id="profitable-close"),
+        pytest.param("-0.000300", "EURC", "0.039025", "EURC", id="loss-close-with-conversion"),
+        pytest.param("0.0000", "ZEUR", "0.0000", None, id="known-zero-fee"),
+    ],
+)
+async def test_read_kraken_order_fills_recovers_margin_fee_from_linked_postings(
+    amount: str, asset: str, fee: str, expected_fee_asset: str | None
+) -> None:
+    """Recover a leveraged fill with exact native identity, quantities and fee currency.
+
+    Given: A leveraged order with one margin posting, and two fee-free conversion
+        legs when the loss and fee are covered by a conversion.
+    When: read_kraken_order_fills reads the linked evidence.
+    Then: The margin posting proves the fee and the same three REST calls suffice.
+    """
+    ledgers: dict[str, object] = {}
+    if asset == "EURC":
+        ledgers["L2"] = _posting(
+            "T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"
+        )
+    ledgers["L1"] = _posting("T1", asset, amount, fee, ledger_type="margin")
+    if asset == "EURC":
+        ledgers["L3"] = _posting(
+            "T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"
+        )
+    read = _margin_fill_lookup(ledgers, {"leverage": "3:1"})
+
+    fills = await read_kraken_order_fills(read, "O1", _currency_code)
+
+    assert fills is not None
+    (fill,) = fills
+    assert (fill.exec_id, fill.order_id, fill.trade_id) == ("T1", "O1", 42)
+    assert (fill.size_decimal, fill.price_decimal, fill.counter_amount_decimal) == (
+        "0.00002000",
+        "50000.0",
+        "1.0000",
+    )
+    expected_fees = [] if expected_fee_asset is None else [(expected_fee_asset, fee)]
+    assert [(part.asset, part.quantity_decimal) for part in fill.fees] == expected_fees
+    assert read.await_args_list == [
+        call("QueryOrders", {"txid": "O1", "trades": True, "consolidate_taker": False}),
+        call("QueryTrades", {"txid": "T1", "ledgers": True}),
+        call("QueryLedgers", {"id": ",".join(ledgers)}),
+    ]
+
+
+@pytest.mark.parametrize(
+    "descr",
+    [
+        pytest.param(None, id="no-description"),
+        pytest.param("margin", id="malformed-description"),
+        pytest.param({}, id="no-leverage"),
+        pytest.param({"leverage": "none"}, id="cash"),
+        pytest.param({"leverage": 3}, id="malformed-leverage"),
+        pytest.param({"leverage": "1:1"}, id="unit-leverage"),
+        pytest.param({"leverage": "3:2"}, id="unsupported-ratio"),
+    ],
+)
+async def test_read_kraken_order_fills_requires_explicit_margin_leverage(descr: object) -> None:
+    """Reject margin ledger evidence when the matching order fails to prove leverage."""
+    ledgers: dict[str, object] = {
+        "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
+        "L2": _posting("T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"),
+        "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
+    }
+    read = _margin_fill_lookup(ledgers, descr)
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+@pytest.mark.parametrize(
+    ("ledger_id", "change"),
+    [
+        pytest.param("L1", {"type": "trade"}, id="no-margin-posting"),
+        pytest.param("L1", {"fee": "-0.039025"}, id="negative-margin-fee"),
+        pytest.param("L1", {"subtype": "unknown"}, id="unknown-margin-subtype"),
+        pytest.param("L2", None, id="incomplete-conversion"),
+        pytest.param("L2", {"type": "margin"}, id="second-margin-posting"),
+        pytest.param("L2", {"type": "rollover"}, id="unknown-type"),
+        pytest.param("L2", {"refid": "T2"}, id="unrelated-conversion"),
+        pytest.param("L2", {"fee": "0.01"}, id="conversion-charges-fee"),
+        pytest.param("L2", {"amount": "0.0393"}, id="same-direction"),
+        pytest.param("L2", {"asset": "EURC"}, id="same-asset"),
+        pytest.param("L3", {"asset": "USD"}, id="does-not-fund-margin-asset"),
+        pytest.param("L3", {"subtype": "unknown"}, id="unknown-conversion-subtype"),
+    ],
+)
+async def test_read_kraken_order_fills_rejects_unproven_margin_fee(
+    ledger_id: str, change: dict[str, object] | None
+) -> None:
+    """Defer a known leveraged fill when the linked ledger evidence is ambiguous."""
+    postings = {
+        "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
+        "L2": _posting("T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"),
+        "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
+    }
+    if change is None:
+        del postings[ledger_id]
+    else:
+        postings[ledger_id].update(change)
+    ledgers: dict[str, object] = dict(postings)
+    read = _margin_fill_lookup(ledgers, {"leverage": "3:1"})
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+async def test_read_kraken_order_fills_defers_null_linked_margin_posting() -> None:
+    """The linked margin row must be present even when QueryLedgers echoes the ID."""
+    read = _margin_fill_lookup({"L1": None}, {"leverage": "3:1"})
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+    assert read.await_count == 3
 
 
 @pytest.mark.parametrize(
