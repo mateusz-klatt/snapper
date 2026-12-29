@@ -9,6 +9,7 @@ import contextlib
 import copy
 import json
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import replace
@@ -19,6 +20,7 @@ from datetime import tzinfo
 from decimal import Decimal
 from functools import partial
 from importlib import import_module
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import ClassVar
@@ -128,6 +130,7 @@ from snapper.data.models import Wallet
 from snapper.data.models import WalletCredential
 from snapper.data.order_resolution_admission import REFUSAL_CODE
 from snapper.data.order_resolution_dispatch import DispatchGuardUnavailableError
+from snapper.data.order_resolution_dispatch import DispatchRejectedError
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertDeliveryInsertRow
 from snapper.data.repository_types import AlertEventInsertRow
@@ -886,6 +889,173 @@ async def test_send_carries_the_claimed_deadline(wallet_case: WalletCase) -> Non
         store = await LiveWalletStore.open(session, request.wallet_public_id)
         send = (await store.reservations())[request.client_order_id].send
     assert send is not None and send.deadline == deadline
+
+
+@pytest.fixture
+def submit_timing_log(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[JsonObject]]:
+    """Capture Spot submit summaries with one millisecond per monotonic clock read."""
+    monkeypatch.setattr(live_wallet_reconciliation, "monotonic_ns", count(0, 1_000_000).__next__)
+    prefix = "Kraken Spot submit timing "
+    summaries: list[JsonObject] = []
+
+    def collect(message: str) -> None:
+        """Read only the dedicated timing summary from the wallet module."""
+        if message.startswith(prefix):
+            summaries.append(json.loads(message.removeprefix(prefix)))
+
+    sink = logger.add(collect, filter=live_wallet_reconciliation.__name__, format="{message}")
+    try:
+        yield summaries
+    finally:
+        logger.remove(sink)
+
+
+@pytest.mark.parametrize("has_venue_id", [True, False], ids=["answered", "missing-venue-id"])
+async def test_live_submit_timing_reports_the_committed_margin_attempt(
+    wallet_case: WalletCase, submit_timing_log: list[JsonObject], has_venue_id: bool
+) -> None:
+    """Measure the full local path of one margin order.
+
+    Given: A ready wallet and a margin opening with a reservation.
+    When: The client returns a snapshot, with or without a usable venue ID.
+    Then: Only the submit emits a summary and an unclear reply stays unclear.
+    """
+    await wallet_case.observation("0")
+    request = replace(wallet_case.request(0.2), leverage=2)
+    await wallet_case.command(request)
+    if not has_venue_id:
+        wallet_case.venue.create_order.return_value = SimpleNamespace(id="")
+    await wallet_case.gate().submit(request)
+    offsets = {
+        "wallet_fence_started": 1,
+        "wallet_fence_acquired": 2,
+        "account_read_started": 3,
+        "account_read_finished": 4,
+        "account_fence_acquired": 5,
+        "observation_finished": 6,
+        "claim_started": 7,
+        "claim_staged": 8,
+        "commit_started": 9,
+        "claim_committed": 10,
+        "client_order_call_started": 11,
+        "client_order_call_finished": 12,
+    }
+    if has_venue_id:
+        offsets |= {"response_recording_started": 13, "response_recording_finished": 14}
+    assert submit_timing_log == [
+        {
+            "outcome": "returned" if has_venue_id else "unclear",
+            "margin": True,
+            "probe": False,
+            "total_ms": 15 if has_venue_id else 13,
+            "offsets_ms": offsets,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "error"),
+    [
+        ("refused", None),
+        ("cancelled", asyncio.CancelledError("private detail")),
+        ("unclear", AmbiguousOrderSubmitError("fixture-client-id", _PAIR, "private detail")),
+    ],
+    ids=["refused", "cancelled", "unclear"],
+)
+async def test_live_submit_timing_reports_only_reached_checkpoints_on_error(
+    wallet_case: WalletCase,
+    submit_timing_log: list[JsonObject],
+    outcome: str,
+    error: BaseException | None,
+) -> None:
+    """Keep the observation commit distinct from a committed send claim.
+
+    Given: A reserved order and a trading-mode refusal, a cancellation or an ambiguous reply.
+    When: The order submission raises.
+    Then: The summary stops at its reached checkpoints, and the original error propagates.
+    """
+    await wallet_case.observation("0")
+    request = wallet_case.request(0.2)
+    await wallet_case.command(request)
+    if error is not None:
+        wallet_case.venue.create_order.side_effect = error
+        with pytest.raises(type(error), match="private detail"):
+            await wallet_case.gate().submit(request)
+        assert await wallet_case.facts(request.client_order_id) == {"started"}
+    else:
+        await wallet_case.set_value("live_trading_mode", "halted")
+        with pytest.raises(LiveSubmitRefusalError, match="live_trading_mode_blocks_submit"):
+            await wallet_case.gate().submit(request)
+        wallet_case.venue.create_order.assert_not_awaited()
+        assert await wallet_case.facts(request.client_order_id) == set()
+
+    offsets = {
+        "wallet_fence_started": 1,
+        "wallet_fence_acquired": 2,
+        "account_read_started": 3,
+        "account_read_finished": 4,
+        "account_fence_acquired": 5,
+        "observation_finished": 6,
+        "claim_started": 7,
+    }
+    if error is not None:
+        offsets |= {
+            "claim_staged": 8,
+            "commit_started": 9,
+            "claim_committed": 10,
+            "client_order_call_started": 11,
+            "client_order_call_finished": 12,
+        }
+    else:
+        offsets["commit_started"] = 8
+    assert submit_timing_log == [
+        {
+            "outcome": outcome,
+            "margin": False,
+            "probe": False,
+            "total_ms": 13 if error is not None else 9,
+            "offsets_ms": offsets,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "outcome"),
+    [
+        pytest.param(OrderNotionalWireBoundError("private detail"), "refused", id="size"),
+        pytest.param(DispatchRejectedError("private detail"), "refused", id="durable-refusal"),
+        pytest.param(
+            LiveWalletSubmitAlreadyStartedError("private detail"), "unclear", id="claimed"
+        ),
+    ],
+)
+async def test_live_submit_timing_classifies_failures_before_client_order_call(
+    wallet_case: WalletCase,
+    submit_timing_log: list[JsonObject],
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    outcome: str,
+) -> None:
+    """Distinguish a definite refusal from an earlier claim of unknown outcome.
+
+    Given: The order cannot make a new venue call because of its terms or a durable guard.
+    When: The local formatting or claim raises an error.
+    Then: The timing records the outcome once without the exception details.
+    """
+    if isinstance(error, OrderNotionalWireBoundError):
+        monkeypatch.setattr(
+            wallet_case.client, "wallet_wire_quantity", MagicMock(side_effect=error)
+        )
+    else:
+        monkeypatch.setattr(KrakenWalletAdmission, "_claim", AsyncMock(side_effect=error))
+
+    with pytest.raises(type(error), match="private detail"):
+        await wallet_case.gate().submit(wallet_case.request(0.2))
+
+    wallet_case.venue.create_order.assert_not_awaited()
+    assert submit_timing_log == [
+        {"outcome": outcome, "margin": False, "probe": False, "total_ms": 1, "offsets_ms": {}}
+    ]
 
 
 @pytest.mark.parametrize("problem", ["OpenOrders", "ClosedOrders", "paged", "other_order"])
