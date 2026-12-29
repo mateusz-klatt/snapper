@@ -394,8 +394,11 @@ def test_disabled_by_default_gate_and_state_preview(
     parsed = bad_target_state.json()
     assert parsed["binding"] is None
     assert parsed["binding_error"] is not None
+    assert parsed["wallet_result_usd"] is None
+    assert parsed["latest_request"] is None
     eth_preview = next(item for item in parsed["contracts"] if item["instrument"] == ETH)
     assert eth_preview["configured"] is False
+    assert eth_preview["loss_limit_reached"] is False
     assert eth_preview["target_error"] is not None
 
 
@@ -421,7 +424,9 @@ def test_open_replay_and_active_slot_conflicts(harness: _Harness) -> None:
 
     harness.now += timedelta(seconds=30)
     replayed = harness.client.post(
-        "/api/futures-keeper/live/open", json=payload, headers=harness.cookie_headers()
+        "/api/futures-keeper/live/open",
+        json=payload | {"identity_proof_public_id": str(uuid7())},
+        headers=harness.cookie_headers(),
     )
     assert replayed.status_code == 202
     assert replayed.json()["request"]["public_id"] == req_id
@@ -494,7 +499,9 @@ def test_close_under_halt_idempotent_replay_and_status_poll(harness: _Harness) -
 
     replayed_close = harness.client.post(
         "/api/futures-keeper/live/close",
-        json=harness.close_body(req_id, idempotency_key="idemp-close-1"),
+        json=harness.close_body(
+            req_id, idempotency_key="idemp-close-1", identity_proof_public_id=str(uuid7())
+        ),
         headers=harness.cookie_headers(),
     )
     assert replayed_close.status_code == 202
@@ -558,6 +565,8 @@ def test_open_readiness_conflicts_stale_binding_and_validation_errors(harness: _
         harness.open_body(credential_timestamp="not-a-date"),
         harness.open_body(credential_timestamp="2026-12-16T10:00:00"),
         harness.open_body(size="not-decimal"),
+        harness.open_body(size="NaN"),
+        harness.open_body(reference_price="Infinity"),
         harness.open_body(confirmed_real_money=False),
     ):
         resp = harness.client.post(
@@ -668,6 +677,10 @@ def test_open_readiness_conflicts_stale_binding_and_validation_errors(harness: _
         )
 
     anyio.run(seed_loss)
+    loss_state = harness.client.get("/api/futures-keeper/live/state").json()
+    assert Decimal(loss_state["wallet_result_usd"]) <= Decimal("-15")
+    eth_loss_preview = next(item for item in loss_state["contracts"] if item["instrument"] == ETH)
+    assert eth_loss_preview["loss_limit_reached"] is True
     assert (
         harness.client.post(
             "/api/futures-keeper/live/open",
@@ -763,6 +776,14 @@ def test_uncertain_database_and_missing_settings_service_return_503(
         harness.client.post(
             "/api/futures-keeper/live/open",
             json=harness.open_body(),
+            headers=harness.cookie_headers(),
+        ).status_code
+        == 503
+    )
+    assert (
+        harness.client.post(
+            "/api/futures-keeper/live/close",
+            json=harness.close_body(str(uuid7())),
             headers=harness.cookie_headers(),
         ).status_code
         == 503

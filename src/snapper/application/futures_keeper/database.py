@@ -14,6 +14,8 @@ from decimal import Decimal
 from typing import Final
 from typing import cast
 
+from sqlalchemy import select
+
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
@@ -494,6 +496,35 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await latest_request_for_mode(session, "live")
+            return None if row is None else _snapshot(row)
+
+    async def latest_live_request_for_wallet(
+        self, wallet_public_id: str, environment: KeeperRequestEnvironment
+    ) -> LiveManualRequest | None:
+        """Return the newest durable live manual request for one wallet and environment.
+
+        Args:
+            wallet_public_id: Local wallet UUID owned by the keeper.
+            environment: Explicit venue environment.
+
+        Returns:
+            Detached snapshot of the wallet's latest live request, or None.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            statement = (
+                select(FuturesKeeperRequest)
+                .where(
+                    FuturesKeeperRequest.wallet_public_id == wallet_public_id,
+                    FuturesKeeperRequest.environment == environment,
+                    FuturesKeeperRequest.mode == "live",
+                )
+                .order_by(
+                    FuturesKeeperRequest.created_at.desc(),
+                    FuturesKeeperRequest.public_id.desc(),
+                )
+                .limit(1)
+            )
+            row = (await session.scalars(statement)).first()
             return None if row is None else _snapshot(row)
 
     async def list_active_live_requests(

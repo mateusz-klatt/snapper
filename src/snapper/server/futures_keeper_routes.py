@@ -15,6 +15,7 @@ active human owner browser session holding ``operate:futures_keeper_live``:
   return HTTP 503 without ever claiming refusal.
 """
 
+from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -58,6 +59,7 @@ from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.auth.tokens import TOKEN_TYPE_ACCESS
 from snapper.auth.tokens import get_token_manager
+from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
@@ -70,6 +72,7 @@ from snapper.core.futures_target_keeper import MAX_VALUE_USD
 from snapper.core.futures_target_keeper import TEST_DURATION
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
@@ -234,7 +237,7 @@ def _parse_iso_utc(raw: str, label: str) -> datetime:
 
 
 def _parse_decimal(raw: str, label: str) -> Decimal:
-    """Parse exact decimal text, refusing non-decimal inputs with HTTP 422."""
+    """Parse exact finite decimal text, refusing malformed or non-finite inputs with HTTP 422."""
     try:
         value = Decimal(raw)
     except InvalidOperation as exc:
@@ -242,6 +245,11 @@ def _parse_decimal(raw: str, label: str) -> Decimal:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"{label} must be valid decimal text",
         ) from exc
+    if not value.is_finite():
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"{label} must be finite decimal text",
+        )
     return value
 
 
@@ -287,17 +295,30 @@ def _request_view(row: LiveManualRequest) -> FuturesKeeperRequestView:
     )
 
 
+def _wallet_live_result(
+    records_by_scope: dict[KeeperScope, list[KeeperRecord]], wallet_id: str
+) -> Decimal:
+    """Sum realized USD results across all live keeper rounds belonging to ``wallet_id``."""
+    return sum(
+        (
+            total_result(read_rounds(recs))
+            for rec_scope, recs in records_by_scope.items()
+            if rec_scope.wallet_public_id == wallet_id
+        ),
+        Decimal(0),
+    )
+
+
 def _contract_preview(
     instrument: KeeperContractName,
     instructions: KeeperInstructions,
-    records_by_scope: dict[KeeperScope, list[KeeperRecord]],
-    wallet_id: str,
+    rounds: Sequence[KeeperRound],
+    wallet_result: Decimal | None,
     now: datetime,
 ) -> FuturesKeeperContractPreview:
-    """Build the sizing, timing, and strategy-priority preview for one contract."""
+    """Build the sizing, timing, loss-limit, and strategy-priority preview for one contract."""
     contract = KEEPER_CONTRACTS[instrument]
-    scope = KeeperScope(wallet_id, "live", instrument)
-    rounds = read_rounds(records_by_scope.get(scope, []))
+    scope = KeeperScope(_PREVIEW_WALLET, "live", instrument)
     has_open = any(not item.is_over for item in rounds)
     target_error: str | None = None
     target = None
@@ -307,6 +328,11 @@ def _contract_preview(
         target_error = str(exc)
     strategy_active = target is not None and is_strategy_window_active(target, now)
     next_reservation = None if target is None else next_strategy_reservation_start(target, now)
+    loss_limit_reached = (
+        target is not None
+        and wallet_result is not None
+        and wallet_result <= -target.plan.loss_limit_usd
+    )
     return FuturesKeeperContractPreview(
         instrument=instrument,
         configured=target is not None,
@@ -322,6 +348,7 @@ def _contract_preview(
         plan_value_usd=None if target is None else str(target.plan.value_usd),
         equity_floor_usd=None if target is None else str(target.plan.equity_floor_usd),
         loss_limit_usd=None if target is None else str(target.plan.loss_limit_usd),
+        loss_limit_reached=loss_limit_reached,
         target_error=target_error,
     )
 
@@ -402,16 +429,53 @@ async def _check_open_readiness(
             STRATEGY_CONFLICT_REASON,
             "Strategy priority window or an active round blocks manual opens right now",
         )
-    wallet_result = sum(
-        (
-            total_result(read_rounds(recs))
-            for rec_scope, recs in records_by_scope.items()
-            if rec_scope.wallet_public_id == binding.wallet_public_id
-        ),
-        Decimal(0),
-    )
+    wallet_result = _wallet_live_result(records_by_scope, binding.wallet_public_id)
     if wallet_result <= -target.plan.loss_limit_usd:
         raise _conflict("loss_limit_reached", "Futures keeper live loss limit has been reached")
+
+
+def _match_open_replay(
+    prior: LiveManualRequest,
+    body: FuturesKeeperLiveOpenBody,
+    size: Decimal,
+    ref_price: Decimal,
+    price_at: datetime,
+) -> LiveManualRequest:
+    """Return ``prior`` on exact open payload match or raise HTTP 409 idempotency conflict."""
+    if (
+        prior.action == "open"
+        and prior.mode == "live"
+        and prior.wallet_public_id == body.wallet_public_id
+        and prior.instrument == body.instrument
+        and prior.side is not None
+        and prior.side.value == body.side
+        and prior.size == size
+        and prior.reference_price == ref_price
+        and prior.reference_price_at == price_at
+    ):
+        return prior
+    raise _conflict(
+        REQUEST_IDEMPOTENCY_CONFLICT,
+        "idempotency_key was already used with a different open request payload",
+    )
+
+
+def _match_close_replay(
+    prior: LiveManualRequest,
+    body: FuturesKeeperLiveCloseBody,
+) -> LiveManualRequest:
+    """Return ``prior`` on exact close payload match or raise HTTP 409 idempotency conflict."""
+    if (
+        prior.action == "close"
+        and prior.mode == "live"
+        and prior.wallet_public_id == body.wallet_public_id
+        and prior.parent_open_public_id == body.parent_open_public_id
+    ):
+        return prior
+    raise _conflict(
+        REQUEST_IDEMPOTENCY_CONFLICT,
+        "idempotency_key was already used with a different close request payload",
+    )
 
 
 @router.get("/state")
@@ -440,7 +504,6 @@ async def get_futures_keeper_owner_state(
         )
         instructions = await tables.read_instructions()
         records_by_scope = await tables.load("live")
-        latest_row = await tables.latest_live_request()
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
 
@@ -454,18 +517,29 @@ async def get_futures_keeper_owner_state(
         raise _unavailable(exc) from exc
 
     active_rows: tuple[LiveManualRequest, ...] = ()
+    latest_row: LiveManualRequest | None = None
     if binding is not None:
         try:
             active_rows = await tables.list_active_live_requests(
                 binding.wallet_public_id, binding.environment
             )
+            latest_row = await tables.latest_live_request_for_wallet(
+                binding.wallet_public_id, binding.environment
+            )
         except (TimeoutError, SQLAlchemyError) as exc:
             raise _unavailable(exc) from exc
 
+    wallet_result = (
+        None if binding is None else _wallet_live_result(records_by_scope, binding.wallet_public_id)
+    )
     preview_wallet = _PREVIEW_WALLET if binding is None else binding.wallet_public_id
     previews = [
         _contract_preview(
-            cast(KeeperContractName, name), instructions, records_by_scope, preview_wallet, now
+            cast(KeeperContractName, name),
+            instructions,
+            read_rounds(records_by_scope.get(KeeperScope(preview_wallet, "live", name), [])),
+            wallet_result,
+            now,
         )
         for name in KEEPER_CONTRACTS
     ]
@@ -475,6 +549,7 @@ async def get_futures_keeper_owner_state(
         live_obstacle=instructions.obstacle_for("live"),
         binding=None if binding is None else _binding_view(binding),
         binding_error=binding_error,
+        wallet_result_usd=None if wallet_result is None else str(wallet_result),
         contracts=previews,
         active_requests=[_request_view(row) for row in active_rows],
         latest_request=None if latest_row is None else _request_view(latest_row),
@@ -512,13 +587,6 @@ async def submit_futures_keeper_live_open(
     size = _parse_decimal(body.size, "size")
     ref_price = _parse_decimal(body.reference_price, "reference_price")
     tables = KeeperTables(repo, settings_service)
-    binding = await _verify_pinned_binding(
-        tables,
-        body.wallet_public_id,
-        body.credential_public_id,
-        cred_ts,
-        body.identity_proof_public_id,
-    )
     assert owner.user_public_id is not None
     try:
         prior = await tables.find_live_request_by_idempotency_key(
@@ -526,13 +594,23 @@ async def submit_futures_keeper_live_open(
         )
     except (TimeoutError, SQLAlchemyError) as exc:
         raise _unavailable(exc) from exc
-    if prior is None:
-        if price_at < now - _MAX_PRICE_AGE or price_at > now + _MAX_FUTURE_SKEW:
-            raise _conflict(
-                "stale_reference_price",
-                "reference_price_at must be within the last 5 minutes and not in the future",
-            )
-        await _check_open_readiness(tables, binding, body.instrument, now)
+    if prior is not None:
+        return FuturesKeeperRequestReceiptResponse(
+            request=_request_view(_match_open_replay(prior, body, size, ref_price, price_at))
+        )
+    binding = await _verify_pinned_binding(
+        tables,
+        body.wallet_public_id,
+        body.credential_public_id,
+        cred_ts,
+        body.identity_proof_public_id,
+    )
+    if price_at < now - _MAX_PRICE_AGE or price_at > now + _MAX_FUTURE_SKEW:
+        raise _conflict(
+            "stale_reference_price",
+            "reference_price_at must be within the last 5 minutes and not in the future",
+        )
+    await _check_open_readiness(tables, binding, body.instrument, now)
     try:
         open_req = NewKeeperOpenRequest(
             binding=binding,
@@ -581,6 +659,17 @@ async def submit_futures_keeper_live_close(
     now = _clock()
     cred_ts = _parse_iso_utc(body.credential_timestamp, "credential_timestamp")
     tables = KeeperTables(repo, settings_service)
+    assert owner.user_public_id is not None
+    try:
+        prior = await tables.find_live_request_by_idempotency_key(
+            owner.user_public_id, body.idempotency_key
+        )
+    except (TimeoutError, SQLAlchemyError) as exc:
+        raise _unavailable(exc) from exc
+    if prior is not None:
+        return FuturesKeeperRequestReceiptResponse(
+            request=_request_view(_match_close_replay(prior, body))
+        )
     binding = await _verify_pinned_binding(
         tables,
         body.wallet_public_id,
@@ -588,7 +677,6 @@ async def submit_futures_keeper_live_close(
         cred_ts,
         body.identity_proof_public_id,
     )
-    assert owner.user_public_id is not None
     try:
         close_req = NewKeeperCloseRequest(
             binding=binding,

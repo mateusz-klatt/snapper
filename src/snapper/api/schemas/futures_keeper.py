@@ -66,6 +66,8 @@ class FuturesKeeperContractPreview(StrictBody):
         plan_value_usd: Configured target notional cap as decimal text, if configured.
         equity_floor_usd: Configured minimum account equity floor, if configured.
         loss_limit_usd: Configured keeper loss limit, if configured.
+        loss_limit_reached: Whether the verified wallet's live result has reached
+            ``-loss_limit_usd`` for this contract.
         target_error: Validation detail when the contract target setting is malformed.
     """
 
@@ -83,6 +85,7 @@ class FuturesKeeperContractPreview(StrictBody):
     plan_value_usd: str | None = None
     equity_floor_usd: str | None = None
     loss_limit_usd: str | None = None
+    loss_limit_reached: bool = False
     target_error: str | None = None
 
 
@@ -151,9 +154,12 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
         live_obstacle: Platform-level obstacle preventing live opens, or None.
         binding: Verified live Kraken Futures account binding, or None when unavailable.
         binding_error: Safe failure detail when live binding could not be verified.
+        wallet_result_usd: Cumulative realized live keeper result in USD for the
+            verified wallet, or None when binding is unavailable.
         contracts: Per-contract sizing, timing, and strategy-priority previews.
         active_requests: Active durable live requests for the verified wallet.
-        latest_request: Most recent durable live manual request, or None.
+        latest_request: Most recent durable live manual request for the verified
+            wallet and environment, or None.
         server_time: Aware UTC server timestamp for preview freshness.
     """
 
@@ -162,6 +168,7 @@ class FuturesKeeperOwnerStateResponse(StrictBody):
     live_obstacle: str | None = None
     binding: FuturesKeeperBindingView | None = None
     binding_error: str | None = None
+    wallet_result_usd: str | None = None
     contracts: list[FuturesKeeperContractPreview]
     active_requests: list[FuturesKeeperRequestView]
     latest_request: FuturesKeeperRequestView | None = None
