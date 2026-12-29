@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.execution_chain import execution_chain_genesis
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
@@ -38,6 +39,54 @@ from tests.data.test_margin_cash_verdict_store import _seed_stored_refusal
 from tests.data.test_margin_cash_verdict_store import verdict as _verdict_fixture
 
 verdict = _verdict_fixture
+
+
+@pytest.mark.parametrize(
+    ("opening", "check_sources", "expected_start"),
+    [(True, True, 0), (False, True, 17), (False, False, 17)],
+)
+async def test_execution_prefix_keeps_continuations_incremental(
+    verdict: _PreparedVerdict, opening: bool, check_sources: bool, expected_start: int
+) -> None:
+    """Keep the execution prefix independent of the batched ancestry check.
+
+    Given: A wallet whose promoted predecessor already covers seventeen executions.
+    When: A writer checks a fresh opening, a direct continuation or a fenced verdict.
+    Then: Only a new opening starts at genesis and only the direct continuation reads ancestry.
+    """
+    repo = verdict.repository
+    cut = verdict.evidence.closing.copy()
+    cut["is_opening"] = opening
+    cut["source_watermark"] = 19
+    wallet = cut["wallet_public_id"]
+    prior = PortfolioMarginCashCut(
+        public_id=str(uuid7()),
+        wallet_public_id=wallet,
+        is_opening=False,
+        source_watermark=17,
+        source_chain_tip="prior-tip",
+    )
+    session = AsyncMock(spec=AsyncSession)
+    session.scalar.return_value = 19
+    session.get.return_value = prior
+    with (
+        patch.object(
+            repo, "_fold_execution_chain_tip", return_value=cut["source_chain_tip"]
+        ) as fold,
+        patch(
+            "snapper.data.repository.margin_cash_checkpoint_sources_are_current",
+            return_value=not opening,
+        ) as sources,
+    ):
+        await repo._require_margin_cash_execution_prefix(
+            session, cut, prior.public_id, check_checkpoint_sources=check_sources
+        )
+    tip = execution_chain_genesis(wallet, "kraken", "live") if opening else prior.source_chain_tip
+    fold.assert_awaited_once_with(session, wallet, "kraken", "live", expected_start, tip, 19)
+    if check_sources and not opening:
+        sources.assert_awaited_once_with(session, prior)
+    else:
+        sources.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

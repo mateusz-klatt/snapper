@@ -28,6 +28,7 @@ from snapper.application.portfolio.margin_cash_writer import prepare_pending_mar
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.data import margin_cash_opening_store as opening_store
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
@@ -537,6 +538,67 @@ async def test_mismatch_and_drift_veto_reopening_at_prepare_and_under_the_fence(
     assert evaluation is not None and evaluation["error"] == "operator_review_required"
 
 
+async def _assert_promoted_reopening(run: _Run, reopened: _RecordedCycle) -> None:
+    """Promote the next match and prove its inherited evidence stops at the new opening.
+
+    Args:
+        run: Cash processor with the obsolete checkpoint and a replacement opening.
+        reopened: New opening captured independently after an unsupported posting or revocation.
+    """
+    end = 2 * _SIX_HOURS + 360
+    closing = await _record_cycle(run, _Cycle(5, end - 15, _SIX_HOURS + 300, end), reopened)
+    with (
+        patch.object(processing, "datetime", wraps=datetime) as app_clock,
+        patch("snapper.data.repository.datetime", wraps=datetime) as writer_clock,
+    ):
+        now = closing.receipt.observed_at + timedelta(seconds=1)
+        app_clock.now.return_value = writer_clock.now.return_value = now
+        result = await _process(run, closing.receipt, closing.pending.public_id, 5)
+        assert result.status == "matched", result.reason
+        await _assert_head(run, closing)
+        next_end = end + _SIX_HOURS + 105
+        following = await _record_cycle(run, _Cycle(6, next_end - 15, end, next_end), closing)
+        now = following.receipt.observed_at + timedelta(seconds=1)
+        app_clock.now.return_value = writer_clock.now.return_value = now
+        await _assert_incremental_poll(run, following)
+        await _assert_head(run, following)
+
+    async with run.repository.session() as session, session.begin():
+        checkpoint = await session.get(PortfolioMarginCashCut, following.pending.public_id)
+        assert checkpoint is not None and not checkpoint.is_opening
+        _, inherited, cuts = await opening_store._walk_wallet_transitions(session, checkpoint)
+        assert inherited == {closing.pending.public_id, following.pending.public_id}
+        assert cuts == {reopened.pending.public_id, *inherited}
+        assert await margin_cash_checkpoint_sources_are_current(session, checkpoint)
+
+
+async def _assert_incremental_poll(run: _Run, following: _RecordedCycle) -> None:
+    """Check that the fenced writer verifies the promoted checkpoint exactly once.
+
+    Args:
+        run: Repository and active wallet.
+        following: First poll after promotion of the replacement opening.
+    """
+    with (
+        patch.object(
+            run.repository,
+            "_require_margin_cash_execution_prefix",
+            wraps=run.repository._require_margin_cash_execution_prefix,
+        ) as prefix,
+        patch.object(
+            opening_store,
+            "_check_checkpoint_sources",
+            wraps=opening_store._check_checkpoint_sources,
+        ) as checks,
+    ):
+        result = await _process(run, following.receipt, following.pending.public_id, 6)
+    assert result.status == "matched", result.reason
+    (prefix_call,) = prefix.await_args_list
+    assert prefix_call.kwargs["check_checkpoint_sources"] is False
+    writer = prefix_call.args[0]
+    assert sum(call.args[0] is writer for call in checks.await_args_list) == 1
+
+
 @pytest.mark.parametrize("cause", ["deposit", "revoked"])
 async def test_reopening_after_a_promoted_checkpoint(checkpoint: _Checkpoint, cause: str) -> None:
     """Discard blocked checkpoint ancestry when two fresh looks prove a standalone opening.
@@ -546,7 +608,7 @@ async def test_reopening_after_a_promoted_checkpoint(checkpoint: _Checkpoint, ca
     When:
         A deposit blocks its next comparison or a late row revokes inherited authority.
     Then:
-        The first refusal remains and the fresh opening is readable without promotion.
+        A new opening is readable immediately and later promotions stop at that opening.
     """
     run = checkpoint.run
     previous = checkpoint.promoted
@@ -587,6 +649,7 @@ async def test_reopening_after_a_promoted_checkpoint(checkpoint: _Checkpoint, ca
         MarginCashProcessingResult("opening_recorded")
     )
     await _assert_reopening(run, reopened, previous, baseline_id, "10.0000")
+    await _assert_promoted_reopening(run, reopened)
 
 
 async def test_new_credential_reopens_after_scoped_looks(run: _Run) -> None:

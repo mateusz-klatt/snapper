@@ -7,6 +7,7 @@ and creating process wrappers for running strategies.
 from collections.abc import Callable
 from typing import Any
 
+from snapper.application.process_manager.registry import set_process_source_module
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.factory import StrategyFactory
 from snapper.strategies.process_wrapper import create_strategy_process as _create_strategy_process
@@ -66,6 +67,7 @@ def create_strategy_process[T: type[BaseStrategy]](
             reference_identity_params=cls.REFERENCE_IDENTITY_PARAMS,
             seeded_identity_params=cls.SEEDED_IDENTITY_PARAMS,
         )
+        set_process_source_module(process_name, cls.__module__)
         return cls
 
     return decorator

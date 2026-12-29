@@ -6,6 +6,9 @@ configuration and the persisted cut but does not certify external evidence.
 """
 
 import re
+from collections.abc import Iterator
+from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
@@ -42,7 +45,9 @@ from snapper.data.margin_cash_lineage_types import MarginCashOpeningPromotion
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import get_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
-from snapper.data.margin_cash_native_authority import margin_cash_interval_has_late_postings
+from snapper.data.margin_cash_native_authority import CertifiedNativeInterval
+from snapper.data.margin_cash_native_authority import CertifiedNativeScope
+from snapper.data.margin_cash_native_authority import margin_cash_intervals_have_late_postings
 from snapper.data.models import Base
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import PortfolioMarginCashCertificate
@@ -58,6 +63,32 @@ _TABLE: Final[str] = "portfolio_margin_cash_opening_transitions"
 _CUTOFF_TEXT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _CHECKPOINT_SECONDS = Decimal(21_600)
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_VERIFIED_CHECKPOINT_SOURCES_KEY: Final[str] = "margin_cash_verified_checkpoint_opening"
+
+
+@contextmanager
+def verified_margin_cash_checkpoint_sources(session: AsyncSession) -> Iterator[None]:
+    """Deduplicate repeated ancestry source checks inside one fenced verdict transaction.
+
+    The caller must already hold the wallet and execution-annulment fences, acquire
+    the ledger-cursor pin before any ancestry check runs, and refrain from mutating
+    ledger, annulment, opening-transition or ancestor-cut tables while active.
+
+    Args:
+        session: Caller-owned fenced write transaction.
+
+    Yields:
+        None while the transaction-local verified opening set is active in ``session.info``.
+    """
+    previous = session.info.get(_VERIFIED_CHECKPOINT_SOURCES_KEY)
+    session.info[_VERIFIED_CHECKPOINT_SOURCES_KEY] = set[str]()
+    try:
+        yield
+    finally:
+        if previous is None:
+            session.info.pop(_VERIFIED_CHECKPOINT_SOURCES_KEY, None)
+        else:
+            session.info[_VERIFIED_CHECKPOINT_SOURCES_KEY] = previous
 
 
 class MarginCashOpeningConflictError(RuntimeError):
@@ -382,15 +413,7 @@ async def load_margin_cash_opening_promotion(
     if transition is None or transition.previous_opening_cut_public_id is None:
         return None
     previous_id = transition.previous_opening_cut_public_id
-    if (transition.wallet_public_id, transition.exchange, transition.mode) != (
-        cut.wallet_public_id,
-        cut.exchange,
-        cut.mode,
-    ) or (transition.method_config_public_id, transition.method_config_revision_id) != (
-        cut.method_config_public_id,
-        cut.method_config_revision_id,
-    ):
-        raise ValueError("Stored margin cash checkpoint transition has a foreign scope")
+    _validate_transition_scope(transition, cut)
     model = PortfolioMarginCashCertificate
     certificate = await session.scalar(
         select(model).where(
@@ -417,64 +440,169 @@ def _checkpoint_receipt_covers_cut(
     )
 
 
-async def _has_late_gap(
-    session: AsyncSession, terminal: VenueLedgerWindowObservation, start: Decimal, end: Decimal
-) -> bool:
-    """Detect subsequently reported gaps overlapping a certified native interval."""
-    receipt = VenueLedgerWindowObservation
-    gap = select(receipt.observation_id).where(
-        receipt.wallet_public_id == terminal.wallet_public_id,
-        receipt.exchange == terminal.exchange,
-        receipt.mode == terminal.mode,
-        receipt.started_at > terminal.started_at,
-        receipt.window_start < ceil(end),
-        receipt.window_end >= ceil(start),
-        receipt.evidence_status.is_not(None),
-    )
-    return await session.scalar(gap.limit(1)) is not None
+@dataclass(frozen=True, slots=True)
+class _CertifiedCheckpointInterval:
+    """One historical checkpoint or initial witness interval ready for batched checks."""
+
+    native: CertifiedNativeInterval
+    gap_start: int
+    gap_end: int
 
 
-async def _checkpoint_interval_unchanged(
-    session: AsyncSession, opening: PortfolioMarginCashCut, closing: PortfolioMarginCashCut
-) -> bool:
-    """Reject retroactive source changes without freezing normal post-checkpoint activity."""
-    check_opening = await session.get(VenueLedgerWindowObservation, opening.terminal_receipt_id)
-    check_closing = await session.get(VenueLedgerWindowObservation, closing.terminal_receipt_id)
-    if (
-        check_opening is None
-        or check_closing is None
-        or not _checkpoint_receipt_covers_cut(check_opening, opening)
-        or not _checkpoint_receipt_covers_cut(check_closing, closing)
-    ):
-        return False
-    end = _cutoff(closing)
-    annulment = select(ExecutionAnnulment.id).where(
-        ExecutionAnnulment.wallet_public_id == closing.wallet_public_id,
-        ExecutionAnnulment.exchange == closing.exchange,
-        ExecutionAnnulment.mode == closing.mode,
-        ExecutionAnnulment.scope_sequence > opening.source_watermark,
-        ExecutionAnnulment.scope_sequence <= closing.source_watermark,
-    )
-    return (
-        not await _has_late_gap(
-            session, check_closing, Decimal(check_opening.window_start + 1), end
-        )
-        and await session.scalar(annulment.limit(1)) is None
-        and not await margin_cash_interval_has_late_postings(
-            session, check_closing, start=check_opening.window_start, end=end
-        )
-    )
+@dataclass(frozen=True, slots=True)
+class _AncestryBatch:
+    """All immutable rows needed to validate a promoted checkpoint chain without per-hop SQL."""
+
+    transitions: dict[str, PortfolioMarginCashOpeningTransition]
+    cuts: dict[str, PortfolioMarginCashCut]
+    certificates: dict[tuple[str, str], PortfolioMarginCashCertificate]
+    receipts: dict[str, VenueLedgerWindowObservation]
 
 
-async def _initial_witness_interval_unchanged(
+async def _walk_wallet_transitions(
     session: AsyncSession, opening: PortfolioMarginCashCut
-) -> bool:
-    """Protect the original dated witness history, including pre-cut native pages."""
+) -> tuple[dict[str, PortfolioMarginCashOpeningTransition], set[str], set[str]]:
+    """Load the wallet's transitions in one scan and walk the active promoted chain."""
+    transition = PortfolioMarginCashOpeningTransition
+    cut_model = PortfolioMarginCashCut
+    rows = (
+        await session.execute(
+            select(transition, cut_model.is_opening)
+            .join(cut_model, cut_model.public_id == transition.opening_cut_public_id)
+            .where(
+                transition.wallet_public_id == opening.wallet_public_id,
+                transition.exchange == opening.exchange,
+                transition.mode == opening.mode,
+            )
+        )
+    ).all()
+    by_cut = {row[0].opening_cut_public_id: (row[0], bool(row[1])) for row in rows}
+    transitions: dict[str, PortfolioMarginCashOpeningTransition] = {}
+    closing_ids: set[str] = set()
+    cut_ids: set[str] = {opening.public_id}
+    current_id = opening.public_id
+    while current_id not in transitions:
+        found = by_cut.get(current_id)
+        if found is None:
+            fallback = await session.get(transition, current_id)
+            if fallback is None:
+                break
+            fallback_cut = await session.get(cut_model, current_id)
+            found = (fallback, bool(fallback_cut is not None and fallback_cut.is_opening))
+        row, is_opening = found
+        transitions[current_id] = row
+        cut_ids.add(current_id)
+        if is_opening or row.previous_opening_cut_public_id is None:
+            break
+        closing_ids.add(current_id)
+        cut_ids.add(row.previous_opening_cut_public_id)
+        current_id = row.previous_opening_cut_public_id
+    return transitions, closing_ids, cut_ids
+
+
+async def _load_ancestry_batch(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> _AncestryBatch | None:
+    """Batch-load transitions, cuts, certificates and receipts for a promoted chain."""
+    transitions, closing_ids, cut_ids = await _walk_wallet_transitions(session, opening)
+    if not closing_ids:
+        return None
+    cut_model = PortfolioMarginCashCut
+    cut_rows = (
+        await session.scalars(select(cut_model).where(cut_model.public_id.in_(cut_ids)))
+    ).all()
+    cuts = {row.public_id: row for row in cut_rows}
+    cuts[opening.public_id] = opening
+    cert_model = PortfolioMarginCashCertificate
+    cert_rows = (
+        await session.scalars(
+            select(cert_model).where(cert_model.closing_cut_public_id.in_(closing_ids))
+        )
+    ).all()
+    certificates = {
+        (row.opening_cut_public_id, row.closing_cut_public_id): row for row in cert_rows
+    }
+    receipt_ids = {row.terminal_receipt_id for row in cuts.values()}
+    receipt_model = VenueLedgerWindowObservation
+    receipt_rows = (
+        await session.scalars(
+            select(receipt_model).where(receipt_model.observation_id.in_(receipt_ids))
+        )
+    ).all()
+    receipts = {row.observation_id: row for row in receipt_rows}
+    return _AncestryBatch(transitions, cuts, certificates, receipts)
+
+
+def _validate_transition_scope(
+    transition: PortfolioMarginCashOpeningTransition, cut: PortfolioMarginCashCut
+) -> None:
+    """Reject a checkpoint transition whose wallet, route or method revision disagrees with its cut."""
+    if (transition.wallet_public_id, transition.exchange, transition.mode) != (
+        cut.wallet_public_id,
+        cut.exchange,
+        cut.mode,
+    ) or (transition.method_config_public_id, transition.method_config_revision_id) != (
+        cut.method_config_public_id,
+        cut.method_config_revision_id,
+    ):
+        raise ValueError("Stored margin cash checkpoint transition has a foreign scope")
+
+
+def _collect_promoted_intervals(
+    batch: _AncestryBatch, opening: PortfolioMarginCashCut
+) -> tuple[PortfolioMarginCashCut, list[_CertifiedCheckpointInterval]] | None:
+    """Validate every promoted hop in memory and collect its exact source interval."""
+    intervals: list[_CertifiedCheckpointInterval] = []
+    current = opening
+    while current.is_opening is False:
+        transition = batch.transitions.get(current.public_id)
+        if transition is None or transition.previous_opening_cut_public_id is None:
+            return None
+        _validate_transition_scope(transition, current)
+        previous_id = transition.previous_opening_cut_public_id
+        certificate = batch.certificates.get((previous_id, current.public_id))
+        predecessor = batch.cuts.get(previous_id)
+        if certificate is None or predecessor is None:
+            return None
+        if _checkpoint_span(certificate, predecessor, current) < _CHECKPOINT_SECONDS:
+            raise ValueError("Stored margin cash checkpoint precedes the roll-forward interval")
+        check_opening = batch.receipts.get(predecessor.terminal_receipt_id)
+        check_closing = batch.receipts.get(current.terminal_receipt_id)
+        if (
+            check_opening is None
+            or check_closing is None
+            or not _checkpoint_receipt_covers_cut(check_opening, predecessor)
+            or not _checkpoint_receipt_covers_cut(check_closing, current)
+        ):
+            return None
+        end = _cutoff(current)
+        intervals.append(
+            _CertifiedCheckpointInterval(
+                native=CertifiedNativeInterval(
+                    terminal_started_at=check_closing.started_at,
+                    start=Decimal(check_opening.window_start),
+                    end=end,
+                    include_start=False,
+                ),
+                gap_start=check_opening.window_start + 1,
+                gap_end=ceil(end),
+            )
+        )
+        current = predecessor
+    return current, intervals
+
+
+async def _initial_opening_interval(
+    session: AsyncSession,
+    opening: PortfolioMarginCashCut,
+    terminal: VenueLedgerWindowObservation | None,
+) -> _CertifiedCheckpointInterval | None:
+    """Validate the root opening and derive its dated witness and quiet-band interval."""
     if opening.is_opening is not True or opening.opening_generation_public_id != opening.public_id:
-        return False
+        return None
     loan = await get_margin_cash_cut_loan_evidence(session, opening.public_id)
     if loan is None:
-        return False
+        return None
     baseline = await get_margin_cash_loan_baseline(session, loan.baseline_public_id)
     scope = MarginCashLoanBaselineScope(
         opening.wallet_public_id,
@@ -482,30 +610,115 @@ async def _initial_witness_interval_unchanged(
         opening.credential_public_id,
         opening.credential_timestamp,
     )
-    terminal = await session.get(VenueLedgerWindowObservation, opening.terminal_receipt_id)
     if (
         baseline is None
         or baseline.scope != scope
         or terminal is None
         or not _checkpoint_receipt_covers_cut(terminal, opening)
     ):
-        return False
+        return None
     elapsed = baseline.first_witness.observed_at - _EPOCH
     start = Decimal(elapsed.days * 86_400 + elapsed.seconds) + Decimal(elapsed.microseconds).scaleb(
         -6
     )
     end = _cutoff(opening)
-    gap_start = Decimal(min(ceil(start), terminal.window_start + 1))
+    if not 0 <= start <= end:
+        return None
+    gap_start = min(ceil(start), terminal.window_start + 1)
     posting_start = min(start, Decimal(terminal.window_start))
-    return (
-        0 <= start <= end
-        and not await _has_late_gap(session, terminal, gap_start, end)
-        and not await margin_cash_interval_has_late_postings(
-            session,
-            terminal,
+    return _CertifiedCheckpointInterval(
+        native=CertifiedNativeInterval(
+            terminal_started_at=terminal.started_at,
             start=posting_start,
             end=end,
             include_start=start <= terminal.window_start,
+        ),
+        gap_start=gap_start,
+        gap_end=ceil(end),
+    )
+
+
+async def _has_inherited_annulment(
+    session: AsyncSession,
+    scope: CertifiedNativeScope,
+    from_watermark: int,
+    to_watermark: int,
+) -> bool:
+    """Check whether any execution annulment falls in the contiguous inherited watermark span."""
+    if to_watermark <= from_watermark:
+        return False
+    statement = select(ExecutionAnnulment.id).where(
+        ExecutionAnnulment.wallet_public_id == scope.wallet_public_id,
+        ExecutionAnnulment.exchange == scope.exchange,
+        ExecutionAnnulment.mode == scope.mode,
+        ExecutionAnnulment.scope_sequence > from_watermark,
+        ExecutionAnnulment.scope_sequence <= to_watermark,
+    )
+    return await session.scalar(statement.limit(1)) is not None
+
+
+async def _any_late_gap(
+    session: AsyncSession,
+    scope: CertifiedNativeScope,
+    intervals: Sequence[_CertifiedCheckpointInterval],
+) -> bool:
+    """Detect subsequently reported gaps overlapping any certified historical interval."""
+    min_started = min(item.native.terminal_started_at for item in intervals)
+    min_gap_start = min(item.gap_start for item in intervals)
+    max_gap_end = max(item.gap_end for item in intervals)
+    receipt = VenueLedgerWindowObservation
+    statement = select(receipt.started_at, receipt.window_start, receipt.window_end).where(
+        receipt.wallet_public_id == scope.wallet_public_id,
+        receipt.exchange == scope.exchange,
+        receipt.mode == scope.mode,
+        receipt.started_at > min_started,
+        receipt.window_start < max_gap_end,
+        receipt.window_end >= min_gap_start,
+        receipt.evidence_status.is_not(None),
+    )
+    rows = (await session.execute(statement)).all()
+    return any(
+        started_at > item.native.terminal_started_at
+        and window_start < item.gap_end
+        and window_end >= item.gap_start
+        for started_at, window_start, window_end in rows
+        for item in intervals
+    )
+
+
+async def _check_checkpoint_sources(session: AsyncSession, opening: PortfolioMarginCashCut) -> bool:
+    """Run the full batched ancestry, annulment, late-gap and late-posting checks."""
+    scope = CertifiedNativeScope(opening.wallet_public_id, opening.exchange, opening.mode)
+    if opening.is_opening is True:
+        terminal = await session.get(VenueLedgerWindowObservation, opening.terminal_receipt_id)
+        root_interval = await _initial_opening_interval(session, opening, terminal)
+        if root_interval is None:
+            return False
+        return not await _any_late_gap(
+            session, scope, (root_interval,)
+        ) and not await margin_cash_intervals_have_late_postings(
+            session, scope, (root_interval.native,)
+        )
+    batch = await _load_ancestry_batch(session, opening)
+    if batch is None:
+        return False
+    collected = _collect_promoted_intervals(batch, opening)
+    if collected is None:
+        return False
+    root, intervals = collected
+    root_interval = await _initial_opening_interval(
+        session, root, batch.receipts.get(root.terminal_receipt_id)
+    )
+    if root_interval is None:
+        return False
+    intervals.append(root_interval)
+    return (
+        not await _has_inherited_annulment(
+            session, scope, root.source_watermark, opening.source_watermark
+        )
+        and not await _any_late_gap(session, scope, intervals)
+        and not await margin_cash_intervals_have_late_postings(
+            session, scope, tuple(item.native for item in intervals)
         )
     )
 
@@ -526,17 +739,13 @@ async def margin_cash_checkpoint_sources_are_current(
         True when all inherited source intervals remain intact.
     """
     _require_transaction(session)
-    while opening.is_opening is False:
-        promotion = await load_margin_cash_opening_promotion(session, opening)
-        if promotion is None:
-            return False
-        previous = await session.get(
-            PortfolioMarginCashCut, promotion.previous_opening_cut_public_id
-        )
-        if previous is None or not await _checkpoint_interval_unchanged(session, previous, opening):
-            return False
-        opening = previous
-    return await _initial_witness_interval_unchanged(session, opening)
+    verified = session.info.get(_VERIFIED_CHECKPOINT_SOURCES_KEY)
+    if isinstance(verified, set) and opening.public_id in verified:
+        return True
+    is_current = await _check_checkpoint_sources(session, opening)
+    if is_current and isinstance(verified, set):
+        verified.add(opening.public_id)
+    return is_current
 
 
 def margin_cash_read_retains_opening(
