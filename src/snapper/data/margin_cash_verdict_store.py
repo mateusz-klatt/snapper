@@ -12,6 +12,7 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import func
+from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -160,6 +161,28 @@ class MarginCashBoundAccountSnapshot:
     balances_json: str
 
 
+def _account_positions_flat(payload: str | None) -> bool:
+    """Require a retained empty positions response."""
+    try:
+        return json.loads(payload or "null") == []
+    except ValueError:
+        return False
+
+
+def _account_balances_agree(earlier: str | None, later: str | None) -> bool:
+    """Compare ordinary balance rows without relying on their serialization order."""
+    try:
+        original_balances = json.loads(earlier or "null")
+        latest_balances = json.loads(later or "null")
+    except ValueError:
+        return False
+    if not isinstance(original_balances, list) or not isinstance(latest_balances, list):
+        return isinstance(original_balances, dict) and original_balances == latest_balances
+    return sorted(json.dumps(row, sort_keys=True) for row in original_balances) == sorted(
+        json.dumps(row, sort_keys=True) for row in latest_balances
+    )
+
+
 def _account_payloads_agree(earlier: VenueAccountState, latest: VenueAccountState) -> bool:
     """Check stable balances and a flat current observation across successive account rows."""
     if (
@@ -170,20 +193,41 @@ def _account_payloads_agree(earlier: VenueAccountState, latest: VenueAccountStat
         or latest.position_payload_source_observation_id != latest.current_attempt_observation_id
     ):
         return False
-    try:
-        original_positions = json.loads(earlier.open_positions_json or "null")
-        latest_positions = json.loads(latest.open_positions_json or "null")
-        if original_positions != [] or latest_positions != []:
-            return False
-        original_balances = json.loads(earlier.balances_json or "null")
-        latest_balances = json.loads(latest.balances_json or "null")
-    except ValueError:
-        return False
-    if not isinstance(original_balances, list) or not isinstance(latest_balances, list):
-        return isinstance(original_balances, dict) and original_balances == latest_balances
-    return sorted(json.dumps(row, sort_keys=True) for row in original_balances) == sorted(
-        json.dumps(row, sort_keys=True) for row in latest_balances
+    return (
+        _account_positions_flat(earlier.open_positions_json)
+        and _account_positions_flat(latest.open_positions_json)
+        and _account_balances_agree(earlier.balances_json, latest.balances_json)
     )
+
+
+async def _observed_contradiction_after(session: AsyncSession, state: VenueAccountState) -> bool:
+    """Keep a contradicted cut invalid even when the ordinary balance later returns."""
+    if state.authoritative_until is None:
+        return True
+    observation = VenueAccountObservation
+    statement = select(observation).where(
+        observation.wallet_public_id == state.wallet_public_id,
+        observation.exchange == state.exchange,
+        observation.mode == state.mode,
+        observation.id > state.current_attempt_observation_id,
+        observation.timestamp >= state.timestamp,
+        observation.timestamp <= state.authoritative_until,
+        or_(observation.balance_status == "observed", observation.position_status == "observed"),
+    )
+    later_reads = await session.stream_scalars(statement)
+    try:
+        async for later in later_reads:
+            if later.balance_status == "observed" and not _account_balances_agree(
+                state.balances_json, later.balances_json
+            ):
+                return True
+            if later.position_status == "observed" and not _account_positions_flat(
+                later.open_positions_json
+            ):
+                return True
+    finally:
+        await later_reads.close()
+    return False
 
 
 async def _current_account_agrees(
@@ -199,7 +243,9 @@ async def _current_account_agrees(
     if lock:
         statement = statement.with_for_update()
     latest = (await session.scalars(statement)).one_or_none()
-    return latest is not None and _account_payloads_agree(state, latest)
+    if latest is None or not _account_payloads_agree(state, latest):
+        return False
+    return not await _observed_contradiction_after(session, state)
 
 
 def _pending_scope_matches_cut(pending: MarginCashPendingCapture, cut: MarginCashCutRow) -> bool:
