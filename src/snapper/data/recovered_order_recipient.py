@@ -13,7 +13,7 @@ across venue, order, and account scope:
 - Counts every matching active command in that wallet scope toward ambiguity,
   including rows whose ``user_public_id`` is null; zero or multiple matches return
   ``None``.
-- Verifies ``instrument``, ``side``, ``operator_public_id``, optional
+- Verifies ``instrument``, ``side``, ``operator_public_id``, exact non-blank
   ``exchange_order_id``, and optional ``plan_public_id`` before returning a
   non-blank ``user_public_id``. Never substitutes wallet owners, operators, or
   the current session.
@@ -43,7 +43,7 @@ class RecoveredOrderRecipientScope:
         side: Order side (``buy`` or ``sell``).
         wallet_public_id: Owning wallet UUID from the recovered order row.
         operator_public_id: Originating operator UUID, or ``None``.
-        exchange_order_id: Verified venue order identifier, or ``None``.
+        exchange_order_id: Verified non-blank venue order identifier.
         plan_public_id: Originating execution plan UUID on the order row, or ``None``.
     """
 
@@ -54,7 +54,7 @@ class RecoveredOrderRecipientScope:
     side: str
     wallet_public_id: str
     operator_public_id: str | None
-    exchange_order_id: str | None = None
+    exchange_order_id: str
     plan_public_id: str | None = None
 
 
@@ -75,11 +75,7 @@ def _matches_recovered_scope(
         command.instrument != scope.instrument
         or command.side != scope.side
         or command.operator_public_id != scope.operator_public_id
-    ):
-        return False
-    if scope.exchange_order_id is not None and command.exchange_order_id not in (
-        None,
-        scope.exchange_order_id,
+        or command.exchange_order_id != scope.exchange_order_id
     ):
         return False
     return not (scope.plan_public_id is not None and command.plan_public_id != scope.plan_public_id)
@@ -107,6 +103,8 @@ async def resolve_recovered_order_alert_recipient(
         and scope.instrument
         and scope.side
         and wallet_key
+        and scope.exchange_order_id
+        and scope.exchange_order_id.strip()
     ):
         return None
     result = await session.execute(

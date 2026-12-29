@@ -1,5 +1,6 @@
 """Regressions for restoring the original alert recipient on order recovery (#1238)."""
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC
@@ -11,6 +12,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import text
 
 from snapper.application.notify.rules.order_fill_full import OrderFillFullRule
 from snapper.core.types import ExchangeEnum
@@ -25,6 +27,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderSnapshot
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.messaging.executors import base as base_module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import ExecutionData
 from snapper.messaging.schemas.data import OrderEventData
@@ -215,7 +218,7 @@ async def test_restarted_executor_restores_recipient_for_partial_then_final_fill
                             "public_id": _CMD_ID,
                             "wallet_public_id": _WALLET,
                             "user_public_id": _AUTHOR,
-                            "exchange_order_id": None,
+                            "exchange_order_id": _EX_ID,
                         }
                     ),
                     _create_command(
@@ -305,22 +308,28 @@ async def test_restarted_executor_restores_recipient_for_partial_then_final_fill
 async def test_command_lookup_failure_preserves_execution_and_cancellation_recovery(
     tmp_path: Path,
 ) -> None:
-    """Keep execution and cancellation recovery working when recipient lookup fails.
+    """Keep execution and cancellation recovery working when a real lookup query fails.
 
-    Given: A restarted executor whose repository raises during alert-recipient lookup.
+    Given: A restarted executor backed by a SQLite database whose ``trade_commands``
+        table has been dropped so the real recipient SELECT fails with an SQL error.
     When: One open order recovers and fills in full, and a second open order recovers
         and is cancelled on the venue.
-    Then: Both orders recover with ``user_public_id=None`` (never substituting wallet or
-        operator), the full fill still publishes without alerting, and the cancellation
-        still completes cleanly.
+    Then: The real lookup is invoked and fails cleanly, both orders recover with
+        ``user_public_id=None`` (never substituting wallet or operator), the full fill
+        still publishes without alerting, and the cancellation completes cleanly.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'lookup_fail.db'}")
     await repo.create_all()
     try:
+        async with repo.session() as session:
+            await session.execute(text("DROP TABLE trade_commands"))
+            await session.commit()
+
         executor, client, published = _wire_recovery_executor(repo)
+        real_lookup = repo.get_recovered_order_alert_recipient
         with patch.object(
-            repo, "get_recovered_order_alert_recipient", side_effect=RuntimeError("db blip")
-        ):
+            repo, "get_recovered_order_alert_recipient", wraps=real_lookup
+        ) as lookup_spy:
             db_order = _db_order_row({"client_order_id": "cid-fill-fail"})
             assert (
                 await executor._recover_single_order(
@@ -328,6 +337,7 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
                 )
                 is True
             )
+            assert lookup_spy.await_count == 1
             pending = executor.pending_orders["cid-fill-fail"]
             assert pending.request.user_public_id is None
 
@@ -349,6 +359,12 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
                 == []
             )
 
+        await repo.create_all()
+        with patch.object(
+            repo,
+            "get_recovered_order_alert_recipient",
+            side_effect=RuntimeError("lookup failed"),
+        ) as cancel_lookup:
             cancel_row = _db_order_row(
                 {"client_order_id": "cid-cancel-fail", "exchange_order_id": "ex-cancel-1"}
             )
@@ -359,6 +375,7 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
             client.get_order = AsyncMock(return_value=cancel_snap)
             published.reset_mock()
             await executor._recover_single_order(cancel_row, {}, ExchangeEnum.KRAKEN)
+            assert cancel_lookup.await_count == 0
             assert "cid-cancel-fail" not in executor.pending_orders
             cancelled_events = [
                 msg
@@ -368,6 +385,109 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
             ]
             assert len(cancelled_events) == 1
             assert cancelled_events[0].user_public_id is None
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_hanging_recipient_lookup_never_blocks_registration_or_live_fills(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Register the recovered order first and bound a hanging recipient lookup by timeout.
+
+    Given: A restarted executor whose alert-recipient lookup hangs indefinitely and a
+        short post-recovery recipient timeout.
+    When: An open order is recovered and a partial fill arrives while the lookup is hung.
+    Then: The order is already registered before the lookup blocks, the fill correlates
+        and publishes immediately, and the timeout ends the lookup without disturbing
+        recovery.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'lookup_hang.db'}")
+    await repo.create_all()
+    try:
+        monkeypatch.setattr(base_module, "_RECOVERED_ALERT_RECIPIENT_TIMEOUT_S", 0.05)
+        executor, _, published = _wire_recovery_executor(repo)
+        lookup_started = asyncio.Event()
+
+        async def hang_lookup(_scope: RecoveredOrderRecipientScope) -> str | None:
+            """Signal entry and block until cancelled by the recipient lookup timeout."""
+            lookup_started.set()
+            await asyncio.Future()
+            return None
+
+        with patch.object(
+            repo, "get_recovered_order_alert_recipient", side_effect=hang_lookup
+        ) as lookup_mock:
+            db_order = _db_order_row({"client_order_id": "cid-hang"})
+            recovery = asyncio.create_task(
+                executor._recover_single_order(
+                    db_order, {_EX_ID: _open_snapshot("cid-hang")}, ExchangeEnum.KRAKEN
+                )
+            )
+            await asyncio.wait_for(lookup_started.wait(), timeout=2.0)
+
+            assert "cid-hang" in executor.pending_orders
+            assert executor.client_by_exchange[_EX_ID] == "cid-hang"
+            pending = executor.pending_orders["cid-hang"]
+
+            published.reset_mock()
+            await executor._process_execution(_kraken_fee_stream(pending.request, final=False))
+            fills = [
+                msg
+                for call in published.await_args_list
+                for _, msg in [call.args]
+                if isinstance(msg, ExecutionData)
+            ]
+            assert len(fills) == 1
+            assert fills[0].client_order_id == "cid-hang"
+
+            assert await asyncio.wait_for(recovery, timeout=2.0) is True
+            assert lookup_mock.await_count == 1
+            assert executor.pending_orders["cid-hang"] is pending
+            assert pending.request.user_public_id is None
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_slow_lookup_skips_attaching_recipient_when_order_already_closed(
+    tmp_path: Path,
+) -> None:
+    """Ignore a late recipient answer if the recovered order finished during the lookup.
+
+    Given: A restarted executor whose recipient lookup pauses until released.
+    When: A final fill closes the already-registered order before the lookup returns.
+    Then: The late recipient answer does not re-attach or mutate closed state.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'lookup_closed.db'}")
+    await repo.create_all()
+    try:
+        executor, _, _ = _wire_recovery_executor(repo)
+        lookup_started = asyncio.Event()
+        release_lookup = asyncio.Event()
+
+        async def slow_lookup(_scope: RecoveredOrderRecipientScope) -> str | None:
+            """Wait for release before returning a proven author."""
+            lookup_started.set()
+            await release_lookup.wait()
+            return _AUTHOR
+
+        with patch.object(repo, "get_recovered_order_alert_recipient", side_effect=slow_lookup):
+            db_order = _db_order_row({"client_order_id": "cid-closed-mid-lookup"})
+            recovery = asyncio.create_task(
+                executor._recover_single_order(
+                    db_order,
+                    {_EX_ID: _open_snapshot("cid-closed-mid-lookup")},
+                    ExchangeEnum.KRAKEN,
+                )
+            )
+            await asyncio.wait_for(lookup_started.wait(), timeout=2.0)
+            pending = executor.pending_orders["cid-closed-mid-lookup"]
+            await executor._process_execution(_kraken_fee_stream(pending.request, final=True))
+            assert "cid-closed-mid-lookup" not in executor.pending_orders
+            release_lookup.set()
+            assert await asyncio.wait_for(recovery, timeout=2.0) is True
+            assert "cid-closed-mid-lookup" not in executor.pending_orders
+            assert pending.request.user_public_id is None
     finally:
         await repo.engine.dispose()
 
@@ -382,6 +502,7 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
         ({"side": "sell"}, {}),
         ({"mode": "paper"}, {}),
         ({"exchange": "paper"}, {}),
+        ({"exchange_order_id": None}, {}),
         ({"exchange_order_id": "ex-other"}, {}),
         ({"plan_public_id": _OTHER_PLAN}, {}),
         ({"user_public_id": None}, {}),
@@ -399,6 +520,7 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
         "other-side",
         "other-mode",
         "other-exchange",
+        "missing-venue-order-id",
         "other-venue-order-id",
         "other-plan",
         "null-user",
@@ -477,6 +599,22 @@ async def test_ambiguous_commands_blank_scope_and_missing_repo_fail_closed(
                     side="buy",
                     wallet_public_id=_WALLET,
                     operator_public_id=_OPERATOR,
+                    exchange_order_id=_EX_ID,
+                )
+            )
+            is None
+        )
+        assert (
+            await repo.get_recovered_order_alert_recipient(
+                RecoveredOrderRecipientScope(
+                    client_order_id="cid-restart-1",
+                    exchange="kraken",
+                    mode="live",
+                    instrument="BTC-EUR",
+                    side="buy",
+                    wallet_public_id=_WALLET,
+                    operator_public_id=_OPERATOR,
+                    exchange_order_id="   ",
                 )
             )
             is None

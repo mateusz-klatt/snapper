@@ -840,6 +840,13 @@ wedged database must not starve the serialized per-wallet handler and
 its queued cancels, so the read is time-boxed and a timeout fails
 closed to blocked.
 """
+_RECOVERED_ALERT_RECIPIENT_TIMEOUT_S = 1.0
+"""Short bound on post-recovery alert-recipient attribution lookup.
+
+Alert recipient attribution runs strictly after a recovered order is
+registered and replayed so a slow or hung database can never delay order
+ownership, fill replay, or terminal handling.
+"""
 _INTERLOCK_REASON_HALTED = "live_trading_halted"
 _INTERLOCK_REASON_REDUCE_ONLY = "live_trading_reduce_only_unavailable"
 _INTERLOCK_REASON_MODE_UNAVAILABLE = "live_trading_mode_unavailable"
@@ -2466,13 +2473,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             timestamp=datetime.now(UTC),
             cum_qty=cum_qty,
         )
-        user_public_id = await self._resolve_recovered_alert_recipient(
-            order, client_id, venue_id, exchange
-        )
         pending, fills = self._register_recovered_pending(
             order, venue_id, snapshot, seeds, exchange
         )
-        self._apply_recovered_alert_recipient(pending, order, exchange, user_public_id)
         replayed = {
             row["exec_id"]
             for row in fills
@@ -2495,6 +2498,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     self._roll_back_restore(pending, venue_id, replayed)
                 raise
         await self._flush_orphaned_inline(venue_id)
+        await self._attach_recovered_alert_recipient(pending, order, client_id, venue_id, exchange)
         return True
 
     async def _resume_native_review(
@@ -2710,9 +2714,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if client_order_id in self.pending_orders:
             return True
-        user_public_id = await self._resolve_recovered_alert_recipient(
-            db_order, client_order_id, exchange_order_id, exchange_name
-        )
         pending, fill_rows = self._register_recovered_pending(
             db_order,
             exchange_order_id,
@@ -2720,7 +2721,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
-        self._apply_recovered_alert_recipient(pending, db_order, exchange_name, user_public_id)
         replayed = {
             row["exec_id"]
             for row in fill_rows
@@ -2746,13 +2746,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     self._roll_back_restore(pending, exchange_order_id, replayed)
                 raise
         await self._flush_orphaned_inline(exchange_order_id)
-        return await self._finish_recovered_order(
+        kept = await self._finish_recovered_order(
             client_order_id,
             exchange_order_id,
             snapshot,
             classification,
             exchange_name,
         )
+        if kept:
+            await self._attach_recovered_alert_recipient(
+                pending, db_order, client_order_id, exchange_order_id, exchange_name
+            )
+        return kept
 
     def _register_recovered_pending(
         self,
@@ -3500,39 +3505,54 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if scope is None:
             return None
         try:
-            resolved = await self.repository.get_recovered_order_alert_recipient(scope)
+            async with asyncio.timeout(_RECOVERED_ALERT_RECIPIENT_TIMEOUT_S):
+                resolved = await self.repository.get_recovered_order_alert_recipient(scope)
         except Exception as exc:
             logger.warning(
                 f"[{exchange_name}] Could not resolve alert recipient for recovered order "
-                f"{client_order_id}: {exc}"
+                f"{client_order_id}: {type(exc).__name__}: {exc}"
             )
             return None
         if isinstance(resolved, str) and resolved.strip():
             return resolved
         return None
 
-    def _apply_recovered_alert_recipient(
+    async def _attach_recovered_alert_recipient(
         self,
         pending: PendingOrderState,
         db_order: OrderRow,
+        client_order_id: str,
+        exchange_order_id: str,
         exchange_name: OrderExchange,
-        user_public_id: str | None,
     ) -> None:
-        """Attach a proven alert recipient to a newly registered recovered request.
+        """Resolve and attach the original alert recipient after recovery registration.
+
+        Runs only after the recovered order is registered and replayed so a slow,
+        failing, or timed-out database lookup never delays order ownership, fill
+        replay, or terminal handling.
 
         Args:
             pending: Newly registered pending order state.
             db_order: Recovered order row from DB recovery query.
+            client_order_id: Client order ID of the recovered order.
+            exchange_order_id: Verified venue order ID for the recovered order.
             exchange_name: Executor's venue identifier.
-            user_public_id: Proven original author UUID, or ``None``.
         """
-        if user_public_id is not None:
-            pending.request = self._build_recovered_request(
-                db_order,
-                pending.request.client_order_id,
-                exchange_name,
-                user_public_id=user_public_id,
-            )
+        if self.pending_orders.get(client_order_id) is not pending:
+            return
+        user_public_id = await self._resolve_recovered_alert_recipient(
+            db_order, client_order_id, exchange_order_id, exchange_name
+        )
+        if user_public_id is None:
+            return
+        async with pending.fill_lock:
+            if self.pending_orders.get(client_order_id) is pending:
+                pending.request = self._build_recovered_request(
+                    db_order,
+                    client_order_id,
+                    exchange_name,
+                    user_public_id=user_public_id,
+                )
 
     def _build_recovered_request(
         self,
