@@ -530,16 +530,18 @@ class FuturesTargetKeeper:
         The settings are read again as well. Somebody may have set the stop, turned the switch
         off or asked for something in this mode since the pass began.
         """
+        manual = (
+            instructions.active_manual_request(book.scope)
+            if desk.mode == "live" and step.order.round_number > 0
+            else None
+        )
         if desk.mode == "live":
-            manual = (
-                instructions.active_manual_request(book.scope)
-                if step.order.round_number > 0
-                else None
-            )
             manual_id = manual.public_id if manual is not None and manual.action == "open" else None
             claimed = await _ask(
                 "claiming a live opening order",
-                self._tables.claim_live_opening(step, manual_request_id=manual_id),
+                self._tables.claim_live_opening(
+                    step, manual_request_id=manual_id, claim_clock=self._clock
+                ),
             )
         else:
             claimed = (
@@ -558,7 +560,10 @@ class FuturesTargetKeeper:
         is_same = newest is not None and (
             newest.seen_by(desk.mode) == instructions.seen_by(desk.mode)
         )
-        is_wanted = is_same and not self._end.is_set()
+        manual_expired = (
+            manual is not None and manual.expires_at is not None and now >= manual.expires_at
+        )
+        is_wanted = is_same and not self._end.is_set() and not manual_expired
         if is_alone and is_wanted and now - step.happened_at <= SEND_WINDOW:
             return True
         dropped = KeeperRecord(

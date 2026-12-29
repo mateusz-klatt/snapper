@@ -5,7 +5,6 @@ last request for each mode, and the loop answers only with its records. So every
 writes the request, reads the records and says in words what they mean. Nothing here talks to Kraken.
 """
 
-import contextlib
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -516,33 +515,16 @@ class KeeperDesk:
             "health of the futures executor"
         )
 
-    async def _maybe_enqueue_child_close(
-        self,
-        manual: ManualKeeperRequest,
-        request: KeeperRequest,
-        idempotency_key: str,
-    ) -> bool:
-        """Enqueue the child close once an in-flight manual open transitions to ``open``."""
-        refreshed = await self._look_manual(manual.public_id)
-        if refreshed is None or refreshed.status != "open":
-            return True
-        with contextlib.suppress(KeeperRequestStoreError):
-            await self.tables.enqueue_manual_close(
-                request.instrument,
-                request.asked_by,
-                idempotency_key=idempotency_key,
-                now=self.clock(),
-            )
-        return False
-
     async def _close_live_manual(
         self, request: KeeperRequest, *, idempotency_key: str | None
     ) -> str | None:
         """Close or cancel an active durable manual live request, or return None."""
-        key = idempotency_key or str(uuid7())
         try:
             manual = await self.tables.enqueue_manual_close(
-                request.instrument, request.asked_by, idempotency_key=key, now=self.clock()
+                request.instrument,
+                request.asked_by,
+                idempotency_key=idempotency_key,
+                now=self.clock(),
             )
         except KeeperRequestStoreError as error:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
@@ -553,14 +535,10 @@ class KeeperDesk:
         if manual.action == "open" and manual.status == "refused":
             self.say("The waiting test was cancelled before any order left.")
             return "Nothing was open."
+        if manual.action == "close" and manual.status == "closed":
+            return "The position is closed."
         started_at, had_position = self.clock(), False
-        needs_child_close = manual.action == "open" and manual.status in (
-            "claimed",
-            "venue_unknown",
-        )
         while self.clock() - started_at < ANSWER_PATIENCE:
-            if needs_child_close:
-                needs_child_close = await self._maybe_enqueue_child_close(manual, request, key)
             rounds = await self._look(request)
             is_open = rounds is not None and any(not item.is_over for item in rounds)
             if rounds is not None and not is_open:

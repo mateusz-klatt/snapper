@@ -1,5 +1,6 @@
 """A database, a Kraken and a clock for the tests of the futures target keeper's loop."""
 
+from collections.abc import Callable
 from collections.abc import Collection
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,6 +23,8 @@ from snapper.application.services.settings import SettingsService
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
@@ -193,13 +196,18 @@ class FakeTables(KeeperTables):
 
     @override
     async def claim_live_opening(
-        self, record: KeeperRecord, *, manual_request_id: str | None = None
+        self,
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: Callable[[], datetime] | None = None,
     ) -> bool:
         """Store the opening record only if the stop and manual binding allow it."""
         if self.stop_latched:
             return False
         if manual_request_id is not None:
             row = self.manual_requests.get(manual_request_id)
+            effective_now = record.happened_at if claim_clock is None else claim_clock()
             if (
                 row is None
                 or row.action != "open"
@@ -208,7 +216,7 @@ class FakeTables(KeeperTables):
                     row.first_sent_client_order_id is not None
                     and row.first_sent_client_order_id != record.order.client_order_id
                 )
-                or (row.expires_at is not None and record.happened_at >= row.expires_at)
+                or (row.expires_at is not None and effective_now >= row.expires_at)
             ):
                 return False
             self.manual_requests[row.public_id] = replace(
@@ -370,40 +378,28 @@ class FakeTables(KeeperTables):
         self.manual_keys[(request.asked_by, idempotency_key)] = row.public_id
         return row
 
-    @override
-    async def enqueue_manual_close(
+    def _handle_fake_open_close(
         self,
-        instrument: str,
+        open_row: ManualKeeperRequest,
         asked_by: str,
         *,
-        idempotency_key: str,
+        idempotency_key: str | None,
         now: datetime,
-    ) -> ManualKeeperRequest | None:
-        """Store one in-memory live manual close child for an active manual open."""
-        self.answer("save_request")
-        self.answer("enqueue_manual_close")
-        existing_id = self.manual_keys.get((asked_by, idempotency_key))
-        if existing_id is not None:
-            existing = self.manual_requests[existing_id]
-            if existing.action == "close" and existing.instrument == instrument:
-                return existing
-            raise KeeperRequestConflictError(REQUEST_IDEMPOTENCY_CONFLICT)
-        open_row = next(
-            (
-                row
-                for row in self._active_manual_rows()
-                if row.action == "open" and row.instrument == instrument
-            ),
-            None,
-        )
-        if open_row is None:
-            return None
+    ) -> ManualKeeperRequest:
+        """Apply close/cancel semantics to an active in-memory manual open row."""
         if open_row.status == "queued":
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
             refused = replace(open_row, status="refused", refusal_code="operator_cancelled")
             self.manual_requests[open_row.public_id] = refused
             return refused
-        if open_row.status != "open":
+        if open_row.status == "closing":
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
             return open_row
+        if open_row.status != "open":
+            raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
+        key = idempotency_key or str(uuid7())
         row = ManualKeeperRequest(
             public_id=str(uuid7()),
             parent_open_public_id=open_row.public_id,
@@ -420,8 +416,43 @@ class FakeTables(KeeperTables):
             first_sent_client_order_id=open_row.first_sent_client_order_id,
         )
         self.manual_requests[row.public_id] = row
-        self.manual_keys[(asked_by, idempotency_key)] = row.public_id
+        self.manual_keys[(asked_by, key)] = row.public_id
         return row
+
+    @override
+    async def enqueue_manual_close(
+        self,
+        instrument: str,
+        asked_by: str,
+        *,
+        idempotency_key: str | None,
+        now: datetime,
+    ) -> ManualKeeperRequest | None:
+        """Store one in-memory live manual close child for an active manual open."""
+        self.answer("save_request")
+        self.answer("enqueue_manual_close")
+        if idempotency_key is not None:
+            existing_id = self.manual_keys.get((asked_by, idempotency_key))
+            if existing_id is not None:
+                existing = self.manual_requests[existing_id]
+                if existing.action == "close" and existing.instrument == instrument:
+                    return existing
+                raise KeeperRequestConflictError(REQUEST_IDEMPOTENCY_CONFLICT)
+        open_row = next(
+            (
+                row
+                for row in self._active_manual_rows()
+                if row.action == "open" and row.instrument == instrument
+            ),
+            None,
+        )
+        if open_row is None:
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_FOUND)
+            return None
+        return self._handle_fake_open_close(
+            open_row, asked_by, idempotency_key=idempotency_key, now=now
+        )
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""

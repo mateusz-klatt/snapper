@@ -28,6 +28,8 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
@@ -384,15 +386,32 @@ async def test_real_sqlite_binding_price_and_claim_guards(
 
     order = KeeperOrder(scope_of(), MIDNIGHT.date(), 1, "open", 1)
     sent = KeeperRecord(order, SENT, BUY, SIZE, at("09:31"), ends_at=at("10:31"))
+
+    def _at_claim() -> datetime:
+        """Return a deterministic pre-expiry claim instant."""
+        return at("09:31")
+
     wrong_contract = replace(sent, order=KeeperOrder(scope_of(BTC), MIDNIGHT.date(), 1, "open", 1))
-    assert not await tables.claim_live_opening(wrong_contract, manual_request_id=opened.public_id)
-    assert not await tables.claim_live_opening(sent, manual_request_id=str(uuid7()))
-    expired_sent = replace(sent, happened_at=at("09:40"))
-    assert not await tables.claim_live_opening(expired_sent, manual_request_id=opened.public_id)
-    assert await tables.claim_live_opening(sent, manual_request_id=opened.public_id)
+    assert not await tables.claim_live_opening(
+        wrong_contract, manual_request_id=opened.public_id, claim_clock=_at_claim
+    )
+    assert not await tables.claim_live_opening(
+        sent, manual_request_id=str(uuid7()), claim_clock=_at_claim
+    )
     assert not await tables.claim_live_opening(sent, manual_request_id=opened.public_id)
+    assert not await tables.claim_live_opening(
+        sent, manual_request_id=opened.public_id, claim_clock=lambda: at("09:40")
+    )
+    assert await tables.claim_live_opening(
+        sent, manual_request_id=opened.public_id, claim_clock=_at_claim
+    )
+    assert not await tables.claim_live_opening(
+        sent, manual_request_id=opened.public_id, claim_clock=_at_claim
+    )
     wrong_round = replace(sent, order=KeeperOrder(scope_of(), MIDNIGHT.date(), 2, "open", 1))
-    assert not await tables.claim_live_opening(wrong_round, manual_request_id=opened.public_id)
+    assert not await tables.claim_live_opening(
+        wrong_round, manual_request_id=opened.public_id, claim_clock=_at_claim
+    )
 
     await _seed_identity_proof(repo, str(uuid7()), str(uuid7()), seq_base=20)
     with pytest.raises(KeeperRequestValidationError) as multi:
@@ -474,7 +493,9 @@ async def test_real_sqlite_sync_covers_expiry_conflict_and_no_fill_settlements(
         )
         order = KeeperOrder(scope_of(), MIDNIGHT.date(), idx, "open", 1)
         sent = KeeperRecord(order, SENT, BUY, SIZE, at("09:40"), PRICE, ends_at=at("10:40"))
-        assert await tables.claim_live_opening(sent, manual_request_id=req.public_id)
+        assert await tables.claim_live_opening(
+            sent, manual_request_id=req.public_id, claim_clock=lambda: at("09:40")
+        )
         await tables.sync_manual_requests(scope_of(), (), at("09:40:05"))
         if outcome is None:
             unknown_rounds = read_rounds([sent])
@@ -482,11 +503,11 @@ async def test_real_sqlite_sync_covers_expiry_conflict_and_no_fill_settlements(
             await tables.sync_manual_requests(scope_of(), unknown_rounds, at("09:40:30"))
             unk = await tables.get_manual_request(req.public_id)
             assert unk is not None and unk.status == "venue_unknown"
-            assert (
+            with pytest.raises(KeeperRequestConflictError) as inflight:
                 await tables.enqueue_manual_close(
-                    ETH, ACTOR, idempotency_key=f"c-{key}", now=at("09:40:35")
+                    ETH, ACTOR, idempotency_key=None, now=at("09:40:35")
                 )
-            ) is not None
+            assert inflight.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
         records = [sent]
         if outcome is not None:
             records.append(KeeperRecord(order, outcome, BUY, Decimal(0), at("09:40:10")))
@@ -521,7 +542,9 @@ async def test_real_sqlite_sync_covers_auto_close_and_child_close_transitions(
     a_csent = KeeperRecord(a_close, SENT, SELL, SIZE, at("11:00"), PRICE)
     a_cacc = KeeperRecord(a_close, ACCEPTED, SELL, SIZE, at("11:00"), PRICE)
     a_fin = KeeperRecord(a_order, FINISHED, BUY, Decimal(0), at("11:01"))
-    assert await tables.claim_live_opening(a_sent, manual_request_id=auto.public_id)
+    assert await tables.claim_live_opening(
+        a_sent, manual_request_id=auto.public_id, claim_clock=lambda: at("10:00")
+    )
     await tables.sync_manual_requests(scope_of(), read_rounds([a_sent, a_acc]), at("10:01"))
     await tables.sync_manual_requests(
         scope_of(), read_rounds([a_sent, a_acc, a_csent]), at("11:00:05")
@@ -531,6 +554,15 @@ async def test_real_sqlite_sync_covers_auto_close_and_child_close_transitions(
     )
     closing_view = await tables.get_manual_request(auto.public_id)
     assert closing_view is not None and closing_view.status == "closing"
+    with pytest.raises(KeeperRequestConflictError) as closing_keyed:
+        await tables.enqueue_manual_close(
+            ETH, ACTOR, idempotency_key="closing-key", now=at("11:00:15")
+        )
+    assert closing_keyed.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
+    unkeyed_wait = await tables.enqueue_manual_close(
+        ETH, ACTOR, idempotency_key=None, now=at("11:00:16")
+    )
+    assert unkeyed_wait is not None and unkeyed_wait.status == "closing"
     await tables.sync_manual_requests(
         scope_of(), read_rounds([a_sent, a_acc, a_csent, a_cacc, a_fin]), at("11:01:05")
     )
@@ -547,7 +579,9 @@ async def test_real_sqlite_sync_covers_auto_close_and_child_close_transitions(
     c_csent = KeeperRecord(c_close, SENT, SELL, SIZE, at("11:10"), PRICE)
     c_cacc = KeeperRecord(c_close, ACCEPTED, SELL, SIZE, at("11:10"), PRICE)
     c_fin = KeeperRecord(c_order, FINISHED, BUY, Decimal(0), at("11:11"))
-    assert await tables.claim_live_opening(c_sent, manual_request_id=parent.public_id)
+    assert await tables.claim_live_opening(
+        c_sent, manual_request_id=parent.public_id, claim_clock=lambda: at("11:05")
+    )
     await tables.sync_manual_requests(scope_of(), read_rounds([c_sent, c_acc]), at("11:06"))
     child = await tables.enqueue_manual_close(
         ETH, ACTOR, idempotency_key="child-close", now=at("11:09")
@@ -572,34 +606,129 @@ async def test_real_sqlite_sync_covers_auto_close_and_child_close_transitions(
 async def test_real_sqlite_cancel_queued_open_and_empty_close_fallback(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
 ) -> None:
-    """Cancel a queued manual open cleanly and return None when no manual open is active.
+    """Refuse keyed closes without durable replay while preserving unkeyed cancel and fallback.
 
     Given:
-        A queued manual open row in SQLite followed by an empty live slot.
+        A queued manual open A, a subsequent queued manual open B, and an empty live slot.
     When:
-        ``enqueue_manual_close`` runs once on the queued row and again once none is active.
+        Keyed and unkeyed ``enqueue_manual_close`` calls run across queued and empty states.
     Then:
-        The queued open is refused as ``operator_cancelled`` and the empty slot returns None.
+        Keyed calls refuse before mutation without touching A, B, or ``futures_keeper_request``;
+        unkeyed calls cancel a queued open and return None on an empty slot.
     """
-    repo, _, tables = live_db
+    repo, settings, tables = live_db
     await _seed_identity_proof(repo, WALLET, str(uuid7()))
-    cancelled = await tables.enqueue_manual_open(
-        _live_request(), idempotency_key="cancel-me", reference_price=PRICE, now=at("11:05")
+    open_a = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="cancel-a", reference_price=PRICE, now=at("11:05")
     )
-    cancel_view = await tables.enqueue_manual_close(
-        ETH, ACTOR, idempotency_key="cancel-key", now=at("11:05:10")
+    with pytest.raises(KeeperRequestConflictError) as queued_keyed:
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="key-k", now=at("11:05:05"))
+    assert queued_keyed.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
+    still_a = await tables.get_manual_request(open_a.public_id)
+    assert still_a is not None and still_a.status == "queued"
+    assert await tables.find_manual_request(ACTOR, "key-k") is None
+
+    cancel_a = await tables.enqueue_manual_close(
+        ETH, ACTOR, idempotency_key=None, now=at("11:05:10")
     )
-    assert cancel_view is not None and cancel_view.status == "refused"
-    assert cancel_view.refusal_code == "operator_cancelled"
+    assert cancel_a is not None and cancel_a.status == "refused"
+    assert cancel_a.refusal_code == "operator_cancelled"
+
+    open_b = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="cancel-b", reference_price=PRICE, now=at("11:05:15")
+    )
+    with pytest.raises(KeeperRequestConflictError) as retry_k_on_b:
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="key-k", now=at("11:05:16"))
+    assert retry_k_on_b.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
+    still_b = await tables.get_manual_request(open_b.public_id)
+    assert still_b is not None and still_b.status == "queued"
+    await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=None, now=at("11:05:18"))
+
+    with pytest.raises(KeeperRequestConflictError) as empty_keyed:
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="key-k", now=at("11:05:20"))
+    assert empty_keyed.value.code == REQUEST_CLOSE_TARGET_NOT_FOUND
+    assert settings.values.get(FUTURES_KEEPER_REQUEST) is None
     assert (
-        await tables.enqueue_manual_close(
-            ETH, ACTOR, idempotency_key="no-open-key", now=at("11:05:20")
-        )
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=None, now=at("11:05:21"))
         is None
     )
     async with repo.session() as session:
-        raw = await get_request_by_id(session, cancelled.public_id)
+        raw = await get_request_by_id(session, open_a.public_id)
         assert raw is not None and raw.status == "refused"
+
+
+async def test_real_sqlite_manual_open_blocks_expiry_at_claim_and_dispatch(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent manual orders from leaving when clock crosses expiry during claim or dispatch.
+
+    Given:
+        A real SQLite keeper loop starting at +299 s of a 5-minute manual open request.
+    When:
+        The clock advances +2 s (past +300 s expiry) once during ``claim_live_opening`` and
+        once during the final ``read_instructions`` before ``venue.send``.
+    Then:
+        In both races ``FakeKraken.send`` is never called and no live order leaves.
+    """
+    repo, _, tables = live_db
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    await _seed_candle(repo, ETH, float(PRICE))
+
+    clock = FakeClock(at("09:30"))
+    fake_store = FakeTables()
+    kraken = FakeKraken(fake_store, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+
+    await tables.enqueue_manual_open(
+        _live_request(asked_at=at("09:30")),
+        idempotency_key="exp-claim",
+        reference_price=PRICE,
+        now=at("09:30"),
+    )
+    clock.now = at("09:34:59")
+    orig_claim = tables.claim_live_opening
+
+    async def delayed_claim(
+        record: KeeperRecord,
+        *,
+        manual_request_id: str | None = None,
+        claim_clock: object = None,
+    ) -> bool:
+        """Advance clock +2 s across expiry right at claim time."""
+        clock.now += timedelta(seconds=2)
+        return await orig_claim(record, manual_request_id=manual_request_id, claim_clock=clock)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tables, "claim_live_opening", delayed_claim)
+        await loop.make_pass()
+    assert kraken.sent == []
+
+    clock.now = at("09:40")
+    await tables.enqueue_manual_open(
+        _live_request(asked_at=at("09:40")),
+        idempotency_key="exp-dispatch",
+        reference_price=PRICE,
+        now=at("09:40"),
+    )
+    clock.now = at("09:44:59")
+    orig_read = tables.read_instructions
+    reads = 0
+
+    async def delayed_second_read() -> object:
+        """Advance clock +2 s across expiry during the final pre-send instructions check."""
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            clock.now += timedelta(seconds=2)
+        return await orig_read()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tables, "read_instructions", delayed_second_read)
+        await loop.make_pass()
+    assert kraken.sent == []
+    loaded = await tables.load("live")
+    assert any(rec.event == EXPIRED for recs in loaded.values() for rec in recs)
 
 
 async def test_real_sqlite_claim_rejects_mismatched_queue_head(
@@ -626,7 +755,9 @@ async def test_real_sqlite_claim_rejects_mismatched_queue_head(
     )
     order = KeeperOrder(scope_of(), MIDNIGHT.date(), 7, "open", 1)
     sent = KeeperRecord(order, SENT, BUY, SIZE, at("09:31"), ends_at=at("10:31"))
-    assert not await tables.claim_live_opening(sent, manual_request_id=opened.public_id)
+    assert not await tables.claim_live_opening(
+        sent, manual_request_id=opened.public_id, claim_clock=lambda: at("09:31")
+    )
     assert await tables.load("live") == {}
 
 
@@ -694,9 +825,7 @@ async def test_settings_loop_and_desk_edge_branches() -> None:
     )
     with pytest.raises(KeeperRequestError, match="still has the test of ETH-USD-PERP"):
         await desk.start_test(_live_request(), idempotency_key="blocked-by-queued")
-    assert await desk.close(_live_request(None), idempotency_key="c-cancel-2") == (
-        "Nothing was open."
-    )
+    assert await desk.close(_live_request(None)) == "Nothing was open."
     with pytest.raises(KeeperRequestError, match="refused \\(operator_cancelled\\)"):
         await desk.start_test(_live_request(), idempotency_key="cancel-2")
 
@@ -757,9 +886,7 @@ async def test_desk_error_and_unknown_write_branches() -> None:
     q2 = await tables.enqueue_manual_open(
         _live_request(), idempotency_key="cancel-2", reference_price=PRICE, now=clock()
     )
-    assert await desk.close(_live_request(None), idempotency_key="c-cancel-2") == (
-        "Nothing was open."
-    )
+    assert await desk.close(_live_request(None)) == "Nothing was open."
 
     tables.failures.add("get_manual_request")
     assert await desk._look_manual(q2.public_id) is None
@@ -792,18 +919,19 @@ async def test_desk_error_and_unknown_write_branches() -> None:
     tables.failures.remove("save_request")
 
 
-async def test_desk_venue_unknown_close_handover_and_timeout() -> None:
-    """Exercise venue-unknown close handover and close-wait timeout handling.
+async def test_desk_inflight_refusal_cli_restart_and_timeout() -> None:
+    """Refuse in-flight flats cleanly, close after CLI restart once filled, and handle timeout.
 
     Given:
-        In-memory keeper tables with an in-flight ``venue_unknown`` manual opening order and
-        a stalled close loop.
+        An in-flight ``venue_unknown`` manual opening order, a simulated CLI restart once the
+        fill arrives, a closed-key replay while a new test is open, and a stalled close loop.
     When:
-        ``KeeperDesk.close`` waits through ``venue_unknown`` -> ``open`` handover and later
-        times out on a non-advancing loop.
+        ``KeeperDesk.close`` runs during ``venue_unknown``, after CLI restart on fill, on a
+        closed close-key replay, and against a non-advancing loop.
     Then:
-        Handover enqueues the child close and flattens cleanly, while timeout raises a bounded
-        ``KeeperRequestError``.
+        In-flight close refuses explicitly without implying a pending flatten, post-restart
+        close persists a durable child close, closed replay never touches a newer test, and
+        timeout raises a bounded ``KeeperRequestError``.
     """
     tables = FakeTables()
     clock = FakeClock(at("09:30"))
@@ -815,7 +943,8 @@ async def test_desk_venue_unknown_close_handover_and_timeout() -> None:
         clock.now += timedelta(seconds=16)
         await loop.make_pass()
 
-    desk = KeeperDesk(tables, clock, wait, lambda _: None)
+    lines: list[str] = []
+    desk = KeeperDesk(tables, clock, wait, lines.append)
     kraken.problem = NO_REPLY
     kraken.failures.add("read_fills")
     q5 = await tables.enqueue_manual_open(
@@ -829,12 +958,58 @@ async def test_desk_venue_unknown_close_handover_and_timeout() -> None:
     await loop.make_pass()
     unk_row = await tables.get_manual_request(q5.public_id)
     assert unk_row is not None and unk_row.status == "venue_unknown"
+
+    with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
+        await desk.close(_live_request(None), idempotency_key="close-while-unk")
+    with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
+        await desk.close(_live_request(None))
+    assert not any("Waiting until the loop has closed" in line for line in lines)
+    assert tables.instructions.request is None
+
     kraken.problem = None
     kraken.failures.remove("read_fills")
-    assert await desk.close(_live_request(None), idempotency_key="close-after-unk") == (
-        "The position is closed."
+    clock.now += timedelta(seconds=16)
+    await loop.make_pass()
+    filled_row = await tables.get_manual_request(q5.public_id)
+    assert filled_row is not None and filled_row.status == "open"
+
+    restarted_desk = KeeperDesk(tables, clock, wait, lines.append)
+    assert (
+        await restarted_desk.close(_live_request(None), idempotency_key="close-after-restart")
+        == "The position is closed."
     )
 
+    q6 = await tables.enqueue_manual_open(
+        _live_request(asked_at=clock()),
+        idempotency_key="stuck-close",
+        reference_price=PRICE,
+        now=clock(),
+    )
+    await loop.make_pass()
+    assert (await tables.get_manual_request(q6.public_id)) is not None
+    assert (
+        await restarted_desk.close(_live_request(None), idempotency_key="close-after-restart")
+        == "The position is closed."
+    )
+    still_q6 = await tables.get_manual_request(q6.public_id)
+    assert still_q6 is not None and still_q6.status == "open"
+
+
+async def test_desk_close_timeout_tolerates_transient_read_failure() -> None:
+    """Keep waiting through a transient load error and raise bounded timeout if stalled.
+
+    Given:
+        An open live manual test and a desk whose wait loop never runs the keeper.
+    When:
+        ``KeeperDesk.close`` encounters one transient ``load`` failure and then exhausts
+        ``ANSWER_PATIENCE``.
+    Then:
+        The transient read error does not abort polling and timeout raises ``KeeperRequestError``.
+    """
+    tables = FakeTables()
+    clock = FakeClock(at("09:30"))
+    kraken = FakeKraken(tables, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
     q6 = await tables.enqueue_manual_open(
         _live_request(asked_at=clock()),
         idempotency_key="stuck-close",
@@ -856,8 +1031,7 @@ async def test_desk_venue_unknown_close_handover_and_timeout() -> None:
             tables.failures.discard("load")
         clock.now += timedelta(seconds=60)
 
+    desk = KeeperDesk(tables, clock, dead_wait, lambda _: None)
     with pytest.raises(KeeperRequestError, match="Nobody knows whether the position is closed"):
-        await replace(desk, sleep=dead_wait).close(
-            _live_request(None), idempotency_key="stuck-close-c"
-        )
+        await desk.close(_live_request(None), idempotency_key="stuck-close-c")
     tables.failures.discard("load")
