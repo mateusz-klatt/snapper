@@ -146,6 +146,7 @@ from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenPrivateLookupOperation
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from snapper.infrastructure.exchanges.kraken_ledger import is_kraken_ledger_permission_error
@@ -3256,6 +3257,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         Raises:
             RuntimeError: When API credentials are missing.
             KrakenLedgerPermissionMissingError: When the key cannot query ledgers.
+            KrakenLedgerRequestTimeoutError: When a bounded observer page times out.
             ValueError: When the request token or response envelope is malformed.
         """
         params: dict[str, object] = {"start": start, "end": end, "with_cursor": "true"}
@@ -3263,7 +3265,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         if token is not None:
             params["cursor"] = token
         if _OBSERVER_GUARD.get() is not None:
-            return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            try:
+                return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
+            except TimeoutError as exc:
+                if isinstance(exc.__cause__, ccxt.RequestTimeout):
+                    raise KrakenLedgerRequestTimeoutError(str(exc)) from exc
+                raise
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostLedgers,
             params,

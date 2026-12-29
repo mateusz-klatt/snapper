@@ -21,6 +21,7 @@ from snapper.infrastructure.exchanges.kraken_call_counter import STARTER
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPermissionMissingError
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_rest_egress import RestProxyTarget
 
 
@@ -643,8 +644,9 @@ async def test_six_ledger_timeouts_do_not_open_or_delay_trading_circuit() -> Non
             wraps=client._record_unretried_network_failure,
         ) as record:
             for _ in range(6):
-                with pytest.raises(TimeoutError, match="ledger timeout"):
+                with pytest.raises(TimeoutError, match="ledger timeout") as caught:
                     await client.read_venue_ledger_page(1, 2, 0)
+                assert type(caught.value) is TimeoutError
             record.assert_not_called()
         assert client._circuit_failures == 0
         assert client._circuit_open_until == 0.0
@@ -954,6 +956,43 @@ async def test_observer_bounds_all_ledger_calls_and_preserves_history_cost() -> 
         assert history > 1
         assert client._call_counter.level == 2 + history
         assert kr._OBSERVER_GUARD.get() is None
+    finally:
+        client._shutdown_rest_pool()
+
+
+@pytest.mark.parametrize(
+    ("transport_error", "expected_error"),
+    [
+        (ccxt.RequestTimeout("response deadline"), KrakenLedgerRequestTimeoutError),
+        (TimeoutError("local deadline"), TimeoutError),
+    ],
+)
+async def test_observer_cursor_distinguishes_venue_request_timeout(
+    transport_error: Exception, expected_error: type[TimeoutError]
+) -> None:
+    """Preserve which timeout can be retried through the real private wrapper.
+
+    Given a cursor request sent by the observer through the dedicated transport,
+    When the request times out or a plain timeout escapes the transport,
+    Then only the request timeout comes back with the retryable type.
+    """
+    client = _real_ledger_client(_ledger_body())
+    endpoint = AsyncMock(side_effect=transport_error)
+    try:
+        with (
+            patch.object(kr, "read_cut_payload", endpoint),
+            kr.background_ledger_reads(lambda: False),
+            pytest.raises(expected_error) as caught,
+        ):
+            await client.read_venue_ledger_cursor_page(10, 20, "continue")
+        assert type(caught.value) is expected_error
+        endpoint.assert_awaited_once_with(
+            client._get_ledger_ccxt_client(),
+            "Ledgers",
+            {"start": 10, "end": 20, "with_cursor": "true", "cursor": "continue"},
+            started_at=client._private_rest_started,
+        )
+        assert not client.private_rest_busy()
     finally:
         client._shutdown_rest_pool()
 

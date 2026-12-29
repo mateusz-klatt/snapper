@@ -1339,10 +1339,13 @@ Other methods retain the usual 240-second delay after each poll.
 Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and
-budget for at most two `Ledgers` pages. The shared per-key limiter charges
-actual calls and applies the configured Kraken account tier. Observation
-gives order submissions and busy private REST work priority. An open resting
-order alone does not pause collection.
+budget for at most two `Ledgers` calls. A timed-out page can be retried once
+with the same bounds and token if the capture remains current, enough time
+remains, and there is a second call within that budget. The timed-out read
+uses its reserved points. The shared per-key limiter charges actual calls
+and applies the configured Kraken account tier. Observation gives order
+submissions and busy private REST work priority. An open resting order
+alone does not pause collection.
 
 Postings append to `venue_ledger_entries` with uniqueness on
 `(wallet_public_id, exchange, mode, venue_ledger_id)`. A confirmed

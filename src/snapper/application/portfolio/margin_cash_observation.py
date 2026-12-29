@@ -11,9 +11,11 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
@@ -34,6 +36,9 @@ from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchan
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 
 _SETTLE_SLEEP_MARGIN_S = 0.05
+_LEDGER_PASS_TIMEOUT_S = 30
+_LEDGER_RETRY_RESERVE_S = 3
+_LEDGER_RETRY_VALIDATION_TIMEOUT_S = 1
 
 
 def _now() -> datetime:
@@ -173,13 +178,50 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
         raise _RefusedError("capture_superseded")
 
 
-async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
+async def _ledger(
+    request: MarginCashObservation, pending: PendingMarginRead | None
+) -> MarginLedgerPass | None:
     """Start a separate order watch for the one ordinary ingestion attempt."""
     if request.prepare_ledger is not None and not await request.prepare_ledger():
         return None
     interrupted = request.new_ledger_guard()
     if interrupted():
         return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _LEDGER_PASS_TIMEOUT_S
+
+    def retry_fits(latest_start: datetime) -> bool:
+        """Keep enough time for a complete read and leave order priority intact."""
+        return (
+            loop.time() < deadline - _LEDGER_RETRY_RESERVE_S
+            and request.clock() < latest_start
+            and not request.order_changed()
+            and not interrupted()
+        )
+
+    async def retry_timeout() -> bool:
+        """Revalidate the original captured balance before another page read."""
+        if pending is None:
+            return False
+        latest_start = pending.binding.authoritative_until - timedelta(
+            seconds=_LEDGER_RETRY_RESERVE_S
+        )
+        if not retry_fits(latest_start):
+            return False
+        try:
+            async with asyncio.timeout(_LEDGER_RETRY_VALIDATION_TIMEOUT_S):
+                async with request.repository.session() as session:
+                    binding = await load_margin_capture_binding(
+                        session, request.identity, request.clock()
+                    )
+                    if binding != pending.binding:
+                        return False
+                    tip = await margin_execution_tip(session, request.identity.wallet_public_id)
+        except (SQLAlchemyError, TimeoutError, ValueError) as exc:
+            logger.warning("Kraken ledger retry authorization unavailable ({})", type(exc).__name__)
+            return False
+        return tip == pending.capture.watermark_after and retry_fits(latest_start)
+
     ledger = MarginLedgerObservationRequest(
         repository=request.repository,
         client=request.client,
@@ -191,9 +233,10 @@ async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
         paused=False,
         pause_check=interrupted,
         credential_revision=request.identity.credential,
+        retry_timeout=retry_timeout,
     )
     with background_ledger_reads(interrupted):
-        async with asyncio.timeout(30):
+        async with asyncio.timeout_at(deadline):
             receipt = await run_kraken_margin_ledger_observation(ledger)
     return None if interrupted() else receipt
 
@@ -254,7 +297,7 @@ async def run_margin_cash_observation(
         logger.warning("Kraken cash capture failed ({})", type(exc).__name__)
         reason = "observation_failed"
     try:
-        receipt = await _ledger(request)
+        receipt = await _ledger(request, pending if reason is None else None)
         if pending is not None and reason is None:
             reason = _refusal(request, pending, receipt)
         return MarginCashObservationResult(pending, receipt, reason)
