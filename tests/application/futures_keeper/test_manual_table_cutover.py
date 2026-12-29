@@ -28,6 +28,7 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
@@ -1362,3 +1363,168 @@ async def test_desk_replay_status_variants_and_wait_venue_unknown() -> None:
         await replace(desk, sleep=flip_unknown).start_test(
             _live_request(asked_at=clock()), idempotency_key="k-wait-unk"
         )
+
+
+async def test_real_sqlite_first_open_no_reply_raises_unknown_and_timeout_unknown(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Report unknown on first NO_REPLY open, including when manual lookup fails until timeout.
+
+    Given:
+        A real SQLite keeper loop where the first ``desk.start_test`` executes on Kraken with
+        ``NO_REPLY`` and unavailable fill reads, plus a case where ``get_manual_request``
+        fails transiently until ``ANSWER_PATIENCE`` expires.
+    When:
+        The opening calls run and unkeyed rescue ``flat`` runs afterward.
+    Then:
+        Both cases raise ``KeeperRequestUnknownError`` (never "holds nothing") while Kraken
+        holds the nonzero position, and unkeyed rescue ``flat`` closes the position cleanly.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    kraken.problem = NO_REPLY
+    kraken.failures.add("read_fills")
+    with pytest.raises(KeeperRequestUnknownError, match="Nobody knows whether the test holds"):
+        await desk.start_test(_live_request(), idempotency_key="first-no-reply")
+    assert kraken.sizes[ETH] == SIZE
+    assert len(kraken.sent) == 1
+    first_row = await tables.find_manual_request(ACTOR, "first-no-reply")
+    assert first_row is not None and first_row.status == "venue_unknown"
+
+    kraken.problem = None
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert len(kraken.sent) == 2
+
+    clock.now += timedelta(minutes=2)
+    kraken.problem = NO_REPLY
+    orig_get = tables.get_manual_request
+
+    async def fail_get(public_id: str) -> ManualKeeperRequest | None:
+        """Simulate transient manual-row read failure during wait polling."""
+        raise TimeoutError("get_manual_request failed")
+
+    tables.get_manual_request = fail_get
+    with pytest.raises(KeeperRequestUnknownError, match="got the answer none so far"):
+        await desk.start_test(_live_request(asked_at=clock()), idempotency_key="first-no-reply-2")
+    tables.get_manual_request = orig_get
+    assert kraken.sizes[ETH] == SIZE
+    kraken.problem = None
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+
+
+async def test_real_sqlite_newer_close_beats_old_flat_and_unkeyed_retry_recovers(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Honor newer durable closes over older flat settings and recover unkeyed retries.
+
+    Given:
+        A real SQLite keeper loop with an older ``flat(t0)`` in ``futures_keeper_request``
+        followed by a live open, a durable close whose setting write fails, an unkeyed retry,
+        and a keyed close retry against a newer ``flat``.
+    When:
+        The loop runs after the interrupted setting write, unkeyed ``flat`` retries, and keyed
+        ``flat`` retries with a newer setting already stored.
+    Then:
+        The durable close still closes the position despite the older ``flat(t0)``, unkeyed
+        retry succeeds instead of raising ``REQUEST_CLOSE_ALREADY_ACTIVE``, keyed duplicate
+        keys still conflict, and keyed retry preserves the newer monotonic cutoff.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    t0 = clock()
+    await tables.save_request(_live_request(None, asked_at=t0))
+
+    clock.now += timedelta(minutes=1)
+    assert (
+        await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-t1")
+    ).startswith("The test holds")
+    assert kraken.sizes[ETH] == SIZE
+
+    clock.now += timedelta(minutes=1)
+    close_t2 = await tables.enqueue_manual_close(
+        ETH, ACTOR, idempotency_key="close-t2", now=clock()
+    )
+    assert close_t2 is not None and close_t2.action == "close"
+    with pytest.raises(KeeperRequestConflictError) as dup_keyed:
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="close-t2-other", now=clock())
+    assert dup_keyed.value.code == REQUEST_CLOSE_ALREADY_ACTIVE
+    assert await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=None, now=clock()) is None
+    for _ in range(8):
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert (await tables.read_instructions()).manual_requests == ()
+
+    clock.now += timedelta(minutes=1)
+    assert (
+        await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-t3")
+    ).startswith("The test holds")
+    clock.now += timedelta(minutes=1)
+    orig_save = tables.save_request
+
+    async def broken_save(req: KeeperRequest) -> None:
+        """Simulate a transient DB failure after durable close enqueue."""
+        raise TimeoutError("settings write failed")
+
+    tables.save_request = broken_save
+    with pytest.raises(KeeperRequestUnknownError, match="Nobody knows"):
+        await desk.close(_live_request(None))
+    tables.save_request = orig_save
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+
+    clock.now += timedelta(minutes=1)
+    assert (
+        await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-t4")
+    ).startswith("The test holds")
+    clock.now += timedelta(minutes=1)
+    active_close = await tables.enqueue_manual_close(
+        ETH, ACTOR, idempotency_key="close-t4", now=clock()
+    )
+    assert active_close is not None
+    newer_t4 = clock() + timedelta(seconds=30)
+    await tables.save_request(_live_request(None, asked_at=newer_t4))
+    assert await desk.close(_live_request(None), idempotency_key="close-t4") == (
+        "The position is closed."
+    )
+    latest_setting = (await tables.read_instructions()).request
+    assert isinstance(latest_setting, dict)
+    assert datetime.fromisoformat(str(latest_setting["asked_at"])) == newer_t4
+
+
+async def test_dry_run_start_test_completes_without_manual_table_row() -> None:
+    """Exercise the ``dry_run`` wait path where ``manual_id`` is None.
+
+    Given:
+        In-memory keeper tables in ``dry_run`` mode.
+    When:
+        ``KeeperDesk.start_test`` opens a rehearsal test.
+    Then:
+        The test succeeds through ``_wait_for_test`` with ``manual_id=None``.
+    """
+    tables = FakeTables()
+    tables.instructions = replace(tables.instructions, switch="dry_run")
+    clock = FakeClock(at("09:30"))
+    kraken = FakeKraken(tables, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+
+    polls = 0
+
+    async def wait(seconds: float) -> None:
+        """Skip the first poll before running the rehearsal pass."""
+        nonlocal polls
+        polls += 1
+        clock.now += timedelta(seconds=16)
+        if polls > 1:
+            await loop.make_pass()
+
+    desk = KeeperDesk(tables, clock, wait, lambda _: None)
+    rehearsal = KeeperRequest(
+        instrument=ETH,
+        mode="dry_run",
+        side=BUY,
+        size=SIZE,
+        asked_at=clock(),
+        asked_by=ACTOR,
+    )
+    assert (await desk.start_test(rehearsal)).startswith("The test holds")

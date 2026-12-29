@@ -23,6 +23,7 @@ from snapper.application.services.settings import SettingsService
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
@@ -403,6 +404,13 @@ class FakeTables(KeeperTables):
             if idempotency_key is not None:
                 raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
             return None
+        if any(
+            row.action == "close" and row.parent_open_public_id == open_row.public_id
+            for row in self._active_manual_rows()
+        ):
+            if idempotency_key is None:
+                return None
+            raise KeeperRequestConflictError(REQUEST_CLOSE_ALREADY_ACTIVE)
         key = str(uuid7()) if idempotency_key is None else idempotency_key
         row = ManualKeeperRequest(
             public_id=str(uuid7()),

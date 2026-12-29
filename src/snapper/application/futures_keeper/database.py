@@ -35,6 +35,7 @@ from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
+from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
@@ -719,7 +720,12 @@ class KeeperTables:
             idempotency_key=str(uuid7()) if idempotency_key is None else idempotency_key,
             allow_operator_override=True,
         )
-        row = await enqueue_close_request(session, close_spec, now=now)
+        try:
+            row = await enqueue_close_request(session, close_spec, now=now)
+        except KeeperRequestConflictError as error:
+            if idempotency_key is None and error.code == REQUEST_CLOSE_ALREADY_ACTIVE:
+                return None
+            raise
         await session.commit()
         return _manual_view(row)
 

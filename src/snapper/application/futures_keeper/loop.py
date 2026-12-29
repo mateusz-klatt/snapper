@@ -255,11 +255,7 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
             is_wrong = True
     if scope.mode == "dry_run" or (
         setting_req is not None
-        and (
-            manual_req is None
-            or manual_req.side is None
-            or setting_req.asked_at >= manual_req.asked_at
-        )
+        and (manual_req is None or setting_req.asked_at >= manual_req.asked_at)
     ):
         request = setting_req
     else:

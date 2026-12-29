@@ -522,6 +522,7 @@ class KeeperDesk:
         """Wait until the requested test opens, fails, or exhausts its patience."""
         self.say("The test is asked for. It begins within five minutes or not at all.")
         news = "the loop has not begun it. See status and the health of the futures executor"
+        has_unanswered = False
         while self.clock() - request.asked_at < ANSWER_PATIENCE:
             await self.sleep(POLL_SECONDS)
             rounds = await self._look(request) or ()
@@ -537,23 +538,35 @@ class KeeperDesk:
                         f"It ends by itself at {item.ends_at.isoformat()}."
                     )
                 last = item.openings[-1]
+                has_unanswered = last.outcome is None
                 news = f"its opening order got the answer {last.outcome or 'none so far'}"
-            if not begun and manual_id is not None:
-                refreshed = await self._look_manual(manual_id)
-                if refreshed is not None and refreshed.status == "refused":
-                    if refreshed.refusal_code == "strategy_conflict":
-                        raise KeeperRequestError(
-                            "The test is dropped: the strategy opened a position first"
-                        )
-                    raise KeeperRequestError(
-                        f"The test holds nothing: refused ({refreshed.refusal_code or 'refused'})"
-                    )
-                if refreshed is not None and refreshed.status == "venue_unknown":
-                    raise KeeperRequestUnknownError(
-                        "Nobody knows whether the test holds a position (venue_unknown). "
-                        "Look at Kraken and status before you ask again"
-                    )
+            if manual_id is not None:
+                await self._check_waiting_manual_status(manual_id, has_begun=bool(begun))
+        if has_unanswered:
+            raise KeeperRequestUnknownError(
+                f"Nobody knows whether the test holds a position: {news}. "
+                "Look at Kraken and status before you ask again"
+            )
         raise KeeperRequestError(f"The test holds nothing: {news}")
+
+    async def _check_waiting_manual_status(self, manual_id: str, *, has_begun: bool) -> None:
+        """Fail fast when a waiting manual open becomes ``venue_unknown`` or refused."""
+        refreshed = await self._look_manual(manual_id)
+        if refreshed is None:
+            return
+        if refreshed.status == "venue_unknown":
+            raise KeeperRequestUnknownError(
+                "Nobody knows whether the test holds a position: its opening order got the "
+                "answer none so far (venue_unknown). Look at Kraken and status before you ask again"
+            )
+        if not has_begun and refreshed.status == "refused":
+            if refreshed.refusal_code == "strategy_conflict":
+                raise KeeperRequestError(
+                    "The test is dropped: the strategy opened a position first"
+                )
+            raise KeeperRequestError(
+                f"The test holds nothing: refused ({refreshed.refusal_code or 'refused'})"
+            )
 
     async def close(self, request: KeeperRequest, *, idempotency_key: str | None = None) -> str:
         """Ask for no position in a contract and wait until the loop has none.
@@ -583,16 +596,25 @@ class KeeperDesk:
             )
             if done_reply is not None:
                 return done_reply
+        state = await self.read()
         waiting = (
             None
             if own_manual_close
-            else _waiting_request(
-                await self.read(), request.mode, self.clock(), instrument=request.instrument
-            )
+            else _waiting_request(state, request.mode, self.clock(), instrument=request.instrument)
         )
         if waiting is not None:
             self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
-        request = await self._ask(request, asked_at=fixed_asked_at)
+        existing_flat = _last_request(state, "live") if fixed_asked_at is not None else None
+        if (
+            fixed_asked_at is not None
+            and existing_flat is not None
+            and existing_flat.side is None
+            and existing_flat.instrument == request.instrument
+            and existing_flat.asked_at >= fixed_asked_at
+        ):
+            request = existing_flat
+        else:
+            request = await self._ask(request, asked_at=fixed_asked_at)
         started_at, had_position = self.clock(), False
         while self.clock() - started_at < ANSWER_PATIENCE:
             rounds = await self._look(request)
