@@ -146,8 +146,40 @@ class TestOriginClassification:
         assert is_builtin_source_module("") is False
         assert is_builtin_source_module("snapper.strategies") is True
         assert is_builtin_source_module("snapper.strategies.rsi") is True
+        assert is_builtin_source_module("snapper.strategies.process_wrapper") is False
         assert is_builtin_source_module("snapper.strategies_extra.foo") is False
         assert is_builtin_source_module("strategies.h11_trend_vol25") is False
+
+    def test_late_registered_mounted_wrapper_stays_visible(self) -> None:
+        """Keep wrapper entries visible when registered before their target class.
+
+        Given: create_strategy_process runs before StrategyFactory knows the class.
+        When: A mounted class is later registered under that strategy key.
+        Then: Both template and configured strategy fail open and stay visible.
+        """
+        proc_name = "_test_late_mounted_wrapper"
+        class_key = "_TestLateMountedStrategy"
+        mounted_cls = _make_strategy_cls("strategies.late_mounted")
+        try:
+            wrapper_create(proc_name, class_key, {"name": "late"})
+            entry = _PROCESS_REGISTRY[proc_name]
+            cfg = _make_config(
+                "late_inst",
+                template=proc_name,
+                tags=("strategy", class_key.lower()),
+            )
+            assert is_builtin_registry_entry(entry) is False
+            assert is_builtin_strategy_config(cfg, _PROCESS_REGISTRY, {}) is False
+
+            StrategyFactory.STRATEGY_CLASSES[class_key] = mounted_cls
+            assert is_builtin_registry_entry(entry) is False
+            assert (
+                is_builtin_strategy_config(cfg, _PROCESS_REGISTRY, StrategyFactory.STRATEGY_CLASSES)
+                is False
+            )
+        finally:
+            _PROCESS_REGISTRY.pop(proc_name, None)
+            StrategyFactory.STRATEGY_CLASSES.pop(class_key, None)
 
     def test_is_builtin_registry_entry(self) -> None:
         """Non-strategy roles stay visible; source_module beats wrapper class_ref."""

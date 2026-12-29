@@ -38,6 +38,7 @@ STRATEGIES_SHOW_BUILTIN_DESCRIPTION: Final[str] = (
     "Show bundled open-source strategies in strategy lists and pickers."
 )
 _BUILTIN_STRATEGY_PREFIX: Final[str] = "snapper.strategies."
+_WRAPPER_MODULE: Final[str] = "snapper.strategies.process_wrapper"
 _VISIBILITY_EXPOSURE_BUDGET_S: Final[float] = 2.0
 _FALSE_TOKENS: Final[frozenset[str]] = frozenset({"false", "0"})
 _TRUE_TOKENS: Final[frozenset[str]] = frozenset({"true", "1"})
@@ -80,15 +81,19 @@ def validate_strategies_show_builtin_setting(raw: str) -> str:
 
 
 def is_builtin_source_module(module: str | None) -> bool:
-    """Return True when a class module belongs to bundled ``snapper.strategies``.
+    """Return True when a concrete class module belongs to bundled ``snapper.strategies``.
+
+    Excludes ``snapper.strategies.process_wrapper`` because an unresolved
+    dynamic wrapper does not prove the wrapped strategy originated in the
+    built-in package.
 
     Args:
         module: Original Python module recorded before process wrapping.
 
     Returns:
-        ``True`` for ``snapper.strategies`` and its submodules; ``False`` otherwise.
+        ``True`` for concrete ``snapper.strategies`` modules; ``False`` otherwise.
     """
-    if not module:
+    if not module or module == _WRAPPER_MODULE:
         return False
     return module == "snapper.strategies" or module.startswith(_BUILTIN_STRATEGY_PREFIX)
 
