@@ -23,6 +23,8 @@ import re
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -253,6 +255,7 @@ class NativeLedgerCollectRequest:
     cursor: str | None = None
     seen_cursors: frozenset[str] = frozenset()
     retry_timeout: Callable[[], Awaitable[bool]] | None = None
+    retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
 
 
 @dataclass(frozen=True)
@@ -1208,12 +1211,15 @@ async def _walk_native_ledger_pages(
     calls = 0
     max_calls = request.budget_points // request.call_cost
     retried = False
+    attempt_scope: Callable[[], AbstractContextManager[None]] = nullcontext
     for _ in range(max_calls):
         query = NativeLedgerPageQuery(request.start, request.end, cursor)
         calls += 1
         try:
             requested_at = datetime.now(UTC)
-            page = await fetch_page(query)
+            with attempt_scope():
+                page = await fetch_page(query)
+            attempt_scope = nullcontext
             pages.append(NativeLedgerPageRead(query, page, requested_at, datetime.now(UTC)))
             cursor = _accept_native_page(query, page, entries, seen)
         except KrakenLedgerReadPausedError:
@@ -1230,6 +1236,7 @@ async def _walk_native_ledger_pages(
                 and await request.retry_timeout()
             ):
                 retried = True
+                attempt_scope = request.retry_scope
                 continue
             break
         except TimeoutError:

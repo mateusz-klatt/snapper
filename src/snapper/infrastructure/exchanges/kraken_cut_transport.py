@@ -9,6 +9,7 @@ on a second route. A later observation can start the whole comparison again.
 
 import asyncio
 import json
+from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import AsyncExitStack
 from contextlib import contextmanager
@@ -133,16 +134,18 @@ async def _post(
     client: ccxt.kraken,
     endpoint: CutEndpoint,
     params: dict[str, object],
-    proxy: str | None,
     deadline: float,
+    before_send: Callable[[], None] | None,
 ) -> bytearray:
     """Send exactly one read to the production API without redirects or ambient proxies."""
-    async with (
-        httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False) as http,
-        AsyncExitStack() as responses,
-    ):
+    async with AsyncExitStack() as contexts:
+        proxy = contexts.enter_context(_route(endpoint))
+        http = await contexts.enter_async_context(
+            httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False)
+        )
         _check_deadline(deadline)
-        client.lastRestRequestTimestamp = client.milliseconds()
+        if before_send is None:
+            client.lastRestRequestTimestamp = client.milliseconds()
         request = client.sign(endpoint, ["private"], "POST", params)
         url = f"https://{_HOST}/0/private/{endpoint}"
         if request["url"] != url:
@@ -151,9 +154,12 @@ async def _post(
         loop = asyncio.get_running_loop()
         received = False
         _check_deadline(deadline)
+        if before_send is not None:
+            before_send()
+            client.lastRestRequestTimestamp = client.milliseconds()
         started = loop.time()
         try:
-            response = await responses.enter_async_context(
+            response = await contexts.enter_async_context(
                 http.stream("POST", url, headers=headers, content=request["body"])
             )
             body = await _body(response)
@@ -179,7 +185,12 @@ def _decode(body: bytearray) -> object:
 
 
 async def read_cut_payload(
-    client: ccxt.kraken, endpoint: CutEndpoint, params: dict[str, object], *, started_at: float
+    client: ccxt.kraken,
+    endpoint: CutEndpoint,
+    params: dict[str, object],
+    *,
+    started_at: float,
+    before_send: Callable[[], None] | None = None,
 ) -> object:
     """Run a bounded read inside the ledger client's private invocation.
 
@@ -188,6 +199,7 @@ async def read_cut_payload(
         endpoint: An account query or a native ledger page.
         params: Fixed ledger bounds with cursor paging, empty for all other reads.
         started_at: Event loop time when the client acquired the private lock.
+        before_send: Optional admission check immediately before opening the HTTP stream.
 
     Returns:
         The original reply for the standard Kraken ledger parsers.
@@ -203,8 +215,7 @@ async def read_cut_payload(
     deadline = started_at + _CUT_READ_SECONDS
     try:
         async with asyncio.timeout_at(deadline):
-            with _route(endpoint) as proxy:
-                body = await _post(client, endpoint, query, proxy, deadline)
+            body = await _post(client, endpoint, query, deadline, before_send)
             payload = _decode(body)
             _check_deadline(deadline)
             return payload

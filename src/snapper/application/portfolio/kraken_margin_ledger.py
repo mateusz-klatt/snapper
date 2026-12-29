@@ -8,6 +8,8 @@ reconciliation verdicts. Evidence statuses are stored on the cursor row.
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
+from contextlib import nullcontext
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -169,6 +171,7 @@ class MarginLedgerObservationRequest:
     pause_check: Callable[[], bool] | None = None
     credential_revision: CredentialVersion | None = None
     retry_timeout: Callable[[], Awaitable[bool]] | None = None
+    retry_scope: Callable[[], AbstractContextManager[None]] = nullcontext
 
 
 @dataclass(frozen=True)
@@ -481,6 +484,7 @@ async def _collect(
             cursor=window.resume_token,
             seen_cursors=window.seen_tokens,
             retry_timeout=request.retry_timeout,
+            retry_scope=request.retry_scope,
         ),
         fetch_page,
     )

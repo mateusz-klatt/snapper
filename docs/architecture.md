@@ -1349,8 +1349,10 @@ even when the Kraken account ID is cached, one point for `TradeBalance`, and
 budget for at most two `Ledgers` calls. A timed-out page can be retried once
 with the same bounds and token if the capture remains current, enough time
 remains, and there is a second call within that budget. The timed-out read
-uses its reserved points. The shared per-key limiter charges actual calls
-and applies the configured Kraken account tier. Observation gives order
+uses its reserved points. If the retry loses its remaining time while waiting
+for private REST, the observer skips it before sending and charges no additional
+points. The shared per-key limiter charges actual calls and applies the
+configured Kraken account tier. Observation gives order
 submissions and busy private REST work priority. An open resting order
 alone does not pause collection.
 
