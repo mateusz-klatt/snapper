@@ -1842,6 +1842,8 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `loss_limit_reached` | The loop has lost `loss_limit_usd`, so it opens nothing any more. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
 | `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
+| `account_unproven` | A test by hand is open, and nobody has proven that the loaded key belongs to its account. The loop reads and sends nothing for this contract. Usually the wallet has got a key of another account: see [One Kraken account per wallet](configuration.md#futures-target-keeper). The same code comes after a restart as long as the requests can't be read. |
+| `round_unknown` | A request names a round that isn't in the records. Nobody knows how it ended, so the request stays and nothing is sent for this contract. Look at the account at Kraken and at `futures_keeper_records`. |
 | `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
 | `records_unsaved` | The database doesn't have all records yet. The loop tries again in every pass. |
 | `records_unread` | The newest records couldn't be read. The loop goes on with those that it remembers. |
@@ -1849,6 +1851,27 @@ from memory. All other reasons name the contract, the mode and one of these code
 
 `snapper futures-keeper status` shows the settings, open positions and results, see
 [the commands](cli.md#futures-target-keeper).
+
+A test by hand with real money is a row in `futures_keeper_requests`. It ends only on a
+stored fact about its own order: an answer of Kraken, a fill, or the end of its round. A
+request that never opened says why in `refusal_code`. Two of these codes need an explanation:
+
+| Refusal code | Meaning |
+| ------------ | ------- |
+| `key_changed` | The executor has another key, or a newer revision of it, than the one that the request was made with. Nothing was sent. Ask again. |
+| `opening_unknown_account_flat` | Kraken never said what became of the opening order. By now nothing is left of it, because the account stayed empty long after the order could still be executed. The order may have been executed and closed. So look at the fills at Kraken before you count this test as one without a position. |
+
+An opening order without an answer blocks the reset of the stop until Kraken's answer, a
+fill or the end of its round is stored. The owners get an alert about it in any case.
+
+Three things about these orders are known and accepted:
+
+- **An order that is on its way when the stop is set** can still be executed, if its record
+    was stored just before. The stop finds it in the records and lists it as pending.
+- **A closing order without an answer** is followed by another one with a new ID. All
+    closing orders are reduce-only, so a second one can't open anything.
+- **Two loops for one wallet, or two accounts in one wallet,** aren't protected from each
+    other. Run exactly one futures executor per wallet.
 
 The reasons name no amount, because a heartbeat isn't private. The fills of the
 loop's own orders send no "filled an unknown order" alert.
