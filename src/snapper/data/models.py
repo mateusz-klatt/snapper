@@ -409,6 +409,13 @@ _KNOWN_TO_ACTIVE_SQLITE = text("known_to = '9999-12-31 23:59:59.000000'")
 _PAIRED_GROUP_ID_NOT_NULL = text("paired_group_id IS NOT NULL")
 _VENUE_FILL_OBSERVED = text("event_type = 'fill_observed'")
 _PNL_POINT_ANCHOR = text("point_kind = 'anchor'")
+_PNL_POINT_ACTIVE_PEAK_PG = text(
+    "known_to = '9999-12-31T23:59:59+00:00' "
+    "AND point_kind = 'sample' "
+    "AND valuation_status = 'complete' "
+    "AND cash_usd IS NOT NULL "
+    "AND position_value_usd IS NOT NULL"
+)
 _NOTIFICATION_DEVICE_ACTIVE_PG = text(
     "known_to = '9999-12-31T23:59:59+00:00' AND token_status = 'active'"
 )
@@ -1694,6 +1701,17 @@ class PortfolioPnlPoint(TemporalMixin, Base):
             sqlite_where=_PNL_POINT_ANCHOR,
             postgresql_where=_PNL_POINT_ANCHOR,
         ),
+        Index(
+            "ix_portfolio_pnl_points_active_peak",
+            "wallet_public_id",
+            "mode",
+            "valuation_ccy",
+            "epoch_public_id",
+            "calc_version",
+            text("(cash_usd + position_value_usd) DESC NULLS LAST"),
+            text("point_time DESC"),
+            postgresql_where=_PNL_POINT_ACTIVE_PEAK_PG,
+        ).ddl_if(dialect="postgresql"),
         CheckConstraint(_CK_MODE_LIVE_PAPER, name="ck_portfolio_pnl_points_mode"),
         CheckConstraint(_CK_PNL_POINT_KIND, name="ck_portfolio_pnl_points_kind"),
         CheckConstraint(_CK_PNL_VALUATION_STATUS, name="ck_portfolio_pnl_points_valuation_status"),
