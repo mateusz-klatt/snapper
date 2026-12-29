@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from unittest.mock import patch
 from urllib.parse import parse_qs
 
 import ccxt
@@ -13,6 +14,7 @@ import httpx
 import pytest
 
 from snapper.infrastructure.exchanges import kraken_cut_transport as transport
+from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
 from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
 from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.network.egress_context import current_egress_identity
@@ -73,6 +75,61 @@ async def test_cut_signs_and_preserves_a_private_reply(
     assert sent.content.startswith(b"nonce=")
     assert current_egress_identity() is None
     log.info.assert_not_called()
+
+
+@pytest.mark.parametrize("admitted", [True, False])
+async def test_cut_applies_admission_after_signing_and_before_stream(
+    signer: ccxt.kraken, post: AsyncMock, monkeypatch: pytest.MonkeyPatch, admitted: bool
+) -> None:
+    """Apply the final ledger admission check at the transport boundary.
+
+    Given: A ledger page and an optional guard that admits or refuses dispatch.
+    When: The client has finished signing the request.
+    Then: The guard runs once before the stream, and only admission advances pacing.
+    """
+    previous_rest = 123
+    signer.lastRestRequestTimestamp = previous_rest
+    sign = MagicMock(wraps=signer.sign)
+    monkeypatch.setattr(signer, "sign", sign)
+
+    def admit() -> None:
+        """Check the signed request before opening the stream or recording its send."""
+        sign.assert_called_once_with("Ledgers", ["private"], "POST", _WINDOW)
+        stream.assert_not_called()
+        assert signer.lastRestRequestTimestamp == previous_rest
+        if not admitted:
+            raise PrivateRestBusyError("Slot taken before dispatch")
+
+    async def send(**kwargs: object) -> httpx.Response:
+        """Observe the pacing timestamp at HTTP dispatch."""
+        del kwargs
+        guard.assert_called_once_with()
+        assert signer.lastRestRequestTimestamp > previous_rest
+        return httpx.Response(200, request=httpx.Request("POST", _LEDGERS_URL), json=_REPLY)
+
+    guard = MagicMock(side_effect=admit)
+    post.side_effect = send
+    with patch.object(
+        httpx.AsyncClient, "stream", autospec=True, side_effect=httpx.AsyncClient.stream
+    ) as stream:
+        read = read_cut_payload(
+            signer,
+            "Ledgers",
+            _WINDOW,
+            started_at=asyncio.get_running_loop().time(),
+            before_send=guard,
+        )
+        if admitted:
+            assert await read == _REPLY
+            stream.assert_called_once()
+            post.assert_awaited_once()
+        else:
+            with pytest.raises(PrivateRestBusyError, match="Slot taken before dispatch"):
+                await read
+            stream.assert_not_called()
+            post.assert_not_awaited()
+            assert signer.lastRestRequestTimestamp == previous_rest
+    guard.assert_called_once_with()
 
 
 @pytest.mark.parametrize("vpn", [True, False])

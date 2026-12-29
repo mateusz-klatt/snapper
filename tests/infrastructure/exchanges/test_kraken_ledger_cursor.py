@@ -1,11 +1,14 @@
 """Test native cursor pages returned by Kraken Spot Ledgers."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock
 from unittest.mock import call
 
 import pytest
 
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerReadPausedError
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerRequestTimeoutError
 from snapper.infrastructure.exchanges.kraken_ledger import NativeLedgerCollectRequest
@@ -111,6 +114,55 @@ async def test_timed_out_continuation_retries_with_the_same_frozen_query() -> No
     assert (outcome.status, outcome.calls, outcome.points_used) == ("ok", 3, 6)
     assert outcome.next_cursor is None
     assert outcome.entries == (*first.entries, *terminal.entries)
+    assert [(item.query, item.page) for item in outcome.pages] == [
+        (initial, first),
+        (continuation, terminal),
+    ]
+
+
+async def test_retry_dispatch_scope_does_not_follow_the_next_cursor() -> None:
+    """Apply the dispatch guard to the retry attempt only.
+
+    Given: A timed-out page whose retry succeeds with a continuation.
+    When: The collector retries that query and then reads the continuation.
+    Then: Only the retry runs inside the dispatch scope and all three calls spend points.
+    """
+    initial = NativeLedgerPageQuery(_WINDOW.start, _WINDOW.end, "resume")
+    continuation = replace(initial, cursor="next")
+    first = parse_ledgers_cursor_payload(
+        {"result": {"ledger": {"L1": _row()}, "count": None, "cursor": {"next": "next"}}}
+    )
+    terminal = parse_ledgers_cursor_payload(
+        {"result": {"ledger": {"L2": _row(time="1700000109.9")}, "count": None}}
+    )
+    permission = AsyncMock(return_value=True)
+    in_retry = False
+    observed: list[tuple[NativeLedgerPageQuery, bool]] = []
+
+    @contextmanager
+    def retry_scope() -> Iterator[None]:
+        """Record whether the collector currently holds the retry scope."""
+        nonlocal in_retry
+        in_retry = True
+        try:
+            yield
+        finally:
+            in_retry = False
+
+    async def read(query: NativeLedgerPageQuery) -> KrakenLedgerCursorPage:
+        """Observe the scope across all three calls while returning fixed pages."""
+        observed.append((query, in_retry))
+        if len(observed) == 1:
+            raise KrakenLedgerRequestTimeoutError("timeout")
+        return first if query == initial else terminal
+
+    request = replace(_WINDOW, cursor="resume", retry_timeout=permission, retry_scope=retry_scope)
+    outcome = await collect_native_ledger_window(request, read)
+
+    assert observed == [(initial, False), (initial, True), (continuation, False)]
+    assert not in_retry
+    permission.assert_awaited_once_with()
+    assert (outcome.status, outcome.calls, outcome.points_used) == ("ok", 3, 6)
     assert [(item.query, item.page) for item in outcome.pages] == [
         (initial, first),
         (continuation, terminal),

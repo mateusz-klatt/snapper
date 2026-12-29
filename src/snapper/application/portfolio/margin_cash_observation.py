@@ -34,6 +34,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
+from snapper.infrastructure.exchanges.implementations.kraken import ledger_retry_dispatch
 
 _SETTLE_SLEEP_MARGIN_S = 0.05
 _LEDGER_PASS_TIMEOUT_S = 30
@@ -189,11 +190,17 @@ async def _ledger(
         return None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _LEDGER_PASS_TIMEOUT_S
+    latest_start = (
+        None
+        if pending is None
+        else pending.binding.authoritative_until - timedelta(seconds=_LEDGER_RETRY_RESERVE_S)
+    )
 
-    def retry_fits(latest_start: datetime) -> bool:
+    def retry_fits() -> bool:
         """Keep enough time for a complete read and leave order priority intact."""
         return (
-            loop.time() < deadline - _LEDGER_RETRY_RESERVE_S
+            latest_start is not None
+            and loop.time() < deadline - _LEDGER_RETRY_RESERVE_S
             and request.clock() < latest_start
             and not request.order_changed()
             and not interrupted()
@@ -201,12 +208,7 @@ async def _ledger(
 
     async def retry_timeout() -> bool:
         """Revalidate the original captured balance before another page read."""
-        if pending is None:
-            return False
-        latest_start = pending.binding.authoritative_until - timedelta(
-            seconds=_LEDGER_RETRY_RESERVE_S
-        )
-        if not retry_fits(latest_start):
+        if pending is None or not retry_fits():
             return False
         try:
             async with asyncio.timeout(_LEDGER_RETRY_VALIDATION_TIMEOUT_S):
@@ -220,7 +222,7 @@ async def _ledger(
         except (SQLAlchemyError, TimeoutError, ValueError) as exc:
             logger.warning("Kraken ledger retry authorization unavailable ({})", type(exc).__name__)
             return False
-        return tip == pending.capture.watermark_after and retry_fits(latest_start)
+        return tip == pending.capture.watermark_after and retry_fits()
 
     ledger = MarginLedgerObservationRequest(
         repository=request.repository,
@@ -234,6 +236,7 @@ async def _ledger(
         pause_check=interrupted,
         credential_revision=request.identity.credential,
         retry_timeout=retry_timeout,
+        retry_scope=lambda: ledger_retry_dispatch(retry_fits),
     )
     with background_ledger_reads(interrupted):
         async with asyncio.timeout_at(deadline):
