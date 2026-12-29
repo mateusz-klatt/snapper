@@ -52,7 +52,9 @@ class PendingMarginRead:
 class MarginCashObservation:
     """One cycle using the executor's own key, order guard and database.
 
-    The guard stays true after any order starts, even after it finishes.
+    The capture guard stays true after any order starts, even after it finishes.
+    A fresh ledger guard allows ingestion after a finished order while still
+    vetoing an active order, a credential change or executor shutdown.
     The append operation must use only the supplied session and leave commit
     to this observer. It returns false for duplicate or superseded evidence.
     """
@@ -63,6 +65,7 @@ class MarginCashObservation:
     boundary: LedgerBoundaryMark
     order_changed: Callable[[], bool]
     append: Callable[[AsyncSession, PendingMarginRead], Awaitable[bool]]
+    new_ledger_guard: Callable[[], Callable[[], bool]]
     clock: Callable[[], datetime] = _now
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
@@ -164,8 +167,9 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
 
 
 async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
-    """Use the ordinary ledger pass exactly once, with its actual start time."""
-    if request.order_changed():
+    """Start a separate order watch for the one ordinary ingestion attempt."""
+    interrupted = request.new_ledger_guard()
+    if interrupted():
         return None
     ledger = MarginLedgerObservationRequest(
         repository=request.repository,
@@ -176,12 +180,13 @@ async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
         boundary=request.boundary,
         pass_started_at=request.clock(),
         paused=False,
-        pause_check=request.order_changed,
+        pause_check=interrupted,
         credential_revision=request.identity.credential,
     )
-    with background_ledger_reads(request.order_changed):
+    with background_ledger_reads(interrupted):
         async with asyncio.timeout(30):
-            return await run_kraken_margin_ledger_observation(ledger)
+            receipt = await run_kraken_margin_ledger_observation(ledger)
+    return None if interrupted() else receipt
 
 
 def _refusal(
@@ -227,16 +232,20 @@ async def run_margin_cash_observation(
     identity, mark = request.identity, request.boundary
     if (identity.session_id, identity.sequence_id) != (mark.session_id, mark.sequence_id):
         return MarginCashObservationResult(None, None, "boundary_mismatch")
+    reason = None
     try:
-        try:
-            pending = await _capture(request)
-        except _RefusedError as exc:
-            return MarginCashObservationResult(None, await _ledger(request), str(exc))
+        pending = await _capture(request)
         await _wait(request, pending)
-        receipt = await _ledger(request)
-        return MarginCashObservationResult(pending, receipt, _refusal(request, pending, receipt))
     except _RefusedError as exc:
-        return MarginCashObservationResult(pending, None, str(exc))
+        reason = str(exc)
     except Exception as exc:
-        logger.warning("Kraken cash observation failed ({})", type(exc).__name__)
+        logger.warning("Kraken cash capture failed ({})", type(exc).__name__)
+        reason = "observation_failed"
+    try:
+        receipt = await _ledger(request)
+        if pending is not None and reason is None:
+            reason = _refusal(request, pending, receipt)
+        return MarginCashObservationResult(pending, receipt, reason)
+    except Exception as exc:
+        logger.warning("Kraken ledger observation failed ({})", type(exc).__name__)
         return MarginCashObservationResult(pending, None, "observation_failed")

@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -46,6 +47,8 @@ class _Cycle:
         self.repo = repo
         self.at = _START
         self.interrupted = False
+        self.ledger_blocked = False
+        self.watches: list[datetime] = []
         self.sleeps: list[float] = []
         self.passes: list[datetime] = []
         self.client = MagicMock(spec=KrakenExchangeClient)
@@ -70,6 +73,7 @@ class _Cycle:
             _MARK,
             lambda: self.interrupted,
             self.append,
+            self.new_ledger_guard,
             clock=lambda: self.at,
             sleep=self.wait,
         )
@@ -110,6 +114,11 @@ class _Cycle:
         async with self.repo.live_wallet_writer(WALLET) as session:
             await session.commit()
         self.at += timedelta(seconds=seconds)
+
+    def new_ledger_guard(self) -> Callable[[], bool]:
+        """Record when the ledger starts watching for its own interruptions."""
+        self.watches.append(self.at)
+        return lambda: self.ledger_blocked
 
     async def ledger(self, request: MarginLedgerObservationRequest) -> MarginLedgerPass | None:
         """Keep the original client, credential, pause guard and actual request clock."""
@@ -173,6 +182,7 @@ async def test_two_cycles_keep_distinct_attempts_and_one_pass_per_cycle(cycle: _
     assert set(await cycle.stored()) == {first.pending.public_id, second.pending.public_id}
     assert cycle.sleeps == [61, 61]
     assert cycle.passes == [_START + timedelta(seconds=61), due]
+    assert cycle.watches == cycle.passes
 
 
 async def test_foreign_boundary_never_seeds_a_cursor(cycle: _Cycle) -> None:
@@ -186,7 +196,7 @@ async def test_foreign_boundary_never_seeds_a_cursor(cycle: _Cycle) -> None:
         replace(cycle.request, boundary=replace(_MARK, session_id="foreign"))
     )
     assert result.reason == "boundary_mismatch"
-    assert cycle.passes == []
+    assert not cycle.watches and not cycle.passes
     cycle.client.read_cut_account_id.assert_not_awaited()
 
 
@@ -200,7 +210,8 @@ async def test_stale_poll_falls_back_to_ordinary_ledger(cycle: _Cycle) -> None:
     request = replace(cycle.request, identity=replace(cycle.request.identity, state_id=99))
     result = await run_margin_cash_observation(request)
     assert result.reason == "capture_unavailable"
-    assert cycle.passes == [_START]
+    assert cycle.watches == cycle.passes == [_START]
+    assert result.receipt == cycle.receipt
     cycle.client.read_cut_account_id.assert_not_awaited()
 
 
@@ -228,12 +239,14 @@ async def test_order_arrives_between_account_calls(cycle: _Cycle) -> None:
 
     async def opening() -> str:
         cycle.interrupted = True
+        cycle.ledger_blocked = True
         return "account"
 
     cycle.client.read_cut_account_id.side_effect = opening
     result = await run_margin_cash_observation(cycle.request)
     assert result.reason == "order_interrupted_capture"
     cycle.client.read_account_reply.assert_not_awaited()
+    assert cycle.watches == [_START]
     assert cycle.passes == []
 
 
@@ -344,16 +357,18 @@ async def test_cancellation_after_commit_keeps_only_pending_evidence(cycle: _Cyc
             replace(cycle.request, sleep=AsyncMock(side_effect=asyncio.CancelledError))
         )
     assert len(await cycle.stored()) == 1
-    assert not cycle.passes
+    assert not cycle.watches and not cycle.passes
 
 
-@pytest.mark.parametrize("event", ["early", "expired", "order", "replacement"])
+@pytest.mark.parametrize(
+    "event", ["early", "expired", "finished_order", "active_order", "replacement"]
+)
 async def test_interrupting_settlement_never_rebinds(cycle: _Cycle, event: str) -> None:
     """Never reuse evidence across an interrupted wait.
 
     Given a clock change, intervening order or new account state,
     When settlement wakes,
-    Then the original pending reading remains unpromoted.
+    Then the reading stays unpromoted and only a still-active order vetoes ingestion.
     """
 
     async def wake(seconds: float) -> None:
@@ -363,13 +378,81 @@ async def test_interrupting_settlement_never_rebinds(cycle: _Cycle, event: str) 
             cycle.at = NOW + timedelta(seconds=300)
         if event == "replacement":
             await cycle.repo.record_venue_account_snapshot(_attempt(6))
-        cycle.interrupted = event == "order"
+        cycle.interrupted = event in ("finished_order", "active_order")
+        cycle.ledger_blocked = event == "active_order"
 
     result = await run_margin_cash_observation(replace(cycle.request, sleep=wake))
     expected = "capture_superseded" if event == "replacement" else "settlement_interrupted"
     assert result.reason == expected
     assert result.pending is not None
-    assert not cycle.passes
+    assert await cycle.stored() == [result.pending.public_id]
+    assert cycle.watches == [cycle.at]
+    assert cycle.passes == ([] if event == "active_order" else [cycle.at])
+    assert result.receipt == (None if event == "active_order" else cycle.receipt)
+
+
+async def test_failed_pending_insert_rolls_back_before_ledger(cycle: _Cycle) -> None:
+    """Keep ledger ingestion independent of a failed pending write.
+
+    Given a database constraint violation in the optional capture transaction,
+    When the wallet writer rolls back,
+    Then the observer still runs one ordinary pass without repeating any private read.
+    """
+
+    async def duplicate(session: AsyncSession, pending: PendingMarginRead) -> bool:
+        await cycle.append(session, pending)
+        return await cycle.append(session, pending)
+
+    result = await run_margin_cash_observation(replace(cycle.request, append=duplicate))
+    assert result.reason == "observation_failed" and result.pending is None
+    assert result.receipt == cycle.receipt
+    assert cycle.watches == cycle.passes == [_START]
+    assert not await cycle.stored() and not cycle.sleeps
+    cycle.client.read_cut_account_id.assert_awaited_once()
+
+
+@pytest.mark.parametrize("during_pass", [False, True])
+async def test_new_guard_can_veto_after_clean_capture(
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, during_pass: bool
+) -> None:
+    """Reject a credential change or shutdown even if the capture guard stays clear.
+
+    Given a valid pending capture and a new veto just before or during ingestion,
+    When the ledger guard detects the change,
+    Then the observer cannot promote the reading and never restarts the pass.
+    """
+
+    async def interrupted(request: MarginLedgerObservationRequest) -> MarginLedgerPass | None:
+        receipt = await cycle.ledger(request)
+        cycle.ledger_blocked = True
+        assert request.pause_check is not None and request.pause_check()
+        return receipt
+
+    cycle.ledger_blocked = not during_pass
+    monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", interrupted)
+    result = await run_margin_cash_observation(cycle.request)
+    assert result.pending is not None and result.receipt is None
+    assert result.reason == "missing_ledger_receipt"
+    assert cycle.watches == [_START + timedelta(seconds=61)]
+    assert cycle.passes == (cycle.watches if during_pass else [])
+
+
+async def test_capture_guard_remains_active_during_ledger(cycle: _Cycle) -> None:
+    """An order can finish after the last account check but before the new guard starts.
+
+    Given a credential and account that pass the settlement checks,
+    When the earlier capture guard records an order before the ledger starts,
+    Then the ordinary receipt is retained but the earlier cut is refused.
+    """
+
+    def after_order() -> Callable[[], bool]:
+        cycle.interrupted = True
+        return cycle.new_ledger_guard()
+
+    result = await run_margin_cash_observation(replace(cycle.request, new_ledger_guard=after_order))
+    assert result.pending is not None and result.receipt == cycle.receipt
+    assert result.reason == "settlement_interrupted"
+    assert cycle.watches == cycle.passes == [_START + timedelta(seconds=61)]
 
 
 async def test_preempted_before_wait_uses_actual_clock(cycle: _Cycle) -> None:
@@ -429,18 +512,22 @@ async def test_partial_or_foreign_receipt_cannot_support_a_cut(
     assert len(cycle.passes) == 1
 
 
+@pytest.mark.parametrize("rejected", [False, True])
 async def test_failing_ledger_is_not_retried(
-    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch
+    cycle: _Cycle, monkeypatch: pytest.MonkeyPatch, rejected: bool
 ) -> None:
     """Bound the ledger work to one attempt.
 
-    Given a committed pending capture,
+    Given a committed or rejected capture,
     When the ledger request times out,
     Then the failure is contained and the request is never repeated.
     """
+    if rejected:
+        cycle.client.read_cut_trade_balance.return_value = replace(_FLAT, m="1")
     ledger = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
     result = await run_margin_cash_observation(cycle.request)
     assert result.reason == "observation_failed"
-    assert result.pending is not None
+    assert (result.pending is None) is rejected
+    assert len(cycle.watches) == 1
     ledger.assert_awaited_once()
