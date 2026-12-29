@@ -245,3 +245,44 @@ async def test_unpromoted_closing_cannot_seed_a_later_execution_prefix(
     async with repo.live_wallet_writer(closing["wallet_public_id"]) as session:
         with pytest.raises(RuntimeError, match="cash_checkpoint_source_revoked"):
             await repo._require_margin_cash_execution_prefix(session, closing, closing["public_id"])
+
+
+async def test_promoted_checkpoint_can_seed_a_later_execution_prefix(
+    seeded_wallet: cash._Run,
+) -> None:
+    """Accept a valid promoted checkpoint as the predecessor of a later opening prefix.
+
+    Given: A live wallet with a promoted non-opening margin cash checkpoint whose
+        ancestry sources remain current.
+    When: ``_require_margin_cash_execution_prefix`` validates a cut referencing that
+        checkpoint with ``check_checkpoint_sources=True``.
+    Then: The check succeeds without raising ``cash_checkpoint_source_revoked``.
+    """
+    await _continuous_day(seeded_wallet)
+    repo = seeded_wallet.repository
+    wallet_id = seeded_wallet.scope.wallet_public_id
+    async with repo.session() as session, session.begin():
+        head = await get_margin_cash_opening_head(session, wallet_id)
+        assert head is not None
+        promoted = await session.get(PortfolioMarginCashCut, head.opening_cut_public_id)
+        assert promoted is not None and not promoted.is_opening
+        cut_row = {
+            "public_id": promoted.public_id,
+            "wallet_public_id": wallet_id,
+            "exchange": "kraken",
+            "mode": "live",
+            "account_scope": promoted.account_scope,
+            "credential_public_id": promoted.credential_public_id,
+            "credential_timestamp": promoted.credential_timestamp,
+            "terminal_receipt_id": promoted.terminal_receipt_id,
+            "venue_account_observation_id": promoted.venue_account_observation_id,
+            "venue_account_state_public_id": promoted.venue_account_state_public_id,
+            "source_watermark": promoted.source_watermark,
+            "source_chain_tip": promoted.source_chain_tip,
+            "cutoff_text": promoted.cutoff_text,
+            "is_opening": False,
+        }
+    async with repo.live_wallet_writer(wallet_id) as session:
+        await repo._require_margin_cash_execution_prefix(
+            session, cut_row, head.opening_cut_public_id
+        )
