@@ -146,6 +146,42 @@ async def test_overfetch_is_evidence_without_a_required_insert(session: AsyncSes
     assert [row.venue_ledger_id for row in proof.overfetch_postings] == ["prior"]
 
 
+@pytest.mark.parametrize(
+    ("fraction", "present", "accepted"),
+    [
+        ("0", False, True),
+        ("000000000000000001", False, False),
+        ("8", False, False),
+        ("8", True, True),
+    ],
+)
+async def test_quiet_band_requires_known_lower_overfetch_postings(
+    session: AsyncSession, fraction: str, present: bool, accepted: bool
+) -> None:
+    """Include the lower overfetch in the comparison without counting it as replay cash.
+
+    Given a stored row at or just above the exclusive lower bound,
+    When the page is compared at exact decimal precision inside the publication transaction,
+    Then only the boundary itself or a corroborated prior entry permits a quiet-band check.
+    """
+    stamp = f"{_START - 1}.{fraction}"
+    prior = replace(_entry("prior", _START - 1), ledger_time=stamp)
+    receipt = await _observe(session, [_page(prior) if present else _page()])
+    extra = _posting("prior", prior.amount)
+    extra["ledger_time_text"] = stamp
+    extra["refid"] = prior.refid
+    extra["fee_text"] = prior.fee
+    extra["balance_text"] = prior.balance
+    session.add(VenueLedgerEntry(**extra))
+    await session.commit()
+    proof = await load_margin_receipt_proof(
+        session, _WALLET, receipt, settle_margin_seconds=Decimal(60), pin=True
+    )
+    assert proof.certified is accepted
+    assert proof.missing_stored_ids == (() if accepted else ("prior",))
+    assert not proof.postings
+
+
 async def test_receipt_requires_even_the_first_stored_posting(session: AsyncSession) -> None:
     """Check receipt membership when there is no corresponding posting in storage.
 

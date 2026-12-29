@@ -13,6 +13,8 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from itertools import groupby
+from typing import TypedDict
+from typing import Unpack
 from uuid import UUID
 
 from sqlalchemy import Numeric
@@ -43,6 +45,13 @@ _MAX_HISTORY_RECEIPTS = 512
 _MAX_HISTORY_CHARS = 8_388_608
 _MAX_POSTINGS = _MAX_RECEIPTS * 2 * KRAKEN_LEDGER_PAGE_SIZE
 _DECIMAL_TIME = r"^-?[0-9]+([.][0-9]+)?$"
+
+
+class _ProofOptions(TypedDict, total=False):
+    """Optional history boundary and publication lock."""
+
+    since: datetime | None
+    pin: bool
 
 
 class _ReceiptError(ValueError):
@@ -190,7 +199,7 @@ async def _load_history(
 
 
 async def _current(
-    session: AsyncSession, proof: NativeWindowProof, receipt: MarginLedgerPass
+    session: AsyncSession, proof: NativeWindowProof, receipt: MarginLedgerPass, *, pin: bool
 ) -> bool:
     """Check the current pass and rule out contradictory terminal counts.
 
@@ -216,6 +225,8 @@ async def _current(
             cursor.ingested_count.between(first_seen, len(proof.postings)),
         )
     )
+    if pin:
+        statement = statement.with_for_update(of=cursor)
     return await session.scalar(statement) is not None
 
 
@@ -250,7 +261,7 @@ async def _stored_postings(
     SQLite can round adjacent decimals onto an inclusive edge. The certifier
     checks membership again using the original text and Decimal.
     """
-    assert proof.logical_start_second is not None and proof.wire_end_second is not None
+    assert proof.wire_start_second is not None and proof.wire_end_second is not None
     ids = tuple(row.venue_ledger_id for row in proof.postings + proof.overfetch_postings)
     if len(ids) > _MAX_POSTINGS:
         raise _ReceiptError("receipt_posting_limit_exceeded")
@@ -259,7 +270,7 @@ async def _stored_postings(
     in_window = case(
         (
             stamp.regexp_match(_DECIMAL_TIME),
-            cast(stamp, Numeric()).between(proof.logical_start_second, proof.wire_end_second),
+            cast(stamp, Numeric()).between(proof.wire_start_second, proof.wire_end_second),
         ),
         else_=true(),
     )
@@ -279,6 +290,30 @@ async def _stored_postings(
     if len(rows) > _MAX_POSTINGS:
         raise _ReceiptError("stored_posting_limit_exceeded")
     return tuple(_posting(row) for row in rows)
+
+
+def _check_overfetch(
+    proof: NativeWindowProof, stored: tuple[VenueLedgerEntryRecord, ...]
+) -> NativeWindowProof:
+    """Reject missing local evidence in the extra second used to establish quietness.
+
+    The native certifier has already rejected malformed stored times and
+    conflicting versions. Extra page entries need no insert, but an existing
+    posting strictly inside the overfetch must be on the page.
+    """
+    assert proof.wire_start_second is not None and proof.logical_start_second is not None
+    seen = {row.venue_ledger_id for row in proof.overfetch_postings}
+    missing = tuple(
+        row.venue_ledger_id
+        for row in stored
+        if proof.wire_start_second < Decimal(row.ledger_time_text) < proof.logical_start_second
+        and row.venue_ledger_id not in seen
+    )
+    if missing:
+        return replace(
+            proof, certified=False, reason="stored_posting_missing", missing_stored_ids=missing
+        )
+    return proof
 
 
 async def _cross_check(
@@ -309,7 +344,7 @@ async def _cross_check(
             reason="receipt_posting_not_stored",
             missing_stored_ids=missing,
         )
-    return checked
+    return _check_overfetch(checked, stored)
 
 
 async def load_margin_receipt_proof(
@@ -318,22 +353,23 @@ async def load_margin_receipt_proof(
     receipt: MarginLedgerPass,
     *,
     settle_margin_seconds: Decimal,
-    since: datetime | None = None,
+    **options: Unpack[_ProofOptions],
 ) -> NativeWindowProof:
     """Check a closing window or the consecutive windows covering a loan observation.
 
     A real terminal page with no entries can prove a quiet interval. Missing
     receipts, a stale cursor or an empty local result for a nonempty covered
-    interval cannot. The caller must fence any subsequent verdict write against
-    a concurrent advance of the cursor.
+    interval cannot. A publishing caller holding the wallet fences must request
+    the cursor pin in the same transaction that writes the verdict.
 
     Args:
         session: Open session for the caller's transaction.
         wallet_public_id: Expected wallet UUID.
         receipt: Exact reference returned by the observer.
         settle_margin_seconds: Required delay between the end and the first read.
-        since: Earlier verified witness time for a history of at most 24 hours.
-            Omit to inspect only the closing chain for the cash quiet band.
+        **options: Set since to the earlier verified witness time for a history
+            of at most 24 hours. Omit for a single quiet-band window. Set pin
+            to lock the exact PostgreSQL cursor through the caller's commit.
 
     Returns:
         The validated native proof or a refusal with a stable reason.
@@ -356,6 +392,7 @@ async def load_margin_receipt_proof(
         receipt.scope.credential_public_id,
         receipt.scope.credential_timestamp.isoformat(),
     )
+    since = options.get("since")
     try:
         chains = (
             (await _load_chain(session, wallet, receipt),)
@@ -376,7 +413,7 @@ async def load_margin_receipt_proof(
         ):
             raise _ReceiptError("witness_history_gap")
         checked = await _cross_check(session, chains, proof, settle_margin_seconds)
-        if not await _current(session, checked, receipt):
+        if not await _current(session, checked, receipt, pin=options.get("pin", False)):
             raise _ReceiptError("stale_ledger_receipt")
         return checked
     except _ReceiptError as exc:
