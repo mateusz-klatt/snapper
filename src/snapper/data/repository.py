@@ -396,6 +396,9 @@ from snapper.data.order_locks import begin_serialised
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_locks import lock_orders
 from snapper.data.order_locks import lock_wallet_fence
+from snapper.data.order_plan_resolution import resolve_plan_public_id_for_order_insert
+from snapper.data.order_plan_resolution import resolve_plan_public_ids_for_rows
+from snapper.data.order_plan_resolution import resolved_order_plan_public_id
 from snapper.data.order_resolution_admission import OrderResolutionRefusalError
 from snapper.data.order_resolution_admission import admit_live_create
 from snapper.data.order_resolution_admission import is_live_create
@@ -6944,9 +6947,10 @@ class Repository(ABC):
         the user. Only the creator sees a key: another reader of the same
         wallet gets nothing for that order.
 
-        The executor never stamps ``orders.plan_public_id``, so each order is
-        resolved to its plan through its ``create`` trade command, matched on
-        client order ID, wallet, mode and the instrument's exchange like
+        Historical rows and unlinked executor inserts can leave
+        ``orders.plan_public_id`` null, so each order is resolved to its plan
+        through its ``create`` trade command, matched on client order ID,
+        wallet, mode and the instrument's exchange like
         :meth:`get_order_by_command_public_id`.
 
         Args:
@@ -17456,6 +17460,14 @@ class SQLAlchemyRepository(Repository):
         reduce_only = order_row.get("reduce_only", False)
         plan_public_id = order_row.get("plan_public_id")
         async with self.session() as s:
+            if plan_public_id is None:
+                plan_public_id = await resolve_plan_public_id_for_order_insert(
+                    s,
+                    client_order_id=order_row["client_order_id"],
+                    wallet_public_id=order_row["wallet_public_id"],
+                    mode=mode,
+                    instrument_public_id=order_row["instrument_public_id"],
+                )
             order = Order(
                 instrument_public_id=order_row["instrument_public_id"],
                 mode=mode,
@@ -18985,6 +18997,12 @@ class SQLAlchemyRepository(Repository):
                 query = query.where(Order.status == status)
             query = query.order_by(desc(Order.created_at)).offset(offset).limit(limit)
             result = await s.execute(query)
+            rows = result.all()
+            resolved_plans = await resolve_plan_public_ids_for_rows(
+                s,
+                [(order, inst) for order, inst, _sym in rows],
+                as_of,
+            )
             return [
                 {
                     "public_id": order.public_id,
@@ -19012,9 +19030,9 @@ class SQLAlchemyRepository(Repository):
                     "post_only": order.post_only,
                     "wallet_public_id": order.wallet_public_id,
                     "operator_public_id": order.operator_public_id,
-                    "plan_public_id": order.plan_public_id,
+                    "plan_public_id": resolved_order_plan_public_id(order, inst, resolved_plans),
                 }
-                for order, inst, sym in result.all()
+                for order, inst, sym in rows
             ]
 
     async def get_owned_idempotency_keys(
@@ -19172,6 +19190,7 @@ class SQLAlchemyRepository(Repository):
             if row is None:
                 return None
             order, inst, sym = row
+            resolved_plans = await resolve_plan_public_ids_for_rows(s, [(order, inst)], as_of)
             return {
                 "public_id": order.public_id,
                 "timestamp": order.timestamp,
@@ -19198,7 +19217,7 @@ class SQLAlchemyRepository(Repository):
                 "post_only": order.post_only,
                 "wallet_public_id": order.wallet_public_id,
                 "operator_public_id": order.operator_public_id,
-                "plan_public_id": order.plan_public_id,
+                "plan_public_id": resolved_order_plan_public_id(order, inst, resolved_plans),
             }
 
     async def get_trade_command_by_public_id(
