@@ -1777,7 +1777,8 @@ revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
 Kraken Spot accounts using `margin_ledger_replay` can report a certified
-cash comparison for an unleveraged interval. The first accepted reading
+comparison of their balances. The interval can contain trades with leverage if
+one fill opened the position and one fill closed all of it. The first accepted reading
 establishes the opening and reports `incomplete` with
 `awaiting_closing_capture` until a later reading can be compared.
 The observer keeps an existing authoritative verdict during a skipped check.

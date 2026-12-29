@@ -1,6 +1,8 @@
 """Verify weak Kraken verdicts against real account snapshots and certified cash evidence."""
 
 import asyncio
+import inspect
+import re
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -14,6 +16,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio import margin_round_trips
 from snapper.application.portfolio.margin_cash_fallback import MarginCashFallback
 from snapper.application.portfolio.margin_cash_fallback import _incomplete
 from snapper.application.portfolio.margin_cash_fallback import _prior_verdict_is_current
@@ -74,6 +77,25 @@ def test_fallback_only_declassifies_known_reason_codes() -> None:
         assert _incomplete(replace(request, reason=reason), now)["error"] == reason
     unsafe = replace(request, reason="ledger_cursor_gap: private upstream payload")
     assert _incomplete(unsafe, now)["error"] == "observation_failed"
+
+
+def test_every_refusal_of_a_trade_with_leverage_reaches_the_page() -> None:
+    """A new refusal must not end as a failed observation because its name is unknown.
+
+    Given: All names with which the comparison of trades with leverage can refuse.
+    When: Each is projected into a weak evaluation.
+    Then: The page gets the exact name.
+    """
+    request = MarginCashFallback(str(uuid7()), 1, str(uuid7()), 3, str(uuid7()), 5, "invalid")
+    names = set(re.findall(r'"(margin_[a-z_]+)"', inspect.getsource(margin_round_trips)))
+    assert "margin_rollover_unproven" in names
+    for reason in names | {
+        "ambiguous_trade_legs",
+        "rounding_unproven",
+        "unattributed_trade_legs",
+        "unsupported_result_asset",
+    }:
+        assert _incomplete(replace(request, reason=reason), datetime.now(UTC))["error"] == reason
 
 
 async def test_invalid_fallback_keys_never_acquire_wallet_locks() -> None:
@@ -295,6 +317,27 @@ async def test_fallback_rechecks_the_current_certificate_source(
     view = build_portfolio_reconciliation_view(context, now)
     assert view.effective_status == "incomplete" and view.error == "margin_execution"
     assert not view.is_authoritative and view.difference is None
+
+
+@pytest.mark.parametrize("reason", ["unattributed_trade_legs", "margin_rollover_unproven"])
+async def test_an_unknown_trade_with_leverage_ends_a_verdict_that_is_still_valid(
+    cash_verdict: fixtures._PreparedVerdict, reason: str
+) -> None:
+    """A row without its fill contradicts the verdict, although no local source has moved.
+
+    Given: A full verdict before its deadline.
+    When: Kraken's ledger shows a trade or a charge that Snapper has no fill for.
+    Then: The page shows this reason at once and no longer the old verdict.
+    """
+    repo = cash_verdict.repository
+    request = replace(await _request(cash_verdict), reason=reason)
+    now = cash_verdict.evaluation["bus_time"]
+    await repo.record_certified_margin_cash_verdict(cash_verdict.evaluation, cash_verdict.evidence)
+    assert await record_margin_cash_fallback(repo, request, now) == _incomplete(request, now)
+    (context,) = await repo.get_portfolio_reconciliation_read_contexts([request.wallet_public_id])
+    view = build_portfolio_reconciliation_view(context, now)
+    assert (view.effective_status, view.error) == ("incomplete", reason)
+    assert not view.is_authoritative
 
 
 async def test_missing_certificate_predecessor_cannot_be_overwritten(

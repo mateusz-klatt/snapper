@@ -242,8 +242,29 @@ def test_unchanged_execution_prefix_matches_with_no_movements() -> None:
             "invalid_decimal",
         ),
         (
-            replace(_NATIVE, postings=(replace(_EUR, ledger_type="margin"), _XRP)),
+            replace(_NATIVE, postings=(replace(_EUR, ledger_type="deposit"), _XRP)),
             "unsupported_posting",
+        ),
+        (
+            replace(_NATIVE, postings=(replace(_EUR, subtype="spotfromfutures"), _XRP)),
+            "unsupported_posting",
+        ),
+        (
+            replace(_NATIVE, postings=(replace(_EUR, ledger_type="margin"), _XRP)),
+            "unattributed_trade_legs",
+        ),
+        (
+            replace(
+                _NATIVE,
+                postings=(
+                    _EUR,
+                    _XRP,
+                    replace(
+                        _XRP, venue_ledger_id="new", refid="unknown", balance_text="10.00000000"
+                    ),
+                ),
+            ),
+            "unattributed_trade_legs",
         ),
     ],
 )
@@ -329,7 +350,7 @@ def test_closing_cut_requires_local_spot_evidence(
         ((), "missing_executions"),
         ((replace(_EXECUTION, mode="paper"),), "foreign_fill"),
         ((replace(_EXECUTION, scope_sequence=6),), "execution_gap"),
-        ((replace(_EXECUTION, leverage=2),), "margin_execution"),
+        ((replace(_EXECUTION, leverage=2),), "unattributed_trade_legs"),
         ((replace(_EXECUTION, numeric_provenance=None),), "unproven_numeric_source"),
         ((replace(_EXECUTION, refid=None),), "missing_trade_refid"),
         ((replace(_EXECUTION, size_decimal=None),), "missing_execution_text"),
@@ -338,13 +359,116 @@ def test_closing_cut_requires_local_spot_evidence(
 def test_execution_prefix_and_decimal_evidence_are_required(
     executions: tuple[LocalCashExecutionRow, ...], reason: str
 ) -> None:
-    """Keep incomplete or margined local executions from certifying cash.
+    """Keep incomplete local executions from certifying cash.
 
-    Given: Local execution evidence with a gap, unsupported leverage, or missing raw data.
+    Given: Local execution evidence with a gap, a wrong leverage, or missing raw data.
     When: The execution prefix is compared with the trusted ledger interval.
     Then: The result names the unsupported execution evidence and carries no comparisons.
     """
     _assert_incomplete(replace(_REQUEST, executions=executions), reason)
+
+
+def _levered(closing: str = "95.5000") -> MarginCashComparisonRequest:
+    """Provide a purchase and a sale with leverage that cost 4.5000 euros together."""
+    entry = replace(_EXECUTION, leverage=2, counter_amount_decimal="100", fee_decimal="1")
+    leave = replace(
+        entry, scope_sequence=6, refid="close", side="sell", counter_amount_decimal="97.5"
+    )
+    margin = replace(_EUR, ledger_type="margin", subtype="")
+    rows = (
+        replace(margin, amount_text="0.0000", fee_text="1.0000", balance_text="99.0000"),
+        replace(
+            margin,
+            venue_ledger_id="closing",
+            refid="close",
+            ledger_time_text="115.5",
+            amount_text="-2.5000",
+            fee_text="1.0000",
+            balance_text="95.5000",
+        ),
+    )
+    return replace(
+        _REQUEST,
+        closing=_cut(120, 6, _CLOSING_RECEIPT, _balances(closing, "0.00000000")),
+        executions=(entry, leave),
+        native_window=replace(_NATIVE, postings=rows),
+    )
+
+
+@pytest.mark.parametrize(
+    ("closing", "verdict"),
+    [
+        ("95.5000", ("matched", None)),
+        ("95.5001", ("mismatched", "closing_balance_mismatch")),
+    ],
+)
+def test_a_closed_trade_with_leverage_is_compared(
+    closing: str, verdict: tuple[str, str | None]
+) -> None:
+    """The fees and the result of the trade explain the change of the balance.
+
+    Given: A purchase and a sale of the same size with leverage, both between the cuts.
+    When: The interval is compared with the closing account total.
+    Then: It matches exactly, and any other total is a mismatch.
+    """
+    certificate = compare_margin_cash(_levered(closing))
+    assert (certificate.status, certificate.reason) == verdict
+    assert certificate.venue_ledger_ids == (_EUR.venue_ledger_id, "closing")
+
+
+def test_several_trades_match_in_every_order_of_the_rows() -> None:
+    """Kraken sends the newest row first, and rows of one time in no certain order.
+
+    Given: Two equal purchases and the opening of a 2x trade, all at one time, and its
+        closing a few seconds later.
+    When: The rows arrive newest first, oldest first or mixed.
+    Then: The interval matches each time, although nobody can tell the purchases apart.
+    """
+    levered = _levered("85.6980")
+    entry, leave = levered.native_window.postings
+    rows = (
+        replace(leave, balance_text="85.6980"),
+        replace(entry, venue_ledger_id="opening", refid="open", balance_text="89.1980"),
+        replace(_XRP, venue_ledger_id="second coin", refid="second", balance_text="10.00000000"),
+        replace(_EUR, venue_ledger_id="second euro", refid="second", balance_text="90.1980"),
+        _XRP,
+        _EUR,
+    )
+    opened, closed = levered.executions
+    request = replace(
+        levered,
+        closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("85.6980", "10.00000000")),
+        executions=(
+            _EXECUTION,
+            replace(_EXECUTION, scope_sequence=6, refid="second"),
+            replace(opened, scope_sequence=7, refid="open"),
+            replace(closed, scope_sequence=8),
+        ),
+    )
+    for order in (rows, rows[::-1], rows[::2] + rows[1::2]):
+        window = replace(request.native_window, postings=order)
+        certificate = compare_margin_cash(replace(request, native_window=window))
+        assert certificate.status == "matched", certificate.reason
+
+
+def test_a_refused_trade_with_leverage_keeps_its_reason() -> None:
+    """The page can only say what is missing if the exact name arrives.
+
+    Given: A correct trade with leverage beside a deposit, a charge for holding the position,
+        or orders that were stored without leverage.
+    When: The interval is compared.
+    Then: Each refusal has its own name, although the trade itself is fine.
+    """
+    request = _levered()
+    entry, leave = request.native_window.postings
+    deposit = replace(entry, venue_ledger_id="deposit", ledger_type="deposit", fee_text="0.0000")
+    paid = replace(request.native_window, postings=(entry, deposit, leave))
+    _assert_incomplete(replace(request, native_window=paid), "unsupported_posting")
+    charge = replace(entry, venue_ledger_id="charge", ledger_type="rollover", fee_text="0.0000")
+    held = replace(request.native_window, postings=(entry, charge, leave))
+    _assert_incomplete(replace(request, native_window=held), "margin_rollover_unproven")
+    plain = tuple(replace(row, leverage=None) for row in request.executions)
+    _assert_incomplete(replace(request, executions=plain), "unattributed_trade_legs")
 
 
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:

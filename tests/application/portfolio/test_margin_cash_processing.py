@@ -272,14 +272,14 @@ async def test_order_interruption_aborts_before_or_inside_the_writer(
 
 @pytest.mark.parametrize(
     ("defect", "reason"),
-    [("leading_gap", "window_chain_gap"), ("margin_posting", "unsupported_posting")],
+    [("leading_gap", "window_chain_gap"), ("margin_posting", "unattributed_trade_legs")],
 )
 async def test_valid_cut_cannot_publish_without_complete_comparison(
     run: _Run, first: _RecordedCycle, defect: str, reason: str
 ) -> None:
-    """Require continuous cash history and plain Spot postings even with a valid cut.
+    """Require continuous history and a fill for every posting even with a valid cut.
 
-    Given: A current closing cut with a cash history gap or a margin posting.
+    Given: A current closing cut with a history gap or a margin posting without its fill.
     When: The processor compares it against its historical opening.
     Then: The closing remains unconsumed and the comparison refusal is returned.
     """
@@ -291,7 +291,7 @@ async def test_valid_cut_cannot_publish_without_complete_comparison(
             await _baseline(session, run.scope, run.origin + timedelta(seconds=110))
         cycle = _Cycle(2, 180, 110, 195)
     else:
-        cycle = _Cycle(2, 180, 105, 195, posting=_Posting(110, "10.0000", "margin", ""))
+        cycle = _Cycle(2, 180, 105, 195, posting=_Posting(110, "10.9900", "margin", ""))
     last = await _record_cycle(run, cycle, first)
     result = await _process(run, last.receipt, last.pending.public_id, 2)
     assert result == MarginCashProcessingResult("incomplete", reason)

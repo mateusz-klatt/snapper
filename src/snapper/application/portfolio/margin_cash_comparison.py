@@ -1,4 +1,9 @@
-"""Compare cash between two independently verified Kraken Spot cuts."""
+"""Compare the balances of two independently verified Kraken Spot cuts.
+
+Trades with leverage can be part of the interval. ``margin_round_trips`` says which of them
+can be compared. The leverage of a fill comes from its stored order. If it is wrong there, the
+rows of the ledger don't fit to the fill, and the comparison refuses the interval.
+"""
 
 import re
 from collections.abc import Mapping
@@ -17,6 +22,7 @@ from snapper.application.portfolio.margin_cash_certificate import certify_cash_c
 from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.application.portfolio.margin_round_trips import LEVERAGE_TYPES
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
@@ -40,10 +46,11 @@ class MarginCashComparisonCut:
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class MarginCashComparisonRequest:
-    """Supply trusted evidence for an exact live Spot cash-only comparison.
+    """Supply trusted evidence for an exact live Spot comparison.
 
     Native postings arrive deduplicated and in the order that was proven.
-    Executions cover the consecutive prefix between the two watermarks.
+    Executions cover the consecutive prefix between the two watermarks and
+    carry the leverage of their stored orders.
     The assets and pair maps must come from the trusted native Kraken catalog.
     """
 
@@ -138,7 +145,7 @@ def _require_window(request: MarginCashComparisonRequest, start: Decimal, end: D
 def _interval_postings(
     request: MarginCashComparisonRequest, leading: int, start: Decimal, end: Decimal
 ) -> tuple[VenueLedgerEntryRecord, ...]:
-    """Retain the proven input order and reject anything except plain Spot trade movements."""
+    """Retain the proven input order and reject anything except movements of Spot trades."""
     postings: list[VenueLedgerEntryRecord] = []
     seen: set[str] = set()
     wallet = request.opening.capture.wallet_public_id
@@ -153,14 +160,16 @@ def _interval_postings(
         _require(leading <= stamp <= end, "posting_outside_native_coverage")
         if stamp > start:
             _require(
-                (row.ledger_type, row.subtype) == ("trade", "tradespot"), "unsupported_posting"
+                (row.ledger_type, row.subtype) == ("trade", "tradespot")
+                or row.ledger_type in LEVERAGE_TYPES,
+                "unsupported_posting",
             )
             postings.append(row)
     return tuple(postings)
 
 
 def _require_execution_prefix(request: MarginCashComparisonRequest) -> None:
-    """Check that the entire selected execution prefix is contiguous, scoped and unlevered."""
+    """Check that the entire selected execution prefix is contiguous, scoped and exact."""
     start = request.opening.settled.source_watermark
     end = request.closing.settled.source_watermark
     _require(end - start == len(request.executions), "missing_executions")
@@ -172,7 +181,6 @@ def _require_execution_prefix(request: MarginCashComparisonRequest) -> None:
         _require(
             type(row.scope_sequence) is int and row.scope_sequence == sequence, "execution_gap"
         )
-        _require(row.leverage is None, "margin_execution")
         _require(row.numeric_provenance == "venue_raw", "unproven_numeric_source")
 
 
@@ -237,16 +245,17 @@ def _certificate_request(request: MarginCashComparisonRequest) -> CashCertificat
         anchor_bucket_complete=True,
         anchor_flat_proven=True,
         current_flat_proven=True,
-        interval_margin_free_proven=True,
+        interval_margin_free_proven=False,
         open_orders_absent=True,
         liabilities_absent=True,
         account_scope_proven=True,
         posting_rules=evidence.posting_rules,
+        execution_leverage_proven=True,
     )
 
 
 def compare_margin_cash(request: MarginCashComparisonRequest) -> CashCutCertificate:
-    """Compare local Spot cash on exact, fully covered boundaries without I/O.
+    """Compare local Spot balances on exact, fully covered boundaries without I/O.
 
     Args:
         request: Verified cash cuts, covered native postings and local execution prefix.

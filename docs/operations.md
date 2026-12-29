@@ -686,6 +686,17 @@ an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
 
+A trade with leverage is part of the comparison if one fill opened the position
+and one fill closed all of it between the two readings. Everything else about
+leverage gives `incomplete` and needs a new opening:
+
+- `margin_split_opening_unproven`: several fills opened one position.
+- `margin_partial_close_unproven`: a fill closed only a part of it, or more.
+- `margin_rollover_unproven`: Kraken charged for a position that was open for
+    hours.
+- `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
+    the pair to pay for the fee or a loss.
+
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
 | Level | Maximum | Points lost per second | Account history |
