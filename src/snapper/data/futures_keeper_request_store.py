@@ -950,13 +950,14 @@ async def settle_sent_request_no_execution(
             REQUEST_INVALID_STATE_TRANSITION,
             "conclusive no-execution evidence must match the request's bound SENT client order ID",
         )
+    current = await _clock(session, now)
     claimed_floor = (row.claimed_at or row.created_at).astimezone(UTC)
-    if evidence.observed_at.astimezone(UTC) < claimed_floor:
+    observed = evidence.observed_at.astimezone(UTC)
+    if observed < claimed_floor or observed > current:
         raise KeeperRequestConflictError(
             REQUEST_INVALID_STATE_TRANSITION,
-            "conclusive no-execution evidence predates the claimed request",
+            "conclusive no-execution evidence must lie within [claimed_at, now]",
         )
-    current = await _clock(session, now)
     if evidence.kind == "venue_expired":
         row.status = "expired"
         row.refusal_code = None

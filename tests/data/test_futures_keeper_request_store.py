@@ -443,6 +443,20 @@ async def test_bound_sent_uncertainty_retains_slot_and_requires_conclusive_settl
                 ConclusiveNoExecutionEvidence("venue_expired", sent_cid, "stale", _NOW),
                 now=_NOW + timedelta(hours=2),
             )
+        with pytest.raises(KeeperRequestConflictError):
+            await settle_sent_request_no_execution(
+                session,
+                bound.public_id,
+                ConclusiveNoExecutionEvidence(
+                    "venue_expired", sent_cid, "future", _NOW + timedelta(hours=3)
+                ),
+                now=_NOW + timedelta(hours=2),
+            )
+        with pytest.raises(KeeperRequestConflictError) as still_held:
+            await enqueue_open_request(
+                session, _open_req(binding, actor, "k-still-held"), now=_NOW + timedelta(hours=2)
+            )
+        assert still_held.value.code == REQUEST_ACCOUNT_ACTIVE
         settled = await settle_sent_request_no_execution(
             session,
             bound.public_id,
