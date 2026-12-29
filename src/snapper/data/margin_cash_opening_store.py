@@ -67,25 +67,21 @@ _VERIFIED_CHECKPOINT_SOURCES_KEY: Final[str] = "margin_cash_verified_checkpoint_
 
 
 @contextmanager
-def verified_margin_cash_checkpoint_sources(
-    session: AsyncSession, opening_cut_public_id: str | None
-) -> Iterator[None]:
-    """Scope an already-fenced checkpoint source verification within one verdict transaction.
+def verified_margin_cash_checkpoint_sources(session: AsyncSession) -> Iterator[None]:
+    """Deduplicate repeated ancestry source checks inside one fenced verdict transaction.
 
-    The caller must already hold the wallet, execution-annulment and ledger-cursor
-    fences and have verified ``opening_cut_public_id`` in this exact transaction
-    with no intervening mutations to ledger, annulment, cut or transition tables.
+    The caller must already hold the wallet and execution-annulment fences, acquire
+    the ledger-cursor pin before any ancestry check runs, and refrain from mutating
+    ledger, annulment, opening-transition or ancestor-cut tables while active.
 
     Args:
         session: Caller-owned fenced write transaction.
-        opening_cut_public_id: Opening cut just proven current under all source fences.
 
     Yields:
-        None while the verified opening token is active in ``session.info``.
+        None while the transaction-local verified opening set is active in ``session.info``.
     """
     previous = session.info.get(_VERIFIED_CHECKPOINT_SOURCES_KEY)
-    if opening_cut_public_id is not None:
-        session.info[_VERIFIED_CHECKPOINT_SOURCES_KEY] = opening_cut_public_id
+    session.info[_VERIFIED_CHECKPOINT_SOURCES_KEY] = set[str]()
     try:
         yield
     finally:
@@ -463,59 +459,55 @@ class _AncestryBatch:
     receipts: dict[str, VenueLedgerWindowObservation]
 
 
+async def _walk_wallet_transitions(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> tuple[dict[str, PortfolioMarginCashOpeningTransition], set[str], set[str]]:
+    """Load the wallet's transitions in one scan and walk the active promoted chain."""
+    transition = PortfolioMarginCashOpeningTransition
+    cut_model = PortfolioMarginCashCut
+    rows = (
+        await session.execute(
+            select(transition, cut_model.is_opening)
+            .join(cut_model, cut_model.public_id == transition.opening_cut_public_id)
+            .where(
+                transition.wallet_public_id == opening.wallet_public_id,
+                transition.exchange == opening.exchange,
+                transition.mode == opening.mode,
+            )
+        )
+    ).all()
+    by_cut = {row[0].opening_cut_public_id: (row[0], bool(row[1])) for row in rows}
+    transitions: dict[str, PortfolioMarginCashOpeningTransition] = {}
+    closing_ids: set[str] = set()
+    cut_ids: set[str] = {opening.public_id}
+    current_id = opening.public_id
+    while current_id not in transitions:
+        found = by_cut.get(current_id)
+        if found is None:
+            fallback = await session.get(transition, current_id)
+            if fallback is None:
+                break
+            fallback_cut = await session.get(cut_model, current_id)
+            found = (fallback, bool(fallback_cut is not None and fallback_cut.is_opening))
+        row, is_opening = found
+        transitions[current_id] = row
+        cut_ids.add(current_id)
+        if is_opening or row.previous_opening_cut_public_id is None:
+            break
+        closing_ids.add(current_id)
+        cut_ids.add(row.previous_opening_cut_public_id)
+        current_id = row.previous_opening_cut_public_id
+    return transitions, closing_ids, cut_ids
+
+
 async def _load_ancestry_batch(
     session: AsyncSession, opening: PortfolioMarginCashCut
 ) -> _AncestryBatch | None:
     """Batch-load transitions, cuts, certificates and receipts for a promoted chain."""
-    transition = PortfolioMarginCashOpeningTransition
-    cut_model = PortfolioMarginCashCut
-    base = (
-        select(
-            transition.opening_cut_public_id.label("cut_id"),
-            transition.previous_opening_cut_public_id.label("prev_id"),
-            cut_model.is_opening.label("is_opening"),
-        )
-        .join(cut_model, cut_model.public_id == transition.opening_cut_public_id)
-        .where(transition.opening_cut_public_id == opening.public_id)
-        .cte(name="margin_cash_opening_ancestry", recursive=True)
-    )
-    step = (
-        select(
-            transition.opening_cut_public_id,
-            transition.previous_opening_cut_public_id,
-            cut_model.is_opening,
-        )
-        .join(cut_model, cut_model.public_id == transition.opening_cut_public_id)
-        .join(base, transition.opening_cut_public_id == base.c.prev_id)
-        .where(base.c.is_opening.is_(False), base.c.prev_id.is_not(None))
-    )
-    ancestry = base.union_all(step)
-    rows = (
-        await session.execute(
-            select(transition, ancestry.c.is_opening).join(
-                ancestry, transition.opening_cut_public_id == ancestry.c.cut_id
-            )
-        )
-    ).all()
-    if not rows:
-        return None
-    transitions = {row[0].opening_cut_public_id: row[0] for row in rows}
-    closing_ids = {
-        row[0].opening_cut_public_id
-        for row in rows
-        if row[1] is False and row[0].previous_opening_cut_public_id is not None
-    }
+    transitions, closing_ids, cut_ids = await _walk_wallet_transitions(session, opening)
     if not closing_ids:
         return None
-    cut_ids = (
-        {opening.public_id}
-        | set(transitions)
-        | {
-            row[0].previous_opening_cut_public_id
-            for row in rows
-            if row[1] is False and row[0].previous_opening_cut_public_id is not None
-        }
-    )
+    cut_model = PortfolioMarginCashCut
     cut_rows = (
         await session.scalars(select(cut_model).where(cut_model.public_id.in_(cut_ids)))
     ).all()
@@ -694,22 +686,8 @@ async def _any_late_gap(
     )
 
 
-async def margin_cash_checkpoint_sources_are_current(
-    session: AsyncSession, opening: PortfolioMarginCashCut
-) -> bool:
-    """Verify every inherited interval back to an independently captured opening.
-
-    The predecessor chain strictly decreases in cutoff and account observation ID.
-    Later balances or executions outside those certified intervals do not erase history.
-
-    Args:
-        session: Caller-owned read, or write transaction with the same source fences.
-        opening: Exact opening cut that would serve as a basis for a further comparison.
-
-    Returns:
-        True when all inherited source intervals remain intact.
-    """
-    _require_transaction(session)
+async def _check_checkpoint_sources(session: AsyncSession, opening: PortfolioMarginCashCut) -> bool:
+    """Run the full batched ancestry, annulment, late-gap and late-posting checks."""
     scope = CertifiedNativeScope(opening.wallet_public_id, opening.exchange, opening.mode)
     if opening.is_opening is True:
         terminal = await session.get(VenueLedgerWindowObservation, opening.terminal_receipt_id)
@@ -743,6 +721,31 @@ async def margin_cash_checkpoint_sources_are_current(
             session, scope, tuple(item.native for item in intervals)
         )
     )
+
+
+async def margin_cash_checkpoint_sources_are_current(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> bool:
+    """Verify every inherited interval back to an independently captured opening.
+
+    The predecessor chain strictly decreases in cutoff and account observation ID.
+    Later balances or executions outside those certified intervals do not erase history.
+
+    Args:
+        session: Caller-owned read, or write transaction with the same source fences.
+        opening: Exact opening cut that would serve as a basis for a further comparison.
+
+    Returns:
+        True when all inherited source intervals remain intact.
+    """
+    _require_transaction(session)
+    verified = session.info.get(_VERIFIED_CHECKPOINT_SOURCES_KEY)
+    if isinstance(verified, set) and opening.public_id in verified:
+        return True
+    is_current = await _check_checkpoint_sources(session, opening)
+    if is_current and isinstance(verified, set):
+        verified.add(opening.public_id)
+    return is_current
 
 
 def margin_cash_read_retains_opening(
@@ -855,10 +858,7 @@ async def advance_margin_cash_matched_checkpoint(
     if head is None or head.opening_cut_public_id != opening.public_id or head.scope != scope:
         raise MarginCashOpeningConflictError("The current margin cash opening changed")
     await _require_active_checkpoint_verdict(session, certificate, closing, now)
-    already_verified = session.info.get(_VERIFIED_CHECKPOINT_SOURCES_KEY) == opening.public_id
-    if not already_verified and not await margin_cash_checkpoint_sources_are_current(
-        session, opening
-    ):
+    if not await margin_cash_checkpoint_sources_are_current(session, opening):
         raise MarginCashOpeningConflictError("The source margin cash checkpoint was revoked")
     return await _append_opening_transition(session, scope, closing.public_id, opening.public_id)
 

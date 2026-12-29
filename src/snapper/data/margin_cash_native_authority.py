@@ -12,9 +12,11 @@ from sqlalchemy import Select
 from sqlalchemy import and_
 from sqlalchemy import cast
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy import type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
 from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
 from snapper.data.models import VenueLedgerEntry
@@ -22,6 +24,88 @@ from snapper.data.models import VenueLedgerWindowObservation
 
 _NATIVE_FORMAT = "kraken_native_cursor_v1"
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_POSTGRESQL_LATE_POSTING_SQL = text(r"""
+    WITH certified(terminal_started_at, iv_start, iv_end, include_start) AS (
+        SELECT * FROM unnest(
+            CAST(:term_starts AS timestamptz[]),
+            CAST(:starts AS numeric[]),
+            CAST(:ends AS numeric[]),
+            CAST(:inc_starts AS boolean[])
+        )
+    ),
+    events AS (
+        SELECT terminal_started_at AS ts, 1 AS prio, iv_end AS mark_end,
+               NULL::numeric AS stamp, FALSE AS bad, NULL::uuid AS obs_id
+        FROM certified
+        UNION ALL
+        SELECT r.started_at AS ts, 0 AS prio, NULL::numeric AS mark_end,
+               CASE
+                   WHEN length(e.ledger_time_text) > 64
+                        OR e.ledger_time_text !~ '^-?[0-9]+(\.[0-9]+)?$'
+                   THEN NULL
+                   ELSE CAST(e.ledger_time_text AS numeric)
+               END AS stamp,
+               (
+                   length(e.ledger_time_text) > 64
+                   OR e.ledger_time_text !~ '^-?[0-9]+(\.[0-9]+)?$'
+               ) AS bad,
+               r.observation_id AS obs_id
+        FROM venue_ledger_entries AS e
+        JOIN venue_ledger_window_observations AS r
+          ON r.observation_id = e.observation_id
+         AND r.wallet_public_id = e.wallet_public_id
+         AND r.exchange = e.exchange
+         AND r.mode = e.mode
+        WHERE e.wallet_public_id = CAST(:wallet AS uuid)
+          AND e.exchange = :exchange
+          AND e.mode = :mode
+          AND r.started_at > :min_started
+          AND (
+              length(e.ledger_time_text) > 64
+              OR e.ledger_time_text !~ '^-?[0-9]+(\.[0-9]+)?$'
+              OR NOT (
+                  e.ledger_type = ANY(CAST(:deriv AS text[]))
+                  AND e.subtype = ''
+                  AND e.aclass = 'currency'
+              )
+          )
+    ),
+    swept AS (
+        SELECT ts, prio, stamp, bad, obs_id,
+               MAX(mark_end) OVER (
+                   ORDER BY ts ASC, prio ASC
+                   ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+               ) AS max_prev_end
+        FROM events
+    ),
+    suspects AS MATERIALIZED (
+        SELECT ts, stamp, bad, obs_id
+        FROM swept
+        WHERE prio = 0
+          AND (bad OR (max_prev_end IS NOT NULL AND stamp <= max_prev_end))
+    )
+    SELECT 1
+    FROM suspects AS s
+    JOIN venue_ledger_window_observations AS r
+      ON r.observation_id = s.obs_id
+     AND r.wallet_public_id = CAST(:wallet AS uuid)
+     AND r.exchange = :exchange
+     AND r.mode = :mode
+    WHERE (CAST(r.pages_json AS json) ->> 'format') = :native_format
+      AND (
+          s.bad
+          OR EXISTS (
+              SELECT 1 FROM certified AS c
+              WHERE s.ts > c.terminal_started_at
+                AND s.stamp <= c.iv_end
+                AND (
+                    s.stamp > c.iv_start
+                    OR (c.include_start AND s.stamp = c.iv_start)
+                )
+          )
+      )
+    LIMIT 1
+    """)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,16 +128,11 @@ class CertifiedNativeInterval:
 
 
 def _later_postings_since(
-    scope: CertifiedNativeScope, started_after: datetime, dialect: str
-) -> Select[str, str, str, str, datetime]:
-    """Select first observations from later native passes after ``started_after``."""
+    scope: CertifiedNativeScope, started_after: datetime
+) -> Select[str, str, str, str, datetime, str]:
+    """Select first observations from later passes after ``started_after``."""
     entry = VenueLedgerEntry
     receipt = VenueLedgerWindowObservation
-    document = (
-        cast(receipt.pages_json, JSON)
-        if dialect == "postgresql"
-        else type_coerce(receipt.pages_json, JSON)
-    )
     return (
         select(
             entry.ledger_time_text,
@@ -61,6 +140,7 @@ def _later_postings_since(
             entry.subtype,
             entry.aclass,
             receipt.started_at,
+            receipt.observation_id,
         )
         .join(
             receipt,
@@ -76,17 +156,49 @@ def _later_postings_since(
             entry.exchange == scope.exchange,
             entry.mode == scope.mode,
             receipt.started_at > started_after,
-            document["format"].as_string() == _NATIVE_FORMAT,
         )
     )
 
 
-def _later_postings(
-    terminal: VenueLedgerWindowObservation, dialect: str
-) -> Select[str, str, str, str, datetime]:
-    """Select only first observations from later native passes of the same ledger."""
-    scope = CertifiedNativeScope(terminal.wallet_public_id, terminal.exchange, terminal.mode)
-    return _later_postings_since(scope, terminal.started_at, dialect)
+async def _any_native_cursor_receipt(
+    session: AsyncSession, scope: CertifiedNativeScope, observation_ids: set[str], dialect: str
+) -> bool:
+    """Confirm whether any suspect observation came from a native cursor receipt."""
+    receipt = VenueLedgerWindowObservation
+    document = (
+        cast(receipt.pages_json, JSON)
+        if dialect == "postgresql"
+        else type_coerce(receipt.pages_json, JSON)
+    )
+    statement = select(receipt.observation_id).where(
+        receipt.observation_id.in_(observation_ids),
+        receipt.wallet_public_id == scope.wallet_public_id,
+        receipt.exchange == scope.exchange,
+        receipt.mode == scope.mode,
+        document["format"].as_string() == _NATIVE_FORMAT,
+    )
+    return await session.scalar(statement.limit(1)) is not None
+
+
+async def _postgresql_intervals_have_late_postings(
+    session: AsyncSession,
+    scope: CertifiedNativeScope,
+    ordered: Sequence[CertifiedNativeInterval],
+) -> bool:
+    """Execute the single-pass exact decimal sweep directly in PostgreSQL."""
+    params = {
+        "term_starts": [item.terminal_started_at for item in ordered],
+        "starts": [item.start for item in ordered],
+        "ends": [item.end for item in ordered],
+        "inc_starts": [item.include_start for item in ordered],
+        "wallet": scope.wallet_public_id,
+        "exchange": scope.exchange,
+        "mode": scope.mode,
+        "min_started": ordered[0].terminal_started_at,
+        "deriv": list(DERIVATIVES_LEDGER_RESULT_TYPES),
+        "native_format": _NATIVE_FORMAT,
+    }
+    return await session.scalar(_POSTGRESQL_LATE_POSTING_SQL, params) is not None
 
 
 def _posting_hits_any_interval(
@@ -131,27 +243,30 @@ async def margin_cash_intervals_have_late_postings(
     if not intervals:
         return False
     ordered = sorted(intervals, key=lambda item: item.terminal_started_at)
+    dialect = session.get_bind().dialect.name
+    if dialect == "postgresql":
+        return await _postgresql_intervals_have_late_postings(session, scope, ordered)
     started_times = [item.terminal_started_at for item in ordered]
     prefix_max_end: list[Decimal] = []
     running_max = ordered[0].end
     for item in ordered:
         running_max = max(running_max, item.end)
         prefix_max_end.append(running_max)
-    statement = _later_postings_since(scope, started_times[0], session.get_bind().dialect.name)
-    rows = await session.stream(statement.execution_options(yield_per=256))
-    try:
-        async for text, ledger_type, subtype, aclass, started_at in rows:
-            if len(text) > 64 or _TIME_LEXEME.fullmatch(text) is None:
-                return True
-            if is_derivatives_ledger_result(ledger_type, subtype, aclass):
-                continue
-            if _posting_hits_any_interval(
-                ordered, started_times, prefix_max_end, started_at, Decimal(text)
-            ):
-                return True
+    rows = (await session.execute(_later_postings_since(scope, started_times[0]))).all()
+    suspect_observations: set[str] = set()
+    for ledger_time, ledger_type, subtype, aclass, started_at, observation_id in rows:
+        if len(ledger_time) > 64 or _TIME_LEXEME.fullmatch(ledger_time) is None:
+            suspect_observations.add(observation_id)
+            continue
+        if is_derivatives_ledger_result(ledger_type, subtype, aclass):
+            continue
+        if _posting_hits_any_interval(
+            ordered, started_times, prefix_max_end, started_at, Decimal(ledger_time)
+        ):
+            suspect_observations.add(observation_id)
+    if not suspect_observations:
         return False
-    finally:
-        await rows.close()
+    return await _any_native_cursor_receipt(session, scope, suspect_observations, dialect)
 
 
 async def margin_cash_has_late_postings(

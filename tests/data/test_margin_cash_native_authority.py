@@ -7,6 +7,8 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid7
 
 import pytest
@@ -18,9 +20,10 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from snapper.data.margin_cash_lineage_types import MarginCashCredentialRevision
 from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
 from snapper.data.margin_cash_lineage_types import MarginCashTerminalReceipt
+from snapper.data.margin_cash_native_authority import _POSTGRESQL_LATE_POSTING_SQL
 from snapper.data.margin_cash_native_authority import CertifiedNativeInterval
 from snapper.data.margin_cash_native_authority import CertifiedNativeScope
-from snapper.data.margin_cash_native_authority import _later_postings
+from snapper.data.margin_cash_native_authority import _any_native_cursor_receipt
 from snapper.data.margin_cash_native_authority import margin_cash_has_late_postings
 from snapper.data.margin_cash_native_authority import margin_cash_interval_has_late_postings
 from snapper.data.margin_cash_native_authority import margin_cash_intervals_have_late_postings
@@ -270,22 +273,36 @@ async def test_late_futures_results_do_not_invalidate_spot_interval(
     )
 
 
-def test_postgres_query_extracts_native_format_from_json_text() -> None:
-    """Compile PostgreSQL native-format matching without converting ledger times.
+@pytest.mark.asyncio
+async def test_postgres_query_extracts_native_format_from_json_text() -> None:
+    """Exercise PostgreSQL native-format JSON cast and single-pass SQL sweep dispatch.
 
-    Given: A PostgreSQL database storing receipt payloads as text.
-    When: The read query is compiled for the PostgreSQL dialect.
-    Then: Only the receipt payload is cast for JSON extraction.
+    Given:
+        A mocked PostgreSQL async session and certified native intervals.
+    When:
+        ``margin_cash_intervals_have_late_postings`` and ``_any_native_cursor_receipt`` run
+        under the PostgreSQL dialect.
+    Then:
+        The SQL sweep uses exact numeric casting guarded by malformed-text checks, defers
+        ``pages_json`` JSON casting to suspect receipts, and maps scalar results to booleans.
     """
-    terminal = _receipt(later=False)
-    statement = _later_postings(terminal, "postgresql")
-    sql = str(statement.compile(dialect=postgresql.dialect()))
-    assert "CAST(venue_ledger_window_observations.pages_json AS JSON) ->>" in sql
-    assert (
-        "SELECT venue_ledger_entries.ledger_time_text, venue_ledger_entries.ledger_type, "
-        "venue_ledger_entries.subtype, venue_ledger_entries.aclass" in sql
-    )
-    assert "CAST(venue_ledger_entries.ledger_time_text" not in sql
+    sql = _POSTGRESQL_LATE_POSTING_SQL.text
+    assert "CAST(r.pages_json AS json) ->> 'format'" in sql
+    assert "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING" in sql
+    assert "CAST(e.ledger_time_text AS numeric)" in sql
+
+    scope = CertifiedNativeScope(_WALLET, "kraken", "live")
+    interval = CertifiedNativeInterval(_NOW, Decimal(100), Decimal(200), include_start=True)
+    mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.get_bind.return_value = SimpleNamespace(dialect=postgresql.dialect())
+    mock_session.scalar.side_effect = [None, 1, None]
+
+    assert not await margin_cash_intervals_have_late_postings(mock_session, scope, (interval,))
+    assert await margin_cash_intervals_have_late_postings(mock_session, scope, (interval,))
+    assert not await _any_native_cursor_receipt(mock_session, scope, {str(uuid7())}, "postgresql")
+    receipt_stmt = mock_session.scalar.call_args_list[2].args[0]
+    compiled = str(receipt_stmt.compile(dialect=postgresql.dialect()))
+    assert "CAST(venue_ledger_window_observations.pages_json AS JSON) ->>" in compiled
 
 
 @pytest.mark.asyncio
@@ -351,6 +368,23 @@ async def test_batched_intervals_single_pass_and_empty_short_circuit(
             assert not await margin_cash_intervals_have_late_postings(session, scope, intervals)
             assert len(statements) == 1
 
+            non_native = _receipt(later=True, native=False)
+            non_native.started_at = _NOW + timedelta(seconds=1600)
+            non_native.completed_at = non_native.started_at + timedelta(milliseconds=100)
+            session.add(non_native)
+            await session.flush()
+            await session.execute(
+                ledger_entry_insert(
+                    "sqlite",
+                    [
+                        _posting(
+                            non_native, "bad-stamp", "non-native-bad", ("deposit", "", "currency")
+                        )
+                    ],
+                )
+            )
+            assert not await margin_cash_intervals_have_late_postings(session, scope, intervals)
+
             await session.execute(
                 ledger_entry_insert(
                     "sqlite",
@@ -359,6 +393,6 @@ async def test_batched_intervals_single_pass_and_empty_short_circuit(
             )
             statements.clear()
             assert await margin_cash_intervals_have_late_postings(session, scope, intervals)
-            assert len(statements) == 1
+            assert len(statements) == 2
     finally:
         event.remove(sync_engine, "before_cursor_execute", _record_sql)

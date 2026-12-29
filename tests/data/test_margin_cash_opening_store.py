@@ -19,6 +19,7 @@ import pytest
 import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1335,24 +1336,46 @@ async def test_batched_ancestry_bounds_sql_and_matches_fail_closed_invariants(
 
 @pytest.mark.asyncio
 async def test_verified_checkpoint_scoping_restores_nested_tokens(session: AsyncSession) -> None:
-    """Restore prior verified-opening tokens cleanly across nested context exits.
+    """Deduplicate repeated ancestry checks inside one scope and restore nested state.
 
     Given:
-        An async session with no verified checkpoint token set.
+        A promoted checkpoint chain inside an active transaction.
     When:
-        ``verified_margin_cash_checkpoint_sources`` is entered with ``None`` and nested tokens.
+        ``verified_margin_cash_checkpoint_sources`` is entered and nested, and
+        ``margin_cash_checkpoint_sources_are_current`` is called twice inside it.
     Then:
-        ``None`` leaves ``session.info`` untouched and nested exits restore the outer token.
+        The second call reuses the transaction-local verified set without emitting SQL,
+        and nested exits restore the outer verified set and clean up ``session.info``.
     """
     key = margin_cash_opening_store._VERIFIED_CHECKPOINT_SOURCES_KEY
-    with verified_margin_cash_checkpoint_sources(session, None):
+    async with session.begin():
+        _, chain, _ = await _build_checkpoint_chain(session, hops=1)
+        head = chain[-1]
+        with verified_margin_cash_checkpoint_sources(session):
+            outer_set = session.info[key]
+            assert isinstance(outer_set, set)
+            assert await margin_cash_checkpoint_sources_are_current(session, head)
+            assert head.public_id in outer_set
+
+            sql_count = 0
+
+            def _count(_conn: object, _cursor: object, *_args: object) -> None:
+                """Count SQL statements during the deduplicated repeat check."""
+                nonlocal sql_count
+                sql_count += 1
+
+            bind = session.get_bind()
+            event.listen(bind, "before_cursor_execute", _count)
+            try:
+                assert await margin_cash_checkpoint_sources_are_current(session, head)
+                assert sql_count == 0
+            finally:
+                event.remove(bind, "before_cursor_execute", _count)
+
+            with verified_margin_cash_checkpoint_sources(session):
+                assert session.info[key] == set()
+            assert session.info[key] is outer_set
         assert key not in session.info
-    with verified_margin_cash_checkpoint_sources(session, "outer-cut"):
-        assert session.info[key] == "outer-cut"
-        with verified_margin_cash_checkpoint_sources(session, "inner-cut"):
-            assert session.info[key] == "inner-cut"
-        assert session.info[key] == "outer-cut"
-    assert key not in session.info
 
 
 @pytest.mark.asyncio
@@ -1463,3 +1486,49 @@ async def test_batched_ancestry_rejects_corrupt_ancestry_and_witness_bounds(
                 AsyncMock(return_value=None),
             )
             assert not await margin_cash_checkpoint_sources_are_current(session, closing)
+
+
+@pytest.mark.asyncio
+async def test_walk_wallet_transitions_handles_foreign_and_cyclic_rows(
+    session: AsyncSession,
+) -> None:
+    """Fall back to primary-key lookup on foreign-wallet rows and terminate cycles safely.
+
+    Given:
+        A persisted promoted transition queried under a different wallet scope and a
+        synthetic self-referencing transition cycle.
+    When:
+        ``_walk_wallet_transitions`` walks both graphs.
+    Then:
+        The foreign-wallet row is recovered for downstream scope rejection and the cycle
+        terminates cleanly after visiting each cut once.
+    """
+    async with session.begin():
+        _, chain, _ = await _build_checkpoint_chain(session, hops=1)
+        closing = chain[1]
+        foreign_view = PortfolioMarginCashCut(
+            public_id=closing.public_id,
+            wallet_public_id=str(uuid7()),
+            exchange="kraken",
+            mode="live",
+        )
+        found_transitions, _, _ = await margin_cash_opening_store._walk_wallet_transitions(
+            session, foreign_view
+        )
+        assert closing.public_id in found_transitions
+
+        self_cycle = PortfolioMarginCashOpeningTransition(
+            opening_cut_public_id=closing.public_id,
+            wallet_public_id=closing.wallet_public_id,
+            exchange="kraken",
+            mode="live",
+            method_config_public_id=closing.method_config_public_id,
+            method_config_revision_id=closing.method_config_revision_id,
+            previous_opening_cut_public_id=closing.public_id,
+        )
+        cycle_session = AsyncMock(spec=AsyncSession)
+        cycle_session.execute.return_value = SimpleNamespace(all=lambda: [(self_cycle, False)])
+        cycled, _, _ = await margin_cash_opening_store._walk_wallet_transitions(
+            cycle_session, closing
+        )
+        assert cycled == {closing.public_id: self_cycle}

@@ -38635,7 +38635,7 @@ class SQLAlchemyRepository(Repository):
         s: AsyncSession,
         evaluation: PortfolioReconciliationEvaluationRow,
         config: PortfolioReconciliationMethodConfig | None,
-    ) -> str | None:
+    ) -> None:
         """Check the current, locked proof before accepting a full margin cash verdict."""
         full = evaluation["method"] == "margin_ledger_replay" and evaluation[
             "evaluation_status"
@@ -38644,7 +38644,7 @@ class SQLAlchemyRepository(Repository):
             validate_margin_cash_lineage(
                 evaluation, None, active_config_public_id=None, active_config_revision_id=None
             )
-            return None
+            return
         authority = await load_margin_cash_read_authority(
             s, evaluation.get("margin_certificate_public_id"), config, lock_credential=True
         )
@@ -38662,7 +38662,6 @@ class SQLAlchemyRepository(Repository):
             and datetime.now(UTC) <= authority.lineage.authoritative_until
         ):
             raise RuntimeError("Margin cash verdict no longer has current certificate authority")
-        return authority.lineage.opening.public_id
 
     @staticmethod
     def _derive_portfolio_reconciliation_outcome(
@@ -38984,32 +38983,37 @@ class SQLAlchemyRepository(Repository):
                 margin_evidence.certificate["opening_cut_public_id"],
                 check_checkpoint_sources=False,
             )
-            await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
-        verified_opening_id = await self._validate_portfolio_reconciliation_margin_lineage(
-            s, evaluation, context.config
-        )
-        outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
-        observation_id = await self._append_portfolio_reconciliation_observation(
-            s,
-            evaluation,
-            outcome,
-        )
-        await self._apply_portfolio_reconciliation_episode_transition(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        state_id = await self._append_portfolio_reconciliation_state(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        if margin_evidence is not None and outcome.status == "matched":
-            with verified_margin_cash_checkpoint_sources(s, verified_opening_id):
+        with (
+            verified_margin_cash_checkpoint_sources(s)
+            if margin_evidence is not None
+            else nullcontext()
+        ):
+            if margin_evidence is not None:
+                await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
+            await self._validate_portfolio_reconciliation_margin_lineage(
+                s, evaluation, context.config
+            )
+            outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
+            observation_id = await self._append_portfolio_reconciliation_observation(
+                s,
+                evaluation,
+                outcome,
+            )
+            await self._apply_portfolio_reconciliation_episode_transition(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            state_id = await self._append_portfolio_reconciliation_state(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            if margin_evidence is not None and outcome.status == "matched":
                 await self._checkpoint_matched_cash(s, margin_evidence)
         return state_id
 
