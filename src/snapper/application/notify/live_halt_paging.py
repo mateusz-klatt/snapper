@@ -46,6 +46,8 @@ LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
 """Total monotonic time budget for all protection-detail reads in one scan pass."""
+_RELEASED_RESERVE_TIMEOUT_SECONDS: Final[float] = 1.0
+"""Shared reserve budget for released stops when the active stop exhausts the main budget."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -631,19 +633,31 @@ class LiveHaltPagingScanner:
 
         The active stop always runs first, then released stops ordered longest
         unread first so one slow released stop cannot starve newer ones across
-        scans. Only the reads count. A slow look at the pages of one recipient
-        must not keep the details from the others.
+        scans. When the active stop uses up the main budget, released stops still
+        share a one-second reserve in the same scan. Only the reads count. A slow
+        look at the pages of one recipient must not keep the details from the others.
         """
         live_ids = {ep.episode_id for ep in episodes}
         self._last_detail_read_seq = {
             ep_id: seq for ep_id, seq in self._last_detail_read_seq.items() if ep_id in live_ids
         }
         remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
+        active_read = False
+        released_started = False
         for episode in sorted(
             episodes,
             key=lambda ep: (not ep.active, self._last_detail_read_seq.get(ep.episode_id, 0)),
         ):
+            if not episode.active and not released_started:
+                released_started = True
+                if active_read and remaining <= 0.0:
+                    remaining = min(
+                        _RELEASED_RESERVE_TIMEOUT_SECONDS,
+                        _PROTECTION_DETAIL_TIMEOUT_SECONDS,
+                    )
             if remaining > 0.0 and await self._protection_page_needed(episode, recipients):
+                if episode.active:
+                    active_read = True
                 started = time.monotonic()
                 try:
                     details = await self._read_details(episode, remaining)

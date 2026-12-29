@@ -562,19 +562,21 @@ async def test_active_stop_always_runs_first_even_after_recent_read(
 ) -> None:
     """Keep the active stop ahead of every released stop on every scan.
 
-    Given: One released stop and one active stop whose detail read is incomplete.
-    When: Two consecutive scans run and the active stop consumes the read budget.
-    Then: The active stop still runs first on scan 2 ahead of the never-read released stop.
+    Given: One released stop and one active stop whose detail read completes within
+        the main budget while still reporting incomplete details.
+    When: Two consecutive scans run.
+    Then: The active stop runs before the released stop on both scans without
+        triggering the reserve budget.
     """
     released_ep = await _latch(halt_repo)
     await _release(halt_repo, released_ep)
     active_ep = await _latch(halt_repo)
 
-    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 1.0)
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 5.0)
     clock = [0.0]
     monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
 
-    read_order: list[str] = []
+    read_order: list[tuple[str, float]] = []
 
     async def _read(
         _session: object,
@@ -584,15 +586,128 @@ async def test_active_stop_always_runs_first_even_after_recent_read(
         active: bool,
         detail_timeout_seconds: float,
     ) -> HaltProtection:
-        del active, detail_timeout_seconds
-        read_order.append(episode_id)
-        clock[0] += 1.2
+        del active
+        read_order.append((episode_id, detail_timeout_seconds))
+        clock[0] += 0.5
         return IncompleteHaltProtection()
 
     await scans.run(0, _read, ())
     await scans.run(1, _read, ())
 
-    assert read_order == [active_ep, active_ep]
+    assert read_order == [
+        (active_ep, 5.0),
+        (released_ep, 4.5),
+        (active_ep, 5.0),
+        (released_ep, 4.5),
+    ]
+
+
+async def test_released_stop_gets_report_when_active_stop_hangs(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deliver a released stop's report even when the active stop hangs every scan.
+
+    Given: One released stop with an open position and one active stop whose detail
+        read burns the entire main budget on every scan.
+    When: Two scans run.
+    Then: The active stop runs first with the 5-second budget, the released stop still
+        gets the 1-second reserve, and the released stop's report is sent.
+    """
+    released_ep = await _latch(halt_repo)
+    await _release(halt_repo, released_ep)
+    active_ep = await _latch(halt_repo)
+
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 5.0)
+    clock = [0.0]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
+    seen_budgets: list[tuple[str, float]] = []
+
+    async def _read(
+        _session: object,
+        episode_id: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
+    ) -> HaltProtection:
+        del active
+        seen_budgets.append((episode_id, detail_timeout_seconds))
+        if episode_id == active_ep:
+            clock[0] += 5.1
+            return IncompleteHaltProtection()
+        clock[0] += 0.05
+        return _POSITION
+
+    await scans.run(0, _read, ())
+    await scans.run(1, _read, ())
+
+    assert seen_budgets[:2] == [(active_ep, 5.0), (released_ep, 1.0)]
+    assert len(scans.details()) == 2
+    assert all("BTC-USD long 1.5" in page for page in scans.details())
+
+
+async def test_active_and_released_stops_both_get_gap_report_when_both_hang(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Send gap reports for both stops after five minutes when both detail reads hang.
+
+    Given: One released stop whose kept-orders read hangs alongside a cancelled protective
+        order, and one active stop whose detail read hangs and exhausts the main budget
+        every scan.
+    When: Scans run at minute 0 and minute 5.
+    Then: Neither stop pages at minute 0, and both the active stop and the released stop
+        receive their gap reports after five minutes.
+    """
+    released_ep = await _latch(halt_repo)
+    await _release(halt_repo, released_ep)
+    active_ep = await _latch(halt_repo)
+
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 5.0)
+    clock = [0.0]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+    order = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
+    )
+
+    async def _read_protection(
+        _session: object,
+        episode_id: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
+    ) -> HaltProtection:
+        del active, detail_timeout_seconds
+        if episode_id == active_ep:
+            clock[0] += 5.1
+            return IncompleteHaltProtection()
+        clock[0] += 1.1
+        return HaltProtection("known", (order,))
+
+    async def _read_kept(
+        _session: object,
+        _episode_id: str,
+        *,
+        detail_timeout_seconds: float,
+    ) -> None:
+        del detail_timeout_seconds
+        return None
+
+    await scans.run(0, _read_protection, _read_kept)
+    assert scans.gaps() == []
+
+    await scans.run(5, _read_protection, _read_kept)
+
+    gap_keys = {
+        str(call.args[0]["dedup_key"])
+        for call in scans.emit.await_args_list
+        if str(call.args[0]["dedup_key"]).endswith(".protection_gap")
+    }
+    assert gap_keys == {
+        f"live_halt.{active_ep}.protection_gap",
+        f"live_halt.{released_ep}.protection_gap",
+    }
 
 
 async def test_released_stops_rotate_longest_unread_first_across_scans(
