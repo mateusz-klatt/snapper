@@ -241,10 +241,18 @@ def _last_request(state: KeeperState, mode: KeeperMode) -> KeeperRequest | None:
     return next((request for request in found if request is not None), None)
 
 
-def _waiting_request(state: KeeperState, mode: KeeperMode, now: datetime) -> KeeperRequest | None:
+def _waiting_request(
+    state: KeeperState,
+    mode: KeeperMode,
+    now: datetime,
+    *,
+    instrument: str | None = None,
+) -> KeeperRequest | None:
     """Return the stored request for a mode if the loop hasn't done it yet, or None."""
     if mode == "live":
         for row in state.instructions.manual_requests:
+            if instrument is not None and row.instrument != instrument:
+                continue
             projected = row.to_keeper_request()
             if projected is not None and (
                 row.action == "close" or row.expires_at is None or now < row.expires_at
@@ -330,13 +338,17 @@ class KeeperDesk:
         }
         return KeeperState(instructions, rounds)
 
-    async def _ask(self, request: KeeperRequest) -> KeeperRequest:
-        """Store a request with the time of this moment, and return it.
+    async def _ask(
+        self, request: KeeperRequest, *, asked_at: datetime | None = None
+    ) -> KeeperRequest:
+        """Store a request with the given or current timestamp, and return it.
 
         The loop closes what was opened before that time, so the time must not be older than
         the last look at the records.
         """
-        stamped = request.model_copy(update={"asked_at": self.clock()})
+        stamped = request.model_copy(
+            update={"asked_at": self.clock() if asked_at is None else asked_at}
+        )
         try:
             await self.tables.save_request(stamped)
         except Exception as error:
@@ -433,6 +445,16 @@ class KeeperDesk:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
         except Exception as error:
             raise _unknown(error) from error
+        immediate = await self._answer_existing_manual_open(stamped, manual)
+        if immediate is not None:
+            return immediate
+        tracked = stamped.model_copy(update={"asked_at": manual.asked_at})
+        return await self._wait_for_test(tracked, manual_id=manual.public_id)
+
+    async def _answer_existing_manual_open(
+        self, request: KeeperRequest, manual: ManualKeeperRequest
+    ) -> str | None:
+        """Answer directly from durable status when a replayed open is already resolved or open."""
         if manual.status == "closed":
             return "The test is already closed."
         if manual.status == "expired":
@@ -441,8 +463,60 @@ class KeeperDesk:
             raise KeeperRequestError(
                 f"The test holds nothing: refused ({manual.refusal_code or 'refused'})"
             )
-        tracked = stamped.model_copy(update={"asked_at": manual.asked_at})
-        return await self._wait_for_test(tracked, manual_id=manual.public_id)
+        if manual.status == "venue_unknown":
+            raise KeeperRequestUnknownError(
+                "Nobody knows whether the test holds a position (venue_unknown). "
+                "Look at Kraken and status before you ask again"
+            )
+        if manual.status in ("open", "closing"):
+            matched = await self._find_manual_round(request, manual)
+            if matched is not None and matched.held:
+                if manual.status == "closing":
+                    return (
+                        f"The test holds {matched.held} {request.instrument} ({matched.side}) "
+                        "and is closing."
+                    )
+                return (
+                    f"The test holds {matched.held} {request.instrument} ({matched.side}). "
+                    f"It ends by itself at {matched.ends_at.isoformat()}."
+                )
+            if manual.status == "closing":
+                return "The test is closing."
+            return f"The test holds a position in {request.instrument}."
+        if (
+            manual.status == "claimed"
+            and manual.first_sent_client_order_id is not None
+            and self.clock() - manual.asked_at >= ANSWER_PATIENCE
+        ):
+            raise KeeperRequestUnknownError(
+                "Nobody knows whether the test holds a position (claimed). "
+                "Look at Kraken and status before you ask again"
+            )
+        return None
+
+    async def _find_manual_round(
+        self, request: KeeperRequest, manual: ManualKeeperRequest
+    ) -> KeeperRound | None:
+        """Find the keeper round bound to ``manual``, or None if unread."""
+        rounds = await self._look(request) or ()
+        if manual.first_sent_client_order_id is not None:
+            return next(
+                (
+                    item
+                    for item in rounds
+                    if item.openings[0].order.client_order_id == manual.first_sent_client_order_id
+                ),
+                None,
+            )
+        return next(
+            (
+                item
+                for item in rounds
+                if item.first.round_number == manual.round_number
+                and item.openings[0].sent_at >= manual.asked_at
+            ),
+            None,
+        )
 
     async def _wait_for_test(self, request: KeeperRequest, *, manual_id: str | None) -> str:
         """Wait until the requested test opens, fails, or exhausts its patience."""
@@ -474,15 +548,22 @@ class KeeperDesk:
                     raise KeeperRequestError(
                         f"The test holds nothing: refused ({refreshed.refusal_code or 'refused'})"
                     )
+                if refreshed is not None and refreshed.status == "venue_unknown":
+                    raise KeeperRequestUnknownError(
+                        "Nobody knows whether the test holds a position (venue_unknown). "
+                        "Look at Kraken and status before you ask again"
+                    )
         raise KeeperRequestError(f"The test holds nothing: {news}")
 
     async def close(self, request: KeeperRequest, *, idempotency_key: str | None = None) -> str:
         """Ask for no position in a contract and wait until the loop has none.
 
         For ``live`` contracts with an active manual open row in
-        ``futures_keeper_requests``, enqueues a durable child close (or cancels an
-        unclaimed queued test) without touching ``futures_keeper_request``.
-        Closing a strategy round or a ``dry_run`` position keeps the setting path.
+        ``futures_keeper_requests``, cancels any waiting test or enqueues a
+        durable child close before storing the live ``flat`` request in
+        ``futures_keeper_request`` so any open strategy position is closed and
+        older strategy signals remain suppressed. Replaying an already-closed
+        keyed close returns immediately without disturbing newer positions.
 
         Args:
             request: The request, without a side and a size.
@@ -494,15 +575,25 @@ class KeeperDesk:
         Raises:
             KeeperRequestError: The position isn't closed in time.
         """
+        fixed_asked_at: datetime | None = None
+        own_manual_close = False
         if request.mode == "live":
-            manual = await self._close_live_manual(request, idempotency_key=idempotency_key)
-            if manual is not None:
-                return manual
-        waiting = _waiting_request(await self.read(), request.mode, self.clock())
+            done_reply, fixed_asked_at, own_manual_close = await self._prepare_live_manual_close(
+                request, idempotency_key=idempotency_key
+            )
+            if done_reply is not None:
+                return done_reply
+        waiting = (
+            None
+            if own_manual_close
+            else _waiting_request(
+                await self.read(), request.mode, self.clock(), instrument=request.instrument
+            )
+        )
         if waiting is not None:
             self.say(f"This replaces the {_name(waiting)}, which the loop has not finished.")
-        request = await self._ask(request)
-        started_at, had_position = request.asked_at, False
+        request = await self._ask(request, asked_at=fixed_asked_at)
+        started_at, had_position = self.clock(), False
         while self.clock() - started_at < ANSWER_PATIENCE:
             rounds = await self._look(request)
             is_open = rounds is not None and any(not item.is_over for item in rounds)
@@ -511,7 +602,11 @@ class KeeperDesk:
             if is_open and not had_position:
                 self.say("Waiting until the loop has closed the position, about two minutes.")
                 had_position = True
-            if rounds and len(_opened_before(rounds, request.asked_at)) < _count_open(rounds):
+            if (
+                fixed_asked_at is None
+                and rounds
+                and len(_opened_before(rounds, request.asked_at)) < _count_open(rounds)
+            ):
                 request = await self._ask(request)
             await self.sleep(POLL_SECONDS)
         raise KeeperRequestError(
@@ -519,10 +614,10 @@ class KeeperDesk:
             "health of the futures executor"
         )
 
-    async def _close_live_manual(
+    async def _prepare_live_manual_close(
         self, request: KeeperRequest, *, idempotency_key: str | None
-    ) -> str | None:
-        """Close or cancel an active durable manual live request, or return None."""
+    ) -> tuple[str | None, datetime | None, bool]:
+        """Handle durable manual live close state before storing the live flat request."""
         try:
             manual = await self.tables.enqueue_manual_close(
                 request.instrument,
@@ -535,26 +630,15 @@ class KeeperDesk:
         except Exception as error:
             raise _unknown(error) from error
         if manual is None:
-            return None
+            return None, None, False
+        if manual.action == "close" and manual.status == "closed":
+            return "The position is closed.", None, True
         if manual.action == "open" and manual.status == "refused":
             self.say("The waiting test was cancelled before any order left.")
-            return "Nothing was open."
-        if manual.action == "close" and manual.status == "closed":
-            return "The position is closed."
-        started_at, had_position = self.clock(), False
-        while self.clock() - started_at < ANSWER_PATIENCE:
-            rounds = await self._look(request)
-            is_open = rounds is not None and any(not item.is_over for item in rounds)
-            if rounds is not None and not is_open:
-                return "The position is closed." if had_position else "Nothing was open."
-            if is_open and not had_position:
-                self.say("Waiting until the loop has closed the position, about two minutes.")
-                had_position = True
-            await self.sleep(POLL_SECONDS)
-        raise KeeperRequestError(
-            "Nobody knows whether the position is closed. Look at Kraken, at status and at the "
-            "health of the futures executor"
-        )
+            return None, None, False
+        if manual.action == "close":
+            return None, (manual.asked_at if idempotency_key is not None else None), True
+        return None, None, False
 
     async def hand_in_test(self, request: KeeperRequest) -> KeeperRequest:
         """Ask for a rehearsal without waiting for it, and only if it disturbs nobody.

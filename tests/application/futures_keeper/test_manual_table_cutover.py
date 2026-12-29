@@ -42,6 +42,7 @@ from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
@@ -315,7 +316,8 @@ async def test_real_sqlite_manual_open_idempotency_and_child_close_lifecycle(
     assert await desk.close(_live_request(None), idempotency_key="close-k1") == (
         "The position is closed."
     )
-    assert settings.values.get(FUTURES_KEEPER_REQUEST) is None
+    stored_flat = settings.values.get(FUTURES_KEEPER_REQUEST)
+    assert isinstance(stored_flat, dict) and stored_flat.get("side") is None
     assert len(kraken.sent) == 2
 
     replayed_close = await tables.enqueue_manual_close(
@@ -575,9 +577,15 @@ async def test_real_sqlite_sync_covers_expiry_conflict_and_no_fill_settlements(
             assert unk is not None and unk.status == "venue_unknown"
             with pytest.raises(KeeperRequestConflictError) as inflight:
                 await tables.enqueue_manual_close(
-                    ETH, ACTOR, idempotency_key=None, now=at("09:40:35")
+                    ETH, ACTOR, idempotency_key="unk-key", now=at("09:40:35")
                 )
             assert inflight.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
+            assert (
+                await tables.enqueue_manual_close(
+                    ETH, ACTOR, idempotency_key=None, now=at("09:40:36")
+                )
+                is None
+            )
         records = [sent]
         if outcome is not None:
             records.append(KeeperRecord(order, outcome, BUY, Decimal(0), at("09:40:10")))
@@ -1031,8 +1039,8 @@ async def test_desk_inflight_refusal_cli_restart_and_timeout() -> None:
 
     with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
         await desk.close(_live_request(None), idempotency_key="close-while-unk")
-    with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
-        await desk.close(_live_request(None))
+    with pytest.raises(KeeperRequestUnknownError, match="venue_unknown"):
+        await desk.start_test(_live_request(), idempotency_key="unk-open")
     assert not any("Waiting until the loop has closed" in line for line in lines)
     assert tables.instructions.request is None
 
@@ -1049,6 +1057,7 @@ async def test_desk_inflight_refusal_cli_restart_and_timeout() -> None:
         == "The position is closed."
     )
 
+    clock.now += timedelta(minutes=1)
     q6 = await tables.enqueue_manual_open(
         _live_request(asked_at=clock()),
         idempotency_key="stuck-close",
@@ -1105,3 +1114,251 @@ async def test_desk_close_timeout_tolerates_transient_read_failure() -> None:
     with pytest.raises(KeeperRequestError, match="Nobody knows whether the position is closed"):
         await desk.close(_live_request(None), idempotency_key="stuck-close-c")
     tables.failures.discard("load")
+
+
+async def _sqlite_world(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+    wish_holder: dict[str, KeeperWish | None],
+) -> tuple[
+    KeeperTables,
+    FakeClock,
+    FakeKraken,
+    FuturesTargetKeeper,
+    KeeperDesk,
+    list[str],
+]:
+    """Wire a real SQLite ``KeeperTables``, ``FakeKraken``, loop, and desk for R4 regressions."""
+    repo, _, tables = live_db
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    await _seed_candle(repo, ETH, float(PRICE))
+    clock = FakeClock(at("09:30"))
+    fake_store = FakeTables()
+    kraken = FakeKraken(fake_store, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    original_send = kraken.send
+
+    async def checked_send(record: KeeperRecord) -> object:
+        """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
+        loaded = await tables.load("live")
+        fake_store.records = [r for items in loaded.values() for r in items]
+        return await original_send(record)
+
+    async def read_wish(target: object, now: datetime) -> KeeperWish | None:
+        """Return the active test strategy signal for ETH."""
+        return (
+            wish_holder.get("wish") if getattr(target.plan.scope, "instrument", "") == ETH else None
+        )
+
+    kraken.send = checked_send
+    tables.read_wish = read_wish
+
+    async def wait(seconds: float) -> None:
+        """Advance clock and run one real keeper pass."""
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+
+    lines: list[str] = []
+    return tables, clock, kraken, loop, KeeperDesk(tables, clock, wait, lines.append), lines
+
+
+async def test_real_sqlite_flat_closes_venue_unknown_and_settles_unfilled_as_expired(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Close unanswered openings via unkeyed flat and settle zero-fill rounds as expired.
+
+    Given:
+        A real SQLite keeper loop where Kraken executed a manual open whose reply was lost
+        and ``read_fills`` is failing (row enters ``venue_unknown``), plus a second case where
+        Kraken never filled the unanswered order.
+    When:
+        Unkeyed ``flat`` runs in both cases.
+    Then:
+        The real position is closed immediately via reduce-only order and transitions to
+        ``closed``; the zero-fill case never claims ``open``/``closed`` and settles ``expired``.
+    """
+    tables, clock, kraken, loop, desk, _ = await _sqlite_world(live_db, {})
+    opened = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="unk-real", reference_price=PRICE, now=clock()
+    )
+    kraken.problem = NO_REPLY
+    await loop.make_pass()
+    kraken.failures.add("read_fills")
+    kraken.problem = None
+    clock.now += timedelta(minutes=1)
+    await loop.make_pass()
+    unk = await tables.get_manual_request(opened.public_id)
+    assert unk is not None and unk.status == "venue_unknown"
+    assert kraken.sizes[ETH] == SIZE
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+    done = await tables.get_manual_request(opened.public_id)
+    assert done is not None and done.status == "closed"
+
+    clock.now += timedelta(minutes=5)
+    unfilled = await tables.enqueue_manual_open(
+        _live_request(asked_at=clock()),
+        idempotency_key="unk-empty",
+        reference_price=PRICE,
+        now=clock(),
+    )
+    kraken.problem = NO_REPLY
+    await loop.make_pass()
+    kraken.sizes[ETH] = Decimal(0)
+    kraken.fills.clear()
+    kraken.problem = None
+    clock.now += timedelta(minutes=1)
+    await loop.make_pass()
+    unk2 = await tables.get_manual_request(unfilled.public_id)
+    assert unk2 is not None and unk2.status == "venue_unknown"
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    settled = await tables.get_manual_request(unfilled.public_id)
+    assert settled is not None and settled.status == "expired"
+
+
+async def test_real_sqlite_replay_open_later_and_flat_with_strategy_signal(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Answer open replays accurately after 10 minutes and keep older strategy signals suppressed.
+
+    Given:
+        A real SQLite keeper with a live manual test opened under key ``k`` and a strategy
+        signal decided before ``flat``.
+    When:
+        The opening key is replayed 10 minutes later, and then ``flat`` closes the test during
+        the strategy's opening window.
+    Then:
+        The replay reports the live holding without sending a second order, and after ``flat``
+        the strategy does not open on the older signal.
+    """
+    wish: dict[str, KeeperWish | None] = {}
+    tables, clock, kraken, loop, desk, lines = await _sqlite_world(live_db, wish)
+
+    first = await desk.start_test(_live_request(), idempotency_key="replay-10m")
+    assert first.startswith("The test holds 0.005 ETH-USD-PERP (buy).")
+    clock.now += timedelta(minutes=10)
+    await loop.make_pass()
+    repeat = await desk.start_test(_live_request(), idempotency_key="replay-10m")
+    assert repeat.startswith("The test holds 0.005 ETH-USD-PERP (buy).")
+    assert len(kraken.sent) == 1
+
+    wish["wish"] = KeeperWish(BUY, at("09:29"), "strategy, decided before flat")
+    clock.now += timedelta(minutes=1)
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    for _ in range(8):
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert len(kraken.sent) == 2
+
+    clock.now += timedelta(minutes=2)
+    await tables.enqueue_manual_open(
+        _live_request(instrument=BTC, size=Decimal("0.0002"), asked_at=clock()),
+        idempotency_key="btc-queued",
+        reference_price=PRICE,
+        now=clock(),
+    )
+    lines.clear()
+    assert await desk.close(_live_request(None, instrument=ETH)) == "Nothing was open."
+    assert not any(BTC in line for line in lines)
+
+
+async def test_real_sqlite_flat_cancels_queued_test_and_closes_strategy_position(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Continue into the normal flat path after cancelling a queued test when strategy holds.
+
+    Given:
+        A live strategy position already open on ETH-USD-PERP and a queued manual test stored
+        in ``futures_keeper_requests``.
+    When:
+        An administrator runs unkeyed ``flat`` on ETH-USD-PERP.
+    Then:
+        The queued test is cancelled and the strategy's 0.015 ETH position is closed before
+        ``flat`` returns ``The position is closed.``.
+    """
+    wish: dict[str, KeeperWish | None] = {"wish": KeeperWish(BUY, at("09:29"), "strategy")}
+    tables, clock, kraken, loop, desk, lines = await _sqlite_world(live_db, wish)
+    await loop.make_pass()
+    assert kraken.sizes[ETH] == LOT
+    queued = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="queued-while-strat", reference_price=PRICE, now=clock()
+    )
+    assert queued.status == "queued"
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert any("cancelled before any order left" in line for line in lines)
+    cancelled = await tables.get_manual_request(queued.public_id)
+    assert cancelled is not None and cancelled.status == "refused"
+
+
+async def test_desk_replay_status_variants_and_wait_venue_unknown() -> None:
+    """Cover open, closing, overdue-claimed, and wait-time venue_unknown status replies.
+
+    Given:
+        In-memory manual open rows in ``open``, ``closing``, overdue ``claimed``, and
+        wait-transitioning ``venue_unknown`` states.
+    When:
+        ``KeeperDesk.start_test`` runs against each durable status.
+    Then:
+        Every state reports its exact holding or unknown status without misreporting zero.
+    """
+    tables = FakeTables()
+    clock = FakeClock(at("09:30"))
+    kraken = FakeKraken(tables, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+
+    async def wait(seconds: float) -> None:
+        """Advance clock and run a loop pass."""
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+
+    desk = KeeperDesk(tables, clock, wait, lambda _: None)
+
+    opened = await tables.enqueue_manual_open(
+        _live_request(), idempotency_key="k-closing", reference_price=PRICE, now=clock()
+    )
+    await loop.make_pass()
+    row_open = await tables.get_manual_request(opened.public_id)
+    assert row_open is not None
+    tables.manual_requests[opened.public_id] = replace(row_open, status="closing")
+    assert "and is closing." in await desk.start_test(_live_request(), idempotency_key="k-closing")
+
+    tables.records.clear()
+    assert await desk.start_test(_live_request(), idempotency_key="k-closing") == (
+        "The test is closing."
+    )
+    assert await desk.close(_live_request(None)) == "Nothing was open."
+    tables.manual_requests[opened.public_id] = replace(
+        row_open, status="open", first_sent_client_order_id=None
+    )
+    assert await desk.start_test(_live_request(), idempotency_key="k-closing") == (
+        "The test holds a position in ETH-USD-PERP."
+    )
+
+    tables.manual_requests[opened.public_id] = replace(
+        row_open, status="claimed", first_sent_client_order_id=str(uuid7())
+    )
+    clock.now += timedelta(minutes=10)
+    with pytest.raises(KeeperRequestUnknownError, match="claimed"):
+        await desk.start_test(_live_request(), idempotency_key="k-closing")
+
+    tables.manual_requests[opened.public_id] = replace(row_open, status="closed")
+    wait_unk = await tables.enqueue_manual_open(
+        _live_request(asked_at=clock()),
+        idempotency_key="k-wait-unk",
+        reference_price=PRICE,
+        now=clock(),
+    )
+
+    async def flip_unknown(seconds: float) -> None:
+        """Transition the waiting row to venue_unknown on the first poll."""
+        clock.now += timedelta(seconds=seconds)
+        tables.manual_requests[wait_unk.public_id] = replace(wait_unk, status="venue_unknown")
+
+    with pytest.raises(KeeperRequestUnknownError, match="venue_unknown"):
+        await replace(desk, sleep=flip_unknown).start_test(
+            _live_request(asked_at=clock()), idempotency_key="k-wait-unk"
+        )

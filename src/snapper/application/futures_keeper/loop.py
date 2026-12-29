@@ -243,16 +243,27 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         logger.warning("Futures keeper: the target of {} is wrong: {}", scope.instrument, error)
         is_wrong = True
     manual = instructions.active_manual_request(scope)
-    if manual is not None:
-        request = manual.to_keeper_request()
-    else:
-        try:
-            parsed = read_request(instructions.request_for(scope.mode), scope)
-            if scope.mode == "dry_run" or (parsed is not None and parsed.side is None):
-                request = parsed
-        except Exception as error:
-            logger.warning("Futures keeper: the last request is wrong: {}", error)
+    manual_req = None if manual is None else manual.to_keeper_request()
+    setting_req: KeeperRequest | None = None
+    try:
+        parsed = read_request(instructions.request_for(scope.mode), scope)
+        if scope.mode == "dry_run" or (parsed is not None and parsed.side is None):
+            setting_req = parsed
+    except Exception as error:
+        logger.warning("Futures keeper: the last request is wrong: {}", error)
+        if scope.mode == "dry_run" or manual_req is None:
             is_wrong = True
+    if scope.mode == "dry_run" or (
+        setting_req is not None
+        and (
+            manual_req is None
+            or manual_req.side is None
+            or setting_req.asked_at >= manual_req.asked_at
+        )
+    ):
+        request = setting_req
+    else:
+        request = manual_req
     return _Brief(target, request, is_wrong)
 
 

@@ -239,7 +239,7 @@ class FakeTables(KeeperTables):
         has_opened = (
             matched.held > 0
             or any(state.outcome == ACCEPTED for state in matched.openings)
-            or bool(matched.closings)
+            or any(state.executed > 0 for state in matched.closings)
         )
         if has_opened:
             new_status = (
@@ -387,7 +387,7 @@ class FakeTables(KeeperTables):
         *,
         idempotency_key: str | None,
         now: datetime,
-    ) -> ManualKeeperRequest:
+    ) -> ManualKeeperRequest | None:
         """Apply close/cancel semantics to an active in-memory manual open row."""
         if open_row.status == "queued":
             if idempotency_key is not None:
@@ -400,7 +400,9 @@ class FakeTables(KeeperTables):
                 raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
             return open_row
         if open_row.status != "open":
-            raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
+            return None
         key = str(uuid7()) if idempotency_key is None else idempotency_key
         row = ManualKeeperRequest(
             public_id=str(uuid7()),

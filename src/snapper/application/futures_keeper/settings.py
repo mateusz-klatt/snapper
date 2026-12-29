@@ -5,8 +5,10 @@ Four settings steer the keeper:
 - ``futures_keeper_switch``: ``off``, ``dry_run`` or ``on``. Everything else counts as off.
 - ``futures_keeper_targets``: which strategy each contract follows, how much and when. It is
   one JSON object with a :class:`KeeperTargetSetting` per contract.
-- ``futures_keeper_request``: the last thing that an operator asked for with real money, a test
-  by hand or no position, as one :class:`KeeperRequest`.
+- ``futures_keeper_request``: the last live ``flat`` (no-position) request from an operator,
+  as one :class:`KeeperRequest`. Live manual opening tests (and durable keyed closes) are
+  stored in the ``futures_keeper_requests`` table instead; any legacy live test stored in
+  ``futures_keeper_request`` is ignored.
 - ``futures_keeper_rehearsal``: the same for the mode ``dry_run``. It is apart, so that a
   rehearsal never replaces or delays anything with real money.
 

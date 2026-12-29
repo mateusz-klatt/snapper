@@ -196,7 +196,7 @@ async def _sync_bound_manual_open(
         open_row.opened_at is not None
         or matched.held > 0
         or any(state.outcome == ACCEPTED for state in matched.openings)
-        or bool(matched.closings)
+        or any(state.executed > 0 for state in matched.closings)
     )
     if has_opened:
         await _sync_opened_manual_request(session, open_row, close_row, matched, now)
@@ -618,8 +618,9 @@ class KeeperTables:
         """Enqueue a durable close for an active live manual open, or return None.
 
         Keyed requests (``idempotency_key is not None``) never mutate or fall
-        back when durable key replay is unavailable; in-flight opens
-        (``claimed`` / ``venue_unknown``) are refused explicitly until confirmed.
+        back when durable key replay is unavailable; unkeyed ``flat`` falls
+        back cleanly on ``claimed``/``venue_unknown`` opens so an emergency
+        reduce-only close is never blocked.
 
         Args:
             instrument: Canonical contract symbol to flatten.
@@ -679,8 +680,8 @@ class KeeperTables:
         *,
         idempotency_key: str | None,
         now: datetime,
-    ) -> ManualKeeperRequest:
-        """Cancel a queued unkeyed open, refuse in-flight/unkeyable states, or enqueue close."""
+    ) -> ManualKeeperRequest | None:
+        """Cancel a queued unkeyed open, fall back on unanswered unkeyed opens, or enqueue close."""
         if open_row.status == "queued":
             if idempotency_key is not None:
                 raise KeeperRequestConflictError(
@@ -702,11 +703,13 @@ class KeeperTables:
                 )
             return _manual_view(open_row)
         if open_row.status != "open":
-            raise KeeperRequestConflictError(
-                REQUEST_CLOSE_TARGET_NOT_OPEN,
-                "manual opening order is still in flight; "
-                "wait for confirmation and retry flat once open",
-            )
+            if idempotency_key is not None:
+                raise KeeperRequestConflictError(
+                    REQUEST_CLOSE_TARGET_NOT_OPEN,
+                    "manual opening order is still unanswered; "
+                    "retry flat without --idempotency-key to send a reduce-only close",
+                )
+            return None
         binding = await self._resolve_live_binding(session, open_row.wallet_public_id)
         close_spec = NewKeeperCloseRequest(
             binding=binding,
