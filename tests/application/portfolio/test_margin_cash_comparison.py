@@ -569,6 +569,19 @@ def test_futures_only_interval_and_delisted_zero_balance_match_without_false_mat
         )
         _assert_incomplete(replace(request, native_window=with_transfer), "unsupported_posting")
 
+    for bad_futures in (
+        replace(
+            _futures_posting("bad-sub", "derivativesfuturestrade", "118.0", "44.8600"),
+            subtype="spotfromfutures",
+        ),
+        replace(
+            _futures_posting("bad-class", "derivativesfuturestrade", "118.0", "44.8600"),
+            aclass="tokenized_asset",
+        ),
+    ):
+        with_bad_shape = replace(request.native_window, postings=(*futures_postings, bad_futures))
+        _assert_incomplete(replace(request, native_window=with_bad_shape), "unsupported_posting")
+
 
 def test_spot_usd_trades_between_and_tied_with_futures_results_match_in_any_order() -> None:
     """Reconcile Spot ZUSD executions surrounded and timestamp-tied by futures ZUSD results.

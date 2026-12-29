@@ -1480,39 +1480,46 @@ def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None
 
 
 @pytest.mark.parametrize(
-    ("ledger_type", "subtype", "reason"),
+    ("ledger_type", "subtype", "aclass", "reason"),
     [
-        ("trade", "tradespot", None),
-        ("margin", "", None),
-        ("collateralconversion", "", None),
-        ("rollover", "", None),
-        ("settled", "", None),
-        ("derivativesfuturestrade", "", None),
-        ("derivativesfundingratechange", "", None),
-        ("derivativesflexconversion", "", None),
-        ("derivativescrossexchangetransfer", "", "unsupported_posting"),
-        ("transfer", "", "unsupported_posting"),
-        ("transfer", "spotfromfutures", "unsupported_posting"),
-        ("trade", "", "unsupported_posting"),
-        ("margin", "tradespot", "unsupported_posting"),
-        ("deposit", "", "unsupported_posting"),
+        ("trade", "tradespot", "currency", None),
+        ("margin", "", "currency", None),
+        ("collateralconversion", "", "currency", None),
+        ("rollover", "", "currency", None),
+        ("settled", "", "currency", None),
+        ("derivativesfuturestrade", "", "currency", None),
+        ("derivativesfundingratechange", "", "currency", None),
+        ("derivativesflexconversion", "", "currency", None),
+        ("derivativesfuturestrade", "spotfromfutures", "currency", "unsupported_posting"),
+        ("derivativesfuturestrade", "", "tokenized_asset", "unsupported_posting"),
+        ("derivativesfundingratechange", "transfer", "currency", "unsupported_posting"),
+        ("derivativesflexconversion", "", "token", "unsupported_posting"),
+        ("derivativescrossexchangetransfer", "", "currency", "unsupported_posting"),
+        ("transfer", "", "currency", "unsupported_posting"),
+        ("transfer", "spotfromfutures", "currency", "unsupported_posting"),
+        ("trade", "", "currency", "unsupported_posting"),
+        ("margin", "tradespot", "currency", "unsupported_posting"),
+        ("deposit", "", "currency", "unsupported_posting"),
     ],
 )
 def test_applies_the_posting_type_subtype_allowlist(
-    ledger_type: str, subtype: str, reason: str | None
+    ledger_type: str, subtype: str, aclass: str, reason: str | None
 ) -> None:
-    """Apply the supported posting pairs without normalizing type or subtype.
+    """Apply the supported posting pairs and exact futures result shape without normalization.
 
-    Given: Postings covering supported and unsupported (ledger_type, subtype) pairs.
-    When: certify_native_window checks the allowlist.
-    Then: Only exact allowlisted pairs certify; all others return unsupported_posting.
+    Given: Postings covering supported and unsupported (ledger_type, subtype, aclass) shapes.
+    When: certify_native_window checks the allowlist and futures-result classifier.
+    Then: Only exact allowlisted pairs and currency futures results with empty subtype certify.
 
     Args:
         ledger_type: Native Kraken ledger type string.
         subtype: Native Kraken ledger subtype string.
+        aclass: Native Kraken asset class string.
         reason: Expected refusal reason, or None when the posting certifies.
     """
-    proof = _prove(_receipt(pages=[_page(_entry(ledger_type=ledger_type, subtype=subtype))]))
+    proof = _prove(
+        _receipt(pages=[_page(_entry(ledger_type=ledger_type, subtype=subtype, aclass=aclass))])
+    )
 
     assert proof.reason == reason
     assert proof.certified is (reason is None)

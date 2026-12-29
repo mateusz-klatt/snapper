@@ -12,7 +12,7 @@ from snapper.application.portfolio.margin_cash_assets import read_cash_balances
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.core.json_types import JsonValue
-from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -91,7 +91,7 @@ def _latest_postings(
             continue
         if not row.asset or row.asset != row.asset.strip():
             raise _OpeningLedgerRefusalError("cash_opening_ledger_posting_invalid")
-        if row.ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES:
+        if is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass):
             continue
         previous = latest.get(row.asset)
         if previous is None or stamp > previous[0]:
@@ -114,7 +114,7 @@ def _final_total(rows: list[VenueLedgerEntryRecord]) -> Decimal:
 
 
 def _require_listed_asset(asset: str, native_assets: Mapping[str, JsonValue] | None) -> None:
-    """Refuse witnessed Spot postings in assets absent from or unsupported by Kraken's list."""
+    """Refuse witnessed Spot postings in assets not in the asset catalogue."""
     if native_assets is None:
         return
     listed = read_cash_balances({asset: {"balance": "1", "hold_trade": "0"}}, native_assets)
@@ -137,7 +137,7 @@ def check_margin_cash_opening_ledger_balances(
     Args:
         capture: Original Kraken BalanceEx capture for the proposed opening.
         history: Certified dated native history through that capture.
-        native_assets: Optional public asset list to reject postings in unlisted assets.
+        native_assets: Optional asset catalogue to reject postings in assets not in it.
 
     Returns:
         A stable refusal reason when the opening is inconsistent, otherwise None.

@@ -53,7 +53,7 @@ from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
 from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.core.json_types import JsonValue
-from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _STREAM = "spot"
@@ -288,7 +288,7 @@ def _zero_amount(value: JsonValue) -> bool:
 
 
 def _unlisted_zero_balance(code: str, row: JsonValue, assets: Mapping[str, JsonValue]) -> bool:
-    """Treat an unlisted asset row as absent only when balance, hold and credit are zero."""
+    """Treat a row not in the asset catalogue as absent only when balance, hold and credit are zero."""
     if not code or code != code.strip() or code in assets:
         return False
     _require(
@@ -316,15 +316,15 @@ def read_cash_balances(
 ) -> CashBalanceResult:
     """Read the totals of Kraken's extended balance reply without losing a digit.
 
-    An unlisted asset counts as absent when its total, reserved hold and any
-    reported credit fields are plain decimal zeros.
+    An asset not in the asset catalogue counts as absent when its total,
+    reserved hold and any reported credit fields are plain decimal zeros.
 
     Args:
         native_balances: Rows of the reply by raw code, as Kraken sent them.
-        native_assets: Rows of Kraken's asset list by raw code.
+        native_assets: Rows of the asset catalogue by raw code.
 
     Returns:
-        One total for each listed raw code, sorted by code, or the reason for a refusal.
+        One total for each raw code in the asset catalogue, sorted by code, or a refusal reason.
     """
     try:
         _require(bool(native_balances), "missing_inventory")
@@ -417,7 +417,9 @@ def _read_ledger(request: CashAssetRequest) -> _Ledger:
     ledger = _Ledger({}, {}, {}, {})
     totals = {balance.asset.asset: balance.total_text for balance in request.opening_balances}
     spot_postings = [
-        row for row in request.postings if row.ledger_type not in DERIVATIVES_LEDGER_RESULT_TYPES
+        row
+        for row in request.postings
+        if not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
     ]
     for row in order_postings(spot_postings, totals):
         _require(row.aclass == _CURRENCY, "unsupported_asset_class")

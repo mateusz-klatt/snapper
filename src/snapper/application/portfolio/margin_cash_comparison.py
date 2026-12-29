@@ -25,7 +25,7 @@ from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_round_trips import LEVERAGE_TYPES
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
-from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
@@ -160,7 +160,7 @@ def _interval_postings(
         stamp = _time(row.ledger_time_text)
         _require(leading <= stamp <= end, "posting_outside_native_coverage")
         if stamp > start:
-            if row.ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES:
+            if is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass):
                 continue
             _require(
                 (row.ledger_type, row.subtype) == ("trade", "tradespot")

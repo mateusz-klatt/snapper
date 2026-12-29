@@ -340,12 +340,30 @@ def test_futures_results_do_not_displace_spot_opening_ledger_balances() -> None:
         )
         == "cash_opening_ledger_balance_mismatch"
     )
-    for transfer_type in ("derivativescrossexchangetransfer", "transfer"):
-        transfer = replace(futures_after, venue_ledger_id=transfer_type, ledger_type=transfer_type)
+    for bad_row in (
+        replace(
+            futures_after,
+            venue_ledger_id="derivativescrossexchangetransfer",
+            ledger_type="derivativescrossexchangetransfer",
+        ),
+        replace(futures_after, venue_ledger_id="transfer", ledger_type="transfer"),
+        replace(
+            futures_after,
+            venue_ledger_id="bad-sub",
+            ledger_type="derivativesfuturestrade",
+            subtype="spotfromfutures",
+        ),
+        replace(
+            futures_after,
+            venue_ledger_id="bad-class",
+            ledger_type="derivativesfuturestrade",
+            aclass="tokenized_asset",
+        ),
+    ):
         assert (
             check_margin_cash_opening_ledger_balances(
                 capture,
-                replace(_HISTORY, postings=(spot_usd, transfer)),
+                replace(_HISTORY, postings=(spot_usd, bad_row)),
                 native_assets=_PUBLIC_ASSETS,
             )
             == "cash_opening_ledger_posting_unsupported"

@@ -106,9 +106,10 @@ def _posting(
     receipt: VenueLedgerWindowObservation,
     timestamp: str,
     venue_ledger_id: str,
-    ledger_type: str = "deposit",
+    row_shape: tuple[str, str, str] = ("deposit", "", "currency"),
 ) -> VenueLedgerInsertRow:
     """Build a new posting with decimal text and the pass's first-seen identity."""
+    ledger_type, subtype, aclass = row_shape
     return {
         "wallet_public_id": receipt.wallet_public_id,
         "exchange": receipt.exchange,
@@ -117,8 +118,8 @@ def _posting(
         "refid": "test-venue-reference",
         "ledger_time_text": timestamp,
         "ledger_type": ledger_type,
-        "subtype": "",
-        "aclass": "currency",
+        "subtype": subtype,
+        "aclass": aclass,
         "asset": "ZEUR",
         "amount_text": "1.00",
         "fee_text": "0.00",
@@ -204,38 +205,48 @@ async def test_foreign_wallet_and_non_native_pass_do_not_invalidate(session: Asy
 
 
 @pytest.mark.parametrize(
-    ("ledger_type", "timestamp", "invalidates"),
+    ("row_shape", "timestamp", "invalidates"),
     [
-        ("derivativesfuturestrade", "110", False),
-        ("derivativesfuturestrade", "160", False),
-        ("derivativesfundingratechange", "160", False),
-        ("derivativesflexconversion", "200.5", False),
-        ("derivativesfuturestrade", "NaN", True),
-        ("derivativescrossexchangetransfer", "160", True),
-        ("transfer", "160", True),
+        (("derivativesfuturestrade", "", "currency"), "110", False),
+        (("derivativesfuturestrade", "", "currency"), "160", False),
+        (("derivativesfundingratechange", "", "currency"), "160", False),
+        (("derivativesflexconversion", "", "currency"), "200.5", False),
+        (("derivativesfuturestrade", "spotfromfutures", "currency"), "160", True),
+        (("derivativesfuturestrade", "", "tokenized_asset"), "160", True),
+        (("derivativesfuturestrade", "", "currency"), "NaN", True),
+        (("derivativescrossexchangetransfer", "", "currency"), "160", True),
+        (("transfer", "", "currency"), "160", True),
     ],
 )
 async def test_late_futures_results_do_not_invalidate_spot_interval(
-    session: AsyncSession, ledger_type: str, timestamp: str, invalidates: bool
+    session: AsyncSession,
+    row_shape: tuple[str, str, str],
+    timestamp: str,
+    invalidates: bool,
 ) -> None:
-    """Ignore valid futures-wallet results while refusing wallet transfers and broken timestamps.
+    """Ignore valid currency futures results with empty subtype while refusing other shapes.
 
     Given: A certified Spot interval and a later native pass containing one derivatives posting.
     When: Late posting invalidation runs across inclusive and exclusive interval bounds.
-    Then: Valid futures results leave Spot authority intact, whereas transfers or bad times revoke it.
+    Then: Valid futures results leave Spot authority intact, whereas non-empty subtype,
+        non-currency aclass, transfers, or bad times revoke it.
 
     Args:
         session: Isolated SQLite session for receipt and entry tables.
-        ledger_type: Native Kraken ledger type on the late posting.
+        row_shape: Tuple of native Kraken (ledger_type, subtype, aclass) fields.
         timestamp: Native decimal or malformed timestamp text on the late posting.
         invalidates: Whether the posting must revoke the certified Spot interval.
     """
+    ledger_type, subtype, aclass = row_shape
     anchor = _receipt(later=False)
     terminal = _receipt(later=False)
     later = _receipt(later=True)
     session.add_all([anchor, terminal, later])
     await session.execute(
-        ledger_entry_insert("sqlite", [_posting(later, timestamp, "late-row", ledger_type)])
+        ledger_entry_insert(
+            "sqlite",
+            [_posting(later, timestamp, "late-row", (ledger_type, subtype, aclass))],
+        )
     )
     assert (
         await margin_cash_has_late_postings(
@@ -266,5 +277,8 @@ def test_postgres_query_extracts_native_format_from_json_text() -> None:
     statement = _later_postings(terminal, "postgresql")
     sql = str(statement.compile(dialect=postgresql.dialect()))
     assert "CAST(venue_ledger_window_observations.pages_json AS JSON) ->>" in sql
-    assert "SELECT venue_ledger_entries.ledger_time_text, venue_ledger_entries.ledger_type" in sql
+    assert (
+        "SELECT venue_ledger_entries.ledger_time_text, venue_ledger_entries.ledger_type, "
+        "venue_ledger_entries.subtype, venue_ledger_entries.aclass" in sql
+    )
     assert "CAST(venue_ledger_entries.ledger_time_text" not in sql

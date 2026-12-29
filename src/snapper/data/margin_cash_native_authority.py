@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy import type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
@@ -20,7 +20,9 @@ _NATIVE_FORMAT = "kraken_native_cursor_v1"
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 
-def _later_postings(terminal: VenueLedgerWindowObservation, dialect: str) -> Select[str, str]:
+def _later_postings(
+    terminal: VenueLedgerWindowObservation, dialect: str
+) -> Select[str, str, str, str]:
     """Select only first observations from later native passes of the same ledger."""
     entry = VenueLedgerEntry
     receipt = VenueLedgerWindowObservation
@@ -30,7 +32,7 @@ def _later_postings(terminal: VenueLedgerWindowObservation, dialect: str) -> Sel
         else type_coerce(receipt.pages_json, JSON)
     )
     return (
-        select(entry.ledger_time_text, entry.ledger_type)
+        select(entry.ledger_time_text, entry.ledger_type, entry.subtype, entry.aclass)
         .join(
             receipt,
             and_(
@@ -102,10 +104,10 @@ async def margin_cash_interval_has_late_postings(
     statement = _later_postings(terminal, session.get_bind().dialect.name)
     rows = await session.stream(statement.execution_options(yield_per=128))
     try:
-        async for text, ledger_type in rows:
+        async for text, ledger_type, subtype, aclass in rows:
             if len(text) > 64 or _TIME_LEXEME.fullmatch(text) is None:
                 return True
-            if ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES:
+            if is_derivatives_ledger_result(ledger_type, subtype, aclass):
                 continue
             stamp = Decimal(text)
             if stamp <= end and (start < stamp or (include_start and start == stamp)):

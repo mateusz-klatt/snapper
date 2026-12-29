@@ -305,26 +305,30 @@ def test_quiet_band_includes_lower_overfetch_postings() -> None:
 
 
 @pytest.mark.parametrize(
-    ("ledger_type", "quiescent"),
+    ("ledger_type", "subtype", "aclass", "quiescent"),
     [
-        ("derivativesfuturestrade", True),
-        ("derivativesfundingratechange", True),
-        ("derivativesflexconversion", True),
-        ("derivativescrossexchangetransfer", False),
-        ("transfer", False),
+        ("derivativesfuturestrade", "", "currency", True),
+        ("derivativesfundingratechange", "", "currency", True),
+        ("derivativesflexconversion", "", "currency", True),
+        ("derivativesfuturestrade", "spotfromfutures", "currency", False),
+        ("derivativesfuturestrade", "", "tokenized_asset", False),
+        ("derivativescrossexchangetransfer", "", "currency", False),
+        ("transfer", "", "currency", False),
     ],
 )
 def test_quiet_band_ignores_futures_results_but_refuses_wallet_transfers(
-    ledger_type: str, quiescent: bool
+    ledger_type: str, subtype: str, aclass: str, quiescent: bool
 ) -> None:
-    """Allow futures-wallet results during the Spot quiet band while refusing transfers.
+    """Allow currency futures-wallet results with empty subtype while refusing other shapes.
 
-    Given: Postings of a derivatives or transfer type inside both lower overfetch and read bounds.
+    Given: Postings of a derivatives or transfer shape inside both lower overfetch and read bounds.
     When: The writer settles the Spot balance capture against the native window proof.
-    Then: Futures-wallet results settle cleanly, while cross-wallet transfers fail quiescence.
+    Then: Only exact currency futures results settle cleanly; non-empty subtype or transfers refuse.
 
     Args:
         ledger_type: Native Kraken ledger type placed inside the quiet band.
+        subtype: Native Kraken ledger subtype placed inside the quiet band.
+        aclass: Native Kraken asset class placed inside the quiet band.
         quiescent: Whether the Spot capture must still settle as quiescent.
     """
     overfetch_row = VenueLedgerEntryRecord(
@@ -335,8 +339,8 @@ def test_quiet_band_ignores_futures_results_but_refuses_wallet_transfers(
         refid="deriv-ref",
         ledger_time_text=str(int(_START.timestamp()) - 1),
         ledger_type=ledger_type,
-        subtype="",
-        aclass="currency",
+        subtype=subtype,
+        aclass=aclass,
         asset="ZUSD",
         amount_text="-0.0400",
         fee_text="0.0100",

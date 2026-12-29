@@ -180,8 +180,11 @@ async def test_two_cycles_keep_distinct_attempts_and_one_pass_per_cycle(cycle: _
     assert second.pending is not None and second.reason is None
     assert second.pending.binding.observation_id != first.pending.binding.observation_id
     assert set(await cycle.stored()) == {first.pending.public_id, second.pending.public_id}
-    assert cycle.sleeps == [61, 61]
-    assert cycle.passes == [_START + timedelta(seconds=61), due]
+    assert cycle.sleeps == [61.05, 61.05]
+    assert cycle.passes == [
+        _START + timedelta(seconds=61, milliseconds=50),
+        due + timedelta(milliseconds=50),
+    ]
     assert cycle.watches == cycle.passes
 
 
@@ -433,7 +436,7 @@ async def test_new_guard_can_veto_after_clean_capture(
     result = await run_margin_cash_observation(cycle.request)
     assert result.pending is not None and result.receipt is None
     assert result.reason == "missing_ledger_receipt"
-    assert cycle.watches == [_START + timedelta(seconds=61)]
+    assert cycle.watches == [_START + timedelta(seconds=61, milliseconds=50)]
     assert cycle.passes == (cycle.watches if during_pass else [])
 
 
@@ -452,7 +455,7 @@ async def test_capture_guard_remains_active_during_ledger(cycle: _Cycle) -> None
     result = await run_margin_cash_observation(replace(cycle.request, new_ledger_guard=after_order))
     assert result.pending is not None and result.receipt == cycle.receipt
     assert result.reason == "settlement_interrupted"
-    assert cycle.watches == cycle.passes == [_START + timedelta(seconds=61)]
+    assert cycle.watches == cycle.passes == [_START + timedelta(seconds=61, milliseconds=50)]
 
 
 async def test_preempted_before_wait_uses_actual_clock(cycle: _Cycle) -> None:
@@ -531,3 +534,37 @@ async def test_failing_ledger_is_not_retried(
     assert (result.pending is None) is rejected
     assert len(cycle.watches) == 1
     ledger.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("early_seconds", "expected_reason"),
+    [
+        (0.0012, None),
+        (1.0, "settlement_interrupted"),
+    ],
+)
+async def test_sleep_margin_absorbs_millisecond_timer_truncation_only(
+    cycle: _Cycle, early_seconds: float, expected_reason: str | None
+) -> None:
+    """Absorb sub-millisecond and millisecond loop timer truncation without weakening due check.
+
+    Given: A retained capture waiting for the 61-second settlement deadline under an event loop
+        whose sleep returns slightly early.
+    When: The sleep returns 1.2 ms early, or a whole second early.
+    Then: The 1.2 ms early wake settles cleanly, while the 1 s early wake refuses the capture.
+
+    Args:
+        cycle: Simulated account and ledger observation harness.
+        early_seconds: Seconds by which the loop timer wakes before the requested sleep duration.
+        expected_reason: Refusal reason expected after the post-sleep due check, or None.
+    """
+
+    async def truncated_sleep(seconds: float) -> None:
+        cycle.sleeps.append(seconds)
+        cycle.at += timedelta(seconds=seconds - early_seconds)
+
+    result = await run_margin_cash_observation(replace(cycle.request, sleep=truncated_sleep))
+    assert cycle.sleeps == [pytest.approx(61.05)]
+    assert result.pending is not None
+    assert result.receipt == cycle.receipt
+    assert result.reason == expected_reason
