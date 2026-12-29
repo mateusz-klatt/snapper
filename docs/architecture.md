@@ -1317,7 +1317,8 @@ both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
 another authoritative internal charge. No quantity threshold applies. Actual
 financing cost remains unavailable until native posting evidence is supported.
-The first live `margin_ledger_replay` comparison covers unleveraged cash only.
+The first live `margin_ledger_replay` comparison refuses an interval in which
+Kraken charged for an open position (`margin_rollover_unproven`).
 
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
 private `Ledgers` and `TradeBalance` evidence on the account observer's own
@@ -1398,8 +1399,12 @@ unsupported postings instead replace it with an incomplete evaluation.
 This write uses the same one-second wallet lock budget as a certified result.
 Replaying a committed observation generates no new publication or drift event.
 The current implementation bounds history and loan observations to 24 hours.
-Transfers, borrowing and leveraged executions require evidence outside this
-cash comparison. A standalone snapshot cannot replace a settled capture.
+Transfers and borrowing require evidence outside this comparison. A trade with
+leverage is compared if one fill opened the position and one fill closed all of
+it in the interval. Its fee and result have to agree with Kraken's rows, and
+what Kraken took to pay for them has to agree with the price of the trade.
+`margin_round_trips.py` names every other shape, and each of them is refused.
+A standalone snapshot cannot replace a settled capture.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as

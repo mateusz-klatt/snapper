@@ -30,16 +30,28 @@ from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 _CONTRADICTORY_REASONS = frozenset(
     {
         "account_capture_checks_failed",
+        "ambiguous_trade_legs",
         "cash_account_holds_disagree",
         "cash_account_native_totals_disagree",
         "cash_loan_credit_not_excluded",
         "cash_loan_posting_seen",
         "cash_opening_ledger_balance_mismatch",
         "credit_used",
+        "margin_conversion_rate_unproven",
+        "margin_conversion_unproven",
         "margin_execution",
+        "margin_fill_order_unproven",
         "margin_not_excluded",
+        "margin_partial_close_unproven",
+        "margin_position_open",
+        "margin_rollover_unproven",
+        "margin_split_opening_unproven",
+        "margin_third_asset_conversion_unproven",
         "open_orders_not_excluded",
+        "rounding_unproven",
+        "unattributed_trade_legs",
         "unsupported_posting",
+        "unsupported_result_asset",
     }
 )
 
