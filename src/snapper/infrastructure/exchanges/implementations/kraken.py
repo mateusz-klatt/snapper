@@ -139,6 +139,8 @@ from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
+from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
+from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
@@ -1098,6 +1100,9 @@ class KrakenExchangeClient(ExchangeClientBase):
     _trade_candle_fold_since: float | None = None
     """Monotonic start of the current trade builder, or None before the first."""
 
+    _private_rest_started: float = 0.0
+    """Event loop time when the current request took the nonce lock."""
+
     _private_rest_waiters: int = 0
     """Private requests that wait for their turn. Background reads stand back meanwhile."""
 
@@ -1375,12 +1380,13 @@ class KrakenExchangeClient(ExchangeClientBase):
         points = limit.points(operation)
         if _ACCOUNT_READING.get():
             return _PrivateTurn(operation, points, limit.order_ceiling)
+        ceiling = limit.read_ceiling - int(operation == "cut:GetApiKeyInfo")
         client = None if target is None else target.client
         if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
-            return _PrivateTurn(operation, points, limit.read_ceiling)
+            return _PrivateTurn(operation, points, ceiling)
         cost = _CCXT_LEDGERS_COST if operation == "privatePostLedgers" else _CCXT_READ_COST
         pause_ms = client.rateLimit * cost
-        return _PrivateTurn(operation, points, limit.read_ceiling, client, pause_ms)
+        return _PrivateTurn(operation, points, ceiling, client, pause_ms)
 
     async def connect(self) -> None:
         """Establish REST connection to Kraken exchange.
@@ -3127,11 +3133,16 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if self._wallet_account_id is None:
             result = await self._read_oneshot_private_result("GetApiKeyInfo", {}, queue=queue)
-            account_id = result.get("iban")
-            if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
-                raise ValueError("Kraken did not identify the account of this API key")
-            self._wallet_account_id = account_id
+            self._wallet_account_id = self._validated_account_id(result)
         return self._wallet_account_id
+
+    @staticmethod
+    def _validated_account_id(result: dict[str, object]) -> str:
+        """Accept only a complete Kraken account identifier."""
+        account_id = result.get("iban")
+        if not isinstance(account_id, str) or not _WALLET_ACCOUNT_ID.fullmatch(account_id):
+            raise ValueError("Kraken did not identify the account of this API key")
+        return account_id
 
     async def read_wallet_open_orders(self) -> tuple[WalletVenueOrder, ...]:
         """Read the complete native Kraken working set, or fail if any order is unreadable.
@@ -3355,6 +3366,51 @@ class KrakenExchangeClient(ExchangeClientBase):
             balances[asset] = Decimal(str(raw_amount))
         return balances
 
+    async def _read_cut[ResultT](
+        self, endpoint: CutEndpoint, parse: Callable[[object], ResultT]
+    ) -> ResultT:
+        """Keep the deadline inside the private invocation, even after caller cancellation.
+
+        A cut has its own operation names. The key lookup must leave an extra
+        counter point for an order that still needs the ID if this lookup fails.
+        """
+
+        async def send(params: dict[str, object]) -> object:
+            """Start the deadline at lock acquisition, including the first scheduling delay."""
+            return await read_cut_payload(
+                self._get_ledger_ccxt_client(),
+                endpoint,
+                params,
+                started_at=self._private_rest_started,
+            )
+
+        return await self._read_private_ledger_payload(
+            send,
+            {},
+            f"cut:{endpoint}",
+            parse,
+            egress_kind="private_direct_read",
+        )
+
+    async def read_cut_account_id(self) -> str:
+        """Identify the account without queueing behind any pending private request.
+
+        Returns:
+            The same validated identifier used by the order path.
+        """
+        if self._wallet_account_id is None:
+            result = await self._read_cut("GetApiKeyInfo", parse_kraken_private_result)
+            self._wallet_account_id = self._validated_account_id(result)
+        return self._wallet_account_id
+
+    async def read_cut_trade_balance(self) -> KrakenTradeBalance:
+        """Read margin totals within a single background request deadline.
+
+        Returns:
+            The same trade balance fields as a regular ledger observation.
+        """
+        return await self._read_cut("TradeBalance", parse_trade_balance_payload)
+
     async def read_account_reply(self, reply: KrakenAccountReply) -> dict[str, object]:
         """Read one reply about the account in the background, as Kraken sent it.
 
@@ -3374,7 +3430,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
             ValueError: When Kraken returned an error or the result is malformed.
         """
-        return await self._read_oneshot_private_result(reply, {}, queue=False)
+        return await self._read_cut(reply, parse_kraken_private_result)
 
     def ledger_asset(self, asset: str) -> str:
         """Decode the asset of a ledger entry like the asset of a balance.
@@ -5641,6 +5697,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         holder = self._private_rest_holder
         wait_seconds = await self._enter_private_rest(turn)
         self._private_rest_holder = turn.operation
+        self._private_rest_started = asyncio.get_running_loop().time()
         try:
             if wait_seconds >= _PRIVATE_REST_LOCK_WAIT_WARN_S:
                 logger.warning(

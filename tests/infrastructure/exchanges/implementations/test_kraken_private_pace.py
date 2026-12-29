@@ -17,6 +17,7 @@ from datetime import datetime
 from typing import Final
 
 import ccxt
+import httpx
 import pytest
 
 from snapper.application.portfolio import margin_cut_capture
@@ -90,6 +91,7 @@ class _Venue:
         self.now = 0.0
         self.sent: list[tuple[float, str]] = []
         self.refused: list[str] = []
+        self.delays: dict[str, float] = {}
         self._order = itertools.count()
         self._due: list[tuple[float, int, asyncio.Future[None]]] = []
         self.client = KrakenExchangeClient("key", base64.b64encode(b"secret").decode())
@@ -99,6 +101,7 @@ class _Venue:
         monkeypatch.setattr(kr, "_wall_clock_ms", self._milliseconds)
         monkeypatch.setattr(time, "sleep", self._block)
         monkeypatch.setattr(self.client, "_dispatch_blocking", self._dispatch)
+        monkeypatch.setattr(httpx.AsyncClient, "send", self._cut_answer)
         for connection in (self.client._ccxt_client, self.client._get_ledger_ccxt_client()):
             monkeypatch.setattr(connection, "milliseconds", self._milliseconds)
             monkeypatch.setattr(connection, "fetch", self._answer)
@@ -127,6 +130,14 @@ class _Venue:
             return func(*args, **kwargs)
         finally:
             await self.sleep(_ROUND_TRIP_S)
+
+    async def _cut_answer(self, request: httpx.Request, **kwargs: object) -> httpx.Response:
+        """Let the real signer send a cut query to the same fake exchange."""
+        assert kwargs["stream"] and request.headers["API-Sign"] and request.content
+        endpoint = request.url.path.rsplit("/", 1)[1]
+        answer = self._answer(str(request.url))
+        await self.sleep(self.delays.get(endpoint, _ROUND_TRIP_S))
+        return httpx.Response(200, request=request, json=answer)
 
     def _note(self, endpoint: str) -> None:
         """Remember a request."""
@@ -187,6 +198,7 @@ class _Venue:
     async def read_for_order(self) -> None:
         """Read the account as the wallet fence does."""
         with self.client.account_reading():
+            await self.client.read_wallet_account_id()
             await self.client.read_wallet_working_orders()
             await self.client.read_wallet_spot_totals()
             await self.client.read_wallet_margin_sizes()
@@ -531,6 +543,33 @@ async def test_an_order_overtakes_an_account_capture(
     assert rested.endpoints() == [*_CAPTURE_READS[:2], *_ORDER_READS, *_CAPTURE_READS[2:]]
 
 
+async def test_slow_capture_cannot_delay_an_order_for_a_socket_timeout(
+    rested: _Venue, capture: MarginCutRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the wait of an order short even when the exchange stops answering.
+
+    Given: The second background request stalls for the ledger socket timeout.
+    When: An order starts reading the same account.
+    Then: The capture fails, and the order starts within two seconds with no overlapping calls.
+    """
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: rested.now)
+    rested.delays["BalanceEx"] = rested.client._get_ledger_ccxt_client().timeout / 1000
+    work = asyncio.create_task(capture_margin_cut(capture))
+    await rested.pass_time(3.1)
+    assert rested.endpoints() == _CAPTURE_READS[:2]
+    arrived = rested.now
+    order = asyncio.create_task(rested.read_for_order())
+    await rested.pass_time(1.5)
+    assert not order.done()
+    assert rested.endpoints() == _CAPTURE_READS[:2]
+    await rested.pass_time(0.35)
+    await rested.finish(order)
+    result = await rested.finish(work)
+    assert rested.times("OpenOrders")[0] - arrived <= 2
+    assert (result.reason, result.capture) == ("balances_unavailable", None)
+    assert rested.endpoints() == [*_CAPTURE_READS[:2], *_ORDER_READS]
+
+
 async def test_an_account_capture_takes_turns_with_the_loss_guard(
     rested: _Venue, capture: MarginCutRequest
 ) -> None:
@@ -593,3 +632,81 @@ async def _ignore_busy(read: Callable[[], Awaitable[object]]) -> None:
     """Run a background read that gives up when the connection is busy."""
     with contextlib.suppress(PrivateRestBusyError):
         await read()
+
+
+@pytest.mark.parametrize("pacing", [True, False])
+async def test_cut_does_not_spend_the_point_for_a_cold_order(
+    rested: _Venue, capture: MarginCutRequest, pacing: bool
+) -> None:
+    """Even a cold order can read the whole account at once.
+
+    Given: The key has room for exactly the four reads of a cold order.
+    When: A cut tries to discover the account and an order follows.
+    Then: The order takes all four points immediately and the capture waits.
+    """
+    client = rested.client
+    client._ccxt_kwargs["enableRateLimit"] = pacing
+    client._call_counter.add(round(_LOWEST.read_ceiling) - 1)
+    work = asyncio.create_task(capture_margin_cut(capture))
+    await rested.pass_time(0.1)
+    assert not rested.sent
+    arrived = rested.now
+    await rested.finish(rested.read_for_order())
+    assert rested.now - arrived == pytest.approx(4 * _ROUND_TRIP_S)
+    assert rested.endpoints() == ["GetApiKeyInfo", *_ORDER_READS]
+    assert (await rested.finish(work)).capture is not None
+    assert await client.read_cut_account_id() == _ANSWERS["GetApiKeyInfo"]["iban"]
+
+
+async def test_cancelled_cut_keeps_nonce_until_request_ends(
+    rested: _Venue, capture: MarginCutRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel the observer while its first query is still on the wire.
+
+    Given: A stalled account lookup and room for that lookup and one cold order.
+    When: The observer is cancelled and an order needs the same key.
+    Then: The in-flight request ends first and the order starts within its allowance.
+    """
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: rested.now)
+    rested.client._call_counter.add(round(_LOWEST.read_ceiling) - 2)
+    rested.delays["GetApiKeyInfo"] = 10
+    work = asyncio.create_task(capture_margin_cut(capture))
+    await rested.pass_time(0.1)
+    work.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await work
+    assert rested.client.private_rest_busy()
+    arrived = rested.now
+    order = asyncio.create_task(rested.read_for_order())
+    await rested.pass_time(1.5)
+    assert rested.endpoints() == ["GetApiKeyInfo"]
+    await rested.pass_time(0.3)
+    await rested.finish(order)
+    assert rested.endpoints() == ["GetApiKeyInfo", "GetApiKeyInfo", *_ORDER_READS]
+    assert rested.now - arrived <= 2 + 4 * _ROUND_TRIP_S
+    assert not rested.client.private_rest_busy()
+
+
+async def test_cut_refusal_fills_counter_before_next_order(
+    rested: _Venue, capture: MarginCutRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the exchange's own rate limit in force.
+
+    Given: A capture that the exchange refuses because the key exhausted its allowance.
+    When: An order follows on that key.
+    Then: The capture does not retry and the order respects the full counter.
+    """
+
+    async def refuse(request: httpx.Request, **kwargs: object) -> httpx.Response:
+        """Reject the account lookup using Kraken's API error."""
+        del kwargs
+        return httpx.Response(200, request=request, json={"error": ["EAPI:Rate limit exceeded"]})
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", staticmethod(refuse))
+    result = await rested.finish(capture_margin_cut(capture))
+    assert result.reason == "account_identity_unavailable"
+    assert rested.client._call_counter.level == _LOWEST.maximum
+    started = rested.now
+    await rested.finish(rested.read_for_order())
+    assert rested.times("GetApiKeyInfo") == pytest.approx([started + 4 * _POINT_S])
+    assert rested.client._circuit_failures == 0
