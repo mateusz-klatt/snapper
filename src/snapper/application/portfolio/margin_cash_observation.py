@@ -258,4 +258,4 @@ async def run_margin_cash_observation(
         return MarginCashObservationResult(pending, receipt, reason)
     except Exception as exc:
         logger.warning("Kraken ledger observation failed ({})", type(exc).__name__)
-        return MarginCashObservationResult(pending, None, "observation_failed")
+        return MarginCashObservationResult(pending, None, reason or "observation_failed")

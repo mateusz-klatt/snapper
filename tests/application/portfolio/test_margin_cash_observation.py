@@ -520,14 +520,14 @@ async def test_failing_ledger_is_not_retried(
 
     Given a committed or rejected capture,
     When the ledger request times out,
-    Then the failure is contained and the request is never repeated.
+    Then a prior failed cash check remains visible and the request is never repeated.
     """
     if rejected:
         cycle.client.read_cut_trade_balance.return_value = replace(_FLAT, m="1")
     ledger = AsyncMock(side_effect=TimeoutError)
     monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", ledger)
     result = await run_margin_cash_observation(cycle.request)
-    assert result.reason == "observation_failed"
+    assert result.reason == ("account_capture_checks_failed" if rejected else "observation_failed")
     assert (result.pending is None) is rejected
     assert len(cycle.watches) == 1
     ledger.assert_awaited_once()

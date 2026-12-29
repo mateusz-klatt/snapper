@@ -105,10 +105,10 @@ async def _settle(
     cycle: MarginCashCycle, watch: MarginCashWatch, result: MarginCashObservationResult
 ) -> MarginCashProcessingResult:
     """Submit only the current uninterrupted capture and its exact settled receipt."""
-    if watch.order_changed():
-        return MarginCashProcessingResult("incomplete", "order_interrupted_capture")
     if result.reason is not None:
         return MarginCashProcessingResult("incomplete", result.reason)
+    if watch.order_changed():
+        return MarginCashProcessingResult("incomplete", "order_interrupted_capture")
     pending = result.pending
     if pending is None or result.receipt is None or not cycle.owns(pending):
         return MarginCashProcessingResult("incomplete", "capture_superseded")
@@ -197,6 +197,8 @@ async def run_margin_cash_poll(
     )
     cycle = MarginCashCycle(repository, identity, method, attempt["bus_time"], _now)
     outcome = await _run_cycle(cycle, watch, boundary)
+    if outcome.replayed:
+        return MarginCashPublication(False)
     if outcome.reconciliation_state_id is not None:
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"

@@ -1781,8 +1781,10 @@ cash comparison for an unleveraged interval. The first accepted reading
 establishes the opening and reports `incomplete` with
 `awaiting_closing_capture` until a later reading can be compared.
 The observer keeps an existing authoritative verdict during a skipped check.
-Without that authority, missing evidence or an unsupported posting produces
-`incomplete`. A standalone snapshot without the corresponding private
+A new private balance conflict, a failed cash-only check or an unsupported
+posting produces `incomplete` even during the previous verdict's lifetime.
+Without an authoritative verdict, missing evidence also yields `incomplete`.
+A standalone snapshot without the corresponding private
 capture reports `capture_unavailable`. Historical rows with the error
 `margin_ledger_replay_not_implemented` still display as `unsupported`.
 The original balance deadline and the current account, credential and

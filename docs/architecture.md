@@ -1392,8 +1392,11 @@ the corresponding terminal receipt. The writer verifies the dated loan
 observations and continuous ledger history. A first accepted capture establishes
 the opening. A later one can compare balances, local fills and postings with
 the native Kraken asset and pair metadata already loaded by the client.
-Incomplete attempts preserve an earlier verdict while it remains authoritative.
-Their write uses the same one-second wallet lock budget as a certified result.
+Skipped attempts preserve an earlier verdict while it remains authoritative.
+Conflicting private totals, a failed no-credit or flat-account check, and
+unsupported postings instead replace it with an incomplete evaluation.
+This write uses the same one-second wallet lock budget as a certified result.
+Replaying a committed observation generates no new publication or drift event.
 The current implementation bounds history and loan observations to 24 hours.
 Transfers, borrowing and leveraged executions require evidence outside this
 cash comparison. A standalone snapshot cannot replace a settled capture.

@@ -27,44 +27,49 @@ from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import _PortfolioReconciliationWriteContext
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 
-_PUBLIC_REASONS = frozenset(
+_CONTRADICTORY_REASONS = frozenset(
     {
         "account_capture_checks_failed",
+        "cash_account_native_totals_disagree",
+        "cash_loan_credit_not_excluded",
+        "cash_loan_posting_seen",
+        "cash_opening_ledger_balance_mismatch",
+        "credit_used",
+        "margin_execution",
+        "margin_not_excluded",
+        "open_orders_not_excluded",
+        "unsupported_posting",
+    }
+)
+
+_PUBLIC_REASONS = _CONTRADICTORY_REASONS | frozenset(
+    {
         "awaiting_closing_capture",
         "balances_unavailable",
         "capture_superseded",
         "capture_unavailable",
         "cash_account_balance_not_comparable",
         "cash_account_currency_mapping_unproven",
-        "cash_account_native_totals_disagree",
         "cash_capture_expired",
         "cash_comparison_unproven",
         "cash_loan_baseline_missing",
-        "cash_loan_credit_not_excluded",
         "cash_loan_history_unproven",
         "cash_loan_observation_expired",
-        "cash_loan_posting_seen",
         "cash_native_history_unproven",
-        "cash_opening_ledger_balance_mismatch",
         "cash_primary_cut_unproven",
-        "credit_used",
         "cut_local_prefix_moved",
         "cut_window_before_balance",
         "ledger_backlog",
         "ledger_cursor_gap",
         "ledger_permission_missing",
-        "margin_execution",
-        "margin_not_excluded",
         "missing_anchor",
         "missing_ledger_receipt",
         "native_cash_asset_catalog_missing",
         "observation_failed",
-        "open_orders_not_excluded",
         "open_orders_unavailable",
         "order_interrupted_capture",
         "settlement_interrupted",
         "trade_balance_unavailable",
-        "unsupported_posting",
         "window_history_unproven",
     }
 )
@@ -231,7 +236,8 @@ async def record_margin_cash_fallback(
             return None
         if await repository._find_portfolio_reconciliation_replay(session, evaluation) is not None:
             return None
-        if await _prior_verdict_is_current(session, context, evaluated_at):
+        current = await _prior_verdict_is_current(session, context, evaluated_at)
+        if current and request.reason not in _CONTRADICTORY_REASONS:
             return None
         await repository._write_locked_portfolio_reconciliation(session, evaluation, context)
         await session.commit()

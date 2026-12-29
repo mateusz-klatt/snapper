@@ -246,3 +246,46 @@ async def test_an_unbound_receipt_has_no_settlement_authority(item: _Cycle) -> N
         cycle, _watch(item), MarginCashObservationResult(None, item.receipt, None)
     )
     assert result.status == "incomplete" and result.reason == "capture_superseded"
+
+
+@pytest.mark.parametrize("opening", [True, False])
+async def test_committed_replay_never_republishes_or_generates_a_weak_result(
+    item: _Cycle, opening: bool
+) -> None:
+    """Honor the writer's idempotent reply after recovering a prior commit.
+
+    Given: The same opening or verdict was already recorded by the writer.
+    When: The poll observes the writer's replay flag.
+    Then: It neither announces a change nor publishes another incomplete observation.
+    """
+    outcome = poll.MarginCashProcessingResult(
+        "opening_recorded" if opening else "matched",
+        reconciliation_state_id=None if opening else 42,
+        replayed=True,
+    )
+    with (
+        patch.object(poll, "_run_cycle", return_value=outcome),
+        patch.object(poll, "record_margin_cash_fallback") as fallback,
+    ):
+        assert await _run(item) == poll.MarginCashPublication(False)
+    fallback.assert_not_awaited()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_late_order_cannot_hide_a_contradictory_capture(item: _Cycle, conflict: bool) -> None:
+    """Keep the original refusal when the order counter moves after a private read.
+
+    Given: The account read either succeeded or revealed a positive margin balance.
+    When: An order starts before the settlement step can run.
+    Then: The earlier contradiction takes priority over an ordinary interruption.
+    """
+    method = await current_margin_cash_method(item.repo, WALLET)
+    assert method is not None
+    cycle = MarginCashCycle(item.repo, item.request.identity, method, NOW, lambda: item.at)
+    reason = "account_capture_checks_failed" if conflict else None
+    item.interrupted = True
+    result = await poll._settle(
+        cycle, _watch(item), MarginCashObservationResult(None, item.receipt, reason)
+    )
+    assert result.status == "incomplete"
+    assert result.reason == (reason or "order_interrupted_capture")

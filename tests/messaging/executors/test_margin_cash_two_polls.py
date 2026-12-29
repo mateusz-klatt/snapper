@@ -229,3 +229,65 @@ async def test_interrupted_or_inconsistent_opening_stays_incomplete(
         assert row.margin_certificate_public_id is None
         disposition = (await session.scalars(select(PortfolioMarginCashPendingDisposition))).one()
         assert disposition.status == "refused" and disposition.reason == reason
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("raw", "cash_account_native_totals_disagree"),
+        ("credit", "account_capture_checks_failed"),
+    ],
+)
+async def test_conflicting_third_capture_disarms_unexpired_match(
+    seeded_wallet: cash._Run, fault: str, reason: str
+) -> None:
+    """Distinguish a contradictory capture from a missed check on the same account.
+
+    Given: Two quiet cash readings already established a fresh authoritative match.
+    When: Ordinary totals stay equal but a new private read shows different cash or credit.
+    Then: The old verdict remains in history and is no longer presented as authoritative.
+    """
+    run = seeded_wallet
+    await cash._ledger_receipt(run, cash._Cycle(0, account_read=0, logical_start=0, end=30), None)
+    service, client = _configured_executor(run)
+    start = run.origin + timedelta(seconds=120, microseconds=125_000)
+    with (
+        freeze_time_around_running_loop(start) as clock,
+        patch.object(margin_cash_poll, "asyncio", wraps=asyncio) as poll_loop,
+        patch.object(margin_cash_poll, "margin_cash_asset_catalog", return_value=cash._CATALOG),
+        patch.object(service, "_schedule_account_state_changed"),
+        patch.object(service, "_schedule_portfolio_drift_notification"),
+    ):
+        poll_loop.sleep = AsyncMock(side_effect=clock.tick)
+        assert await service._observe_account_once()
+        opening_id = await _opening(run)
+        clock.move_to(start + timedelta(seconds=200))
+        assert await service._observe_account_once()
+        await _assert_match(run, opening_id)
+        clock.move_to(start + timedelta(seconds=400))
+        if fault == "raw":
+            client.read_account_reply.side_effect = {
+                "BalanceEx": {"ZEUR": {"balance": "20.0000", "hold_trade": "0.0000"}},
+                "OpenPositions": {},
+                "OpenOrders": {"open": {}},
+            }.__getitem__
+        else:
+            client.read_cut_trade_balance.return_value = KrakenTradeBalance(
+                "10.00", "10.00", "0", "0", "0", "0", None, "1.00"
+            )
+        assert await service._observe_account_once()
+        (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
+            [run.scope.wallet_public_id]
+        )
+        view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
+        assert view.effective_status == "incomplete" and not view.is_authoritative
+        assert view.error == reason
+        async with run.repository.session() as session:
+            rows = select(PortfolioReconciliationObservation).order_by(
+                PortfolioReconciliationObservation.id
+            )
+            _, previous, latest = (await session.scalars(rows)).all()
+            assert previous.account_authoritative_until is not None
+            assert previous.account_authoritative_until > datetime.now(UTC)
+            assert previous.evaluation_status == "matched"
+            assert latest.margin_certificate_public_id is None
