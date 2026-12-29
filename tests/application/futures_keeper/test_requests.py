@@ -11,6 +11,8 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from functools import partial
+from uuid import uuid7
 
 import pytest
 
@@ -20,6 +22,7 @@ from snapper.application.futures_keeper.requests import KeeperRequestError
 from snapper.application.futures_keeper.requests import KeeperRequestUnknownError
 from snapper.application.futures_keeper.requests import describe
 from snapper.application.futures_keeper.settings import KeeperRequest
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
@@ -32,6 +35,7 @@ from snapper.core.json_types import JsonObject
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import OWNER_ACTOR
 from tests.application.futures_keeper.fakes import PRICE
@@ -55,7 +59,9 @@ class Office:
         self.clock = FakeClock(at("12:00"))
         self.tables = FakeTables()
         self.kraken = FakeKraken(self.tables, self.clock)
-        self.loop = FuturesTargetKeeper(self.tables, self.kraken, WALLET, self.clock)
+        self.loop = FuturesTargetKeeper(
+            self.tables, self.kraken, WALLET, self.clock, credential=LOADED
+        )
         self.is_alive = True
         self.lines: list[str] = []
         self.desk = KeeperDesk(self.tables, self.clock, self.wait, self.lines.append)
@@ -173,6 +179,136 @@ async def test_live_close_refuses_global_flatten_of_strategy_round(office: Offic
     with pytest.raises(KeeperRequestError, match="live close requires a manual open handle"):
         await office.desk.close(office.request(None, mode="live"))
     assert office.kraken.sizes[ETH] == LOT
+
+
+async def test_close_needs_the_id_of_a_test_of_the_same_contract(office: Office) -> None:
+    """Never close the position in one contract with a command for another one.
+
+    Given: An open test of ETH that was asked to close once before.
+    When: An operator asks to close BTC with the ID of this test, then to close ETH with an
+        unknown ID, with something that isn't an ID, and with the ID of a request to close.
+    Then: Every command is refused with its reason, nothing is stored, and the position stays.
+        With the right contract and ID it is closed.
+    """
+    await office.desk.start_test(office.request(), reference_price=PRICE)
+    [opening] = office.tables.manual_requests
+    office.is_alive = False
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether"):
+        await office.desk.close(office.request(None))
+    [_, waiting] = office.tables.manual_requests
+    of_eth = "this request ID is a test of ETH-USD-PERP"
+    unknown = "no test has this request ID"
+    for instrument, request_id, message in (
+        (BTC, opening, of_eth),
+        (ETH, str(uuid7()), unknown),
+        (ETH, "an old note", unknown),
+        (ETH, waiting, unknown),
+    ):
+        with pytest.raises(KeeperRequestError, match=f"^Nothing was asked for: {message}$"):
+            await office.desk.close(
+                office.request(None, instrument=instrument), request_id=request_id
+            )
+    assert list(office.tables.manual_requests) == [opening, waiting]
+    assert office.kraken.sizes[ETH] == SIZE
+    office.tables.manual_requests.pop(waiting)
+    office.is_alive = True
+    assert await office.desk.close(office.request(None), request_id=opening) == (
+        "The position is closed."
+    )
+
+
+async def test_repeated_opening_answers_for_its_first_request(office: Office) -> None:
+    """Say what became of the first request instead of calling it an obstacle.
+
+    Given: An open test that was asked for with a key.
+    When: An operator repeats the same command, while the test holds its position, while the
+        switch is off, and after the end of the test.
+    Then: Each time the answer is about the first request, and no order follows.
+    """
+    ask = partial(
+        office.desk.start_test, reference_price=PRICE, wallet_public_id=WALLET, idempotency_key="k"
+    )
+    first = await ask(office.request())
+    [stored] = office.tables.manual_requests
+    office.lines.clear()
+    assert await ask(office.request()) == first
+    assert office.lines[0] == (
+        f"This key has the request {stored} already. Nothing new is asked for."
+    )
+    office.tables.instructions = replace(office.tables.instructions, switch="off")
+    assert await ask(office.request()) == first
+    office.clock.now += timedelta(minutes=2)
+    assert await office.desk.close(office.request(None)) == "The position is closed."
+    assert await ask(office.request()) == "The test is already closed."
+    assert len([record for record in office.kraken.sent if record.order.purpose == "open"]) == 1
+
+
+async def test_repeated_close_answers_for_its_first_request(office: Office) -> None:
+    """Say what became of the first request to close, also after the test is over.
+
+    Given: A test that was closed with a key.
+    When: An operator repeats the command, with the ID of the test and without.
+    Then: The answer is about the first request, and nothing new is stored.
+    """
+    await office.desk.start_test(office.request(), reference_price=PRICE)
+    [opening] = office.tables.manual_requests
+    office.clock.now += timedelta(minutes=2)
+    close = partial(office.desk.close, idempotency_key="c")
+    assert await close(office.request(None), request_id=opening) == "The position is closed."
+    stored = dict(office.tables.manual_requests)
+    assert await close(office.request(None), request_id=opening) == "The position is closed."
+    assert await close(office.request(None)) == "The position is closed."
+    with pytest.raises(KeeperRequestError, match="belongs to a different request"):
+        await close(office.request(None), request_id=str(uuid7()))
+    assert office.tables.manual_requests == stored
+
+
+async def test_key_of_another_request_is_refused(office: Office) -> None:
+    """Don't answer for a request that isn't the one of the command.
+
+    Given: An open test that was asked for with a key.
+    When: An operator uses the key for another size, side, contract or wallet, for a request
+        to close, or with something that isn't a wallet.
+    Then: Every command is refused, and nothing is stored.
+    """
+    await office.desk.start_test(office.request(), reference_price=PRICE, idempotency_key="k")
+    stored = dict(office.tables.manual_requests)
+    same = office.request()
+    different = "^Nothing was asked for: this idempotency key belongs to a different request$"
+    for request, wallet, message in (
+        (same.model_copy(update={"size": SIZE * 2}), None, different),
+        (office.request(SELL), None, different),
+        (office.request(instrument=BTC), None, different),
+        (same, str(uuid7()), different),
+        (same, "my wallet", "^Nothing was asked for: "),
+    ):
+        with pytest.raises(KeeperRequestError, match=message):
+            await office.desk.start_test(
+                request, reference_price=PRICE, wallet_public_id=wallet, idempotency_key="k"
+            )
+    with pytest.raises(KeeperRequestError, match=different):
+        await office.desk.close(office.request(None), idempotency_key="k")
+    assert office.tables.manual_requests == stored
+    assert len(office.kraken.sent) == 1
+
+
+async def test_opening_without_an_answer_is_not_called_refused(office: Office) -> None:
+    """Tell an operator that nobody knows the outcome, not that Kraken said no.
+
+    Given: A request that ended with an unknown outcome.
+    When: An operator repeats the command with its key.
+    Then: The answer says that nobody knows it, and that nothing is left.
+    """
+    await office.desk.start_test(office.request(), reference_price=PRICE, idempotency_key="k")
+    [stored] = office.tables.manual_requests
+    office.tables.manual_requests[stored] = replace(
+        office.tables.manual_requests[stored],
+        status="refused",
+        refusal_code=OPENING_UNKNOWN_REASON,
+        opened_at=None,
+    )
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether Kraken executed"):
+        await office.desk.start_test(office.request(), idempotency_key="k")
 
 
 async def test_closing_reports_a_position_that_stays_open(office: Office) -> None:

@@ -28,9 +28,11 @@ from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import is_strategy_window_active
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_keeper_requests import canonical_uuid
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import TEST_PATIENCE
 from snapper.core.futures_target_keeper import KeeperMode
@@ -293,6 +295,11 @@ def _unknown(error: Exception) -> KeeperRequestUnknownError:
     )
 
 
+def _is_it(named: str | None, stored: str | None) -> bool:
+    """Report whether an operator named the stored ID, or named none."""
+    return named is None or canonical_uuid(named, "the ID") == stored
+
+
 def _name(request: KeeperRequest) -> str:
     """Name a request for an operator."""
     what = "request to close" if request.side is None else "test of"
@@ -409,6 +416,42 @@ class KeeperDesk:
                 news = f"its opening order got the answer {last.outcome or 'none so far'}"
         raise KeeperRequestError(f"The test holds nothing: {news}")
 
+    async def _find_first(
+        self,
+        request: KeeperRequest,
+        *,
+        wallet_public_id: str | None,
+        request_id: str | None,
+        idempotency_key: str | None,
+    ) -> LiveManualRequest | None:
+        """Find what the operator has asked for with the same key before, or return None.
+
+        This comes before every other check. Otherwise a repeated command would meet its own
+        first request as an obstacle, and nobody would learn what became of that one.
+        """
+        if idempotency_key is None:
+            return None
+        first = await self.tables.find_live_request_by_idempotency_key(
+            request.asked_by, idempotency_key
+        )
+        if first is None:
+            return None
+        asked = (request.instrument, request.side, request.size)
+        try:
+            is_same = (
+                (first.instrument, first.side, first.size) == asked
+                and _is_it(wallet_public_id, first.wallet_public_id)
+                and _is_it(request_id, first.parent_open_public_id)
+            )
+        except KeeperRequestStoreError as error:
+            raise KeeperRequestError(f"Nothing was asked for: {error}") from error
+        if not is_same:
+            raise KeeperRequestError(
+                "Nothing was asked for: this idempotency key belongs to a different request"
+            )
+        self.say(f"This key has the request {first.public_id} already. Nothing new is asked for.")
+        return first
+
     async def _start_live_test(
         self,
         request: KeeperRequest,
@@ -419,6 +462,14 @@ class KeeperDesk:
     ) -> str:
         """Enqueue a durable live manual open request and wait for the keeper outcome."""
         stamped = request.model_copy(update={"asked_at": self.clock()})
+        first = await self._find_first(
+            stamped,
+            wallet_public_id=wallet_public_id,
+            request_id=None,
+            idempotency_key=idempotency_key,
+        )
+        if first is not None:
+            return await self._wait_live_open(first.public_id, stamped)
         state = await self.read()
         obstacle = self._find_obstacle(state, stamped) or _find_strategy_time(state, stamped)
         if obstacle is not None:
@@ -491,6 +542,11 @@ class KeeperDesk:
                     f"It ends by itself at {bound.ends_at.isoformat()}."
                 )
             return f"The test is open (request {current.public_id})."
+        if current.status == "refused" and current.refusal_code == OPENING_UNKNOWN_REASON:
+            raise KeeperRequestError(
+                "Nobody knows whether Kraken executed the opening order. "
+                "The account holds nothing of it any more"
+            )
         if current.status == "refused":
             raise KeeperRequestError(f"The test is refused: {current.refusal_code}")
         if current.status == "expired":
@@ -560,9 +616,20 @@ class KeeperDesk:
         environment: str,
         request_id: str | None,
     ) -> str | None:
-        """Resolve the originating live manual open UUID to close, or None when flat."""
+        """Resolve the originating live manual open UUID to close, or None when flat.
+
+        A request that is named by its ID has to be a test of the named contract. Otherwise a
+        wrong ID would close the position in the other one.
+        """
         if request_id is not None:
-            return request_id
+            named = await self.tables.get_live_request(request_id)
+            if named is None or named.action != "open":
+                raise KeeperRequestError("Nothing was asked for: no test has this request ID")
+            if named.instrument != request.instrument:
+                raise KeeperRequestError(
+                    f"Nothing was asked for: this request ID is a test of {named.instrument}"
+                )
+            return named.public_id
         active = await self.tables.list_active_live_requests(
             wallet_public_id,
             "production" if environment == "production" else "demo",
@@ -596,13 +663,21 @@ class KeeperDesk:
         idempotency_key: str | None,
     ) -> str:
         """Enqueue a scoped durable child close for one live manual open handle."""
+        first = await self._find_first(
+            request,
+            wallet_public_id=wallet_public_id,
+            request_id=request_id,
+            idempotency_key=idempotency_key,
+        )
+        if first is not None:
+            return await self._wait_live_close(first.public_id)
         try:
             binding = await self.tables.resolve_live_binding(wallet_public_id=wallet_public_id)
+            target_open_id = await self._resolve_live_close_target(
+                request, binding.wallet_public_id, binding.environment, request_id
+            )
         except KeeperRequestStoreError as error:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
-        target_open_id = await self._resolve_live_close_target(
-            request, binding.wallet_public_id, binding.environment, request_id
-        )
         if target_open_id is None:
             return "Nothing was open."
         try:
@@ -619,11 +694,15 @@ class KeeperDesk:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
         except Exception as error:
             raise _unknown(error) from error
+        return await self._wait_live_close(stored.public_id)
+
+    async def _wait_live_close(self, request_id: str) -> str:
+        """Poll a durable live close request until the loop has closed the position."""
         self.say("Waiting until the loop has closed the position, about two minutes.")
         started_at = self.clock()
         while self.clock() - started_at < ANSWER_PATIENCE:
             await self.sleep(POLL_SECONDS)
-            current = await self._look_live_request(stored.public_id)
+            current = await self._look_live_request(request_id)
             if current is None:
                 continue
             if current.status == "closed":

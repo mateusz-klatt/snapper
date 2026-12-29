@@ -11,8 +11,21 @@ rules can't keep themselves:
   and never from the retired ``futures_keeper_request`` setting.
 - A closing order leaves even if the database is away. Its records are stored later.
 - Kraken is asked for the fills of every order without an answer before the next step.
+- A test by hand runs only with the key that its request was made with, and its position is
+  touched only with a key of the same account. The key in memory counts for that, not the
+  one that the database has by now.
+- A request ends only on a stored fact about exactly its own order.
 - What can't be read is unknown and never zero. An error with one contract doesn't keep the
   loop from closing the position in the other one.
+
+Three things are known and accepted:
+
+- An opening order whose record was stored just before the stop was set can still reach
+  Kraken. It counts as an order on its way, and the stop finds it in the records.
+- A closing order without an answer is followed by another one with a new ID. All closing
+  orders are reduce-only, so a second one can't open anything.
+- Nothing here protects two loops at the same time, or two accounts in one wallet, from each
+  other. Production runs exactly one loop for one wallet with one account.
 """
 
 import asyncio
@@ -50,7 +63,8 @@ from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
-from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_target_keeper import BLIND_LOOKS
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
@@ -108,6 +122,16 @@ LOSS_LIMIT_REACHED: Final[str] = "loss_limit_reached"
 
 KRAKEN_UNREADABLE: Final[str] = "kraken_unreadable"
 """Kraken's position could not be read several times in a row."""
+
+ACCOUNT_UNPROVEN: Final[str] = "account_unproven"
+"""Nobody has proven that an open test by hand is in the account of the loaded key.
+
+Whatever this key shows or sends could be about another account. So nothing is read for the
+contract, and nothing is sent.
+"""
+
+ROUND_UNKNOWN: Final[str] = "round_unknown"
+"""A request names a round that the records don't have, so nobody knows how it ended."""
 
 STEP_FAILED: Final[str] = "step_failed"
 """The loop met an error that it doesn't know."""
@@ -187,6 +211,12 @@ class _Book:
         return read_rounds([*self.stored, *self.unsaved])
 
     @property
+    def ended(self) -> frozenset[str]:
+        """Return the first orders of all rounds whose end the database has."""
+        ends = (record.order for record in self.stored if record.event == FINISHED)
+        return frozenset(order.client_order_id for order in ends)
+
+    @property
     def held(self) -> Decimal:
         """Return the own position, below zero for a short one."""
         parts = (
@@ -211,6 +241,36 @@ class _Book:
         self.shown = position.size
         self.blind_looks = 0
         return replace(position, repeats=self.repeats)
+
+
+@dataclass(frozen=True, slots=True)
+class _Tests:
+    """The tests by hand with real money, and the account that the loaded key belongs to.
+
+    Attributes:
+        requests: Active requests of the wallet, or None if nobody could read them yet.
+        key: Proven account of the loaded key, or None while nobody knows it.
+    """
+
+    requests: tuple[LiveManualRequest, ...] | None = ()
+    key: KeeperAccountBinding | None = None
+
+    def find_obstacle(self, book: _Book) -> str | None:
+        """Say why the open test of a contract must not be touched, or return None.
+
+        A test from before the requests had a table of their own has none. It is closed as
+        before.
+        """
+        if self.requests is None:
+            is_open = any(not item.is_over and item.first.round_number for item in book.rounds)
+            return "the account of the open test can't be read" if is_open else None
+        is_here = all(
+            item.is_on(self.key)
+            for item in self.requests
+            if item.instrument == book.scope.instrument
+            and item.first_sent_client_order_id is not None
+        )
+        return None if is_here else "the open test is not proven to be in this account"
 
 
 @dataclass(slots=True)
@@ -308,7 +368,7 @@ class FuturesTargetKeeper:
         wallet_public_id: str,
         clock: Callable[[], datetime],
         *,
-        environment: KeeperRequestEnvironment = "production",
+        credential: KeeperCredential | None,
     ) -> None:
         """Remember where everything comes from. Nothing is read before the first pass.
 
@@ -317,12 +377,15 @@ class FuturesTargetKeeper:
             kraken: The real venue.
             wallet_public_id: Wallet with the futures account.
             clock: Returns the current time.
-            environment: Explicit Kraken Futures environment (``production`` or ``demo``).
+            credential: Environment and revision of the key that the venue signs with, or None
+                if nobody knows them. Then no test by hand runs.
         """
         self._tables = tables
         self._clock = clock
         self._wallet_public_id = wallet_public_id
-        self._environment = environment
+        self._credential = credential
+        self._key: KeeperAccountBinding | None = None
+        self._requests: tuple[LiveManualRequest, ...] | None = None
         venues: dict[KeeperMode, KeeperVenue] = {
             "live": kraken,
             "dry_run": RehearsalVenue(kraken, self._played_position),
@@ -409,22 +472,33 @@ class FuturesTargetKeeper:
     async def _visit(self, desk: _Desk, instructions: KeeperInstructions) -> list[KeeperStatus]:
         """Handle all contracts of a mode, unless it is off and nothing is left to do."""
         await self._load(desk)
-        active_manual: tuple[LiveManualRequest, ...] = ()
-        if desk.mode == "live" and desk.is_known:
-            found = await _ask(
-                "reading manual requests",
-                self._tables.list_active_live_requests(self._wallet_public_id, self._environment),
-            )
-            active_manual = () if found is None else found
+        has_tests = desk.mode == "live" and desk.is_known
+        tests = await self._read_tests() if has_tests else _Tests()
         is_done = all(book.is_done for book in desk.books.values())
         if not desk.is_known or (
-            is_done and not instructions.allows(desk.mode) and not active_manual
+            is_done and not instructions.allows(desk.mode) and not tests.requests
         ):
             return []
-        return [
-            await self._handle(desk, book, instructions, active_manual)
-            for book in desk.books.values()
-        ]
+        return [await self._handle(desk, book, instructions, tests) for book in desk.books.values()]
+
+    async def _read_tests(self) -> _Tests:
+        """Read the requests of all tests by hand, and which account the loaded key has.
+
+        The loop remembers both. The key never changes while it runs, so one proof is enough.
+        And if the database is away later, the loop still knows which test it may close.
+        """
+        found = await _ask(
+            "reading manual requests",
+            self._tables.list_active_live_requests(self._wallet_public_id),
+        )
+        if found is not None:
+            self._requests = found
+        if self._requests and self._key is None and self._credential is not None:
+            self._key = await _ask(
+                "reading the account of the loaded key",
+                self._tables.resolve_loaded_binding(self._wallet_public_id, self._credential),
+            )
+        return _Tests(self._requests, self._key)
 
     async def _load(self, desk: _Desk) -> bool:
         """Read the records of a mode, so that the loop also knows what another one did.
@@ -445,11 +519,11 @@ class FuturesTargetKeeper:
         desk: _Desk,
         book: _Book,
         instructions: KeeperInstructions,
-        active_manual: tuple[LiveManualRequest, ...] = (),
+        tests: _Tests,
     ) -> KeeperStatus:
         """Make one step with one contract. An error ends this step and not the pass."""
         try:
-            return await self._make_step(desk, book, instructions, active_manual)
+            return await self._make_step(desk, book, instructions, tests)
         except Exception:
             logger.exception("Futures keeper: the step for {} failed", book.scope.instrument)
             return KeeperStatus(
@@ -466,13 +540,14 @@ class FuturesTargetKeeper:
         desk: _Desk,
         book: _Book,
         instructions: KeeperInstructions,
-        active_manual: tuple[LiveManualRequest, ...],
+        tests: _Tests,
     ) -> KeeperStatus:
         """Look at one contract, ask the rules and carry out their answer."""
+        obstacle = tests.find_obstacle(book)
+        if obstacle is not None:
+            return await self._hold(desk, book, obstacle)
         brief = _read_brief(instructions, book.scope)
-        rounds, look, signal, manual = await self._look(
-            desk, book, instructions, brief, active_manual
-        )
+        rounds, look, signal, manual = await self._look(desk, book, instructions, brief, tests)
         step = decide(brief.plan, rounds, look)
         if step == UNREAD and look.position is not None:
             reading = desk.venue.read_account(book.scope.instrument)
@@ -502,9 +577,16 @@ class FuturesTargetKeeper:
             (not desk.is_current, RECORDS_UNREAD),
             (limit is not None and look.result_usd <= limit, LOSS_LIMIT_REACHED),
             (book.blind_looks >= BLIND_LOOKS, KRAKEN_UNREADABLE),
+            (manual.is_lost, ROUND_UNKNOWN),
         )
         troubles = (*find_troubles(rounds, look), *(code for is_true, code in own if is_true))
         return KeeperStatus(book.scope, look.now, step.reason, troubles, book.held, desk.result_usd)
+
+    async def _hold(self, desk: _Desk, book: _Book, obstacle: str) -> KeeperStatus:
+        """Leave a contract alone, and only write down what the database doesn't have yet."""
+        await self._store(book, [])
+        now, result = self._clock(), desk.result_usd
+        return KeeperStatus(book.scope, now, obstacle, (ACCOUNT_UNPROVEN,), book.held, result)
 
     async def _look(
         self,
@@ -512,7 +594,7 @@ class FuturesTargetKeeper:
         book: _Book,
         instructions: KeeperInstructions,
         brief: _Brief,
-        active_manual: tuple[LiveManualRequest, ...],
+        tests: _Tests,
     ) -> tuple[tuple[KeeperRound, ...], KeeperLook, KeeperWish | None, ActiveManualPlan]:
         """Read everything except the account, which only an opening order needs."""
         signal = None
@@ -524,7 +606,7 @@ class FuturesTargetKeeper:
         position = book.see(shown)
         now, rounds = self._clock(), book.rounds
         manual = ActiveManualPlan()
-        if desk.mode == "live" and active_manual:
+        if tests.requests:
             sync_ctx = ManualSyncContext(
                 scope=book.scope,
                 target=brief.target,
@@ -534,10 +616,12 @@ class FuturesTargetKeeper:
                 instructions=instructions,
                 result_usd=desk.result_usd,
                 now=now,
+                key=tests.key,
+                ended=book.ended,
             )
             synced = await _ask(
                 "reconciling manual requests",
-                sync_live_manual_requests(self._tables, active_manual, sync_ctx),
+                sync_live_manual_requests(self._tables, tests.requests, sync_ctx),
             )
             if synced is not None:
                 manual = synced
@@ -626,7 +710,7 @@ class FuturesTargetKeeper:
 
     async def _mark_manual_closing(self, step: KeeperRecord, manual: ActiveManualPlan) -> None:
         """Transition a manual close child or auto-closing open parent into ``closing``."""
-        close_req, open_req = manual.close_request, manual.open_request
+        close_req, open_req = manual.close_of(step.order), manual.open_of(step.order)
         if (
             close_req is not None
             and close_req.status == "claimed"
@@ -636,11 +720,7 @@ class FuturesTargetKeeper:
                 "marking manual close closing", self._tables.mark_live_closing(close_req.public_id)
             )
             return
-        if (
-            open_req is not None
-            and open_req.status == "open"
-            and open_req.round_number == step.order.round_number
-        ):
+        if open_req is not None and open_req.status == "open":
             await _ask(
                 "marking manual open closing", self._tables.mark_live_closing(open_req.public_id)
             )
@@ -649,34 +729,34 @@ class FuturesTargetKeeper:
         self, step: KeeperRecord, manual: ActiveManualPlan
     ) -> None:
         """Mark an active close child or auto-closing open parent ``venue_unknown`` on no reply."""
-        close_req, open_req = manual.close_request, manual.open_request
-        if close_req is not None and close_req.round_number == step.order.round_number:
+        close_req, open_req = manual.close_of(step.order), manual.open_of(step.order)
+        if close_req is not None:
             await _ask(
                 "marking manual close unknown",
                 self._tables.mark_live_venue_unknown(close_req.public_id),
             )
             return
-        if open_req is not None and open_req.round_number == step.order.round_number:
+        if open_req is not None:
             await _ask(
                 "marking manual open unknown",
                 self._tables.mark_live_venue_unknown(open_req.public_id),
             )
 
     async def _mark_manual_finished(self, step: KeeperRecord, manual: ActiveManualPlan) -> None:
-        """Mark a finished manual close child or opened parent terminally ``closed``."""
-        close_req, open_req = manual.close_request, manual.open_request
+        """Mark a finished manual close child or opened parent terminally ``closed``.
+
+        The database refuses that until it has the end of the round. If this fails, a later
+        pass finds the stored end and does the same, also after a restart.
+        """
+        close_req, open_req = manual.close_of(step.order), manual.open_of(step.order)
         now = self._clock()
-        if close_req is not None and close_req.round_number == step.order.round_number:
+        if close_req is not None:
             await _ask(
                 "marking manual close closed",
                 self._tables.mark_live_closed(close_req.public_id, now=now),
             )
             return
-        if (
-            open_req is not None
-            and open_req.round_number == step.order.round_number
-            and open_req.opened_at is not None
-        ):
+        if open_req is not None and open_req.opened_at is not None:
             await _ask(
                 "marking manual open closed",
                 self._tables.mark_live_closed(open_req.public_id, now=now),
@@ -712,7 +792,10 @@ class FuturesTargetKeeper:
         if desk.mode == "live":
             claim_call = (
                 self._tables.claim_live_opening(
-                    step, manual_request_id=manual_open.public_id, now=self._clock()
+                    step,
+                    manual_request_id=manual_open.public_id,
+                    key=self._key,
+                    now=self._clock,
                 )
                 if manual_open is not None
                 else self._tables.claim_live_opening(step)

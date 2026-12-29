@@ -30,6 +30,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
@@ -60,6 +61,7 @@ from snapper.data.futures_keeper_request_store import mark_request_open
 from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import OWNER_ACTOR
 from tests.application.futures_keeper.fakes import PRICE
@@ -137,8 +139,12 @@ def _make_round(
     *,
     event: str = SENT,
     finished: bool = False,
+    tables: FakeTables | None = None,
 ) -> KeeperRound:
-    """Build one synthetic keeper round with chosen opening outcome and finish state."""
+    """Build one synthetic keeper round with chosen opening outcome and finish state.
+
+    With ``tables`` its records are stored there as well.
+    """
     now = at("12:00")
     order = KeeperOrder(scope_of(), now.date(), round_number, "open", 1)
     recs = [KeeperRecord(order, SENT, BUY, SIZE, now, PRICE, ends_at=now + timedelta(hours=1))]
@@ -154,6 +160,8 @@ def _make_round(
                 KeeperRecord(close_order, ACCEPTED, SELL, SIZE, now + timedelta(seconds=3), PRICE)
             )
         recs.append(KeeperRecord(order, FINISHED, BUY, Decimal(0), now + timedelta(seconds=4)))
+    if tables is not None:
+        tables.records = recs
     return read_rounds(recs)[0]
 
 
@@ -169,7 +177,20 @@ def _sync_ctx(rounds: tuple[KeeperRound, ...], moment: str = "12:00") -> ManualS
     target = read_target({ETH: TARGET}, scope_of())
     assert target is not None
     instr = KeeperInstructions("on", {ETH: TARGET}, None, None)
-    return ManualSyncContext(scope_of(), target, False, rounds, None, instr, Decimal(0), at(moment))
+    return ManualSyncContext(
+        scope=scope_of(),
+        target=target,
+        is_wrong=False,
+        rounds=rounds,
+        signal=None,
+        instructions=instr,
+        result_usd=Decimal(0),
+        now=at(moment),
+        key=default_live_binding(),
+        ended=frozenset(
+            item.first.client_order_id for item in rounds if item.finished_at is not None
+        ),
+    )
 
 
 async def _bind_open(
@@ -181,7 +202,9 @@ async def _bind_open(
     await tables.claim_live_request(req.slot, WALLET, now=now)
     order = KeeperOrder(scope_of(), now.date(), round_number, "open", 1)
     step = KeeperRecord(order, SENT, BUY, SIZE, now, PRICE, ends_at=now + timedelta(hours=1))
-    assert await tables.claim_live_opening(step, manual_request_id=req.public_id, now=now)
+    assert await tables.claim_live_opening(
+        step, manual_request_id=req.public_id, key=default_live_binding(), now=now
+    )
     snap = await tables.get_live_request(req.public_id)
     assert snap is not None
     return snap, step
@@ -213,7 +236,10 @@ async def test_database_claim_edges_expiry_settlement_and_describe(
         ends_at=now + timedelta(hours=1),
     )
     assert not await tables.claim_live_opening(
-        step_exp, manual_request_id=expiring.public_id, now=now + timedelta(seconds=35)
+        step_exp,
+        manual_request_id=expiring.public_id,
+        key=default_live_binding(),
+        now=now + timedelta(seconds=35),
     )
     assert await _status(tables, expiring.public_id) == "expired"
 
@@ -229,6 +255,7 @@ async def test_database_claim_edges_expiry_settlement_and_describe(
             ends_at=now + timedelta(hours=1),
         ),
         manual_request_id=active.public_id,
+        key=default_live_binding(),
         now=now,
     )
     await tables.claim_live_request(active.slot, WALLET, now=now)
@@ -243,6 +270,7 @@ async def test_database_claim_edges_expiry_settlement_and_describe(
             ends_at=now + timedelta(hours=1),
         ),
         manual_request_id=active.public_id,
+        key=default_live_binding(),
         now=now,
     )
 
@@ -250,7 +278,9 @@ async def test_database_claim_edges_expiry_settlement_and_describe(
     good_step = KeeperRecord(
         good_order, SENT, BUY, SIZE, now, PRICE, ends_at=now + timedelta(hours=1)
     )
-    assert await tables.claim_live_opening(good_step, manual_request_id=active.public_id, now=now)
+    assert await tables.claim_live_opening(
+        good_step, manual_request_id=active.public_id, key=default_live_binding(), now=now
+    )
     settled = await tables.settle_live_open_no_execution(
         active.public_id,
         ConclusiveNoExecutionEvidence(
@@ -370,6 +400,8 @@ async def test_manual_sync_pure_helpers_and_pre_send_refusals() -> None:
             instructions=instr,
             result_usd=result_usd,
             now=now,
+            key=default_live_binding(),
+            ended=frozenset(),
         )
         assert (await sync_live_manual_requests(tables, (req,), ctx)).wish is None
         final = await tables.get_live_request(req.public_id)
@@ -381,11 +413,11 @@ async def test_manual_sync_pure_helpers_and_pre_send_refusals() -> None:
 async def test_manual_sync_expiry_raced_claim_and_missing_or_finished_rounds() -> None:
     """Cover expired queued/claimed opens, raced claims, and missing/finished round paths.
 
-    Given: Stale queued and claimed opens, a raced open, a bound open with missing/unanswered/done
-        rounds, and a close request whose target round is missing or terminal.
+    Given: Stale queued and claimed opens, a raced open, and a bound open with missing,
+        unanswered and done rounds.
     When: ``sync_live_manual_requests`` reconciles each case.
-    Then: Stale opens expire, raced claims reload, bound opens transition to ``venue_unknown`` or
-        ``closed`` cleanly, and completed closes settle without sending orders.
+    Then: Stale opens expire, raced claims reload, and bound opens become ``venue_unknown``.
+        A missing round is reported and ends nothing. Only the stored end does.
     """
     now = at("12:00")
     tables = FakeTables()
@@ -413,7 +445,8 @@ async def test_manual_sync_expiry_raced_claim_and_missing_or_finished_rounds() -
     assert await _status(tables, bound_snap.public_id) == "venue_unknown"
     unk = await tables.get_live_request(bound_snap.public_id)
     assert unk is not None
-    await sync_live_manual_requests(tables, (unk,), _sync_ctx((other_round,)))
+    lost = await sync_live_manual_requests(tables, (unk,), _sync_ctx((other_round,)))
+    assert lost.is_lost and lost.override_strategy and lost.wish is None
     assert await _status(tables, bound_snap.public_id) == "venue_unknown"
 
     tables.manual_requests[bound_snap.public_id] = replace(bound_snap, status="claimed")
@@ -421,22 +454,24 @@ async def test_manual_sync_expiry_raced_claim_and_missing_or_finished_rounds() -
     assert await _status(tables, bound_snap.public_id) == "venue_unknown"
 
     await sync_live_manual_requests(
-        tables, (unk,), _sync_ctx((_make_round(88, event=ACCEPTED, finished=True),))
+        tables, (unk,), _sync_ctx((_make_round(88, event=ACCEPTED, finished=True, tables=tables),))
     )
     assert await _status(tables, bound_snap.public_id) == "closed"
 
 
 async def test_manual_sync_no_execution_settlements_close_reconcile_and_send_outcomes() -> None:
-    """Cover venue EXPIRED/REFUSED/finished-empty settlements, orphan closes, and send outcomes.
+    """Cover venue refusals, openings without an answer, lost rounds, and send outcomes.
 
-    Given: Bound opens with EXPIRED, REFUSED, or empty-finished rounds, a close child with no open
-        round, and send answers with unexpected and EXPIRED events.
+    Given: Bound opens with EXPIRED, REFUSED and EMPTY answers or a finished round without any
+        answer, a close child whose round isn't in the records, and send answers with
+        unexpected and EXPIRED events.
     When: ``sync_live_manual_requests`` and ``record_open_send_outcome`` run.
-    Then: Conclusive negative outcomes settle cleanly, missing close rounds mark closed, and
-        unexpected send answers fail closed to ``venue_unknown``.
+    Then: Conclusive negative outcomes settle cleanly. Without an answer the end says that
+        nobody knows the outcome. The close child stays until the end of its round is stored,
+        and unexpected send answers fail closed to ``venue_unknown``.
     """
     now = at("12:00")
-    for ev in (EXPIRED, REFUSED):
+    for ev in (EXPIRED, REFUSED, EMPTY):
         t2 = FakeTables()
         snap, _ = await _bind_open(t2, 89)
         await sync_live_manual_requests(t2, (snap,), _sync_ctx((_make_round(89, event=ev),)))
@@ -445,9 +480,11 @@ async def test_manual_sync_no_execution_settlements_close_reconcile_and_send_out
     t3 = FakeTables()
     snap3, _ = await _bind_open(t3, 90)
     await sync_live_manual_requests(
-        t3, (snap3,), _sync_ctx((_make_round(90, event=SENT, finished=True),))
+        t3, (snap3,), _sync_ctx((_make_round(90, event=SENT, finished=True, tables=t3),))
     )
-    assert await _status(t3, snap3.public_id) == "refused"
+    unknown = await t3.get_live_request(snap3.public_id)
+    assert unknown is not None and unknown.opened_at is None
+    assert (unknown.status, unknown.refusal_code) == ("refused", OPENING_UNKNOWN_REASON)
 
     t4 = FakeTables()
     snap4, _ = await _bind_open(t4, 91)
@@ -463,7 +500,13 @@ async def test_manual_sync_no_execution_settlements_close_reconcile_and_send_out
         ),
         now=now,
     )
-    await sync_live_manual_requests(t4, (close4,), _sync_ctx(()))
+    lost = await sync_live_manual_requests(t4, (close4,), _sync_ctx(()))
+    assert lost.is_lost and lost.override_strategy and lost.wish is None
+    assert await _status(t4, close4.public_id) == "claimed"
+    done = _make_round(91, event=ACCEPTED, finished=True, tables=t4)
+    claimed4 = await t4.get_live_request(close4.public_id)
+    assert claimed4 is not None
+    assert not (await sync_live_manual_requests(t4, (claimed4,), _sync_ctx((done,)))).is_lost
     assert await _status(t4, close4.public_id) == "closed"
     close_done = replace(close4, status="closed", resolved_at=now)
     assert (await sync_live_manual_requests(t4, (close_done,), _sync_ctx(()))).wish is None
@@ -499,7 +542,7 @@ async def test_loop_hard_wait_late_strategy_conflict_and_post_claim_drop(
     k1 = FakeKraken(t1, clock1)
     k1.sizes[ETH] = LOT
     req1 = await t1.enqueue_live_open(_open_req(), now=clock1())
-    await FuturesTargetKeeper(t1, k1, WALLET, clock1).make_pass()
+    await FuturesTargetKeeper(t1, k1, WALLET, clock1, credential=LOADED).make_pass()
     ref1 = await t1.get_live_request(req1.public_id)
     assert (
         ref1 is not None and ref1.status == "refused" and ref1.refusal_code == "existing_position"
@@ -520,7 +563,7 @@ async def test_loop_hard_wait_late_strategy_conflict_and_post_claim_drop(
         return replace(base, switch="off") if reads == 2 else base
 
     monkeypatch.setattr(t2, "read_instructions", flip_off)
-    await FuturesTargetKeeper(t2, k2, WALLET, clock2).make_pass()
+    await FuturesTargetKeeper(t2, k2, WALLET, clock2, credential=LOADED).make_pass()
     assert await _status(t2, req2.public_id) == "refused"
     assert k2.sent == []
 
@@ -531,7 +574,7 @@ async def test_loop_hard_wait_late_strategy_conflict_and_post_claim_drop(
     monkeypatch.setattr(
         loop_module, "strategy_conflict_reason", lambda *_args: STRATEGY_CONFLICT_REASON
     )
-    await FuturesTargetKeeper(t3, k3, WALLET, clock3).make_pass()
+    await FuturesTargetKeeper(t3, k3, WALLET, clock3, credential=LOADED).make_pass()
     assert await _status(t3, req3.public_id) == "refused"
     assert k3.sent == []
 
@@ -547,7 +590,7 @@ async def test_loop_marks_auto_close_and_child_close_venue_unknown_on_no_reply()
     clock = FakeClock(at("12:00"))
     tables = FakeTables()
     kraken = FakeKraken(tables, clock)
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
 
     req_open = await tables.enqueue_live_open(_open_req(), now=clock())
     await keeper.make_pass()
@@ -560,7 +603,7 @@ async def test_loop_marks_auto_close_and_child_close_venue_unknown_on_no_reply()
     clock2 = FakeClock(at("14:00"))
     t2 = FakeTables()
     k2 = FakeKraken(t2, clock2)
-    keeper2 = FuturesTargetKeeper(t2, k2, WALLET, clock2)
+    keeper2 = FuturesTargetKeeper(t2, k2, WALLET, clock2, credential=LOADED)
     req_open2 = await t2.enqueue_live_open(_open_req("14:00"), now=clock2())
     await keeper2.make_pass()
     close_child = await t2.enqueue_live_close(
@@ -700,14 +743,15 @@ async def test_requests_live_close_errors_demo_binding_and_refused_poll(
     poll_calls = 0
 
     async def none_then_refused(public_id: str) -> LiveManualRequest | None:
-        """Return None on first poll, then a refused close status."""
+        """Return the named test, then None on the first poll, then a refused close."""
         nonlocal poll_calls
-        poll_calls += 1
-        if poll_calls == 1:
-            return None
         row = await real_get(public_id)
         assert row is not None
-        return replace(row, status="refused", refusal_code="blocked")
+        if public_id == base.public_id:
+            return row
+        poll_calls += 1
+        refused = replace(row, status="refused", refusal_code="blocked")
+        return None if poll_calls == 1 else refused
 
     monkeypatch.setattr(tables, "get_live_request", none_then_refused)
     with pytest.raises(KeeperRequestError, match="close request was refused: blocked"):
@@ -728,21 +772,21 @@ async def test_loop_transient_wait_sync_failure_and_open_to_closed_reconcile() -
     k1 = FakeKraken(t1, clock)
     k1.failures.add("read_account")
     req1 = await t1.enqueue_live_open(_open_req(), now=clock())
-    await FuturesTargetKeeper(t1, k1, WALLET, clock).make_pass()
+    await FuturesTargetKeeper(t1, k1, WALLET, clock, credential=LOADED).make_pass()
     assert await _status(t1, req1.public_id) == "claimed"
 
     t2 = FakeTables()
     k2 = FakeKraken(t2, clock)
     req2 = await t2.enqueue_live_open(_open_req(), now=clock())
     t2.failures.add("claim_live_request")
-    await FuturesTargetKeeper(t2, k2, WALLET, clock).make_pass()
+    await FuturesTargetKeeper(t2, k2, WALLET, clock, credential=LOADED).make_pass()
     assert await _status(t2, req2.public_id) == "queued"
 
     t3 = FakeTables()
     snap3, _ = await _bind_open(t3, 95)
     opened3 = await t3.mark_live_open(snap3.public_id, now=at("12:00"))
     await sync_live_manual_requests(
-        t3, (opened3,), _sync_ctx((_make_round(95, event=ACCEPTED, finished=True),))
+        t3, (opened3,), _sync_ctx((_make_round(95, event=ACCEPTED, finished=True, tables=t3),))
     )
     assert await _status(t3, opened3.public_id) == "closed"
 

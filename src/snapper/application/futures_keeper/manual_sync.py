@@ -4,10 +4,15 @@ Live manual open and close requests live in ``futures_keeper_requests``. This
 module owns the consuming keeper's per-contract reconciliation, strict strategy
 priority checks, crash/restart recovery without duplicate opening sends, and
 post-send settlement transitions.
+
+Two facts about a request stay apart: what became of its opening order, and that nothing
+is left of its round. Both are read from the stored records of exactly this order. So no
+request ends because something wasn't found, and a restart repeats every last step.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import date
 from datetime import datetime
@@ -19,13 +24,16 @@ from snapper.application.futures_keeper.database import LiveManualRequest
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import is_strategy_window_active
+from snapper.core.futures_keeper_requests import KEY_CHANGED_REASON
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import REFUSED
+from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
@@ -52,6 +60,7 @@ class ActiveManualPlan:
         override_strategy: Whether ``wish`` replaces the strategy wish (True even
             when ``wish`` is None while a manual open/unknown round owns the slot).
         expires_at: Hard request expiry for a pending manual open, else None.
+        is_lost: Whether a request names a round that the records don't have.
     """
 
     open_request: LiveManualRequest | None = None
@@ -59,6 +68,7 @@ class ActiveManualPlan:
     wish: KeeperWish | None = None
     override_strategy: bool = False
     expires_at: datetime | None = None
+    is_lost: bool = False
 
     @property
     def pending_open(self) -> LiveManualRequest | None:
@@ -72,10 +82,45 @@ class ActiveManualPlan:
             return req
         return None
 
+    def open_of(self, order: KeeperOrder) -> LiveManualRequest | None:
+        """Return the open request if it is about the round of an order.
+
+        Args:
+            order: Any order of a round.
+
+        Returns:
+            The request that is bound to exactly this round, or None.
+        """
+        return _about(self.open_request, order)
+
+    def close_of(self, order: KeeperOrder) -> LiveManualRequest | None:
+        """Return the close request if it is about the round of an order.
+
+        Args:
+            order: Any order of a round.
+
+        Returns:
+            The request that is bound to exactly this round, or None.
+        """
+        return _about(self.close_request, order)
+
 
 @dataclass(frozen=True, slots=True)
 class ManualSyncContext:
-    """Immutable per-pass inputs needed to reconcile live manual requests."""
+    """Immutable per-pass inputs needed to reconcile live manual requests.
+
+    Attributes:
+        scope: Wallet, mode and contract.
+        target: Validated target of the contract, or None.
+        is_wrong: Whether a setting of the contract isn't valid.
+        rounds: Everything that the keeper has done with the contract.
+        signal: What the strategy wants.
+        instructions: What the settings and the stop say.
+        result_usd: Result of all rounds that are over.
+        now: Time of this pass.
+        key: Proven account of the loaded key, or None while nobody knows it.
+        ended: First orders of all rounds whose end the database has.
+    """
 
     scope: KeeperScope
     target: KeeperTarget | None
@@ -85,6 +130,15 @@ class ManualSyncContext:
     instructions: KeeperInstructions
     result_usd: Decimal
     now: datetime
+    key: KeeperAccountBinding | None
+    ended: frozenset[str]
+
+
+def _about(req: LiveManualRequest | None, order: KeeperOrder) -> LiveManualRequest | None:
+    """Return a request only if it is bound to the round of an order."""
+    if req is None or req.trading_day != order.trading_day:
+        return None
+    return req if req.round_number == order.round_number else None
 
 
 def manual_round_number(created_at: datetime, day: date, rounds: Sequence[KeeperRound]) -> int:
@@ -182,22 +236,61 @@ def hard_wait_refusal_code(wait_reason: str) -> str | None:
 
 
 async def _claim_if_queued(
-    tables: KeeperTables, req: LiveManualRequest, wallet: str, now: datetime
+    tables: KeeperTables, req: LiveManualRequest, ctx: ManualSyncContext
 ) -> LiveManualRequest | None:
-    """Claim a queued request or expire it when its open deadline has elapsed."""
+    """Claim a queued request, or end an opening that is too late or needs another key.
+
+    An opening that hasn't left yet waits as long as nobody knows the account of the key.
+    """
+    is_unsent = req.action == "open" and req.first_sent_client_order_id is None
+    if is_unsent and req.expires_at is not None and ctx.now.astimezone(UTC) >= req.expires_at:
+        await tables.mark_live_expired(req.public_id, now=ctx.now)
+        return None
+    if is_unsent and not req.is_made_with(ctx.key):
+        if ctx.key is not None:
+            await tables.mark_live_refused(req.public_id, KEY_CHANGED_REASON, now=ctx.now)
+        return None
     if req.status != "queued":
         return req
-    if (
-        req.action == "open"
-        and req.expires_at is not None
-        and now.astimezone(UTC) >= req.expires_at
-    ):
-        await tables.mark_live_expired(req.public_id, now=now)
-        return None
-    claimed = await tables.claim_live_request(req.slot, wallet, now=now)
+    claimed = await tables.claim_live_request(req.slot, ctx.scope.wallet_public_id, now=ctx.now)
     if claimed is None or claimed.public_id != req.public_id:
         return await tables.get_live_request(req.public_id)
     return claimed
+
+
+async def _reconcile_unopened(
+    tables: KeeperTables,
+    req: LiveManualRequest,
+    bound: KeeperRound | None,
+    ctx: ManualSyncContext,
+) -> LiveManualRequest | None:
+    """Learn from the records what became of an opening order that has left.
+
+    Only the records of this order can say that it was refused. If they never do, a request
+    whose round has ended is over as well, but its end says that nobody knows the outcome.
+    """
+    opening = None if bound is None else bound.openings[0]
+    if opening is not None and opening.fate == "executed":
+        return await tables.mark_live_open(req.public_id, now=ctx.now)
+    if opening is not None and opening.fate == "not_executed":
+        assert opening.outcome is not None
+        await tables.settle_live_open_no_execution(
+            req.public_id,
+            ConclusiveNoExecutionEvidence(
+                kind="venue_expired" if opening.outcome == EXPIRED else "venue_refused",
+                client_order_id=opening.order.client_order_id,
+                reason=opening.outcome,
+                observed_at=ctx.now,
+            ),
+            now=ctx.now,
+        )
+        return None
+    if req.first_sent_client_order_id in ctx.ended:
+        await tables.settle_live_unknown_opening(req.public_id, now=ctx.now)
+        return None
+    if req.status == "claimed":
+        return await tables.mark_live_venue_unknown(req.public_id)
+    return req
 
 
 async def _reconcile_bound_open(
@@ -205,64 +298,28 @@ async def _reconcile_bound_open(
     req: LiveManualRequest,
     ctx: ManualSyncContext,
 ) -> LiveManualRequest | None:
-    """Reconcile a post-``SENT`` manual open against stored fills and round outcomes."""
-    bound = _find_bound_round(ctx.rounds, req)
-    if req.status in ("claimed", "venue_unknown"):
-        if bound is None:
-            if req.status == "claimed":
-                return await tables.mark_live_venue_unknown(req.public_id)
-            return req
-        opening = bound.openings[0]
-        if opening.executed > 0:
-            opened = await tables.mark_live_open(req.public_id, now=ctx.now)
-            if bound.is_over:
-                await tables.mark_live_closed(opened.public_id, now=ctx.now)
-                return None
-            return opened
-        assert req.first_sent_client_order_id is not None
-        if opening.outcome in (EXPIRED, REFUSED, EMPTY):
-            kind: ConclusiveNoExecutionKind = (
-                "venue_expired" if opening.outcome == EXPIRED else "venue_refused"
-            )
-            await tables.settle_live_open_no_execution(
-                req.public_id,
-                ConclusiveNoExecutionEvidence(
-                    kind=kind,
-                    client_order_id=req.first_sent_client_order_id,
-                    reason=opening.outcome,
-                    observed_at=ctx.now,
-                ),
-                now=ctx.now,
-            )
-            return None
-        if bound.finished_at is not None:
-            await tables.settle_live_open_no_execution(
-                req.public_id,
-                ConclusiveNoExecutionEvidence(
-                    kind="venue_refused",
-                    client_order_id=req.first_sent_client_order_id,
-                    reason="venue_empty_no_execution",
-                    observed_at=ctx.now,
-                ),
-                now=ctx.now,
-            )
-            return None
-        if req.status == "claimed":
-            return await tables.mark_live_venue_unknown(req.public_id)
-        return req
-    if bound is not None and bound.is_over:
-        await tables.mark_live_closed(req.public_id, now=ctx.now)
+    """Reconcile a post-``SENT`` manual open against its opening order, then its round.
+
+    Once a request was open, a lost answer can only be about a closing order. So it never
+    becomes an opening of unknown result again, and it ends with its round.
+    """
+    current: LiveManualRequest | None = req
+    if req.opened_at is None:
+        current = await _reconcile_unopened(tables, req, _find_bound_round(ctx.rounds, req), ctx)
+    if current is None or current.opened_at is None:
+        return current
+    if current.first_sent_client_order_id in ctx.ended:
+        await tables.mark_live_closed(current.public_id, now=ctx.now)
         return None
-    return req
+    if current.status == "venue_unknown":
+        return await tables.mark_live_open(current.public_id, now=ctx.now)
+    return current
 
 
 async def _prepare_unbound_open(
     tables: KeeperTables, req: LiveManualRequest, ctx: ManualSyncContext
 ) -> ActiveManualPlan:
-    """Validate expiry, halt, and strategy priority for an unbound claimed manual open."""
-    if req.expires_at is not None and ctx.now.astimezone(UTC) >= req.expires_at:
-        await tables.mark_live_expired(req.public_id, now=ctx.now)
-        return ActiveManualPlan()
+    """Validate halt and strategy priority for an unbound claimed manual open."""
     refusal = _pre_send_refusal(ctx)
     if refusal is not None:
         await tables.mark_live_refused(req.public_id, refusal, now=ctx.now)
@@ -292,19 +349,22 @@ async def _reconcile_close_request(
     close_req: LiveManualRequest | None,
     ctx: ManualSyncContext,
 ) -> ActiveManualPlan:
-    """Claim and reconcile an active child close request against its bound round."""
+    """Claim and reconcile an active child close request against its bound round.
+
+    Only a stored end of exactly this round ends the request. If the records don't have the
+    round, the request stays, and nothing is sent.
+    """
     if close_req is not None:
-        close_req = await _claim_if_queued(tables, close_req, ctx.scope.wallet_public_id, ctx.now)
+        close_req = await _claim_if_queued(tables, close_req, ctx)
     if close_req is not None and close_req.status in ("closed", "expired", "refused"):
         close_req = None
     if close_req is None:
         if open_req is not None:
             return ActiveManualPlan(open_request=open_req, override_strategy=True)
         return ActiveManualPlan()
-    target_round = _find_bound_round(ctx.rounds, close_req)
-    if target_round is None or target_round.is_over:
+    if close_req.first_sent_client_order_id in ctx.ended:
         await tables.mark_live_closed(close_req.public_id, now=ctx.now)
-        return ActiveManualPlan(open_request=open_req)
+        return ActiveManualPlan()
     assert close_req.round_number is not None
     close_wish = KeeperWish(
         side=None,
@@ -336,11 +396,22 @@ async def sync_live_manual_requests(
         :class:`ActiveManualPlan` guiding this pass's ``decide`` and ``_carry_out``.
     """
     scoped = [req for req in active_requests if req.instrument == ctx.scope.instrument]
+    plan = await _sync_scoped(tables, scoped, ctx)
+    bound = [req for req in scoped if req.first_sent_client_order_id is not None]
+    if all(_find_bound_round(ctx.rounds, req) is not None for req in bound):
+        return plan
+    return replace(plan, wish=None, override_strategy=True, is_lost=True)
+
+
+async def _sync_scoped(
+    tables: KeeperTables, scoped: Sequence[LiveManualRequest], ctx: ManualSyncContext
+) -> ActiveManualPlan:
+    """Reconcile the active requests of one contract, the opening first."""
     open_req = next((req for req in scoped if req.action == "open"), None)
     close_req = next((req for req in scoped if req.action == "close"), None)
 
     if open_req is not None:
-        open_req = await _claim_if_queued(tables, open_req, ctx.scope.wallet_public_id, ctx.now)
+        open_req = await _claim_if_queued(tables, open_req, ctx)
     if open_req is not None and open_req.status in ("closed", "expired", "refused"):
         open_req = None
 

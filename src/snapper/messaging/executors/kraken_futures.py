@@ -45,6 +45,7 @@ from typing import cast
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
+from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.live_wallet_risk import MIN_SETTLEMENT_DELAY_SECONDS
 from snapper.core.live_wallet_risk import ORDER_DEADLINE
 from snapper.core.types import ExchangeEnum
@@ -153,8 +154,14 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
                 sandbox=environment == "demo",
             )
             tables = KeeperTables(repository, settings)
+            loaded = self.loaded_credential_revision()
+            credential = (
+                None
+                if loaded is None
+                else KeeperCredential(environment, loaded.public_id, loaded.timestamp)
+            )
             self._futures_keeper = FuturesTargetKeeper(
-                tables, venue, wallet, _our_clock, environment=environment
+                tables, venue, wallet, _our_clock, credential=credential
             )
             tasks.append(asyncio.create_task(self._keep_futures(self._futures_keeper, venue)))
         return tasks

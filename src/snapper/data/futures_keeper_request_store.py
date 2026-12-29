@@ -15,8 +15,13 @@ Every write operation serializes under a fixed global lock order:
 Callers own the outer transaction and commit after the store flushes. Unknown
 and in-flight requests retain their slot across restarts until explicitly
 resolved; only overdue ``queued`` open requests auto-expire.
+
+A request whose opening order has left ends only on a stored fact about exactly this
+order: Kraken executed nothing of it, or the records hold the end of its round. That
+nobody finds the round, or that the account is flat, isn't such a fact.
 """
 
+from collections.abc import Callable
 from collections.abc import Sequence
 from datetime import UTC
 from datetime import datetime
@@ -37,11 +42,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
 from snapper.core.futures_keeper_requests import MAX_REFUSAL_CODE_LENGTH
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_MISMATCH
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_END_UNPROVEN
 from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
@@ -57,10 +64,15 @@ from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_keeper_requests import canonical_decimal_text
 from snapper.core.futures_keeper_requests import canonical_uuid
 from snapper.core.futures_keeper_requests import require_aware_datetime
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KeeperMode
+from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import FuturesKeeperRequest
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository import begin_scd2_write
+
+type KeeperNow = datetime | Callable[[], datetime]
+"""A moment, or a clock that is read when the time is needed, so after every wait."""
 
 _ACCOUNT_LOCK_SQL = text(
     "SELECT pg_advisory_xact_lock(hashtext('futures_keeper_account'), hashtext(:slot))"
@@ -79,10 +91,11 @@ def _is_uuid(value: str) -> bool:
     return True
 
 
-async def _clock(session: AsyncSession, override: datetime | None = None) -> datetime:
+async def _clock(session: AsyncSession, override: KeeperNow | None = None) -> datetime:
     """Return an aware UTC instant from ``override``, PostgreSQL, or local UTC clock."""
     if override is not None:
-        return require_aware_datetime(override, "now").astimezone(UTC)
+        moment = override if isinstance(override, datetime) else override()
+        return require_aware_datetime(moment, "now").astimezone(UTC)
     if session.get_bind().dialect.name == "postgresql":
         now: datetime = (await session.execute(select(func.clock_timestamp()))).scalar_one()
         return now.astimezone(UTC)
@@ -572,19 +585,20 @@ async def bind_open_round(
     public_id: str,
     round_binding: KeeperRoundBinding,
     *,
-    now: datetime | None = None,
+    now: KeeperNow | None = None,
 ) -> FuturesKeeperRequest:
     """Attach the exact manual round and first ``SENT`` client ID onto a claimed open request.
 
     Rechecks the request's ``expires_at`` deadline under the account and wallet locks
     before committing a fresh ``SENT`` binding, so a restart or lock wait past the
-    opening window cannot emit a stale opening order.
+    opening window cannot emit a stale opening order. The time is read only after the
+    locks are held. A caller that passes a fixed moment has no such protection.
 
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the claimed ``open`` request.
         round_binding: Exact trading day, positive round number, and first ``SENT`` UUID.
-        now: Optional explicit aware UTC timestamp for expiry recheck.
+        now: Optional clock, or an explicit aware UTC timestamp, for the expiry recheck.
 
     Returns:
         Updated ``FuturesKeeperRequest`` row.
@@ -770,6 +784,25 @@ async def mark_request_venue_unknown(
     return row
 
 
+async def _require_stored_end(session: AsyncSession, row: FuturesKeeperRequest) -> None:
+    """Refuse to end a request unless the records hold the end of exactly its round.
+
+    ``finished`` stands on the first opening order of a round, and the request names this
+    order. A round that nobody finds proves nothing, and neither does an end that only the
+    memory of a loop knows.
+    """
+    end = await session.scalar(
+        select(FuturesKeeperRecord.event).where(
+            FuturesKeeperRecord.client_order_id == row.first_sent_client_order_id,
+            FuturesKeeperRecord.event == FINISHED,
+        )
+    )
+    if end is None:
+        raise KeeperRequestConflictError(
+            REQUEST_END_UNPROVEN, "the records hold no end of the round of this request"
+        )
+
+
 async def mark_request_closed(
     session: AsyncSession,
     public_id: str,
@@ -778,6 +811,8 @@ async def mark_request_closed(
 ) -> FuturesKeeperRequest:
     """Mark a close child (and its parent open) or an open parent terminally ``closed``.
 
+    The same transaction has to find the stored end of exactly this round.
+
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the ``close`` child or ``open`` parent request.
@@ -785,6 +820,10 @@ async def mark_request_closed(
 
     Returns:
         Updated row in ``closed`` status.
+
+    Raises:
+        KeeperRequestConflictError: When the request can't end from its state, or the
+            records hold no end of its round.
     """
     row = await _load_locked_request(session, public_id)
     current = await _clock(session, now)
@@ -795,6 +834,7 @@ async def mark_request_closed(
                 "close request must be claimed, closing, or venue_unknown to close",
             )
         parent = await _require_closable_parent(session, row.parent_open_public_id)
+        await _require_stored_end(session, row)
         row.status = "closed"
         row.resolved_at = current
         parent.status = "closed"
@@ -809,6 +849,7 @@ async def mark_request_closed(
                 REQUEST_INVALID_STATE_TRANSITION,
                 "open request must be opened with a bound round before closing",
             )
+        await _require_stored_end(session, row)
         row.status = "closed"
         row.resolved_at = current
         await session.execute(
@@ -880,7 +921,7 @@ async def mark_request_expired(
     session: AsyncSession,
     public_id: str,
     *,
-    now: datetime | None = None,
+    now: KeeperNow | None = None,
 ) -> FuturesKeeperRequest:
     """Terminally expire an overdue unbound ``open`` request whose deadline has passed.
 
@@ -890,7 +931,7 @@ async def mark_request_expired(
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the unbound ``open`` request.
-        now: Optional explicit aware UTC resolution timestamp.
+        now: Optional clock, or an explicit aware UTC resolution timestamp.
 
     Returns:
         Updated row in ``expired`` status.
@@ -978,6 +1019,48 @@ async def settle_sent_request_no_execution(
     return row
 
 
+async def settle_unknown_opening(
+    session: AsyncSession,
+    public_id: str,
+    *,
+    now: datetime | None = None,
+) -> FuturesKeeperRequest:
+    """End an open request whose opening order never got an answer.
+
+    Two facts stay apart. What became of the order is unknown, and the refusal code says
+    so. The stored end of its round proves only that nothing is left of it now. So the row
+    neither claims that Kraken refused the order nor that a position was opened.
+
+    Args:
+        session: Caller-owned transaction session.
+        public_id: UUID of the bound ``claimed`` or ``venue_unknown`` open request.
+        now: Optional explicit aware UTC resolution timestamp.
+
+    Returns:
+        Row in ``refused`` status with ``opening_unknown_account_flat``.
+
+    Raises:
+        KeeperRequestConflictError: When the opening is known to have been executed, the
+            request can't end from its state, or the records hold no end of its round.
+    """
+    row = await _load_locked_request(session, public_id)
+    if (
+        row.action != "open"
+        or row.status not in ("claimed", "venue_unknown")
+        or row.opened_at is not None
+    ):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "only an un-opened claimed or venue_unknown open can end as unknown",
+        )
+    await _require_stored_end(session, row)
+    row.status = "refused"
+    row.refusal_code = OPENING_UNKNOWN_REASON
+    row.resolved_at = await _clock(session, now)
+    await session.flush()
+    return row
+
+
 async def get_request_by_id(
     session: AsyncSession,
     public_id: str,
@@ -1047,7 +1130,7 @@ async def list_active_requests(
 async def list_active_wallet_requests(
     session: AsyncSession,
     wallet_public_id: str,
-    environment: KeeperRequestEnvironment,
+    environment: KeeperRequestEnvironment | None,
     mode: KeeperMode,
 ) -> Sequence[FuturesKeeperRequest]:
     """Return active open and close requests bound to one wallet, environment, and mode.
@@ -1055,18 +1138,20 @@ async def list_active_wallet_requests(
     Args:
         session: Caller-owned database session.
         wallet_public_id: Local wallet UUID owned by the consuming keeper.
-        environment: Explicit Kraken Futures environment (``production`` or ``demo``).
+        environment: Explicit Kraken Futures environment (``production`` or ``demo``), or
+            None for both.
         mode: ``live`` or ``dry_run``.
 
     Returns:
         Active rows ordered oldest first.
     """
     canonical = canonical_uuid(wallet_public_id, "wallet_public_id")
+    place = () if environment is None else (FuturesKeeperRequest.environment == environment,)
     statement = (
         select(FuturesKeeperRequest)
         .where(
             FuturesKeeperRequest.wallet_public_id == canonical,
-            FuturesKeeperRequest.environment == environment,
+            *place,
             FuturesKeeperRequest.mode == mode,
             or_(
                 and_(

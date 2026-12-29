@@ -2254,17 +2254,28 @@ snapper futures-keeper flat --instrument ETH-USD-PERP --mode dry_run --operator 
 snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME
 ```
 
+With real money the options that both commands share stand before the command:
+
+```shell
+snapper futures-keeper --reference-price 3300 --idempotency-key KEY test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money
+snapper futures-keeper --idempotency-key OTHER_KEY flat --instrument ETH-USD-PERP --mode live --operator NAME --request-id REQUEST_UUID
+```
+
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
     the targets, the last request of each mode, and open positions and results per contract.
     It reads only the database. What troubles the loop stands in the heartbeat of
     the futures executor.
 - **`flat`** closes what the loop holds in one contract, also while the switch is
-    `off`. With `--mode live` it sends a closing order. It waits up to five and a
-    half minutes and fails if the position is still open by then. The loop goes on
-    trying, unless its heartbeat says `reduce_only_ignored`. What the strategy
-    decided before the request is done with, so it opens nothing on it any more. A
-    newer signal of the strategy counts again, but a contract whose position was
-    closed gets no second one on the same day.
+    `off`. It waits up to five and a half minutes and fails if the position is still
+    open by then. The loop goes on trying, unless its heartbeat says
+    `reduce_only_ignored`. With `--mode dry_run` it also ends what the strategy
+    decided before the request, so it opens nothing on it any more. A newer signal of
+    the strategy counts again, but a contract whose position was closed gets no second
+    one on the same day.
+- **`flat --mode live`** sends a closing order for one test by hand. It never closes a
+    position of the strategy, which ends at its own time. `--request-id` names the test,
+    as `test-target` has printed it. The test has to be one of the same contract, else
+    nothing happens. Without this option it is the open test of the contract.
 - **`test-target`** opens one small position that ends by itself after an hour. It
     is only played, unless you add `--confirm-real-money`. Then the loop sends a
     real order. The switch has to be `dry_run` for a played test and `on` for a real
@@ -2272,11 +2283,23 @@ snapper futures-keeper test-target --instrument ETH-USD-PERP --side buy --size 0
     limit, an open position or another request speaks against the test. Otherwise it
     says whether the test holds something, or why not, also if the strategy opened a
     position first.
+- **`test-target --confirm-real-money`** needs `--reference-price`, the price in USD that
+    the value of the test is checked with. The test may be worth at most 25 USD. The
+    account can have only one test at a time.
+- **`--wallet`** names the wallet if there is more than one with a Kraken Futures key.
+- **`--idempotency-key`** makes it safe to repeat a command with real money, for example
+    after a lost connection. The same command with the same key asks for nothing new. It
+    says what became of the first request, whatever has happened since. The same key with
+    another contract, side, size, wallet or `--request-id` is refused.
 
-The loop knows only the last request of each mode. So finish one before you ask for the
-next. Any other request after `flat` in the same mode, also one for the other contract, lets
-the strategy's older decision count again. To keep it out, set the switch to `off`.
-`flat` says so when it replaces a request that isn't done yet.
+Each request with real money is a row of its own in `futures_keeper_requests`. A test
+opens only with the Kraken key that the wallet had when the test was asked for. How such a
+request ends is described in [Futures target keeper](operations.md#futures-target-keeper).
+
+Of the played requests the loop knows only the last one. So finish one before you ask for
+the next. Any other played request after `flat`, also one for the other contract, lets the
+strategy's older decision count again. To keep it out, set the switch to `off`. `flat` says
+so when it replaces a request that isn't done yet.
 
 ## Live loss
 

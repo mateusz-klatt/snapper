@@ -26,6 +26,7 @@ from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import WALLET
 from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeTables
@@ -103,7 +104,7 @@ class _Day:
     def restart(self) -> None:
         """Forget everything that is not in the database."""
         venue = _Venue(self.kraken, self.faults)
-        self.keeper = FuturesTargetKeeper(self.tables, venue, WALLET, self.clock)
+        self.keeper = FuturesTargetKeeper(self.tables, venue, WALLET, self.clock, credential=LOADED)
 
     async def step(self, now: datetime) -> set[str]:
         """Make one pass and return the troubles of ETH."""

@@ -26,6 +26,7 @@ A round knows its own end. So it can be closed after a restart without any setti
 another process can tell from the records alone that it is still open.
 """
 
+from collections.abc import Collection
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
@@ -47,6 +48,7 @@ from snapper.core.types import TradeSideEnum
 
 type KeeperMode = Literal["live", "dry_run"]
 type KeeperPurpose = Literal["open", "close"]
+type KeeperFate = Literal["executed", "not_executed", "unknown"]
 
 SENT: Final[str] = "sent"
 """The order is about to leave. This record is committed before the order is sent."""
@@ -133,7 +135,10 @@ TAKER_FEE: Final[Decimal] = Decimal("0.0005")
 """Fee that is assumed for an execution as long as its fill doesn't name one."""
 
 MAX_VALUE_USD: Final[Decimal] = Decimal(25)
-"""Largest value of one position that the owner has allowed. A setting can only lower it."""
+"""Largest value of one position that the owner has allowed. A setting can only lower it.
+
+The owner thinks in EUR. The same number of USD is worth less, so it stays below that.
+"""
 
 _CLIENT_ORDER_IDS: Final[UUID] = UUID("0a73a192-dfb7-448c-ad39-c1a0c081a786")
 
@@ -141,6 +146,31 @@ _NOTHING: Final[Decimal] = Decimal(0)
 _NO_TIME: Final[timedelta] = timedelta(0)
 
 _ANSWERS: Final[tuple[str, ...]] = (ACCEPTED, EXPIRED, REFUSED, EMPTY)
+
+
+def _is_execution(event: str) -> bool:
+    """Report whether an event says that something of the order was executed."""
+    return event == ACCEPTED or event.startswith(FILL_PREFIX)
+
+
+def judge_order(events: Collection[str]) -> KeeperFate:
+    """Say what became of an order, from the events of its own records alone.
+
+    Everybody who has to know it asks here: the request of an operator, the stop and the
+    alerts. So they can't disagree. ``finished`` counts for none of the three. It says that
+    nothing is left of the round, and that can be true for an order of which nobody has
+    ever heard again.
+
+    Args:
+        events: Events of all records that have the ID of the order.
+
+    Returns:
+        ``executed`` if the records hold an execution, ``not_executed`` if every execution is
+        ruled out, and ``unknown`` without either.
+    """
+    if any(_is_execution(event) for event in events):
+        return "executed"
+    return "not_executed" if any(event in _ANSWERS for event in events) else "unknown"
 
 
 def _require_finite(*amounts: Decimal | None) -> None:
@@ -360,8 +390,8 @@ class KeeperRecord:
         _require_finite(self.size, self.price, self.fee)
         if len(self.event) > MAX_EVENT_LENGTH:
             raise ValueError("the event is too long")
-        is_execution = self.event == ACCEPTED or self.event.startswith(FILL_PREFIX)
-        if is_execution and (self.size <= 0 or self.price is None or self.price <= 0):
+        is_wrong = self.size <= 0 or self.price is None or self.price <= 0
+        if is_wrong and _is_execution(self.event):
             raise ValueError("an execution must have a size and a price")
 
     @property
@@ -520,6 +550,7 @@ class KeeperOrderState:
         size: Its wanted size.
         sent_at: When it was sent, or the time of its oldest record if that one was lost.
         outcome: Event of Kraken's answer, or None without an answer.
+        fate: What became of it, see :func:`judge_order`.
         executed: Size that was certainly executed.
         value_usd: Value of that size at the price it was executed at.
         fee_usd: Fee for it.
@@ -531,6 +562,7 @@ class KeeperOrderState:
     size: Decimal
     sent_at: datetime
     outcome: str | None
+    fate: KeeperFate
     executed: Decimal
     value_usd: Decimal
     fee_usd: Decimal
@@ -715,6 +747,7 @@ def _order_state(order: KeeperOrder, events: Mapping[str, KeeperRecord]) -> Keep
         size=max(record.size for record in records),
         sent_at=first.happened_at,
         outcome=next((name for name in _ANSWERS if name in events), None),
+        fate=judge_order(events),
         executed=max(filled, answered),
         value_usd=sum((record.value_usd for record in best), _NOTHING),
         fee_usd=sum((record.fee_usd for record in best), _NOTHING),

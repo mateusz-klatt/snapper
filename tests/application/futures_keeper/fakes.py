@@ -21,21 +21,27 @@ from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.services.settings import SettingsService
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_END_UNPROVEN
+from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_STATE_TRANSITION
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FILL_PREFIX
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperMode
@@ -50,6 +56,7 @@ from snapper.core.futures_target_keeper_venue import KeeperVenueError
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_request_store import KeeperNow
 
 WALLET: Final = "01975a8b-3c7d-7000-8000-aaaaaaaaaaaa"
 NATIVE_ACCOUNT: Final = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
@@ -86,6 +93,10 @@ def default_live_binding() -> KeeperAccountBinding:
         identity_proof_public_id=IDENTITY_PROOF,
         identity_proof_digest="a" * 64,
     )
+
+
+LOADED: Final = default_live_binding().credential
+"""The key that the loop of a test signs with."""
 
 
 def at(clock: str) -> datetime:
@@ -154,6 +165,7 @@ class FakeTables(KeeperTables):
         records: The keeper journal table.
         manual_requests: Durable live manual open/close rows keyed by UUID.
         live_binding: Active verified Kraken Futures account binding.
+        proofs: What Kraken has said about the keys of the wallet, one entry per key.
         failures: Names of the methods that fail right now.
         stop_latched: The stop at the live send claim, independent of earlier instructions.
     """
@@ -165,6 +177,7 @@ class FakeTables(KeeperTables):
         self.records: list[KeeperRecord] = []
         self.manual_requests: dict[str, LiveManualRequest] = {}
         self.live_binding = default_live_binding()
+        self.proofs = [default_live_binding()]
         self.failures: set[str] = set()
         self.stop_latched = False
         self.is_turned_off = False
@@ -208,16 +221,18 @@ class FakeTables(KeeperTables):
         record: KeeperRecord,
         *,
         manual_request_id: str | None = None,
-        now: datetime | None = None,
+        key: KeeperAccountBinding | None = None,
+        now: KeeperNow | None = None,
     ) -> bool:
         """Store the opening record and optional manual round binding if the stop lets it through."""
         if self.stop_latched:
             return False
         if manual_request_id is not None:
             row = self.manual_requests.get(manual_request_id)
-            if row is None or row.status != "claimed":
+            if row is None or row.status != "claimed" or not row.is_made_with(key):
                 return False
-            check_now = (now or datetime.now(UTC)).astimezone(UTC)
+            moment = now() if callable(now) else now
+            check_now = (moment or datetime.now(UTC)).astimezone(UTC)
             if row.expires_at is not None and check_now >= row.expires_at:
                 self.manual_requests[manual_request_id] = replace(
                     row, status="expired", resolved_at=check_now
@@ -264,6 +279,17 @@ class FakeTables(KeeperTables):
         """Return the configured synthetic binding."""
         self.answer("resolve_live_binding")
         return self.live_binding
+
+    @override
+    async def resolve_loaded_binding(
+        self, wallet_public_id: str, credential: KeeperCredential
+    ) -> KeeperAccountBinding:
+        """Return the account of a key, if there is a proof for exactly this one."""
+        self.answer("resolve_loaded_binding")
+        for proof in self.proofs:
+            if (proof.wallet_public_id, proof.credential) == (wallet_public_id, credential):
+                return proof
+        raise KeeperRequestValidationError(REQUEST_INVALID_IDENTITY)
 
     @override
     async def enqueue_live_open(
@@ -387,6 +413,18 @@ class FakeTables(KeeperTables):
         return self.manual_requests.get(public_id)
 
     @override
+    async def find_live_request_by_idempotency_key(
+        self, requested_by_user_public_id: str, idempotency_key: str
+    ) -> LiveManualRequest | None:
+        """Return what an operator has asked for with this key."""
+        self.answer("find_live_request_by_idempotency_key")
+        wanted = (requested_by_user_public_id, idempotency_key)
+        for row in self.manual_requests.values():
+            if (row.requested_by_user_public_id, row.idempotency_key) == wanted:
+                return row
+        return None
+
+    @override
     async def latest_live_request(self) -> LiveManualRequest | None:
         """Return the newest in-memory live manual request."""
         self.answer("latest_live_request")
@@ -397,7 +435,7 @@ class FakeTables(KeeperTables):
 
     @override
     async def list_active_live_requests(
-        self, wallet_public_id: str, environment: KeeperRequestEnvironment
+        self, wallet_public_id: str, environment: KeeperRequestEnvironment | None = None
     ) -> tuple[LiveManualRequest, ...]:
         """Return active in-memory live manual requests for ``wallet_public_id``."""
         self.answer("list_active_live_requests")
@@ -405,7 +443,7 @@ class FakeTables(KeeperTables):
             row
             for row in self.manual_requests.values()
             if row.wallet_public_id == wallet_public_id
-            and row.environment == environment
+            and environment in (None, row.environment)
             and row.mode == "live"
             and (
                 (row.action == "open" and row.status in ACTIVE_OPEN_STATUSES)
@@ -481,6 +519,7 @@ class FakeTables(KeeperTables):
         self.answer("mark_live_closed")
         current = (now or datetime.now(UTC)).astimezone(UTC)
         row = self.manual_requests[public_id]
+        self.require_stored_end(row)
         updated = replace(row, status="closed", resolved_at=current)
         self.manual_requests[public_id] = updated
         if row.action == "close" and row.parent_open_public_id is not None:
@@ -501,6 +540,12 @@ class FakeTables(KeeperTables):
                         resolved_at=current,
                     )
         return updated
+
+    def require_stored_end(self, row: LiveManualRequest) -> None:
+        """Refuse to end a request as long as nobody has stored the end of its round."""
+        ends = (record.order for record in self.records if record.event == FINISHED)
+        if row.first_sent_client_order_id not in {order.client_order_id for order in ends}:
+            raise KeeperRequestConflictError(REQUEST_END_UNPROVEN)
 
     @override
     async def mark_live_refused(
@@ -555,6 +600,37 @@ class FakeTables(KeeperTables):
         )
         self.manual_requests[public_id] = updated
         return updated
+
+    @override
+    async def settle_live_unknown_opening(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """End a request whose opening order never got an answer."""
+        self.answer("settle_live_unknown_opening")
+        row = self.manual_requests[public_id]
+        self.require_stored_end(row)
+        if row.status not in ("claimed", "venue_unknown") or row.opened_at is not None:
+            raise KeeperRequestConflictError(REQUEST_INVALID_STATE_TRANSITION)
+        updated = replace(
+            row,
+            status="refused",
+            refusal_code=OPENING_UNKNOWN_REASON,
+            resolved_at=(now or datetime.now(UTC)).astimezone(UTC),
+        )
+        self.manual_requests[public_id] = updated
+        return updated
+
+
+class ProvenTables(KeeperTables):
+    """The real tables, with a key whose account counts as proven."""
+
+    @override
+    async def resolve_loaded_binding(
+        self, wallet_public_id: str, credential: KeeperCredential
+    ) -> KeeperAccountBinding:
+        """Return the account of the only key, as if Kraken had confirmed it."""
+        assert credential == LOADED
+        return replace(default_live_binding(), wallet_public_id=wallet_public_id)
 
 
 class FakeKraken:

@@ -41,6 +41,7 @@ from snapper.data.repository import SQLAlchemyRepository
 from tests.application.futures_keeper.fakes import CREDENTIAL
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import IDENTITY_PROOF
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import MIDNIGHT
 from tests.application.futures_keeper.fakes import NATIVE_ACCOUNT
 from tests.application.futures_keeper.fakes import NOTHING
@@ -51,6 +52,7 @@ from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import FakeTables
+from tests.application.futures_keeper.fakes import ProvenTables
 from tests.application.futures_keeper.fakes import at
 
 _PG_URL = os.environ.get("SNAPPER_PG_WITNESS_URL", "").strip()
@@ -59,7 +61,7 @@ _POSTGRESQL = pytest.param(
 )
 
 
-class _Tables(KeeperTables):
+class _Tables(ProvenTables):
     """The real tables, and a strategy that has wanted a long position since 09:02."""
 
     async def read_wish(self, target: KeeperTarget, now: datetime) -> KeeperWish | None:
@@ -131,7 +133,9 @@ async def world(request: pytest.FixtureRequest, tmp_path: Path) -> AsyncIterator
         }
     kraken = _Kraken(repositories[0], KeeperScope(wallet, "live", ETH))
     first, second = (
-        FuturesTargetKeeper(_Tables(repository, service), kraken, wallet, kraken.clock)
+        FuturesTargetKeeper(
+            _Tables(repository, service), kraken, wallet, kraken.clock, credential=LOADED
+        )
         for repository, service in zip(repositories, settings, strict=True)
     )
     try:

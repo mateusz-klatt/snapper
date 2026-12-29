@@ -14,6 +14,9 @@ import pytest
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.config.credentials import CredentialVersion
+from snapper.core.futures_keeper_requests import KeeperCredential
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperPosition
@@ -31,6 +34,7 @@ from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.messaging.executors import kraken_futures as module
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.kraken_futures import KrakenFuturesOrderExecutor
+from tests.application.futures_keeper.fakes import CREDENTIAL
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import WALLET
@@ -168,6 +172,36 @@ async def test_nothing_reaches_kraken_while_the_switch_is_off(desk: _Desk) -> No
     assert desk.kraken.identities == set()
     assert desk.kraken.made_with == [(KEY, SECRET, True)]
     assert desk.executor._heartbeat_warning_reasons(0.0, 0.0, {}) == []
+
+
+@pytest.mark.parametrize("environment", ["production", "demo"])
+async def test_loop_knows_with_which_key_it_signs(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch, environment: KeeperRequestEnvironment
+) -> None:
+    """Tell the loop the exact revision of the key that the executor has loaded.
+
+    Given: An executor that has loaded a revision of its key at the start, or doesn't know it.
+    When: It creates its loops.
+    Then: The loop gets exactly this revision and its environment, or nothing. It never gets
+        the newest one of the database instead.
+    """
+    keeper = MagicMock()
+    monkeypatch.setattr(module, "FuturesTargetKeeper", keeper)
+    monkeypatch.setattr(desk.executor, "_keep_futures", AsyncMock())
+    desk.executor._credentials = {
+        "api_key": KEY,
+        "api_secret": SECRET,
+        "environment": environment,
+    }
+    loaded = CredentialVersion(CREDENTIAL, WALLET, "kraken_futures", "api_key_secret", at("08:00"))
+    for version in (None, loaded):
+        desk.executor._credential_version = version
+        [task] = desk.executor._create_supervised_tasks(True)
+        await task
+    assert [call.kwargs for call in keeper.call_args_list] == [
+        {"credential": None},
+        {"credential": KeeperCredential(environment, CREDENTIAL, at("08:00"))},
+    ]
 
 
 @pytest.mark.parametrize("missing", ["wallet", "credentials", "database", "settings"])

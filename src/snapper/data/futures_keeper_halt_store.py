@@ -10,7 +10,12 @@ and owner paging scanner without adding cyclic locks:
 - Unsettled post-``SENT`` manual opens and unsettled live strategy ``SENT``
   openings are never auto-expired by elapsed time; they remain visible to the
   stop sweep, status read, reset blocker, and owner paging until authoritative
-  venue evidence arrives.
+  venue evidence arrives. :func:`~snapper.core.futures_target_keeper.judge_order`
+  decides that, as it does for the requests themselves.
+- Once the records hold the end of its round, such an opening can't change anything any
+  more, because ``finished`` is written only after the account has stayed flat past the
+  order's last possible moment. So it doesn't hold up the reset. Its result is still
+  unknown, and the owners are still told.
 """
 
 from dataclasses import dataclass
@@ -20,26 +25,24 @@ from datetime import datetime
 from typing import Final
 
 from sqlalchemy import and_
-from sqlalchemy import exists
 from sqlalchemy import or_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
+from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import canonical_uuid
-from snapper.core.futures_target_keeper import ACCEPTED
-from snapper.core.futures_target_keeper import EXPIRED
-from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import FINISHED
-from snapper.core.futures_target_keeper import REFUSED
+from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import SETTLE_TIME
+from snapper.core.futures_target_keeper import judge_order
 from snapper.core.types import ExchangeEnum
 from snapper.data.futures_keeper_request_store import mark_request_refused
 from snapper.data.models import FuturesKeeperRecord
@@ -51,7 +54,6 @@ from snapper.data.native_account_identity_store import NativeAccountIdentityBind
 from snapper.data.native_account_identity_store import get_bound_native_account_identity
 
 LIVE_HALT_KEEPER_REFUSAL_CODE: Final[str] = "live_halt_latched"
-_SETTLING_EVENTS: Final[tuple[str, ...]] = (ACCEPTED, EXPIRED, REFUSED, FINISHED)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,12 +71,13 @@ class UnsettledKeeperOpening:
         round_number: Positive manual round number, or ``0`` for a strategy round.
         sent_at: Aware timestamp when the opening ``SENT`` or claim was recorded.
         request_public_id: Durable manual request UUID, or None for a strategy round.
-        request_status: Current manual request status (``claimed`` or ``venue_unknown``),
-            or None for a strategy round.
+        request_status: Current manual request status, or None for a strategy round.
         environment: Bound environment when known from the manual request.
         native_account_id: Bound native Kraken Futures account UID when known.
         credential_public_id: Bound credential UUID when known.
         has_sent_record: Whether the ``SENT`` row exists in ``futures_keeper_records``.
+        ended_at: When the records say that nothing is left of its round, or None. After that
+            the order can't change anything, but nobody knows whether it was executed.
     """
 
     client_order_id: str
@@ -89,6 +92,7 @@ class UnsettledKeeperOpening:
     native_account_id: str | None = None
     credential_public_id: str | None = None
     has_sent_record: bool = True
+    ended_at: datetime | None = None
 
 
 def _pre_send_live_open_filter() -> ColumnElement[bool]:
@@ -163,84 +167,123 @@ async def refuse_live_pre_send_manual_opens(
     return refused
 
 
+def _round_of(row: FuturesKeeperRecord) -> tuple[str, str, date, int]:
+    """Name the round of a live record. A second opening order has another ID, but this too."""
+    return row.wallet_public_id, row.instrument, row.trading_day, row.round_number
+
+
+async def _unknown_sends(
+    session: AsyncSession,
+) -> tuple[dict[str, UnsettledKeeperOpening], frozenset[str]]:
+    """Judge every live opening order that ever left, from its own records.
+
+    Returns:
+        The orders whose fate is unknown, by their ID, and the IDs of all that are settled.
+    """
+    rows = (
+        await session.scalars(
+            select(FuturesKeeperRecord).where(
+                FuturesKeeperRecord.mode == "live", FuturesKeeperRecord.purpose == "open"
+            )
+        )
+    ).all()
+    events: dict[str, set[str]] = {}
+    for row in rows:
+        events.setdefault(row.client_order_id, set()).add(row.event)
+    unknown = {cid for cid, found in events.items() if judge_order(found) == "unknown"}
+    ends = {
+        _round_of(row): row.happened_at.astimezone(UTC) for row in rows if row.event == FINISHED
+    }
+    sends = {
+        row.client_order_id: UnsettledKeeperOpening(
+            client_order_id=row.client_order_id,
+            wallet_public_id=row.wallet_public_id,
+            instrument=row.instrument,
+            trading_day=row.trading_day,
+            round_number=row.round_number,
+            sent_at=row.happened_at.astimezone(UTC),
+            ended_at=ends.get(_round_of(row)),
+        )
+        for row in rows
+        if row.event == SENT and row.client_order_id in unknown
+    }
+    return sends, frozenset(events) - unknown
+
+
+def _with_request(
+    req: FuturesKeeperRequest, sent: UnsettledKeeperOpening | None
+) -> UnsettledKeeperOpening:
+    """Add what the request of an operator knows about its opening order."""
+    cid, day, number = req.first_sent_client_order_id, req.trading_day, req.round_number
+    assert cid is not None and day is not None and number is not None
+    asked_at = (req.claimed_at or req.created_at).astimezone(UTC)
+    return UnsettledKeeperOpening(
+        client_order_id=cid,
+        wallet_public_id=req.wallet_public_id,
+        instrument=req.instrument,
+        trading_day=day,
+        round_number=number,
+        sent_at=asked_at if sent is None else sent.sent_at,
+        request_public_id=req.public_id,
+        request_status=req.status,
+        environment=req.environment,
+        native_account_id=req.native_account_id,
+        credential_public_id=req.credential_public_id,
+        has_sent_record=sent is not None,
+        ended_at=None if sent is None else sent.ended_at,
+    )
+
+
+def _knows_fate(req: FuturesKeeperRequest) -> bool:
+    """Report whether a request itself says what became of its opening order.
+
+    It does once it was open, and once it has ended on proof that nothing was executed. The
+    record of Kraken's answer may have got lost since then. A closing order may be
+    unanswered, but that is another order.
+    """
+    is_settled = req.status in ("expired", "refused")
+    is_proven = is_settled and req.refusal_code != OPENING_UNKNOWN_REASON
+    return req.opened_at is not None or is_proven
+
+
+async def _unknown_live_openings(session: AsyncSession) -> list[UnsettledKeeperOpening]:
+    """Find every live opening order whose fate nobody knows, also in rounds that are over."""
+    found, settled = await _unknown_sends(session)
+    requests = (
+        await session.scalars(
+            select(FuturesKeeperRequest).where(
+                FuturesKeeperRequest.mode == "live",
+                FuturesKeeperRequest.action == "open",
+                FuturesKeeperRequest.first_sent_client_order_id.is_not(None),
+                or_(
+                    FuturesKeeperRequest.status.in_(("claimed", "venue_unknown")),
+                    FuturesKeeperRequest.first_sent_client_order_id.in_(list(found)),
+                ),
+            )
+        )
+    ).all()
+    for req in requests:
+        cid = req.first_sent_client_order_id
+        assert cid is not None
+        sent = found.pop(cid, None)
+        if not _knows_fate(req) and cid not in settled:
+            found[cid] = _with_request(req, sent)
+    return sorted(found.values(), key=lambda item: (item.sent_at, item.client_order_id))
+
+
 async def unsettled_live_keeper_openings(
     session: AsyncSession,
 ) -> list[UnsettledKeeperOpening]:
-    """Discover every unsettled live keeper opening (manual and strategy) without auto-expiry.
+    """Discover every live keeper opening (manual and strategy) that may still change something.
 
     Args:
         session: Caller-owned database session.
 
     Returns:
-        Unified, deduplicated list of unsettled live openings sorted oldest first.
+        Unified, deduplicated list of unsettled live openings sorted oldest first. A round
+        with a stored end isn't in it, because nothing can be left of it.
     """
-    sibling = aliased(FuturesKeeperRecord)
-    settled_exists = exists(
-        select(sibling.client_order_id).where(
-            sibling.client_order_id == FuturesKeeperRecord.client_order_id,
-            or_(
-                sibling.event.in_(_SETTLING_EVENTS),
-                sibling.event.like(f"{FILL_PREFIX}%"),
-            ),
-        )
-    )
-    sent_rows = (
-        await session.scalars(
-            select(FuturesKeeperRecord).where(
-                FuturesKeeperRecord.mode == "live",
-                FuturesKeeperRecord.purpose == "open",
-                FuturesKeeperRecord.event == SENT,
-                ~settled_exists,
-            )
-        )
-    ).all()
-    manual_rows = (
-        await session.scalars(
-            select(FuturesKeeperRequest).where(
-                FuturesKeeperRequest.mode == "live",
-                FuturesKeeperRequest.action == "open",
-                FuturesKeeperRequest.status.in_(("claimed", "venue_unknown")),
-                FuturesKeeperRequest.first_sent_client_order_id.is_not(None),
-                FuturesKeeperRequest.trading_day.is_not(None),
-                FuturesKeeperRequest.round_number.is_not(None),
-            )
-        )
-    ).all()
-
-    by_cid: dict[str, UnsettledKeeperOpening] = {}
-    for rec in sent_rows:
-        by_cid[rec.client_order_id] = UnsettledKeeperOpening(
-            client_order_id=rec.client_order_id,
-            wallet_public_id=rec.wallet_public_id,
-            instrument=rec.instrument,
-            trading_day=rec.trading_day,
-            round_number=rec.round_number,
-            sent_at=rec.happened_at.astimezone(UTC),
-            has_sent_record=True,
-        )
-    for req in manual_rows:
-        cid = req.first_sent_client_order_id
-        assert cid is not None and req.trading_day is not None and req.round_number is not None
-        existing = by_cid.get(cid)
-        by_cid[cid] = UnsettledKeeperOpening(
-            client_order_id=cid,
-            wallet_public_id=req.wallet_public_id,
-            instrument=req.instrument,
-            trading_day=req.trading_day,
-            round_number=req.round_number,
-            sent_at=(
-                existing.sent_at
-                if existing is not None
-                else (req.claimed_at or req.created_at).astimezone(UTC)
-            ),
-            request_public_id=req.public_id,
-            request_status=req.status,
-            environment=req.environment,
-            native_account_id=req.native_account_id,
-            credential_public_id=req.credential_public_id,
-            has_sent_record=existing is not None,
-        )
-    return sorted(by_cid.values(), key=lambda item: (item.sent_at, item.client_order_id))
+    return [item for item in await _unknown_live_openings(session) if item.ended_at is None]
 
 
 async def unknown_live_keeper_openings_to_page(
@@ -253,7 +296,9 @@ async def unknown_live_keeper_openings_to_page(
 
     Pages immediately for any explicit ``venue_unknown`` manual open, immediately for
     any unsettled live keeper opening while a live halt is latched, and after
-    ``SETTLE_TIME`` for any unanswered live opening outside a halt.
+    ``SETTLE_TIME`` for any unanswered live opening outside a halt. The end of the round
+    doesn't hide an opening whose result is unknown. It is news for another hour, as for
+    the heartbeat of the loop.
 
     Args:
         session: Caller-owned database session.
@@ -264,14 +309,85 @@ async def unknown_live_keeper_openings_to_page(
         Unsettled openings eligible for deduplicated owner paging.
     """
     reference = now.astimezone(UTC)
-    openings = await unsettled_live_keeper_openings(session)
+    news = (
+        item
+        for item in await _unknown_live_openings(session)
+        if item.ended_at is None or reference - item.ended_at < NEWS_TIME
+    )
     return [
         item
-        for item in openings
+        for item in news
         if item.request_status == "venue_unknown"
         or halt_latched
         or reference - item.sent_at >= SETTLE_TIME
     ]
+
+
+async def _read_proven_binding(
+    session: AsyncSession,
+    wallet_public_id: str,
+    environment: KeeperRequestEnvironment | None,
+) -> KeeperAccountBinding:
+    """Rebuild the newest proof of the account that a key of the wallet belongs to."""
+    proof_filters = [
+        NativeAccountIdentityProof.wallet_public_id == wallet_public_id,
+        NativeAccountIdentityProof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
+        NativeAccountIdentityProof.mode == "live",
+    ]
+    if environment is not None:
+        proof_filters.append(NativeAccountIdentityProof.environment == environment)
+    proof_row = await session.scalar(
+        select(NativeAccountIdentityProof)
+        .where(*proof_filters)
+        .order_by(
+            NativeAccountIdentityProof.family_sequence.desc(),
+            NativeAccountIdentityProof.id.desc(),
+        )
+        .limit(1)
+    )
+    if proof_row is None:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY,
+            "no verified Kraken Futures native account identity proof exists for this wallet",
+        )
+    try:
+        bound = await get_bound_native_account_identity(session, proof_row.public_id)
+    except NativeAccountIdentityBindingError as exc:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY,
+            "stored Kraken Futures native account identity proof failed verification",
+        ) from exc
+    return KeeperAccountBinding.from_identity_proof(bound.public_id, bound.payload)
+
+
+async def resolve_credential_binding(
+    session: AsyncSession, wallet_public_id: str, credential: KeeperCredential
+) -> KeeperAccountBinding:
+    """Find out which Kraken account the key belongs to that an executor has loaded.
+
+    The database may hold a newer key by now. An order is signed with the loaded one, so only
+    a proof that was made with exactly this one counts. The executor stores it when it starts.
+
+    Args:
+        session: Caller-owned database session.
+        wallet_public_id: Wallet of the executor.
+        credential: Environment and exact revision of the loaded key.
+
+    Returns:
+        Verified :class:`KeeperAccountBinding` of the loaded key.
+
+    Raises:
+        KeeperRequestValidationError: When there is no such proof, or it conflicts with the
+            account that the wallet has belonged to from the start.
+    """
+    wallet = canonical_uuid(wallet_public_id, "wallet_public_id")
+    binding = await _read_proven_binding(session, wallet, credential.environment)
+    if binding.credential != credential:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY,
+            "the newest native identity proof was made with another key than the loaded one",
+        )
+    return binding
 
 
 async def resolve_live_keeper_account_binding(
@@ -318,36 +434,7 @@ async def resolve_live_keeper_account_binding(
         )
         raise KeeperRequestValidationError(REQUEST_INVALID_IDENTITY, detail)
     credential = credentials[0]
-
-    proof_filters = [
-        NativeAccountIdentityProof.wallet_public_id == credential.wallet_public_id,
-        NativeAccountIdentityProof.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
-        NativeAccountIdentityProof.mode == "live",
-    ]
-    if environment is not None:
-        proof_filters.append(NativeAccountIdentityProof.environment == environment)
-    proof_row = await session.scalar(
-        select(NativeAccountIdentityProof)
-        .where(*proof_filters)
-        .order_by(
-            NativeAccountIdentityProof.family_sequence.desc(),
-            NativeAccountIdentityProof.id.desc(),
-        )
-        .limit(1)
-    )
-    if proof_row is None:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_IDENTITY,
-            "no verified Kraken Futures native account identity proof exists for this wallet",
-        )
-    try:
-        bound = await get_bound_native_account_identity(session, proof_row.public_id)
-    except NativeAccountIdentityBindingError as exc:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_IDENTITY,
-            "stored Kraken Futures native account identity proof failed verification",
-        ) from exc
-    binding = KeeperAccountBinding.from_identity_proof(bound.public_id, bound.payload)
+    binding = await _read_proven_binding(session, credential.wallet_public_id, environment)
     if (
         binding.credential_public_id != credential.public_id
         or binding.credential_timestamp != credential.timestamp.astimezone(UTC)

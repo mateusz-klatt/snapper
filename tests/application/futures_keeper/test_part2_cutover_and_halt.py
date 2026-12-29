@@ -105,6 +105,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 from tests.application.futures_keeper.fakes import CREDENTIAL
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import IDENTITY_PROOF
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import MIDNIGHT
 from tests.application.futures_keeper.fakes import OWNER_ACTOR
@@ -115,6 +116,7 @@ from tests.application.futures_keeper.fakes import FakeClock
 from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import FakeTables
+from tests.application.futures_keeper.fakes import ProvenTables
 from tests.application.futures_keeper.fakes import at
 from tests.application.futures_keeper.fakes import default_live_binding
 from tests.application.futures_keeper.fakes import scope_of
@@ -253,7 +255,7 @@ async def test_legacy_setting_is_inert_and_durable_open_carries_expiry(
         "asked_at": at("12:00").isoformat(),
         "asked_by": "legacy",
     }
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     clock = FakeClock(at("12:00"))
     kraken = FakeKraken(FakeTables(), clock)
 
@@ -264,7 +266,7 @@ async def test_legacy_setting_is_inert_and_durable_open_carries_expiry(
         return await FakeKraken.send(kraken, record, expires_at=expires_at)
 
     monkeypatch.setattr(kraken, "send", send_with_db)
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
 
     await keeper.make_pass()
     assert kraken.sent == []
@@ -313,7 +315,7 @@ async def test_strategy_priority_refuses_manual_open_with_strategy_conflict(
         the strategy opens its own round unimpeded.
     """
     settings = _live_settings()
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     clock = FakeClock(at("09:05"))
     kraken = FakeKraken(FakeTables(), clock)
 
@@ -328,7 +330,7 @@ async def test_strategy_priority_refuses_manual_open_with_strategy_conflict(
 
     monkeypatch.setattr(tables, "read_wish", read_strategy_wish)
     monkeypatch.setattr(kraken, "send", send_with_db)
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
 
     manual = await tables.enqueue_live_open(_open_request(now=at("09:05")), now=at("09:05"))
     await keeper.make_pass()
@@ -352,7 +354,7 @@ async def test_restart_across_venue_unknown_never_duplicates_and_reconciles_late
         transitions to ``open`` on fill, and scheduled ``ends_at`` still closes it under halt.
     """
     settings = _live_settings()
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     clock = FakeClock(at("12:00"))
     kraken = FakeKraken(FakeTables(), clock)
     kraken.problem = "no_reply"
@@ -365,7 +367,7 @@ async def test_restart_across_venue_unknown_never_duplicates_and_reconciles_late
     monkeypatch.setattr(kraken, "send", send_with_db)
     stored = await tables.enqueue_live_open(_open_request(now=at("12:00")), now=at("12:00"))
 
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
     await keeper.make_pass()
     assert len(kraken.sent) == 1
     unknown = await tables.get_live_request(stored.public_id)
@@ -373,7 +375,7 @@ async def test_restart_across_venue_unknown_never_duplicates_and_reconciles_late
 
     kraken.failures.add("read_fills")
     clock.move_to("12:30")
-    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
     await restarted.make_pass()
     still_unknown = await tables.get_live_request(stored.public_id)
     assert still_unknown is not None and still_unknown.status == "venue_unknown"
@@ -421,7 +423,7 @@ async def _seed_three_openings(
         manual_order, SENT, BUY, Decimal("0.005"), now, PRICE, ends_at=now + timedelta(hours=1)
     )
     assert await tables.claim_live_opening(
-        manual_sent, manual_request_id=bound_open.public_id, now=now
+        manual_sent, manual_request_id=bound_open.public_id, key=other_binding, now=now
     )
     await tables.mark_live_venue_unknown(bound_open.public_id)
     strat_order = KeeperOrder(scope_of(), now.date(), 0, "open", 1)
@@ -443,7 +445,7 @@ async def test_stop_sweep_refuses_pre_send_discovers_post_sent_and_pages_once(
         post-SENT openings appear as ``pending`` in sweep/status and block reset; neither
         auto-expires with time; and the owner receives exactly one deduplicated alert per opening.
     """
-    tables = KeeperTables(sqlite_repo, _live_settings())
+    tables = ProvenTables(sqlite_repo, _live_settings())
     now = at("12:00")
     queued_open, bound_open, manual_order, strat_order = await _seed_three_openings(tables, now)
 
@@ -537,7 +539,7 @@ async def test_background_sweeper_refuses_pre_send_manual_open_when_latch_was_no
     When: ``LiveHaltSweeper.run_once`` executes.
     Then: The queued live manual open transitions terminally to ``refused`` (``live_halt_latched``).
     """
-    tables = KeeperTables(sqlite_repo, _live_settings())
+    tables = ProvenTables(sqlite_repo, _live_settings())
     queued = await tables.enqueue_live_open(_open_request(now=at("12:00")), now=at("12:00"))
     async with sqlite_repo.session() as session:
         await latch_live_halt(session, "auto trigger", SYSTEM_ACTOR)
@@ -561,7 +563,7 @@ async def test_pg_latch_before_claim_blocks_manual_open(
     Then: The claim returns False with zero ``SENT`` record and unbound request, and the sweep
         refuses the pre-send open with ``live_halt_latched``.
     """
-    tables = KeeperTables(pg_repo, _live_settings())
+    tables = ProvenTables(pg_repo, _live_settings())
     now = at("12:00")
     stored = await tables.enqueue_live_open(_open_request(now=now), now=now)
     await tables.claim_live_request(stored.slot, WALLET, now=now)
@@ -583,7 +585,12 @@ async def test_pg_latch_before_claim_blocks_manual_open(
     async with asyncio.timeout(6), asyncio.TaskGroup() as tasks, pg_repo.session() as writer:
         await latch_live_halt(writer, "stop first", SYSTEM_ACTOR)
         claim = tasks.create_task(
-            tables.claim_live_opening(step, manual_request_id=stored.public_id, now=now)
+            tables.claim_live_opening(
+                step,
+                manual_request_id=stored.public_id,
+                key=default_live_binding(),
+                now=now,
+            )
         )
         pid = await claim_pid
         while not await writer.scalar(blocking, {"pid": pid}):
@@ -644,7 +651,7 @@ async def test_pg_claim_before_latch_discovers_manual_and_strategy_openings(
     Then: The stop sweep discovers both openings as ``pending``, reset is blocked until
         authoritative venue outcomes clear them, and a filled position is never auto-flattened.
     """
-    tables = KeeperTables(pg_repo, _live_settings())
+    tables = ProvenTables(pg_repo, _live_settings())
     now = at("12:00")
     stored = await tables.enqueue_live_open(_open_request(now=now), now=now)
     await tables.claim_live_request(stored.slot, WALLET, now=now)
@@ -672,7 +679,12 @@ async def test_pg_claim_before_latch_discovers_manual_and_strategy_openings(
     monkeypatch.setattr(database, "insert_keeper_records", pause_before_commit)
     async with asyncio.timeout(8), asyncio.TaskGroup() as tasks:
         claim_task = tasks.create_task(
-            tables.claim_live_opening(manual_step, manual_request_id=stored.public_id, now=now)
+            tables.claim_live_opening(
+                manual_step,
+                manual_request_id=stored.public_id,
+                key=default_live_binding(),
+                now=now,
+            )
         )
         latch_task = tasks.create_task(
             _latch_after_claim_blocks_writer(pg_repo, claim_locked, release_claim)
@@ -861,7 +873,7 @@ async def test_refuse_pre_send_skips_raced_conflict_and_paging_respects_settle_t
     Then: The conflicted refusal is skipped without failing the sweep, and the strategy opening
         is paged outside a halt only once ``SETTLE_TIME`` has elapsed.
     """
-    tables = KeeperTables(sqlite_repo, _live_settings())
+    tables = ProvenTables(sqlite_repo, _live_settings())
     now = at("12:00")
     await tables.enqueue_live_open(_open_request(now=now), now=now)
     monkeypatch.setattr(
@@ -899,7 +911,7 @@ async def test_race_stop_after_final_read_with_in_flight_kraken_submission(
     Then: The stop sweep discovers the exact opening ``client_order_id``, reset stays blocked
         while unknown, retries never reopen, and scoped reduce-only close works under halt.
     """
-    tables = KeeperTables(sqlite_repo, _live_settings())
+    tables = ProvenTables(sqlite_repo, _live_settings())
     clock = FakeClock(at("12:00"))
     kraken = FakeKraken(FakeTables(), clock)
     kraken.problem = "no_reply"
@@ -915,7 +927,7 @@ async def test_race_stop_after_final_read_with_in_flight_kraken_submission(
 
     monkeypatch.setattr(kraken, "send", paused_send)
     stored = await tables.enqueue_live_open(_open_request(now=clock()), now=clock())
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
 
     pass_task = asyncio.create_task(keeper.make_pass())
     await in_flight.wait()
@@ -985,7 +997,7 @@ async def test_final_fence_refuses_manual_open_crossing_strategy_reservation_bou
         settles terminally as ``refused`` with ``strategy_conflict``.
     """
     settings = _live_settings()
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     target = read_target({ETH: TARGET}, scope_of())
     assert target is not None
     boundary = (
@@ -1009,7 +1021,7 @@ async def test_final_fence_refuses_manual_open_crossing_strategy_reservation_bou
         return await real_read()
 
     monkeypatch.setattr(tables, "read_instructions", cross_boundary_on_reread)
-    await FuturesTargetKeeper(tables, kraken, WALLET, clock).make_pass()
+    await FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED).make_pass()
 
     assert kraken.sent == []
     final_req = await tables.get_live_request(stored.public_id)
@@ -1032,7 +1044,7 @@ async def test_venue_deadline_clamped_to_next_strategy_reservation_boundary(
         and ``next_strategy_reservation_start`` rolls to tomorrow after today's boundary passes.
     """
     settings = _live_settings()
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     target = read_target({ETH: TARGET}, scope_of())
     assert target is not None
     boundary = (
@@ -1051,7 +1063,7 @@ async def test_venue_deadline_clamped_to_next_strategy_reservation_boundary(
     await tables.enqueue_live_open(
         _open_request(now=clock(), valid_for=timedelta(minutes=2)), now=clock()
     )
-    await FuturesTargetKeeper(tables, kraken, WALLET, clock).make_pass()
+    await FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED).make_pass()
 
     assert len(kraken.sent) == 1
     assert kraken.sent_deadlines == [boundary]
@@ -1074,7 +1086,7 @@ async def test_close_journal_save_failure_and_restart_recovers_exact_close_ident
         both parent and child requests terminally ``closed``.
     """
     settings = _live_settings()
-    tables = KeeperTables(sqlite_repo, settings)
+    tables = ProvenTables(sqlite_repo, settings)
     clock = FakeClock(at("12:00"))
     kraken = FakeKraken(FakeTables(), clock)
     seen_cids: set[str] = set()
@@ -1093,7 +1105,7 @@ async def test_close_journal_save_failure_and_restart_recovers_exact_close_ident
 
     monkeypatch.setattr(kraken, "send", idempotent_send)
     stored = await tables.enqueue_live_open(_open_request(now=clock()), now=clock())
-    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
     await keeper.make_pass()
     assert kraken.sizes[ETH] == Decimal("0.005")
 
@@ -1123,7 +1135,7 @@ async def test_close_journal_save_failure_and_restart_recovers_exact_close_ident
 
     monkeypatch.setattr(tables, "save", real_save)
     kraken.problem = None
-    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock, credential=LOADED)
     for moment in ("12:02", "12:02:20", "12:03:30", "12:03:50"):
         clock.move_to(moment)
         await restarted.make_pass()

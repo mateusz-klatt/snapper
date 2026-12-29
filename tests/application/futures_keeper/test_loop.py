@@ -42,6 +42,7 @@ from snapper.core.json_types import JsonValue
 from snapper.core.types import TradeSideEnum
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
+from tests.application.futures_keeper.fakes import LOADED
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import MIDNIGHT
 from tests.application.futures_keeper.fakes import NOTHING
@@ -75,7 +76,9 @@ class _World:
 
     def restart(self) -> None:
         """Forget what the loop has in memory."""
-        self.keeper = FuturesTargetKeeper(self.tables, self.kraken, WALLET, self.clock)
+        self.keeper = FuturesTargetKeeper(
+            self.tables, self.kraken, WALLET, self.clock, credential=LOADED
+        )
 
     async def passes(self, *moments: str) -> list[str]:
         """Make a pass at each of these times and return what each did with ETH."""

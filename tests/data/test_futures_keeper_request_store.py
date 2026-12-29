@@ -32,11 +32,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.schema import DropSchema
 
+from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_MISMATCH
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_END_UNPROVEN
 from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_STATE_TRANSITION
@@ -49,6 +51,7 @@ from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.types import TradeSideEnum
 from snapper.data import futures_keeper_request_store as store_mod
 from snapper.data.futures_keeper_request_store import bind_open_round
@@ -58,6 +61,7 @@ from snapper.data.futures_keeper_request_store import enqueue_open_request
 from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.futures_keeper_request_store import list_active_requests
+from snapper.data.futures_keeper_request_store import list_active_wallet_requests
 from snapper.data.futures_keeper_request_store import mark_request_closed
 from snapper.data.futures_keeper_request_store import mark_request_closing
 from snapper.data.futures_keeper_request_store import mark_request_expired
@@ -65,7 +69,9 @@ from snapper.data.futures_keeper_request_store import mark_request_open
 from snapper.data.futures_keeper_request_store import mark_request_refused
 from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
 from snapper.data.futures_keeper_request_store import settle_sent_request_no_execution
+from snapper.data.futures_keeper_request_store import settle_unknown_opening
 from snapper.data.models import Base
+from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import FuturesKeeperRequest
 from snapper.data.repository import SQLAlchemyRepository
 
@@ -171,7 +177,10 @@ async def pg_cluster() -> AsyncIterator[_Cluster]:
             await conn.execute(CreateSchema(schema))
             await conn.run_sync(
                 Base.metadata.create_all,
-                tables=[Base.metadata.tables[FuturesKeeperRequest.__tablename__]],
+                tables=[
+                    Base.metadata.tables[model.__tablename__]
+                    for model in (FuturesKeeperRecord, FuturesKeeperRequest)
+                ],
             )
         yield _Cluster(first, second)
     finally:
@@ -181,6 +190,31 @@ async def pg_cluster() -> AsyncIterator[_Cluster]:
         finally:
             await first.engine.dispose()
             await second.engine.dispose()
+
+
+async def _store_end(
+    session: AsyncSession, binding: KeeperAccountBinding, round_binding: KeeperRoundBinding
+) -> None:
+    """Store the end of a round, as the keeper does it on the first opening order."""
+    session.add(
+        FuturesKeeperRecord(
+            client_order_id=round_binding.first_sent_client_order_id,
+            event=FINISHED,
+            wallet_public_id=binding.wallet_public_id,
+            mode="live",
+            instrument="BTC-USD-PERP",
+            trading_day=round_binding.trading_day,
+            round_number=round_binding.round_number,
+            purpose="open",
+            attempt=1,
+            side="buy",
+            size="0",
+            reason="the time of the position is over",
+            happened_at=_NOW + timedelta(minutes=4),
+            recorded_at=_NOW + timedelta(minutes=4),
+        )
+    )
+    await session.flush()
 
 
 async def _open_round_in_db(
@@ -348,6 +382,7 @@ async def test_open_round_allows_child_close_and_operator_flat_override(
         claimed_close = await claim_next_request(session, slot, now=_NOW + timedelta(minutes=3))
         assert claimed_close is not None and claimed_close.public_id == close_row.public_id
         await mark_request_closing(session, close_row.public_id)
+        await _store_end(session, binding_a, round_binding)
         await mark_request_closed(session, close_row.public_id, now=_NOW + timedelta(minutes=4))
         await session.commit()
 
@@ -501,6 +536,7 @@ async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
                 ),
                 now=_NOW + timedelta(minutes=5),
             )
+        await _store_end(session, binding, rb)
         closed = await mark_request_closed(session, open_id, now=_NOW + timedelta(minutes=6))
         await session.commit()
     assert closed.status == "closed"
@@ -533,10 +569,11 @@ async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
         still_unknown = await get_request_by_id(session, child.public_id)
         assert still_closing is not None and still_closing.status == "closing"
         assert still_unknown is not None and still_unknown.status == "venue_unknown"
+        await _store_end(session, binding, rb2)
         await mark_request_closed(session, child.public_id, now=_NOW + timedelta(minutes=8))
         await session.commit()
 
-    open3_id, _ = await _open_round_in_db(sqlite_cluster.first, binding, actor, "k-opened-3", 3)
+    open3_id, rb3 = await _open_round_in_db(sqlite_cluster.first, binding, actor, "k-opened-3", 3)
     async with sqlite_cluster.second.session() as session:
         waiting_child = await enqueue_close_request(
             session,
@@ -552,6 +589,7 @@ async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
         )
         parent_still_closing = await get_request_by_id(session, open3_id)
         assert parent_still_closing is not None and parent_still_closing.status == "closing"
+        await _store_end(session, binding, rb3)
         await mark_request_closed(session, open3_id, now=_NOW + timedelta(minutes=10))
         await session.commit()
 
@@ -687,6 +725,7 @@ async def test_invalid_close_transitions_and_superseded_child_close(
         )
         parent_row = await get_request_by_id(session, open_id)
         assert parent_row is not None and parent_row.status == "closing"
+        await _store_end(session, binding, rb)
         await mark_request_closed(session, open_id, now=_NOW + timedelta(seconds=5))
         await session.commit()
 
@@ -995,7 +1034,7 @@ async def test_postgres_concurrent_open_and_child_close_races(pg_cluster: _Clust
             )
             await session.commit()
 
-    open_id, _ = await _open_round_in_db(pg_cluster.first, binding_a, actor, "pg-open-close")
+    open_id, rb = await _open_round_in_db(pg_cluster.first, binding_a, actor, "pg-open-close")
     blocked_open = await _attempt_open(pg_cluster.second, binding_alias, actor, "pg-blocked-open")
     assert blocked_open == f"conflict:{REQUEST_ACCOUNT_ACTIVE}"
 
@@ -1009,6 +1048,7 @@ async def test_postgres_concurrent_open_and_child_close_races(pg_cluster: _Clust
     async with pg_cluster.first.session() as session:
         await claim_next_request(session, slot, now=_NOW + timedelta(seconds=20))
         await mark_request_closing(session, close_id)
+        await _store_end(session, binding_a, rb)
         await mark_request_closed(session, close_id, now=_NOW + timedelta(seconds=30))
         await session.commit()
 
@@ -1063,3 +1103,136 @@ async def test_reopen_preserves_opened_at_and_blocks_parent_close_while_child_cl
         with pytest.raises(KeeperRequestConflictError, match="child close request is already"):
             await mark_request_closing(session, opened.public_id)
         await session.commit()
+
+
+@pytest.mark.parametrize("asked", ["open", "close"])
+async def test_request_ends_only_with_the_stored_end_of_its_own_round(
+    sqlite_cluster: _Cluster, asked: str
+) -> None:
+    """Keep a request open until the records hold the end of exactly its round.
+
+    Given: An open test, on its own or with a request to close it.
+    When: Somebody wants to end the request without any stored end, then with the end of
+        another round, then with the end of its own.
+    Then: The first two tries are refused and change nothing. The third one ends it.
+    """
+    binding, actor = _binding(), str(uuid7())
+    open_id, own = await _open_round_in_db(sqlite_cluster.first, binding, actor, "k-end", 7)
+    request_id = open_id
+    async with sqlite_cluster.second.session() as session:
+        if asked == "close":
+            child = await enqueue_close_request(
+                session, _close_req(binding, actor, open_id, "k-end-close"), now=_NOW
+            )
+            await claim_next_request(session, binding.account_slot("live"), now=_NOW)
+            request_id = child.public_id
+        for other in (None, KeeperRoundBinding(_DAY, 6, str(uuid7()))):
+            if other is not None:
+                await _store_end(session, binding, other)
+            with pytest.raises(KeeperRequestConflictError) as unproven:
+                await mark_request_closed(session, request_id, now=_NOW + timedelta(minutes=5))
+            assert unproven.value.code == REQUEST_END_UNPROVEN
+            still = await get_request_by_id(session, open_id)
+            assert still is not None and still.status == "open"
+        await _store_end(session, binding, own)
+        closed = await mark_request_closed(session, request_id, now=_NOW + timedelta(minutes=5))
+        parent = await get_request_by_id(session, open_id)
+        assert parent is not None and (closed.status, parent.status) == ("closed", "closed")
+        await session.commit()
+
+
+async def test_unknown_opening_ends_without_a_claim_about_the_order(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """End a request whose opening order never got an answer, and say that nobody knows.
+
+    Given: A request whose opening order has left, and no word about it.
+    When: Somebody settles it as unknown before and after the end of its round is stored, and
+        once more for a request that was open.
+    Then: Only the stored end allows it. The code says that the outcome is unknown, and
+        ``opened_at`` stays empty. A request that was open can't end this way.
+    """
+    binding, actor = _binding(), str(uuid7())
+    slot = binding.account_slot("live")
+    own = KeeperRoundBinding(_DAY, 8, str(uuid7()))
+    async with sqlite_cluster.first.session() as session:
+        sent = await enqueue_open_request(session, _open_req(binding, actor, "k-lost"), now=_NOW)
+        with pytest.raises(KeeperRequestConflictError) as unsent:
+            await settle_unknown_opening(session, sent.public_id, now=_NOW)
+        assert unsent.value.code == REQUEST_INVALID_STATE_TRANSITION
+        await claim_next_request(session, slot, now=_NOW)
+        await bind_open_round(session, sent.public_id, own, now=_NOW)
+        await mark_request_venue_unknown(session, sent.public_id)
+        with pytest.raises(KeeperRequestConflictError) as unproven:
+            await settle_unknown_opening(session, sent.public_id, now=_NOW)
+        assert unproven.value.code == REQUEST_END_UNPROVEN
+        await _store_end(session, binding, own)
+        ended = await settle_unknown_opening(session, sent.public_id, now=_NOW)
+        assert (ended.status, ended.refusal_code) == ("refused", OPENING_UNKNOWN_REASON)
+        assert ended.opened_at is None
+        await session.commit()
+
+    open_id, rb = await _open_round_in_db(sqlite_cluster.first, binding, actor, "k-was-open", 9)
+    async with sqlite_cluster.first.session() as session:
+        await mark_request_closing(session, open_id)
+        await mark_request_venue_unknown(session, open_id)
+        await _store_end(session, binding, rb)
+        with pytest.raises(KeeperRequestConflictError) as was_open:
+            await settle_unknown_opening(session, open_id, now=_NOW + timedelta(minutes=5))
+        assert was_open.value.code == REQUEST_INVALID_STATE_TRANSITION
+
+
+async def test_clock_is_read_after_the_locks(
+    sqlite_cluster: _Cluster, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse an opening whose time runs out while it waits for the locks.
+
+    Given: A claimed request with two minutes left, and a clock that passes the expiry as soon
+        as the locks are taken.
+    When: The round is bound with this clock.
+    Then: The store reads the clock only then, and refuses.
+    """
+    binding, actor = _binding(), str(uuid7())
+    moments = [_NOW + timedelta(seconds=10)]
+    take_locks = store_mod._lock_account_and_wallet
+
+    async def wait_for_the_locks(
+        session: AsyncSession, slot: KeeperAccountSlot, wallet_public_id: str
+    ) -> None:
+        """Get the locks only after the request has expired."""
+        await take_locks(session, slot, wallet_public_id)
+        moments.append(_NOW + timedelta(minutes=30))
+
+    async with sqlite_cluster.first.session() as session:
+        row = await enqueue_open_request(session, _open_req(binding, actor, "k-late"), now=_NOW)
+        await claim_next_request(session, binding.account_slot("live"), now=_NOW)
+        monkeypatch.setattr(store_mod, "_lock_account_and_wallet", wait_for_the_locks)
+        with pytest.raises(KeeperRequestConflictError) as late:
+            await bind_open_round(
+                session,
+                row.public_id,
+                KeeperRoundBinding(_DAY, 3, str(uuid7())),
+                now=lambda: moments[-1],
+            )
+        assert late.value.code == REQUEST_EXPIRED
+
+
+async def test_requests_of_a_wallet_are_listed_for_one_or_all_environments(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """Show a keeper also the requests that were made for another environment.
+
+    Given: A wallet with a request for production and one for the demo.
+    When: The active requests are listed for one environment and for all.
+    Then: The first list has one of them, the second one both.
+    """
+    binding, actor = _binding(), str(uuid7())
+    demo = replace(binding, environment="demo", native_account_id=str(uuid7()))
+    async with sqlite_cluster.first.session() as session:
+        real = await enqueue_open_request(session, _open_req(binding, actor, "k-real"), now=_NOW)
+        played = await enqueue_open_request(session, _open_req(demo, actor, "k-demo"), now=_NOW)
+        wallet = binding.wallet_public_id
+        only = await list_active_wallet_requests(session, wallet, "production", "live")
+        both = await list_active_wallet_requests(session, wallet, None, "live")
+    assert [row.public_id for row in only] == [real.public_id]
+    assert {row.public_id for row in both} == {real.public_id, played.public_id}

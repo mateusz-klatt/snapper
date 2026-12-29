@@ -1025,15 +1025,14 @@ not listed below off as well; Snapper needs none of them.
 
 The executor of a Kraken Futures wallet runs a small loop, the futures target
 keeper. It holds what a paper strategy decided, with at most one position in
-`BTC-USD-PERP` and one in `ETH-USD-PERP`. Four database settings steer it. The
+`BTC-USD-PERP` and one in `ETH-USD-PERP`. Three database settings steer it. The
 loop reads them in every pass, so a change needs no restart.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
 | `futures_keeper_switch` | not set | `off`, `dry_run` or `on`. Anything else counts as `off`, also a missing value. |
 | `futures_keeper_targets` | not set | JSON object with one entry per contract. Nothing is opened in a contract without a valid entry. |
-| `futures_keeper_request` | not set | The last request of an operator with real money as JSON: a test by hand, or no position. |
-| `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. As long as it is not set, a `dry_run` request that an older version stored in `futures_keeper_request` still counts. |
+| `futures_keeper_rehearsal` | not set | The last request for `dry_run`, of an operator or of an assistant with the scope `snapper.futures`. It never replaces or delays anything with real money. |
 
 - **`off`:** nothing is opened. A position that is already open is still closed
     at its end.
@@ -1042,14 +1041,28 @@ loop reads them in every pass, so a change needs no restart.
 - **`on`:** the loop sends real orders. It opens only while `live_trading_mode`
     is `enabled` and the stop is released. Closing needs neither.
 
+Requests of an operator with real money aren't a setting. They are rows in the table
+`futures_keeper_requests`, written by the
+[commands](cli.md#futures-target-keeper). An older version kept them in the setting
+`futures_keeper_request`. Nothing reads that one any more.
+
 These orders go straight to Kraken. The outbox and the limits of the section
 above don't apply to them. Their limits are the ones below, and the code never
-opens more than 0.0008 BTC or 0.03 ETH.
+opens more than 0.0008 BTC or 0.03 ETH. They are counted in USD, as Kraken counts
+these contracts. As long as a euro is worth more than a dollar, 25 USD are less than
+25 EUR.
 
 **One wallet only:** the settings have no wallet in them, and the loop runs once
 for every active Kraken Futures wallet. With two such wallets, also with one of
 them on Kraken's demo, each of them trades the same targets. So have only one
 before you set the switch to `on`.
+
+**One Kraken account per wallet:** give the wallet a key of another Kraken account only
+while nothing is open. A test by hand remembers its account, so the loop doesn't touch
+it with a key of another one. A position of the strategy has no account in its records,
+so the loop can't notice the change there. If a test is still open in the old account,
+store a key of that account again, restart the executor and end the test first. A newer
+key of the same account needs none of this.
 
 An example for `futures_keeper_targets`:
 
@@ -1071,7 +1084,7 @@ An example for `futures_keeper_targets`:
 | Field | Meaning |
 | ----- | ------- |
 | `strategy_name` | Name under which the paper strategy stores its signals. |
-| `value_usd` | Wanted value of the position, at most 25. |
+| `value_usd` | Wanted value of the position in USD, at most 25. |
 | `zone` | Time zone of the three times. |
 | `open_from`, `open_until` | An opening order leaves only between these times. |
 | `close_at` | From here on the position is closed, whatever the settings say by then. |
@@ -1097,7 +1110,7 @@ number of a test in `ends_round` it closes only that test, and the strategy coun
 before. A test by hand starts within five minutes or not at all, and it ends
 after an hour. It doesn't start either if the strategy opens a position first.
 The commands [`futures-keeper flat` and `futures-keeper test-target`](cli.md#futures-target-keeper)
-write the setting for their mode and say what became of the request.
+write this setting for `dry_run` and say what became of the request.
 
 What the loop reports is described in
 [Futures target keeper](operations.md#futures-target-keeper).

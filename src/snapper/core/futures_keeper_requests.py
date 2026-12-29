@@ -81,6 +81,12 @@ MAX_AMOUNT_TEXT_LENGTH: Final[int] = 80
 DEFAULT_OPEN_EXPIRY: Final[timedelta] = TEST_PATIENCE
 
 STRATEGY_CONFLICT_REASON: Final[str] = "strategy_conflict"
+KEY_CHANGED_REASON: Final[str] = "key_changed"
+"""The executor signs with another key than the one that the request was made with."""
+
+OPENING_UNKNOWN_REASON: Final[str] = "opening_unknown_account_flat"
+"""Nobody knows whether Kraken executed the opening order, but nothing is left of it now."""
+
 REQUEST_IDEMPOTENCY_CONFLICT: Final[str] = "request_idempotency_conflict"
 REQUEST_ACCOUNT_ACTIVE: Final[str] = "request_account_active"
 REQUEST_CLOSE_ALREADY_ACTIVE: Final[str] = "request_close_already_active"
@@ -89,6 +95,7 @@ REQUEST_CLOSE_TARGET_NOT_OPEN: Final[str] = "request_close_target_not_open"
 REQUEST_CLOSE_TARGET_MISMATCH: Final[str] = "request_close_target_mismatch"
 REQUEST_INVALID_STATE_TRANSITION: Final[str] = "request_invalid_state_transition"
 REQUEST_EXPIRED: Final[str] = "request_expired"
+REQUEST_END_UNPROVEN: Final[str] = "request_end_unproven"
 REQUEST_INVALID_IDENTITY: Final[str] = "request_invalid_identity"
 REQUEST_INVALID_PAYLOAD: Final[str] = "request_invalid_payload"
 
@@ -310,6 +317,21 @@ def canonical_decimal_text(value: Decimal, label: str) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class KeeperCredential:
+    """The API key that an executor signs with, named without anything secret.
+
+    Attributes:
+        environment: Venue environment of the key (``production`` or ``demo``).
+        public_id: Public UUID of the wallet credential.
+        timestamp: Exact revision of it. A rotated key keeps the UUID and gets a new one.
+    """
+
+    environment: KeeperRequestEnvironment
+    public_id: str
+    timestamp: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class KeeperAccountBinding:
     """Verified wallet, native Kraken Futures account, environment, and credential binding.
 
@@ -396,6 +418,17 @@ class KeeperAccountBinding:
             credential_timestamp=credential_timestamp,
             identity_proof_public_id=proof_public_id,
             identity_proof_digest=native_account_identity_digest(validated),
+        )
+
+    @property
+    def credential(self) -> KeeperCredential:
+        """Return the key that the proof was made with.
+
+        Returns:
+            Environment, UUID and exact revision of the key.
+        """
+        return KeeperCredential(
+            self.environment, self.credential_public_id, self.credential_timestamp
         )
 
     def account_slot(self, mode: KeeperMode) -> KeeperAccountSlot:

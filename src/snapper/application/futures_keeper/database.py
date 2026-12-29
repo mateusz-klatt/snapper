@@ -28,6 +28,7 @@ from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
+from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestAction
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
@@ -45,11 +46,14 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_halt_store import resolve_credential_binding
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
+from snapper.data.futures_keeper_request_store import KeeperNow
 from snapper.data.futures_keeper_request_store import bind_open_round
 from snapper.data.futures_keeper_request_store import claim_next_request
 from snapper.data.futures_keeper_request_store import enqueue_close_request
 from snapper.data.futures_keeper_request_store import enqueue_open_request
+from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.futures_keeper_request_store import latest_request_for_mode
 from snapper.data.futures_keeper_request_store import list_active_wallet_requests
@@ -60,6 +64,7 @@ from snapper.data.futures_keeper_request_store import mark_request_open
 from snapper.data.futures_keeper_request_store import mark_request_refused
 from snapper.data.futures_keeper_request_store import mark_request_venue_unknown
 from snapper.data.futures_keeper_request_store import settle_sent_request_no_execution
+from snapper.data.futures_keeper_request_store import settle_unknown_opening
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_records
 from snapper.data.futures_target_keeper_store import store_records
@@ -143,6 +148,33 @@ class LiveManualRequest:
             Canonical :class:`KeeperAccountSlot`.
         """
         return KeeperAccountSlot(self.native_account_id, self.environment, self.mode)
+
+    def is_on(self, key: KeeperAccountBinding | None) -> bool:
+        """Report whether a key belongs to the account of this request.
+
+        A rotated key of the same account does, so it can still close what is open there.
+
+        Args:
+            key: Proven account of the loaded key, or None while nobody knows it.
+
+        Returns:
+            True only for a proven key of the same account and environment.
+        """
+        return key is not None and key.account_slot(self.mode) == self.slot
+
+    def is_made_with(self, key: KeeperAccountBinding | None) -> bool:
+        """Report whether the request was made with exactly this revision of the key.
+
+        Args:
+            key: Proven account of the loaded key, or None while nobody knows it.
+
+        Returns:
+            True only if account, environment, credential and its revision are the same.
+        """
+        own = KeeperCredential(
+            self.environment, self.credential_public_id, self.credential_timestamp
+        )
+        return key is not None and self.is_on(key) and key.credential == own
 
     def to_status_dict(self) -> JsonObject:
         """Project safe public status fields for operator JSON output.
@@ -304,27 +336,34 @@ class KeeperTables:
         record: KeeperRecord,
         *,
         manual_request_id: str | None = None,
-        now: datetime | None = None,
+        key: KeeperAccountBinding | None = None,
+        now: KeeperNow | None = None,
     ) -> bool:
         """Commit a new live opening record (and optional manual binding) under the stop fence.
 
         Acquires locks in strict global order: shared ``snapper.live_halt`` first,
         then ``futures_keeper_account`` and ``futures_keeper_wallet`` when binding a
-        durable manual open request.
+        durable manual open request. Only after that it reads the time and compares the
+        request with the key, both in the transaction that writes the record.
 
         Args:
             record: The live opening order's ``sent`` record.
             manual_request_id: Optional claimed manual open UUID to bind atomically.
-            now: Optional explicit aware UTC timestamp for expiry verification.
+            key: Proven account and revision of the key that will sign the order. A manual
+                request needs it, and it has to be the key that the request was made with.
+            now: Optional clock, or an explicit aware UTC timestamp, for the expiry.
 
         Returns:
             Whether this transaction committed the claim for a new order.
 
         Raises:
-            ValueError: If the record is outside the live opening path.
+            ValueError: If the record is outside the live opening path, or a manual request
+                comes without a key.
         """
         if (record.order.scope.mode, record.order.purpose, record.event) != ("live", "open", SENT):
             raise ValueError("A live opening claim needs its sent record")
+        if manual_request_id is not None and key is None:
+            raise ValueError("An opening by hand needs the proven account of the key")
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
             if (await read_fenced_live_halt(session)).latched:
@@ -348,6 +387,7 @@ class KeeperTables:
                     bound.wallet_public_id != record.order.scope.wallet_public_id
                     or bound.instrument != record.order.scope.instrument
                     or bound.side != record.side.value
+                    or not _snapshot(bound).is_made_with(key)
                 ):
                     await session.rollback()
                     return False
@@ -420,6 +460,21 @@ class KeeperTables:
                 session, wallet_public_id=wallet_public_id, environment=environment
             )
 
+    async def resolve_loaded_binding(
+        self, wallet_public_id: str, credential: KeeperCredential
+    ) -> KeeperAccountBinding:
+        """Find out which Kraken account the key of an executor belongs to.
+
+        Args:
+            wallet_public_id: Wallet of the executor.
+            credential: Environment and exact revision of the loaded key.
+
+        Returns:
+            Verified :class:`KeeperAccountBinding` of exactly this key.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await resolve_credential_binding(session, wallet_public_id, credential)
+
     async def enqueue_live_open(
         self, request: NewKeeperOpenRequest, *, now: datetime | None = None
     ) -> LiveManualRequest:
@@ -467,6 +522,24 @@ class KeeperTables:
             row = await get_request_by_id(session, public_id)
             return None if row is None else _snapshot(row)
 
+    async def find_live_request_by_idempotency_key(
+        self, requested_by_user_public_id: str, idempotency_key: str
+    ) -> LiveManualRequest | None:
+        """Look up an existing durable request by owner UUID and idempotency key.
+
+        Args:
+            requested_by_user_public_id: Requesting owner UUID.
+            idempotency_key: Caller idempotency key.
+
+        Returns:
+            Detached snapshot, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await find_request_by_idempotency_key(
+                session, requested_by_user_public_id, idempotency_key
+            )
+            return None if row is None else _snapshot(row)
+
     async def latest_live_request(self) -> LiveManualRequest | None:
         """Return the newest durable live manual request for status reporting.
 
@@ -478,13 +551,13 @@ class KeeperTables:
             return None if row is None else _snapshot(row)
 
     async def list_active_live_requests(
-        self, wallet_public_id: str, environment: KeeperRequestEnvironment
+        self, wallet_public_id: str, environment: KeeperRequestEnvironment | None = None
     ) -> tuple[LiveManualRequest, ...]:
         """Return active live manual requests owned by one wallet and environment.
 
         Args:
             wallet_public_id: Local wallet UUID owned by the keeper.
-            environment: Explicit venue environment.
+            environment: Explicit venue environment, or None for all of them.
 
         Returns:
             Tuple of detached active request snapshots, oldest first.
@@ -633,5 +706,22 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await settle_sent_request_no_execution(session, public_id, evidence, now=now)
+            await session.commit()
+            return _snapshot(row)
+
+    async def settle_live_unknown_opening(
+        self, public_id: str, *, now: datetime | None = None
+    ) -> LiveManualRequest:
+        """End a request whose opening order never got an answer, once its round has ended.
+
+        Args:
+            public_id: Durable bound open request UUID.
+            now: Optional explicit aware UTC timestamp.
+
+        Returns:
+            Updated terminal detached snapshot.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await settle_unknown_opening(session, public_id, now=now)
             await session.commit()
             return _snapshot(row)
