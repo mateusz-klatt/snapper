@@ -38,6 +38,7 @@ from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
 from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -370,7 +371,7 @@ async def test_delayed_unexecuted_close_blocks_fresh_same_side_reentry_until_set
     Given: A manual long flattened via ``flat`` whose first closing order hangs unexecuted
         in transit while a retry close flattens Kraken and finishes the manual round.
     When: A fresh strategy BUY signal arrives after ``flat`` inside ``open_from..open_until``,
-        first while Close #1 is still unsettled and then after Close #1 settles ``empty``.
+        first while Close #1 is still unsettled and then after Close #1 settles ``expired``.
     Then: The fresh BUY is held until Close #1 settles, preventing a late reduce-only close
         from shrinking the new strategy long, and opens cleanly once Close #1 is settled.
     """
@@ -407,7 +408,7 @@ async def test_delayed_unexecuted_close_blocks_fresh_same_side_reentry_until_set
     assert len(floor.kraken.sent) == sent_before_signal
 
     await floor.pass_at("13:29:15")
-    assert any(rec.order == delayed_close and rec.event == EMPTY for rec in floor.tables.records)
+    assert any(rec.order == delayed_close and rec.event == EXPIRED for rec in floor.tables.records)
     assert len(floor.kraken.sent) == sent_before_signal + 1
     assert floor.kraken.sizes[ETH] == LOT
 
@@ -857,21 +858,28 @@ async def test_request_that_expires_while_it_waits_for_the_locks_sends_nothing(
         await take_locks(session, slot, wallet_public_id)
 
     async def claim_slowly(
-        self: KeeperTables,
         record: KeeperRecord,
         *,
         manual_request_id: str | None = None,
-        key: KeeperAccountBinding | None = None,
+        key: KeeperAccountBinding | KeeperVerifiedAccount | None = None,
         now: futures_keeper_request_store.KeeperNow | None = None,
+        decided_at: datetime | None = None,
     ) -> bool:
         """Let only the claim of the order wait."""
         with monkeypatch.context() as patch:
             patch.setattr(
                 futures_keeper_request_store, "_lock_account_and_wallet", wait_for_the_locks
             )
-            return await claim(self, record, manual_request_id=manual_request_id, key=key, now=now)
+            return await claim(
+                tables,
+                record,
+                manual_request_id=manual_request_id,
+                key=key,
+                now=now,
+                decided_at=decided_at,
+            )
 
-    monkeypatch.setattr(KeeperTables, "claim_live_opening", claim_slowly)
+    monkeypatch.setattr(tables, "claim_live_opening", claim_slowly)
     await loop.make_pass()
     assert clock() == at("12:02:01")
     after = await tables.get_live_request(asked.public_id)

@@ -723,6 +723,11 @@ async def test_requests_live_close_errors_demo_binding_and_refused_poll(
     desk = KeeperDesk(tables, clock, advance, lambda _line: None)
     monkeypatch.setattr(
         tables,
+        "resolve_live_binding",
+        AsyncMock(side_effect=KeeperRequestConflictError("bad_id")),
+    )
+    monkeypatch.setattr(
+        tables,
         "resolve_live_exit_binding",
         AsyncMock(side_effect=KeeperRequestConflictError("bad_id")),
     )
@@ -1201,7 +1206,7 @@ async def test_round3_edge_branches_across_loop_manual_sync_and_requests(
     assert await desk._look_rounds("live", ETH) is None
     t_req.failures.clear()
 
-    t_req.failures.add("resolve_live_exit_binding")
+    t_req.failures.update({"resolve_live_binding", "resolve_live_exit_binding"})
     with pytest.raises(KeeperRequestUnknownError):
         await desk.close(_keeper_request(None))
     t_req.failures.clear()

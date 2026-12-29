@@ -12,8 +12,11 @@ process that never swept. It never flattens a position.
 """
 
 import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
 from datetime import UTC
@@ -84,6 +87,10 @@ The stop is committed by then and nothing waits for these reads but its answer.
 
 _KEEPER_HALT_TIMEOUT_SECONDS: Final[float] = 2.0
 """Time budget of optional phase-two keeper halt reads and refusals."""
+
+_STOP_PROTECTION_HOOK: ContextVar[Callable[[LiveHaltState], Awaitable[HaltProtection]] | None] = (
+    ContextVar("_STOP_PROTECTION_HOOK", default=None)
+)
 
 _SWEEPER: Final[LiveHaltActor] = LiveHaltActor("system", "live halt sweeper", "system")
 
@@ -178,8 +185,17 @@ async def stop_live_trading(
     latch = await commit_live_halt_write(
         repository, partial(latch_live_halt, reason=reason, actor=actor)
     )
+    hook_ran = False
+
+    async def capture_protection(state: LiveHaltState) -> HaltProtection:
+        """Read stop protection details once ordinary cancels commit and before keeper scans."""
+        nonlocal hook_ran
+        hook_ran = True
+        return await _protection_after_sweep(repository, state)
+
+    token = _STOP_PROTECTION_HOOK.set(capture_protection)
     try:
-        report = await _sweep_ordinary_live_halt(repository, actor)
+        report = await sweep_live_halt(repository, actor)
     except Exception as exc:
         logger.critical("Live halt sweep failed; the latch stays set: {}", type(exc).__name__)
         return LiveHaltSweepReport(
@@ -188,16 +204,15 @@ async def stop_live_trading(
             results=(),
             sweep_error=type(exc).__name__,
         )
-    protection = await _protection_after_sweep(repository, report.state)
-    keeper_results, keeper_error = (
-        await _safe_sweep_live_keeper(repository, actor) if report.state.latched else ((), None)
-    )
+    finally:
+        _STOP_PROTECTION_HOOK.reset(token)
+    protection = report.protection
+    if not hook_ran:
+        protection = await _protection_after_sweep(repository, report.state)
     return replace(
         report,
         already_latched=latch.already_latched,
-        results=(*report.results, *keeper_results),
         protection=protection,
-        sweep_error=keeper_error,
     )
 
 
@@ -237,10 +252,13 @@ async def sweep_live_halt(
     ordinary = await _sweep_ordinary_live_halt(repository, actor, retry_after=retry_after)
     if not ordinary.state.latched:
         return ordinary
+    hook = _STOP_PROTECTION_HOOK.get()
+    protection = await hook(ordinary.state) if hook is not None else ordinary.protection
     keeper_results, keeper_error = await _safe_sweep_live_keeper(repository, actor)
     return replace(
         ordinary,
         results=(*ordinary.results, *keeper_results),
+        protection=protection,
         sweep_error=keeper_error,
     )
 

@@ -19,6 +19,7 @@ from snapper.application.trade import live_halt_sweep
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import LiveHaltStateError
+from snapper.application.trade.live_halt import commit_live_halt_write
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.application.trade.live_halt import reset_live_halt
@@ -803,3 +804,71 @@ async def test_stalled_keeper_lookup_never_delays_ordinary_stop_recovery_or_stat
         status = await live_halt_sweep.live_halt_status(session)
     assert events == ["protection_done", "keeper_stalled"]
     assert [row.client_order_id for row in status.results] == ["stalled-keeper-ordinary"]
+
+
+async def test_stalled_keeper_reset_fails_closed_without_blocking_ordinary_sweep(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bound keeper lookups during halt reset so ordinary sweeps never block on the writer lock.
+
+    Given: A latched live halt in ``halted`` mode with a pending working live order and a
+        genuinely stalled ``unsettled_live_keeper_openings`` query.
+    When: ``reset_live_halt`` runs concurrently with ``LiveHaltSweeper.run_once`` under a
+        50 ms ``_KEEPER_RESET_TIMEOUT_SECONDS`` budget.
+    Then: Reset fails closed promptly with ``live_halt_keeper_check_timed_out``, releasing
+        the writer lock so the ordinary sweep commits its cancel without stalling.
+    """
+    monkeypatch.setattr(live_halt_protection, "_KEEPER_RESET_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(live_halt_sweep, "_KEEPER_HALT_TIMEOUT_SECONDS", 0.05)
+    report = await stop(halt_repo, "Stop before stalled reset test")
+    assert report.state.episode_id is not None
+
+    await set_live_mode(halt_repo, "halted")
+    await add_rows(halt_repo, halt_order("sweep-after-stalled-reset", status="created"))
+
+    reset_entered = asyncio.Event()
+
+    async def stalled_reset_keeper(_session: object) -> list[object]:
+        """Signal entry under the reset writer lock and stall indefinitely until timeout."""
+        reset_entered.set()
+        await asyncio.Event().wait()
+        return []
+
+    monkeypatch.setattr(
+        live_halt_protection, "unsettled_live_keeper_openings", stalled_reset_keeper
+    )
+    monkeypatch.setattr(
+        live_halt_sweep, "unsettled_live_keeper_openings", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(
+        live_halt_sweep, "has_live_pre_send_manual_opens", AsyncMock(return_value=False)
+    )
+
+    async def run_reset() -> str:
+        """Attempt owner reset and return the expected timeout refusal code."""
+        try:
+            await commit_live_halt_write(
+                halt_repo,
+                lambda session: reset_live_halt(
+                    session,
+                    "Owner reset test",
+                    OWNER_ACTOR,
+                    episode_id=str(report.state.episode_id),
+                ),
+            )
+        except LiveHaltRequestError as exc:
+            return exc.code
+        raise AssertionError("Expected reset_live_halt to fail closed on keeper timeout")
+
+    async def run_sweep_once_reset_holds_lock() -> None:
+        """Start an ordinary sweep right after reset enters its stalled keeper check."""
+        await reset_entered.wait()
+        await LiveHaltSweeper(halt_repo).run_once()
+
+    async with asyncio.timeout(2.0):
+        reset_code, _ = await asyncio.gather(run_reset(), run_sweep_once_reset_holds_lock())
+    assert reset_code == "live_halt_keeper_check_timed_out"
+    assert any(
+        row.client_order_id == "sweep-after-stalled-reset" for row in await _cancels(halt_repo)
+    )

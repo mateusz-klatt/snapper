@@ -122,6 +122,30 @@ async def _lock_wallet(session: AsyncSession, wallet_public_id: str) -> None:
         await session.execute(_WALLET_LOCK_SQL, {"wallet_id": canonical_wallet(wallet_public_id)})
 
 
+async def lock_keeper_wallet(session: AsyncSession, wallet_public_id: str) -> None:
+    """Acquire the canonical wallet advisory lock on PostgreSQL inside an SCD2 write tx.
+
+    Args:
+        session: Caller-owned write transaction session.
+        wallet_public_id: Local wallet UUID to serialize.
+    """
+    await _ensure_write_transaction(session)
+    await _lock_wallet(session, wallet_public_id)
+
+
+async def lock_keeper_account_and_wallet(
+    session: AsyncSession, slot: KeeperAccountSlot, wallet_public_id: str
+) -> None:
+    """Acquire the fixed global lock order: native account slot first, wallet second.
+
+    Args:
+        session: Caller-owned write transaction session.
+        slot: Stable native-account concurrency slot.
+        wallet_public_id: Canonical local wallet UUID.
+    """
+    await _lock_account_and_wallet(session, slot, wallet_public_id)
+
+
 async def _lock_account_and_wallet(
     session: AsyncSession, slot: KeeperAccountSlot, wallet_public_id: str
 ) -> None:

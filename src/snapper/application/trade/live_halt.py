@@ -288,7 +288,13 @@ async def reset_live_halt(
     if refusal or (refusal := await live_loss_reset_refusal(session, anchors.current)):
         raise LiveHaltRequestError(*refusal)
     assert previous.latched_at is not None
-    unresolved = await unresolved_halt_orders(session, episode_id, previous.latched_at)
+    try:
+        unresolved = await unresolved_halt_orders(session, episode_id, previous.latched_at)
+    except TimeoutError as exc:
+        raise LiveHaltRequestError(
+            "live_halt_keeper_check_timed_out",
+            "Timed out checking unsettled futures keeper openings; retry reset.",
+        ) from exc
     if unresolved and not accepted.override_unresolved:
         raise LiveHaltRequestError(
             "live_halt_unresolved_orders",

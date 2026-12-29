@@ -952,10 +952,28 @@ def _closing_order(
     return KeeperRecord(order, SENT, side, size, look.now, price, reason=reason)
 
 
+def is_unsettled_close(state: KeeperOrderState) -> bool:
+    """Report whether a closing order still has unfilled size without terminal confirmation.
+
+    A partially filled closing order whose remainder lacks a terminal outcome can still
+    execute at Kraken and must keep blocking a same-side opening order until filled or
+    terminally settled.
+
+    Args:
+        state: Aggregated state of one closing order.
+
+    Returns:
+        True when no terminal outcome is recorded and executed size is below ordered size.
+    """
+    return state.outcome is None and state.executed < state.size
+
+
 def _has_unsettled_opposite_close(rounds: Sequence[KeeperRound], side: TradeSideEnum) -> bool:
     """Report whether any earlier round still has an unsettled opposite-side closing order."""
     return any(
-        state.fate == "unknown" and state.side != side for item in rounds for state in item.closings
+        is_unsettled_close(state) and state.side != side
+        for item in rounds
+        for state in item.closings
     )
 
 

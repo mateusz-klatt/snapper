@@ -5,6 +5,7 @@ closing a position in time.
 """
 
 import asyncio
+import json
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Sequence
@@ -14,9 +15,13 @@ from datetime import date
 from datetime import datetime
 from decimal import Decimal
 from typing import Final
+from typing import Literal
 from typing import cast
+from uuid import uuid7
 
 from loguru import logger
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
@@ -29,11 +34,15 @@ from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import is_legacy_live_close
 from snapper.application.futures_keeper.settings import is_legacy_rehearsal_request
+from snapper.application.futures_keeper.settings import live_exit_replay_key
+from snapper.application.futures_keeper.settings import read_live_exits
+from snapper.application.futures_keeper.settings import read_live_flat_replay
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
 from snapper.application.trade.live_halt import read_live_halt
 from snapper.config.credentials import CredentialResolver
+from snapper.core.futures_keeper_requests import OPERATOR_FLAT_REASON
 from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
@@ -50,8 +59,10 @@ from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
@@ -71,6 +82,8 @@ from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.futures_keeper_request_store import latest_request_for_mode
 from snapper.data.futures_keeper_request_store import latest_wallet_close_times
 from snapper.data.futures_keeper_request_store import list_active_wallet_requests
+from snapper.data.futures_keeper_request_store import lock_keeper_account_and_wallet
+from snapper.data.futures_keeper_request_store import lock_keeper_wallet
 from snapper.data.futures_keeper_request_store import mark_request_closed
 from snapper.data.futures_keeper_request_store import mark_request_closing
 from snapper.data.futures_keeper_request_store import mark_request_expired
@@ -81,8 +94,11 @@ from snapper.data.futures_keeper_request_store import settle_sent_request_no_exe
 from snapper.data.futures_keeper_request_store import settle_unknown_opening
 from snapper.data.futures_target_keeper_store import insert_keeper_records
 from snapper.data.futures_target_keeper_store import load_records
+from snapper.data.futures_target_keeper_store import load_scope_records
 from snapper.data.futures_target_keeper_store import store_records
 from snapper.data.models import FuturesKeeperRequest
+from snapper.data.models import Setting
+from snapper.data.models import where_current_revision
 from snapper.data.repository import Repository
 from snapper.data.repository import begin_scd2_write
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
@@ -92,6 +108,113 @@ type RunningAccountResolver = Callable[
     [str | None, KeeperRequestEnvironment | None],
     Awaitable[KeeperVerifiedAccount | None],
 ]
+
+type LegacyCloseVerifier = Callable[
+    [str, str, str, KeeperRequestEnvironment | None],
+    Awaitable[tuple[bool, datetime | None]],
+]
+
+
+@dataclass(frozen=True, slots=True)
+class LiveFlatOutcome:
+    """Atomically committed live ``flat`` decision serialized with opening claims.
+
+    Attributes:
+        kind: ``cutoff``, ``round_exit``, ``manual_close``, or ``replay``.
+        intent: Stored or replayed :class:`LiveExitIntent`, when applicable.
+        target_round: Open strategy or pre-cutover round selected under the lock.
+        close_request: Enqueued durable child close snapshot for an open manual test.
+    """
+
+    kind: Literal["cutoff", "round_exit", "manual_close", "replay"]
+    intent: LiveExitIntent | None = None
+    target_round: KeeperRound | None = None
+    close_request: LiveManualRequest | None = None
+
+
+async def _read_live_exit_map_in_session(session: AsyncSession) -> JsonValue:
+    """Read the current ``futures_keeper_live_exit`` JSON payload inside ``session``."""
+    row = await session.scalar(
+        select(Setting)
+        .where(
+            Setting.key == FUTURES_KEEPER_LIVE_EXIT,
+            where_current_revision(Setting.known_to),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if row is None or not row.value:
+        return None
+    try:
+        return cast(JsonValue, json.loads(row.value))
+    except ValueError:
+        return None
+
+
+def _intent_matches_account(
+    intent: LiveExitIntent, account: KeeperAccountBinding | KeeperVerifiedAccount
+) -> bool:
+    """Return True when ``intent`` targets ``account``'s exact wallet, native UID, and env."""
+    return (
+        intent.wallet_public_id,
+        intent.native_account_id,
+        intent.environment,
+    ) == (
+        account.wallet_public_id,
+        account.native_account_id,
+        account.environment,
+    )
+
+
+async def _live_exit_blocks_open(
+    session: AsyncSession,
+    scope: KeeperScope,
+    *,
+    account: KeeperAccountBinding | KeeperVerifiedAccount | None,
+    decided_at: datetime | None,
+) -> bool:
+    """Return True when a committed ``LiveExitIntent`` supersedes ``decided_at``."""
+    if decided_at is None:
+        return False
+    raw = await _read_live_exit_map_in_session(session)
+    try:
+        exits = read_live_exits(raw, scope)
+    except ValueError:
+        return True
+    if not exits:
+        return False
+    if account is None:
+        return True
+    decided_utc = decided_at.astimezone(UTC)
+    return any(
+        _intent_matches_account(intent, account) and decided_utc <= intent.asked_at.astimezone(UTC)
+        for intent in exits
+    )
+
+
+def _select_bound_manual_open(
+    active: Sequence[LiveManualRequest],
+    open_rounds: Sequence[KeeperRound],
+    instrument: str,
+    account: KeeperAccountBinding | KeeperVerifiedAccount,
+) -> LiveManualRequest | None:
+    """Return an active manual open handle whose round is open on ``account``."""
+    sent_cids = {item.openings[0].order.client_order_id for item in open_rounds}
+    return next(
+        (
+            item
+            for item in active
+            if item.action == "open"
+            and item.instrument == instrument
+            and item.is_on(account)
+            and item.first_sent_client_order_id is not None
+            and (
+                item.status in ("open", "closing", "venue_unknown")
+                or (item.status == "claimed" and item.first_sent_client_order_id in sent_cids)
+            )
+        ),
+        None,
+    )
+
 
 DATABASE_PATIENCE: Final[float] = 5.0
 """Longest wait in seconds for one of the calls below."""
@@ -270,6 +393,7 @@ class KeeperTables:
         settings: SettingsService,
         *,
         running_account_resolver: RunningAccountResolver | None = None,
+        legacy_close_verifier: LegacyCloseVerifier | None = None,
     ) -> None:
         """Remember where to read and write.
 
@@ -278,10 +402,13 @@ class KeeperTables:
             settings: Settings, always read from the database and never from the cache.
             running_account_resolver: Optional callback verifying the active Kraken
                 Futures account directly when stored identity proofs are unavailable.
+            legacy_close_verifier: Optional callback verifying live Kraken absence for
+                operator cutover recovery of legacy unbounded closing orders.
         """
         self._repository = repository
         self._settings = settings
         self._running_account_resolver = running_account_resolver
+        self._legacy_close_verifier = legacy_close_verifier
 
     async def read_instructions(self) -> KeeperInstructions:
         """Read the active keeper settings, the trading mode, and the stop.
@@ -311,21 +438,34 @@ class KeeperTables:
                 live_exits=live_exits,
             )
 
-    async def save_live_exit(self, intent: LiveExitIntent) -> None:
+    async def save_live_exit(
+        self, intent: LiveExitIntent, *, idempotency_key: str | None = None
+    ) -> LiveExitIntent:
         """Persist an account- and round-scoped early live exit intent under the SCD2 lock.
 
         Args:
             intent: Validated account- and round-scoped reduce-only exit intent.
+            idempotency_key: Optional caller idempotency key to record atomically.
+
+        Returns:
+            Stored :class:`LiveExitIntent`, or an earlier replay if ``idempotency_key`` existed.
         """
         commit_now = datetime.now(UTC)
+        replay_key = (
+            None
+            if idempotency_key is None
+            else live_exit_replay_key(intent.asked_by, idempotency_key)
+        )
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
             staged_mapping, staged_text = await self._settings.stage_futures_keeper_live_exit(
                 session,
-                intent.instrument,
+                intent.storage_key,
                 intent.document,
                 intent.asked_by,
                 now=commit_now,
+                legacy_instrument_key=intent.instrument,
+                replay_key=replay_key,
             )
             await session.commit()
         await self._settings.publish_staged_setting(
@@ -335,6 +475,213 @@ class KeeperTables:
             intent.asked_by,
             now=commit_now,
         )
+        if replay_key is not None:
+            replayed = read_live_flat_replay(staged_mapping, intent.asked_by, idempotency_key or "")
+            assert replayed is not None
+            return replayed
+        return intent
+
+    async def find_live_flat_replay(
+        self, asked_by: str, idempotency_key: str
+    ) -> LiveExitIntent | None:
+        """Look up a previously persisted keyed live ``flat`` replay record.
+
+        Args:
+            asked_by: Operator identifier who issued the keyed command.
+            idempotency_key: Caller idempotency key.
+
+        Returns:
+            Stored :class:`LiveExitIntent` replay record, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            raw = await self._settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT)
+        return read_live_flat_replay(raw, asked_by, idempotency_key)
+
+    async def commit_live_flat(
+        self,
+        request: KeeperRequest,
+        account: KeeperAccountBinding | KeeperVerifiedAccount,
+        binding: KeeperAccountBinding | None,
+        *,
+        now: datetime,
+        idempotency_key: str | None = None,
+    ) -> LiveFlatOutcome:
+        """Atomically select any open live target or commit a flat cutoff under account lock.
+
+        Serializes with :meth:`claim_live_opening` using the same native-account and wallet
+        advisory lock order so an opening claim cannot commit between ``flat``'s empty read
+        and its cutoff write.
+
+        Args:
+            request: Live ``flat`` request without explicit ``request_id``.
+            account: Verified active Kraken Futures account.
+            binding: Optional stored proof binding enabling manual request-table operations.
+            now: Aware UTC timestamp for the cutoff or exit intent.
+            idempotency_key: Optional caller idempotency key for durable replay.
+
+        Returns:
+            Committed :class:`LiveFlatOutcome` describing the exact serialized decision.
+        """
+        slot = KeeperAccountSlot(account.native_account_id, account.environment, "live")
+        scope = KeeperScope(account.wallet_public_id, "live", request.instrument)
+        replay_key = (
+            None
+            if idempotency_key is None
+            else live_exit_replay_key(request.asked_by, idempotency_key)
+        )
+        commit_now = now.astimezone(UTC)
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            await begin_scd2_write(session)
+            await lock_keeper_account_and_wallet(session, slot, account.wallet_public_id)
+            if idempotency_key is not None:
+                existing = read_live_flat_replay(
+                    await _read_live_exit_map_in_session(session),
+                    request.asked_by,
+                    idempotency_key,
+                )
+                if existing is not None:
+                    return LiveFlatOutcome(kind="replay", intent=existing)
+            records = await load_scope_records(session, scope)
+            open_rounds = [item for item in read_rounds(records) if not item.is_over]
+            active: tuple[LiveManualRequest, ...] = ()
+            if binding is not None:
+                active = await self._read_active_requests_in_savepoint(session, account)
+            bound_open = _select_bound_manual_open(active, open_rounds, request.instrument, account)
+            if bound_open is not None and binding is not None:
+                close_req = NewKeeperCloseRequest(
+                    binding=binding,
+                    requested_by_user_public_id=request.asked_by,
+                    mode="live",
+                    parent_open_public_id=bound_open.public_id,
+                    idempotency_key=idempotency_key or str(uuid7()),
+                    allow_operator_override=True,
+                )
+                row = await enqueue_close_request(session, close_req, now=commit_now)
+                snapshot = _snapshot(row)
+                assert (
+                    snapshot.trading_day is not None
+                    and snapshot.round_number is not None
+                    and snapshot.first_sent_client_order_id is not None
+                )
+                intent = LiveExitIntent(
+                    wallet_public_id=snapshot.wallet_public_id,
+                    native_account_id=snapshot.native_account_id,
+                    environment=snapshot.environment,
+                    instrument=snapshot.instrument,
+                    trading_day=snapshot.trading_day,
+                    round_number=snapshot.round_number,
+                    first_sent_client_order_id=snapshot.first_sent_client_order_id,
+                    asked_at=snapshot.created_at,
+                    asked_by=snapshot.requested_by_user_public_id,
+                )
+                staged = await self._settings.stage_futures_keeper_live_exit(
+                    session,
+                    intent.storage_key,
+                    intent.document,
+                    intent.asked_by,
+                    now=commit_now,
+                    legacy_instrument_key=intent.instrument,
+                    replay_key=replay_key,
+                )
+                await session.commit()
+                outcome = LiveFlatOutcome(
+                    kind="manual_close", intent=intent, close_request=snapshot
+                )
+            elif open_rounds:
+                target = open_rounds[0]
+                intent = LiveExitIntent(
+                    wallet_public_id=account.wallet_public_id,
+                    native_account_id=account.native_account_id,
+                    environment=account.environment,
+                    instrument=request.instrument,
+                    trading_day=target.first.trading_day,
+                    round_number=target.first.round_number,
+                    first_sent_client_order_id=target.first.client_order_id,
+                    asked_at=commit_now,
+                    asked_by=request.asked_by,
+                )
+                staged = await self._settings.stage_futures_keeper_live_exit(
+                    session,
+                    intent.storage_key,
+                    intent.document,
+                    intent.asked_by,
+                    now=commit_now,
+                    legacy_instrument_key=intent.instrument,
+                    replay_key=replay_key,
+                )
+                await session.commit()
+                outcome = LiveFlatOutcome(kind="round_exit", intent=intent, target_round=target)
+            else:
+                intent = LiveExitIntent(
+                    wallet_public_id=account.wallet_public_id,
+                    native_account_id=account.native_account_id,
+                    environment=account.environment,
+                    instrument=request.instrument,
+                    asked_at=commit_now,
+                    asked_by=request.asked_by,
+                )
+                staged = await self._settings.stage_futures_keeper_live_exit(
+                    session,
+                    intent.storage_key,
+                    intent.document,
+                    intent.asked_by,
+                    now=commit_now,
+                    legacy_instrument_key=intent.instrument,
+                    replay_key=replay_key,
+                )
+                await self._refuse_unsent_in_session(
+                    session, active, request.instrument, account, commit_now
+                )
+                await session.commit()
+                outcome = LiveFlatOutcome(kind="cutoff", intent=intent)
+        await self._settings.publish_staged_setting(
+            FUTURES_KEEPER_LIVE_EXIT,
+            staged[0],
+            staged[1],
+            request.asked_by,
+            now=commit_now,
+        )
+        return outcome
+
+    @staticmethod
+    async def _read_active_requests_in_savepoint(
+        session: AsyncSession, account: KeeperAccountBinding | KeeperVerifiedAccount
+    ) -> tuple[LiveManualRequest, ...]:
+        """Read active live requests inside a nested savepoint so outages never abort flat."""
+        try:
+            async with session.begin_nested():
+                rows = await list_active_wallet_requests(
+                    session, account.wallet_public_id, account.environment, "live"
+                )
+                return tuple(_snapshot(row) for row in rows)
+        except Exception:
+            return ()
+
+    @staticmethod
+    async def _refuse_unsent_in_session(
+        session: AsyncSession,
+        active: Sequence[LiveManualRequest],
+        instrument: str,
+        account: KeeperAccountBinding | KeeperVerifiedAccount,
+        cutoff_at: datetime,
+    ) -> None:
+        """Refuse older unsent manual opens inside the active flat cutoff transaction."""
+        for item in active:
+            if (
+                item.action != "open"
+                or item.instrument != instrument
+                or not item.is_on(account)
+                or item.first_sent_client_order_id is not None
+                or item.created_at > cutoff_at
+            ):
+                continue
+            try:
+                async with session.begin_nested():
+                    await mark_request_refused(
+                        session, item.public_id, OPERATOR_FLAT_REASON, now=cutoff_at
+                    )
+            except Exception:
+                continue
 
     async def _read_obstacle(self) -> str | None:
         """Return why the platform allows no live opening order."""
@@ -395,65 +742,137 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE):
             return await store_records(self._repository, records)
 
+    @staticmethod
+    async def _claim_open_is_blocked_by_flat(
+        session: AsyncSession,
+        record: KeeperRecord,
+        *,
+        key: KeeperAccountBinding | KeeperVerifiedAccount | None,
+        decided_at: datetime | None,
+        manual: tuple[str, KeeperNow | None] | None,
+    ) -> bool:
+        """Acquire opening locks and verify no committed ``LiveExitIntent`` supersedes open."""
+        if key is not None:
+            await lock_keeper_account_and_wallet(
+                session,
+                KeeperAccountSlot(key.native_account_id, key.environment, "live"),
+                record.order.scope.wallet_public_id,
+            )
+        else:
+            await lock_keeper_wallet(session, record.order.scope.wallet_public_id)
+        effective_decided = decided_at
+        if manual is not None and effective_decided is None:
+            existing_req = await get_request_by_id(session, manual[0])
+            if existing_req is not None:
+                effective_decided = existing_req.created_at.astimezone(UTC)
+        if not await _live_exit_blocks_open(
+            session, record.order.scope, account=key, decided_at=effective_decided
+        ):
+            return False
+        if manual is not None:
+            manual_id, manual_now = manual
+            try:
+                refusal_now = (
+                    manual_now()
+                    if callable(manual_now)
+                    else (manual_now if manual_now is not None else datetime.now(UTC))
+                )
+                await mark_request_refused(
+                    session, manual_id, OPERATOR_FLAT_REASON, now=refusal_now
+                )
+                await session.commit()
+            except KeeperRequestConflictError:
+                await session.rollback()
+        else:
+            await session.rollback()
+        return True
+
+    @staticmethod
+    async def _bind_manual_open_in_tx(
+        session: AsyncSession,
+        record: KeeperRecord,
+        manual_request_id: str,
+        key: KeeperAccountBinding,
+        now: KeeperNow | None,
+    ) -> bool:
+        """Bind a claimed manual open row inside ``claim_live_opening``'s transaction."""
+        binding = KeeperRoundBinding(
+            record.order.trading_day,
+            record.order.round_number,
+            record.order.client_order_id,
+        )
+        try:
+            bound = await bind_open_round(session, manual_request_id, binding, now=now)
+        except KeeperRequestConflictError as exc:
+            if exc.code == REQUEST_EXPIRED:
+                await mark_request_expired(session, manual_request_id, now=now)
+                await session.commit()
+            else:
+                await session.rollback()
+            return False
+        if (
+            bound.wallet_public_id != record.order.scope.wallet_public_id
+            or bound.instrument != record.order.scope.instrument
+            or bound.side != record.side.value
+            or not _snapshot(bound).is_made_with(key)
+        ):
+            await session.rollback()
+            return False
+        return True
+
     async def claim_live_opening(
         self,
         record: KeeperRecord,
         *,
         manual_request_id: str | None = None,
-        key: KeeperAccountBinding | None = None,
+        key: KeeperAccountBinding | KeeperVerifiedAccount | None = None,
         now: KeeperNow | None = None,
+        decided_at: datetime | None = None,
     ) -> bool:
         """Commit a new live opening record (and optional manual binding) under the stop fence.
 
         Acquires locks in strict global order: shared ``snapper.live_halt`` first,
-        then ``futures_keeper_account`` and ``futures_keeper_wallet`` when binding a
-        durable manual open request. Only after that it reads the time and compares the
-        request with the key, both in the transaction that writes the record.
+        then ``futures_keeper_account`` and ``futures_keeper_wallet``. Under those locks
+        verifies no committed ``LiveExitIntent`` cutoff supersedes ``decided_at`` before
+        binding a manual request or inserting ``SENT``.
 
         Args:
             record: The live opening order's ``sent`` record.
             manual_request_id: Optional claimed manual open UUID to bind atomically.
-            key: Proven account and revision of the key that will sign the order. A manual
-                request needs it, and it has to be the key that the request was made with.
+            key: Proven account (and full binding for manual opens) of the signing key.
             now: Optional clock, or an explicit aware UTC timestamp, for the expiry.
+            decided_at: Optional signal or manual request decision timestamp checked against
+                committed account-scoped ``LiveExitIntent`` cutoffs inside the lock.
 
         Returns:
             Whether this transaction committed the claim for a new order.
 
         Raises:
             ValueError: If the record is outside the live opening path, or a manual request
-                comes without a key.
+                comes without a full key binding.
         """
         if (record.order.scope.mode, record.order.purpose, record.event) != ("live", "open", SENT):
             raise ValueError("A live opening claim needs its sent record")
-        if manual_request_id is not None and key is None:
+        if manual_request_id is not None and not isinstance(key, KeeperAccountBinding):
             raise ValueError("An opening by hand needs the proven account of the key")
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
             if (await read_fenced_live_halt(session)).latched:
                 return False
+            manual_spec = None if manual_request_id is None else (manual_request_id, now)
+            if await self._claim_open_is_blocked_by_flat(
+                session,
+                record,
+                key=key,
+                decided_at=decided_at,
+                manual=manual_spec,
+            ):
+                return False
             if manual_request_id is not None:
-                binding = KeeperRoundBinding(
-                    record.order.trading_day,
-                    record.order.round_number,
-                    record.order.client_order_id,
-                )
-                try:
-                    bound = await bind_open_round(session, manual_request_id, binding, now=now)
-                except KeeperRequestConflictError as exc:
-                    if exc.code == REQUEST_EXPIRED:
-                        await mark_request_expired(session, manual_request_id, now=now)
-                        await session.commit()
-                    else:
-                        await session.rollback()
-                    return False
-                if (
-                    bound.wallet_public_id != record.order.scope.wallet_public_id
-                    or bound.instrument != record.order.scope.instrument
-                    or bound.side != record.side.value
-                    or not _snapshot(bound).is_made_with(key)
+                assert isinstance(key, KeeperAccountBinding)
+                if not await self._bind_manual_open_in_tx(
+                    session, record, manual_request_id, key, now
                 ):
-                    await session.rollback()
                     return False
             inserted = await insert_keeper_records(session, [record])
             if inserted != 1:
@@ -622,6 +1041,64 @@ class KeeperTables:
             )
             return None
 
+    async def verify_legacy_close_absent(
+        self,
+        client_order_id: str,
+        instrument: str,
+        *,
+        wallet_public_id: str,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> tuple[bool, datetime | None]:
+        """Authoritatively verify a legacy unbounded closing order is absent at Kraken.
+
+        Args:
+            client_order_id: Client order UUID of the legacy closing order.
+            instrument: Canonical keeper perpetual contract.
+            wallet_public_id: Wallet UUID owning the active Kraken Futures credential.
+            environment: Optional explicit venue environment.
+
+        Returns:
+            Tuple of ``(True, server_time)`` only when Kraken confirms absence across
+            ``orders/status``, ``openorders``, and ``fills``.
+        """
+        if self._legacy_close_verifier is not None:
+            return await self._legacy_close_verifier(
+                client_order_id, instrument, wallet_public_id, environment
+            )
+        try:
+            creds = await CredentialResolver(self._repository).get_credentials(
+                exchange=ExchangeEnum.KRAKEN_FUTURES.value,
+                wallet_public_id=wallet_public_id,
+            )
+            raw_env = creds.get("environment", "production")
+            if raw_env not in ("production", "demo"):
+                return False, None
+            resolved_env = cast(KeeperRequestEnvironment, raw_env)
+            if environment is not None and resolved_env != environment:
+                return False, None
+            api_key, api_secret = creds.get("api_key"), creds.get("api_secret")
+            if not api_key or not api_secret:
+                return False, None
+            with egress_identity(
+                exchange=ExchangeEnum.KRAKEN_FUTURES.value,
+                traffic_class="private",
+                owner="futures_keeper_legacy_close",
+                operation="verify_order_absent",
+            ):
+                venue = KrakenFuturesKeeperVenue(
+                    api_key, api_secret, sandbox=resolved_env == "demo"
+                )
+                try:
+                    return await venue.verify_order_absent(client_order_id, instrument)
+                finally:
+                    venue.close()
+        except Exception as exc:
+            logger.warning(
+                "Futures keeper: legacy close verification failed: {}",
+                type(exc).__name__,
+            )
+            return False, None
+
     async def enqueue_live_open(
         self, request: NewKeeperOpenRequest, *, now: datetime | None = None
     ) -> LiveManualRequest:
@@ -674,10 +1151,14 @@ class KeeperTables:
             commit_now = (now or datetime.now(UTC)).astimezone(UTC)
             staged_mapping, staged_text = await self._settings.stage_futures_keeper_live_exit(
                 session,
-                intent.instrument,
+                intent.storage_key,
                 intent.document,
                 intent.asked_by,
                 now=commit_now,
+                legacy_instrument_key=intent.instrument,
+                replay_key=live_exit_replay_key(
+                    snapshot.requested_by_user_public_id, snapshot.idempotency_key
+                ),
             )
             await session.commit()
         await self._settings.publish_staged_setting(

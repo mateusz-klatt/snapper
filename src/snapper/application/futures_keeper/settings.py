@@ -57,6 +57,40 @@ FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
 FUTURES_KEEPER_REHEARSAL: Final[str] = "futures_keeper_rehearsal"
 FUTURES_KEEPER_LIVE_EXIT: Final[str] = "futures_keeper_live_exit"
+LIVE_EXIT_REPLAY_PREFIX: Final[str] = "key:"
+"""Prefix distinguishing keyed live ``flat`` idempotency replay records from active exits."""
+
+
+def live_exit_storage_key(
+    wallet_public_id: str, native_account_id: str, environment: str, instrument: str
+) -> str:
+    """Return the account- and environment-scoped storage key for one live exit entry.
+
+    Args:
+        wallet_public_id: Canonical local wallet UUID.
+        native_account_id: Verified Kraken Futures native account UUID.
+        environment: Venue environment (``production`` or ``demo``).
+        instrument: Canonical keeper perpetual contract.
+
+    Returns:
+        Composite key isolating live exit cutoffs across accounts and environments.
+    """
+    return f"{wallet_public_id}|{native_account_id}|{environment}|{instrument}"
+
+
+def live_exit_replay_key(asked_by: str, idempotency_key: str) -> str:
+    """Return the durable replay key for one operator's keyed live ``flat`` call.
+
+    Args:
+        asked_by: Operator identifier who issued the command.
+        idempotency_key: Caller-supplied idempotency key.
+
+    Returns:
+        Prefixed key stored alongside active exit intents in ``futures_keeper_live_exit``.
+    """
+    return f"{LIVE_EXIT_REPLAY_PREFIX}{asked_by}|{idempotency_key}"
+
+
 LONGEST_MANUAL_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
 """Time from a manual open request until nothing of it can remain before a strategy window."""
 
@@ -227,6 +261,17 @@ class LiveExitIntent(BaseModel):
             JSON-serializable dict for persistence in the settings table.
         """
         return self.model_dump(mode="json")
+
+    @property
+    def storage_key(self) -> str:
+        """Return the composite account-, environment-, and contract-scoped storage key.
+
+        Returns:
+            Key isolating this exit intent from other accounts and environments.
+        """
+        return live_exit_storage_key(
+            self.wallet_public_id, self.native_account_id, self.environment, self.instrument
+        )
 
     @property
     def reason(self) -> str:
@@ -449,34 +494,81 @@ def read_request(raw: JsonValue, scope: KeeperScope) -> KeeperRequest | None:
     return request if is_meant else None
 
 
-def read_live_exit(raw: JsonValue, scope: KeeperScope) -> LiveExitIntent | None:
-    """Read the account- and round-scoped early live exit intent for one contract.
+def read_live_exits(raw: JsonValue, scope: KeeperScope) -> tuple[LiveExitIntent, ...]:
+    """Read all account- and round-scoped early live exit intents for one contract.
+
+    Accepts both composite ``wallet|native_account|environment|instrument`` keys and legacy
+    instrument-only keys, while ignoring keyed ``flat`` replay entries.
 
     Args:
         raw: Value of ``futures_keeper_live_exit``, or None if absent.
         scope: Wallet, mode, and contract.
 
     Returns:
-        Matching :class:`LiveExitIntent`, or None if absent or for another wallet/mode.
+        Matching :class:`LiveExitIntent` tuple ordered oldest ``asked_at`` first.
 
     Raises:
-        ValueError: The setting isn't valid.
+        ValueError: A matching contract entry is malformed.
     """
     if scope.mode != "live" or raw is None:
-        return None
+        return ()
     if not isinstance(raw, dict):
         raise ValueError(
             f"{FUTURES_KEEPER_LIVE_EXIT} must be an object with one entry per contract"
         )
-    entry = raw.get(scope.instrument)
+    suffix = f"|{scope.instrument}"
+    matches: list[LiveExitIntent] = []
+    for key, entry in raw.items():
+        if key.startswith(LIVE_EXIT_REPLAY_PREFIX):
+            continue
+        if key != scope.instrument and not key.endswith(suffix):
+            continue
+        intent = LiveExitIntent.model_validate_json(json.dumps(entry))
+        if (intent.wallet_public_id, intent.instrument) == (
+            scope.wallet_public_id,
+            scope.instrument,
+        ):
+            matches.append(intent)
+    matches.sort(key=lambda item: item.asked_at)
+    return tuple(matches)
+
+
+def read_live_exit(raw: JsonValue, scope: KeeperScope) -> LiveExitIntent | None:
+    """Read the newest account- and round-scoped early live exit intent for one contract.
+
+    Args:
+        raw: Value of ``futures_keeper_live_exit``, or None if absent.
+        scope: Wallet, mode, and contract.
+
+    Returns:
+        Newest matching :class:`LiveExitIntent`, or None if absent or for another wallet/mode.
+
+    Raises:
+        ValueError: The setting isn't valid.
+    """
+    matches = read_live_exits(raw, scope)
+    return matches[-1] if matches else None
+
+
+def read_live_flat_replay(
+    raw: JsonValue, asked_by: str, idempotency_key: str
+) -> LiveExitIntent | None:
+    """Read a previously stored keyed live ``flat`` replay record, if any.
+
+    Args:
+        raw: Value of ``futures_keeper_live_exit``, or None if absent.
+        asked_by: Operator identifier who issued the keyed command.
+        idempotency_key: Caller-supplied idempotency key.
+
+    Returns:
+        Stored :class:`LiveExitIntent` replay record, or None when absent.
+    """
+    if not isinstance(raw, dict):
+        return None
+    entry = raw.get(live_exit_replay_key(asked_by, idempotency_key))
     if entry is None:
         return None
-    intent = LiveExitIntent.model_validate_json(json.dumps(entry))
-    is_meant = (intent.wallet_public_id, intent.instrument) == (
-        scope.wallet_public_id,
-        scope.instrument,
-    )
-    return intent if is_meant else None
+    return LiveExitIntent.model_validate_json(json.dumps(entry))
 
 
 def is_ending(rounds: Iterable[KeeperRound], request: KeeperRequest) -> bool:

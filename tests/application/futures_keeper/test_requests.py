@@ -462,8 +462,9 @@ async def test_live_flat_persists_cutoff_and_suppresses_older_strategy_signal(
             record: KeeperRecord,
             *,
             manual_request_id: str | None = None,
-            key: KeeperAccountBinding | None = None,
+            key: KeeperAccountBinding | KeeperVerifiedAccount | None = None,
             now: KeeperNow | None = None,
+            decided_at: datetime | None = None,
         ) -> bool:
             """Click live ``flat`` right before the opening ``SENT`` commits, then let fence run."""
             nonlocal fired
@@ -474,7 +475,13 @@ async def test_live_flat_persists_cutoff_and_suppresses_older_strategy_signal(
                     await office.desk.close(office.request(None, mode="live"))
                     == "Nothing was open."
                 )
-            return await real_claim(record, manual_request_id=manual_request_id, key=key, now=now)
+            return await real_claim(
+                record,
+                manual_request_id=manual_request_id,
+                key=key,
+                now=now,
+                decided_at=decided_at,
+            )
 
         monkeypatch.setattr(office.tables, "claim_live_opening", click_flat_at_fence)
         await office.loop.make_pass()
@@ -1068,8 +1075,9 @@ async def test_live_flat_cancels_queued_and_fences_raced_manual_open(
         record: KeeperRecord,
         *,
         manual_request_id: str | None = None,
-        key: KeeperAccountBinding | None = None,
+        key: KeeperAccountBinding | KeeperVerifiedAccount | None = None,
         now: KeeperNow | None = None,
+        decided_at: datetime | None = None,
     ) -> bool:
         """Click ``flat`` right before manual opening ``SENT`` commits, then let send fence run."""
         nonlocal raced_flat
@@ -1079,7 +1087,13 @@ async def test_live_flat_cancels_queued_and_fences_raced_manual_open(
             office.tables.failures.add("list_active_live_requests")
             assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
             office.tables.failures.discard("list_active_live_requests")
-        return await real_claim(record, manual_request_id=manual_request_id, key=key, now=now)
+        return await real_claim(
+            record,
+            manual_request_id=manual_request_id,
+            key=key,
+            now=now,
+            decided_at=decided_at,
+        )
 
     monkeypatch.setattr(office.tables, "claim_live_opening", flat_at_manual_fence)
     await office.loop.make_pass()

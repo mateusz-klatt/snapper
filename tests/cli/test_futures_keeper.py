@@ -278,3 +278,57 @@ def test_group_options_forward_durable_live_parameters_and_reject_bad_price(
         )
         assert bad.exit_code == 1
         assert "refused:" in bad.stderr
+
+
+def test_settle_legacy_close_cli_forwards_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Forward client order ID, operator, evidence note, and optional wallet to KeeperDesk.
+
+    Given: A valid ``futures-keeper settle-legacy-close`` CLI invocation.
+    When: The command executes with ``--wallet``, ``--client-order-id``, ``--operator``,
+        and ``--evidence-note``.
+    Then: ``KeeperDesk.settle_legacy_close`` receives all arguments and prints its confirmation.
+    """
+    seen: list[dict[str, object]] = []
+
+    async def fake_settle(
+        self: KeeperDesk,
+        client_order_id: str,
+        operator: str,
+        evidence_note: str,
+        *,
+        wallet_public_id: str | None = None,
+    ) -> str:
+        """Record forwarded legacy close settlement parameters."""
+        seen.append(
+            {
+                "client_order_id": client_order_id,
+                "operator": operator,
+                "evidence_note": evidence_note,
+                "wallet_public_id": wallet_public_id,
+            }
+        )
+        return f"Settled legacy closing order {client_order_id} as expired."
+
+    monkeypatch.setattr(KeeperDesk, "settle_legacy_close", fake_settle)
+    wallet, cid = str(uuid7()), str(uuid7())
+    res = CliRunner().invoke(
+        app,
+        [
+            "futures-keeper",
+            "--wallet",
+            wallet,
+            "settle-legacy-close",
+            "--client-order-id",
+            cid,
+            "--operator",
+            "admin",
+            "--evidence-note",
+            "verified absent on kraken",
+        ],
+    )
+    assert res.exit_code == 0, res.stderr
+    assert cid in res.stdout
+    assert len(seen) == 1
+    assert seen[0]["client_order_id"] == cid
+    assert seen[0]["evidence_note"] == "verified absent on kraken"
+    assert seen[0]["wallet_public_id"] == wallet

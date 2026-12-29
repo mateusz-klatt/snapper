@@ -154,6 +154,29 @@ async def insert_keeper_records(session: AsyncSession, records: Sequence[KeeperR
     return len((await session.scalars(statement)).all())
 
 
+async def load_scope_records(session: AsyncSession, scope: KeeperScope) -> list[KeeperRecord]:
+    """Read all keeper records for one ``(wallet, mode, instrument)`` inside ``session``.
+
+    Args:
+        session: Caller-owned transaction session.
+        scope: Exact wallet, mode, and contract to load.
+
+    Returns:
+        Records for ``scope``, oldest first.
+    """
+    query = (
+        select(FuturesKeeperRecord)
+        .where(
+            FuturesKeeperRecord.wallet_public_id == scope.wallet_public_id,
+            FuturesKeeperRecord.mode == scope.mode,
+            FuturesKeeperRecord.instrument == scope.instrument,
+        )
+        .order_by(FuturesKeeperRecord.happened_at)
+    )
+    rows = (await session.scalars(query)).all()
+    return _by_scope(rows).get(scope, [])
+
+
 async def load_records(
     repository: KeeperRepository, mode: KeeperMode
 ) -> dict[KeeperScope, list[KeeperRecord]]:

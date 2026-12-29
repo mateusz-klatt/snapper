@@ -2318,3 +2318,227 @@ async def test_reconcile_closings_fails_closed_on_ambiguous_replies(scene: _Scen
         scene.reply("orders/status", ambiguous)
         with _as_executor():
             assert await scene.venue.reconcile_closings([sent_close]) == ()
+
+
+async def test_reconcile_closings_short_invalid_page_partial_terminal_resumable_and_absent(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject short malformed/newer pages, settle confirmed partial cancels, resume >cap, verify absent.
+
+    Given: Post-deadline closing orders facing (1) short historical pages with malformed
+        timestamps or rows newer than the cursor, (2) a cancelled partial fill whose fill
+        appears in ``fills``, (3) a 3-page history under a 2-page cap resumed across two
+        passes, and (4) ``verify_order_absent`` against present and absent venue replies.
+    When: ``reconcile_closings`` and ``verify_order_absent`` execute.
+    Then: Short invalid/newer pages fail closed; partial cancelled orders emit both fill and
+        ``REFUSED`` only when fills match reported filled size; pass two resumes from page
+        two's cursor to emit ``EXPIRED``; and ``verify_order_absent`` requires absence across
+        ``orders/status``, ``openorders``, and ``fills``.
+    """
+    deadline = _NOW + CLOSE_DEADLINE
+    after_deadline = (deadline + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    bounded = replace(_sent(_CLOSE), reason=with_close_deadline("close", deadline))
+    cid = bounded.order.client_order_id
+    full_page_1: JsonObject = {
+        "result": "success",
+        "serverTime": after_deadline,
+        "fills": [
+            _fill(
+                fill_id=f"fp1-{idx}",
+                cliOrdId=f"other-fp1-{idx}",
+                fillTime="2026-01-05T08:31:50.000Z",
+            )
+            for idx in range(100)
+        ],
+    }
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    scene.reply(
+        "fills",
+        full_page_1,
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "fills": [_fill(fill_id="bad-short", cliOrdId="x", fillTime="corrupt")],
+        },
+    )
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    scene.reply(
+        "fills",
+        full_page_1,
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "fills": [
+                _fill(fill_id="newer-short", cliOrdId="x", fillTime="2026-01-05T08:31:55.000Z")
+            ],
+        },
+    )
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    scene.reply(
+        "orders/status",
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0.005},
+                }
+            ],
+        },
+    )
+    scene.reply(
+        "fills",
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "fills": [
+                _fill(
+                    fill_id="partial-f1",
+                    cliOrdId=cid,
+                    size=0.005,
+                    price=1600,
+                    fillTime="2026-01-05T08:30:10.000Z",
+                )
+            ],
+        },
+    )
+    with _as_executor():
+        partial_settled = await scene.venue.reconcile_closings([bounded])
+    assert [rec.event for rec in partial_settled] == ["fill:partial-f1", REFUSED]
+
+    monkeypatch.setattr(module, "_MAX_FILL_HISTORY_PAGES", 2)
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    page_2: JsonObject = {
+        "result": "success",
+        "serverTime": after_deadline,
+        "fills": [
+            _fill(
+                fill_id=f"fp2-{idx}",
+                cliOrdId=f"other-fp2-{idx}",
+                fillTime="2026-01-05T08:31:40.000Z",
+            )
+            for idx in range(100)
+        ],
+    }
+    page_3: JsonObject = {
+        "result": "success",
+        "serverTime": after_deadline,
+        "fills": [
+            _fill(fill_id="fp3-0", cliOrdId="other-fp3", fillTime="2026-01-05T08:25:00.000Z")
+        ],
+    }
+    scene.reply("fills", full_page_1, page_2, page_3)
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+        [resumed_expired] = await scene.venue.reconcile_closings([bounded])
+    assert resumed_expired.event == EXPIRED
+    assert resumed_expired.reason == "not_found_after_deadline"
+    assert any(
+        "lastFillTime=2026-01-05T08%3A31%3A40.000Z" in str(req.url)
+        or "lastFillTime=2026-01-05T08:31:40.000Z" in str(req.url)
+        for req in scene.kraken.requests
+    )
+
+    scene.reply(
+        "orders/status",
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": True},
+                }
+            ],
+        },
+    )
+    scene.reply("fills", {"result": "success", "serverTime": after_deadline, "fills": []})
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    scene.reply("fills", full_page_1, ConnectionError("transient page 2"))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+    scene.reply("fills", ConnectionError("resume failed"))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([bounded]) == ()
+    scene.reply("fills", page_3)
+    with _as_executor():
+        [resumed_after_retry] = await scene.venue.reconcile_closings([bounded])
+    assert resumed_after_retry.event == EXPIRED
+
+
+async def test_verify_order_absent_checks_status_openorders_and_fills(scene: _Scene) -> None:
+    """Authoritatively confirm order absence only when status, openorders, and fills all agree.
+
+    Given: A Kraken Futures venue scene and a closing client order ID.
+    When: ``verify_order_absent`` encounters empty status/other open orders/other fills, status
+        outage, listed open order, matching open order, matching fill, or unknown contract.
+    Then: Only complete absence across all three endpoints returns ``(True, server_time)``.
+    """
+    cid = _CLOSE.client_order_id
+    after_deadline = "2026-01-05T08:33:00.000Z"
+    scene.reply("orders/status", {"result": "success", "serverTime": after_deadline, "orders": []})
+    scene.reply(
+        "openorders",
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "openOrders": [{"cliOrdId": "other-open"}],
+        },
+    )
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": [_fill(cliOrdId="other")]},
+    )
+    with _as_executor():
+        absent, verified_at = await scene.venue.verify_order_absent(cid, "ETH-USD-PERP")
+    assert absent is True and verified_at is not None
+
+    scene.reply("orders/status", ConnectionError("status unreachable"))
+    with _as_executor():
+        assert await scene.venue.verify_order_absent(cid, "ETH-USD-PERP") == (False, None)
+
+    scene.reply(
+        "orders/status",
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [{"status": "open", "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD"}}],
+        },
+    )
+    with _as_executor():
+        assert await scene.venue.verify_order_absent(cid, "ETH-USD-PERP") == (False, None)
+
+    scene.reply("orders/status", {"result": "success", "serverTime": after_deadline, "orders": []})
+    scene.reply(
+        "openorders",
+        {"result": "success", "serverTime": after_deadline, "openOrders": [{"cliOrdId": cid}]},
+    )
+    with _as_executor():
+        assert await scene.venue.verify_order_absent(cid, "ETH-USD-PERP") == (False, None)
+
+    scene.reply("openorders", {"result": "success", "serverTime": after_deadline, "openOrders": []})
+    scene.reply(
+        "fills",
+        {"result": "success", "serverTime": after_deadline, "fills": [_fill(cliOrdId=cid)]},
+    )
+    with _as_executor():
+        assert await scene.venue.verify_order_absent(cid, "ETH-USD-PERP") == (False, None)
+    with _as_executor():
+        assert await scene.venue.verify_order_absent(cid, "UNKNOWN-USD-PERP") == (False, None)

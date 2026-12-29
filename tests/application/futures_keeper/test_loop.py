@@ -593,11 +593,17 @@ async def test_position_that_somebody_else_closed_is_forgotten(world: _World) ->
 async def test_late_fills_are_looked_for_during_an_hour(world: _World) -> None:
     """Ask for a missing answer a while longer than the round lasts, but not for ever.
 
-    Given: A closing order that got no answer, and a second one that closed the position.
+    Given: An opening order that executed without an answer (settled via fill) and a closing
+        order that got no answer and reconciles status-first, followed by a second closing
+        order that finishes the position.
     When: Passes come less than an hour after the end of the round, and exactly an hour after.
-    Then: Only the first one asks for the fills of the order without an answer.
+    Then: The status-first closing order settles via ``reconcile_closings``, while late fills
+        for the opening order without an outcome are queried before the hour elapses and stop
+        at exactly one hour.
     """
+    world.kraken.problem = NO_REPLY
     await world.passes("09:03")
+    world.kraken.problem = None
     world.kraken.failures = {"send"}
     await world.passes("15:00")
     world.kraken.failures = set()
@@ -605,7 +611,7 @@ async def test_late_fills_are_looked_for_during_an_hour(world: _World) -> None:
     assert world.events()[-1] == ("open", 1, FINISHED)
     world.kraken.asked.clear()
     await world.passes("16:01:29")
-    assert world.kraken.asked == [[world.kraken.sent[1].order]]
+    assert world.kraken.asked == [[world.kraken.sent[0].order]]
     await world.passes("16:01:30")
     assert len(world.kraken.asked) == 1
 

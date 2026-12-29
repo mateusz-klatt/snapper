@@ -93,8 +93,25 @@ def _parse_iso_utc(value: object) -> datetime | None:
     return None if parsed.utcoffset() is None else parsed.astimezone(UTC)
 
 
+def _same_live_exit_account(entry: JsonValue, incoming: JsonObject) -> bool:
+    """Report whether a legacy contract-only entry belongs to ``incoming``'s exact account."""
+    if not isinstance(entry, dict):
+        return False
+    return (
+        entry.get("wallet_public_id"),
+        entry.get("native_account_id"),
+        entry.get("environment"),
+        entry.get("instrument"),
+    ) == (
+        incoming.get("wallet_public_id"),
+        incoming.get("native_account_id"),
+        incoming.get("environment"),
+        incoming.get("instrument"),
+    )
+
+
 def _should_replace_live_exit(current: JsonValue, incoming: JsonObject) -> bool:
-    """Prevent an older delayed exit write from regressing a newer entry for the same contract."""
+    """Prevent an older delayed exit write from regressing a newer entry for the same key."""
     if not isinstance(current, dict):
         return True
     current_at = _parse_iso_utc(current.get("asked_at"))
@@ -626,24 +643,29 @@ class SettingsService:
     async def stage_futures_keeper_live_exit(
         self,
         session: AsyncSession,
-        instrument: str,
+        storage_key: str,
         intent: JsonObject,
         updated_by: str,
         *,
         now: datetime,
+        legacy_instrument_key: str | None = None,
+        replay_key: str | None = None,
     ) -> tuple[JsonObject, str]:
-        """Stage a per-contract live exit intent inside an existing write transaction.
+        """Stage an account-scoped live exit intent and optional replay record under SCD2 lock.
 
         Callers commit the outer transaction (for example together with a durable child
         close row) and then call :meth:`publish_staged_setting` so cache and broadcast
-        never lead persistence.
+        never lead persistence. When ``replay_key`` already exists in the stored map,
+        the existing record is preserved unchanged so retries replay the original target.
 
         Args:
             session: Caller-owned write session already under ``begin_scd2_write``.
-            instrument: Canonical keeper perpetual contract key.
+            storage_key: Composite account/environment/contract key (or legacy contract key).
             intent: Serialized :class:`LiveExitIntent` document.
             updated_by: Operator identifier stored on the SCD2 revision.
             now: Aware UTC revision timestamp.
+            legacy_instrument_key: Optional legacy contract-only key to migrate if matching.
+            replay_key: Optional keyed ``flat`` replay key to record atomically.
 
         Returns:
             Tuple of ``(merged_mapping, serialized_text)`` staged in ``session``.
@@ -651,16 +673,38 @@ class SettingsService:
         merged_box: list[tuple[JsonObject, str]] = []
 
         def revision(existing: Setting | None) -> dict[str, object] | None:
-            """Merge ``intent`` under ``instrument`` inside the current SCD2 lock."""
+            """Merge ``intent`` under ``storage_key`` inside the current SCD2 lock."""
             stored = None if existing is None else self._parse_value(existing.value)
             mapping: JsonObject = dict(stored) if isinstance(stored, dict) else {}
-            current = mapping.get(instrument)
-            if not _should_replace_live_exit(current, intent):
+            if replay_key is not None and replay_key in mapping:
                 text = existing.value if existing is not None else self._serialize_value(mapping)
                 merged_box.clear()
                 merged_box.append((mapping, text))
                 return None
-            mapping[instrument] = intent
+            changed = False
+            if replay_key is not None:
+                mapping[replay_key] = intent
+                changed = True
+            current = mapping.get(storage_key)
+            legacy_entry = (
+                mapping.get(legacy_instrument_key)
+                if legacy_instrument_key is not None and legacy_instrument_key != storage_key
+                else None
+            )
+            legacy_same = _same_live_exit_account(legacy_entry, intent)
+            can_replace = _should_replace_live_exit(current, intent) and (
+                not legacy_same or _should_replace_live_exit(legacy_entry, intent)
+            )
+            if can_replace:
+                mapping[storage_key] = intent
+                if legacy_same and legacy_instrument_key is not None:
+                    mapping.pop(legacy_instrument_key, None)
+                changed = True
+            if not changed:
+                text = existing.value if existing is not None else self._serialize_value(mapping)
+                merged_box.clear()
+                merged_box.append((mapping, text))
+                return None
             text = self._serialize_value(mapping)
             merged_box.clear()
             merged_box.append((mapping, text))

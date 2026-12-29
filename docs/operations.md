@@ -1927,7 +1927,14 @@ Three things about these orders are known and accepted:
 - **An order that is on its way when the stop is set** can still be executed, if its record
     was stored just before. The stop finds it in the records and lists it as pending.
 - **A closing order without an answer** is followed by another one with a new ID. All
-    closing orders are reduce-only, so a second one can't open anything.
+    closing orders are reduce-only, so a second one can't open anything. New live closing
+    orders carry a venue-clock-aware `processBefore` deadline and reconcile automatically
+    through resumable `orders/status` + `fills` history checks. If a pre-cutover master-era
+    closing order without a persisted deadline blocks the same-side opening gate after
+    upgrade, verify the account at Kraken and run
+    `snapper futures-keeper settle-legacy-close --client-order-id ORDER_UUID --operator NAME --evidence-note "..."`,
+    which verifies live Kraken `orders/status`, `openorders`, and `fills` before recording
+    `expired`.
 - **Two loops for one wallet, or two accounts in one wallet,** aren't protected from each
     other. Run exactly one futures executor per wallet.
 

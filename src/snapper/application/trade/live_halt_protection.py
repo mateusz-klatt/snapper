@@ -40,6 +40,8 @@ from snapper.data.models import where_current_revision
 
 _DETAILS_TIMEOUT_SECONDS: Final = 1.0
 """Time budget of each detail read when somebody looks at the status of a stop."""
+_KEEPER_RESET_TIMEOUT_SECONDS: Final = 2.0
+"""Time budget for checking unsettled keeper openings under the reset writer lock."""
 
 TERMINAL_VENUE_STATUSES: Final[frozenset[str]] = frozenset(
     {"canceled", "filled", "closed", "expired"}
@@ -790,7 +792,9 @@ async def unresolved_halt_orders(
     )
     if unknown:
         targets.append("unknown-venue-order")
-    for opening in await unsettled_live_keeper_openings(session):
+    async with asyncio.timeout(_KEEPER_RESET_TIMEOUT_SECONDS):
+        openings = await unsettled_live_keeper_openings(session)
+    for opening in openings:
         targets.append(f"{opening.wallet_public_id}:kraken_futures:{opening.client_order_id}")
     return targets
 

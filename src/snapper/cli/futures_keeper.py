@@ -66,6 +66,14 @@ _IdempotencyKey = Annotated[
     str | None,
     typer.Option(help="Optional caller idempotency key for live durable request retries"),
 ]
+_ClientOrderId = Annotated[
+    str,
+    typer.Option(help="Client order UUID of an unanswered legacy unbounded closing order"),
+]
+_EvidenceNote = Annotated[
+    str,
+    typer.Option(help="Short audit note describing the operator's Kraken check"),
+]
 
 
 def _clock() -> datetime:
@@ -282,3 +290,31 @@ def test_target(
         )
 
     _ask(operator, document, pass_on)
+
+
+@futures_keeper_app.command("settle-legacy-close")
+def settle_legacy_close(
+    client_order_id: _ClientOrderId,
+    operator: _Operator,
+    evidence_note: _EvidenceNote,
+) -> None:
+    """Authoritatively settle one unanswered legacy closing order verified absent at Kraken.
+
+    Use only for pre-cutover unbounded closing orders (without a persisted ``processBefore``
+    deadline) after live Kraken checks confirm absence across ``orders/status``,
+    ``openorders``, and ``fills``.
+
+    Args:
+        client_order_id: Client order UUID of the legacy closing ``SENT`` record.
+        operator: Public id or username of an admin.
+        evidence_note: Short non-empty audit note recorded on the ``EXPIRED`` row.
+    """
+    wallet = _CLI_OPTIONS.wallet
+
+    async def work(desk: KeeperDesk, asked_by: str) -> str:
+        """Delegate authoritative legacy close settlement to KeeperDesk."""
+        return await desk.settle_legacy_close(
+            client_order_id, asked_by, evidence_note, wallet_public_id=wallet
+        )
+
+    _run_as(operator, work)

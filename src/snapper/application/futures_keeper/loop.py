@@ -39,6 +39,7 @@ from dataclasses import field
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from decimal import Decimal
 from typing import Final
 
@@ -60,7 +61,7 @@ from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import choose_wish
 from snapper.application.futures_keeper.settings import is_strategy_window_active
 from snapper.application.futures_keeper.settings import next_strategy_reservation_start
-from snapper.application.futures_keeper.settings import read_live_exit
+from snapper.application.futures_keeper.settings import read_live_exits
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import OPERATOR_FLAT_REASON
@@ -91,6 +92,7 @@ from snapper.core.futures_target_keeper import KeeperWait
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import decide
 from snapper.core.futures_target_keeper import find_troubles
+from snapper.core.futures_target_keeper import is_unsettled_close
 from snapper.core.futures_target_keeper import parse_close_deadline
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper import total_result
@@ -116,6 +118,9 @@ A connection that hangs must not keep the loop from closing the other positions.
 
 _DUE_CLOSE_REQUEST_PATIENCE: Final[float] = 1.0
 """Short bound for optional active-request reads ahead of a due manual close."""
+
+_CLOCK_SKEW_MAX_AGE: Final[timedelta] = timedelta(minutes=5)
+"""Maximum age of a cached Kraken server-clock offset used to bound closing orders."""
 
 BAD_SETTINGS: Final[str] = "bad_settings"
 """A setting for this contract isn't valid, so nothing is opened.
@@ -180,7 +185,7 @@ class _Brief:
     target: KeeperTarget | None
     request: KeeperRequest | None
     is_wrong: bool
-    live_exit: LiveExitIntent | None = None
+    live_exits: tuple[LiveExitIntent, ...] = ()
 
     @property
     def plan(self) -> KeeperPlan | None:
@@ -378,7 +383,8 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     No error may leave this function, whatever is written in the settings. Otherwise an open
     position would not be closed at its end.
     """
-    target, request, live_exit, is_wrong = None, None, None, False
+    target, request, is_wrong = None, None, False
+    live_exits: tuple[LiveExitIntent, ...] = ()
     try:
         target = read_target(instructions.targets, scope)
     except Exception as error:
@@ -390,11 +396,11 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
     try:
-        live_exit = read_live_exit(instructions.live_exits, scope)
+        live_exits = read_live_exits(instructions.live_exits, scope)
     except Exception as error:
         logger.warning("Futures keeper: the live exit intent is wrong: {}", error)
         is_wrong = True
-    return _Brief(target, request, is_wrong, live_exit)
+    return _Brief(target, request, is_wrong, live_exits)
 
 
 def _account_key(
@@ -427,14 +433,26 @@ def _live_exit_matches_account(
     )
 
 
+def _matching_live_exit(
+    live_exits: Sequence[LiveExitIntent],
+    account: KeeperAccountBinding | KeeperVerifiedAccount | None,
+) -> LiveExitIntent | None:
+    """Return the newest live exit intent matching ``account``'s exact wallet, UID, and env."""
+    if account is None:
+        return None
+    matches = [item for item in live_exits if _live_exit_matches_account(item, account)]
+    return matches[-1] if matches else None
+
+
 def _live_exit_wish(
     scope: KeeperScope,
     rounds: Sequence[KeeperRound],
-    live_exit: LiveExitIntent | None,
+    live_exits: Sequence[LiveExitIntent],
     account: KeeperAccountBinding | KeeperVerifiedAccount | None,
 ) -> KeeperWish | None:
     """Return a round-scoped close wish only when ``account`` proves the exit's account."""
-    if live_exit is None or not _live_exit_matches_account(live_exit, account):
+    live_exit = _matching_live_exit(live_exits, account)
+    if live_exit is None:
         return None
     matched = next((item for item in rounds if live_exit.matches_round(scope, item)), None)
     if matched is None:
@@ -453,7 +471,7 @@ def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tupl
 
 
 def _unanswered(rounds: Sequence[KeeperRound], now: datetime) -> list[KeeperOrder]:
-    """Return orders without an answer in open/recent rounds plus any unknown closing order."""
+    """Return orders without an answer in open/recent rounds plus any unsettled closing order."""
     return [
         state.order
         for item in rounds
@@ -462,18 +480,18 @@ def _unanswered(rounds: Sequence[KeeperRound], now: datetime) -> list[KeeperOrde
         and (
             item.finished_at is None
             or now - item.finished_at < NEWS_TIME
-            or (state.order.purpose == "close" and state.fate == "unknown")
+            or (state.order.purpose == "close" and is_unsettled_close(state))
         )
     ]
 
 
 def _unanswered_closings(rounds: Sequence[KeeperRound]) -> list[KeeperRecord]:
-    """Return closing ``SENT`` records across all rounds whose fate is still unknown."""
+    """Return closing ``SENT`` records across all rounds whose remainder is still unsettled."""
     return [
         KeeperRecord(state.order, SENT, state.side, state.size, state.sent_at, reason=state.reason)
         for item in rounds
         for state in item.closings
-        if state.fate == "unknown"
+        if is_unsettled_close(state)
     ]
 
 
@@ -514,6 +532,7 @@ class FuturesTargetKeeper:
             self._account = None
         self._requests: tuple[LiveManualRequest, ...] | None = None
         self._flat_times: dict[tuple[str, str, str], dict[str, datetime]] = {}
+        self._venue_clock_skew: tuple[timedelta, datetime] | None = None
         venues: dict[KeeperMode, KeeperVenue] = {
             "live": kraken,
             "dry_run": RehearsalVenue(kraken, self._played_position),
@@ -805,7 +824,7 @@ class FuturesTargetKeeper:
                 )
         if isinstance(step, KeeperRecord):
             await self._carry_out(
-                desk, book, step, _StepContext(instructions, brief, signal, manual)
+                desk, book, step, _StepContext(instructions, brief, signal, manual), look
             )
         limit = None if brief.plan is None else -brief.plan.loss_limit_usd
         own = (
@@ -842,9 +861,11 @@ class FuturesTargetKeeper:
         await self._collect_fills(desk, book)
         shown = await _ask("reading the position", desk.venue.read_position(book.scope.instrument))
         position = book.see(shown)
+        if position is not None and desk.mode == "live":
+            self._venue_clock_skew = (position.server_time - position.read_at, position.read_at)
         now, rounds = self._clock(), book.rounds
         proven = tests.account if tests.account is not None else tests.key
-        effective_tests = self._apply_live_exit_cutoff(book.scope, brief.live_exit, proven, tests)
+        effective_tests = self._apply_live_exit_cutoff(book.scope, brief.live_exits, proven, tests)
         flat_cutoff = (
             None
             if effective_tests.flat_times is None
@@ -900,8 +921,8 @@ class FuturesTargetKeeper:
     ) -> KeeperWish | None:
         """Choose the effective wish, prioritizing verified matching exits over stale holds."""
         proven = tests.account if tests.account is not None else tests.key
-        effective_tests = self._apply_live_exit_cutoff(scope, ctx.brief.live_exit, proven, tests)
-        exit_wish = _live_exit_wish(scope, rounds, ctx.brief.live_exit, proven)
+        effective_tests = self._apply_live_exit_cutoff(scope, ctx.brief.live_exits, proven, tests)
+        exit_wish = _live_exit_wish(scope, rounds, ctx.brief.live_exits, proven)
         if ctx.manual.override_strategy:
             if ctx.manual.wish is not None:
                 return ctx.manual.wish
@@ -914,37 +935,37 @@ class FuturesTargetKeeper:
     def _apply_live_exit_cutoff(
         self,
         scope: KeeperScope,
-        live_exit: LiveExitIntent | None,
+        live_exits: Sequence[LiveExitIntent],
         proven: KeeperAccountBinding | KeeperVerifiedAccount | None,
         tests: _Tests,
     ) -> _Tests:
         """Merge account-verified exit cutoffs or withhold opens while account is unproven."""
-        if live_exit is None:
+        if not live_exits:
             return tests
-        if proven is not None and _live_exit_matches_account(live_exit, proven):
+        matched = _matching_live_exit(live_exits, proven)
+        if proven is not None and matched is not None:
             acct_key = _account_key(proven)
             self._flat_times[acct_key] = _merge_flat_times(
-                self._flat_times.get(acct_key), {scope.instrument: live_exit.asked_at}
+                self._flat_times.get(acct_key), {scope.instrument: matched.asked_at}
             )
             return replace(tests, flat_times=self._flat_times[acct_key])
         return replace(tests, flat_times=None) if proven is None else tests
 
     async def _collect_fills(self, desk: _Desk, book: _Book) -> None:
-        """Look for executions and terminal closing evidence for orders without an answer."""
+        """Reconcile unsettled closings status-first per order, then read remaining fills."""
+        for sent in _unanswered_closings(book.rounds):
+            reconciled = await _ask(
+                "reconciling an unanswered closing order",
+                desk.venue.reconcile_closings([sent]),
+            )
+            known = {(record.order, record.event) for record in (*book.stored, *book.unsaved)}
+            extra = [rec for rec in reconciled or () if (rec.order, rec.event) not in known]
+            await self._store(book, extra)
         wanted = _unanswered(book.rounds, self._clock())
         fills = await _ask("reading the fills", desk.venue.read_fills(wanted)) if wanted else None
         known = {(record.order, record.event) for record in (*book.stored, *book.unsaved)}
         news = [fill for fill in fills or () if (fill.order, fill.event) not in known]
         await self._store(book, news)
-        closings = _unanswered_closings(book.rounds)
-        if not closings:
-            return
-        reconciled = await _ask(
-            "reconciling unanswered closing orders", desk.venue.reconcile_closings(closings)
-        )
-        known = {(record.order, record.event) for record in (*book.stored, *book.unsaved)}
-        extra = [rec for rec in reconciled or () if (rec.order, rec.event) not in known]
-        await self._store(book, extra)
 
     async def _store(self, book: _Book, news: Sequence[KeeperRecord]) -> None:
         """Remember records, and write down everything that the database doesn't have yet."""
@@ -955,14 +976,47 @@ class FuturesTargetKeeper:
             book.stored.extend(book.unsaved)
             book.unsaved.clear()
 
+    def _close_deadline(self, book: _Book, step: KeeperRecord, look: KeeperLook) -> datetime | None:
+        """Derive a venue-clock-safe closing ``processBefore`` deadline, or None for recovery.
+
+        Uses the freshest Kraken ``serverTime`` (or a recent observed skew) so a slow
+        executor clock never emits an already-expired deadline. Falls back to an unbounded
+        reduce-only close when no trustworthy venue clock estimate exists or after an earlier
+        closing attempt on the same round expired.
+        """
+        current_round = next(
+            (
+                item
+                for item in book.rounds
+                if (item.first.trading_day, item.first.round_number)
+                == (step.order.trading_day, step.order.round_number)
+            ),
+            None,
+        )
+        if (
+            current_round is not None
+            and current_round.closings
+            and current_round.closings[-1].outcome == EXPIRED
+        ):
+            return None
+        if look.position is not None:
+            venue_now = max(step.happened_at, look.position.server_time)
+            return venue_now + CLOSE_DEADLINE
+        if (
+            self._venue_clock_skew is not None
+            and step.happened_at - self._venue_clock_skew[1] <= _CLOCK_SKEW_MAX_AGE
+        ):
+            skew = self._venue_clock_skew[0]
+            venue_now = max(step.happened_at, step.happened_at + skew)
+            return venue_now + CLOSE_DEADLINE
+        return None
+
     def _send_deadline(
         self, desk: _Desk, is_opening: bool, step: KeeperRecord, ctx: _StepContext
     ) -> datetime | None:
         """Return the effective venue deadline for a live opening or closing order."""
         if not is_opening:
-            if desk.mode != "live":
-                return None
-            return parse_close_deadline(step.reason) or (step.happened_at + CLOSE_DEADLINE)
+            return parse_close_deadline(step.reason) if desk.mode == "live" else None
         if ctx.manual.expires_at is None:
             return None
         assert ctx.brief.target is not None
@@ -971,22 +1025,35 @@ class FuturesTargetKeeper:
             next_strategy_reservation_start(ctx.brief.target, self._clock()),
         )
 
-    def _stamp_step(self, desk: _Desk, step: KeeperRecord, is_opening: bool) -> KeeperRecord:
-        """Attach the persisted ``processBefore`` deadline to a live closing ``SENT`` record."""
+    def _stamp_step(
+        self,
+        desk: _Desk,
+        book: _Book,
+        step: KeeperRecord,
+        is_opening: bool,
+        look: KeeperLook,
+    ) -> KeeperRecord:
+        """Attach a venue-clock-safe ``processBefore`` deadline to a live closing ``SENT``."""
         if not is_opening and step.event != FINISHED and desk.mode == "live":
-            close_deadline = step.happened_at + CLOSE_DEADLINE
-            return replace(step, reason=with_close_deadline(step.reason, close_deadline))
+            close_deadline = self._close_deadline(book, step, look)
+            if close_deadline is not None:
+                return replace(step, reason=with_close_deadline(step.reason, close_deadline))
         return step
 
     async def _carry_out(
-        self, desk: _Desk, book: _Book, step: KeeperRecord, ctx: _StepContext
+        self,
+        desk: _Desk,
+        book: _Book,
+        step: KeeperRecord,
+        ctx: _StepContext,
+        look: KeeperLook,
     ) -> None:
         """Store the record of a step, update durable manual state, and send its order."""
         manual = ctx.manual
         is_opening = step.event != FINISHED and step.order.purpose == "open"
         if is_opening and not await self._may_open(desk, book, step, ctx):
             return
-        step = self._stamp_step(desk, step, is_opening)
+        step = self._stamp_step(desk, book, step, is_opening, look)
         if not is_opening:
             await self._store(book, [step])
         if step.event == FINISHED:
@@ -1100,15 +1167,25 @@ class FuturesTargetKeeper:
                 )
                 return False
         if desk.mode == "live":
+            decided_at = (
+                manual_open.created_at
+                if manual_open is not None
+                else (ctx.signal.decided_at if ctx.signal is not None else None)
+            )
             claim_call = (
                 self._tables.claim_live_opening(
                     step,
                     manual_request_id=manual_open.public_id,
                     key=self._key,
                     now=self._clock,
+                    decided_at=decided_at,
                 )
                 if manual_open is not None
-                else self._tables.claim_live_opening(step)
+                else self._tables.claim_live_opening(
+                    step,
+                    key=self._proven_account(),
+                    decided_at=decided_at,
+                )
             )
             claimed = await _ask("claiming a live opening order", claim_call)
         else:
@@ -1216,7 +1293,10 @@ class FuturesTargetKeeper:
         flat_at = closes.get(book.scope.instrument)
         if flat_at is not None and decided_at <= flat_at:
             return False
-        return self._exit_intent_allows_time(book.scope, newest, decided_at, proven)
+        refreshed = await _ask("rechecking live exit settings", self._tables.read_instructions())
+        if refreshed is None:
+            return False
+        return self._exit_intent_allows_time(book.scope, refreshed, decided_at, proven)
 
     def _exit_intent_allows_time(
         self,
@@ -1226,9 +1306,7 @@ class FuturesTargetKeeper:
         proven: KeeperAccountBinding | KeeperVerifiedAccount,
     ) -> bool:
         """Verify no matching ``LiveExitIntent`` supersedes ``decided_at``."""
-        newest_exit = _read_brief(newest, scope).live_exit
+        newest_exit = _matching_live_exit(_read_brief(newest, scope).live_exits, proven)
         if newest_exit is None:
             return True
-        if _live_exit_matches_account(newest_exit, proven):
-            return decided_at > newest_exit.asked_at
-        return True
+        return decided_at > newest_exit.asked_at

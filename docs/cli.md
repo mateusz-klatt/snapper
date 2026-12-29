@@ -2259,6 +2259,7 @@ With real money the options that both commands share stand before the command:
 ```shell
 snapper futures-keeper --reference-price 3300 --idempotency-key KEY test-target --instrument ETH-USD-PERP --side buy --size 0.005 --operator NAME --confirm-real-money
 snapper futures-keeper --idempotency-key OTHER_KEY flat --instrument ETH-USD-PERP --mode live --operator NAME --request-id REQUEST_UUID
+snapper futures-keeper settle-legacy-close --client-order-id ORDER_UUID --operator NAME --evidence-note "Verified absent on Kraken"
 ```
 
 - **`status`** prints JSON: the switch, what keeps the loop from opening live,
@@ -2292,8 +2293,15 @@ snapper futures-keeper --idempotency-key OTHER_KEY flat --instrument ETH-USD-PER
 - **`--wallet`** names the wallet if there is more than one with a Kraken Futures key.
 - **`--idempotency-key`** makes it safe to repeat a command with real money, for example
     after a lost connection. The same command with the same key asks for nothing new. It
-    says what became of the first request, whatever has happened since. The same key with
-    another contract, side, size, wallet or `--request-id` is refused.
+    says what became of the first request, whatever has happened since — including keyed
+    strategy or cutoff-only `flat --mode live` retries, which replay their original scoped
+    target or cutoff without closing any later round. The same key with another contract,
+    side, size, wallet or `--request-id` is refused.
+- **`settle-legacy-close`** authoritatively settles one pre-cutover unbounded closing order
+    (a `live` closing `SENT` record without a persisted `processBefore` deadline and without
+    any fill or terminal answer) after live Kraken checks confirm absence across
+    `orders/status`, `openorders`, and `fills`. Bounded closing orders reconcile
+    automatically after their deadline and are refused by this command.
 
 Each request with real money is a row of its own in `futures_keeper_requests`. A test
 opens only with the Kraken key that the wallet had when the test was asked for. How such a
