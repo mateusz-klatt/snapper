@@ -716,9 +716,10 @@ class PositionData(PositionDisplayComposition, StrictDataSchema[Literal["positio
             NULL when no usable mark or entry exists.
         realized_pnl: Cumulative realized profit/loss for this
             ``(instrument, mode, wallet)`` position projection across all
-            closed and open cycles, net of quote- and base-denominated
-            execution fees and funding accruals. This value is cumulative
-            over the projection's history and is not scoped to the active
+            closed and open cycles, net of booked quote and applicable base
+            execution fees and funding accruals (unpriced third-currency fees
+            are excluded). This value is cumulative over the projection's
+            history and is not scoped to the active
             ``position_cycle_public_id``.
         mark_price: Last valid 1m candle close, including aged closes.
         marked_at: Compatibility field for the mark's evidence time.

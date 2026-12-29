@@ -3162,9 +3162,10 @@ def register_mcp_tools(
         """List active positions with optional filters.
 
         ``realized_pnl`` is cumulative for the ``(instrument, mode, wallet)``
-        projection across all closed and open cycles (net of execution fees
-        and funding accruals). It is not scoped to the currently open
-        ``position_cycle_public_id``.
+        projection across all closed and open cycles (net of booked quote and
+        applicable base execution fees and funding accruals; unpriced
+        third-currency fees are excluded). It is not scoped to the currently
+        open ``position_cycle_public_id``.
 
         ``mark_as_of`` is the mark's evidence time. When ``mark_stale`` is true,
         the mark and its unrealized PnL are for display only and must never

@@ -3016,7 +3016,8 @@ def _create_orders_executions_router() -> APIRouter:
 
         ``realized_pnl`` on each returned position is cumulative for the
         ``(instrument, mode, wallet)`` projection across all closed and open
-        cycles (net of execution fees and funding accruals), whereas
+        cycles (net of booked quote and applicable base execution fees and
+        funding accruals; unpriced third-currency fees are excluded), whereas
         ``position_cycle_public_id`` identifies only the currently open cycle.
 
         Args:
