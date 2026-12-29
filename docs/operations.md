@@ -746,20 +746,31 @@ after the checkpoint release passes its production checks.
 
 An exact `matched` comparison can move the opening after six hours. The
 durable transition keeps the original closing cut and its source certificate.
-The #1290 image cannot use a promoted closing cut as an opening. A still-fresh
-match immediately after promotion reads as `incomplete` with
-`margin_cash_authority_unavailable`. The next cash poll may show
-`observation_failed`. Once a new comparison has used the promoted opening,
-the base image reads that certificate as `corrupt` and its fallback cannot
-replace it. Both cases withhold reconciliation authority on the accounts page.
-The emergency rollback drill must also verify current account reads, the live
-loss guard, Spot order handling and the Futures loop.
+The #1290 image cannot use a promoted closing cut as an opening. Rolling back
+from #1289 to #1290 after an opening has moved therefore makes the accounts
+page report `"not reconciled"` (`incomplete`) or `"corrupt"`, and never a false
+`matched`. Immediately after an `A -> B` match is promoted, a still-fresh read
+on #1290 reports `"not reconciled"` (`incomplete` with
+`margin_cash_authority_unavailable`), and subsequent #1290 cash polls publish
+balance snapshots and `"not reconciled"` (`incomplete` with
+`observation_failed`). Once a successor comparison (`B -> C`) has already
+matched against the promoted opening, each #1290 observer poll still commits
+its durable balance snapshot and snapshot event, catches a reconciliation-only
+`RuntimeError` without emitting a new reconciliation event, and leaves the
+accounts page showing `"corrupt"`.
 
-Keep the database and checkpoint evidence during a rollback. When the
-checkpoint image returns, check that the next verified comparison starts from
-the retained opening and retains its dated loan observation. If a ledger gap
-or incompatible activity prevents a comparison, use its recorded reason to
-review recovery before creating another opening.
+In both rollback states reconciliation authority is withheld, while current
+account snapshot publication, Spot order submission and execution, the live
+wallet loss guard, and the Futures loop continue operating normally. After a
+successor `B -> C` certificate exists, use a checkpoint-aware release for
+normal recovery and reserve the #1290 image for emergency fallback once those
+live paths have been verified on the deployment images. Keep the database and
+checkpoint evidence untouched during a rollback: no database rollback or manual
+evidence edits are needed, and returning to the #1289 image restores
+authoritative `matched` comparisons from the retained opening with its original
+dated loan observation. If a ledger gap or incompatible activity prevents a
+comparison, use its recorded reason to review recovery before creating another
+opening.
 
 Run the read-side check against the retained #1290 source and a scratch SQLite
 database with a promoted opening. The test starts the #1290 reader in a separate
