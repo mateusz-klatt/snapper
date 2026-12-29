@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade import live_loss_admin
 from snapper.application.trade.caps_enforcer import CapsViolationError
+from snapper.application.trade.live_halt import LiveHaltAuditedRefusalError
 from snapper.application.trade.live_halt import LiveHaltRequestError
 from snapper.application.trade.live_halt import LiveHaltResetAcknowledgement
 from snapper.application.trade.live_halt import LiveHaltState
@@ -48,8 +49,10 @@ from snapper.auth.dependencies import get_current_user
 from snapper.auth.domain.permissions import Permission
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
+from snapper.core.live_loss_risk import CLOCK_SKEW
 from snapper.core.live_loss_risk import LIVE_LOSS_LIMIT_REACHED
 from snapper.core.live_loss_risk import AssetMark
+from snapper.data import repository as repository_module
 from snapper.data.live_loss_store import LiveLossClockError
 from snapper.data.live_loss_store import LiveLossStore
 from snapper.data.live_wallet_store import LiveWalletStore
@@ -60,10 +63,13 @@ from snapper.data.models import LiveLossFunding
 from snapper.data.models import LiveLossSample
 from snapper.data.models import LiveWalletObservation
 from snapper.data.models import LiveWalletReservation
+from snapper.data.models import Setting
 from snapper.data.models import TradeCommand
 from snapper.data.models import WalletCredential
+from snapper.data.order_locks import lock_wallet_fence
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository import TemporalVersionConflictError
+from snapper.data.repository import where_open_setting
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderRequest
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 from snapper.server import live_loss_routes
@@ -385,7 +391,9 @@ async def test_second_wallet_cannot_seal_against_an_open_account_budget(
     """
     case = wallet_case
     await case.observation("0")
-    duplicate = await _add_wallet(case.primary, "other wallet on the anchored account")
+    duplicate = await _add_wallet(
+        case.primary, "other wallet on the anchored account", age=timedelta(minutes=1)
+    )
     await case.set_value("live_trading_mode", "halted")
     async with case.primary.session() as session:
         await session.execute(
@@ -687,7 +695,7 @@ async def test_owner_reset_closes_orphaned_budget(wallet_case: WalletCase, moved
                 .values(known_to=datetime.now(UTC))
             )
         await session.commit()
-    replacement = await _add_wallet(case.primary, "replacement")
+    replacement = await _add_wallet(case.primary, "replacement", age=timedelta(minutes=1))
     await KrakenWalletAdmission(case.primary, case.client, replacement).refresh()
     entry = _entry(funding.ledger_id, amount="20", balance="40")
     seen = _seen("40", entry)
@@ -1492,6 +1500,9 @@ async def test_withdrawal_inside_the_sealed_read_cannot_reduce_the_anchor(
     async with case.primary.session() as session:
         sample = (await session.scalars(select(LiveLossSample))).one()
         sample.requested_at -= timedelta(seconds=15)
+        await session.execute(
+            update(WalletCredential).values(timestamp=sample.requested_at - timedelta(minutes=1))
+        )
         at = sample.timestamp - timedelta(seconds=1)
         await session.execute(update(LiveLossAnchor).values(budget_started_at=sample.requested_at))
         withdrawal = loss_funding(case.credential.wallet_public_id, "-100")
@@ -1841,6 +1852,534 @@ async def test_reclassification_requires_a_fresh_snapshot_of_the_same_account(
     after = await _status(case)
     assert after.anchor == before.anchor
     assert [row.ledger_id for row in after.pending_funding] == [result.ledger_id]
+
+
+async def test_reclassification_refuses_pre_rotation_snapshot_after_fresh_sample(
+    wallet_case: WalletCase,
+) -> None:
+    """Refuse a pre-rotation wallet snapshot even when a newer sample passes the pin check.
+
+    Given: A verified observation, a pending derivatives result, and a rotated credential.
+    When: A fresh sample postdates the rotation while the wallet snapshot predates it.
+    Then: Reclassification refuses with live_loss_sample_unusable and leaves the result pending.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+    rotated = await _rotate_credential(case)
+    fresh = loss_sample(case.credential.wallet_public_id)
+    fresh.requested_at = rotated.timestamp + CLOCK_SKEW + timedelta(seconds=1)
+    async with case.primary.session() as session:
+        session.add(fresh)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+    assert refused.value.code == "live_loss_sample_unusable"
+    assert "snapshot does not postdate" in str(refused.value)
+    assert "Restart the executor" in str(refused.value)
+    after = await _status(case)
+    assert after.anchor == before.anchor
+    assert [row.ledger_id for row in after.pending_funding] == [result.ledger_id]
+
+
+async def test_reclassification_refuses_snapshot_at_exact_credential_timestamp(
+    wallet_case: WalletCase,
+) -> None:
+    """Require the wallet snapshot to strictly postdate the current credential revision.
+
+    Given: A fresh sample after rotation and a wallet snapshot at the exact credential timestamp.
+    When: An administrator attempts to reclassify a pending derivatives result.
+    Then: Reclassification refuses with live_loss_sample_unusable and advises restarting.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+    rotated = await _rotate_credential(case)
+    async with case.primary.session() as session:
+        observed_at = await session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .order_by(LiveWalletObservation.id.desc())
+            .limit(1)
+        )
+        assert isinstance(observed_at, datetime)
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == rotated.public_id)
+            .values(timestamp=observed_at)
+        )
+        fresh = loss_sample(case.credential.wallet_public_id)
+        fresh.requested_at = observed_at + CLOCK_SKEW + timedelta(seconds=1)
+        session.add(fresh)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+    assert refused.value.code == "live_loss_sample_unusable"
+    assert "Restart the executor" in str(refused.value)
+    assert [row.ledger_id for row in (await _status(case)).pending_funding] == [result.ledger_id]
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_admin_actions_refuse_sample_at_exact_credential_timestamp(
+    wallet_case: WalletCase, action: str
+) -> None:
+    """Refuse equal sample and credential timestamps because equality proves no order.
+
+    Given: A halted wallet whose newest sample shares the exact credential timestamp.
+    When: The owner calls seal, re-anchor, or confirm-funding.
+    Then: The action refuses with live_loss_sample_unusable and instructs restarting the executor.
+    """
+    case = wallet_case
+    target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    async with case.primary.session() as session:
+        await session.execute(update(LiveLossSample).values(requested_at=case.credential.timestamp))
+        await session.commit()
+    before = await _snapshot_admin_state(case)
+    with pytest.raises(LiveHaltRequestError) as refused:
+        await commit_live_halt_write(
+            case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+        )
+    assert refused.value.code == "live_loss_sample_unusable"
+    assert "Restart the executor" in str(refused.value)
+    assert await _snapshot_admin_state(case) == before
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+@pytest.mark.parametrize(
+    ("offset", "allowed"),
+    [
+        (timedelta(seconds=3), False),
+        (CLOCK_SKEW, False),
+        (CLOCK_SKEW + timedelta(seconds=1), True),
+    ],
+)
+async def test_admin_actions_enforce_clock_skew_after_rotation(
+    wallet_case: WalletCase, action: str, offset: timedelta, allowed: bool
+) -> None:
+    """Exclude the full five-second clock-skew window after a credential revision starts.
+
+    Given: A halted wallet whose current credential started ten seconds ago.
+    When: The newest sample is stamped 3s, 5s, or 6s after the credential timestamp and the owner
+        invokes seal, re-anchor, or confirm-funding.
+    Then: Samples at or inside the 5s skew window refuse with live_loss_sample_unusable while the
+        sample beyond 5s succeeds.
+    """
+    case = wallet_case
+    target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    credential_at = datetime.now(UTC) - timedelta(seconds=10)
+    sample_at = credential_at + offset
+    async with case.primary.session() as session:
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == case.credential.public_id)
+            .values(timestamp=credential_at)
+        )
+        newest_id = await session.scalar(
+            select(LiveLossSample.id).order_by(LiveLossSample.id.desc()).limit(1)
+        )
+        await session.execute(
+            update(LiveLossSample)
+            .where(LiveLossSample.id == newest_id)
+            .values(requested_at=sample_at, timestamp=sample_at)
+        )
+        if action == "confirm-funding":
+            await session.execute(
+                update(LiveLossFunding).values(detected_at=sample_at - timedelta(seconds=1))
+            )
+        await session.commit()
+    before = await _snapshot_admin_state(case)
+    if allowed:
+        result = await commit_live_halt_write(
+            case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+        )
+        assert result.anchor is not None
+        assert await _snapshot_admin_state(case) != before
+    else:
+        with pytest.raises(LiveHaltRequestError) as refused:
+            await commit_live_halt_write(
+                case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+            )
+        assert refused.value.code == "live_loss_sample_unusable"
+        assert "clock skew" in str(refused.value)
+        assert "Restart the executor" in str(refused.value)
+        assert await _snapshot_admin_state(case) == before
+
+
+@pytest.mark.parametrize(
+    ("offset", "allowed"),
+    [
+        (timedelta(seconds=3), False),
+        (CLOCK_SKEW, False),
+        (CLOCK_SKEW + timedelta(seconds=1), True),
+    ],
+)
+async def test_reclassification_enforces_snapshot_clock_skew_window(
+    wallet_case: WalletCase, offset: timedelta, allowed: bool
+) -> None:
+    """Exclude the full five-second clock-skew window for reclassification wallet snapshots.
+
+    Given: A pending derivatives result and a fresh sample strictly beyond the credential skew
+        window, paired with a wallet snapshot stamped 3s, 5s, or 6s after the credential timestamp.
+    When: An administrator attempts to reclassify the pending result.
+    Then: Snapshots at or inside the 5s window refuse with live_loss_sample_unusable while the
+        snapshot beyond 5s releases the result.
+    """
+    case = wallet_case
+    await case.observation("0")
+    result = _pending_result(case, "candidate")
+    async with case.primary.session() as session:
+        session.add(result)
+        await session.commit()
+        observed_at = await session.scalar(
+            select(LiveWalletObservation.observed_at)
+            .order_by(LiveWalletObservation.id.desc())
+            .limit(1)
+        )
+        assert isinstance(observed_at, datetime)
+        credential_at = observed_at - offset
+        await session.execute(
+            update(WalletCredential)
+            .where(WalletCredential.public_id == case.credential.public_id)
+            .values(timestamp=credential_at)
+        )
+        fresh = loss_sample(case.credential.wallet_public_id)
+        fresh.requested_at = credential_at + CLOCK_SKEW + timedelta(seconds=1)
+        session.add(fresh)
+        await session.commit()
+    before = await _status(case)
+    assert before.anchor is not None
+    if allowed:
+        after = await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+        assert not after.pending_funding
+    else:
+        with pytest.raises(LiveHaltRequestError) as refused:
+            await _reclassify(case, before.anchor.anchor_id, [result.ledger_id])
+        assert refused.value.code == "live_loss_sample_unusable"
+        assert "clock skew" in str(refused.value)
+        assert "Restart the executor" in str(refused.value)
+        assert [row.ledger_id for row in (await _status(case)).pending_funding] == [
+            result.ledger_id
+        ]
+
+
+async def _prepare_admin_action(
+    case: WalletCase, action: str, *, need_fresh_sample: bool = False
+) -> tuple[str | None, str | None]:
+    """Prepare wallet rows for seal, re-anchor, or confirm-funding."""
+    await case.set_value("live_trading_mode", "halted")
+    await case.observation("0")
+    if action == "seal":
+        await _unseal(case)
+        return None, None
+    deposit_id: str | None = None
+    async with case.primary.session() as session:
+        if action == "confirm-funding":
+            deposit = loss_funding(case.credential.wallet_public_id)
+            deposit_id = deposit.ledger_id
+            session.add(deposit)
+        elif need_fresh_sample:
+            session.add(loss_sample(case.credential.wallet_public_id))
+        await session.commit()
+    anchor = (await _status(case)).anchor
+    assert anchor is not None
+    return anchor.anchor_id, deposit_id
+
+
+async def _run_admin_action(
+    session: AsyncSession,
+    case: WalletCase,
+    action: str,
+    target: tuple[str | None, str | None],
+) -> LiveLossStatus:
+    """Dispatch one live-loss admin action inside the caller's session."""
+    anchor_id, deposit_id = target
+    request = _request(case)
+    if action == "seal":
+        return await seal_anchor(session, request)
+    assert anchor_id is not None
+    if action == "re-anchor":
+        return await re_anchor(session, request, anchor_id=anchor_id)
+    assert deposit_id is not None
+    return await confirm_funding(session, request, [deposit_id], anchor_id=anchor_id)
+
+
+async def _backdate_samples_and_rotate(case: WalletCase) -> str:
+    """Ensure existing samples predate a real credential rotation without future clocks."""
+    async with case.primary.session() as session:
+        await session.execute(
+            update(LiveLossSample).values(requested_at=datetime.now(UTC) - timedelta(seconds=2))
+        )
+        await session.commit()
+    rotated = await case.primary.rotate_wallet_credential(
+        case.credential.public_id, "rotated fixture", None, str(uuid7()), 1, datetime.now(UTC)
+    )
+    return rotated["public_id"]
+
+
+async def _snapshot_admin_state(
+    case: WalletCase,
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], str | None, bool]:
+    """Capture anchors, funding rows, live trading mode, and latch status."""
+    async with case.primary.session() as session:
+        anchors = [
+            (row.anchor_id, row.equity_eur)
+            for row in (await session.scalars(select(LiveLossAnchor).order_by(LiveLossAnchor.id)))
+        ]
+        funding = [
+            (row.ledger_id, row.state)
+            for row in (await session.scalars(select(LiveLossFunding).order_by(LiveLossFunding.id)))
+        ]
+        mode = await session.scalar(
+            select(Setting.value).where(*where_open_setting("live_trading_mode"))
+        )
+    return anchors, funding, mode, (await _state(case.primary)).latched
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_admin_actions_refuse_missing_credential(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Refuse every admin action when no active Kraken credential can be pinned.
+
+    Given: A halted wallet ready for the requested admin action.
+    When: Pinning the current credential reports WalletCredentialChangedError.
+    Then: The action refuses with live_loss_sample_unusable, writes no change, and audits funding.
+    """
+    case = wallet_case
+    target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    before = await _snapshot_admin_state(case)
+    pin = AsyncMock(side_effect=WalletCredentialChangedError("Credential is gone"))
+    monkeypatch.setattr(LiveWalletStore, "pin_current_credential", pin)
+    expected = LiveHaltAuditedRefusalError if action == "confirm-funding" else LiveHaltRequestError
+    with pytest.raises(expected) as refused:
+        await commit_live_halt_write(
+            case.primary, partial(_run_admin_action, case=case, action=action, target=target)
+        )
+    assert refused.value.code == "live_loss_sample_unusable"
+    pin.assert_awaited_once()
+    assert await _snapshot_admin_state(case) == before
+    assert await _refusals(case) == (
+        ["live_loss_sample_unusable"] if action == "confirm-funding" else []
+    )
+
+
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_server_refuses_sample_predating_rotated_credential(
+    wallet_case: WalletCase, action: str
+) -> None:
+    """Refuse HTTP admin actions when the newest sample predates a rotated credential.
+
+    Given: A halted and latched wallet whose sample predates a credential rotation.
+    When: The owner calls the REST endpoint for seal, re-anchor, or confirm-funding.
+    Then: The endpoint returns 409 live_loss_sample_unusable and leaves state and halt intact.
+    """
+    case = wallet_case
+    anchor_id, deposit_id = await _prepare_admin_action(case, action, need_fresh_sample=True)
+    await _latch(case.primary)
+    await _backdate_samples_and_rotate(case)
+    before = await _snapshot_admin_state(case)
+    body: dict[str, object] = {
+        "wallet_public_id": case.credential.wallet_public_id,
+        "reason": "Reviewed balances",
+    }
+    if action == "seal":
+        body["confirm_no_pending_withdrawals"] = True
+    elif action == "re-anchor":
+        body.update(
+            {
+                "anchor_id": anchor_id,
+                "confirm_no_pending_withdrawals": True,
+                "confirm_new_budget": True,
+            }
+        )
+    else:
+        body.update({"anchor_id": anchor_id, "ledger_ids": [deposit_id]})
+    async with _client(case.primary, _OWNER) as client:
+        response = await client.post(action, json=body)
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["error_code"] == "live_loss_sample_unusable"
+    assert await _snapshot_admin_state(case) == before
+    assert before[2] == "halted" and before[3] is True
+    assert await _refusals(case) == (
+        ["live_loss_sample_unusable"] if action == "confirm-funding" else []
+    )
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_pg_rotation_before_admin_action_refuses(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Refuse an admin action on PostgreSQL after a rotation overtakes its sample.
+
+    Given: A halted and latched PostgreSQL wallet whose sample predates a committed rotation.
+    When: A competing repository invokes seal, re-anchor, or confirm-funding.
+    Then: The action refuses with live_loss_sample_unusable and preserves anchors, funding, and halt.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+        await _latch(case.primary)
+        await _backdate_samples_and_rotate(case)
+        before = await _snapshot_admin_state(case)
+        with pytest.raises(LiveHaltRequestError) as refused:
+            await commit_live_halt_write(
+                case.rival, partial(_run_admin_action, case=case, action=action, target=target)
+            )
+        assert refused.value.code == "live_loss_sample_unusable"
+        assert await _snapshot_admin_state(case) == before
+        assert before[2] == "halted" and before[3] is True
+        assert await _refusals(case) == (
+            ["live_loss_sample_unusable"] if action == "confirm-funding" else []
+        )
+
+
+async def _wait_for_blocked_pid(session: AsyncSession, holder: int) -> int:
+    """Wait until PostgreSQL reports any lock wait blocked by holder."""
+    async with asyncio.timeout(5):
+        while True:
+            waiting = await session.scalar(
+                text(
+                    "SELECT pid FROM pg_locks WHERE NOT granted "
+                    "AND :pid = ANY(pg_blocking_pids(pid)) LIMIT 1"
+                ),
+                {"pid": holder},
+            )
+            if isinstance(waiting, int):
+                return waiting
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+@pytest.mark.parametrize("action", ["seal", "re-anchor", "confirm-funding"])
+async def test_pg_admin_action_pins_credential_until_commit_blocking_rotation(
+    monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """Hold the credential share lock across every admin write until commit.
+
+    Given: A halted PostgreSQL wallet ready for seal, re-anchor, or confirm-funding.
+    When: The action runs without committing and a concurrent credential rotation starts.
+    Then: Rotation waits on the writer's lock until commit, after which both finish cleanly.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        target = await _prepare_admin_action(case, action, need_fresh_sample=True)
+        before_anchor_id = target[0]
+        async with case.primary.session() as writer, case.primary.session() as observer:
+            writer_pid = await writer.scalar(text("SELECT pg_backend_pid()"))
+            assert isinstance(writer_pid, int)
+            updated = await _run_admin_action(writer, case, action, target)
+            assert updated.anchor is not None
+            rotation = asyncio.create_task(
+                case.rival.rotate_wallet_credential(
+                    case.credential.public_id,
+                    "rotated fixture",
+                    "test",
+                    str(uuid7()),
+                    1,
+                    datetime.now(UTC),
+                )
+            )
+            try:
+                await _wait_for_blocked_pid(observer, writer_pid)
+                assert not rotation.done()
+                await writer.commit()
+                async with asyncio.timeout(5):
+                    rotated = await rotation
+            finally:
+                if not rotation.done():
+                    rotation.cancel()
+                    await asyncio.gather(rotation, return_exceptions=True)
+        assert rotated["public_id"] != case.credential.public_id
+        after = await _status(case)
+        assert after.anchor is not None
+        if action == "confirm-funding":
+            assert after.anchor.anchor_id != before_anchor_id and not after.pending_funding
+        else:
+            assert after.anchor.anchor_id != before_anchor_id
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_pg_rotation_waiting_on_lock_rejects_old_key_sample_after_request_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent an old-key sample recorded during rotation lock wait from passing as proof.
+
+    Given: A PostgreSQL wallet where rotation starts and pauses before acquiring the wallet fence.
+    When: The old-key executor records a sample after the rotation request timestamp and rotation
+        then acquires the lock and commits.
+    Then: Rotation stamps a post-lock timestamp strictly past the old-key sample and every admin
+        action refuses with live_loss_sample_unusable and advises restarting the executor.
+    """
+    async with _postgresql_case(monkeypatch) as case:
+        anchor_id, deposit_id = await _prepare_admin_action(
+            case, "confirm-funding", need_fresh_sample=True
+        )
+        assert anchor_id is not None and deposit_id is not None
+        await _latch(case.primary)
+        old = case.credential
+        request_ts = datetime.now(UTC)
+        parked = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def park_first(session: AsyncSession, dialect: str, wallet_public_id: str) -> None:
+            """Pause the rotation before acquiring the wallet fence."""
+            assert wallet_public_id == old.wallet_public_id
+            if not parked.is_set():
+                parked.set()
+                await resume.wait()
+            await lock_wallet_fence(session, dialect, wallet_public_id)
+
+        monkeypatch.setattr(repository_module, "lock_wallet_fence", park_first)
+        async with asyncio.timeout(10), asyncio.TaskGroup() as tasks:
+            rotation = tasks.create_task(
+                case.rival.rotate_wallet_credential(
+                    old.public_id, "rotated fixture", "test", str(uuid7()), 1, request_ts
+                )
+            )
+            await parked.wait()
+            await asyncio.sleep(0.02)
+            assert await _record(case.primary, _seen("100"), old) == "valid"
+            async with case.primary.session() as session:
+                old_sample_at = await session.scalar(
+                    select(LiveLossSample.requested_at)
+                    .order_by(LiveLossSample.requested_at.desc())
+                    .limit(1)
+                )
+            assert isinstance(old_sample_at, datetime) and old_sample_at > request_ts
+            resume.set()
+        rotated = rotation.result()
+        assert rotated["timestamp"] > old_sample_at
+        before = await _snapshot_admin_state(case)
+        for action, target in (
+            ("confirm-funding", (anchor_id, deposit_id)),
+            ("re-anchor", (anchor_id, None)),
+        ):
+            with pytest.raises(LiveHaltRequestError) as refused:
+                await commit_live_halt_write(
+                    case.rival, partial(_run_admin_action, case=case, action=action, target=target)
+                )
+            assert refused.value.code == "live_loss_sample_unusable"
+            assert "Restart the executor" in str(refused.value)
+        assert await _snapshot_admin_state(case) == before
+        assert before[2] == "halted" and before[3] is True
+        async with case.primary.session() as session:
+            await session.execute(delete(LiveLossAnchor))
+            await session.commit()
+        with pytest.raises(LiveHaltRequestError) as seal_refused:
+            await commit_live_halt_write(
+                case.rival,
+                partial(_run_admin_action, case=case, action="seal", target=(None, None)),
+            )
+        assert seal_refused.value.code == "live_loss_sample_unusable"
+        assert "Restart the executor" in str(seal_refused.value)
 
 
 async def test_reclassification_refuses_if_the_credential_cannot_be_pinned(
