@@ -88,6 +88,7 @@ class _Posting:
     balance: str
     ledger_type: str = "trade"
     subtype: str = "tradespot"
+    asset: str = "ZEUR"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +102,8 @@ class _Cycle:
     native_total: str = _BALANCE_TOTAL
     observed_total: str = _BALANCE_TOTAL
     posting: _Posting | None = None
+    postings: tuple[_Posting, ...] = ()
+    extra_balances: dict[str, dict[str, str]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +180,10 @@ async def _retain(
             session, cycle.attempt, read_at, cycle.observed_total, prior
         )
         total = cycle.native_total
+        native_balances: dict[str, dict[str, str]] = {
+            "ZEUR": {"balance": total, "hold_trade": "0.0000"},
+            **(cycle.extra_balances or {}),
+        }
         capture = MarginCutCapture(
             wallet_public_id=scope.wallet_public_id,
             scope=NativeLedgerScope(
@@ -188,7 +195,7 @@ async def _retain(
             watermark_after=0,
             started_at=read_at + timedelta(seconds=1),
             completed_at=read_at + timedelta(seconds=5),
-            balances_json=json.dumps({"ZEUR": {"balance": total, "hold_trade": "0.0000"}}),
+            balances_json=json.dumps(native_balances, sort_keys=True),
             trade_balance=KrakenTradeBalance(total, total, "0", "0", "0", "0", None, "0.00"),
             position_ids=(),
             order_ids=(),
@@ -281,7 +288,8 @@ async def _ledger_receipt(
     terminal_id = str(uuid7())
     logical_start = int(run.origin.timestamp()) + cycle.logical_start
     wire_end = int(run.origin.timestamp()) + cycle.end
-    entries = _native_entries(run, cycle.posting, terminal_id, completed_at)
+    requested_postings = cycle.postings or ((cycle.posting,) if cycle.posting is not None else ())
+    entries = _native_entries(run, requested_postings, terminal_id, completed_at)
     writer_window = VenueLedgerNativeWindowRead(
         start_second=logical_start - 1,
         end_second=wire_end,
@@ -313,19 +321,24 @@ async def _ledger_receipt(
 
 
 def _native_entries(
-    run: _Run, posting: _Posting | None, terminal_id: str, completed_at: datetime
+    run: _Run,
+    postings: tuple[_Posting, ...],
+    terminal_id: str,
+    completed_at: datetime,
 ) -> tuple[VenueLedgerInsertRow, ...]:
     """Build native page rows using the same scope and clock as the terminal receipt."""
-    if posting is None:
-        return ()
-    entry = _entry(str(uuid7()), "1.0000", terminal_id)
-    entry["wallet_public_id"] = run.scope.wallet_public_id
-    entry["ledger_time_text"] = str(int(run.origin.timestamp()) + posting.second)
-    entry["observed_at"] = completed_at
-    entry["ledger_type"] = posting.ledger_type
-    entry["subtype"] = posting.subtype
-    entry["balance_text"] = posting.balance
-    return (entry,)
+    rows: list[VenueLedgerInsertRow] = []
+    for posting in postings:
+        entry = _entry(str(uuid7()), "1.0000", terminal_id)
+        entry["wallet_public_id"] = run.scope.wallet_public_id
+        entry["ledger_time_text"] = str(int(run.origin.timestamp()) + posting.second)
+        entry["observed_at"] = completed_at
+        entry["ledger_type"] = posting.ledger_type
+        entry["subtype"] = posting.subtype
+        entry["asset"] = posting.asset
+        entry["balance_text"] = posting.balance
+        rows.append(entry)
+    return tuple(rows)
 
 
 async def _record_cycle(
@@ -633,3 +646,215 @@ async def test_later_observations_preserve_or_demote_existing_cash_certificate(
         else:
             assert view.evaluation_status == view.effective_status == "incomplete"
             assert view.error == "margin_cash_authority_unavailable"
+
+
+async def test_witnessed_unlisted_spot_posting_refuses_opening_with_unknown_asset(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse an opening whose witnessed Spot history includes an unlisted asset posting.
+
+    Given: A quiet opening capture with a delisted zero BalanceEx row and an earlier witnessed
+        Spot trade posting in that unlisted asset ending at zero before the quiet band.
+    When: process_margin_cash_receipt evaluates the opening candidate.
+    Then: It refuses the opening with unknown_asset without recording an opening head.
+
+    Args:
+        run: Isolated SQLite repository and active Kraken Spot credential scope.
+        monkeypatch: Pytest monkeypatch fixture aligning the processing clock.
+    """
+    wallet = run.scope.wallet_public_id
+    delisted_zero = {"XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"}}
+    current_time = run.origin
+
+    class CashClock(datetime):
+        """Use the retained cycle clock inside the application and repository writer."""
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return the active captured instant in the requested timezone."""
+            return (
+                current_time.astimezone(tz) if tz is not None else current_time.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(margin_cash_processing, "datetime", CashClock)
+    monkeypatch.setattr(repository_module, "datetime", CashClock)
+
+    refused_cycle = await _record_cycle(
+        run,
+        _Cycle(
+            1,
+            90,
+            0,
+            105,
+            postings=(_Posting(25, "0.0000000000", asset="XOLD"),),
+            extra_balances=delisted_zero,
+        ),
+    )
+    current_time = refused_cycle.receipt.observed_at + timedelta(seconds=1)
+    refused = await process_margin_cash_receipt(
+        run.repository,
+        wallet,
+        refused_cycle.receipt,
+        pending_capture_public_id=refused_cycle.pending.public_id,
+        evaluated_at=refused_cycle.receipt.observed_at,
+        evaluation_session_id=run.evaluation_session_id,
+        evaluation_sequence_id=1,
+        asset_catalog=_CATALOG,
+    )
+    assert refused == MarginCashProcessingResult("incomplete", "unknown_asset")
+    async with run.repository.session() as session, session.begin():
+        assert await get_margin_cash_opening_head(session, wallet) is None
+
+
+async def test_delisted_zero_and_futures_results_open_match_and_promote_checkpoint(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Open, match, and promote across futures rounds with a delisted zero balance.
+
+    Given: A Kraken Spot account whose BalanceEx includes a delisted zero row and whose Spot
+        ledger receives futures-wallet ZUSD postings across opening, match, and promotion.
+    When: Clean opening, 21h, and 25h cuts are processed with futures rows inside and outside
+        quiet bands.
+    Then: The cuts record the opening, match, promote the checkpoint, and match again.
+
+    Args:
+        run: Isolated SQLite repository and active Kraken Spot credential scope.
+        monkeypatch: Pytest monkeypatch fixture advancing the processing clock across hours.
+    """
+    wallet = run.scope.wallet_public_id
+    catalog = MarginCashAssetCatalog(
+        native_assets={
+            **_CATALOG.native_assets,
+            "ZUSD": {"aclass": "currency", "altname": "USD", "decimals": 4, "status": "enabled"},
+        },
+        native_pairs={},
+        normalized_currency_codes={"ZEUR": "EUR", "ZUSD": "USD"},
+    )
+    delisted_zero = {"XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"}}
+    current_time = run.origin
+
+    class CashClock(datetime):
+        """Use the retained cycle clock inside the application and repository writer."""
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return the active captured instant in the requested timezone."""
+            return (
+                current_time.astimezone(tz) if tz is not None else current_time.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(margin_cash_processing, "datetime", CashClock)
+    monkeypatch.setattr(repository_module, "datetime", CashClock)
+
+    first = await _record_cycle(
+        run,
+        _Cycle(
+            1,
+            90,
+            0,
+            105,
+            postings=(
+                _Posting(
+                    50, "45.0000", ledger_type="derivativesfuturestrade", subtype="", asset="ZUSD"
+                ),
+            ),
+            extra_balances=delisted_zero,
+        ),
+    )
+    current_time = first.receipt.observed_at + timedelta(seconds=1)
+    opened = await process_margin_cash_receipt(
+        run.repository,
+        wallet,
+        first.receipt,
+        pending_capture_public_id=first.pending.public_id,
+        evaluated_at=first.receipt.observed_at,
+        evaluation_session_id=run.evaluation_session_id,
+        evaluation_sequence_id=1,
+        asset_catalog=catalog,
+    )
+    assert opened == MarginCashProcessingResult("opening_recorded")
+
+    checkpoint_end = 21 * 3600
+    second = await _record_cycle(
+        run,
+        _Cycle(
+            2,
+            checkpoint_end - 15,
+            105,
+            checkpoint_end,
+            postings=(
+                _Posting(
+                    600,
+                    "45.2500",
+                    ledger_type="derivativesflexconversion",
+                    subtype="",
+                    asset="ZUSD",
+                ),
+                _Posting(
+                    900, "44.9000", ledger_type="derivativesfuturestrade", subtype="", asset="ZUSD"
+                ),
+                _Posting(
+                    checkpoint_end - 12,
+                    "44.8900",
+                    ledger_type="derivativesfundingratechange",
+                    subtype="",
+                    asset="ZUSD",
+                ),
+            ),
+            extra_balances=delisted_zero,
+        ),
+        first,
+    )
+    current_time = second.receipt.observed_at + timedelta(seconds=1)
+    matched = await process_margin_cash_receipt(
+        run.repository,
+        wallet,
+        second.receipt,
+        pending_capture_public_id=second.pending.public_id,
+        evaluated_at=second.receipt.observed_at,
+        evaluation_session_id=run.evaluation_session_id,
+        evaluation_sequence_id=2,
+        asset_catalog=catalog,
+    )
+    assert matched.status == "matched", matched.reason
+    async with run.repository.session() as session, session.begin():
+        head = await get_margin_cash_opening_head(session, wallet)
+        assert head is not None and head.opening_cut_public_id == second.pending.public_id
+
+    final_end = 25 * 3600
+    third = await _record_cycle(
+        run,
+        _Cycle(
+            3,
+            final_end - 15,
+            checkpoint_end,
+            final_end,
+            postings=(
+                _Posting(
+                    checkpoint_end + 120,
+                    "45.1000",
+                    ledger_type="derivativesfuturestrade",
+                    subtype="",
+                    asset="ZUSD",
+                ),
+            ),
+            extra_balances=delisted_zero,
+        ),
+        second,
+    )
+    current_time = third.receipt.observed_at + timedelta(seconds=1)
+    continued = await process_margin_cash_receipt(
+        run.repository,
+        wallet,
+        third.receipt,
+        pending_capture_public_id=third.pending.public_id,
+        evaluated_at=third.receipt.observed_at,
+        evaluation_session_id=run.evaluation_session_id,
+        evaluation_sequence_id=3,
+        asset_catalog=catalog,
+    )
+    assert continued.status == "matched", continued.reason
+    (context,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+    view = build_portfolio_reconciliation_view(context, current_time)
+    assert view.effective_status == "matched" and view.is_authoritative
+    assert view.anchor_public_id == second.pending.public_id

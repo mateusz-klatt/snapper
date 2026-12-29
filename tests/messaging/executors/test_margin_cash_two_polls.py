@@ -162,7 +162,7 @@ async def test_two_executor_polls_open_then_match_kraken_spot_cash(
         clock.move_to(start + timedelta(seconds=200))
         assert await service._observe_account_once()
         await _assert_match(run, opening_id)
-        assert poll_loop.sleep.await_args_list == [call(61), call(61)]
+        assert poll_loop.sleep.await_args_list == [call(61.05), call(61.05)]
     assert [event.kwargs["kind"] for event in changed.call_args_list] == [
         "snapshot",
         "reconciliation",

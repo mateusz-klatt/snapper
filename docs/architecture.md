@@ -1416,11 +1416,26 @@ external debt. A new credit liability, an unsupported posting, a gap in
 coverage or a revoked source prevents continuation.
 
 Transfers and borrowing require evidence outside this comparison. A trade with
-leverage is compared if one fill opened the position and one fill closed all of
-it in the interval. Its fee and result have to agree with Kraken's rows, and
-what Kraken took to pay for them has to agree with the price of the trade.
+leverage is compared if its position starts flat and ends flat in the interval
+(whether opened or closed in one fill or in several fills). Its fee and result
+have to agree with Kraken's rows, and what Kraken took to pay for them has to
+agree with the price of the trade.
 `margin_round_trips.py` names every other shape, and each of them is refused.
 A standalone snapshot cannot replace a settled capture.
+
+An asset in `BalanceEx` that is not in the asset catalogue counts as absent
+only when its total, reserved `hold_trade`, and any reported `credit` or
+`credit_used` fields are plain unsigned decimal zeros; nonzero, incomplete, or
+malformed rows not in the asset catalogue, as well as any posting or execution
+in such an asset, refuse with `unknown_asset`. Futures-wallet result rows
+written to the shared Spot ledger (`derivativesfuturestrade`,
+`derivativesfundingratechange`, and `derivativesflexconversion` with empty
+`subtype` and `currency` asset class) do not move Spot cash and are excluded
+from Spot posting classification, quiet-band timing, opening balance
+cross-checks, interval cash replay, and late-posting invalidation, while
+remaining part of version, overlap, stored-row, and manifest completeness
+proofs. Any other shape and cross-wallet transfers
+(`derivativescrossexchangetransfer` and `transfer`) remain refused.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as

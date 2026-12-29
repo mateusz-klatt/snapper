@@ -574,6 +574,152 @@ def test_unclear_balances_are_refused(reply: JsonObject, reason: str) -> None:
     assert (result.reason, result.balances) == (reason, ())
 
 
+def test_delisted_zero_balance_counts_as_absent_when_listed_assets_remain() -> None:
+    """Omit an unlisted BalanceEx row only when balance, hold, and credit fields are zero.
+
+    Given: Extended balances pairing listed EUR with synthetic delisted zero rows.
+    When: read_cash_balances parses the reply, and also a reply holding only the delisted zero.
+    Then: Listed totals survive unchanged, and a delisted-only reply refuses as missing_inventory.
+    """
+    result = read_cash_balances(
+        {
+            "XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"},
+            "XOLD2": {
+                "balance": "0",
+                "hold_trade": "0.0000",
+                "credit": "0.0000",
+                "credit_used": "0",
+            },
+            "ZEUR": {"balance": "100.0000", "hold_trade": "0.0000"},
+        },
+        _ASSETS,
+    )
+    assert result.reason is None
+    assert result.balances == (CashBalance(_EUR, "100.0000"),)
+    only_delisted = read_cash_balances(
+        {"XOLD": {"balance": "0.0000000000", "hold_trade": "0.0000000000"}},
+        _ASSETS,
+    )
+    assert (only_delisted.reason, only_delisted.balances) == ("missing_inventory", ())
+
+
+@pytest.mark.parametrize(
+    "delisted_reply",
+    [
+        {"XOLD": {"balance": "0.0000000001", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0.0001"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "credit": "1.0000"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "credit_used": "0.0001"}},
+        {"XOLD": {"balance": "0"}},
+        {"XOLD": {"hold_trade": "0"}},
+        {"XOLD": {"balance": "0", "hold_trade": "0", "extra": "0"}},
+        {"XOLD": "0"},
+        {"XOLD": {"balance": 0, "hold_trade": "0"}},
+        {"XOLD": {"balance": "-0.0000", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0e0", "hold_trade": "0"}},
+        {"XOLD": {"balance": "0" * 65, "hold_trade": "0"}},
+        {"XOLD": {"balance": "0." + "0" * 63, "hold_trade": "0"}},
+        {"": {"balance": "0", "hold_trade": "0"}},
+        {" XOLD": {"balance": "0", "hold_trade": "0"}},
+    ],
+)
+def test_delisted_nonzero_incomplete_or_malformed_row_stays_unknown_asset(
+    delisted_reply: JsonObject,
+) -> None:
+    """Keep every nonzero, incomplete, extra-key, or malformed unlisted BalanceEx row refused.
+
+    Given: A valid listed EUR balance beside one defective or nonzero unlisted row.
+    When: read_cash_balances validates the reply, and prepare_cash_assets checks unlisted activity.
+    Then: Every case fails closed with unknown_asset.
+
+    Args:
+        delisted_reply: Unlisted BalanceEx entry with a nonzero, missing, or malformed field.
+    """
+    reply: JsonObject = {"ZEUR": {"balance": "100.0000", "hold_trade": "0.0000"}, **delisted_reply}
+    result = read_cash_balances(reply, _ASSETS)
+    assert (result.reason, result.balances) == ("unknown_asset", ())
+    _assert_refused(
+        replace(
+            _REQUEST,
+            postings=(
+                _POSTINGS[0],
+                _POSTINGS[1],
+                _posting("XOLD", "0.00000000", "0.00000000", "0.00000000"),
+            ),
+        ),
+        "unknown_asset",
+    )
+    _assert_refused(
+        replace(
+            _REQUEST,
+            native_pairs={**_PAIRS, "XOLD-EUR": _pair("XOLD", "ZEUR")},
+            executions=(_Execution(instrument="XOLD-EUR"),),
+        ),
+        "unknown_asset",
+    )
+
+
+def test_prepare_and_certify_ignore_futures_results_around_spot_usd_trades() -> None:
+    """Exclude futures-wallet results in ZUSD while reconciling Spot XRP-USD trades.
+
+    Given: A Spot XRP-USD purchase surrounded and timestamp-tied by futures ZUSD postings.
+    When: prepare_cash_assets and certify_cash_cut evaluate the interval.
+    Then: Spot ZUSD and XXRP match to the last digit and only Spot postings enter the manifest.
+    """
+    usd = CashAsset("spot", "currency", "ZUSD")
+    spot_xrp = replace(_posting("XXRP", "5.00000000", "0.00000000", "5.00000000"), refid="usd-buy")
+    spot_usd = replace(_posting("ZUSD", "-4.8800", "0.0200", "45.1000"), refid="usd-buy")
+    fut_before = replace(
+        spot_usd,
+        venue_ledger_id="fut-conv",
+        refid="fut-1",
+        ledger_time_text="105",
+        ledger_type="derivativesflexconversion",
+        subtype="",
+        amount_text="0.5000",
+        fee_text="0.0000",
+        balance_text="120.5000",
+    )
+    fut_tied = replace(
+        fut_before,
+        venue_ledger_id="fut-trade",
+        refid="fut-2",
+        ledger_time_text="110",
+        ledger_type="derivativesfuturestrade",
+        amount_text="-0.2500",
+        fee_text="0.0100",
+        balance_text="120.2400",
+    )
+    fut_after = replace(
+        fut_before,
+        venue_ledger_id="fut-funding",
+        refid="fut-3",
+        ledger_time_text="115",
+        ledger_type="derivativesfundingratechange",
+        amount_text="-0.0100",
+        fee_text="0.0000",
+        balance_text="120.2300",
+    )
+    execution = replace(
+        _LOCAL,
+        instrument="XRP-USD",
+        refid="usd-buy",
+        size_decimal="5.00000000",
+        counter_amount_decimal="4.88000000",
+        fee_decimal="0.02000000",
+        fee_asset="USD",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(usd, "50.0000"), CashBalance(_XRP, "0.00000000")),
+        closing_balances=(CashBalance(usd, "45.1000"), CashBalance(_XRP, "5.00000000")),
+        postings=(fut_before, spot_xrp, fut_tied, spot_usd, fut_after),
+    )
+    result = _certify(request, (execution,))
+    assert (result.status, result.reason) == ("matched", None)
+    assert set(result.venue_ledger_ids) == {spot_xrp.venue_ledger_id, spot_usd.venue_ledger_id}
+
+
 def _euros(amount: str, fee: str = "0.0195") -> VenueLedgerEntryRecord:
     """The euro posting of the one execution."""
     return _posting("ZEUR", amount, fee, "1.0000")

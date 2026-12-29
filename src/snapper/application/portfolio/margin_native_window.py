@@ -24,6 +24,7 @@ from uuid import UUID
 from snapper.core.json_types import JsonArray
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from snapper.infrastructure.exchanges.kraken_ledger import parse_ledger_cursor_token
 
@@ -722,7 +723,10 @@ def _diagnose_postings(
         if stamp >= classify_from:
             if row.ledger_type in _FLEXLINE_TYPES:
                 flexline.add(ledger_id)
-            if (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS:
+            if (
+                not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
+                and (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS
+            ):
                 unsupported.add(ledger_id)
     missing_stored = tuple(ledger_id for ledger_id in required_ids if ledger_id not in first)
     reason = _posting_reason(conflicts, overlap_mismatches, missing_stored, flexline, unsupported)

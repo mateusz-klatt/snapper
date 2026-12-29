@@ -20,6 +20,7 @@ from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_native_window import check_cut_timing
 from snapper.core.json_types import JsonValue
+from snapper.core.live_loss_risk import is_derivatives_ledger_result
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingScope
@@ -324,7 +325,9 @@ def _settle_margin_cash_capture(
             watermark_before=capture.watermark_before,
             watermark_after=capture.watermark_after,
             posting_times_text=[
-                row.ledger_time_text for row in (*proof.overfetch_postings, *proof.postings)
+                row.ledger_time_text
+                for row in (*proof.overfetch_postings, *proof.postings)
+                if not is_derivatives_ledger_result(row.ledger_type, row.subtype, row.aclass)
             ],
         )
     )

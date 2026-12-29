@@ -10,6 +10,8 @@ import pytest
 
 from snapper.application.portfolio.margin_cash_assets import read_cash_balances
 from snapper.application.portfolio.margin_cash_market import margin_cash_asset_catalog
+from snapper.application.portfolio.margin_cash_replay import CashAsset
+from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.symbols.mapper import SymbolMapperService
 
@@ -313,3 +315,47 @@ def test_aliases_must_identify_the_same_currency_pair(loaded: _Loaded) -> None:
     )
     loaded.mapper.kraken_asset_classes = {"ETH-USD": "currency", "BTC-EUR": "tokenized_asset"}
     assert margin_cash_asset_catalog(loaded.client) is None
+
+
+def test_tokenized_asset_zero_balance_counts_as_absent_while_nonzero_refuses(
+    loaded: _Loaded,
+) -> None:
+    """Treat a zero balance of a tokenized asset outside the currency catalogue as absent.
+
+    Given: A Kraken public cache including a tokenized asset left out of catalog.native_assets.
+    When: BalanceEx reports all-zero fields or a nonzero balance for that tokenized asset.
+    Then: The zero row counts as absent while the nonzero row refuses with unknown_asset.
+
+    Args:
+        loaded: Offline CCXT Kraken client and symbol-mapper fixture.
+    """
+    loaded.currencies["TSLAx"] = {
+        "id": "TSLAx",
+        "code": "TSLAx",
+        "info": {
+            "aclass": "tokenized_asset",
+            "altname": "TSLAx",
+            "decimals": 10,
+            "display_decimals": 5,
+        },
+    }
+    catalog = margin_cash_asset_catalog(loaded.client)
+    assert catalog is not None
+    assert "TSLAx" not in catalog.native_assets
+    zero_result = read_cash_balances(
+        {
+            "TSLAx": {"balance": "0.0000000000", "hold_trade": "0.0000000000"},
+            "ZEUR": {"balance": "10.0000", "hold_trade": "0.0000"},
+        },
+        catalog.native_assets,
+    )
+    assert zero_result.reason is None
+    assert zero_result.balances == (CashBalance(CashAsset("spot", "currency", "ZEUR"), "10.0000"),)
+    nonzero_result = read_cash_balances(
+        {
+            "TSLAx": {"balance": "0.0000000001", "hold_trade": "0.0000000000"},
+            "ZEUR": {"balance": "10.0000", "hold_trade": "0.0000"},
+        },
+        catalog.native_assets,
+    )
+    assert (nonzero_result.reason, nonzero_result.balances) == ("unknown_asset", ())
