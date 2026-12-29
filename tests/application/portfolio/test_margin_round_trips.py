@@ -177,7 +177,7 @@ _HALF_OPEN = replace(_OPEN, size=Decimal(1), cost=Decimal(100))
         (
             (_OPEN, replace(_CLOSE, size=Decimal("2.99999"))),
             (_ENTRY, _EXIT),
-            "margin_position_open",
+            "margin_partial_close_unproven",
         ),
         ((_OPEN, _CLOSE), (_ENTRY, _ROLLOVER, _EXIT), "margin_rollover_unproven"),
         ((_OPEN,), (_ENTRY,), "margin_position_open"),
@@ -1357,4 +1357,87 @@ def test_two_odd_modular_obstruction_and_event_validation_order_match_1290() -> 
     ) == RoundTripResult("unsupported_posting", False, {})
     assert evaluate_round_trips(
         RoundTripRequest(trades=(a_close, z_open), postings=bad_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+
+def test_dynamic_mod7_step_cap_nonzero_opening_and_same_time_batch_membership() -> None:
+    """Verify dynamic GCD moduli, step-limit fail-closed, multi-fill opening results, and batch order.
+
+    Given: (1) A 64-fill mod-7 obstruction batch (30 x 7*(K+2^i), 32 x 7*K, two mod-7
+        breakers) plus a direct ``step_limit=1`` fail-closed check; (2) a multi-fill position
+        with a spurious +1.0000 opening result; and (3) two same-market same-time buys at t=1
+        with competing membership errors (duplicate margin vs non-empty subtype).
+    When: Evaluated via ``evaluate_round_trips`` (in both orders for case 3) and
+        ``_subset_search``.
+    Then: Mod-7 rejects quickly with ``margin_partial_close_unproven``, ``step_limit=1``
+        fails closed to True, nonzero opening results refuse with
+        ``margin_split_opening_unproven`` / ``margin_partial_close_unproven``, and same-time
+        batch membership returns ``ambiguous_trade_legs`` in both storage orders.
+    """
+    unit8 = Decimal("0.00000001")
+    k_val = 1_080_000_000
+    mod7_open = Decimal(31 * k_val * 7 + 43_201) * unit8
+    mod7_sizes = [
+        *[Decimal(7 * (k_val + 2**i)) * unit8 for i in range(30)],
+        *[Decimal(7 * k_val) * unit8 for _ in range(32)],
+        Decimal(1_008_000_001) * unit8,
+        Decimal(1_209_600_001) * unit8,
+    ]
+    mod7_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", mod7_open, Decimal(100), Decimal("0.01"))
+    ]
+    mod7_postings = [_posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))]
+    for idx, size in enumerate(mod7_sizes):
+        refid = f"s-{idx}"
+        mod7_trades.append(
+            LeveragedTrade(refid, "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+        )
+        mod7_postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=mod7_trades, postings=mod7_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+    assert (
+        _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, step_limit=1)
+        is True
+    )
+
+    split_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("2", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("3", "sell", Decimal(2), Decimal(200), Decimal("0.02"), "ZEUR"),
+    ]
+    split_req = _build_multi_request(split_steps, {"f-2": Decimal("0.0000")})
+    spurious_open = [
+        replace(row, amount_text="1.0000") if row.refid == "f-0" else row
+        for row in split_req.postings
+    ]
+    assert evaluate_round_trips(replace(split_req, postings=spurious_open)) == RoundTripResult(
+        "margin_split_opening_unproven", False, {}
+    )
+    cancelling_opens = [
+        (
+            replace(row, amount_text="1.0000")
+            if row.refid == "f-0"
+            else (replace(row, amount_text="-1.0000") if row.refid == "f-1" else row)
+        )
+        for row in split_req.postings
+    ]
+    assert evaluate_round_trips(replace(split_req, postings=cancelling_opens)) == RoundTripResult(
+        "margin_split_opening_unproven", False, {}
+    )
+
+    t_a = LeveragedTrade("a", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01"))
+    t_b = LeveragedTrade("b", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01"))
+    t_c = LeveragedTrade("c", "XETH", "ZEUR", "sell", Decimal(2), Decimal(200), Decimal("0.02"))
+    batch_rows = (
+        replace(_ENTRY, refid="a", venue_ledger_id="a1"),
+        replace(_ENTRY, refid="a", venue_ledger_id="a2"),
+        replace(_ENTRY, refid="b", subtype="margin"),
+        replace(_EXIT, refid="c"),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(t_a, t_b, t_c), postings=batch_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("ambiguous_trade_legs", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(t_b, t_a, t_c), postings=batch_rows, decimals=_DECIMALS)
     ) == RoundTripResult("ambiguous_trade_legs", False, {})

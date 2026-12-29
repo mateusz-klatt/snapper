@@ -84,8 +84,12 @@ _BITSET_TARGET_LIMIT: Final = 65_536
 """Maximum reduced integer target evaluated via bitset DP before iterative pruned search."""
 _SUBSET_MEMO_LIMIT: Final = 65_536
 """Maximum failed ``(group_index, remaining)`` states retained during subset search."""
+_SUBSET_STEP_LIMIT: Final = 200_000
+"""Maximum iterative subset-search steps before failing closed with ambiguity."""
 _MODULAR_PRECHECKS: Final = (64, 9, 25)
 """Prime-power moduli checked before exact search to prune modular obstructions."""
+_MAX_DYNAMIC_MODULUS: Final = 256
+"""Upper bound on adjacent-group GCD moduli added to the modular residue precheck."""
 
 
 @dataclass(frozen=True)
@@ -223,8 +227,32 @@ def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord], input_inde
     return _Event(times.pop(), trade, charges[0], others, input_index)
 
 
+def _ordered_trades_for_events(
+    request: RoundTripRequest, rows: Mapping[str, list[VenueLedgerEntryRecord]]
+) -> list[tuple[int, LeveragedTrade]]:
+    """Order trades in request order while sorting known same-market same-time batches by refid."""
+    buckets: dict[tuple[str, str, Decimal], list[tuple[int, LeveragedTrade]]] = {}
+    keys: list[tuple[str, str, Decimal] | None] = []
+    for idx, trade in enumerate(request.trades):
+        times = {Decimal(row.ledger_time_text) for row in rows[trade.refid]}
+        key = (trade.base, trade.quote, next(iter(times))) if len(times) == 1 else None
+        keys.append(key)
+        if key is not None:
+            buckets.setdefault(key, []).append((idx, trade))
+    ordered: list[tuple[int, LeveragedTrade]] = []
+    emitted: set[tuple[str, str, Decimal]] = set()
+    for idx, trade in enumerate(request.trades):
+        key = keys[idx]
+        if key is None or len(buckets[key]) == 1:
+            ordered.append((idx, trade))
+        elif key not in emitted:
+            emitted.add(key)
+            ordered.extend(sorted(buckets[key], key=lambda item: item[1].refid))
+    return ordered
+
+
 def _events(request: RoundTripRequest) -> list[_Event]:
-    """Put every fill beside its rows in request order (preserving #1290 validation order)."""
+    """Put every fill beside its rows, canonicalizing known same-time market batches."""
     _require(
         all(row.ledger_type != "rollover" for row in request.postings), "margin_rollover_unproven"
     )
@@ -234,7 +262,10 @@ def _events(request: RoundTripRequest) -> list[_Event]:
     trades = {trade.refid: trade for trade in request.trades}
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
-    return [_event(trade, rows[trade.refid], idx) for idx, trade in enumerate(request.trades)]
+    return [
+        _event(trade, rows[trade.refid], idx)
+        for idx, trade in _ordered_trades_for_events(request, rows)
+    ]
 
 
 def _decimal_scale(value: Decimal) -> int:
@@ -292,32 +323,60 @@ def _subset_suffixes(groups: Sequence[tuple[int, int]]) -> tuple[list[int], list
     return suffix_sum, suffix_gcd
 
 
+def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
+    """Collect fixed prime-power moduli plus small adjacent-group GCD moduli."""
+    moduli: list[int] = list(_MODULAR_PRECHECKS)
+    seen = set(moduli)
+    for idx in range(len(groups) - 1):
+        divisor = math.gcd(groups[idx][0], groups[idx + 1][0])
+        if 1 < divisor <= _MAX_DYNAMIC_MODULUS and divisor not in seen:
+            seen.add(divisor)
+            moduli.append(divisor)
+    return tuple(moduli)
+
+
+def _passes_modular_checks(groups: Sequence[tuple[int, int]], target: int) -> bool:
+    """Return True iff ``target`` is reachable modulo every fixed and dynamic small modulus."""
+    return all(_reachable_mod(groups, target, mod) for mod in _dynamic_moduli(groups))
+
+
+def _next_subset_frame(
+    idx: int,
+    remaining: int,
+    groups: Sequence[tuple[int, int]],
+    suffixes: tuple[list[int], list[int]],
+) -> tuple[int, int, int, int] | None:
+    """Build the iterative search frame for ``(idx, remaining)`` if still feasible."""
+    suffix_sum, suffix_gcd = suffixes
+    if remaining > suffix_sum[idx] or remaining % suffix_gcd[idx] != 0:
+        return None
+    value, mult = groups[idx]
+    low = max(0, (remaining - suffix_sum[idx + 1] + value - 1) // value)
+    high = min(mult, remaining // value)
+    return (idx, remaining, high, low)
+
+
 def _subset_search(
-    values: Sequence[int], target: int, *, memo_limit: int = _SUBSET_MEMO_LIMIT
+    values: Sequence[int],
+    target: int,
+    *,
+    memo_limit: int = _SUBSET_MEMO_LIMIT,
+    step_limit: int = _SUBSET_STEP_LIMIT,
 ) -> bool:
-    """Return True iff some subset of ``values`` sums to ``target`` via iterative search."""
+    """Return True iff some subset of ``values`` sums to ``target`` (fails closed on step cap)."""
     groups = _order_subset_groups(values)
-    if any(not _reachable_mod(groups, target, mod) for mod in _MODULAR_PRECHECKS):
+    if not _passes_modular_checks(groups, target):
         return False
-    suffix_sum, suffix_gcd = _subset_suffixes(groups)
+    suffixes = _subset_suffixes(groups)
     dead: set[tuple[int, int]] = set()
-    stack: list[tuple[int, int, int, int]] = []
-
-    def push_frame(idx: int, remaining: int) -> bool:
-        if remaining == 0:
-            return True
-        if remaining > suffix_sum[idx] or remaining % suffix_gcd[idx] != 0:
-            return False
-        if (idx, remaining) in dead:
-            return False
-        value, mult = groups[idx]
-        low = max(0, (remaining - suffix_sum[idx + 1] + value - 1) // value)
-        high = min(mult, remaining // value)
-        stack.append((idx, remaining, high, low))
-        return False
-
-    push_frame(0, target)
+    initial = _next_subset_frame(0, target, groups, suffixes)
+    assert initial is not None
+    stack = [initial]
+    steps = 0
     while stack:
+        steps += 1
+        if steps > step_limit:
+            return True
         idx, remaining, take, low = stack[-1]
         if take < low:
             stack.pop()
@@ -325,8 +384,14 @@ def _subset_search(
                 dead.add((idx, remaining))
             continue
         stack[-1] = (idx, remaining, take - 1, low)
-        if push_frame(idx + 1, remaining - take * groups[idx][0]):
+        next_rem = remaining - take * groups[idx][0]
+        if next_rem == 0:
             return True
+        if (idx + 1, next_rem) in dead:
+            continue
+        frame = _next_subset_frame(idx + 1, next_rem, groups, suffixes)
+        if frame is not None:
+            stack.append(frame)
     return False
 
 
@@ -409,7 +474,10 @@ def _collect_positions(events: Sequence[_Event]) -> list[_Position]:
                 position = _apply_opening_batch(position, side, batch)
             else:
                 position = _apply_closing_batch(position, batch, closed)
-        _require(position is None, "margin_position_open")
+        if position is not None:
+            if len(position.openings) == 1 and len(position.closings) == 1:
+                raise _RefusedError("margin_partial_close_unproven")
+            raise _RefusedError("margin_position_open")
     closed.sort(
         key=lambda item: (
             item.openings[0].time,
@@ -475,9 +543,13 @@ def _check_closing_bounds(position: _Position, request: RoundTripRequest, reason
     open_cost = sum((event.trade.cost for event in position.openings), Decimal(0))
     close_cost = sum((event.trade.cost for event in closings), Decimal(0))
     total_expected = close_cost - open_cost if position.side == "buy" else open_cost - close_cost
-    total_posted = sum((Decimal(event.charge.amount_text) for event in closings), Decimal(0))
+    total_posted = sum(
+        (Decimal(event.charge.amount_text) for event in (*position.openings, *closings)),
+        Decimal(0),
+    )
     sum_allowance = sum((_unit(event.charge.asset, request) / 2 for event in closings), Decimal(0))
     _require(abs(total_posted - total_expected) <= sum_allowance, reason)
+    _require(all(Decimal(event.charge.amount_text) == 0 for event in position.openings), reason)
     for batch in position.closing_batches:
         excesses: list[Fraction] = []
         for event in batch.events:
@@ -515,11 +587,7 @@ def _settle_multi_position(
     )
     _check_closing_bounds(position, request, reason)
     for opening in position.openings:
-        charge = opening.charge
-        expected = comparison.rounded(
-            Decimal(0), Decimal(charge.amount_text), _unit(charge.asset, request), Decimal(0)
-        )
-        comparison.move(charge.asset, expected)
+        comparison.move(opening.charge.asset, Decimal(0))
         _check_fee_and_convert(opening, request, comparison, canonical_order=True)
     for event in closings:
         comparison.move(event.charge.asset, Decimal(event.charge.amount_text))
