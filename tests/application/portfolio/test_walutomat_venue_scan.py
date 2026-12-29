@@ -23,6 +23,9 @@ from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestam
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
 from snapper.application.portfolio.walutomat_venue_scan import _step_balances_backwards
 from snapper.application.portfolio.walutomat_venue_scan import evaluate_walutomat_venue_scan
+from snapper.application.portfolio.walutomat_venue_scan import (
+    history_all_currencies_have_pre_since_edge,
+)
 from snapper.application.portfolio.walutomat_venue_scan import trim_history_to_pre_since_edge
 from snapper.application.portfolio.walutomat_venue_scan import verify_two_walutomat_venue_scans
 from snapper.data.repository_types import SpotNeverSubmittedCandidate
@@ -2251,6 +2254,20 @@ async def test_trim_history_preserves_pre_since_end_item_id_next_to_active_curre
     assert trim_history_to_pre_since_edge((), None, WALUTOMAT_SCAN_SINCE) == ((), frozenset())
 
 
+def test_pre_since_edge_requires_the_pinned_history_even_for_an_idle_wallet() -> None:
+    """An idle wallet needs a retained row below the start to prove its lower edge.
+
+    Given: A history page above the pinned tip and a separate wallet with only pre-window rows.
+    When: The scan checks whether each view has enough history to stop paging.
+    Then: The first view still needs its pinned history, and the idle wallet has a valid edge.
+    """
+    history = _clean_four_order_scan_input().history
+    assert history is not None
+    observed = history.unfiltered_rows
+    assert not history_all_currencies_have_pre_since_edge((), observed[:1], WALUTOMAT_SCAN_SINCE)
+    assert history_all_currencies_have_pre_since_edge(observed[-2:], (), WALUTOMAT_SCAN_SINCE)
+
+
 def test_in_window_market_fx_exchange_with_mismatched_transaction_ids_refuses() -> None:
     """In-window single-leg or mismatched-transaction-id MARKET_FX rows refuse; edge anchor passes.
 
@@ -2333,6 +2350,77 @@ def test_in_window_market_fx_exchange_with_mismatched_transaction_ids_refuses() 
     capped_report = evaluate_walutomat_venue_scan(capped_incomplete)
     assert "history_gap_or_incomplete" in capped_report.refusals
     assert "market_fx_transaction_inconsistent" not in capped_report.refusals
+
+
+def test_pre_since_fx_inside_the_same_currency_chain_is_not_a_boundary() -> None:
+    """Refuse a missing FX leg inside a complete currency chain despite its older timestamp.
+
+    Given: Two non-monotone pre-window EUR rows between the complete in-window fills.
+    When: Those rows balance but one is an exchange with no matching counter-leg.
+    Then: The complete read refuses the interior orphan, leaving the true FX edge rule intact.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    rows = base_input.history.unfiltered_rows
+    pre_since = WALUTOMAT_SCAN_SINCE - timedelta(minutes=10)
+    orphan = _fx_entry(465, pre_since, ("1.00", "120.00"), "ext-pre-since-inner", None)
+    payout = _with_item(
+        _fx_entry(464, pre_since, ("-1.00", "119.00"), None, None), operation_type="PAYOUT"
+    )
+    report = evaluate_walutomat_venue_scan(
+        replace(base_input, history=_window((*rows[:6], orphan, payout, *rows[6:])))
+    )
+
+    assert report.reads_complete
+    assert report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert report.refusals == ("market_fx_transaction_inconsistent",)
+
+
+def test_genesis_tolerates_an_fx_boundary_partner_trimmed_from_another_currency() -> None:
+    """Keep a legitimate FX seed balance when its counter-leg lies beyond a currency edge.
+
+    Given: A complete history from genesis where trimming drops an older EUR counter-leg
+        but retains the corresponding PLN boundary row.
+    When: The evaluator sees the trimmed rows and the exact record of EUR truncation.
+    Then: The retained PLN FX row and nonzero EUR seed at its truncated edge are accepted.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    assert base_input.venue_balances is not None
+    rows = base_input.history.unfiltered_rows
+    new_currency = _with_item(
+        _fx_entry(425, rows[-3].occurred_at, ("12.00", "12.00"), None, None),
+        operation_type="PAYIN",
+        currency="USD",
+    )
+    pln_edge = _pln_fx_leg(
+        420, rows[-2].occurred_at, ("215.00", "215.00"), ("tx-412", "ext-fx-seed", None)
+    )
+    eur_edge = replace(rows[-1], item=replace(rows[-1].item, operation_amount=Decimal("5.00")))
+    eur_counter_leg = _fx_entry(412, pln_edge.occurred_at, ("-5.00", "45.00"), "ext-fx-seed", None)
+    opening_eur = _with_item(
+        _fx_entry(400, eur_edge.occurred_at, ("50.00", "50.00"), None, None),
+        operation_type="PAYIN",
+    )
+    trimmed, truncated = trim_history_to_pre_since_edge(
+        (*rows[:-2], new_currency, pln_edge, eur_edge, eur_counter_leg, opening_eur),
+        500,
+        WALUTOMAT_SCAN_SINCE,
+    )
+    assert trimmed[-2:] == (pln_edge, eur_edge)
+    assert truncated == frozenset({"EUR"})
+    history = replace(_window(trimmed, reached_genesis=True), truncated_currencies=truncated)
+    report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            history=history,
+            venue_balances={**base_input.venue_balances, "USD": _bal("12.00")},
+        )
+    )
+
+    assert report.reads_complete
+    assert report.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert not report.refusals
 
 
 def test_tip_timestamp_missing_mismatched_or_rotated_refuses_and_changes_digest() -> None:

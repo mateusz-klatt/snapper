@@ -1235,6 +1235,33 @@ def _collect_unique_items_and_extra_tips(
     return tuple(unique_items), tuple(extra_tip_items)
 
 
+def _pre_since_fx_boundary_ids(
+    history: WalutomatHistoryWindowRead, since_utc: datetime
+) -> set[int]:
+    """Find retained currency edges whose counter-leg could have been omitted.
+
+    IDs descend even when timestamps do not. An older timestamp in the middle
+    of a currency's history does not place that row at the retained edge. At
+    genesis, only truncation of another currency can hide the counter-leg.
+
+    Args:
+        history: Retained descending account history and its truncation evidence.
+        since_utc: Inclusive lower bound of the scan.
+
+    Returns:
+        Pre-window edge item IDs whose counter-legs could lie outside retained rows.
+    """
+    oldest_by_currency = {row.item.currency: row.item.item_id for row in history.unfiltered_rows}
+    return {
+        row.item.item_id
+        for row in history.pre_since_rows(since_utc)
+        if row.item.item_id == oldest_by_currency[row.item.currency]
+        and (
+            not history.reached_genesis or bool(history.truncated_currencies - {row.item.currency})
+        )
+    }
+
+
 def _single_leg_allowed_item_ids(
     scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
@@ -1249,13 +1276,7 @@ def _single_leg_allowed_item_ids(
     tip_after = scan_input.tip_after
     if tip_after is None or tip_after.item_id > rows[0].item.item_id:
         allowed.add(rows[0].item.item_id)
-    if not history.reached_genesis or bool(history.truncated_currencies):
-        for entry in rows:
-            if (
-                entry.occurred_at.tzinfo is not None
-                and entry.occurred_at.astimezone(UTC) < since_utc
-            ):
-                allowed.add(entry.item.item_id)
+    allowed.update(_pre_since_fx_boundary_ids(history, since_utc))
     if not history.reached_before_since and not history.reached_genesis:
         allowed.add(rows[-1].item.item_id)
         if not history.date_from_complete and history.date_from_rows:

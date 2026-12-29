@@ -43,7 +43,7 @@ from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 
 _OPENING_SCAN_PASS_TIMEOUT_S: Final = 15.0
-"""Wall-clock time limit for a single read-only opening history scan pass."""
+"""Wall-clock limit for the anchor lookup or one read-only opening history scan pass."""
 
 _OPENING_SCAN_RETRY_COOLDOWN_S: Final = 600.0
 """Minimum monotonic pause (10 minutes) after any incomplete or refused scan attempt."""
@@ -242,7 +242,13 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
 
         Returns:
             Evaluated Walutomat opening scan report.
+
+        Raises:
+            ValueError: If the lower timestamp bound has no UTC offset.
+            RuntimeError: If the executor has no wallet or exchange client.
         """
+        if since.utcoffset() is None:
+            raise ValueError("Walutomat opening scan requires a timezone-aware since bound")
         wallet_before = self.wallet_public_id
         if not wallet_before:
             raise RuntimeError("WalutomatOrderExecutor opening scan requires wallet_public_id")
@@ -364,11 +370,12 @@ class WalutomatOrderExecutor(ExchangeExecutorService[WalutomatExchangeClient]):
         self._opening_scan_in_flight = True
         try:
             repository = self._require_sqlalchemy_repository()
-            existing = await repository.get_spot_reconciliation_anchor(
-                wallet_id,
-                work.identity[1],
-                work.identity[2],
-            )
+            async with asyncio.timeout(_OPENING_SCAN_PASS_TIMEOUT_S):
+                existing = await repository.get_spot_reconciliation_anchor(
+                    wallet_id,
+                    work.identity[1],
+                    work.identity[2],
+                )
             if existing is not None:
                 self._last_verified_scan_key = scan_key
                 self._next_opening_scan_retry_at = None

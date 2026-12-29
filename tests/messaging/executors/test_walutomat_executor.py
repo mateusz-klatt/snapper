@@ -449,6 +449,31 @@ async def test_run_verified_opening_history_scan_validates_preconditions_and_ide
     assert swapped.repeat_digest_matched is False
 
 
+async def test_opening_scan_refuses_naive_since_before_any_read(
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Reject a lower timestamp bound that has no known timezone.
+
+    Given: A configured executor and a since bound without a timezone,
+    When: A single or verified opening scan is requested,
+    Then: The scan raises ValueError without reading venue or repository evidence.
+    """
+    executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
+    client = MagicMock(spec=WalutomatExchangeClient)
+    repository = MagicMock(spec=SQLAlchemyRepository)
+    executor.exchange_client = client
+    executor.repository = repository
+    since = datetime(2026, 12, 29)
+
+    with pytest.raises(ValueError, match="requires a timezone-aware since bound"):
+        await executor.run_opening_history_scan(since=since)
+    with pytest.raises(ValueError, match="requires a timezone-aware since bound"):
+        await executor.run_verified_opening_history_scan(since=since)
+
+    client.read_account_history_tip.assert_not_awaited()
+    repository.get_spot_anchor_owned_order_population.assert_not_awaited()
+
+
 async def test_run_opening_history_scan_degrades_errors_without_leaking_exception_messages(
     mocked_settings: SimpleNamespace,
 ) -> None:
@@ -837,6 +862,73 @@ async def test_maybe_bootstrap_spot_anchor_caches_anchor_and_redacts_outer_error
     assert "reason=opening_scan_failed error_type=RuntimeError" in combined
     assert "reason=scan_timeout error_type=TimeoutError" in combined
     assert "LEAK_OUTER_4" not in combined
+
+
+async def test_anchor_lookup_timeout_releases_scan_slot_and_allows_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Limit the anchor lookup within the scanning single-flight guard.
+
+    Given: An anchor read that stalls and a later read that finds an anchor,
+    When: The lookup reaches its deadline and another attempt follows the cooldown,
+    Then: The first attempt clears the guard without reading venue history, and the next
+        attempt succeeds without leaving a stale cooldown.
+    """
+    monkeypatch.setattr(
+        "snapper.messaging.executors.base.ExchangeExecutorService._maybe_bootstrap_spot_anchor",
+        AsyncMock(),
+    )
+    monkeypatch.setattr("snapper.messaging.executors.walutomat._OPENING_SCAN_PASS_TIMEOUT_S", 0.0)
+    clock = 100.0
+    monkeypatch.setattr(
+        "snapper.messaging.executors.walutomat.time", SimpleNamespace(monotonic=lambda: clock)
+    )
+    tip, _ = _sample_history_window()
+    now = datetime(2026, 12, 29, 1, 0, tzinfo=UTC)
+    wallet = "019d5a8b3c7d4e5f"
+    work = _PortfolioReconciliationWork(
+        state_id=1,
+        identity=(wallet, "walutomat", "live", "sess-1", 1),
+        position_capability=CapabilityStatus.NOT_APPLICABLE,
+        boundary=None,
+        cursor_capture=_SpotAnchorCursorCapture(tip=tip, requested_at=now, observed_at=now),
+        history_capture=None,
+    )
+    executor = WalutomatOrderExecutor(wallet_public_id=wallet)
+    executor._credential_version = _sample_credential_version()
+    client = MagicMock(spec=WalutomatExchangeClient)
+    repository = MagicMock(spec=SQLAlchemyRepository)
+    executor.exchange_client = client
+    executor.repository = repository
+
+    async def stalled_lookup(wallet_public_id: str, exchange: str, mode: str) -> None:
+        """Wait indefinitely so only the lookup deadline can end this read."""
+        assert (wallet_public_id, exchange, mode) == (wallet, "walutomat", "live")
+        await asyncio.Event().wait()
+
+    anchor_lookup = AsyncMock(side_effect=stalled_lookup)
+    repository.get_spot_reconciliation_anchor = anchor_lookup
+
+    await asyncio.wait_for(executor._maybe_bootstrap_spot_anchor(work, now), timeout=1.0)
+    assert executor._opening_scan_in_flight is False
+    assert executor._last_verified_scan_key is None
+    assert executor._next_opening_scan_retry_at == 700.0
+    anchor_lookup.assert_awaited_once_with(wallet, "walutomat", "live")
+
+    clock = 699.0
+    await executor._maybe_bootstrap_spot_anchor(work, now)
+    anchor_lookup.assert_awaited_once()
+
+    clock = 700.0
+    anchor_lookup.side_effect = None
+    anchor_lookup.return_value = object()
+    await executor._maybe_bootstrap_spot_anchor(work, now)
+    assert anchor_lookup.await_count == 2
+    assert executor._opening_scan_in_flight is False
+    assert executor._last_verified_scan_key is not None
+    assert executor._next_opening_scan_retry_at is None
+    client.read_account_history_tip.assert_not_awaited()
 
 
 async def test_scan_waits_when_fewer_than_five_requests_are_free_leaving_room_for_orders(
