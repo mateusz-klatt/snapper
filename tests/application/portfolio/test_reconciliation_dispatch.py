@@ -310,12 +310,12 @@ async def test_identity_mismatched_config_fails_closed_as_unclassified() -> None
     bundle_read.assert_not_awaited()
 
 
-async def test_margin_ledger_dispatch_is_error_only_and_has_no_evidence() -> None:
-    """The unimplemented margin method emits only its prescribed error row.
+async def test_margin_dispatch_without_an_observer_capture_stays_incomplete() -> None:
+    """Keep a standalone snapshot separate from the live cash proof.
 
     Given: A live account configured for margin ledger replay.
-    When: The S4a dispatcher selects that unimplemented method.
-    Then: It returns error-only evidence with the prescribed bounded reason.
+    When: The generic dispatcher has no matching settled cash capture.
+    Then: It cannot manufacture evidence or substitute a different method.
     """
     repository, signal_read, bundle_read = _repository()
     result = await reconciliation_dispatch.dispatch_portfolio_reconciliation(
@@ -327,8 +327,8 @@ async def test_margin_ledger_dispatch_is_error_only_and_has_no_evidence() -> Non
     )
     assert result == _evaluation(
         "margin_ledger_replay",
-        "error",
-        "margin_ledger_replay_not_implemented",
+        "incomplete",
+        "capture_unavailable",
         exchange="kraken",
     )
     signal_read.assert_not_awaited()

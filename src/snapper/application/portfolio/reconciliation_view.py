@@ -13,6 +13,7 @@ from snapper.api.schemas.portfolio import PortfolioReconciliationDriftEpisode
 from snapper.api.schemas.portfolio import PortfolioReconciliationEffectiveStatus
 from snapper.api.schemas.portfolio import PortfolioReconciliationEvaluationStatus
 from snapper.api.schemas.portfolio import PortfolioReconciliationView
+from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
 from snapper.application.portfolio.reconciliation_invariants import (
     validate_portfolio_reconciliation_evaluation_config,
 )
@@ -59,6 +60,8 @@ def _empty_reconciliation_view(
     error: str | None,
     method: PortfolioReconciliationMethod | None = None,
     evaluation_status: PortfolioReconciliationEvaluationStatus | None = None,
+    *,
+    state: PortfolioReconciliationStateRow | None = None,
 ) -> PortfolioReconciliationView:
     """Return an evidence-free fail-closed reconciliation view."""
     return PortfolioReconciliationView(
@@ -66,8 +69,8 @@ def _empty_reconciliation_view(
         evaluation_status=evaluation_status,
         effective_status=effective_status,
         is_authoritative=False,
-        evaluated_at=None,
-        current_observation_id=None,
+        evaluated_at=state["timestamp"] if state is not None else None,
+        current_observation_id=state["current_observation_id"] if state is not None else None,
         last_full_observation_id=None,
         detail_source_observation_id=None,
         last_full_outcome=None,
@@ -115,6 +118,8 @@ def _evaluation_for_observation(
         "account_authoritative_until": observation["account_authoritative_until"],
         "source_watermark_kind": observation["source_watermark_kind"],
         "source_watermark": observation["source_watermark"],
+        "source_chain_tip": observation.get("source_chain_tip"),
+        "margin_certificate_public_id": observation.get("margin_certificate_public_id"),
         "anchor_public_id": observation["anchor_public_id"],
         "expected_json": observation["expected_json"],
         "actual_json": observation["actual_json"],
@@ -266,12 +271,12 @@ def _status_to_show(
 ) -> PortfolioReconciliationEvaluationStatus:
     """Tell a check that doesn't exist yet from a check that failed.
 
-    The database accepts only ``error`` for the margin method, so the missing check
-    is stored like a failure. Only its exact reason is shown as ``unsupported``. Any
-    other error of the method stays an error.
+    Older margin observations stored a missing check as an error. Show that
+    exact reason as ``unsupported`` and preserve other errors.
     """
     missing = (
         state["method"] == "margin_ledger_replay"
+        and status == "error"
         and state["error"] == MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED
     )
     return "unsupported" if missing else status
@@ -290,6 +295,67 @@ def _derive_effective_status(
     if now - evaluated_at > PORTFOLIO_RECONCILIATION_STALE_AFTER:
         return "stale"
     return status
+
+
+def _margin_view_without_current_authority(
+    context: PortfolioReconciliationReadContextRow,
+    state: PortfolioReconciliationStateRow,
+    evaluation: PortfolioReconciliationEvaluationRow,
+    effective_status: PortfolioReconciliationEffectiveStatus,
+    now: datetime,
+) -> PortfolioReconciliationView | None:
+    """Validate the current margin verdict or return an evidence-free projection."""
+    authority = context.get("margin_authority")
+    status = cast(PortfolioReconciliationEvaluationStatus, evaluation["evaluation_status"])
+    error = evaluation["error"]
+    if status in ("matched", "mismatched"):
+        config = context["config"]
+        if (
+            authority is None
+            or config is None
+            or authority.active_config_public_id != config["public_id"]
+        ):
+            raise RuntimeError("margin cash verdict has no current configuration authority")
+        validate_margin_cash_lineage(
+            evaluation,
+            authority.lineage,
+            active_config_public_id=authority.active_config_public_id,
+            active_config_revision_id=authority.active_config_revision_id,
+        )
+        deadline = cast(datetime, evaluation["account_authoritative_until"])
+        if effective_status == "clock_error" or evaluation["bus_time"] > (
+            now + PORTFOLIO_RECONCILIATION_FUTURE_TOLERANCE
+        ):
+            effective_status = "clock_error"
+        elif now > deadline or effective_status == "stale":
+            effective_status = "stale"
+        elif not all(
+            active is True
+            for active in (
+                authority.opening_is_current,
+                authority.credential_is_current,
+                authority.source_is_current,
+            )
+        ):
+            effective_status = "incomplete"
+            error = "margin_cash_authority_unavailable"
+        else:
+            return None
+        status = "incomplete"
+    else:
+        validate_margin_cash_lineage(
+            evaluation,
+            None if authority is None else authority.lineage,
+            active_config_public_id=None,
+            active_config_revision_id=None,
+        )
+    return _empty_reconciliation_view(
+        effective_status,
+        error,
+        method="margin_ledger_replay",
+        evaluation_status=status,
+        state=state,
+    )
 
 
 def build_portfolio_reconciliation_view(
@@ -391,10 +457,6 @@ def build_portfolio_reconciliation_view(
             context["spot_anchor"],
         )
         _validate_state_authority_shape(state)
-        expected = _parse_evidence(state["expected_json"])
-        actual = _parse_evidence(state["actual_json"])
-        difference = _parse_evidence(state["difference_json"])
-        tolerance = _parse_evidence(state["tolerance_json"])
         open_episode = _build_open_episode(state, context["open_drift_episode"])
         method = cast(PortfolioReconciliationMethod, state["method"])
         status = cast(
@@ -404,6 +466,16 @@ def build_portfolio_reconciliation_view(
         effective_status = _derive_effective_status(
             _status_to_show(state, status), state["timestamp"], now
         )
+        if method == "margin_ledger_replay":
+            suppressed = _margin_view_without_current_authority(
+                context, state, evaluation, effective_status, now
+            )
+            if suppressed is not None:
+                return suppressed
+        expected = _parse_evidence(state["expected_json"])
+        actual = _parse_evidence(state["actual_json"])
+        difference = _parse_evidence(state["difference_json"])
+        tolerance = _parse_evidence(state["tolerance_json"])
         is_current_full = (
             status in ("matched", "mismatched")
             and state["current_observation_id"] == state["last_full_observation_id"]
