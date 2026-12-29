@@ -237,10 +237,48 @@ _ACCOUNT_READING: Final[ContextVar[bool]] = ContextVar(
 """Mark the reads that an order waits for at the wallet fence. They follow without a pause."""
 _CCXT_READ_COST: Final[int] = 3
 _CCXT_LEDGERS_COST: Final[int] = 6
+_OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
+    "kraken_observer_order_guard", default=None
+)
+
+
+@contextlib.contextmanager
+def background_ledger_reads(order_changed: Callable[[], bool]) -> Iterator[None]:
+    """Keep the observer's private calls interruptible and below trading priority.
+
+    Only the account observer opts in. The order and loss sampler tasks retain
+    their own read policies. The caller must bound the entire pass, including
+    waits for an idle key, separately from the transport deadline.
+
+    Args:
+        order_changed: Sticky guard for any order started during this cycle.
+
+    Yields:
+        Nothing.
+    """
+    token = _OBSERVER_GUARD.set(order_changed)
+    try:
+        yield
+    finally:
+        _OBSERVER_GUARD.reset(token)
 
 
 class PrivateRestBusyError(RuntimeError):
     """A budgeted private read skipped rather than queue for the nonce lock."""
+
+
+def _check_observer_order() -> None:
+    """Notice even an order that finished while the observer waited for its turn."""
+    guard = _OBSERVER_GUARD.get()
+    if guard is not None and guard():
+        raise PrivateRestBusyError("Order interrupted Kraken ledger observation")
+
+
+def _equity_balance(payload: object) -> KrakenTradeBalance:
+    """Keep unrelated optional liability evidence out of the EUR loss sampler."""
+    result = parse_kraken_private_result(payload).copy()
+    result.pop("cl", None)
+    return parse_trade_balance_payload({"error": [], "result": result})
 
 
 @dataclass(frozen=True, slots=True)
@@ -3110,6 +3148,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         token = parse_ledger_cursor_token(cursor)
         if token is not None:
             params["cursor"] = token
+        if _OBSERVER_GUARD.get() is not None:
+            return await self._read_cut("Ledgers", parse_ledgers_cursor_payload, params)
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostLedgers,
             params,
@@ -3131,6 +3171,8 @@ class KrakenExchangeClient(ExchangeClientBase):
         Returns:
             The internal account identifier.
         """
+        if not queue and _OBSERVER_GUARD.get() is not None:
+            return await self.read_cut_account_id()
         if self._wallet_account_id is None:
             result = await self._read_oneshot_private_result("GetApiKeyInfo", {}, queue=queue)
             self._wallet_account_id = self._validated_account_id(result)
@@ -3367,7 +3409,10 @@ class KrakenExchangeClient(ExchangeClientBase):
         return balances
 
     async def _read_cut[ResultT](
-        self, endpoint: CutEndpoint, parse: Callable[[object], ResultT]
+        self,
+        endpoint: CutEndpoint,
+        parse: Callable[[object], ResultT],
+        query: dict[str, object] | None = None,
     ) -> ResultT:
         """Keep the deadline inside the private invocation, even after caller cancellation.
 
@@ -3377,6 +3422,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         async def send(params: dict[str, object]) -> object:
             """Start the deadline at lock acquisition, including the first scheduling delay."""
+            _check_observer_order()
             return await read_cut_payload(
                 self._get_ledger_ccxt_client(),
                 endpoint,
@@ -3386,8 +3432,8 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         return await self._read_private_ledger_payload(
             send,
-            {},
-            f"cut:{endpoint}",
+            query or {},
+            "privatePostLedgers" if endpoint == "Ledgers" else f"cut:{endpoint}",
             parse,
             egress_kind="private_direct_read",
         )
@@ -3611,6 +3657,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
             ValueError: When the envelope is malformed.
         """
+        if _OBSERVER_GUARD.get() is not None:
+            return await self.read_cut_trade_balance()
         return await self._read_private_ledger_payload(
             self._get_ledger_ccxt_client().privatePostTradeBalance,
             {},
@@ -3633,7 +3681,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._get_ledger_ccxt_client().privatePostTradeBalance,
             {"asset": "ZEUR"},
             "privatePostTradeBalance",
-            parse_trade_balance_payload,
+            _equity_balance,
         )
 
     async def _read_private_ledger_payload[PayloadT](
@@ -5650,8 +5698,12 @@ class KrakenExchangeClient(ExchangeClientBase):
         skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
         queued_seconds = 0.0
         while True:
+            _check_observer_order()
             if skips and self._private_rest_contended():
-                raise PrivateRestBusyError("Kraken private REST lock is busy")
+                if _OBSERVER_GUARD.get() is None:
+                    raise PrivateRestBusyError("Kraken private REST lock is busy")
+                await asyncio.sleep(0.25)
+                continue
             if delay := self._seconds_until_turn(turn):
                 await self._queue_as_private_caller(_turn_sleep(delay))
                 continue

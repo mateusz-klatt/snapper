@@ -57,6 +57,8 @@ from snapper.application.portfolio.fill_booking import recorded_fee_entries
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
+from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
+from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.reconciliation_dispatch import dispatch_portfolio_reconciliation
 from snapper.application.portfolio.spot_anchor_assembly import build_owned_witnesses_from_reads
@@ -229,6 +231,7 @@ from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedEr
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -871,6 +874,8 @@ _ACCOUNT_OBSERVE_INTERVAL_S = 240.0
 Account state changes slowly; ~4 min keeps every state comfortably inside its
 ``_ACCOUNT_FRESHNESS_CEILING_S`` window while staying well under Kraken's REST
 pressure. Independent of the 60s order-reconciliation cycle."""
+_MARGIN_CASH_INTERVAL_S = 200.0
+"""Start-to-start Kraken cash cadence including the mandatory settlement wait."""
 _ACCOUNT_FRESHNESS_CEILING_S = ACCOUNT_FRESHNESS_CEILING_S
 """Authority window stamped on a freshly observed account balance. Past this
 the read layer demotes an ``observed`` row to ``stale`` rather than serving it
@@ -1754,6 +1759,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     def _initialize_account_reconciliation_state(self) -> None:
         """Initialize owned account observation, precision and reconciliation task state."""
+        self._order_generation = 0
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
         ] = {}
@@ -3834,6 +3840,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
             self._order_inflight_started = time.monotonic()
             try:
+                if topic_str.startswith(commands_prefix):
+                    self._order_generation += 1
                 try:
                     parsed_msg = parse_message(payload_str)
                     parsed_wallet = getattr(parsed_msg, "wallet_public_id", "") or ""
@@ -8729,6 +8737,72 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             f"{boundary.source_watermark}"
         )
 
+    def _margin_cash_watch(self, client: ExchangeClientBase, mode: str) -> MarginCashWatch | None:
+        """Watch for any order or client replacement before the first account read."""
+        if (
+            mode != "live"
+            or not self._portfolio_reconciliation_dispatch_open
+            or not isinstance(client, KrakenExchangeClient)
+            or self._get_exchange_name() != ExchangeEnum.KRAKEN
+        ):
+            return None
+        credential = self.loaded_credential_revision()
+        wallet = self.wallet_public_id
+
+        def watch() -> Callable[[], bool]:
+            """Start an independent order watch without accepting a different key."""
+            interrupted = self._margin_order_guard()
+
+            def changed() -> bool:
+                """Veto an interrupted generation or a different executor scope."""
+                return (
+                    interrupted()
+                    or not self._portfolio_reconciliation_dispatch_open
+                    or self.exchange_client is not client
+                    or self.wallet_public_id != wallet
+                    or self.loaded_credential_revision() != credential
+                )
+
+            return changed
+
+        def next_evaluation() -> tuple[str, int]:
+            """Allocate the actual settlement event separately from the account attempt."""
+            return self._tracker.session_id, self._tracker.next_sequence(f"account.kraken.{wallet}")
+
+        return MarginCashWatch(client, credential, watch(), watch, next_evaluation)
+
+    async def _reconcile_margin_cash(
+        self,
+        repository: SQLAlchemyRepository,
+        watch: MarginCashWatch | None,
+        attempt: VenueAccountAttemptRow,
+        state_id: int,
+        boundary: SpotReplayBoundaryCapture | None,
+    ) -> bool:
+        """Avoid competing for the same evaluation identity after a cash decision."""
+        if watch is None:
+            return False
+        try:
+            async with asyncio.timeout(180):
+                publication = await run_margin_cash_poll(
+                    repository, watch, attempt, state_id, boundary
+                )
+            if publication is None:
+                return False
+            if publication.evaluation is not None:
+                self._schedule_portfolio_drift_notification(publication.evaluation)
+            if publication.changed:
+                self._schedule_account_state_changed(
+                    wallet_public_id=attempt["wallet_public_id"],
+                    exchange=ExchangeEnum.KRAKEN,
+                    mode=ExecutionModeEnum.LIVE,
+                    kind="reconciliation",
+                )
+        except Exception as exc:
+            self._record_portfolio_reconciliation_failure(RuntimeError(type(exc).__name__))
+            logger.warning("Kraken cash reconciliation failed ({})", type(exc).__name__)
+        return True
+
     async def _account_observer_handler(self) -> None:
         """Supervised loop that observes and persists venue account truth (Phase 3).
 
@@ -8736,22 +8810,28 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         its per-call fetches are separately bounded, and its failures increment
         only ``_account_observer_failure_count`` — never the order-recon
         counter and never the order-healing path. Observes once immediately on
-        start, then every ``_ACCOUNT_OBSERVE_INTERVAL_S``. Each cycle records a
+        start. A Kraken cash poll includes its settlement delay in the interval.
+        Other methods sleep ``_ACCOUNT_OBSERVE_INTERVAL_S`` after polling. Each cycle records a
         snapshot regardless of outcome (a failed read is persisted as an
         ``error`` observation so the last-good state stays visibly stale rather
         than vanishing).
         """
         exchange_name = self._get_exchange_name()
         while self.running:
+            started = time.monotonic()
+            delay = _ACCOUNT_OBSERVE_INTERVAL_S
             try:
-                await self._observe_account_once()
+                cash = await self._observe_account_once()
                 self._task_last_pass["account_observer"] = time.monotonic()
+                if cash:
+                    elapsed = self._task_last_pass["account_observer"] - started
+                    delay = max(5.0, _MARGIN_CASH_INTERVAL_S - elapsed)
             except Exception as exc:
                 self._account_observer_failure_count += 1
                 logger.exception(f"[{exchange_name}] account observation cycle failed: {exc}")
-            await asyncio.sleep(_ACCOUNT_OBSERVE_INTERVAL_S)
+            await asyncio.sleep(delay)
 
-    async def _observe_account_once(self) -> None:
+    async def _observe_account_once(self) -> bool:
         """Observe balances + positions once and persist the account snapshot.
 
         Balance and positions are SEPARATE venue reads with independent
@@ -8779,14 +8859,18 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         range pages. All evidence is complete BEFORE the reconciliation work
         is scheduled so dispatch stays pure and DB-only; every capture
         failure degrades to absent evidence, never a failed observation.
+
+        Returns:
+            Whether the Kraken cash settlement interval applies to this poll.
         """
         client = self.exchange_client
         repository = self.repository
         if client is None or not isinstance(repository, SQLAlchemyRepository):
-            return
+            return False
         now = datetime.now(UTC)
         exchange_name = self._get_exchange_name()
         mode = self._account_mode()
+        watch = self._margin_cash_watch(client, mode)
         capture_before: tuple[int, datetime, datetime] | None = None
         cursor_capture: _SpotAnchorCursorCapture | None = None
         history_tip: _SpotHistoryTipCapture | None = None
@@ -8861,6 +8945,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         state_id = await repository.record_venue_account_snapshot(attempt)
         await self._capture_actual_balance_route(repository, state_id, balance_route)
         self._schedule_walutomat_balance_precision(repository, attempt)
+        self._schedule_account_state_changed(
+            wallet_public_id=attempt["wallet_public_id"],
+            exchange=cast(OrderExchange, attempt["exchange"]),
+            mode=cast(ExecutionMode, attempt["mode"]),
+            kind="snapshot",
+        )
+        if await self._reconcile_margin_cash(repository, watch, attempt, state_id, boundary):
+            return True
         history_capture: SpotHistoryRangeCapture | None = None
         if history_tip is not None and boundary is not None:
             history_capture = await self._capture_spot_history_range(
@@ -8880,13 +8972,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             cursor_capture=cursor_capture,
             history_capture=history_capture,
         )
-        self._schedule_account_state_changed(
-            wallet_public_id=attempt["wallet_public_id"],
-            exchange=cast(OrderExchange, attempt["exchange"]),
-            mode=cast(ExecutionMode, attempt["mode"]),
-            kind="snapshot",
-        )
         await self._observe_kraken_margin_ledger(repository, client, boundary, now)
+        return False
 
     async def _observe_kraken_margin_ledger(
         self,
@@ -8907,35 +8994,56 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if mode != "live" or not isinstance(client, KrakenExchangeClient):
             return
         exchange = self._get_exchange_name()
+        order_changed = self._margin_order_guard()
         try:
+            request = MarginLedgerObservationRequest(
+                repository=repository,
+                client=client,
+                wallet_public_id=self.wallet_public_id,
+                exchange=exchange,
+                mode=mode,
+                boundary=_ledger_boundary_mark(boundary),
+                pass_started_at=pass_started_at,
+                paused=order_changed(),
+                pause_check=order_changed,
+                credential_revision=self.loaded_credential_revision(),
+            )
             async with asyncio.timeout(_MARGIN_LEDGER_OBSERVE_TIMEOUT_S):
-                await run_kraken_margin_ledger_observation(
-                    MarginLedgerObservationRequest(
-                        repository=repository,
-                        client=client,
-                        wallet_public_id=self.wallet_public_id,
-                        exchange=exchange,
-                        mode=mode,
-                        boundary=_ledger_boundary_mark(boundary),
-                        pass_started_at=pass_started_at,
-                        paused=self._margin_ledger_reads_paused(client),
-                        pause_check=lambda: self._margin_ledger_reads_paused(client),
-                        credential_revision=self.loaded_credential_revision(),
-                    )
+                with background_ledger_reads(order_changed):
+                    receipt = await run_kraken_margin_ledger_observation(request)
+            if order_changed():
+                logger.info("[{}] kraken margin ledger interrupted by order or shutdown", exchange)
+            elif receipt is None:
+                logger.info(
+                    "[{}] kraken margin ledger skipped: no eligible window or data", exchange
                 )
+        except TimeoutError:
+            logger.warning("[{}] kraken margin ledger observation timed out", exchange)
         except Exception as exc:
-            logger.warning("[{}] kraken margin ledger observation failed: {}", exchange, exc)
+            logger.warning(
+                "[{}] kraken margin ledger observation failed: {}", exchange, type(exc).__name__
+            )
 
-    def _margin_ledger_reads_paused(self, client: KrakenExchangeClient) -> bool:
-        """Return whether an order submit or private REST call needs the shared key.
-
-        Args:
-            client: The executor's Kraken client and private REST lock owner.
+    def _margin_order_guard(self) -> Callable[[], bool]:
+        """Remember any order overlapping this pass, even between private reads.
 
         Returns:
-            True only for an order submit or a private REST call in flight now.
+            A stop signal for shutdown, an in-flight command or a later command.
+            Transient private REST contention is handled by the shared client.
         """
-        return self._order_inflight_started is not None or client.private_rest_busy()
+        generation = self._order_generation
+        already_busy = self._order_inflight_started is not None
+
+        def order_changed() -> bool:
+            """Keep the original pass interrupted after an order finishes."""
+            return (
+                not self.running
+                or already_busy
+                or self._order_inflight_started is not None
+                or generation != self._order_generation
+            )
+
+        return order_changed
 
     async def _capture_actual_balance_route(
         self,

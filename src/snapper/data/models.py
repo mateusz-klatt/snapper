@@ -96,6 +96,11 @@ from snapper.data.ledger_triggers import install_execution_immutability_triggers
 from snapper.data.margin_cash_evidence_schema import margin_cash_certificate_constraints
 from snapper.data.margin_cash_evidence_schema import margin_cash_cut_constraints
 from snapper.data.margin_cash_evidence_triggers import install_margin_cash_evidence_triggers
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_CERTIFICATE_COLUMN
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_CERTIFICATE_TABLE
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CERTIFICATE_FK
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CHECKS
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_STATE_CHECKS
 from snapper.data.native_account_authority_schema import native_account_authority_constraints
 from snapper.data.native_account_authority_triggers import install_native_account_authority_triggers
 from snapper.data.native_account_identity_schema import native_account_identity_constraints
@@ -540,21 +545,6 @@ _CK_RECONCILIATION_EVALUATION_STATUS = (
 _CK_RECONCILIATION_CURRENT_STATUS = (
     "current_evaluation_status IN ('matched', 'mismatched', 'incomplete', 'unsupported', 'error')"
 )
-_CK_RECONCILIATION_OBSERVATION_METHOD_STATUS = (
-    "method IS NOT NULL AND evaluation_status IS NOT NULL AND ("
-    "(method IN ('futures_position', 'spot_execution_replay') AND "
-    "evaluation_status IN ('matched', 'mismatched', 'incomplete', 'unsupported', 'error')) OR "
-    "(method = 'margin_ledger_replay' AND evaluation_status = 'error') OR "
-    "(method = 'unclassified' AND evaluation_status IN ('incomplete', 'error')))"
-)
-_CK_RECONCILIATION_STATE_METHOD_STATUS = (
-    "method IS NOT NULL AND current_evaluation_status IS NOT NULL AND ("
-    "(method IN ('futures_position', 'spot_execution_replay') AND "
-    "current_evaluation_status IN "
-    "('matched', 'mismatched', 'incomplete', 'unsupported', 'error')) OR "
-    "(method = 'margin_ledger_replay' AND current_evaluation_status = 'error') OR "
-    "(method = 'unclassified' AND current_evaluation_status IN ('incomplete', 'error')))"
-)
 _CK_RECONCILIATION_LAST_OUTCOME = (
     "last_full_outcome IS NULL OR last_full_outcome IN ('matched', 'mismatched')"
 )
@@ -593,15 +583,6 @@ _CK_RECONCILIATION_CHAIN_TIP = (
     "LENGTH(source_chain_tip) = 64 AND "
     "source_chain_tip = LOWER(source_chain_tip) AND "
     "source_chain_tip = TRIM(source_chain_tip))"
-)
-_CK_RECONCILIATION_OBSERVATION_NONFULL_METHOD_EVIDENCE = (
-    "method IS NOT NULL AND (method IN ('futures_position', 'spot_execution_replay') OR ("
-    "method IN ('margin_ledger_replay', 'unclassified') AND "
-    "venue_account_state_public_id IS NULL AND venue_account_observation_id IS NULL AND "
-    "account_authoritative_until IS NULL AND source_watermark_kind IS NULL AND "
-    "source_watermark IS NULL AND anchor_public_id IS NULL AND expected_json IS NULL AND "
-    "actual_json IS NULL AND difference_json IS NULL AND tolerance_json IS NULL AND "
-    "resulting_full_mismatch_count = 0 AND drift_episode_public_id IS NULL))"
 )
 _CK_RECONCILIATION_ERROR_TEXT = (
     "evaluation_status != 'error' OR (error IS NOT NULL AND LENGTH(TRIM(error)) > 0)"
@@ -668,17 +649,6 @@ _CK_RECONCILIATION_STATE_SPOT_ANCHOR = (
     "current_evaluation_status IN ('incomplete', 'unsupported', 'error') OR "
     "(current_evaluation_status IN ('matched', 'mismatched') AND "
     "anchor_public_id IS NOT NULL))))"
-)
-_CK_RECONCILIATION_STATE_NONFULL_METHOD_EVIDENCE = (
-    "method IS NOT NULL AND (method IN ('futures_position', 'spot_execution_replay') OR ("
-    "method IN ('margin_ledger_replay', 'unclassified') AND "
-    "last_full_observation_id IS NULL AND last_full_outcome IS NULL AND "
-    "detail_source_observation_id IS NULL AND consecutive_full_mismatches = 0 AND "
-    "open_drift_episode_public_id IS NULL AND anchor_public_id IS NULL AND "
-    "venue_account_state_public_id IS NULL AND venue_account_observation_id IS NULL AND "
-    "source_watermark_kind IS NULL AND source_watermark IS NULL AND expected_json IS NULL AND "
-    "actual_json IS NULL AND difference_json IS NULL AND tolerance_json IS NULL AND "
-    "reconciled_at IS NULL AND authoritative_until IS NULL))"
 )
 _CK_DRIFT_EPISODE_STATUS = "status IN ('open', 'resolved', 'rebased')"
 _CK_DRIFT_EPISODE_OBSERVATION_ORDER = "last_observation_id >= trigger_observation_id"
@@ -2638,9 +2608,14 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
             _CK_RECONCILIATION_EVALUATION_STATUS,
             name="ck_portfolio_recon_obs_evaluation_status",
         ),
-        CheckConstraint(
-            _CK_RECONCILIATION_OBSERVATION_METHOD_STATUS,
-            name="ck_portfolio_recon_obs_method_status",
+        ForeignKeyConstraint(
+            [MARGIN_CASH_CERTIFICATE_COLUMN],
+            [f"{MARGIN_CASH_CERTIFICATE_TABLE}.public_id"],
+            name=MARGIN_CASH_OBSERVATION_CERTIFICATE_FK,
+        ),
+        *(
+            CheckConstraint(condition, name=name)
+            for name, condition in MARGIN_CASH_OBSERVATION_CHECKS
         ),
         CheckConstraint(
             "resulting_full_mismatch_count >= 0",
@@ -2671,10 +2646,6 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
             name="ck_portfolio_recon_obs_chain_tip",
         ),
         CheckConstraint(
-            _CK_RECONCILIATION_OBSERVATION_NONFULL_METHOD_EVIDENCE,
-            name="ck_portfolio_recon_obs_nonfull_method_evidence",
-        ),
-        CheckConstraint(
             _CK_RECONCILIATION_WATERMARK_PAIR,
             name="ck_portfolio_recon_obs_watermark_pair",
         ),
@@ -2702,6 +2673,7 @@ class PortfolioReconciliationObservation(TemporalMixin, Base):
         BigInteger().with_variant(Integer, "sqlite"), nullable=True
     )
     source_chain_tip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    margin_certificate_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     anchor_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
     expected_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     actual_json: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2741,10 +2713,7 @@ class PortfolioReconciliationState(TemporalMixin, Base):
             _CK_RECONCILIATION_CURRENT_STATUS,
             name="ck_portfolio_recon_states_current_status",
         ),
-        CheckConstraint(
-            _CK_RECONCILIATION_STATE_METHOD_STATUS,
-            name="ck_portfolio_recon_states_method_status",
-        ),
+        *(CheckConstraint(condition, name=name) for name, condition in MARGIN_CASH_STATE_CHECKS),
         CheckConstraint(
             _CK_RECONCILIATION_LAST_OUTCOME,
             name="ck_portfolio_recon_states_last_outcome",
@@ -2780,10 +2749,6 @@ class PortfolioReconciliationState(TemporalMixin, Base):
         CheckConstraint(
             _CK_RECONCILIATION_STATE_SPOT_ANCHOR,
             name="ck_portfolio_recon_states_spot_anchor",
-        ),
-        CheckConstraint(
-            _CK_RECONCILIATION_STATE_NONFULL_METHOD_EVIDENCE,
-            name="ck_portfolio_recon_states_nonfull_method_evidence",
         ),
         CheckConstraint(
             _CK_RECONCILIATION_STATE_ERROR_TEXT,

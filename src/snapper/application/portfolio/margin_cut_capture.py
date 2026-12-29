@@ -209,15 +209,16 @@ class MarginCutCapture:
 
     @property
     def credit_absent(self) -> bool:
-        """Tell whether the balances show neither a debt nor a line of credit.
+        """Check the balances and any credit liability reported by TradeBalance.
 
-        This is not yet the proof that the account owes nothing. The money of a
-        Flexline loan can lie in the ordinary balance, and this reply doesn't say so.
-        Only the account's ledger can rule such a loan out.
+        Flexline proceeds can appear in the ordinary balance. A missing or
+        zero liability alone cannot establish a loan-free opening.
 
         Returns:
-            True if no balance was negative and no credit was granted or used.
+            True if the available fields show no negative balance or credit.
         """
+        if self.trade_balance.cl is not None and not _zero(self.trade_balance.cl):
+            return False
         rows = self.balances()
         return bool(rows) and all(
             isinstance(row, dict)

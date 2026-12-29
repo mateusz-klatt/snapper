@@ -73,6 +73,7 @@ class NativeWindowReceipt:
     started_at: datetime
     completed_at: datetime
     pages_json: str
+    received_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +91,9 @@ class NativeWindowProof:
     ``postings`` covers ``[logical_start_second, wire_end_second]`` while
     ``overfetch_postings`` retains legal lower-overfetch rows in
     ``(window_start, logical_start_second)`` for quiet-band checks.
+    When ``witness_since`` is set, type classification covers only the dated
+    loan observation interval. All receipts, postings and overlaps still
+    undergo integrity checks. Such a proof cannot certify a cash replay.
     """
 
     certified: bool
@@ -113,6 +117,7 @@ class NativeWindowProof:
     missing_stored_ids: tuple[str, ...] = ()
     flexline_ids: tuple[str, ...] = ()
     unsupported_ids: tuple[str, ...] = ()
+    witness_since: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +149,7 @@ class _NativeWindowOptions(TypedDict, total=False):
     mode: str
     expected_scope: NativeLedgerScope | None
     stored_entries: Sequence[VenueLedgerEntryRecord]
+    witness_since: datetime | None
 
 
 class _PostingFields(TypedDict):
@@ -170,6 +176,7 @@ class _NativePayload:
     resume_token: str | None
     next_token: str | None
     pages: JsonArray
+    has_seen_tokens: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,6 +294,49 @@ def _read_payload(pages_json: str) -> _NativePayload:
         resume_token=_read_cursor(value["resume_token"]),
         next_token=_read_cursor(value["next_token"]),
         pages=pages,
+        has_seen_tokens=bool(value.get("seen_tokens")),
+    )
+
+
+def superseded_empty_ledger_attempt(
+    attempt: NativeWindowReceipt, restart: NativeWindowReceipt
+) -> bool:
+    """Recognize a pass with no usable response before a restart of the same window.
+
+    A pause before dispatch and a read timeout can leave identical receipts.
+    Neither proves anything about the account. Only a later independent root
+    for the same scope and interval can replace the empty attempt. The caller
+    must still verify that entire chain.
+
+    Args:
+        attempt: Earlier stored pass, with its actual received count.
+        restart: Immediately following pass in the same wallet and venue.
+
+    Returns:
+        True only if the earlier pass contributes no page or progress.
+    """
+    if (
+        attempt.evidence_status != "ledger_backlog"
+        or attempt.received_count != 0
+        or attempt.previous_observation_id is not None
+        or restart.previous_observation_id is not None
+        or not attempt.started_at <= attempt.completed_at <= restart.started_at
+        or (attempt.window_start, attempt.window_end) != (restart.window_start, restart.window_end)
+    ):
+        return False
+    try:
+        first = _read_payload(attempt.pages_json)
+        following = _read_payload(restart.pages_json)
+    except _InvalidEvidenceError:
+        return False
+    return (
+        not first.pages
+        and not first.has_seen_tokens
+        and first.resume_token is None
+        and first.next_token is None
+        and following.resume_token is None
+        and first.scope == following.scope
+        and first.logical_start_second == following.logical_start_second
     )
 
 
@@ -619,6 +669,19 @@ def _collect_stored(
     return stored, tuple(dict.fromkeys(required))
 
 
+def _classification_start(proof: NativeWindowProof) -> Decimal:
+    """Keep opening history classification separate from full cash replay."""
+    assert proof.logical_start_second is not None and proof.wire_end_second is not None
+    if proof.witness_since is None:
+        return Decimal(proof.logical_start_second)
+    if not _aware(proof.witness_since):
+        raise _InvalidEvidenceError("invalid_witness_clock")
+    start = _decimal_seconds(proof.witness_since - _UNIX_EPOCH)
+    if not proof.logical_start_second <= start <= proof.wire_end_second:
+        raise _InvalidEvidenceError("witness_history_gap")
+    return start
+
+
 def _diagnose_postings(
     proof: NativeWindowProof,
     rows: list[VenueLedgerEntryRecord],
@@ -628,6 +691,7 @@ def _diagnose_postings(
     """Deduplicate by ledger ID, cross-check stored rows, and split overfetch."""
     assert proof.logical_start_second is not None and proof.wire_end_second is not None
     logical_start = Decimal(proof.logical_start_second)
+    classify_from = _classification_start(proof)
     wire_end = Decimal(proof.wire_end_second)
     stored, required_ids = _collect_stored(stored_entries, proof, logical_start, wire_end)
     first: dict[str, VenueLedgerEntryRecord] = {}
@@ -651,14 +715,15 @@ def _diagnose_postings(
             conflicts.add(ledger_id)
         stamp = _posting_time(row.ledger_time_text)
         assert stamp is not None
-        if stamp >= logical_start:
-            covered_ids.add(ledger_id)
+        if stamp < logical_start:
+            overfetch_ids.add(ledger_id)
+            continue
+        covered_ids.add(ledger_id)
+        if stamp >= classify_from:
             if row.ledger_type in _FLEXLINE_TYPES:
                 flexline.add(ledger_id)
             if (row.ledger_type, row.subtype) not in _SUPPORTED_POSTINGS:
                 unsupported.add(ledger_id)
-        else:
-            overfetch_ids.add(ledger_id)
     missing_stored = tuple(ledger_id for ledger_id in required_ids if ledger_id not in first)
     reason = _posting_reason(conflicts, overlap_mismatches, missing_stored, flexline, unsupported)
     return replace(
@@ -746,7 +811,8 @@ def certify_native_window(
         settle_margin_seconds: Finite, nonnegative settle margin checked
             against every stitched chain's initial page request clock.
         **options: Optional ``exchange``, ``mode``, ``expected_scope``, and
-            ``stored_entries`` cross-check inputs.
+            ``stored_entries`` cross-check inputs. Use ``witness_since`` only
+            for the separately verified, dated loan observation history.
 
     Returns:
         NativeWindowProof with certification status, refusal reason when
@@ -759,6 +825,7 @@ def certify_native_window(
         wallet_public_id,
         options.get("exchange", "kraken"),
         options.get("mode", "live"),
+        witness_since=options.get("witness_since"),
     )
     if not _valid_settle_margin(settle_margin_seconds):
         return replace(proof, reason="invalid_cut_timing")

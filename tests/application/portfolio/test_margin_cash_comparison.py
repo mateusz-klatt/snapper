@@ -1,0 +1,358 @@
+"""Verify the composition of exact live Spot cash cuts and proven native history."""
+
+import json
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from uuid import uuid7
+
+import pytest
+
+from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
+from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonCut
+from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonRequest
+from snapper.application.portfolio.margin_cash_comparison import compare_margin_cash
+from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
+from snapper.application.portfolio.margin_native_window import NativeLedgerScope
+from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.core.json_types import JsonObject
+from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
+from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
+
+_WALLET = str(uuid7())
+_ACCOUNT = "synthetic-kraken-account"
+_OPENING_RECEIPT = str(uuid7())
+_CLOSING_RECEIPT = str(uuid7())
+_BASELINE = str(uuid7())
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_SCOPE = NativeLedgerScope(_ACCOUNT, str(uuid7()), _EPOCH.isoformat())
+_FLAT = KrakenTradeBalance("0", "0", "0", "0", "0", "0", None)
+_ASSETS: JsonObject = {
+    "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4, "status": "enabled"},
+    "XXRP": {"aclass": "currency", "altname": "XRP", "decimals": 8, "status": "enabled"},
+}
+_PAIRS: JsonObject = {
+    "XRP-EUR": {
+        "aclass_base": "currency",
+        "base": "XXRP",
+        "aclass_quote": "currency",
+        "quote": "ZEUR",
+    }
+}
+
+
+def _balances(euros: str, xrp: str) -> str:
+    """Provide BalanceEx totals and explicit absence of any trading hold."""
+    return json.dumps(
+        {
+            "ZEUR": {"balance": euros, "hold_trade": "0"},
+            "XXRP": {"balance": xrp, "hold_trade": "0"},
+        }
+    )
+
+
+def _cut(cutoff: int, watermark: int, receipt: str, balances: str) -> MarginCashComparisonCut:
+    """Provide one already-settled, locally scoped margin cash cut."""
+    cut_id = str(uuid7())
+    return MarginCashComparisonCut(
+        capture=MarginCutCapture(
+            wallet_public_id=_WALLET,
+            scope=_SCOPE,
+            watermark_before=watermark,
+            watermark_after=watermark,
+            started_at=_EPOCH + timedelta(seconds=cutoff - 3),
+            completed_at=_EPOCH + timedelta(seconds=cutoff - 1),
+            balances_json=balances,
+            trade_balance=_FLAT,
+            position_ids=(),
+            order_ids=(),
+        ),
+        settled=SettledMarginCashCapture(
+            terminal_receipt_id=receipt,
+            cutoff_text=str(cutoff),
+            source_watermark=watermark,
+            authoritative_until=_EPOCH + timedelta(seconds=cutoff + 30),
+        ),
+        loan_evidence=MarginCashCutLoanEvidence(cut_id, _BASELINE, "a" * 64, "not_reported"),
+        cut_public_id=cut_id,
+        attempt_id=f"attempt-{cutoff}",
+    )
+
+
+def _posting(asset: str, amount: str, fee: str, balance: str) -> VenueLedgerEntryRecord:
+    """Provide one plain Spot ledger leg carrying its exact native decimal spelling."""
+    return VenueLedgerEntryRecord(
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id=f"posting-{asset}",
+        refid="trade",
+        ledger_time_text="110.125",
+        ledger_type="trade",
+        subtype="tradespot",
+        aclass="currency",
+        asset=asset,
+        amount_text=amount,
+        fee_text=fee,
+        balance_text=balance,
+        observed_at=_EPOCH + timedelta(seconds=130),
+        observation_id=_CLOSING_RECEIPT,
+    )
+
+
+_EUR = _posting("ZEUR", "-4.8815", "0.0195", "95.0990")
+_XRP = _posting("XXRP", "5.00000000", "0.00000000", "5.00000000")
+_OPENING = _cut(100, 4, _OPENING_RECEIPT, _balances("100.0000", "0.00000000"))
+_CLOSING = _cut(120, 5, _CLOSING_RECEIPT, _balances("95.0990", "5.00000000"))
+_NATIVE = NativeWindowProof(
+    certified=True,
+    reason=None,
+    wallet_public_id=_WALLET,
+    exchange="kraken",
+    mode="live",
+    scope=_SCOPE,
+    wire_start_second=98,
+    logical_start_second=99,
+    wire_end_second=120,
+    terminal_observation_id=_CLOSING_RECEIPT,
+    chain_terminal_ids=(_OPENING_RECEIPT, _CLOSING_RECEIPT),
+    postings=(_EUR, _XRP),
+)
+_EXECUTION = LocalCashExecutionRow(
+    wallet_public_id=_WALLET,
+    exchange="kraken",
+    mode="live",
+    scope_sequence=5,
+    instrument="XRP-EUR",
+    refid="trade",
+    side="buy",
+    size_decimal="5.00000000",
+    counter_amount_decimal="4.88145000",
+    fee_decimal="0.01952580",
+    fee_asset="EUR",
+    numeric_provenance="venue_raw",
+)
+_REQUEST = MarginCashComparisonRequest(
+    opening=_OPENING,
+    closing=_CLOSING,
+    native_window=_NATIVE,
+    executions=(_EXECUTION,),
+    native_assets=_ASSETS,
+    native_pairs=_PAIRS,
+)
+
+
+def _assert_incomplete(request: MarginCashComparisonRequest, reason: str) -> None:
+    """Ensure one failure exposes no certified comparison balances."""
+    certificate = compare_margin_cash(request)
+    assert (certificate.status, certificate.reason) == ("incomplete", reason)
+    assert not certificate.comparisons
+
+
+def test_plain_spot_trade_matches_and_retains_native_order() -> None:
+    """Use the verified interval and preserve the supplied order of asset legs.
+
+    Given: Two Spot trade legs at the same time and a posting at the opening cutoff.
+    When: The supplied native postings are compared with the local execution.
+    Then: The trade balances match and the manifest preserves the supplied leg order.
+    """
+    leading_deposit = replace(
+        _EUR, venue_ledger_id="leading", ledger_time_text="100", ledger_type="deposit"
+    )
+    interval = replace(_NATIVE, postings=(leading_deposit, _XRP, _EUR))
+    certificate = compare_margin_cash(replace(_REQUEST, native_window=interval))
+    assert certificate.status == "matched", certificate.reason
+    assert certificate.venue_ledger_ids == (_XRP.venue_ledger_id, _EUR.venue_ledger_id)
+    assert certificate.anchor_certificate_id == _OPENING.cut_public_id
+    assert certificate.current_certificate_id == _CLOSING.cut_public_id
+    assert certificate.source_watermark == 5
+    assert {row.asset.asset: row.actual for row in certificate.comparisons} == {
+        "ZEUR": Decimal("95.0990"),
+        "XXRP": Decimal("5.00000000"),
+    }
+
+
+def test_independent_closing_balance_mismatch_is_retained() -> None:
+    """Report exact cash figures when the certified moves and closing inventory disagree.
+
+    Given: Exact local and native trade legs, and a different closing account total.
+    When: The account snapshot is compared with the verified trade interval.
+    Then: The mismatch retains both replay totals and the exact venue balance.
+    """
+    capture = replace(_CLOSING.capture, balances_json=_balances("95.0991", "5.00000000"))
+    certificate = compare_margin_cash(replace(_REQUEST, closing=replace(_CLOSING, capture=capture)))
+    assert (certificate.status, certificate.reason) == ("mismatched", "closing_balance_mismatch")
+    euros = next(row for row in certificate.comparisons if row.asset.asset == "ZEUR")
+    assert (euros.expected, euros.ledger, euros.actual) == tuple(
+        map(Decimal, ("95.0990", "95.0990", "95.0991"))
+    )
+
+
+def test_unchanged_execution_prefix_matches_with_no_movements() -> None:
+    """Certify a covered empty interval with equal explicit snapshots.
+
+    Given: Equal account snapshots and complete coverage with no executions or postings.
+    When: The closing snapshot is compared with the opening snapshot.
+    Then: The unchanged watermark and empty native movement set accompany a match.
+    """
+    closing = _cut(120, 4, _CLOSING_RECEIPT, _OPENING.capture.balances_json)
+    certificate = compare_margin_cash(
+        replace(
+            _REQUEST, closing=closing, executions=(), native_window=replace(_NATIVE, postings=())
+        )
+    )
+    assert certificate.status == "matched", certificate.reason
+    assert certificate.source_watermark == 4
+    assert certificate.venue_ledger_ids == ()
+
+
+@pytest.mark.parametrize(
+    ("native", "reason"),
+    [
+        (replace(_NATIVE, certified=False, reason="window_chain_gap"), "window_chain_gap"),
+        (replace(_NATIVE, certified=False), "window_history_unproven"),
+        (
+            replace(_NATIVE, witness_since=_EPOCH + timedelta(seconds=105)),
+            "cash_replay_requires_full_classification",
+        ),
+        (replace(_NATIVE, wire_start_second=None), "anchor_bucket_incomplete"),
+        (replace(_NATIVE, wire_start_second=99), "anchor_bucket_incomplete"),
+        (replace(_NATIVE, logical_start_second=101), "anchor_bucket_incomplete"),
+        (replace(_NATIVE, logical_start_second=None), "anchor_bucket_incomplete"),
+        (replace(_NATIVE, wire_end_second=None), "cash_closing_receipt_mismatch"),
+        (replace(_NATIVE, wire_end_second=121), "cash_closing_receipt_mismatch"),
+        (
+            replace(_NATIVE, terminal_observation_id=_OPENING_RECEIPT),
+            "cash_closing_receipt_mismatch",
+        ),
+        (replace(_NATIVE, chain_terminal_ids=()), "cash_closing_receipt_mismatch"),
+        (replace(_NATIVE, scope=None), "account_scope_mismatch"),
+        (replace(_NATIVE, postings=(_EUR, _EUR, _XRP)), "duplicate_posting"),
+        (replace(_NATIVE, postings=(replace(_EUR, mode="paper"), _XRP)), "foreign_posting"),
+        (
+            replace(_NATIVE, postings=(replace(_EUR, ledger_time_text="121"), _XRP)),
+            "posting_outside_native_coverage",
+        ),
+        (
+            replace(_NATIVE, postings=(replace(_EUR, ledger_time_text="NaN"), _XRP)),
+            "invalid_decimal",
+        ),
+        (
+            replace(_NATIVE, postings=(replace(_EUR, ledger_type="margin"), _XRP)),
+            "unsupported_posting",
+        ),
+    ],
+)
+def test_unproven_native_coverage_is_incomplete(native: NativeWindowProof, reason: str) -> None:
+    """Refuse missing coverage, foreign evidence, corrupt receipts and non-Spot movements.
+
+    Given: A native window with a missing or invalid coverage requirement.
+    When: The two cuts are compared with that window.
+    Then: Comparison returns the specific refusal without exact cash totals.
+    """
+    _assert_incomplete(replace(_REQUEST, native_window=native), reason)
+
+
+@pytest.mark.parametrize(
+    ("closing", "reason"),
+    [
+        (replace(_CLOSING, loan_evidence=None), "cash_loan_evidence_unproven"),
+        (replace(_CLOSING, loan_evidence=_OPENING.loan_evidence), "cash_loan_evidence_unproven"),
+        (replace(_CLOSING, attempt_id=_OPENING.attempt_id), "cash_cut_identity_conflict"),
+        (
+            replace(_CLOSING, settled=replace(_CLOSING.settled, terminal_receipt_id="")),
+            "native_window_boundary_missing",
+        ),
+        (
+            replace(_CLOSING, settled=replace(_CLOSING.settled, cutoff_text="100")),
+            "invalid_cut_order",
+        ),
+        (
+            replace(_CLOSING, settled=replace(_CLOSING.settled, source_watermark=True)),
+            "invalid_local_execution_watermark",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, watermark_after=6)),
+            "invalid_local_execution_watermark",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, wallet_public_id="other")),
+            "account_scope_mismatch",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, position_ids=("position",))),
+            "margin_not_excluded",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, order_ids=("order",))),
+            "open_orders_not_excluded",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, balances_json="[]")),
+            "invalid_balance",
+        ),
+        (
+            replace(_CLOSING, capture=replace(_CLOSING.capture, balances_json="{")),
+            "invalid_cash_evidence",
+        ),
+        (
+            replace(
+                _CLOSING,
+                capture=replace(
+                    _CLOSING.capture,
+                    balances_json='{"ZEUR":{"balance":"95","hold_trade":"0","credit_used":"1"}}',
+                ),
+            ),
+            "cash_loan_credit_not_excluded",
+        ),
+    ],
+)
+def test_closing_cut_requires_local_spot_evidence(
+    closing: MarginCashComparisonCut, reason: str
+) -> None:
+    """Require local Spot evidence even when the window is certified.
+
+    Given: A certified window and a closing cut with a missing or inconsistent fact.
+    When: The processor compares the closing cut with a verified opening.
+    Then: The closing evidence produces a specific incomplete result.
+    """
+    _assert_incomplete(replace(_REQUEST, closing=closing), reason)
+
+
+@pytest.mark.parametrize(
+    ("executions", "reason"),
+    [
+        ((), "missing_executions"),
+        ((replace(_EXECUTION, mode="paper"),), "foreign_fill"),
+        ((replace(_EXECUTION, scope_sequence=6),), "execution_gap"),
+        ((replace(_EXECUTION, leverage=2),), "margin_execution"),
+        ((replace(_EXECUTION, numeric_provenance=None),), "unproven_numeric_source"),
+        ((replace(_EXECUTION, refid=None),), "missing_trade_refid"),
+        ((replace(_EXECUTION, size_decimal=None),), "missing_execution_text"),
+    ],
+)
+def test_execution_prefix_and_decimal_evidence_are_required(
+    executions: tuple[LocalCashExecutionRow, ...], reason: str
+) -> None:
+    """Keep incomplete or margined local executions from certifying cash.
+
+    Given: Local execution evidence with a gap, unsupported leverage, or missing raw data.
+    When: The execution prefix is compared with the trusted ledger interval.
+    Then: The result names the unsupported execution evidence and carries no comparisons.
+    """
+    _assert_incomplete(replace(_REQUEST, executions=executions), reason)
+
+
+def test_unresolved_native_market_metadata_refuses_comparison() -> None:
+    """Require the catalog provenance data consumed by the existing asset mapper.
+
+    Given: A cash interval with an execution and exact native amount evidence.
+    When: The asset catalog or pair map is missing.
+    Then: The result identifies the missing native metadata and withholds comparison.
+    """
+    _assert_incomplete(replace(_REQUEST, native_assets={}), "unknown_asset")
+    _assert_incomplete(replace(_REQUEST, native_pairs={}), "unknown_pair")

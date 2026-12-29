@@ -119,6 +119,30 @@ def _chain(receipt: NativeWindowReceipt) -> NativeWindowChain:
     return NativeWindowChain((receipt,), receipt.observation_id)
 
 
+@pytest.mark.parametrize(
+    ("witness", "reason"),
+    [
+        (_EPOCH.replace(tzinfo=None), "invalid_witness_clock"),
+        (_EPOCH + timedelta(seconds=99, microseconds=999999), "witness_history_gap"),
+        (_EPOCH + timedelta(seconds=200, microseconds=1), "witness_history_gap"),
+    ],
+)
+def test_witness_requires_an_exact_in_window_instant(witness: datetime, reason: str) -> None:
+    """Prevent a loose witness boundary from suppressing unsupported postings.
+
+    Given a valid full native window,
+    When the witness lacks a UTC offset or lies outside the logical interval,
+    Then a direct proof request cannot use that witness.
+    """
+    proof = certify_native_window(
+        (_chain(_receipt()),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal(1),
+        witness_since=witness,
+    )
+    assert not proof.certified and proof.reason == reason
+
+
 def _resume(root: NativeWindowReceipt, terminal: NativeWindowReceipt) -> NativeWindowChain:
     """Supply receipts out of order with an explicit predecessor link."""
     return NativeWindowChain(
