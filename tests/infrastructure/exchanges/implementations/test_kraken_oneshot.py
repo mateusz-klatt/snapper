@@ -463,7 +463,7 @@ def _posting(
 
 def _currency_code(code: str) -> str:
     """Normalize Kraken legacy currency codes for the tests."""
-    return {"ZEUR": "EUR", "XXBT": "BTC"}.get(code, code)
+    return {"ZEUR": "EUR", "XXBT": "BTC", "XETH": "ETH"}.get(code, code)
 
 
 def test_private_result_requires_a_native_answer() -> None:
@@ -787,33 +787,37 @@ def _margin_fill_lookup(ledgers: dict[str, object], descr: object) -> AsyncMock:
 
 
 @pytest.mark.parametrize(
-    ("amount", "asset", "fee", "expected_fee_asset"),
+    ("amount", "asset", "fee", "conversion_credit", "expected_fee_asset"),
     [
-        pytest.param("0.0000", "ZEUR", "0.0399", "EUR", id="opening"),
-        pytest.param("0.0012", "ZEUR", "0.0390", "EUR", id="profitable-close"),
-        pytest.param("-0.000300", "EURC", "0.039025", "EURC", id="loss-close-with-conversion"),
-        pytest.param("0.0000", "ZEUR", "0.0000", None, id="known-zero-fee"),
+        pytest.param("0.0000", "ZEUR", "0.0399", None, "EUR", id="opening"),
+        pytest.param("0.0012", "ZEUR", "0.0390", None, "EUR", id="profitable-close"),
+        pytest.param(
+            "0.000000", "EURC", "0.039025", "0.039025", "EURC", id="opening-with-conversion"
+        ),
+        pytest.param(
+            "-0.000300", "EURC", "0.039025", "0.039325", "EURC", id="loss-close-with-conversion"
+        ),
+        pytest.param("0.0000", "ZEUR", "0.0000", None, None, id="known-zero-fee"),
     ],
 )
 async def test_read_kraken_order_fills_recovers_margin_fee_from_linked_postings(
-    amount: str, asset: str, fee: str, expected_fee_asset: str | None
+    amount: str, asset: str, fee: str, conversion_credit: str | None, expected_fee_asset: str | None
 ) -> None:
     """Recover a leveraged fill with exact native identity, quantities and fee currency.
 
     Given: A leveraged order with one margin posting, and two fee-free conversion
-        legs when the loss and fee are covered by a conversion.
+        legs when collateral covers the fee and any settlement loss.
     When: read_kraken_order_fills reads the linked evidence.
     Then: The margin posting proves the fee and the same three REST calls suffice.
     """
     ledgers: dict[str, object] = {}
-    if asset == "EURC":
-        ledgers["L2"] = _posting(
-            "T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"
-        )
     ledgers["L1"] = _posting("T1", asset, amount, fee, ledger_type="margin")
-    if asset == "EURC":
+    if conversion_credit is not None:
+        ledgers["L2"] = _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        )
         ledgers["L3"] = _posting(
-            "T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"
+            "T1", "EURC", conversion_credit, "0.000000", ledger_type="collateralconversion"
         )
     read = _margin_fill_lookup(ledgers, {"leverage": "3:1"})
 
@@ -849,10 +853,17 @@ async def test_read_kraken_order_fills_recovers_margin_fee_from_linked_postings(
     ],
 )
 async def test_read_kraken_order_fills_requires_explicit_margin_leverage(descr: object) -> None:
-    """Reject margin ledger evidence when the matching order fails to prove leverage."""
+    """Require explicit leverage before recovering a margin fill.
+
+    Given: The order description does not prove a leveraged trade.
+    When: The lookup encounters linked margin entries for that order.
+    Then: The recovery does not accept it as a margin fill.
+    """
     ledgers: dict[str, object] = {
         "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
-        "L2": _posting("T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"),
+        "L2": _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        ),
         "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
     }
     read = _margin_fill_lookup(ledgers, descr)
@@ -865,6 +876,9 @@ async def test_read_kraken_order_fills_requires_explicit_margin_leverage(descr: 
         pytest.param("L1", {"type": "trade"}, id="no-margin-posting"),
         pytest.param("L1", {"fee": "-0.039025"}, id="negative-margin-fee"),
         pytest.param("L1", {"subtype": "unknown"}, id="unknown-margin-subtype"),
+        pytest.param(
+            "L1", {"amount": "-3.000000000000000001e-300"}, id="inexact-margin-settlement"
+        ),
         pytest.param("L2", None, id="incomplete-conversion"),
         pytest.param("L2", {"type": "margin"}, id="second-margin-posting"),
         pytest.param("L2", {"type": "rollover"}, id="unknown-type"),
@@ -873,16 +887,24 @@ async def test_read_kraken_order_fills_requires_explicit_margin_leverage(descr: 
         pytest.param("L2", {"amount": "0.0393"}, id="same-direction"),
         pytest.param("L2", {"asset": "EURC"}, id="same-asset"),
         pytest.param("L3", {"asset": "USD"}, id="does-not-fund-margin-asset"),
+        pytest.param("L3", {"amount": "0.039025"}, id="credit-fails-to-cover-settlement"),
         pytest.param("L3", {"subtype": "unknown"}, id="unknown-conversion-subtype"),
     ],
 )
 async def test_read_kraken_order_fills_rejects_unproven_margin_fee(
     ledger_id: str, change: dict[str, object] | None
 ) -> None:
-    """Defer a known leveraged fill when the linked ledger evidence is ambiguous."""
+    """Require complete evidence before recovering the margin fee.
+
+    Given: The linked ledger entries of a confirmed leveraged order contradict the fill proof.
+    When: The recovery reads those entries.
+    Then: It defers rather than booking an uncertain fee.
+    """
     postings = {
         "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
-        "L2": _posting("T1", "ZEUR", "-0.0393", "0.0000", ledger_type="collateralconversion"),
+        "L2": _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        ),
         "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
     }
     if change is None:
@@ -895,7 +917,12 @@ async def test_read_kraken_order_fills_rejects_unproven_margin_fee(
 
 
 async def test_read_kraken_order_fills_defers_null_linked_margin_posting() -> None:
-    """The linked margin row must be present even when QueryLedgers echoes the ID."""
+    """Require the actual margin row behind the linked ledger ID.
+
+    Given: The ledger response echoes a linked ID but supplies no row.
+    When: Recovery looks for the fee in the ledger.
+    Then: It cannot recover the fill from that ID alone.
+    """
     read = _margin_fill_lookup({"L1": None}, {"leverage": "3:1"})
     assert await read_kraken_order_fills(read, "O1", _currency_code) is None
     assert read.await_count == 3

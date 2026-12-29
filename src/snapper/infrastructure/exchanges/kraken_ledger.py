@@ -28,8 +28,11 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import ROUND_FLOOR
+from decimal import Context
 from decimal import Decimal
+from decimal import Inexact
 from decimal import InvalidOperation
+from decimal import localcontext
 from itertools import batched
 from typing import Final
 from typing import Literal
@@ -768,21 +771,31 @@ def _resolve_margin_trade_fee_breakdown(
     if len(margin_postings) != 1:
         return None
     asset, margin = margin_postings[0]
-    if conversions and not _margin_conversion_matches(conversions, asset):
-        return None
     fee = Decimal(margin.fee)
     quantity = float(fee)
     if fee < 0 or not math.isfinite(quantity):
+        return None
+    if conversions and not _margin_conversion_matches(
+        conversions, asset, fee, Decimal(margin.amount)
+    ):
         return None
     if fee == 0:
         return ()
     return (ExecutionFeeBreakdown(asset=asset, quantity=quantity, quantity_decimal=margin.fee),)
 
 
-def _margin_conversion_matches(conversions: list[tuple[str, Decimal]], asset: str) -> bool:
-    """Check a collateral debit and settlement-asset credit without comparing units."""
+def _margin_conversion_matches(
+    conversions: list[tuple[str, Decimal]], asset: str, fee: Decimal, settlement: Decimal
+) -> bool:
+    """Check that the conversion funds the fee and net settlement in the credited asset."""
     credit, debit = sorted(conversions, key=lambda leg: leg[1], reverse=True)
-    return credit[0] == asset and debit[0] != asset and credit[1] > 0 > debit[1]
+    if credit[0] != asset or debit[0] == asset or not credit[1] > 0 > debit[1]:
+        return False
+    try:
+        with localcontext(Context(prec=160, traps=[Inexact])):
+            return credit[1] == fee - settlement
+    except Inexact:
+        return False
 
 
 async def read_kraken_order_fills(
