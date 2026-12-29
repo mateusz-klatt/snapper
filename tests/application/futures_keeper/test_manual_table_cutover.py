@@ -26,6 +26,7 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import ManualKeeperRequest
+from snapper.application.services.settings import SettingsService
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
@@ -59,6 +60,7 @@ from snapper.data.models import WalletCredential
 from snapper.data.native_account_identity_store import retain_native_account_identity
 from snapper.data.native_account_read_store import begin_native_account_read
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository import get_repository
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
@@ -1528,3 +1530,311 @@ async def test_dry_run_start_test_completes_without_manual_table_row() -> None:
         asked_by=ACTOR,
     )
     assert (await desk.start_test(rehearsal)).startswith("The test holds")
+
+
+def _make_outage_desk(
+    tables: KeeperTables, clock: FakeClock, loop: FuturesTargetKeeper, lines: list[str]
+) -> KeeperDesk:
+    """Build a ``KeeperDesk`` whose ``read()`` times out after precheck while loop runs once."""
+    read_calls = 0
+    polls = 0
+
+    class _OutageDesk(KeeperDesk):
+        """Desk wrapper failing only ``KeeperDesk.read`` during wait polling."""
+
+        async def read(self) -> object:
+            """Allow the precheck read, then raise ``TimeoutError`` on every wait poll."""
+            nonlocal read_calls
+            read_calls += 1
+            if read_calls > 1:
+                raise TimeoutError("desk read timed out")
+            return await super().read()
+
+    async def pass_once_then_tick(seconds: float) -> None:
+        """Execute one real keeper pass on poll 1, then advance time without extra passes."""
+        nonlocal polls
+        polls += 1
+        clock.now += timedelta(seconds=60)
+        if polls == 1:
+            await loop.make_pass()
+
+    return _OutageDesk(tables, clock, pass_once_then_tick, lines.append)
+
+
+async def test_real_sqlite_wait_uses_durable_status_when_read_times_out(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Use the surviving durable row when ``KeeperDesk.read`` times out during wait polling.
+
+    Given:
+        A real SQLite keeper loop and ``FakeKraken`` where a first live manual open runs on
+        poll 1 and ``KeeperDesk.read`` then raises ``TimeoutError`` while ``get_manual_request``
+        still works (both for a confirmed open fill and a confirmed zero-fill expiration).
+    When:
+        ``KeeperDesk.start_test`` waits through the read outage.
+    Then:
+        The confirmed open reports the live holding without sending a second order, and the
+        confirmed zero-fill expiration still raises ``KeeperRequestError`` (not unknown).
+    """
+    tables, clock, kraken, loop, desk, lines = await _sqlite_world(live_db, {})
+    outage_desk = _make_outage_desk(tables, clock, loop, lines)
+    reply = await outage_desk.start_test(
+        _live_request(asked_at=clock()), idempotency_key="open-read-timeout"
+    )
+    assert reply == "The test holds a position in ETH-USD-PERP."
+    assert kraken.sizes[ETH] == SIZE
+    assert len(kraken.sent) == 1
+    assert any("TimeoutError" in line for line in lines)
+    saved = await tables.find_manual_request(ACTOR, "open-read-timeout")
+    assert saved is not None and saved.status == "open"
+
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+
+    clock.now += timedelta(minutes=2)
+    orig_execute = kraken._execute
+    kraken._execute = lambda record: Decimal(0)
+    outage_desk_2 = _make_outage_desk(tables, clock, loop, lines)
+    with pytest.raises(KeeperRequestError, match="refused \\(venue_empty\\)") as expired_exc:
+        await outage_desk_2.start_test(
+            _live_request(asked_at=clock()), idempotency_key="open-expired-read-timeout"
+        )
+    assert not isinstance(expired_exc.value, KeeperRequestUnknownError)
+    kraken._execute = orig_execute
+
+
+async def test_real_sqlite_wait_reports_unknown_when_all_reads_fail(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Report ``KeeperRequestUnknownError`` when neither records nor durable rows can be read.
+
+    Given:
+        A real SQLite keeper loop where a live manual open fills on poll 1 and then both
+        ``KeeperDesk.read`` and ``get_manual_request`` raise ``TimeoutError`` until deadline.
+    When:
+        ``KeeperDesk.start_test`` exhausts ``ANSWER_PATIENCE``.
+    Then:
+        It raises ``KeeperRequestUnknownError`` instead of claiming zero exposure, and rescue
+        ``flat`` closes the live position afterward.
+    """
+    tables, clock, kraken, loop, desk, lines = await _sqlite_world(live_db, {})
+    orig_get = tables.get_manual_request
+    outage_desk = _make_outage_desk(tables, clock, loop, lines)
+
+    async def fail_get(public_id: str) -> ManualKeeperRequest | None:
+        """Fail durable lookup while ``KeeperDesk.read`` is also timing out."""
+        raise TimeoutError("manual lookup timed out")
+
+    tables.get_manual_request = fail_get
+    with pytest.raises(KeeperRequestUnknownError, match="latest records could not be read"):
+        await outage_desk.start_test(
+            _live_request(asked_at=clock()), idempotency_key="open-both-timeout"
+        )
+    assert kraken.sizes[ETH] == SIZE
+    assert len(kraken.sent) == 1
+
+    tables.get_manual_request = orig_get
+    assert await desk.close(_live_request(None)) == "The position is closed."
+    assert kraken.sizes[ETH] == Decimal(0)
+
+
+async def _real_settings_world(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch) -> tuple[
+    SQLAlchemyRepository,
+    SettingsService,
+    KeeperTables,
+    FakeClock,
+    FakeKraken,
+    FuturesTargetKeeper,
+    KeeperDesk,
+    list[str],
+]:
+    """Wire a real SQLite repository and real ``SettingsService`` for atomic guard tests."""
+    fixed = _FixedDateTime(MIDNIGHT)
+    monkeypatch.setattr(identity_store, "datetime", fixed)
+    monkeypatch.setattr(read_store, "datetime", fixed)
+    db_url = f"sqlite+aiosqlite:///{(tmp_path / name).as_posix()}"
+    SettingsService.clear_instance()
+    settings = SettingsService(db_url, "tcp://127.0.0.1:1")
+    repo = get_repository(db_url)
+    await repo.create_all()
+    await settings.update_setting(FUTURES_KEEPER_SWITCH, "on", updated_by=ACTOR)
+    await settings.update_setting(
+        FUTURES_KEEPER_TARGETS, {ETH: TARGET, BTC: TARGET}, updated_by=ACTOR
+    )
+    await settings.update_setting(LIVE_TRADING_MODE, "enabled", updated_by=ACTOR)
+    tables = KeeperTables(repo, settings)
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    await _seed_candle(repo, ETH, float(PRICE))
+    await _seed_candle(repo, BTC, float(PRICE))
+    clock = FakeClock(at("09:30"))
+    fake_store = FakeTables()
+    kraken = FakeKraken(fake_store, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    original_send = kraken.send
+
+    async def checked_send(record: KeeperRecord) -> object:
+        """Sync SQLite live records into ``FakeTables`` before ``FakeKraken.send`` checks them."""
+        loaded = await tables.load("live")
+        fake_store.records = [r for items in loaded.values() for r in items]
+        return await original_send(record)
+
+    async def wait(seconds: float) -> None:
+        """Advance clock and run one real keeper pass."""
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+
+    kraken.send = checked_send
+    lines: list[str] = []
+    return (
+        repo,
+        settings,
+        tables,
+        clock,
+        kraken,
+        loop,
+        KeeperDesk(tables, clock, wait, lines.append),
+        lines,
+    )
+
+
+async def test_real_sqlite_atomic_close_retry_interleaving_preserves_newer_flat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prevent a stale keyed close retry from regressing a concurrently committed newer flat.
+
+    Given:
+        A real SQLite database with real ``SettingsService`` where an old keyed close retry on
+        ETH reads state at t1 before a newer ETH flat commits at t2, then executes its atomic
+        save at t3.
+    When:
+        The interleaved retry completes ``KeeperDesk.close``.
+    Then:
+        The atomic SCD2 guard rejects the stale t0 write so ``futures_keeper_request`` stays at
+        t2, and ETH still closes cleanly via its durable close child.
+    """
+    repo, settings, tables, clock, kraken, _, desk, lines = await _real_settings_world(
+        tmp_path, "interleave.db", monkeypatch
+    )
+    try:
+        assert (
+            await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-race")
+        ).startswith("The test holds")
+        clock.now += timedelta(minutes=1)
+        t0 = clock()
+        close_row = await tables.enqueue_manual_close(
+            ETH, ACTOR, idempotency_key="close-race", now=t0
+        )
+        assert close_row is not None
+        t2 = t0 + timedelta(seconds=45)
+        interleaved = False
+
+        class _RacedDesk(KeeperDesk):
+            """Desk wrapper injecting a concurrent newer flat between read and atomic save."""
+
+            async def read(self) -> object:
+                """Return pre-t2 snapshot at t1, then commit a newer t2 flat before t3."""
+                nonlocal interleaved
+                snap = await super().read()
+                if not interleaved:
+                    interleaved = True
+                    await tables.save_request(_live_request(None, asked_at=t2))
+                return snap
+
+        raced_desk = _RacedDesk(tables, clock, desk.sleep, lines.append)
+        assert await raced_desk.close(_live_request(None), idempotency_key="close-race") == (
+            "The position is closed."
+        )
+        assert kraken.sizes[ETH] == Decimal(0)
+        stored = await settings.get_setting_fresh(FUTURES_KEEPER_REQUEST)
+        assert isinstance(stored, dict)
+        assert datetime.fromisoformat(str(stored["asked_at"])) == t2
+    finally:
+        await repo.engine.dispose()
+        SettingsService.clear_instance()
+
+
+async def test_real_sqlite_atomic_close_retry_preserves_newer_other_contract_and_handles_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preserve newer cross-contract singleton requests and surface atomic write failures.
+
+    Given:
+        A real SQLite database with real ``SettingsService`` holding a newer BTC flat in
+        ``futures_keeper_request`` while an older ETH keyed close retries, plus malformed stored
+        payloads, a broken atomic write, and an older waiting BTC flat.
+    When:
+        The ETH keyed retry runs, malformed payloads are overwritten, the atomic writer raises,
+        and a newer ETH keyed close replaces an older waiting BTC flat.
+    Then:
+        The newer BTC command is preserved without clobbering, malformed payloads are safely
+        replaced, write failures raise ``KeeperRequestUnknownError``, and replacing an older
+        waiting BTC flat emits a warning.
+    """
+    repo, settings, tables, clock, kraken, _, desk, lines = await _real_settings_world(
+        tmp_path, "cross_contract.db", monkeypatch
+    )
+    try:
+        assert (
+            await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-cross")
+        ).startswith("The test holds")
+        clock.now += timedelta(minutes=1)
+        eth_t0 = clock()
+        await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key="close-cross", now=eth_t0)
+        btc_t2 = eth_t0 + timedelta(seconds=30)
+        await tables.save_request(_live_request(None, instrument=BTC, asked_at=btc_t2))
+        lines.clear()
+        assert await desk.close(_live_request(None), idempotency_key="close-cross") == (
+            "The position is closed."
+        )
+        assert kraken.sizes[ETH] == Decimal(0)
+        stored_btc = await settings.get_setting_fresh(FUTURES_KEEPER_REQUEST)
+        assert isinstance(stored_btc, dict)
+        assert stored_btc["instrument"] == BTC
+        assert datetime.fromisoformat(str(stored_btc["asked_at"])) == btc_t2
+        assert not any("This replaces" in line for line in lines)
+
+        for malformed in (
+            "bad-string",
+            {"instrument": ETH},
+            {"asked_at": "not-a-date"},
+            {"asked_at": "2026-12-16T09:00:00"},
+        ):
+            await settings.update_setting(FUTURES_KEEPER_REQUEST, malformed, updated_by=ACTOR)
+            assert await tables.save_request_if_newer(
+                _live_request(None, asked_at=btc_t2 + timedelta(seconds=10))
+            )
+
+        assert (
+            await desk.start_test(_live_request(asked_at=clock()), idempotency_key="open-warn")
+        ).startswith("The test holds")
+        await tables.save_request(
+            _live_request(None, instrument=BTC, asked_at=clock() - timedelta(minutes=1))
+        )
+        clock.now += timedelta(minutes=1)
+        orig_save = tables.save_request_if_newer
+
+        async def broken_atomic_save(req: KeeperRequest) -> bool:
+            """Simulate a DB timeout inside ``save_request_if_newer``."""
+            raise TimeoutError("atomic save failed")
+
+        tables.save_request_if_newer = broken_atomic_save
+        with pytest.raises(KeeperRequestUnknownError, match="Nobody knows"):
+            await desk.close(_live_request(None), idempotency_key="close-err")
+        tables.save_request_if_newer = orig_save
+
+        btc_order = KeeperOrder(scope_of(BTC), MIDNIGHT.date(), 0, "open", 1)
+        btc_at = clock() - timedelta(minutes=2)
+        await tables.save(
+            [
+                KeeperRecord(btc_order, SENT, BUY, LOT, btc_at, ends_at=at("15:00")),
+                KeeperRecord(btc_order, ACCEPTED, BUY, LOT, btc_at, price=PRICE),
+            ]
+        )
+        lines.clear()
+        assert await desk.close(_live_request(None), idempotency_key="close-err") == (
+            "The position is closed."
+        )
+        assert any("This replaces the request to close BTC-USD-PERP" in line for line in lines)
+    finally:
+        await repo.engine.dispose()
+        SettingsService.clear_instance()

@@ -15,6 +15,7 @@ from uuid import uuid7
 from zoneinfo import ZoneInfo
 
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
@@ -127,6 +128,23 @@ class FakeSettings(SettingsService):
         """Store a value and its writer."""
         self.values[key] = value
         self.writers[key] = updated_by
+
+    @override
+    async def save_futures_keeper_request_if_newer(self, value: JsonValue, updated_by: str) -> bool:
+        """Store the live request only when no stored request has an equal or newer ``asked_at``."""
+        stored = self.values.get(FUTURES_KEEPER_REQUEST)
+        if (
+            isinstance(stored, dict)
+            and isinstance(value, dict)
+            and isinstance(stored.get("asked_at"), str)
+            and isinstance(value.get("asked_at"), str)
+            and datetime.fromisoformat(stored["asked_at"]).astimezone(UTC)
+            >= datetime.fromisoformat(value["asked_at"]).astimezone(UTC)
+        ):
+            return False
+        self.values[FUTURES_KEEPER_REQUEST] = value
+        self.writers[FUTURES_KEEPER_REQUEST] = updated_by
+        return True
 
 
 class FakeTables(KeeperTables):
@@ -472,6 +490,20 @@ class FakeTables(KeeperTables):
             self.instructions = replace(self.instructions, request=request.document)
         else:
             self.instructions = replace(self.instructions, rehearsal=request.document)
+
+    @override
+    async def save_request_if_newer(self, request: KeeperRequest) -> bool:
+        """Store a live request only when no equal-or-newer live request is stored."""
+        self.answer("save_request")
+        stored = self.instructions.request
+        if (
+            isinstance(stored, dict)
+            and isinstance(stored.get("asked_at"), str)
+            and datetime.fromisoformat(stored["asked_at"]).astimezone(UTC) >= request.asked_at
+        ):
+            return False
+        self.instructions = replace(self.instructions, request=request.document)
+        return True
 
     async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:
         """Store a rehearsal unless another one arrived since it was read."""

@@ -742,6 +742,20 @@ class KeeperTables:
                 updated_by=request.asked_by,
             )
 
+    async def save_request_if_newer(self, request: KeeperRequest) -> bool:
+        """Atomically store a live request only when no equal-or-newer request is stored.
+
+        Args:
+            request: The live request to store if its ``asked_at`` advances the setting.
+
+        Returns:
+            ``True`` when stored, ``False`` when an equal or newer request was preserved.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            return await self._settings.save_futures_keeper_request_if_newer(
+                request.document, updated_by=request.asked_by
+            )
+
     async def replace_rehearsal(self, request: KeeperRequest, expected: JsonValue) -> bool:
         """Store a request for a rehearsal, unless another one arrived in the meantime.
 
