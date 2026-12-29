@@ -17,6 +17,7 @@ from snapper.infrastructure.exchanges.contracts import CandleUpdate
 from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.candle_aggregator import LateCandleDrop
 from snapper.messaging.publishers.candle_aggregator import SeededIncompleteWindow
+from snapper.messaging.publishers.candle_aggregator import _HtfBucket
 
 _BASE = datetime(2026, 6, 14, tzinfo=UTC)
 
@@ -1832,6 +1833,62 @@ class TestPerSymbolBucketIndex:
             ("A", "5m", int(_at(10, 10).timestamp())),
             ("A", "1h", int(_at(10, 0).timestamp())),
         }
+
+        voided = agg.suspend_across_feed_break(_at(11, 0))
+        assert voided
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}
+
+    def test_failed_second_index_write_rolls_back_and_recovers_on_reseed(self) -> None:
+        """A failure between map updates rolls back cleanly for reseed and break cleanup.
+
+        Given: An aggregator whose primary ``_buckets`` assignment raises ``MemoryError`` once,
+        When: A finalized minute tries to open a bucket for a new symbol and a second bucket
+            for an existing symbol,
+        Then: Both maps stay clean right after each failure without empty symbol entries,
+            a later seed restores the bucket, and a feed break removes it completely.
+        """
+
+        class _FailingDict[K, V](dict[K, V]):
+            """Dictionary that injects a one-shot ``MemoryError`` on assignment."""
+
+            def __init__(self, initial: dict[K, V] | None = None) -> None:
+                """Initialize the dictionary with optional seed entries."""
+                super().__init__(initial or {})
+                self.fail_next = False
+
+            def __setitem__(self, k: K, v: V) -> None:
+                """Raise once when armed, then delegate to ``dict.__setitem__``."""
+                if self.fail_next:
+                    self.fail_next = False
+                    raise MemoryError("simulated index allocation failure")
+                super().__setitem__(k, v)
+
+        agg = CandleAggregator(["5m"], live_epoch=_at(10, 0))
+        failing_primary: _FailingDict[tuple[str, str, int], _HtfBucket] = _FailingDict()
+        failing_primary.fail_next = True
+        agg._buckets = failing_primary
+        agg.fold(_candle("A", _at(10, 0)))
+        with pytest.raises(MemoryError):
+            agg.fold(_candle("A", _at(10, 1)))
+        assert agg._buckets == {}
+        assert agg._buckets_by_symbol == {}
+
+        agg.seed_1m("5m", _candle("A", _at(10, 0)))
+        key_a0 = ("A", "5m", int(_at(10, 0).timestamp()))
+        assert set(agg._buckets) == {key_a0}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0}
+
+        failing_primary.fail_next = True
+        with pytest.raises(MemoryError):
+            agg.seed_1m("5m", _candle("A", _at(10, 5)))
+        assert set(agg._buckets) == {key_a0}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0}
+
+        agg.seed_1m("5m", _candle("A", _at(10, 5)))
+        key_a5 = ("A", "5m", int(_at(10, 5).timestamp()))
+        assert set(agg._buckets) == {key_a0, key_a5}
+        assert set(agg._buckets_by_symbol["A"]) == {key_a0, key_a5}
 
         voided = agg.suspend_across_feed_break(_at(11, 0))
         assert voided

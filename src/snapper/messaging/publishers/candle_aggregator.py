@@ -1136,14 +1136,24 @@ class CandleAggregator:
         return voids
 
     def _set_bucket(self, key: tuple[str, str, int], bucket: _HtfBucket) -> None:
-        """Store a bucket in the flat map and the per-symbol index.
+        """Store a bucket in the per-symbol index first, rolling back on failure.
 
         Args:
             key: Natural bucket key ``(symbol, timeframe, window_begin_ts)``.
             bucket: Running bucket state for the window.
         """
-        self._buckets[key] = bucket
-        self._buckets_by_symbol.setdefault(bucket.symbol, {})[key] = bucket
+        symbol_buckets = self._buckets_by_symbol.get(bucket.symbol)
+        if symbol_buckets is None:
+            symbol_buckets = {}
+            self._buckets_by_symbol[bucket.symbol] = symbol_buckets
+        try:
+            symbol_buckets[key] = bucket
+            self._buckets[key] = bucket
+        except BaseException:
+            symbol_buckets.pop(key, None)
+            if not symbol_buckets:
+                self._buckets_by_symbol.pop(bucket.symbol, None)
+            raise
 
     def _remove_bucket(self, key: tuple[str, str, int]) -> _HtfBucket | None:
         """Remove a bucket from both the flat map and the per-symbol index.
