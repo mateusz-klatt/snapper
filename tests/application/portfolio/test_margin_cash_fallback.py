@@ -323,7 +323,26 @@ async def test_fallback_rechecks_the_current_certificate_source(
 
 @pytest.mark.parametrize(
     "reason",
-    ["unattributed_trade_legs", "margin_rollover_unproven", "cash_checkpoint_source_revoked"],
+    [
+        "account_capture_credit_not_excluded",
+        "account_capture_open_orders_not_excluded",
+        "account_capture_position_not_flat",
+        "balance_scale_mismatch",
+        "cash_checkpoint_source_revoked",
+        "cash_loan_baseline_scope_mismatch",
+        "credit_line_unsupported",
+        "duplicate_balance",
+        "inventory_coverage",
+        "margin_rollover_unproven",
+        "posting_scale_mismatch",
+        "receipt_posting_not_stored",
+        "source_version_conflict",
+        "stored_posting_missing",
+        "unattributed_trade_legs",
+        "unknown_asset",
+        "unsupported_asset_class",
+        "window_chain_overlap_mismatch",
+    ],
 )
 async def test_contradictory_evidence_ends_a_verdict_that_is_still_valid(
     cash_verdict: fixtures._PreparedVerdict, reason: str
@@ -331,7 +350,7 @@ async def test_contradictory_evidence_ends_a_verdict_that_is_still_valid(
     """Revoke a prior verdict when its supporting evidence becomes unreliable.
 
     Given: A full verdict before its deadline.
-    When: An unlinked posting, unsupported charge or revoked checkpoint is confirmed.
+    When: The next poll contradicts the verified account, ledger or checkpoint evidence.
     Then: The page shows this reason at once and no longer the old verdict.
     """
     repo = cash_verdict.repository

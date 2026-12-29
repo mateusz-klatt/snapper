@@ -23,6 +23,7 @@ from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDispositi
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import VenueAccountObservation
+from snapper.data.models import VenueLedgerEntry
 from snapper.infrastructure.exchanges.contracts import CapabilityStatus
 from snapper.infrastructure.exchanges.contracts import NativeBalanceEntry
 from snapper.infrastructure.exchanges.contracts import NativeBalanceObservation
@@ -33,6 +34,7 @@ from tests.application.portfolio.test_kraken_margin_ledger_observer import _entr
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _executor
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _LedgerExecutor
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _page
+from tests.data.test_venue_ledger_repository import _entry as _posting
 from tests.helpers.frozen_time import freeze_time_around_running_loop
 
 seeded_wallet = cash.run
@@ -233,10 +235,55 @@ async def test_interrupted_or_inconsistent_opening_stays_incomplete(
         assert disposition.status == "refused" and disposition.reason == reason
 
 
+async def _contradict_cash_evidence(
+    run: cash._Run, client: MagicMock, start: datetime, fault: str
+) -> None:
+    """Keep the ordinary total fixed while changing a later private observation."""
+    posted = int(start.timestamp()) + 280
+    if fault in ("raw", "scale", "new_asset"):
+        totals = {"raw": "20.0000", "scale": "10.00001", "new_asset": "10.0000"}
+        assets = {"ZEUR": {"balance": totals[fault], "hold_trade": "0.0000"}}
+        if fault == "new_asset":
+            assets["NEW"] = {"balance": "1.0", "hold_trade": "0.0"}
+        client.read_account_reply.side_effect = {
+            "BalanceEx": assets,
+            "OpenPositions": {},
+            "OpenOrders": {"open": {}},
+        }.__getitem__
+    elif fault == "held":
+        client.read_native_balance_observation.return_value = NativeBalanceObservation(
+            [NativeBalanceEntry("EUR", 10.0, 7.0, 3.0)]
+        )
+    elif fault == "credit":
+        client.read_cut_trade_balance.return_value = KrakenTradeBalance(
+            "10.00", "10.00", "0", "0", "0", "0", None, "1.00"
+        )
+    elif fault == "missing":
+        earlier = _posting("absent", "1.0000")
+        earlier["wallet_public_id"] = run.scope.wallet_public_id
+        earlier["ledger_time_text"] = str(posted)
+        earlier["observed_at"] = start + timedelta(seconds=350)
+        async with run.repository.session() as session, session.begin():
+            session.add(VenueLedgerEntry(**earlier))
+    else:
+        client.read_venue_ledger_cursor_page.return_value = _page(
+            replace(_entry("in", posted), ledger_type="deposit", balance="11.0000"),
+            replace(
+                _entry("out", posted + 5),
+                ledger_type=fault,
+                amount="-1.0000",
+                balance="10.0000",
+            ),
+        )
+
+
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [
         ("raw", "cash_account_native_totals_disagree"),
+        ("scale", "balance_scale_mismatch"),
+        ("new_asset", "unknown_asset"),
+        ("missing", "stored_posting_missing"),
         ("held", "cash_account_holds_disagree"),
         ("credit", "account_capture_checks_failed"),
         ("flexlinetransfer", "flexline_posting_unsupported"),
@@ -249,7 +296,7 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
     """Distinguish a contradictory capture from a missed check on the same account.
 
     Given: Two quiet cash readings already established a fresh authoritative match.
-    When: Total cash stays equal but private reads reveal a discrepancy, holds or borrowing.
+    When: The ordinary total stays equal but private reads contradict the earlier evidence.
     Then: The old verdict remains in history and is no longer presented as authoritative.
     """
     run = seeded_wallet
@@ -270,31 +317,7 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
         assert await service._observe_account_once()
         await _assert_match(run, opening_id)
         clock.move_to(start + timedelta(seconds=400))
-        if fault == "raw":
-            client.read_account_reply.side_effect = {
-                "BalanceEx": {"ZEUR": {"balance": "20.0000", "hold_trade": "0.0000"}},
-                "OpenPositions": {},
-                "OpenOrders": {"open": {}},
-            }.__getitem__
-        elif fault == "held":
-            client.read_native_balance_observation.return_value = NativeBalanceObservation(
-                [NativeBalanceEntry("EUR", 10.0, 7.0, 3.0)]
-            )
-        elif fault == "credit":
-            client.read_cut_trade_balance.return_value = KrakenTradeBalance(
-                "10.00", "10.00", "0", "0", "0", "0", None, "1.00"
-            )
-        else:
-            posted = int(start.timestamp()) + 280
-            client.read_venue_ledger_cursor_page.return_value = _page(
-                replace(_entry("in", posted), ledger_type="deposit", balance="11.0000"),
-                replace(
-                    _entry("out", posted + 5),
-                    ledger_type=fault,
-                    amount="-1.0000",
-                    balance="10.0000",
-                ),
-            )
+        await _contradict_cash_evidence(run, client, start, fault)
         assert await service._observe_account_once()
         (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
             [run.scope.wallet_public_id]
