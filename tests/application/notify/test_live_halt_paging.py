@@ -394,11 +394,12 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     """Bound one scan pass to a single budget even across multiple hanging episodes.
 
     Given: Two released episodes and one active episode whose detail queries all
-        hang indefinitely, with the pass budget narrowed to 0.25 s for speed.
+        hang indefinitely, with the pass budget narrowed to 0.25 s and the released
+        reserve narrowed to 0.05 s for speed.
     When: ``LiveHaltPagingScanner.run_once`` executes one pass.
-    Then: The active episode runs first with concurrent detail reads, remaining
-        episodes skip once the pass budget expires, and total pass duration stays
-        near one budget instead of multiplying per query and per episode.
+    Then: The active episode runs first with concurrent detail reads, the first
+        released episode gets the bounded reserve, remaining episodes skip once the
+        reserve expires, and total pass duration stays near one budget.
     """
     now = datetime.now(UTC)
     episodes = [
@@ -434,6 +435,7 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     contradicted_reader = AsyncMock(return_value=())
     revoked_reader = AsyncMock(return_value=())
     monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 0.25)
+    monkeypatch.setattr(live_halt_paging, "_RELEASED_RESERVE_TIMEOUT_SECONDS", 0.05)
     monkeypatch.setattr(live_halt_paging, "latched_episodes", AsyncMock(return_value=episodes))
     monkeypatch.setattr(live_halt_paging, "contradicted_orders", contradicted_reader)
     monkeypatch.setattr(live_halt_paging, "read_revoked_kept_halt_orders", revoked_reader)
@@ -448,7 +450,7 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     await scanner.run_once(now)
     elapsed = time.monotonic() - started
 
-    assert seen_episodes == ["ep-active"]
+    assert seen_episodes == ["ep-active", "ep-rel-1"]
     assert elapsed < 0.75
     assert emit.await_count == 6
     assert contradicted_reader.await_count == 1

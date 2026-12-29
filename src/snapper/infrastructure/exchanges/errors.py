@@ -17,7 +17,23 @@ non-terminal UNKNOWN order event and venue verification instead of the
 REJECTED path.
 """
 
+from typing import Final
+
 from snapper.core.live_order_risk import LIVE_ORDER_NOTIONAL_CAP_EXCEEDED
+
+PAPER_STOP_ORDER_UNSUPPORTED_MESSAGE: Final[str] = (
+    "Paper trading does not support stop orders (no trigger simulation)"
+)
+
+
+class PaperStopOrderUnsupportedError(ValueError):
+    """Paper trading refuses stop orders because it has no trigger simulation."""
+
+    public_reason: Final[str] = PAPER_STOP_ORDER_UNSUPPORTED_MESSAGE
+
+    def __init__(self) -> None:
+        """Initialize with the fixed public refusal text."""
+        super().__init__(self.public_reason)
 
 
 class AmbiguousOrderCancelError(RuntimeError):

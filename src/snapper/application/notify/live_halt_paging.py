@@ -49,6 +49,8 @@ LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
 """Total monotonic time budget for all protection-detail reads in one scan pass."""
+_RELEASED_RESERVE_TIMEOUT_SECONDS: Final[float] = 1.0
+"""Shared reserve budget for released stops when the active stop exhausts the main budget."""
 _KEEPER_PAGING_TIMEOUT_SECONDS: Final[float] = 2.0
 """Time budget for optional unknown-keeper-opening paging after ordinary follow-ups."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
@@ -620,6 +622,8 @@ class LiveHaltPagingScanner:
         self._interval_seconds = interval_seconds
         self._loop_task: asyncio.Task[None] | None = None
         self._unreadable_since: dict[str, datetime] = {}
+        self._last_detail_read_seq: dict[str, int] = {}
+        self._detail_read_seq = 0
 
     async def start(self) -> None:
         """Start the scan loop, which scans once right away."""
@@ -683,14 +687,39 @@ class LiveHaltPagingScanner:
     ) -> None:
         """Report what each stop has left, with one time budget for all detail reads.
 
-        Only the reads count. A slow look at the pages of one recipient must not keep the
-        details from the others.
+        The active stop always runs first, then released stops ordered longest
+        unread first so one slow released stop cannot starve newer ones across
+        scans. When the active stop uses up the main budget, released stops still
+        share a one-second reserve in the same scan. Only the reads count. A slow
+        look at the pages of one recipient must not keep the details from the others.
         """
+        live_ids = {ep.episode_id for ep in episodes}
+        self._last_detail_read_seq = {
+            ep_id: seq for ep_id, seq in self._last_detail_read_seq.items() if ep_id in live_ids
+        }
         remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
-        for episode in sorted(episodes, key=lambda ep: not ep.active):
+        active_read = False
+        released_started = False
+        for episode in sorted(
+            episodes,
+            key=lambda ep: (not ep.active, self._last_detail_read_seq.get(ep.episode_id, 0)),
+        ):
+            if not episode.active and not released_started:
+                released_started = True
+                if active_read and remaining <= 0.0:
+                    remaining = min(
+                        _RELEASED_RESERVE_TIMEOUT_SECONDS,
+                        _PROTECTION_DETAIL_TIMEOUT_SECONDS,
+                    )
             if remaining > 0.0 and await self._protection_page_needed(episode, recipients):
+                if episode.active:
+                    active_read = True
                 started = time.monotonic()
-                details = await self._read_details(episode, remaining)
+                try:
+                    details = await self._read_details(episode, remaining)
+                finally:
+                    self._detail_read_seq += 1
+                    self._last_detail_read_seq[episode.episode_id] = self._detail_read_seq
                 remaining -= time.monotonic() - started
                 await self._page_protection(episode, recipients, now, details)
             await self._page_revoked_kept_orders(episode, now)

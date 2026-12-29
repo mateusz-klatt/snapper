@@ -1092,7 +1092,7 @@ async def test_executor_limit_refusal_fences_redelivery(
             "price-limit",
         )
         assert await repo.has_venue_event(client, "order_rejected") == (failure == "none")
-        publish.assert_any_await(order, OrderEventEnum.REJECTED)
+        publish.assert_any_await(order, OrderEventEnum.REJECTED, reason=None)
         await executor._process_order(order)
         assert not await refuse_unconfirmed_buy_price(
             repo, client, wallet_public_id=WALLET, exchange=EXCHANGE
