@@ -12,12 +12,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.margin_cash_certificate import LocalCashExecutionRow
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import Instrument
 from snapper.data.models import Order
 from snapper.data.models import Symbol
+from snapper.data.models import where_current_revision
 
 _AMOUNT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _KRAKEN_SPOT_TRADE_REFID = re.compile(r"T[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{6}")
@@ -161,7 +161,7 @@ async def load_margin_cash_execution_source(
             Execution.scope_sequence > opening_scope_sequence,
             Execution.scope_sequence <= closing_scope_sequence,
             Execution.timestamp <= as_of,
-            Execution.known_to == KNOWN_TO_MAX,
+            where_current_revision(Execution.known_to),
         )
         .order_by(Execution.scope_sequence)
     )

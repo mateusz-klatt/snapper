@@ -32,11 +32,11 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.orm import mapped_column
 
 from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
 from snapper.data.models import UUIDColumn
+from snapper.data.models import where_current_revision
 
 _TABLE: Final[str] = "portfolio_margin_cash_opening_transitions"
 _CUTOFF_TEXT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
@@ -277,7 +277,7 @@ async def _verified_opening_cut(
         model.wallet_public_id == scope.wallet_public_id,
         model.exchange == scope.exchange,
         model.mode == scope.mode,
-        model.known_to == KNOWN_TO_MAX,
+        where_current_revision(model.known_to),
         model.method == "margin_ledger_replay",
     )
     if await session.scalar(statement) is None:

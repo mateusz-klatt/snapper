@@ -9,18 +9,23 @@ from datetime import timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
+from snapper.data.margin_cash_loan_baseline import _install_loan_baseline_guards
+from snapper.data.margin_cash_loan_baseline import _values
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import create_margin_cash_loan_baseline_schema
 from snapper.data.margin_cash_loan_baseline import drop_margin_cash_loan_baseline_schema
@@ -358,26 +363,96 @@ def test_baseline_revision_schema_ignores_evolving_model(monkeypatch: pytest.Mon
         engine.dispose()
 
 
+def test_postgresql_baseline_installs_shared_function_before_its_triggers() -> None:
+    """Make metadata creation independent of when the cash cut table is created.
+
+    Given: The standalone baseline table and a PostgreSQL DDL connection.
+    When: SQLAlchemy creates that table before any cash cuts.
+    Then: The shared rejection function precedes both always-enabled mutation guards.
+    """
+    statements: list[str] = []
+
+    def record(statement: object, *args: object, **kwargs: object) -> None:
+        """Collect SQL in the order the model emits it."""
+        statements.append(str(statement))
+
+    connection = sa.create_mock_engine("postgresql://", record)
+    PortfolioMarginCashLoanBaseline.__table__.create(connection)
+    table = PortfolioMarginCashLoanBaseline.__tablename__
+    function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
+    function_ddl = (
+        f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+        "BEGIN RAISE EXCEPTION USING "
+        "MESSAGE = 'margin cash evidence is append-only: ' || TG_OP || ' forbidden', "
+        "ERRCODE = 'raise_exception', TABLE = TG_TABLE_NAME; RETURN NULL; END; $$"
+    )
+    assert statements[statements.index(function_ddl) :] == [
+        function_ddl,
+        (
+            f"CREATE TRIGGER {table}_reject_mutation BEFORE UPDATE OR DELETE ON {table} "
+            f"FOR EACH ROW EXECUTE FUNCTION {function}()"
+        ),
+        f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER {table}_reject_mutation",
+        (
+            f"CREATE TRIGGER {table}_reject_truncate BEFORE TRUNCATE ON {table} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION {function}()"
+        ),
+        f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER {table}_reject_truncate",
+    ]
+
+
 @pytest.mark.asyncio
-async def test_postgresql_append_uses_public_id_as_atomic_conflict_key() -> None:
+@pytest.mark.parametrize("concurrent_insert", [False, True])
+async def test_postgresql_append_uses_public_id_as_atomic_conflict_key(
+    concurrent_insert: bool,
+) -> None:
     """Compile the PostgreSQL retry boundary without contacting a server.
 
-    Given: A caller-owned PostgreSQL transaction and a new baseline.
+    Given: A PostgreSQL transaction where another writer may store the same baseline first.
     When: The storage operation submits its insert.
-    Then: PostgreSQL uses only the baseline ID as its idempotence arbiter.
+    Then: It arbitrates by the baseline ID and verifies the winner after a concurrent insert.
     """
     baseline = _baseline(_scope())
     session = AsyncMock(spec=AsyncSession)
     session.in_transaction.return_value = True
     session.get.return_value = None
     session.get_bind.return_value = SimpleNamespace(dialect=postgresql.dialect())
-    session.scalar.return_value = baseline.public_id
-    assert await append_margin_cash_loan_baseline(session, baseline, now=_NOW)
+    session.scalar.return_value = None if concurrent_insert else baseline.public_id
+    session.scalars.return_value = MagicMock()
+    session.scalars.return_value.one.return_value = PortfolioMarginCashLoanBaseline(
+        **_values(baseline)
+    )
+    assert await append_margin_cash_loan_baseline(session, baseline, now=_NOW) is (
+        not concurrent_insert
+    )
     statement = session.scalar.await_args.args[0]
     assert "ON CONFLICT (public_id) DO NOTHING" in str(
         statement.compile(dialect=postgresql.dialect())
     )
     session.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_loan_baseline_refuses_a_backend_without_guards() -> None:
+    """Require both physical guard installation and an atomic insert on a supported backend.
+
+    Given: A database dialect without either baseline mechanism.
+    When: Schema creation or persistence requests baseline support.
+    Then: No DDL or insert is submitted on that backend.
+    """
+    connection = MagicMock(spec=Connection)
+    connection.dialect = SimpleNamespace(name="unsupported")
+    with pytest.raises(NotImplementedError, match="guards are unsupported"):
+        _install_loan_baseline_guards(None, connection)
+    connection.execute.assert_not_called()
+
+    session = AsyncMock(spec=AsyncSession)
+    session.in_transaction.return_value = True
+    session.get.return_value = None
+    session.get_bind.return_value = connection
+    with pytest.raises(NotImplementedError, match="storage is unsupported"):
+        await append_margin_cash_loan_baseline(session, _baseline(_scope()), now=_NOW)
+    session.scalar.assert_not_awaited()
 
 
 @pytest.mark.asyncio
