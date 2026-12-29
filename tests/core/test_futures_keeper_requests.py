@@ -273,9 +273,12 @@ def test_round_binding_and_open_close_request_validation() -> None:
         ("BTC-USD-PERP", Decimal("0.0009"), Decimal("10000")),
         ("BTC-USD-PERP", Decimal("0.0004"), Decimal("90000")),
         ("BTC-USD-PERP", Decimal("0.0001"), Decimal("50000." + "1" * 80)),
+        ("BTC-USD-PERP", Decimal("0.0001"), Decimal("1e-10000000")),
+        ("ETH-USD-PERP", Decimal("0.001"), Decimal("25000." + "0" * 30 + "1")),
     ):
         with pytest.raises(KeeperRequestValidationError):
             validate_open_sizing(*bad_args)
+    validate_open_sizing("ETH-USD-PERP", Decimal("0.001"), Decimal("25000"))
 
 
 def test_canonical_decimal_text_and_conclusive_no_execution_evidence() -> None:
@@ -288,13 +291,19 @@ def test_canonical_decimal_text_and_conclusive_no_execution_evidence() -> None:
         decimals fail closed, and only conclusive negative kinds are accepted.
     """
     assert canonical_decimal_text(Decimal("50000." + "0" * 90), "reference_price") == "50000"
+    assert canonical_decimal_text(Decimal("1e5"), "reference_price") == "100000"
+    assert canonical_decimal_text(Decimal("12.3400"), "reference_price") == "12.34"
     assert canonical_decimal_text(Decimal("0.0001000"), "size") == "0.0001"
-    with pytest.raises(KeeperRequestValidationError):
-        canonical_decimal_text(Decimal("0"), "size")
-    with pytest.raises(KeeperRequestValidationError):
-        canonical_decimal_text(Decimal("NaN"), "size")
-    with pytest.raises(KeeperRequestValidationError):
-        canonical_decimal_text(Decimal("1." + "1" * 80), "reference_price")
+    for bad_dec in (
+        Decimal("0"),
+        Decimal("-1"),
+        Decimal("NaN"),
+        Decimal("1." + "1" * 80),
+        Decimal("1e-10000000"),
+        Decimal("1e10000000"),
+    ):
+        with pytest.raises(KeeperRequestValidationError):
+            canonical_decimal_text(bad_dec, "reference_price")
 
     for kind in ("send_never_invoked", "venue_expired", "venue_refused"):
         evidence = ConclusiveNoExecutionEvidence(

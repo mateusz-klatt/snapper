@@ -23,7 +23,9 @@ from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
 from datetime import timedelta
+from decimal import Context
 from decimal import Decimal
+from decimal import localcontext
 from typing import Final
 from typing import Literal
 from typing import cast
@@ -263,6 +265,10 @@ def validate_hex_digest(raw: str, label: str) -> str:
 def canonical_decimal_text(value: Decimal, label: str) -> str:
     """Serialize a positive finite Decimal without trailing zeroes within VARCHAR(80).
 
+    Computes the canonical fixed-point character width from ``Decimal.as_tuple()``
+    before constructing any string so extreme exponents fail in O(1) without large
+    allocations.
+
     Args:
         value: Positive finite decimal amount or price.
         label: Field name included in validation errors.
@@ -273,19 +279,37 @@ def canonical_decimal_text(value: Decimal, label: str) -> str:
     Raises:
         KeeperRequestValidationError: When non-finite, non-positive, or longer than 80 chars.
     """
-    if not value.is_finite() or value <= 0:
+    sign, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int) or sign or not any(digits):
         raise KeeperRequestValidationError(
             REQUEST_INVALID_PAYLOAD, f"{label} must be positive and finite"
         )
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    if len(text) > MAX_AMOUNT_TEXT_LENGTH:
+    first_nz = 0
+    while digits[first_nz] == 0:
+        first_nz += 1
+    last_nz = len(digits)
+    while last_nz > first_nz and exponent < 0 and digits[last_nz - 1] == 0:
+        last_nz -= 1
+        exponent += 1
+    sig_len = last_nz - first_nz
+    if exponent >= 0:
+        width = sig_len + exponent
+    elif sig_len + exponent > 0:
+        width = sig_len + 1
+    else:
+        width = 2 + (-exponent)
+    if width > MAX_AMOUNT_TEXT_LENGTH:
         raise KeeperRequestValidationError(
             REQUEST_INVALID_PAYLOAD,
             f"{label} canonical text exceeds {MAX_AMOUNT_TEXT_LENGTH} characters",
         )
-    return text
+    sig = "".join(str(digit) for digit in digits[first_nz:last_nz])
+    if exponent >= 0:
+        return f"{sig}{'0' * exponent}"
+    split = sig_len + exponent
+    if split > 0:
+        return f"{sig[:split]}.{sig[split:]}"
+    return f"0.{'0' * (-split)}{sig}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -516,28 +540,22 @@ def validate_open_sizing(instrument: str, size: Decimal, reference_price: Decima
         raise KeeperRequestValidationError(
             REQUEST_INVALID_PAYLOAD, f"{instrument} is not an allowed keeper contract"
         )
-    if not size.is_finite() or size <= 0:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_PAYLOAD, "size must be positive and finite"
-        )
-    if not reference_price.is_finite() or reference_price <= 0:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_PAYLOAD, "reference_price must be positive and finite"
-        )
-    if size % contract.step != 0:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_PAYLOAD, f"size must align with contract step {contract.step}"
-        )
-    if size > contract.max_size:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_PAYLOAD, f"size exceeds contract maximum {contract.max_size}"
-        )
-    if size * reference_price > MAX_VALUE_USD:
-        raise KeeperRequestValidationError(
-            REQUEST_INVALID_PAYLOAD, f"notional exceeds {MAX_VALUE_USD} USD cap"
-        )
-    canonical_decimal_text(size, "size")
-    canonical_decimal_text(reference_price, "reference_price")
+    exact_size = Decimal(canonical_decimal_text(size, "size"))
+    exact_price = Decimal(canonical_decimal_text(reference_price, "reference_price"))
+    exact_prec = 2 * MAX_AMOUNT_TEXT_LENGTH + 4
+    with localcontext(Context(prec=exact_prec)):
+        if exact_size % contract.step != 0:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, f"size must align with contract step {contract.step}"
+            )
+        if exact_size > contract.max_size:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, f"size exceeds contract maximum {contract.max_size}"
+            )
+        if exact_size * exact_price > MAX_VALUE_USD:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, f"notional exceeds {MAX_VALUE_USD} USD cap"
+            )
 
 
 @dataclass(frozen=True, slots=True)
