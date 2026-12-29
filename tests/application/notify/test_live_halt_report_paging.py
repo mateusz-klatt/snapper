@@ -1,6 +1,5 @@
 """Exercise which details of a stop are worth a page to the owner."""
 
-import asyncio
 from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
@@ -21,7 +20,6 @@ from snapper.application.trade.live_halt_protection import HaltKeptOrder
 from snapper.application.trade.live_halt_protection import HaltOpenPosition
 from snapper.application.trade.live_halt_protection import HaltProtection
 from snapper.application.trade.live_halt_protection import HaltProtectiveCancel
-from snapper.application.trade.live_halt_protection import HaltRevokedKeptOrder
 from snapper.application.trade.live_halt_protection import IncompleteHaltProtection
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
@@ -513,355 +511,163 @@ async def test_the_page_waits_for_the_orders_that_the_stop_keeps(
     assert scans.gaps() == []
 
 
-async def test_a_hanging_active_detail_read_does_not_starve_a_released_stop(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_slow_released_stop_rotates_behind_unread_released_stops_on_next_scan(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the active stop first while slicing the pass budget so a hang cannot starve others.
+    """Rotate a released stop that burned the budget behind unread released stops.
 
-    Given: A released stop with a cancelled protective order and a newer active stop whose
-        detail read hangs indefinitely.
-    When: One scan runs with a small total pass budget.
-    Then: The active stop runs first and is cut off at its slice of the pass budget; the
-        released stop runs immediately afterwards in the same scan and delivers its
-        protection report to both recipients.
+    Given: Two released stops where the first burns the whole read budget on scan 1.
+    When: Two consecutive scans run under a shared budget.
+    Then: Scan 1 reads the first stop and exhausts the budget; scan 2 reads the
+        previously unread second stop first and delivers its details.
     """
-    order = HaltProtectiveCancel(
-        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
-    )
-    released = await _latch(halt_repo)
-    await _release(halt_repo, released)
-    active = await _latch(halt_repo)
+    ep_older = await _latch(halt_repo)
+    await _release(halt_repo, ep_older)
+    ep_newer = await _latch(halt_repo)
+    await _release(halt_repo, ep_newer)
 
-    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 1.0)
+    clock = [0.0]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
     read_order: list[str] = []
 
-    async def read_protection(
-        _session: object, episode_id: str, _latched_at: datetime, **_options: object
+    async def _read(
+        _session: object,
+        episode_id: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
     ) -> HaltProtection:
-        """Hang forever on the active stop and answer immediately for the released one."""
+        del active, detail_timeout_seconds
         read_order.append(episode_id)
-        if episode_id == active:
-            await asyncio.Future()
-        return HaltProtection("known", (order,))
+        if episode_id == ep_older:
+            clock[0] += 1.2
+            return IncompleteHaltProtection()
+        clock[0] += 0.1
+        return _POSITION
 
-    async def read_kept(
-        _session: object, episode_id: str, **_options: object
-    ) -> tuple[HaltKeptOrder, ...] | None:
-        """Return no kept orders for the released stop and hang for the active one."""
-        if episode_id == active:
-            await asyncio.Future()
-        return ()
+    await scans.run(0, _read, ())
+    assert read_order == [ep_older]
+    assert scans.details() == []
 
-    await scans.run(0, read_protection, read_kept)
-    assert read_order == [active, released]
+    await scans.run(1, _read, ())
+    assert read_order == [ep_older, ep_newer, ep_older]
     assert len(scans.details()) == 2
-    assert all("BTC-USD stop reduce-only (stop-1)" in page for page in scans.details())
 
 
-async def test_two_hanging_stops_keep_active_first_and_report_both_gaps_after_five_minutes(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_active_stop_always_runs_first_even_after_recent_read(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep the active stop first on every pass while both hanging stops reach their 5m gap.
+    """Keep the active stop ahead of every released stop on every scan.
 
-    Given: A released stop with a cancelled protective order whose kept-orders read hangs,
-        and a newer active stop whose detail reads also hang.
-    When: Scans run at minutes 0 and 5 under a bounded total pass budget.
-    Then: The active stop runs first on every scan, the released stop still gets its slice
-        in the same pass, and both emit their ``.protection_gap`` alerts after five minutes.
+    Given: One released stop and one active stop whose detail read is incomplete.
+    When: Two consecutive scans run and the active stop consumes the read budget.
+    Then: The active stop still runs first on scan 2 ahead of the never-read released stop.
     """
-    order = HaltProtectiveCancel(
-        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
-    )
-    released = await _latch(halt_repo)
-    await _release(halt_repo, released)
-    active = await _latch(halt_repo)
+    released_ep = await _latch(halt_repo)
+    await _release(halt_repo, released_ep)
+    active_ep = await _latch(halt_repo)
 
-    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 0.08)
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 1.0)
+    clock = [0.0]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
+
     read_order: list[str] = []
 
-    async def read_protection(
-        _session: object, episode_id: str, _latched_at: datetime, **_options: object
+    async def _read(
+        _session: object,
+        episode_id: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
     ) -> HaltProtection:
-        """Record read order and hang for the active stop."""
+        del active, detail_timeout_seconds
         read_order.append(episode_id)
-        if episode_id == active:
-            await asyncio.Future()
-        return HaltProtection("known", (order,))
-
-    async def read_kept(
-        _session: object, episode_id: str, **_options: object
-    ) -> tuple[HaltKeptOrder, ...] | None:
-        """Hang on kept-orders reads for both stops."""
-        await asyncio.Future()
-        return None
-
-    await scans.run(0, read_protection, read_kept)
-    assert scans.gaps() == []
-
-    await scans.run(5, read_protection, read_kept)
-    gap_keys = {
-        str(call.args[0]["dedup_key"])
-        for call in scans.emit.await_args_list
-        if str(call.args[0]["dedup_key"]).endswith(".protection_gap")
-    }
-    assert read_order == [active, released, active, released]
-    assert gap_keys == {
-        f"live_halt.{active}.protection_gap",
-        f"live_halt.{released}.protection_gap",
-    }
-
-
-async def test_a_failure_on_one_stop_does_not_end_the_pass_and_released_stops_rotate(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Contain per-stop errors and rotate six released stops behind an always-first active stop.
-
-    Given: Six released stops and one active stop, plus a read failure on one released stop,
-        a revoked-kept failure, and a session failure on the active stop.
-    When: Consecutive scans run across the seven stops.
-    Then: Errors on one stop never abort the pass for other stops, the active stop always
-        runs first, and the sixth released stop rotates to the front of the released queue on
-        the next scan.
-    """
-    order = HaltProtectiveCancel(
-        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
-    )
-    released_ids: list[str] = []
-    for _ in range(6):
-        ep = await _latch(halt_repo)
-        await _release(halt_repo, ep)
-        released_ids.append(ep)
-    active = await _latch(halt_repo)
-
-    clock = SimpleNamespace(now=0.0)
-    read_order: list[str] = []
-    min_slice = (
-        live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS
-        / live_halt_paging._MAX_STOPS_PER_BUDGET_SLICE
-    )
-
-    async def read_protection(
-        _session: object, episode_id: str, _latched_at: datetime, **_options: object
-    ) -> HaltProtection:
-        """Consume one released slice per released stop and raise once on the first released."""
-        read_order.append(episode_id)
-        if episode_id != active:
-            clock.now += min_slice
-        if episode_id == released_ids[0]:
-            raise RuntimeError("detail read failed")
-        if episode_id == released_ids[-1]:
-            return HaltProtection("known", (order,))
+        clock[0] += 1.2
         return IncompleteHaltProtection()
 
-    monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
-    revoked_calls = 0
+    await scans.run(0, _read, ())
+    await scans.run(1, _read, ())
 
-    async def failing_revoked(
-        _session: object, _episode_id: str
-    ) -> tuple[HaltRevokedKeptOrder, ...]:
-        """Fail once on the first stop to verify revoked-kept isolation."""
-        nonlocal revoked_calls
-        revoked_calls += 1
-        if revoked_calls == 1:
-            raise RuntimeError("revoked read failed")
-        return ()
-
-    monkeypatch.setattr(live_halt_paging, "read_revoked_kept_halt_orders", failing_revoked)
-    await scans.run(0, read_protection, ())
-    assert read_order[0] == active
-    assert len(read_order) == 6
-    unread = [ep for ep in released_ids if ep not in read_order]
-    assert len(unread) == 1
-    assert revoked_calls == 7
-
-    read_order.clear()
-    await scans.run(1, read_protection, ())
-    assert read_order[0] == active
-    assert read_order[1] == unread[0]
-
-    session_calls = 0
-    real_session = halt_repo.session
-
-    def flaky_session() -> object:
-        """Fail session creation on the active stop detail read only."""
-        nonlocal session_calls
-        session_calls += 1
-        if session_calls == 3:
-            raise RuntimeError("pool exhausted")
-        return real_session()
-
-    monkeypatch.setattr(halt_repo, "session", flaky_session)
-    await scans.run(2, HaltProtection("known", (order,)), ())
-    assert len(scans.details()) >= 2
+    assert read_order == [active_ep, active_ep]
 
 
-async def test_a_single_cancelled_read_counts_as_missing_without_stopping_scanner(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
+async def test_released_stops_rotate_longest_unread_first_across_scans(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Keep paging when one detail read cancels on its own, while real stop() still cancels.
+    """Give every released stop a turn in longest-unread-first round-robin order.
 
-    Given: An active stop where ``read_kept_halt_orders`` raises ``CancelledError`` on its
-        own while ``read_halt_protection`` returns an open position.
-    When: Scans run at minutes 0 and 5, and then a scanner task is genuinely cancelled via
-        ``stop()`` while a read is in flight.
-    Then: The isolated cancel counts as a missing kept-orders read without ending the pass
-        and emits the gap page with the known open position at minute 5, whereas cancelling
-        the scanner task propagates ``CancelledError`` cleanly.
+    Given: Three released stops where each read exhausts the single scan budget.
+    When: Four scans run consecutively.
+    Then: Each stop is read once in the first three scans, and scan 4 returns to
+        the stop read longest ago.
     """
-    await _latch(halt_repo)
+    ep1 = await _latch(halt_repo)
+    await _release(halt_repo, ep1)
+    ep2 = await _latch(halt_repo)
+    await _release(halt_repo, ep2)
+    ep3 = await _latch(halt_repo)
+    await _release(halt_repo, ep3)
 
-    async def cancel_alone(
-        _session: object, _episode_id: str, **_options: object
-    ) -> tuple[HaltKeptOrder, ...] | None:
-        """Simulate one read being cancelled independently of the scanner task."""
-        raise asyncio.CancelledError
+    monkeypatch.setattr(live_halt_paging, "_PROTECTION_DETAIL_TIMEOUT_SECONDS", 1.0)
+    clock = [0.0]
+    monkeypatch.setattr(live_halt_paging.time, "monotonic", lambda: clock[0])
 
-    await scans.run(0, _POSITION, cancel_alone)
-    await scans.run(5, _POSITION, cancel_alone)
-    assert len(scans.gaps()) == 2
-    assert all(
-        "BTC-USD long 1.5" in page and "Kept reducing orders: unknown." in page
-        for page in scans.gaps()
-    )
+    read_order: list[str] = []
 
-    entered = asyncio.Event()
-
-    async def hang_forever() -> None:
-        """Wait until outer scanner task cancellation arrives."""
-        entered.set()
-        await asyncio.Future()
-
-    task = asyncio.create_task(
-        live_halt_paging._bounded_read(
-            hang_forever(),
-            timeout_seconds=5.0,
-            fallback=None,
-            episode_id="ep-stop",
-            label="protection",
-        )
-    )
-    await asyncio.wait_for(entered.wait(), timeout=2.0)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-
-@pytest.mark.halt_read_bound
-async def test_active_stop_keeps_full_five_second_budget_with_four_released_stops(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
-) -> None:
-    """Give the active stop its full five seconds even when four released stops exist.
-
-    Given: Four released stops and one active stop whose detail read answers with an open
-        cancel after two real seconds.
-    When: One scan runs under the production five-second detail budget.
-    Then: The active stop receives the full five-second timeout, completes after two seconds,
-        and delivers its protection page to both recipients.
-    """
-    for _ in range(4):
-        ep = await _latch(halt_repo)
-        await _release(halt_repo, ep)
-    active = await _latch(halt_repo)
-    seen_timeouts: dict[str, float] = {}
-
-    async def slow_active_read(
-        _session: object, episode_id: str, _latched_at: datetime, **options: object
+    async def _read(
+        _session: object,
+        episode_id: str,
+        _latched_at: datetime,
+        *,
+        active: bool,
+        detail_timeout_seconds: float,
     ) -> HaltProtection:
-        """Answer for the active stop after two real seconds and return nothing for released."""
-        timeout = options["detail_timeout_seconds"]
-        assert isinstance(timeout, float)
-        seen_timeouts[episode_id] = timeout
-        if episode_id == active:
-            await asyncio.sleep(2.0)
-            return HaltProtection("pending")
-        return _NOTHING
+        del active, detail_timeout_seconds
+        read_order.append(episode_id)
+        clock[0] += 1.2
+        return IncompleteHaltProtection()
 
-    await scans.run(0, slow_active_read, ())
-    assert seen_timeouts[active] == live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS == 5.0
-    assert len(scans.details()) == 2
-    assert all("pending" in page for page in scans.details())
+    for minute in range(4):
+        await scans.run(minute, _read, ())
+
+    assert len(read_order) == 4
+    assert len(set(read_order[:3])) == 3
+    assert read_order[3] == read_order[0]
 
 
-async def test_active_stop_and_revoked_alerts_finish_before_released_stop_lookups(
-    halt_repo: SQLAlchemyRepository,
-    scans: _Scans,
-    monkeypatch: pytest.MonkeyPatch,
+async def test_prunes_read_order_history_for_expired_episodes(
+    halt_repo: SQLAlchemyRepository, scans: _Scans, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Complete the active stop and its revoked-kept alerts before touching released stops.
+    """Drop read-order tracking entries once an episode leaves the active scan horizon.
 
-    Given: Two released stops and one active stop that has both an open position and a
-        revoked kept order.
-    When: One scan runs while recording the order of sent-page lookups, detail reads, and
-        revoked-kept alerts.
-    Then: The active stop's detail read, protection alert, and revoked-kept alert all finish
-        before any sent-page lookup or detail read for a released stop begins.
+    Given: Two released stops read on scan 1, one of which later falls outside the
+        24-hour paging horizon on scan 2.
+    When: Scan 2 runs with only the newer episode in scope.
+    Then: The expired episode is pruned while the live episode remains tracked.
     """
-    released_one = await _latch(halt_repo)
-    await _release(halt_repo, released_one)
-    released_two = await _latch(halt_repo)
-    await _release(halt_repo, released_two)
-    active = await _latch(halt_repo)
+    old_ep = await _latch(halt_repo)
+    await _release(halt_repo, old_ep)
+    new_ep = await _latch(halt_repo)
+    await _release(halt_repo, new_ep)
 
-    events: list[str] = []
-    real_check_dedup = live_halt_paging.check_dedup_since
+    await scans.run(0, IncompleteHaltProtection(), ())
+    assert set(scans._scanner._last_detail_read_seq) == {old_ep, new_ep}
 
-    async def tracked_dedup(
-        *, repo: Repository, user_public_id: str, dedup_key: str, since: datetime
-    ) -> bool:
-        """Record when sent-page lookups touch released stops."""
-        for rel in (released_one, released_two):
-            if dedup_key == f"live_halt.{rel}.protection":
-                events.append(f"released_lookup:{rel}")
-        return await real_check_dedup(
-            repo=repo, user_public_id=user_public_id, dedup_key=dedup_key, since=since
+    only_new = [
+        live_halt_paging.LatchedEpisode(
+            episode_id=new_ep,
+            latched_at=scans._start,
+            reason="manual",
+            actor_kind="owner",
+            actor="owner-1",
+            active=False,
         )
+    ]
+    monkeypatch.setattr(live_halt_paging, "latched_episodes", AsyncMock(return_value=only_new))
 
-    async def tracked_protection(
-        _session: object, episode_id: str, _latched_at: datetime, **_options: object
-    ) -> HaltProtection:
-        """Record detail read order and return an open position for the active stop."""
-        events.append(f"detail_read:{'active' if episode_id == active else episode_id}")
-        return _POSITION if episode_id == active else _NOTHING
-
-    revoked_order = HaltRevokedKeptOrder(
-        "cmd-rev-1",
-        HALT_WALLET,
-        "kraken",
-        "BTC-USD",
-        "exit-rev-1",
-        "venue-rev-1",
-        "limit",
-        True,
-        "position_closed",
-    )
-
-    async def tracked_revoked(
-        _session: object, episode_id: str
-    ) -> tuple[HaltRevokedKeptOrder, ...]:
-        """Record revoked-kept read order and return one revoked order for the active stop."""
-        events.append(f"revoked:{'active' if episode_id == active else episode_id}")
-        return (revoked_order,) if episode_id == active else ()
-
-    monkeypatch.setattr(live_halt_paging, "check_dedup_since", tracked_dedup)
-    monkeypatch.setattr(live_halt_paging, "read_revoked_kept_halt_orders", tracked_revoked)
-    await scans.run(0, tracked_protection, ())
-
-    active_read_idx = events.index("detail_read:active")
-    active_revoked_idx = events.index("revoked:active")
-    first_released_idx = min(
-        idx for idx, item in enumerate(events) if item.startswith("released_lookup:")
-    )
-    assert active_read_idx < active_revoked_idx < first_released_idx
-    assert len(scans.details()) == 2
-    assert any(
-        "live_halt.kept_cancelled." in str(call.args[0]["dedup_key"])
-        for call in scans.emit.await_args_list
-    )
+    await scans.run(1, IncompleteHaltProtection(), ())
+    assert set(scans._scanner._last_detail_read_seq) == {new_ep}

@@ -45,15 +45,11 @@ LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
-"""Time budget for the active stop, and separately for all released stops in one scan."""
-_MAX_STOPS_PER_BUDGET_SLICE: Final[int] = 5
-"""Maximum released stops dividing the released budget before rotation carries to the next scan."""
+"""Total monotonic time budget for all protection-detail reads in one scan pass."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 """Use the order's lifetime for evidence that can reappear after any latch."""
-_NEVER_READ: Final[datetime] = datetime.min.replace(tzinfo=UTC)
-"""Sort sentinel placing stops whose details have never been read ahead of read ones."""
 _ALERT_BODY_MAX_CHARS: Final[int] = 500
 """Match ``alert_events.body`` (``String(500)``), stricter than ``AlertEventData`` (512)."""
 
@@ -556,58 +552,6 @@ def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltPro
     )
 
 
-def _is_task_cancelling() -> bool:
-    """Return True only when the running asyncio task itself is being cancelled."""
-    task = asyncio.current_task()
-    return task is not None and task.cancelling() > 0
-
-
-async def _bounded_read[T](
-    coro: Awaitable[T],
-    *,
-    timeout_seconds: float,
-    fallback: T,
-    episode_id: str,
-    label: str,
-) -> T:
-    """Run one read within ``timeout_seconds``, treating read-only failures as missing.
-
-    Re-raises ``CancelledError`` only when the scanner's own task is being
-    cancelled; a read cancelled on its own counts as missing for that stop.
-
-    Args:
-        coro: Read coroutine to await.
-        timeout_seconds: Timeout limit in seconds.
-        fallback: Missing sentinel returned on timeout, isolated cancel, or error.
-        episode_id: Halt episode identifier for error logs.
-        label: Short description of the read for error logs.
-
-    Returns:
-        The read result, or ``fallback`` when the read times out, cancels on
-        its own, or fails.
-    """
-    try:
-        async with asyncio.timeout(timeout_seconds):
-            return await coro
-    except asyncio.CancelledError:
-        if _is_task_cancelling():
-            raise
-        logger.error(
-            "live_halt_paging: {} read for {} cancelled, continuing pass",
-            label,
-            episode_id,
-        )
-        return fallback
-    except Exception as exc:
-        logger.error(
-            "live_halt_paging: {} read for {} failed ({}), continuing pass",
-            label,
-            episode_id,
-            type(exc).__name__,
-        )
-        return fallback
-
-
 class LiveHaltPagingScanner:
     """Page every recipient once per latched episode."""
 
@@ -630,7 +574,8 @@ class LiveHaltPagingScanner:
         self._interval_seconds = interval_seconds
         self._loop_task: asyncio.Task[None] | None = None
         self._unreadable_since: dict[str, datetime] = {}
-        self._last_detail_read_at: dict[str, datetime] = {}
+        self._last_detail_read_seq: dict[str, int] = {}
+        self._detail_read_seq = 0
 
     async def start(self) -> None:
         """Start the scan loop, which scans once right away."""
@@ -682,95 +627,32 @@ class LiveHaltPagingScanner:
     async def _follow_up(
         self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime
     ) -> None:
-        """Report what each stop has left: active stop first in full, then released stops.
+        """Report what each stop has left, with one time budget for all detail reads.
 
-        The active stop always runs first and completely with its full five-second
-        detail budget (details, protection alerts, and revoked-kept alerts), never
-        waiting behind released-stop lookups or reads. Released stops then share a
-        separate budget of their own, least-recently-read first, with a per-stop
-        limit covering both sent-page lookups and detail reads. The released-stop
-        turn order lives in memory and starts again after every process restart.
-        Only the reads count for the active stop: a slow look at sent pages must
-        not keep details from recipients.
+        The active stop always runs first, then released stops ordered longest
+        unread first so one slow released stop cannot starve newer ones across
+        scans. Only the reads count. A slow look at the pages of one recipient
+        must not keep the details from the others.
         """
-        active_episodes = [ep for ep in episodes if ep.active]
-        released_episodes = sorted(
-            (ep for ep in episodes if not ep.active),
-            key=lambda ep: self._last_detail_read_at.get(ep.episode_id, _NEVER_READ),
-        )
-        for episode in active_episodes:
-            await self._follow_up_active(episode, recipients, now)
-        await self._follow_up_released(released_episodes, recipients, now)
-
-    async def _follow_up_active(
-        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
-    ) -> None:
-        """Handle one active stop completely with its full detail budget."""
-        if await self._protection_page_needed(episode, recipients):
-            details = await self._read_details(episode, _PROTECTION_DETAIL_TIMEOUT_SECONDS)
-            await self._run_stop_step(
-                episode.episode_id,
-                "protection paging",
-                self._page_protection(episode, recipients, now, details),
-            )
-        await self._run_stop_step(
-            episode.episode_id,
-            "revoked kept orders",
-            self._page_revoked_kept_orders(episode, now),
-        )
-
-    async def _follow_up_released(
-        self,
-        released_episodes: list[LatchedEpisode],
-        recipients: dict[str, str | None],
-        now: datetime,
-    ) -> None:
-        """Handle released stops under their own rotating budget after the active stop."""
+        live_ids = {ep.episode_id for ep in episodes}
+        self._last_detail_read_seq = {
+            ep_id: seq for ep_id, seq in self._last_detail_read_seq.items() if ep_id in live_ids
+        }
         remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
-        min_slice = _PROTECTION_DETAIL_TIMEOUT_SECONDS / _MAX_STOPS_PER_BUDGET_SLICE
-        for idx, episode in enumerate(released_episodes):
-            if remaining > 0.0:
-                left = len(released_episodes) - idx
-                budget = min(remaining, max(remaining / left, min_slice))
-                self._last_detail_read_at[episode.episode_id] = now
+        for episode in sorted(
+            episodes,
+            key=lambda ep: (not ep.active, self._last_detail_read_seq.get(ep.episode_id, 0)),
+        ):
+            if remaining > 0.0 and await self._protection_page_needed(episode, recipients):
                 started = time.monotonic()
-                needed = await _bounded_read(
-                    self._protection_page_needed(episode, recipients),
-                    timeout_seconds=budget,
-                    fallback=False,
-                    episode_id=episode.episode_id,
-                    label="sent-page lookup",
-                )
-                elapsed_lookup = time.monotonic() - started
-                remaining -= elapsed_lookup
-                read_budget = budget - elapsed_lookup
-                if needed and read_budget > 0.0:
-                    read_started = time.monotonic()
-                    details = await self._read_details(episode, read_budget)
-                    remaining -= time.monotonic() - read_started
-                    await self._run_stop_step(
-                        episode.episode_id,
-                        "protection paging",
-                        self._page_protection(episode, recipients, now, details),
-                    )
-            await self._run_stop_step(
-                episode.episode_id,
-                "revoked kept orders",
-                self._page_revoked_kept_orders(episode, now),
-            )
-
-    @staticmethod
-    async def _run_stop_step(episode_id: str, step: str, action: Awaitable[None]) -> None:
-        """Contain per-stop follow-up errors so one stop cannot abort the pass."""
-        try:
-            await action
-        except Exception as exc:
-            logger.error(
-                "live_halt_paging: {} for {} failed ({}), continuing pass",
-                step,
-                episode_id,
-                type(exc).__name__,
-            )
+                try:
+                    details = await self._read_details(episode, remaining)
+                finally:
+                    self._detail_read_seq += 1
+                    self._last_detail_read_seq[episode.episode_id] = self._detail_read_seq
+                remaining -= time.monotonic() - started
+                await self._page_protection(episode, recipients, now, details)
+            await self._page_revoked_kept_orders(episode, now)
 
     async def _page_contradicted(self, now: datetime) -> None:
         """Page once per contradicted order, only to its wallet's owners and to resetters."""
@@ -817,47 +699,23 @@ class LiveHaltPagingScanner:
     async def _read_details(
         self, episode: LatchedEpisode, timeout_seconds: float
     ) -> tuple[HaltProtection, tuple[HaltKeptOrder, ...] | None]:
-        """Read what the stop has done to orders, and what is still open.
-
-        Contains per-read timeouts and unexpected session failures so one failing
-        stop cannot end the pass for the remaining stops.
-        """
-        try:
-            async with self._repo.session() as session:
-                protection, kept_orders = await asyncio.gather(
-                    _bounded_read(
-                        read_halt_protection(
-                            session,
-                            episode.episode_id,
-                            episode.latched_at,
-                            active=episode.active,
-                            detail_timeout_seconds=timeout_seconds,
-                        ),
-                        timeout_seconds=timeout_seconds,
-                        fallback=IncompleteHaltProtection(),
-                        episode_id=episode.episode_id,
-                        label="protection",
-                    ),
-                    _bounded_read(
-                        read_kept_halt_orders(
-                            session,
-                            episode.episode_id,
-                            detail_timeout_seconds=timeout_seconds,
-                        ),
-                        timeout_seconds=timeout_seconds,
-                        fallback=None,
-                        episode_id=episode.episode_id,
-                        label="kept orders",
-                    ),
-                )
-            return protection, kept_orders
-        except Exception as exc:
-            logger.error(
-                "live_halt_paging: detail session for {} failed ({}), continuing pass",
-                episode.episode_id,
-                type(exc).__name__,
+        """Read what the stop has done to orders, and what is still open."""
+        async with self._repo.session() as session:
+            protection, kept_orders = await asyncio.gather(
+                read_halt_protection(
+                    session,
+                    episode.episode_id,
+                    episode.latched_at,
+                    active=episode.active,
+                    detail_timeout_seconds=timeout_seconds,
+                ),
+                read_kept_halt_orders(
+                    session,
+                    episode.episode_id,
+                    detail_timeout_seconds=timeout_seconds,
+                ),
             )
-            return IncompleteHaltProtection(), None
+        return protection, kept_orders
 
     async def _page_protection(
         self,
@@ -868,14 +726,10 @@ class LiveHaltPagingScanner:
     ) -> None:
         """Send one page with all details, and before that one about a gap in them.
 
-        A complete read that finds nothing to report sends no page, also after a gap.
-        A pure read gap on a released stop also stays silent (``gap and episode.active``):
-        whoever released the stop has already reviewed Kraken, so a gap in Snapper's
-        own read afterwards gives them nothing to act on unless an open cancel or
-        confirmed order/position was found. What was read during a stop is only
-        reported during the stop: the reads see current orders and positions, which
-        may be new ones after a release. The next scan then reads what a released
-        stop has left.
+        A complete read that finds nothing to report sends no page, also after a gap. What
+        was read during a stop is only reported during the stop: the reads see current
+        orders and positions, which may be new ones after a release. The next scan then
+        reads what a released stop has left.
         """
         protection, kept_orders = details
         gap = isinstance(protection, IncompleteHaltProtection) or kept_orders is None
