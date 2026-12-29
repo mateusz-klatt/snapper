@@ -56,15 +56,25 @@
 
 		handle /assets/* {
 			root * /srv/dist
-			header Cache-Control "public, max-age=31536000, immutable"
+			header Cache-Control "no-store"
+			header {
+				Cache-Control "public, max-age=31536000, immutable"
+				match status 200 206 304
+			}
 			file_server
 		}
 
 		handle {
 			root * /srv/dist
-			try_files {path} /index.html
-			header Cache-Control "no-cache"
-			file_server
+			route {
+				try_files {path} /index.html
+				@entry path / /index.html
+				request_header @entry -If-Modified-Since
+				request_header @entry -If-None-Match
+				header Cache-Control "no-cache"
+				header @entry Cache-Control "no-store"
+				file_server
+			}
 		}
 	}
 
