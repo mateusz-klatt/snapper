@@ -308,6 +308,7 @@ from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.live_halt_store import read_fenced_live_halt
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
+from snapper.data.models import AiAgentUsageReport
 from snapper.data.models import AiDelegate
 from snapper.data.models import AiResearchRound
 from snapper.data.models import AiReview
@@ -439,6 +440,7 @@ from snapper.data.repository_types import AccrualLedgerInsertRow
 from snapper.data.repository_types import AccrualLedgerRow
 from snapper.data.repository_types import AccrualRetirementScope
 from snapper.data.repository_types import ActiveCandlePriceRow
+from snapper.data.repository_types import AiAgentUsageReportRow
 from snapper.data.repository_types import AiDelegateRow
 from snapper.data.repository_types import AiResearchRoundInsertRow
 from snapper.data.repository_types import AiResearchRoundRow
@@ -12139,6 +12141,25 @@ class Repository(ABC):
     @abstractmethod
     async def get_market_view_source(self, source_public_id: str) -> MarketViewSourceRow | None:
         """Fetch one source citation by its externally citable public ID."""
+        ...
+
+    @abstractmethod
+    async def insert_ai_agent_usage_report(self, row: AiAgentUsageReportRow) -> bool:
+        """Append a report, returning false for a retry of the same agent and report ID."""
+        ...
+
+    @abstractmethod
+    async def list_ai_agent_usage_reports(
+        self, *, since: datetime, until: datetime, limit: int
+    ) -> list[AiAgentUsageReportRow]:
+        """Return at most limit reports in the inclusive time window, newest first."""
+        ...
+
+    @abstractmethod
+    async def get_ai_agent_usage_report_for_answer(
+        self, role: Literal["review", "research"], answer_public_id: str
+    ) -> AiAgentUsageReportRow | None:
+        """Return the first persisted report linked to an answer of the requested role."""
         ...
 
     @abstractmethod
@@ -46792,6 +46813,63 @@ class SQLAlchemyRepository(Repository):
             if row is None:
                 return None
             return self._market_view_source_row_from_orm(row)
+
+    @staticmethod
+    def _ai_agent_usage_report_row(report: AiAgentUsageReport) -> AiAgentUsageReportRow:
+        """Project one model from the append-only report table."""
+        return AiAgentUsageReportRow(
+            agent_public_id=report.agent_public_id,
+            report_public_id=report.report_public_id,
+            role=report.role,
+            observed_at=report.observed_at,
+            answer_public_id=report.answer_public_id,
+            report=report.report,
+        )
+
+    async def insert_ai_agent_usage_report(self, row: AiAgentUsageReportRow) -> bool:
+        """Append a report without replacing the original on concurrent retries."""
+        statement = self._build_conflict_do_nothing_statement(
+            AiAgentUsageReport, [row], ["agent_public_id", "report_public_id"]
+        )
+        if statement is None:
+            raise NotImplementedError("AI usage reports require a SQLite or PostgreSQL database")
+        return await self._execute_upsert_statement(statement, None) == 1
+
+    async def list_ai_agent_usage_reports(
+        self, *, since: datetime, until: datetime, limit: int
+    ) -> list[AiAgentUsageReportRow]:
+        """Return bounded recent reports in stable descending observation order."""
+        if limit <= 0:
+            return []
+        statement = (
+            select(AiAgentUsageReport)
+            .where(
+                AiAgentUsageReport.observed_at >= since,
+                AiAgentUsageReport.observed_at <= until,
+            )
+            .order_by(AiAgentUsageReport.observed_at.desc(), AiAgentUsageReport.id.desc())
+            .limit(limit)
+        )
+        async with self.session() as s:
+            rows = (await s.scalars(statement)).all()
+            return [self._ai_agent_usage_report_row(row) for row in rows]
+
+    async def get_ai_agent_usage_report_for_answer(
+        self, role: Literal["review", "research"], answer_public_id: str
+    ) -> AiAgentUsageReportRow | None:
+        """Read the first persisted report for a verified answer link."""
+        statement = (
+            select(AiAgentUsageReport)
+            .where(
+                AiAgentUsageReport.role == role,
+                AiAgentUsageReport.answer_public_id == answer_public_id,
+            )
+            .order_by(AiAgentUsageReport.id)
+            .limit(1)
+        )
+        async with self.session() as s:
+            row = (await s.scalars(statement)).first()
+            return self._ai_agent_usage_report_row(row) if row is not None else None
 
     async def get_ai_delegate_by_user_public_id(self, user_public_id: str) -> AiDelegateRow | None:
         """Lookup operational :class:`AiDelegate` row by user_public_id."""

@@ -55,10 +55,15 @@ def _clean_path(scope: Scope) -> str:
     return str(scope.get("path", "")).split("?", 1)[0]
 
 
-def _exception_detail(exc: Exception, path: str) -> str:
-    """Describe a request exception for the control row without leaking credentials.
+def _has_sensitive_request_body(path: str) -> bool:
+    """Keep raw OAuth and agent subscription telemetry bodies out of the audit log."""
+    return is_oauth_credential_path(path) or path.rstrip("/").endswith("/ai-reviews/agent-usage")
 
-    On a credential endpoint the exception message can carry submitted values,
+
+def _exception_detail(exc: Exception, path: str) -> str:
+    """Describe a request exception for the control row without leaking private inputs.
+
+    On a sensitive endpoint the exception message can carry submitted values,
     for example a database error that echoes its bound parameters, so only the
     exception class is recorded there.
 
@@ -67,9 +72,9 @@ def _exception_detail(exc: Exception, path: str) -> str:
         path: Request path without query string.
 
     Returns:
-        ``ClassName`` on credential paths, otherwise ``ClassName: message``.
+        ``ClassName`` on sensitive paths, otherwise ``ClassName: message``.
     """
-    if is_oauth_credential_path(path):
+    if _has_sensitive_request_body(path):
         return type(exc).__name__
     return f"{type(exc).__name__}: {exc}"
 
@@ -214,6 +219,8 @@ class ClientProvenanceMiddleware:
             method: HTTP method (str or bytes).
         """
         body_chunks: list[bytes] = []
+        path = _clean_path(scope)
+        capture_body = not _has_sensitive_request_body(path)
         status_code: int = 200
         outcome = "ok"
         detail: str | None = None
@@ -221,7 +228,7 @@ class ClientProvenanceMiddleware:
         async def wrapping_receive() -> Message:
             """Intercept body chunks for inspection, then replay them."""
             message = await receive()
-            if message.get("type") == "http.request":
+            if capture_body and message.get("type") == "http.request":
                 body_chunks.append(message.get("body", b""))
             return message
 
@@ -238,13 +245,12 @@ class ClientProvenanceMiddleware:
             await self.app(scope, wrapping_receive, wrapping_send)
         except Exception as exc:
             outcome = "exception"
-            detail = _exception_detail(exc, _clean_path(scope))
+            detail = _exception_detail(exc, path)
             raise
         finally:
             full_body = b"".join(body_chunks)
-            path = _clean_path(scope)
             payload_dict: JsonObject | None = None
-            if full_body and not is_oauth_credential_path(path):
+            if full_body:
                 payload_dict = self._inspect_provenance(full_body, path)
             await self._record_control(
                 path=path,
