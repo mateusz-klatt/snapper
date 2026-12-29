@@ -19,9 +19,7 @@ _NATIVE_FORMAT = "kraken_native_cursor_v1"
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 
-def _later_posting_times(
-    closing: MarginCashCutLineage, terminal: VenueLedgerWindowObservation, dialect: str
-) -> Select[str]:
+def _later_posting_times(terminal: VenueLedgerWindowObservation, dialect: str) -> Select[str]:
     """Select only first observations from later native passes of the same ledger."""
     entry = VenueLedgerEntry
     receipt = VenueLedgerWindowObservation
@@ -42,9 +40,9 @@ def _later_posting_times(
             ),
         )
         .where(
-            entry.wallet_public_id == closing.wallet_public_id,
-            entry.exchange == closing.terminal_receipt.exchange,
-            entry.mode == closing.terminal_receipt.mode,
+            entry.wallet_public_id == terminal.wallet_public_id,
+            entry.exchange == terminal.exchange,
+            entry.mode == terminal.mode,
             receipt.started_at > terminal.started_at,
             document["format"].as_string() == _NATIVE_FORMAT,
         )
@@ -72,14 +70,39 @@ async def margin_cash_has_late_postings(
     Returns:
         True if a new posting or malformed timestamp invalidates the interval.
     """
-    start = opening.terminal_receipt.window_start
-    statement = _later_posting_times(closing, terminal, session.get_bind().dialect.name)
+    return await margin_cash_interval_has_late_postings(
+        session, terminal, start=opening.terminal_receipt.window_start, end=closing.cutoff
+    )
+
+
+async def margin_cash_interval_has_late_postings(
+    session: AsyncSession,
+    terminal: VenueLedgerWindowObservation,
+    *,
+    start: int | Decimal,
+    end: Decimal,
+    include_start: bool = False,
+) -> bool:
+    """Detect late native ledger evidence within one already certified interval.
+
+    Args:
+        session: Caller-owned snapshot or fenced write transaction.
+        terminal: Exact closing native receipt identifying the ledger scope and earlier read.
+        start: Historical opening wire second or original dated witness time.
+        end: Inclusive native cutoff of the historical closing receipt.
+        include_start: Include the exact witness instant in a dated loan interval.
+
+    Returns:
+        True when a late posting or an invalid native timestamp contradicts the coverage.
+    """
+    statement = _later_posting_times(terminal, session.get_bind().dialect.name)
     timestamps = await session.stream_scalars(statement.execution_options(yield_per=128))
     try:
         async for text in timestamps:
             if len(text) > 64 or _TIME_LEXEME.fullmatch(text) is None:
                 return True
-            if start < Decimal(text) <= closing.cutoff:
+            stamp = Decimal(text)
+            if stamp <= end and (start < stamp or (include_start and start == stamp)):
                 return True
         return False
     finally:

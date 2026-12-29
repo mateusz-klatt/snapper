@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from datetime import tzinfo
 from pathlib import Path
 from uuid import uuid7
 
@@ -14,6 +15,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio import margin_cash_processing
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.margin_cash_processing import MarginCashAssetCatalog
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
@@ -23,6 +25,7 @@ from snapper.application.portfolio.margin_cash_writer import prepare_pending_mar
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data import repository as repository_module
 from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
@@ -30,6 +33,8 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
+from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingScope
@@ -348,6 +353,86 @@ async def _process(
         evaluation_sequence_id=sequence,
         asset_catalog=_CATALOG,
     )
+
+
+async def test_promoted_checkpoint_prepares_and_reverifies_a_close_after_the_initial_day(
+    run: _Run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use a promoted checkpoint for both preparation and the fenced proof callback.
+
+    Given: Two committed cash cuts separated by a continuous 21-hour native history.
+    When: The exact matched close is promoted and the next cut arrives after 25 hours.
+    Then: The closing write uses the promoted receipt and preserves the original dated link.
+    """
+    wallet = run.scope.wallet_public_id
+    current_time = run.origin
+
+    class CashClock(datetime):
+        """Use the retained cycle clock inside the application and repository writer."""
+
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            """Return the active captured instant in the requested timezone."""
+            return (
+                current_time.astimezone(tz) if tz is not None else current_time.replace(tzinfo=None)
+            )
+
+    monkeypatch.setattr(margin_cash_processing, "datetime", CashClock)
+    monkeypatch.setattr(repository_module, "datetime", CashClock)
+    first = await _record_cycle(run, _Cycle(1, 90, 0, 105))
+    current_time = first.receipt.observed_at + timedelta(seconds=1)
+    assert (
+        await _process(run, first.receipt, first.pending.public_id, 1)
+    ).status == "opening_recorded"
+    checkpoint_end = 21 * 3600
+    candidate = await _record_cycle(run, _Cycle(2, checkpoint_end - 15, 105, checkpoint_end), first)
+    current_time = candidate.receipt.observed_at + timedelta(seconds=1)
+    result = await _process(run, candidate.receipt, candidate.pending.public_id, 2)
+    assert result.status == "matched", result.reason
+    assert result.evaluation is not None
+    certificate_id = result.evaluation.get("margin_certificate_public_id")
+    assert certificate_id is not None
+    async with run.repository.session() as session, session.begin():
+        checkpoint = await advance_margin_cash_matched_checkpoint(
+            session,
+            MarginCashOpeningScope(
+                wallet, run.scope.method_config_public_id, run.scope.method_config_revision_id
+            ),
+            certificate_public_id=certificate_id,
+            now=current_time,
+        )
+        assert (
+            checkpoint is not None
+            and checkpoint.opening_cut_public_id == candidate.pending.public_id
+        )
+
+    final_end = 25 * 3600
+    final = await _record_cycle(
+        run, _Cycle(3, final_end - 15, checkpoint_end, final_end), candidate
+    )
+    current_time = final.receipt.observed_at + timedelta(seconds=1)
+    request = margin_cash_processing._Processing(
+        run.repository,
+        wallet,
+        final.receipt,
+        current_time,
+        {
+            "pending_capture_public_id": final.pending.public_id,
+            "evaluated_at": final.receipt.observed_at,
+            "evaluation_session_id": run.evaluation_session_id,
+            "evaluation_sequence_id": 3,
+        },
+        _CATALOG,
+    )
+    prepared = await margin_cash_processing._prepare(request)
+    assert isinstance(prepared, margin_cash_processing._PreparedVerdict)
+    assert prepared.evidence.certificate["opening_cut_public_id"] == candidate.pending.public_id
+    assert prepared.evidence.certificate["evaluation_status"] == "matched"
+    assert prepared.evidence.loan_evidence.baseline_public_id == run.baseline_id
+    async with run.repository.session() as session, session.begin():
+        verified = await prepared.evidence.reverify(session, final.pending, current_time)
+    assert verified.loan_evidence == prepared.evidence.loan_evidence
+    assert verified.native_manifest_ref == prepared.evidence.certificate["native_manifest_ref"]
 
 
 async def _assert_opening(run: _Run, first: _RecordedCycle) -> None:

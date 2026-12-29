@@ -50,6 +50,15 @@ class MarginCashCutLineage:
 
 
 @dataclass(frozen=True, slots=True)
+class MarginCashOpeningPromotion:
+    """The exact matched certificate that activated an existing closing cut as an opening."""
+
+    opening_cut_public_id: str
+    previous_opening_cut_public_id: str
+    source_certificate_public_id: str
+
+
+@dataclass(frozen=True, slots=True)
 class MarginCashCertificateLineage:
     """Identity and authority of one cash comparison between certified cuts."""
 
@@ -60,6 +69,7 @@ class MarginCashCertificateLineage:
     native_manifest_ref: str
     evaluation_status: Literal["matched", "mismatched"]
     authoritative_until: datetime
+    opening_promotion: MarginCashOpeningPromotion | None = None
 
 
 @dataclass(frozen=True, slots=True)

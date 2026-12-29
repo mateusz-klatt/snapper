@@ -23,14 +23,19 @@ from snapper.application.portfolio.margin_cash_lineage import margin_cash_certif
 from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
 from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
+from snapper.data.margin_cash_lineage_types import MarginCashOpeningPromotion
 from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 from snapper.data.margin_cash_native_authority import margin_cash_has_late_postings
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import advance_margin_cash_opening
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
+from snapper.data.margin_cash_opening_store import load_margin_cash_opening_promotion
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
+from snapper.data.margin_cash_opening_store import margin_cash_read_retains_opening
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingDisposition
 from snapper.data.margin_cash_pending import load_margin_cash_pending
@@ -537,7 +542,15 @@ def _certificate_row(certificate: PortfolioMarginCashCertificate) -> MarginCashC
 async def require_exact_margin_cash_verdict_replay(
     session: AsyncSession, write: MarginCashVerdictWrite
 ) -> None:
-    """Reject changed cut or certificate evidence behind an existing verdict identity."""
+    """Reject changed cut or certificate evidence behind an existing verdict identity.
+
+    Args:
+        session: Caller-owned transaction holding the exact committed evidence.
+        write: Proposed replay of the immutable closing cut and certificate.
+
+    Raises:
+        RuntimeError: When the replay differs from the stored evidence.
+    """
     stored_cut = await session.get(PortfolioMarginCashCut, write.closing["public_id"])
     stored_certificate = await session.get(
         PortfolioMarginCashCertificate, write.certificate["public_id"]
@@ -592,6 +605,16 @@ async def _load_terminal_receipt(
     )
 
 
+async def _load_opening_promotion(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> MarginCashOpeningPromotion | None:
+    """Treat contradictory durable promotion evidence as invalid certificate lineage."""
+    try:
+        return await load_margin_cash_opening_promotion(session, opening)
+    except ValueError as exc:
+        raise RuntimeError("Stored margin cash checkpoint provenance is inconsistent") from exc
+
+
 async def load_margin_cash_certificate_lineage(
     session: AsyncSession, certificate_public_id: str
 ) -> MarginCashCertificateLineage | None:
@@ -610,6 +633,14 @@ async def load_margin_cash_certificate_lineage(
     Raises:
         RuntimeError: When stored evidence is inconsistent.
     """
+    sources = await _load_certificate_sources(session, certificate_public_id)
+    return sources[0] if sources is not None else None
+
+
+async def _load_certificate_sources(
+    session: AsyncSession, certificate_public_id: str
+) -> tuple[MarginCashCertificateLineage, PortfolioMarginCashCut] | None:
+    """Return validated lineage together with the opening row for source revalidation."""
     try:
         public_id = str(UUID(certificate_public_id))
     except ValueError as exc:
@@ -621,13 +652,15 @@ async def load_margin_cash_certificate_lineage(
     closing = await session.get(PortfolioMarginCashCut, certificate.closing_cut_public_id)
     if opening is None or closing is None:
         raise RuntimeError("Stored margin cash certificate lacks its exact cuts")
-    return margin_cash_certificate_lineage(
+    lineage = margin_cash_certificate_lineage(
         _certificate_row(certificate),
         _cut_row(opening),
         _cut_row(closing),
         opening_receipt=await _load_terminal_receipt(session, opening),
         closing_receipt=await _load_terminal_receipt(session, closing),
+        opening_promotion=await _load_opening_promotion(session, opening),
     )
+    return lineage, opening
 
 
 async def _credential_is_current(
@@ -714,6 +747,39 @@ async def _published_account_is_current(
     return original is not None and await _current_account_agrees(session, original)
 
 
+async def _opening_is_current(
+    session: AsyncSession,
+    head: MarginCashOpeningTransition | None,
+    lineage: MarginCashCertificateLineage,
+    config: PortfolioReconciliationMethodConfig,
+) -> bool:
+    """Allow the certificate's own immediate promotion under its original method scope."""
+    if head is None or (
+        head.scope.wallet_public_id,
+        head.scope.method_config_public_id,
+        head.scope.method_config_revision_id,
+    ) != (config.wallet_public_id, config.public_id, config.id):
+        return False
+    if head.opening_cut_public_id == lineage.opening.public_id:
+        return True
+    if head.opening_cut_public_id != lineage.closing.public_id:
+        return False
+    promoted = await session.get(PortfolioMarginCashCut, head.opening_cut_public_id)
+    return promoted is not None and margin_cash_read_retains_opening(
+        head, lineage, await _load_opening_promotion(session, promoted)
+    )
+
+
+async def _inherited_sources_are_current(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> bool:
+    """Check the certificate's inherited prefix separately from its live execution watermark."""
+    try:
+        return await margin_cash_checkpoint_sources_are_current(session, opening)
+    except ValueError as exc:
+        raise RuntimeError("Stored margin cash checkpoint source lineage is inconsistent") from exc
+
+
 async def load_margin_cash_read_authority(
     session: AsyncSession,
     certificate_public_id: str | None,
@@ -724,7 +790,8 @@ async def load_margin_cash_read_authority(
     """Bind immutable certificate evidence to the current account and its sources.
 
     The writer calls this under the portfolio wallet fence. Read callers use
-    it to demote a formerly full result when its source or opening advances.
+    it to demote a formerly full result when a current or inherited source
+    changes. A certificate's own promotion preserves its original deadline.
 
     Args:
         session: Caller-owned snapshot or fenced write transaction.
@@ -735,23 +802,22 @@ async def load_margin_cash_read_authority(
     Returns:
         Certificate lineage and authority flags for fail-closed validation.
     """
-    lineage = (
-        await load_margin_cash_certificate_lineage(session, certificate_public_id)
+    sources = (
+        await _load_certificate_sources(session, certificate_public_id)
         if certificate_public_id is not None
         else None
     )
-    if lineage is None or config is None:
-        return MarginCashReadAuthority(lineage, None, None, False, False, False)
+    if sources is None or config is None:
+        return MarginCashReadAuthority(
+            sources[0] if sources is not None else None, None, None, False, False, False
+        )
+    lineage, source_opening = sources
     opening = await get_margin_cash_opening_head(session, config.wallet_public_id)
     return MarginCashReadAuthority(
         lineage=lineage,
         active_config_public_id=config.public_id,
         active_config_revision_id=int(config.id),
-        opening_is_current=(
-            opening is not None
-            and opening.opening_cut_public_id == lineage.opening.public_id
-            and opening.scope.method_config_revision_id == config.id
-        ),
+        opening_is_current=await _opening_is_current(session, opening, lineage, config),
         credential_is_current=await _credential_is_current(session, lineage, lock=lock_credential),
         source_is_current=(
             await get_margin_cash_cut_loan_evidence(session, lineage.opening.public_id) is not None
@@ -760,5 +826,6 @@ async def load_margin_cash_read_authority(
             and await _published_account_is_current(session, lineage)
             and await _execution_source_is_current(session, lineage)
             and await _native_source_is_current(session, lineage)
+            and await _inherited_sources_are_current(session, source_opening)
         ),
     )
