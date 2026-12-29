@@ -254,6 +254,38 @@ _CCXT_LEDGERS_COST: Final[int] = 6
 _OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
     "kraken_observer_order_guard", default=None
 )
+_BACKGROUND_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_background_read",
+    default=False,
+)
+"""Mark periodic background reads that keep three counter points free for the loss guard."""
+
+
+@contextlib.contextmanager
+def background_private_reads() -> Iterator[None]:
+    """Reserve three counter points below ``read_ceiling`` for the live loss guard.
+
+    Periodic background readers opt in so their calls never consume the counter
+    headroom between ``read_ceiling - ACCOUNT_READING`` and ``read_ceiling``.
+    Unmarked callers keep ``read_ceiling``.
+
+    Yields:
+        Nothing.
+    """
+    token = _BACKGROUND_READ.set(True)
+    try:
+        yield
+    finally:
+        _BACKGROUND_READ.reset(token)
+
+
+def _is_background_read() -> bool:
+    """Return whether the active private read reserves counter room for the loss guard."""
+    return (
+        _BACKGROUND_READ.get()
+        or _OBSERVER_GUARD.get() is not None
+        or (_BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get())
+    )
 
 
 @contextlib.contextmanager
@@ -1394,13 +1426,13 @@ class KrakenExchangeClient(ExchangeClientBase):
     def _seconds_until_background_reading(self) -> float:
         """Return how long a background account reading has to wait for room.
 
-        It needs room for its own reads below ``read_ceiling - ACCOUNT_READING``,
-        leaving three points for the loss guard and three for the next order.
-        The first one of a client also asks which account its key belongs to.
+        It needs room for its own reads below ``read_ceiling``, so that the
+        points above it stay free for the next order. The first one of a client
+        also asks which account its key belongs to.
         """
         own = ACCOUNT_READING if self._wallet_account_id else ACCOUNT_READING + 1
         counter = self._call_counter
-        return counter.seconds_until_room(own, counter.limit.read_ceiling - ACCOUNT_READING)
+        return counter.seconds_until_room(own, counter.limit.read_ceiling)
 
     def use_api_level(self, level: str | None) -> None:
         """Count private requests by the limits of the account's confirmed Kraken level.
@@ -1473,10 +1505,9 @@ class KrakenExchangeClient(ExchangeClientBase):
 
         Orders and cancels wait for nothing but the lock. Reads for an order
         under :meth:`account_reading` and reads for the live loss guard under
-        :func:`loss_guard_reads` skip CCXT pauses too. Every other read keeps
-        the pause that CCXT puts between requests and uses the ceiling
-        ``read_ceiling - ACCOUNT_READING`` so three points stay free for the
-        loss guard and three more for an order.
+        :func:`loss_guard_reads` skip CCXT pauses too. Reads explicitly marked
+        as background use ``read_ceiling - ACCOUNT_READING`` so three points
+        stay free for the loss guard; every unmarked read keeps ``read_ceiling``.
 
         Args:
             operation: Stable operation name.
@@ -1496,7 +1527,10 @@ class KrakenExchangeClient(ExchangeClientBase):
         if loss is not None:
             reserve = max(0, loss.remaining - 1)
             return _PrivateTurn(operation, points, limit.read_ceiling - reserve, loss=loss)
-        ceiling = limit.read_ceiling - ACCOUNT_READING - int(operation == "cut:GetApiKeyInfo")
+        if _is_background_read():
+            ceiling = limit.read_ceiling - ACCOUNT_READING - int(operation == "cut:GetApiKeyInfo")
+        else:
+            ceiling = limit.read_ceiling
         client = None if target is None else target.client
         if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
             return _PrivateTurn(operation, points, ceiling)
@@ -3108,13 +3142,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_BALANCE_CREDENTIALS_MSG)
-        balance_data = await self._with_retry(
-            self._ccxt_client.fetch_balance,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_balance",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            balance_data = await self._with_retry(
+                self._ccxt_client.fetch_balance,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_balance",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         entries: list[NativeBalanceEntry] = []
         for currency, data in balance_data.items():
             if currency in _NATIVE_BALANCE_AGGREGATE_KEYS:
@@ -3166,13 +3201,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_POSITION_CREDENTIALS_MSG)
-        positions_data = await self._with_retry(
-            self._ccxt_client.fetch_positions,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_positions",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            positions_data = await self._with_retry(
+                self._ccxt_client.fetch_positions,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_positions",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         if not isinstance(positions_data, list):
             raise ValueError(_NATIVE_POSITION_MALFORMED_ENVELOPE_MSG)
         observed_at = datetime.now(UTC)
