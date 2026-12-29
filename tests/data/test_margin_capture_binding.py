@@ -15,6 +15,7 @@ from snapper.config.credentials import CredentialVersion
 from snapper.data.margin_capture_binding import MarginCaptureBinding
 from snapper.data.margin_capture_binding import MarginCaptureIdentity
 from snapper.data.margin_capture_binding import load_margin_capture_binding
+from snapper.data.margin_capture_binding import margin_execution_tip
 from snapper.data.models import LiveWalletReservation
 from snapper.data.models import LiveWalletReservationFact
 from snapper.data.models import PortfolioReconciliationMethodConfig
@@ -341,3 +342,24 @@ async def test_all_sources_pointing_to_another_wallet_still_fail(
         await session.commit()
     assert await _read(repository, replaced) is None
     assert await _pin(repository, replaced) is None
+
+
+async def test_method_reclassified_after_account_poll_cannot_authorize_older_state(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Require the observed account snapshot to postdate the active method revision.
+
+    Given: An account observation recorded at NOW under a prior method revision.
+    When: The reconciliation method is changed away and back at a later timestamp.
+    Then: Neither unpinned nor pinned binding accepts the pre-revision observation, and execution tip reads cleanly.
+    """
+    identity = await _observe(repository)
+    later = NOW + timedelta(seconds=1)
+    for sequence, method in enumerate(("spot_execution_replay", "margin_ledger_replay"), 6):
+        await repository.set_portfolio_reconciliation_method_config(
+            WALLET, "kraken", "live", method, SESSION, sequence, later
+        )
+    assert await _read(repository, identity, later) is None
+    async with repository.live_wallet_writer(WALLET) as session:
+        assert await load_margin_capture_binding(session, identity, later, pin=True) is None
+        assert await margin_execution_tip(session, WALLET) == 0
