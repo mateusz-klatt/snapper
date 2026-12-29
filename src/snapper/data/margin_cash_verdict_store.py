@@ -34,7 +34,6 @@ from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingDisposition
 from snapper.data.margin_cash_pending import load_margin_cash_pending
 from snapper.data.margin_cash_pending import record_margin_cash_pending_disposition
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import PortfolioMarginCashCertificate
@@ -44,6 +43,7 @@ from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import WalletCredential
+from snapper.data.models import where_current_revision
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
 
@@ -194,7 +194,7 @@ async def _current_account_agrees(
         VenueAccountState.wallet_public_id == state.wallet_public_id,
         VenueAccountState.exchange == state.exchange,
         VenueAccountState.mode == state.mode,
-        VenueAccountState.known_to == KNOWN_TO_MAX,
+        where_current_revision(VenueAccountState.known_to),
     )
     if lock:
         statement = statement.with_for_update()
@@ -594,7 +594,7 @@ async def _credential_is_current(
         WalletCredential.exchange == credential.exchange,
         WalletCredential.credential_type == credential.credential_type,
         WalletCredential.timestamp == credential.timestamp,
-        WalletCredential.known_to == KNOWN_TO_MAX,
+        where_current_revision(WalletCredential.known_to),
     )
     if lock:
         statement = statement.with_for_update()

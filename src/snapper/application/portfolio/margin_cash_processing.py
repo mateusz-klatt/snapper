@@ -41,6 +41,10 @@ from snapper.application.portfolio.margin_cash_cut_verification import VerifiedM
 from snapper.application.portfolio.margin_cash_cut_verification import (
     verify_persisted_margin_cash_cut,
 )
+from snapper.application.portfolio.margin_cash_processing_replay import MarginCashReplayEvent
+from snapper.application.portfolio.margin_cash_processing_replay import (
+    load_margin_cash_committed_replay,
+)
 from snapper.application.portfolio.margin_cash_writer import restore_pending_margin_cash_capture
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
@@ -58,9 +62,9 @@ from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerification
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerifier
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
-from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import where_current_revision
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
@@ -87,6 +91,7 @@ class MarginCashProcessingResult:
     reason: str | None = None
     reconciliation_state_id: int | None = None
     evaluation: PortfolioReconciliationEvaluationRow | None = None
+    replayed: bool = False
 
 
 class _EvaluationOptions(TypedDict):
@@ -143,7 +148,7 @@ async def _candidate(session: AsyncSession, request: _Processing) -> MarginCashP
                 config.wallet_public_id == request.wallet,
                 config.exchange == "kraken",
                 config.mode == "live",
-                config.known_to == KNOWN_TO_MAX,
+                where_current_revision(config.known_to),
                 config.method == "margin_ledger_replay",
             )
         )
@@ -528,21 +533,48 @@ async def _prepare(request: _Processing) -> MarginCashOpeningWrite | _PreparedVe
         return await _prepare_verdict(session, request, pending, verified, opening)
 
 
-def _validate_event(request: _Processing) -> None:
+def _validate_event(receipt: MarginLedgerPass, options: _EvaluationOptions, now: datetime) -> None:
     """Reject invalid event clocks and identifiers before preparing any writes."""
-    evaluated_at = request.options["evaluated_at"]
-    receipt = request.receipt
+    evaluated_at = options["evaluated_at"]
     times = (evaluated_at, receipt.pass_started_at, receipt.observed_at)
-    if any(clock.utcoffset() is None or clock > request.now for clock in times):
+    if any(clock.utcoffset() is None or clock > now for clock in times):
         raise _IncompleteProcessingError("invalid_cash_evaluation_clock")
     if evaluated_at < receipt.observed_at:
         raise _IncompleteProcessingError("cash_evaluation_predates_receipt")
     if receipt.pass_started_at > receipt.observed_at:
         raise _IncompleteProcessingError("invalid_cash_receipt_clock")
-    sequence = request.options["evaluation_sequence_id"]
+    sequence = options["evaluation_sequence_id"]
     if type(sequence) is not int or sequence <= 0:
         raise _IncompleteProcessingError("invalid_cash_evaluation_sequence")
-    UUID(request.options["evaluation_session_id"])
+    UUID(options["evaluation_session_id"])
+
+
+async def _committed_replay(
+    repository: SQLAlchemyRepository,
+    wallet: str,
+    receipt: MarginLedgerPass,
+    options: _EvaluationOptions,
+) -> MarginCashProcessingResult | None:
+    """Return the same already consumed result without republishing its evaluation."""
+    async with repository.session() as session, session.begin():
+        pending = await load_margin_cash_pending(session, options["pending_capture_public_id"])
+        if pending is None or pending.scope.wallet_public_id != wallet:
+            return None
+        replay = await load_margin_cash_committed_replay(
+            session,
+            pending,
+            receipt,
+            MarginCashReplayEvent(
+                session_id=str(UUID(options["evaluation_session_id"])),
+                sequence_id=options["evaluation_sequence_id"],
+                evaluated_at=options["evaluated_at"],
+            ),
+        )
+    if replay is None:
+        return None
+    return MarginCashProcessingResult(
+        replay.status, replay.reason, replay.reconciliation_state_id, replayed=True
+    )
 
 
 def _reason(reason: str) -> str:
@@ -569,17 +601,19 @@ async def process_margin_cash_receipt(
     Returns:
         The committed opening or cash verdict, or an incomplete result with no publication.
     """
-    catalog = options.get("asset_catalog")
     if receipt.evidence_status is not None:
         return MarginCashProcessingResult("incomplete", _reason(receipt.evidence_status))
-    if catalog is None:
-        return MarginCashProcessingResult("incomplete", "native_cash_asset_catalog_missing")
     now = datetime.now(UTC)
     try:
-        request = _Processing(
-            repository, str(UUID(wallet_public_id)), receipt, now, options, catalog
-        )
-        _validate_event(request)
+        wallet = str(UUID(wallet_public_id))
+        _validate_event(receipt, options, now)
+        replay = await _committed_replay(repository, wallet, receipt, options)
+        if replay is not None:
+            return replay
+        catalog = options.get("asset_catalog")
+        if catalog is None:
+            return MarginCashProcessingResult("incomplete", "native_cash_asset_catalog_missing")
+        request = _Processing(repository, wallet, receipt, now, options, catalog)
         prepared = await _prepare(request)
         if isinstance(prepared, MarginCashOpeningWrite):
             await repository.record_certified_margin_cash_opening(prepared)
