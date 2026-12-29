@@ -14,11 +14,17 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import text
 
+from snapper.application.engine.service import compute_shard_key
 from snapper.application.notify.rules.order_fill_full import OrderFillFullRule
 from snapper.core.types import ExchangeEnum
+from snapper.core.types import ExecutionModeEnum
+from snapper.core.types import OrderStatusEnum
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
+from snapper.data.models import Instrument
+from snapper.data.models import Symbol
 from snapper.data.models import TradeCommand
+from snapper.data.models import VenueEvent
 from snapper.data.recovered_order_recipient import RecoveredOrderRecipientScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
@@ -375,7 +381,7 @@ async def test_command_lookup_failure_preserves_execution_and_cancellation_recov
             client.get_order = AsyncMock(return_value=cancel_snap)
             published.reset_mock()
             await executor._recover_single_order(cancel_row, {}, ExchangeEnum.KRAKEN)
-            assert cancel_lookup.await_count == 0
+            assert cancel_lookup.await_count == 1
             assert "cid-cancel-fail" not in executor.pending_orders
             cancelled_events = [
                 msg
@@ -661,5 +667,336 @@ async def test_historical_null_plan_order_still_restores_recipient(tmp_path: Pat
             _db_order_row({"plan_public_id": None}), "cid-restart-1", _EX_ID, ExchangeEnum.KRAKEN
         )
         assert resolved == _AUTHOR
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_offline_full_fill_gap_and_unpublished_fill_replay_alert_restored_recipient(
+    tmp_path: Path,
+) -> None:
+    """Attach recipient before recovery fill replay and offline full-fill gap reconciliation.
+
+    Given: Two persisted live CREATE commands authored by ``_AUTHOR``: one whose order
+        filled completely offline while the executor was down (``classification == "terminal"``),
+        and one with an unpublished durable full ``fill_observed`` venue event.
+    When: A restarted executor runs ``_recover_single_order`` for both orders.
+    Then: Both paths emit ``ExecutionData(status=FILLED, user_public_id=_AUTHOR)`` before
+        closing the pending entry, and ``OrderFillFullRule`` produces an alert for ``_AUTHOR``.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'recovery_full_fills.db'}")
+    await repo.create_all()
+    try:
+        shard = compute_shard_key(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument="BTC-EUR",
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=_WALLET,
+            strategy_tag=None,
+        )
+        async with repo.session() as session:
+            session.add_all(
+                [
+                    Symbol(
+                        public_id="0194f000-0000-7000-8000-000000002001",
+                        native_symbol="BTC-EUR",
+                        base="BTC",
+                        quote="EUR",
+                        asset_type="crypto",
+                        created_at=_NOW,
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id="0194f000-0000-7000-8000-000000003001",
+                        symbol_public_id="0194f000-0000-7000-8000-000000002001",
+                        exchange="kraken",
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=2,
+                    ),
+                    _create_command(
+                        {
+                            "public_id": _CMD_ID,
+                            "client_order_id": "cid-gap-full",
+                            "exchange_order_id": "ex-gap-full",
+                            "user_public_id": _AUTHOR,
+                        }
+                    ),
+                    _create_command(
+                        {
+                            "public_id": _CMD_ID_2,
+                            "client_order_id": "cid-replay-full",
+                            "exchange_order_id": "ex-replay-full",
+                            "user_public_id": _AUTHOR,
+                        }
+                    ),
+                    VenueEvent(
+                        public_id="0194f000-0000-7000-8000-00000000e001",
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=2,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET,
+                        command_public_id=_CMD_ID_2,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode="live",
+                        exchange_order_id="ex-replay-full",
+                        client_order_id="cid-replay-full",
+                        venue_client_id="cid-replay-full",
+                        side="buy",
+                        status="closed",
+                        fill_price=100.0,
+                        fill_size=1.0,
+                        cum_fill_size=1.0,
+                        fee=0.1,
+                        fee_asset="EUR",
+                        exec_id="ve-replay-full-1",
+                        trade_id="ve-replay-full-1",
+                        venue_timestamp=_NOW,
+                        received_at=_NOW,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        executor, client, published = _wire_recovery_executor(repo)
+        rule = OrderFillFullRule()
+
+        gap_snap = ExchangeOrderSnapshot(
+            id="ex-gap-full",
+            client_order_id="cid-gap-full",
+            symbol="BTC-EUR",
+            side=OrderSideEnum.BUY,
+            type=ExchangeOrderTypeEnum.LIMIT,
+            amount=1.0,
+            price=100.0,
+            status=ExchangeOrderStatusEnum.CLOSED,
+            filled=1.0,
+            remaining=0.0,
+            fee=0.1,
+            fee_currency="EUR",
+            timestamp=_NOW.timestamp(),
+        )
+        client.get_order = AsyncMock(return_value=gap_snap)
+        gap_row = _db_order_row(
+            {"client_order_id": "cid-gap-full", "exchange_order_id": "ex-gap-full"}
+        )
+        assert await executor._recover_single_order(gap_row, {}, ExchangeEnum.KRAKEN) is False
+        gap_fills = [
+            (topic, msg)
+            for call in published.await_args_list
+            for topic, msg in [call.args]
+            if isinstance(msg, ExecutionData)
+        ]
+        assert len(gap_fills) == 1
+        assert gap_fills[0][1].status == OrderStatusEnum.FILLED
+        assert gap_fills[0][1].user_public_id == _AUTHOR
+        gap_alerts = await rule.evaluate(
+            gap_fills[0][0],
+            gap_fills[0][1].publish_to(gap_fills[0][0]),
+            repo,
+            gap_fills[0][1].timestamp,
+        )
+        assert len(gap_alerts) == 1
+        assert gap_alerts[0]["user_public_id"] == _AUTHOR
+        assert gap_alerts[0]["dedup_key"] == f"order_fill_full.command.{_CMD_ID}"
+
+        published.reset_mock()
+        replay_row = _db_order_row(
+            {
+                "public_id": "0194f000-0000-7000-8000-000000005002",
+                "client_order_id": "cid-replay-full",
+                "exchange_order_id": "ex-replay-full",
+            }
+        )
+        replay_snap = replace(
+            gap_snap,
+            id="ex-replay-full",
+            client_order_id="cid-replay-full",
+            status=ExchangeOrderStatusEnum.OPEN,
+            filled=0.0,
+            remaining=1.0,
+        )
+        assert (
+            await executor._recover_single_order(
+                replay_row, {"ex-replay-full": replay_snap}, ExchangeEnum.KRAKEN
+            )
+            is True
+        )
+        assert "cid-replay-full" not in executor.pending_orders
+        replay_fills = [
+            (topic, msg)
+            for call in published.await_args_list
+            for topic, msg in [call.args]
+            if isinstance(msg, ExecutionData)
+        ]
+        assert len(replay_fills) == 1
+        assert replay_fills[0][1].trade_id == "ve-replay-full-1"
+        assert replay_fills[0][1].status == OrderStatusEnum.FILLED
+        assert replay_fills[0][1].user_public_id == _AUTHOR
+        replay_alerts = await rule.evaluate(
+            replay_fills[0][0],
+            replay_fills[0][1].publish_to(replay_fills[0][0]),
+            repo,
+            replay_fills[0][1].timestamp,
+        )
+        assert len(replay_alerts) == 1
+        assert replay_alerts[0]["user_public_id"] == _AUTHOR
+        assert replay_alerts[0]["dedup_key"] == f"order_fill_full.command.{_CMD_ID_2}"
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_restore_confirmed_terminal_attributes_replayed_fill_and_cancellation(
+    tmp_path: Path,
+) -> None:
+    """Attach recipient before confirmed-terminal fill replay and cancellation publish.
+
+    Given: A persisted live CREATE command authored by ``_AUTHOR``, an unpublished partial
+        ``fill_observed`` venue event, and a durable ``order_terminal`` cancel event.
+    When: A restarted executor runs ``_restore_confirmed_terminal``.
+    Then: Both the replayed ``ExecutionData`` and the terminal ``OrderEventData(cancelled)``
+        carry ``user_public_id == _AUTHOR`` before the pending entry is forgotten.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'restore_terminal.db'}")
+    await repo.create_all()
+    try:
+        shard = compute_shard_key(
+            exchange=ExchangeEnum.KRAKEN,
+            instrument="BTC-EUR",
+            mode=ExecutionModeEnum.LIVE,
+            wallet_public_id=_WALLET,
+            strategy_tag=None,
+        )
+        async with repo.session() as session:
+            session.add_all(
+                [
+                    Symbol(
+                        public_id="0194f000-0000-7000-8000-000000002001",
+                        native_symbol="BTC-EUR",
+                        base="BTC",
+                        quote="EUR",
+                        asset_type="crypto",
+                        created_at=_NOW,
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=1,
+                    ),
+                    Instrument(
+                        public_id="0194f000-0000-7000-8000-000000003001",
+                        symbol_public_id="0194f000-0000-7000-8000-000000002001",
+                        exchange="kraken",
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=2,
+                    ),
+                    _create_command(
+                        {
+                            "public_id": _CMD_ID,
+                            "client_order_id": "cid-term-1",
+                            "exchange_order_id": "ex-term-1",
+                            "user_public_id": _AUTHOR,
+                        }
+                    ),
+                    VenueEvent(
+                        public_id="0194f000-0000-7000-8000-00000000e011",
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=2,
+                        event_type="fill_observed",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET,
+                        command_public_id=_CMD_ID,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode="live",
+                        exchange_order_id="ex-term-1",
+                        client_order_id="cid-term-1",
+                        venue_client_id="cid-term-1",
+                        side="buy",
+                        status="open",
+                        fill_price=100.0,
+                        fill_size=0.4,
+                        cum_fill_size=0.4,
+                        fee=0.04,
+                        fee_asset="EUR",
+                        exec_id="ve-term-fill-1",
+                        trade_id="ve-term-fill-1",
+                        venue_timestamp=_NOW,
+                        received_at=_NOW,
+                    ),
+                    VenueEvent(
+                        public_id="0194f000-0000-7000-8000-00000000e012",
+                        timestamp=_NOW,
+                        known_to=KNOWN_TO_MAX,
+                        session_id="prior-session",
+                        sequence_id=3,
+                        event_type="order_terminal",
+                        shard_key=shard,
+                        wallet_public_id=_WALLET,
+                        command_public_id=_CMD_ID,
+                        exchange="kraken",
+                        instrument="BTC-EUR",
+                        mode="live",
+                        exchange_order_id="ex-term-1",
+                        client_order_id="cid-term-1",
+                        venue_client_id="cid-term-1",
+                        side="buy",
+                        status="canceled",
+                        cum_fill_size=0.4,
+                        venue_timestamp=_NOW,
+                        received_at=_NOW,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        executor, client, published = _wire_recovery_executor(repo)
+        client.get_order = AsyncMock(
+            return_value=ExchangeOrderSnapshot(
+                id="ex-term-1",
+                client_order_id="cid-term-1",
+                symbol="BTC-EUR",
+                side=OrderSideEnum.BUY,
+                type=ExchangeOrderTypeEnum.LIMIT,
+                amount=1.0,
+                price=100.0,
+                status=ExchangeOrderStatusEnum.CANCELED,
+                filled=0.4,
+                remaining=0.6,
+                timestamp=_NOW.timestamp(),
+            )
+        )
+        term_row = _db_order_row(
+            {"client_order_id": "cid-term-1", "exchange_order_id": "ex-term-1"}
+        )
+        assert await executor._restore_confirmed_terminal(term_row, ExchangeEnum.KRAKEN) is True
+        assert "cid-term-1" not in executor.pending_orders
+
+        fills = [
+            msg
+            for call in published.await_args_list
+            for _, msg in [call.args]
+            if isinstance(msg, ExecutionData)
+        ]
+        cancelled = [
+            msg
+            for call in published.await_args_list
+            for _, msg in [call.args]
+            if isinstance(msg, OrderEventData) and msg.event == "cancelled"
+        ]
+        assert len(fills) == 1
+        assert fills[0].user_public_id == _AUTHOR
+        assert len(cancelled) == 1
+        assert cancelled[0].user_public_id == _AUTHOR
     finally:
         await repo.engine.dispose()

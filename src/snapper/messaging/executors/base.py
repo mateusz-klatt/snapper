@@ -2461,12 +2461,16 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         expired, cum_qty = self._validated_terminal_restore_fields(
             terminal, self._snapshot_of_final_fill(terminal, snapshot)
         )
+        exec_type: Literal["expired", "canceled"]
+        exec_type, order_status = (
+            ("expired", ExchangeOrderStatusEnum.EXPIRED)
+            if expired
+            else ("canceled", ExchangeOrderStatusEnum.CANCELED)
+        )
         update = _SyntheticTerminal(
             order_id=venue_id,
-            exec_type="expired" if expired else "canceled",
-            order_status=(
-                ExchangeOrderStatusEnum.EXPIRED if expired else ExchangeOrderStatusEnum.CANCELED
-            ),
+            exec_type=exec_type,
+            order_status=order_status,
             symbol=order["instrument"],
             side=side,
             order_type=wire_type,
@@ -2476,29 +2480,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending, fills = self._register_recovered_pending(
             order, venue_id, snapshot, seeds, exchange
         )
-        replayed = {
-            row["exec_id"]
-            for row in fills
-            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
-        }
-        async with pending.fill_lock:
-            try:
-                await self._republish_recovery_fill_rows(
-                    fills, venue_id, pending, exchange, lock_held=True
-                )
+        replayed: set[str] = set()
+        try:
+            await self._attach_recovered_alert_recipient(
+                pending, order, client_id, venue_id, exchange
+            )
+            async with pending.fill_lock:
                 if self.pending_orders.get(client_id) is pending:
-                    if cum_qty is None:
-                        await self._resume_native_review(pending, terminal, snapshot, reported)
-                    if cum_qty is None and await self._review_unproven_cancel(pending, exchange):
-                        pending.remember_terminal(update, private_stream=False)
-                    else:
-                        await self._handle_cancellation(update, venue_id, client_id, exchange)
-            except BaseException:
-                if self.pending_orders.get(client_id) is pending:
-                    self._roll_back_restore(pending, venue_id, replayed)
-                raise
+                    replayed = self._unseen_recovery_exec_ids(fills)
+                    await self._republish_recovery_fill_rows(
+                        fills, venue_id, pending, exchange, lock_held=True
+                    )
+                    if self.pending_orders.get(client_id) is pending:
+                        if cum_qty is None:
+                            await self._resume_native_review(pending, terminal, snapshot, reported)
+                        if cum_qty is None and await self._review_unproven_cancel(
+                            pending, exchange
+                        ):
+                            pending.remember_terminal(update, private_stream=False)
+                        else:
+                            await self._handle_cancellation(update, venue_id, client_id, exchange)
+        except BaseException:
+            self._rollback_if_owned(pending, client_id, venue_id, replayed)
+            raise
         await self._flush_orphaned_inline(venue_id)
-        await self._attach_recovered_alert_recipient(pending, order, client_id, venue_id, exchange)
         return True
 
     async def _resume_native_review(
@@ -2721,43 +2726,38 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
-        replayed = {
-            row["exec_id"]
-            for row in fill_rows
-            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
-        }
-        async with pending.fill_lock:
-            try:
-                if classification == "open":
-                    await self._republish_adopted_acceptance(
-                        pending, client_order_id, exchange_order_id, exchange_name
-                    )
-                await self._republish_recovery_fill_rows(
-                    fill_rows, exchange_order_id, pending, exchange_name, lock_held=True
-                )
-                if pending.execution_backfill_pending:
-                    pending.execution_backfill_pending = (
-                        not await self._backfill_missing_executions(pending, exchange_name)
-                    )
-                    if not pending.execution_backfill_pending:
-                        await self._sync_backfilled_order_filled_size(pending)
-            except BaseException:
+        replayed: set[str] = set()
+        try:
+            await self._attach_recovered_alert_recipient(
+                pending, db_order, client_order_id, exchange_order_id, exchange_name
+            )
+            async with pending.fill_lock:
                 if self.pending_orders.get(client_order_id) is pending:
-                    self._roll_back_restore(pending, exchange_order_id, replayed)
-                raise
+                    replayed = self._unseen_recovery_exec_ids(fill_rows)
+                    if classification == "open":
+                        await self._republish_adopted_acceptance(
+                            pending, client_order_id, exchange_order_id, exchange_name
+                        )
+                    await self._republish_recovery_fill_rows(
+                        fill_rows, exchange_order_id, pending, exchange_name, lock_held=True
+                    )
+                    if pending.execution_backfill_pending:
+                        pending.execution_backfill_pending = (
+                            not await self._backfill_missing_executions(pending, exchange_name)
+                        )
+                        if not pending.execution_backfill_pending:
+                            await self._sync_backfilled_order_filled_size(pending)
+        except BaseException:
+            self._rollback_if_owned(pending, client_order_id, exchange_order_id, replayed)
+            raise
         await self._flush_orphaned_inline(exchange_order_id)
-        kept = await self._finish_recovered_order(
+        return await self._finish_recovered_order(
             client_order_id,
             exchange_order_id,
             snapshot,
             classification,
             exchange_name,
         )
-        if kept:
-            await self._attach_recovered_alert_recipient(
-                pending, db_order, client_order_id, exchange_order_id, exchange_name
-            )
-        return kept
 
     def _register_recovered_pending(
         self,
@@ -3517,6 +3517,39 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             return resolved
         return None
 
+    def _unseen_recovery_exec_ids(self, fill_rows: list[VenueEventRow]) -> set[str]:
+        """Collect execution IDs from ``fill_rows`` not yet marked seen locally.
+
+        Args:
+            fill_rows: Durable ``fill_observed`` rows queued for recovery replay.
+
+        Returns:
+            Set of non-empty execution IDs absent from ``_seen_exec_ids``.
+        """
+        return {
+            row["exec_id"]
+            for row in fill_rows
+            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
+        }
+
+    def _rollback_if_owned(
+        self,
+        pending: PendingOrderState,
+        client_order_id: str,
+        exchange_order_id: str,
+        replayed: set[str],
+    ) -> None:
+        """Roll back recovery registration when ``pending`` is still the active entry.
+
+        Args:
+            pending: Recovered pending state registered by the failing call.
+            client_order_id: Client order ID of the recovered order.
+            exchange_order_id: Venue order ID of the recovered order.
+            replayed: Execution IDs newly added to ``_seen_exec_ids`` during replay.
+        """
+        if self.pending_orders.get(client_order_id) is pending:
+            self._roll_back_restore(pending, exchange_order_id, replayed)
+
     async def _attach_recovered_alert_recipient(
         self,
         pending: PendingOrderState,
@@ -3525,11 +3558,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         exchange_order_id: str,
         exchange_name: OrderExchange,
     ) -> None:
-        """Resolve and attach the original alert recipient after recovery registration.
+        """Resolve and attach the original alert recipient immediately after registration.
 
-        Runs only after the recovered order is registered and replayed so a slow,
-        failing, or timed-out database lookup never delays order ownership, fill
-        replay, or terminal handling.
+        Runs after ``_register_recovered_pending`` and before fill replay or
+        terminal handling without holding ``pending.fill_lock`` during the
+        bounded database lookup, so a slow or failing lookup never leaves
+        recovered orders unowned or blocks incoming fills while normal recovery
+        still attributes replayed fills and terminal events.
 
         Args:
             pending: Newly registered pending order state.
