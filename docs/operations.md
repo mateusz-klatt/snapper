@@ -746,9 +746,12 @@ after the checkpoint release passes its production checks.
 
 An exact `matched` comparison can move the opening after six hours. The
 durable transition keeps the original closing cut and its source certificate.
-After the first move, the #1290 image cannot use that closing cut as an
-opening. A still-fresh result reads as `incomplete` with
-`margin_cash_authority_unavailable` and loses authority on the accounts page.
+The #1290 image cannot use a promoted closing cut as an opening. A still-fresh
+match immediately after promotion reads as `incomplete` with
+`margin_cash_authority_unavailable`. The next cash poll may show
+`observation_failed`. Once a new comparison has used the promoted opening,
+the base image reads that certificate as `corrupt` and its fallback cannot
+replace it. Both cases withhold reconciliation authority on the accounts page.
 The emergency rollback drill must also verify current account reads, the live
 loss guard, Spot order handling and the Futures loop.
 
@@ -760,7 +763,8 @@ review recovery before creating another opening.
 
 Run the read-side check against the retained #1290 source and a scratch SQLite
 database with a promoted opening. The test starts the #1290 reader in a separate
-process, then reads the same persisted state with the checkpoint release.
+process before and after the successor match and verifies the checkpoint reader
+and writer against the same persisted state.
 
 ```bash
 SNAPPER_CHECKPOINT_ROLLBACK_SOURCE=/absolute/1290-checkout/src \

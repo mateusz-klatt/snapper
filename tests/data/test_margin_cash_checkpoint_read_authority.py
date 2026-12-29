@@ -201,24 +201,8 @@ async def test_base_release_withholds_promoted_authority_until_the_checkpoint_re
     repo = checkpoint.run.repository
     wallet = checkpoint.run.scope.wallet_public_id
     view_clock = checkpoint.promoted.receipt.observed_at + timedelta(seconds=1)
-    result = await asyncio.to_thread(
-        subprocess.run,
-        [
-            sys.executable,
-            "-c",
-            _ROLLBACK_READ,
-            repo.engine.url.render_as_string(hide_password=False),
-            wallet,
-            view_clock.isoformat(),
-        ],
-        env=dict(os.environ, PYTHONPATH=rollback_src),
-        cwd=Path(rollback_src).parent,
-        capture_output=True,
-        check=True,
-        timeout=30,
-        text=True,
-    )
-    assert json.loads(result.stdout) == {
+    db_url = repo.engine.url.render_as_string(hide_password=False)
+    assert await _read_base_release(rollback_src, db_url, wallet, view_clock) == {
         "status": "incomplete",
         "error": "margin_cash_authority_unavailable",
         "authoritative": False,
@@ -248,6 +232,34 @@ async def test_base_release_withholds_promoted_authority_until_the_checkpoint_re
         assert certificate.opening_cut_public_id == checkpoint.promoted.pending.public_id
         loan = await get_margin_cash_cut_loan_evidence(session, successor.pending.public_id)
         assert loan is not None and loan.baseline_public_id == run.baseline_id
+    successor_clock = successor.receipt.observed_at + timedelta(seconds=1)
+    assert await _read_base_release(rollback_src, db_url, wallet, successor_clock) == {
+        "status": "corrupt",
+        "error": "persisted reconciliation state failed read-time validation",
+        "authoritative": False,
+    }
+    (context,) = await repo.get_portfolio_reconciliation_read_contexts([wallet])
+    rescued = build_portfolio_reconciliation_view(context, successor_clock)
+    assert rescued.is_authoritative and rescued.effective_status == "matched"
+    assert rescued.authoritative_until == successor.pending.authoritative_until
+
+
+async def _read_base_release(
+    checkout_src: str, db_url: str, wallet: str, view_clock: datetime
+) -> object:
+    """Use the retained release to read the same isolated database at the exact clock."""
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", _ROLLBACK_READ, db_url, wallet, view_clock.isoformat()],
+        env=dict(os.environ, PYTHONPATH=checkout_src),
+        cwd=Path(checkout_src).parent,
+        capture_output=True,
+        check=True,
+        timeout=30,
+        text=True,
+    )
+    payload: object = json.loads(result.stdout)
+    return payload
 
 
 async def test_cash_processing_refuses_a_promoted_cut_without_its_source_link(
