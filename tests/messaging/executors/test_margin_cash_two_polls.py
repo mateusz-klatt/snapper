@@ -235,6 +235,7 @@ async def test_interrupted_or_inconsistent_opening_stays_incomplete(
     ("fault", "reason"),
     [
         ("raw", "cash_account_native_totals_disagree"),
+        ("held", "cash_account_holds_disagree"),
         ("credit", "account_capture_checks_failed"),
     ],
 )
@@ -244,7 +245,7 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
     """Distinguish a contradictory capture from a missed check on the same account.
 
     Given: Two quiet cash readings already established a fresh authoritative match.
-    When: Ordinary totals stay equal but a new private read shows different cash or credit.
+    When: Total cash stays equal but private reads show a discrepancy, held funds or credit.
     Then: The old verdict remains in history and is no longer presented as authoritative.
     """
     run = seeded_wallet
@@ -271,6 +272,10 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
                 "OpenPositions": {},
                 "OpenOrders": {"open": {}},
             }.__getitem__
+        elif fault == "held":
+            client.read_native_balance_observation.return_value = NativeBalanceObservation(
+                [NativeBalanceEntry("EUR", 10.0, 7.0, 3.0)]
+            )
         else:
             client.read_cut_trade_balance.return_value = KrakenTradeBalance(
                 "10.00", "10.00", "0", "0", "0", "0", None, "1.00"

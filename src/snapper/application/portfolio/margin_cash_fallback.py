@@ -30,6 +30,7 @@ from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
 _CONTRADICTORY_REASONS = frozenset(
     {
         "account_capture_checks_failed",
+        "cash_account_holds_disagree",
         "cash_account_native_totals_disagree",
         "cash_loan_credit_not_excluded",
         "cash_loan_posting_seen",
