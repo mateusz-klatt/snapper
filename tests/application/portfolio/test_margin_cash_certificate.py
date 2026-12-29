@@ -602,7 +602,10 @@ def test_explicit_fee_and_stream_mappings_remain_economically_distinct() -> None
         (_LEDGER[:-1], "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, refid="foreign-trade")), "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, balance_text="100.97")), "native_balance_chain_break"),
-        ((*_LEDGER[:3], replace(_SELL_QUOTE, ledger_time_text="110")), "native_ordering_unproven"),
+        (
+            (replace(_SELL_QUOTE, ledger_time_text="110"), *_LEDGER[:3]),
+            "native_balance_chain_break",
+        ),
         ((replace(_BUY_BASE, mode="paper"), *_LEDGER[1:]), "foreign_posting"),
     ],
 )
@@ -620,6 +623,53 @@ def test_replay_checks_native_order_balance_chains_and_two_way_attribution(
     assert result.reason == reason
     assert result.comparisons == ()
     assert result.venue_ledger_ids == tuple(row.venue_ledger_id for row in ledger_rows)
+
+
+def test_postings_from_newest_to_oldest_lead_to_the_same_certificate() -> None:
+    """Kraken lists the newest posting first.
+
+    Given: The ledger of a matching interval as Kraken sends it.
+    When: certify_cash_cut evaluates the request.
+    Then: The result is the same as for postings from oldest to newest, with the same
+        manifest.
+    """
+    result = certify_cash_cut(replace(_REQUEST, ledger_rows=tuple(reversed(_LEDGER))))
+    assert result.status == "matched"
+    assert result.venue_ledger_ids == _MANIFEST
+    assert result == certify_cash_cut(_REQUEST)
+
+
+def test_the_first_moment_starts_from_the_opening_balance() -> None:
+    """A purchase and a sale of one moment can lead back to the same quantity.
+
+    Given: An account with 3 coins, 4 more of them in another wallet, and one moment that
+        goes up to 4 and back to 3.
+    When: certify_cash_cut gets the ledger from oldest to newest and the other way round,
+        with the other wallet as the first or the last balance.
+    Then: All of them match, because the opening balance of the same wallet tells where to
+        start.
+    """
+    when = "110.001"
+    rows = (
+        _posting("a-sold", "sell-ref", when, _BASE, ("-1", "0", "3")),
+        _posting("b-bought", "buy-ref", when, _BASE, ("1.01", "0.01", "4")),
+        _posting("d-paid", "buy-ref", when, _QUOTE, ("-10.31", "0", "89.69")),
+        _posting("c-earned", "sell-ref", when, _QUOTE, ("11.31", "0.02", "100.98")),
+    )
+    coins = CashBalance(_BASE, "3")
+    elsewhere = CashBalance(replace(_BASE, stream="reserve"), "4")
+    opening = (elsewhere, coins, *_ANCHOR.balances[1:])
+    closing = (elsewhere, coins, *_CURRENT.balances[1:])
+    for given, step in ((rows, 1), (rows, -1), (rows[::-1], 1), (rows[::-1], -1)):
+        request = replace(
+            _REQUEST,
+            anchor=replace(_ANCHOR, balances=opening[::step]),
+            current=replace(_CURRENT, balances=closing[::step]),
+            ledger_rows=given,
+        )
+        result = certify_cash_cut(request)
+        assert result.status == "matched"
+        assert result.venue_ledger_ids == ("b-bought", "a-sold", "d-paid", "c-earned")
 
 
 def test_replay_requires_independently_proven_rounding_rules() -> None:

@@ -17,7 +17,10 @@ Trading goes first. A read starts only while no order and no other private call 
 the connection, and the pauses between the reads hold nobody up. Kraken takes the
 requests of a key one at a time, though. So an order that arrives while a read is
 under way waits for that one answer, as it does behind every other background read.
-An attempt that takes too long gives up.
+The client gives each of these five reads one 1.75-second network deadline,
+including connection setup and the response body. The order never waits for a retry
+of that read. The separate deadline for the whole attempt includes pacing and waits
+for other users of the key.
 
 A capture proves nothing alone, because something can move between two reads. The
 ledger has to show that nothing was posted in that time
@@ -67,11 +70,8 @@ class MarginCutReader(Protocol):
         """
         ...
 
-    async def read_wallet_account_id(self, *, queue: bool = True) -> str:
+    async def read_cut_account_id(self) -> str:
         """Name the account that the key belongs to.
-
-        Args:
-            queue: Whether the read may wait in line for a busy connection.
 
         Returns:
             Kraken's internal account identifier.
@@ -89,7 +89,7 @@ class MarginCutReader(Protocol):
         """
         ...
 
-    async def read_trade_balance(self) -> KrakenTradeBalance:
+    async def read_cut_trade_balance(self) -> KrakenTradeBalance:
         """Read the margin summary, or give up if the connection is busy.
 
         Returns:
@@ -302,7 +302,7 @@ async def _capture(request: MarginCutRequest) -> MarginCutCapture:
     client, credential, selection = request.client, request.credential, _selection(request)
     account_id = await _read(
         request,
-        lambda: client.read_wallet_account_id(queue=False),
+        client.read_cut_account_id,
         "account_identity_unavailable",
     )
     watermark_before = await _watermark(request, selection)
@@ -310,7 +310,7 @@ async def _capture(request: MarginCutRequest) -> MarginCutCapture:
     balances = await _read(
         request, lambda: client.read_account_reply("BalanceEx"), "balances_unavailable"
     )
-    trade_balance = await _read(request, client.read_trade_balance, "trade_balance_unavailable")
+    trade_balance = await _read(request, client.read_cut_trade_balance, "trade_balance_unavailable")
     positions = await _read(
         request, lambda: client.read_account_reply("OpenPositions"), "positions_unavailable"
     )
