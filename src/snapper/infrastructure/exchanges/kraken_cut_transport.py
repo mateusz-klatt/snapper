@@ -114,6 +114,7 @@ async def _post(
         if request["url"] != url:
             raise ValueError("Unexpected Kraken cash comparison destination")
         headers = {**request["headers"], "Accept-Encoding": "identity"}
+        _check_deadline(deadline)
         async with http.stream("POST", url, headers=headers, content=request["body"]) as response:
             return await _body(response)
 

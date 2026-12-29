@@ -277,3 +277,27 @@ async def test_reject_late_response_after_synchronous_decode(
     with pytest.raises(ccxt.RequestTimeout):
         await read_cut_payload(signer, "BalanceEx", {}, started_at=started)
     post.assert_awaited_once()
+
+
+async def test_signing_that_uses_the_remaining_budget_cannot_send(
+    signer: ccxt.kraken, post: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check time again at dispatch after preparing the signed request.
+
+    Given: The signer starts before the deadline.
+    When: Preparing the request consumes the rest of the budget.
+    Then: The client does not send even the first byte.
+    """
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    def late_signature(*args: object) -> dict[str, object]:
+        """Simulate a scheduler pause during signing."""
+        del args
+        monkeypatch.setattr(loop, "time", lambda: started + 3)
+        return {"headers": {}, "url": _URL, "body": "nonce=1"}
+
+    monkeypatch.setattr(signer, "sign", late_signature)
+    with pytest.raises(ccxt.RequestTimeout):
+        await read_cut_payload(signer, "BalanceEx", {}, started_at=started)
+    post.assert_not_awaited()
