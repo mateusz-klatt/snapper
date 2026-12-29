@@ -663,6 +663,13 @@ refuse:
     room in the meantime, it gives the lock back and waits again. So it holds the
     lock for about a second. Only if Kraken refuses one of its reads does it wait
     under the lock, for at most 25 seconds.
+- **A cash reconciliation capture** yields to orders between reads. Each query
+    has 1.75 seconds from taking the key's lock to receiving the whole answer.
+    If a query times out, the client closes it before releasing the lock and
+    discards the incomplete capture. It leaves an extra point for an order
+    while the account ID is unknown. The two-second target covers the wait
+    behind this query. The exchange's rate limit and the order's own reads
+    can still take longer. The capture alone cannot certify a match.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
