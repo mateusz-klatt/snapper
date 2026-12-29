@@ -40,7 +40,8 @@ Other shapes or failed bounds are refused under their own name:
 - ``margin_partial_close_unproven``: a closing fill exceeds the open position, or a position
   with several closings fails the result sum or opening-price bounds.
 - ``margin_fill_order_unproven``: fills of one market at the same time mix purchases and
-  sales, or end a position while another fill of that market has the same time.
+  sales, end a position while another fill of that market has the same time, or exceed the
+  open position without proving within ``_SUBSET_STEP_LIMIT`` that no subset ended it.
 - ``margin_rollover_unproven``: there is a charge for an open position.
 - ``margin_conversion_unproven``: a row in EURC has no conversion or one with another amount,
   or there is a conversion for a row in euros.
@@ -88,8 +89,10 @@ _SUBSET_STEP_LIMIT: Final = 200_000
 """Maximum iterative subset-search steps before failing closed with ambiguity."""
 _MODULAR_PRECHECKS: Final = (64, 9, 25)
 """Prime-power moduli checked before exact search to prune modular obstructions."""
-_MAX_DYNAMIC_MODULUS: Final = 256
-"""Upper bound on adjacent-group GCD moduli added to the modular residue precheck."""
+_MAX_MOD_RESIDUES: Final = 4_096
+"""Maximum distinct residues tracked per modulus during modular subset-sum prechecks."""
+
+type _SubsetStatus = Literal["found", "absent", "exhausted"]
 
 
 @dataclass(frozen=True)
@@ -171,6 +174,25 @@ class _Position:
         return tuple(event for batch in self.closing_batches for event in batch.events)
 
 
+@dataclass(frozen=True)
+class _TimelineStep:
+    """One chronological singleton event settlement or deferred collection refusal."""
+
+    sort_key: tuple[int, Decimal, int]
+    event: _Event | None = None
+    reported: Decimal = Decimal(0)
+    doubt: Decimal = Decimal(0)
+    refusal: str | None = None
+
+
+@dataclass
+class _Collection:
+    """Collected closed positions alongside chronological singleton steps and refusals."""
+
+    closed: list[_Position] = field(default_factory=list)
+    steps: list[_TimelineStep] = field(default_factory=list)
+
+
 @dataclass
 class _Comparison:
     """Collect expected movements and findings that may affect the verdict."""
@@ -234,8 +256,14 @@ def _ordered_trades_for_events(
     buckets: dict[tuple[str, str, Decimal], list[tuple[int, LeveragedTrade]]] = {}
     keys: list[tuple[str, str, Decimal] | None] = []
     for idx, trade in enumerate(request.trades):
-        times = {Decimal(row.ledger_time_text) for row in rows[trade.refid]}
-        key = (trade.base, trade.quote, next(iter(times))) if len(times) == 1 else None
+        margin_times = {
+            Decimal(row.ledger_time_text)
+            for row in rows[trade.refid]
+            if row.ledger_type == "margin"
+        }
+        key = (
+            (trade.base, trade.quote, next(iter(margin_times))) if len(margin_times) == 1 else None
+        )
         keys.append(key)
         if key is not None:
             buckets.setdefault(key, []).append((idx, trade))
@@ -294,20 +322,24 @@ def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
 
 
 def _reachable_mod(groups: Sequence[tuple[int, int]], target: int, mod: int) -> bool:
-    """Return True iff some subset of ``groups`` matches ``target`` modulo ``mod``."""
+    """Return True if ``target`` may be reachable modulo ``mod`` (bounded residue set)."""
     goal = target % mod
     if goal == 0:
         return True
-    mask = (1 << mod) - 1
-    bits = 1
+    residues = {0}
     for value, mult in groups:
         shift = value % mod
         if shift == 0:
             continue
         for _ in range(min(mult, mod - 1)):
-            bits |= ((bits << shift) | (bits >> (mod - shift))) & mask
-            if (bits >> goal) & 1:
+            updated = residues | {(item + shift) % mod for item in residues}
+            if goal in updated:
                 return True
+            if len(updated) == len(residues):
+                break
+            if len(updated) > _MAX_MOD_RESIDUES:
+                return True
+            residues = updated
     return False
 
 
@@ -324,19 +356,19 @@ def _subset_suffixes(groups: Sequence[tuple[int, int]]) -> tuple[list[int], list
 
 
 def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
-    """Collect fixed prime-power moduli plus small adjacent-group GCD moduli."""
+    """Collect fixed prime-power moduli plus adjacent-group GCD moduli of any size."""
     moduli: list[int] = list(_MODULAR_PRECHECKS)
     seen = set(moduli)
     for idx in range(len(groups) - 1):
         divisor = math.gcd(groups[idx][0], groups[idx + 1][0])
-        if 1 < divisor <= _MAX_DYNAMIC_MODULUS and divisor not in seen:
+        if divisor > 1 and divisor not in seen:
             seen.add(divisor)
             moduli.append(divisor)
     return tuple(moduli)
 
 
 def _passes_modular_checks(groups: Sequence[tuple[int, int]], target: int) -> bool:
-    """Return True iff ``target`` is reachable modulo every fixed and dynamic small modulus."""
+    """Return True iff ``target`` is reachable modulo every fixed and dynamic modulus."""
     return all(_reachable_mod(groups, target, mod) for mod in _dynamic_moduli(groups))
 
 
@@ -362,11 +394,11 @@ def _subset_search(
     *,
     memo_limit: int = _SUBSET_MEMO_LIMIT,
     step_limit: int = _SUBSET_STEP_LIMIT,
-) -> bool:
-    """Return True iff some subset of ``values`` sums to ``target`` (fails closed on step cap)."""
+) -> _SubsetStatus:
+    """Classify whether a subset sums to ``target`` (distinguishing step-cap exhaustion)."""
     groups = _order_subset_groups(values)
     if not _passes_modular_checks(groups, target):
-        return False
+        return "absent"
     suffixes = _subset_suffixes(groups)
     dead: set[tuple[int, int]] = set()
     initial = _next_subset_frame(0, target, groups, suffixes)
@@ -376,7 +408,7 @@ def _subset_search(
     while stack:
         steps += 1
         if steps > step_limit:
-            return True
+            return "exhausted"
         idx, remaining, take, low = stack[-1]
         if take < low:
             stack.pop()
@@ -386,26 +418,26 @@ def _subset_search(
         stack[-1] = (idx, remaining, take - 1, low)
         next_rem = remaining - take * groups[idx][0]
         if next_rem == 0:
-            return True
+            return "found"
         if (idx + 1, next_rem) in dead:
             continue
         frame = _next_subset_frame(idx + 1, next_rem, groups, suffixes)
         if frame is not None:
             stack.append(frame)
-    return False
+    return "absent"
 
 
-def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> bool:
-    """Return True iff some non-empty subset of ``sizes`` sums exactly to ``target``."""
+def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> _SubsetStatus:
+    """Classify whether some non-empty subset of ``sizes`` sums exactly to ``target``."""
     relevant = [size for size in sizes if size <= target]
     if not relevant or sum(relevant, Decimal(0)) < target:
-        return False
+        return "absent"
     scale = max(_decimal_scale(value) for value in (*relevant, target))
     scaled = [int(value.scaleb(scale)) for value in relevant]
     scaled_target = int(target.scaleb(scale))
     divisor = math.gcd(*scaled)
     if scaled_target % divisor != 0:
-        return False
+        return "absent"
     reduced = [value // divisor for value in scaled]
     reduced_target = scaled_target // divisor
     if reduced_target <= _BITSET_TARGET_LIMIT:
@@ -413,8 +445,8 @@ def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> bool:
         mask = (1 << (reduced_target + 1)) - 1
         for value in reduced:
             bits |= (bits << value) & mask
-        return bool((bits >> reduced_target) & 1)
-    return _subset_search(reduced, reduced_target)
+        return "found" if (bits >> reduced_target) & 1 else "absent"
+    return _subset_search(reduced, reduced_target, step_limit=_SUBSET_STEP_LIMIT)
 
 
 def _apply_opening_batch(
@@ -439,8 +471,10 @@ def _apply_closing_batch(
     """Apply same-time closing fills to an open position, refusing over-close or ambiguity."""
     batch_size = sum((event.trade.size for event in batch), Decimal(0))
     if batch_size > position.open_size:
-        if len(batch) > 1 and _subset_reaches_target(
-            [event.trade.size for event in batch], position.open_size
+        if (
+            len(batch) > 1
+            and _subset_reaches_target([event.trade.size for event in batch], position.open_size)
+            != "absent"
         ):
             raise _RefusedError("margin_fill_order_unproven")
         raise _RefusedError("margin_partial_close_unproven")
@@ -456,29 +490,67 @@ def _apply_closing_batch(
     return position
 
 
-def _collect_positions(events: Sequence[_Event]) -> list[_Position]:
-    """Group events by market and ledger time into closed flat-to-flat positions."""
+def _record_singleton_opening(position: _Position | None, steps: list[_TimelineStep]) -> None:
+    """Enqueue an unclosed singleton opening so #1290 checks precede a later refusal."""
+    if position is not None and len(position.openings) == 1 and len(position.closings) <= 1:
+        opening = position.openings[0]
+        steps.append(_TimelineStep((0, opening.time, opening.input_index), opening))
+
+
+def _record_batch_refusal(
+    result: _Collection, position: _Position | None, batch: Sequence[_Event], reason: str
+) -> None:
+    """Record a chronological batch refusal after any single opening preceding it."""
+    _record_singleton_opening(position, result.steps)
+    result.steps.append(
+        _TimelineStep((0, batch[0].time, min(event.input_index for event in batch)), refusal=reason)
+    )
+
+
+def _collect_market_positions(
+    timed_batches: Mapping[Decimal, list[_Event]], result: _Collection
+) -> None:
+    """Walk one market's timed batches, recording closed positions and deferred refusals."""
+    position: _Position | None = None
+    for _, raw_batch in sorted(timed_batches.items()):
+        batch = sorted(raw_batch, key=lambda event: event.trade.refid)
+        sides = {event.trade.side for event in batch}
+        if len(sides) != 1:
+            _record_batch_refusal(result, position, batch, "margin_fill_order_unproven")
+            return
+        side = sides.pop()
+        if position is None or side == position.side:
+            position = _apply_opening_batch(position, side, batch)
+            continue
+        try:
+            position = _apply_closing_batch(position, batch, result.closed)
+        except _RefusedError as exc:
+            _record_batch_refusal(result, position, batch, str(exc))
+            return
+    if position is not None:
+        _record_singleton_opening(position, result.steps)
+        if len(position.openings) == 1 and len(position.closings) == 1:
+            closing = position.closings[0]
+            result.steps.append(
+                _TimelineStep(
+                    (0, closing.time, closing.input_index),
+                    refusal="margin_partial_close_unproven",
+                )
+            )
+        else:
+            result.steps.append(_TimelineStep((1, Decimal(0), 0), refusal="margin_position_open"))
+
+
+def _collect_positions(events: Sequence[_Event]) -> _Collection:
+    """Group events by market and ledger time into closed positions and deferred refusals."""
     by_market: dict[tuple[str, str], dict[Decimal, list[_Event]]] = {}
     for event in events:
         market = (event.trade.base, event.trade.quote)
         by_market.setdefault(market, {}).setdefault(event.time, []).append(event)
-    closed: list[_Position] = []
+    result = _Collection()
     for _, timed_batches in sorted(by_market.items()):
-        position: _Position | None = None
-        for _, raw_batch in sorted(timed_batches.items()):
-            batch = sorted(raw_batch, key=lambda event: event.trade.refid)
-            sides = {event.trade.side for event in batch}
-            _require(len(sides) == 1, "margin_fill_order_unproven")
-            side = sides.pop()
-            if position is None or side == position.side:
-                position = _apply_opening_batch(position, side, batch)
-            else:
-                position = _apply_closing_batch(position, batch, closed)
-        if position is not None:
-            if len(position.openings) == 1 and len(position.closings) == 1:
-                raise _RefusedError("margin_partial_close_unproven")
-            raise _RefusedError("margin_position_open")
-    closed.sort(
+        _collect_market_positions(timed_batches, result)
+    result.closed.sort(
         key=lambda item: (
             item.openings[0].time,
             item.openings[0].trade.base,
@@ -486,7 +558,7 @@ def _collect_positions(events: Sequence[_Event]) -> list[_Position]:
             item.openings[0].trade.refid,
         )
     )
-    return closed
+    return result
 
 
 def _single_result(opening: LeveragedTrade, closing: LeveragedTrade) -> Decimal:
@@ -644,19 +716,17 @@ def _convert(
 def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     """Follow the position of each market. A clear difference wins over an open rounding."""
     comparison = _Comparison()
-    single_steps: list[tuple[Decimal, int, _Event, Decimal, Decimal]] = []
+    collected = _collect_positions(_events(request))
+    timeline = list(collected.steps)
     multi_positions: list[_Position] = []
-    for position in _collect_positions(_events(request)):
+    for position in collected.closed:
         if len(position.openings) == 1 and len(position.closings) == 1:
             opening = position.openings[0]
             closing = position.closings[0]
-            single_steps.append(
-                (opening.time, opening.input_index, opening, Decimal(0), Decimal(0))
-            )
-            single_steps.append(
-                (
-                    closing.time,
-                    closing.input_index,
+            timeline.append(_TimelineStep((0, opening.time, opening.input_index), opening))
+            timeline.append(
+                _TimelineStep(
+                    (0, closing.time, closing.input_index),
                     closing,
                     _single_result(opening.trade, closing.trade),
                     2 * _REPORT_UNIT,
@@ -664,8 +734,11 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
             )
         else:
             multi_positions.append(position)
-    for _, _, event, reported, doubt in sorted(single_steps, key=lambda item: (item[0], item[1])):
-        _settle_single_event(event, reported, doubt, request, comparison)
+    for step in sorted(timeline, key=lambda item: item.sort_key):
+        if step.refusal is not None:
+            raise _RefusedError(step.refusal)
+        assert step.event is not None
+        _settle_single_event(step.event, step.reported, step.doubt, request, comparison)
     for position in multi_positions:
         _settle_multi_position(position, request, comparison)
     agrees = "different" not in comparison.findings

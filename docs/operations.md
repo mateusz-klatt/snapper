@@ -697,8 +697,9 @@ new opening:
     or a position closed in several fills failed the result sum or opening-price
     bounds.
 - `margin_fill_order_unproven`: fills of one market at the same time mixed
-    purchases and sales, or ended a position while another fill of that market
-    shared the same time.
+    purchases and sales, ended a position while another fill of that market
+    shared the same time, or exceeded the open position without proving within
+    the search limit that no subset ended it.
 - `margin_rollover_unproven`: Kraken charged for a position that was open for
     hours.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of

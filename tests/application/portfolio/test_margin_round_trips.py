@@ -12,9 +12,11 @@ from typing import Literal
 
 import pytest
 
+from snapper.application.portfolio import margin_round_trips
 from snapper.application.portfolio.margin_round_trips import LeveragedTrade
 from snapper.application.portfolio.margin_round_trips import RoundTripRequest
 from snapper.application.portfolio.margin_round_trips import RoundTripResult
+from snapper.application.portfolio.margin_round_trips import _reachable_mod
 from snapper.application.portfolio.margin_round_trips import _subset_search
 from snapper.application.portfolio.margin_round_trips import evaluate_round_trips
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
@@ -1270,7 +1272,7 @@ def test_subset_search_handles_deep_multiplicity_and_modular_obstruction_without
 
     assert (
         _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, memo_limit=1)
-        is False
+        == "absent"
     )
 
 
@@ -1398,7 +1400,7 @@ def test_dynamic_mod7_step_cap_nonzero_opening_and_same_time_batch_membership() 
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
     assert (
         _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, step_limit=1)
-        is True
+        == "exhausted"
     )
 
     split_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
@@ -1441,3 +1443,111 @@ def test_dynamic_mod7_step_cap_nonzero_opening_and_same_time_batch_membership() 
     assert evaluate_round_trips(
         RoundTripRequest(trades=(t_b, t_a, t_c), postings=batch_rows, decimals=_DECIMALS)
     ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+
+def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify margin-time batch keying, #1290 residual precedence, and large-modulus pruning.
+
+    Given: (1) Two ETH buys at t=1 where buy A has a misaligned conversion at t=2 and buy B
+        has two margin rows at t=1; (2) Buy 3 ETH (EURC fee without conversion) followed by
+        Sell 2.99999 ETH (plus 1-open/2-partial-close unclosed control); and (3) Codex's
+        Q = 257 * 14,400 mod-257 40-fill batch, ``_reachable_mod`` subgroup/cap edges, and
+        an end-to-end exhausted search budget.
+    When: Evaluated in forward and reversed orders and with ``_SUBSET_STEP_LIMIT`` patched to 1.
+    Then: Case (1) returns ``unsupported_posting`` in both orders; case (2) preserves #1290
+        ``margin_conversion_unproven`` before the size residual (and 1-open/2-partial-close
+        stays ``margin_position_open``); case (3) rejects mod-257 with
+        ``margin_partial_close_unproven`` and fails closed to ``margin_fill_order_unproven``
+        when search steps are exhausted.
+    """
+    t_a = LeveragedTrade("a", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01"))
+    t_b = LeveragedTrade("b", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01"))
+    t_c = LeveragedTrade("c", "XETH", "ZEUR", "sell", Decimal(2), Decimal(200), Decimal("0.02"))
+    misaligned_rows = (
+        replace(_ENTRY, refid="a"),
+        _posting("a", "2", "collateralconversion", "ZEUR", ("-0.0100", "0")),
+        replace(_ENTRY, refid="b", venue_ledger_id="b1"),
+        replace(_ENTRY, refid="b", venue_ledger_id="b2"),
+        replace(_EXIT, refid="c"),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(t_a, t_b, t_c), postings=misaligned_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_posting", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(t_b, t_a, t_c), postings=misaligned_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_posting", False, {})
+
+    smaller = replace(_CLOSE, size=Decimal("2.99999"))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(_OPEN, smaller), postings=(_EURC_ENTRY, _EXIT), decimals=_DECIMALS)
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    open3 = LeveragedTrade("o3", "XETH", "ZEUR", "buy", Decimal(3), Decimal(300), Decimal("0.01"))
+    part1 = LeveragedTrade("p1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal("0.01"))
+    part2 = LeveragedTrade("p2", "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal("0.01"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(open3, part1, part2),
+            postings=(
+                _posting("o3", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+                _posting("p1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+                _posting("p2", "3", "margin", "ZEUR", ("0.0000", "0.0100")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_position_open", False, {})
+
+    unit8 = Decimal("0.00000001")
+    q_mod = 257 * 14_400
+    k_val = 2**19
+    open_q = Decimal(q_mod * (19 * k_val + 2**18) + 14_401) * unit8
+    close_q = [
+        *[Decimal(q_mod * (k_val + 2**i)) * unit8 for i in range(18)],
+        *[Decimal(q_mod * k_val) * unit8 for _ in range(20)],
+        Decimal(1) * unit8,
+        Decimal(q_mod + 1) * unit8,
+    ]
+    q_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", open_q, Decimal(100), Decimal("0.01"))
+    ]
+    q_postings = [_posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))]
+    for idx, size in enumerate(close_q):
+        refid = f"q-{idx}"
+        q_trades.append(
+            LeveragedTrade(refid, "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+        )
+        q_postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=q_trades, postings=q_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    assert _reachable_mod([(32, 2)], 1, 64) is False
+    assert _reachable_mod([(1 << i, 1) for i in range(13)], 100_000, 100_003) is True
+
+    monkeypatch.setattr(margin_round_trips, "_SUBSET_STEP_LIMIT", 1)
+    cap_trades = (
+        LeveragedTrade(
+            "open", "XXRP", "ZEUR", "buy", Decimal("2.50000"), Decimal(100), Decimal("0.01")
+        ),
+        *[
+            LeveragedTrade(
+                f"c-{i}",
+                "XXRP",
+                "ZEUR",
+                "sell",
+                Decimal(f"1.0000{i + 1}"),
+                Decimal(10),
+                Decimal("0.01"),
+            )
+            for i in range(6)
+        ],
+    )
+    cap_postings = (
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        *[_posting(f"c-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100")) for i in range(6)],
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=cap_trades, postings=cap_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
