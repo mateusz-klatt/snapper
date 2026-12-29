@@ -61,11 +61,11 @@ _CATALOG = MarginCashAssetCatalog(
 _SESSION = str(uuid7())
 _OPEN, _CLOSE = "TAAAAA-AAAAA-AAAAAA", "TBBBBB-BBBBB-BBBBBB"
 _FILLS = ((108, _OPEN, "buy", "25.00000", "0.20000"), (118, _CLOSE, "sell", "26.00000", "0.20800"))
-_ROWS = (
-    (108, _OPEN, "collateralconversion", "EURC", "0.200000", "0.000000", "0.200000"),
+_NEWEST_FIRST = (
+    (118, _CLOSE, "margin", "ZEUR", "1.0000", "0.2080", "10.7920"),
     (108, _OPEN, "margin", "EURC", "0.000000", "0.200000", "0.000000"),
     (108, _OPEN, "collateralconversion", "XETH", "-0.0000800000", "0.0000000000", "0.0009200000"),
-    (118, _CLOSE, "margin", "ZEUR", "1.0000", "0.2080", "10.7920"),
+    (108, _OPEN, "collateralconversion", "EURC", "0.200000", "0.000000", "0.200000"),
 )
 _BEFORE = {"ZEUR": "10.0000", "XETH": "0.0010000000"}
 _AFTER = {"ZEUR": "10.7920", "XETH": "0.0009200000", "EURC": "0.000000"}
@@ -322,7 +322,7 @@ async def test_a_trade_with_leverage_reaches_the_accounts_page(
         state.known_to = run.origin + timedelta(seconds=180)
         await session.flush()
         closing = await _capture(session, run, 2, 180, _AFTER | {"ZEUR": euros})
-    second = await _ledger(run, 105, 195, first.observation_id, _ROWS)
+    second = await _ledger(run, 105, 195, first.observation_id, _NEWEST_FIRST)
     result = await _process(run, second, closing, 2)
     assert result.status == status, result.reason
     (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(

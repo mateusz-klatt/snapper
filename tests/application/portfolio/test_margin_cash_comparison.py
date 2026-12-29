@@ -416,6 +416,41 @@ def test_a_closed_trade_with_leverage_is_compared(
     assert certificate.venue_ledger_ids == (_EUR.venue_ledger_id, "closing")
 
 
+def test_several_trades_match_in_every_order_of_the_rows() -> None:
+    """Kraken sends the newest row first, and rows of one time in no certain order.
+
+    Given: Two equal purchases and the opening of a 2x trade, all at one time, and its
+        closing a few seconds later.
+    When: The rows arrive newest first, oldest first or mixed.
+    Then: The interval matches each time, although nobody can tell the purchases apart.
+    """
+    levered = _levered("85.6980")
+    entry, leave = levered.native_window.postings
+    rows = (
+        replace(leave, balance_text="85.6980"),
+        replace(entry, venue_ledger_id="opening", refid="open", balance_text="89.1980"),
+        replace(_XRP, venue_ledger_id="second coin", refid="second", balance_text="10.00000000"),
+        replace(_EUR, venue_ledger_id="second euro", refid="second", balance_text="90.1980"),
+        _XRP,
+        _EUR,
+    )
+    opened, closed = levered.executions
+    request = replace(
+        levered,
+        closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("85.6980", "10.00000000")),
+        executions=(
+            _EXECUTION,
+            replace(_EXECUTION, scope_sequence=6, refid="second"),
+            replace(opened, scope_sequence=7, refid="open"),
+            replace(closed, scope_sequence=8),
+        ),
+    )
+    for order in (rows, rows[::-1], rows[::2] + rows[1::2]):
+        window = replace(request.native_window, postings=order)
+        certificate = compare_margin_cash(replace(request, native_window=window))
+        assert certificate.status == "matched", certificate.reason
+
+
 def test_a_refused_trade_with_leverage_keeps_its_reason() -> None:
     """The page can only say what is missing if the exact name arrives.
 
