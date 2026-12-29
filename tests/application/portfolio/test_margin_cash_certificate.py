@@ -642,9 +642,12 @@ def test_postings_from_newest_to_oldest_lead_to_the_same_certificate() -> None:
 def test_the_first_moment_starts_from_the_opening_balance() -> None:
     """A purchase and a sale of one moment can lead back to the same quantity.
 
-    Given: An account with 3 coins, and one moment that goes up to 4 and back to 3.
-    When: certify_cash_cut gets the ledger from oldest to newest and the other way round.
-    Then: Both match, because the balance of the opening cut tells where to start.
+    Given: An account with 3 coins, 4 more of them in another wallet, and one moment that
+        goes up to 4 and back to 3.
+    When: certify_cash_cut gets the ledger from oldest to newest and the other way round,
+        with the other wallet as the first or the last balance.
+    Then: All of them match, because the opening balance of the same wallet tells where to
+        start.
     """
     when = "110.001"
     rows = (
@@ -654,13 +657,17 @@ def test_the_first_moment_starts_from_the_opening_balance() -> None:
         _posting("c-earned", "sell-ref", when, _QUOTE, ("11.31", "0.02", "100.98")),
     )
     coins = CashBalance(_BASE, "3")
-    request = replace(
-        _REQUEST,
-        anchor=replace(_ANCHOR, balances=(coins, *_ANCHOR.balances[1:])),
-        current=replace(_CURRENT, balances=(coins, *_CURRENT.balances[1:])),
-    )
-    for given in (rows, rows[::-1]):
-        result = certify_cash_cut(replace(request, ledger_rows=given))
+    elsewhere = CashBalance(replace(_BASE, stream="reserve"), "4")
+    opening = (elsewhere, coins, *_ANCHOR.balances[1:])
+    closing = (elsewhere, coins, *_CURRENT.balances[1:])
+    for given, step in ((rows, 1), (rows, -1), (rows[::-1], 1), (rows[::-1], -1)):
+        request = replace(
+            _REQUEST,
+            anchor=replace(_ANCHOR, balances=opening[::step]),
+            current=replace(_CURRENT, balances=closing[::step]),
+            ledger_rows=given,
+        )
+        result = certify_cash_cut(request)
         assert result.status == "matched"
         assert result.venue_ledger_ids == ("b-bought", "a-sold", "d-paid", "c-earned")
 

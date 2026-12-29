@@ -215,11 +215,16 @@ def _postings(
         for row in _unique_ledger_rows(request.ledger_rows)
         if start < _time(row.ledger_time_text) <= end
     ]
-    totals = {balance.asset.asset: balance.total_text for balance in anchor.balances}
+    streams = request.posting_streams
+    totals = {
+        balance.asset.asset: balance.total_text
+        for balance in anchor.balances
+        if streams.get((balance.asset.aclass, balance.asset.asset)) == balance.asset.stream
+    }
     postings: list[CashPosting] = []
     for row in order_postings(selected, totals):
         _require(row.ledger_type not in _FLEXLINE_TYPES, "flexline_posting_unsupported")
-        stream = request.posting_streams.get((row.aclass, row.asset))
+        stream = streams.get((row.aclass, row.asset))
         postings.append(CashPosting(_required_text(stream, "unmapped_posting_stream"), row))
     return tuple(postings)
 
