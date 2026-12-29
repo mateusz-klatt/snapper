@@ -467,9 +467,8 @@ async def test_evidence_worker_counts_the_samples_of_the_loss_worker(
         ExchangeExecutorService, "_create_supervised_tasks", MagicMock(side_effect=lambda _: [])
     )
     sampler = MagicMock(valid_samples=3, run=AsyncMock())
-    monkeypatch.setattr(
-        "snapper.messaging.executors.kraken.LiveLossSampler", MagicMock(return_value=sampler)
-    )
+    make_sampler = MagicMock(return_value=sampler)
+    monkeypatch.setattr("snapper.messaging.executors.kraken.LiveLossSampler", make_sampler)
     seen: list[tuple[int, bool]] = []
 
     async def keep(
@@ -484,7 +483,21 @@ async def test_evidence_worker_counts_the_samples_of_the_loss_worker(
         seen.append((valid_samples(), running()))
 
     monkeypatch.setattr("snapper.messaging.executors.kraken.keep_venue_evidence", keep)
-    await asyncio.gather(*run.executor._create_supervised_tasks(False))
+    tasks = run.executor._create_supervised_tasks(False)
+    pause: Callable[[], bool] = make_sampler.call_args.args[3]
+    busy = MagicMock(return_value=False)
+    monkeypatch.setattr(run.venue.client, "private_rest_busy", busy)
+    try:
+        assert not pause()
+        run.executor._order_inflight_started = 1.0
+        assert pause()
+        run.executor._order_inflight_started = None
+        busy.return_value = True
+        assert pause()
+        busy.return_value = False
+        assert not pause()
+    finally:
+        await asyncio.gather(*tasks)
     assert seen == [(3, True), (4, True), (4, False)]
 
 

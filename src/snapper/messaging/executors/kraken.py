@@ -142,7 +142,7 @@ class KrakenOrderExecutor(ExchangeExecutorService[KrakenExchangeClient]):
                 repository,
                 client,
                 revision,
-                lambda: self._margin_ledger_reads_paused(client),
+                lambda: self._order_inflight_started is not None or client.private_rest_busy(),
             )
             tasks.append(
                 asyncio.create_task(
