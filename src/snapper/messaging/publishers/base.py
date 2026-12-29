@@ -3933,7 +3933,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
     def _park_candle_repair_for_source(
         self, key: _CandleRepairKey, pending: _PendingCandleRepair
     ) -> None:
-        """Park a missing-source repair with a spread ~10m fallback recheck timer.
+        """Park a missing-source repair on 15s checks while announceable, then ~10m+spread.
 
         Args:
             key: Repair key missing complete 1m source rows.
@@ -3944,9 +3944,12 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             pending.first_missing_source_at = now_mono
         pending.waiting_for_source = True
         pending.retry_at = -math.inf
-        pending.recovery_retry_at = (
-            now_mono + _PARKED_REPAIR_SLOW_RETRY_S + self._symbol_clean_spread_s(key.symbol)
-        )
+        if self._voided_candle_window_is_current(key):
+            pending.recovery_retry_at = now_mono + _RECOVERED_CANDLE_RETRY_S
+        else:
+            pending.recovery_retry_at = (
+                now_mono + _PARKED_REPAIR_SLOW_RETRY_S + self._symbol_clean_spread_s(key.symbol)
+            )
         self._waiting_candle_repairs_by_symbol.setdefault(key.symbol, set()).add(key)
         self._next_candle_repair_at = min(self._next_candle_repair_at, pending.recovery_retry_at)
 

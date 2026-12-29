@@ -10,10 +10,12 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
+from uuid import uuid7
 
 import pytest
 from loguru import logger
@@ -22,8 +24,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.market_data_watchdog.feed_lag import FeedLagTracker
 from snapper.application.process_manager.registry import get_registered_processes
 from snapper.config.app import AppSettings
+from snapper.core.types import ExchangeEnum
 from snapper.core.types import ProcessRestartPolicyEnum
+from snapper.data.models import Instrument
+from snapper.data.models import Symbol
 from snapper.data.repository import Repository
+from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import CandleUpsertRow
 from snapper.data.repository_types import ShadowCandleUpsertRow
 from snapper.infrastructure.exchanges._trade_candle_builder import TradeCandleBuilder
@@ -40,13 +46,19 @@ from snapper.infrastructure.network.egress_models import EgressPoolConfig
 from snapper.infrastructure.network.egress_models import RouteConfig
 from snapper.infrastructure.network.egress_pool import EgressPool
 from snapper.infrastructure.network.egress_pool import reset_egress_pool
+from snapper.messaging.publishers import base as base_module
 from snapper.messaging.publishers import kraken as kraken_module
+from snapper.messaging.publishers.base import _PARKED_REPAIR_SLOW_RETRY_S
+from snapper.messaging.publishers.base import _RECOVERED_CANDLE_RETRY_S
 from snapper.messaging.publishers.base import CompletionClock
 from snapper.messaging.publishers.base import MarketDataPublisherService
+from snapper.messaging.publishers.base import _CandleRepairKey
 from snapper.messaging.publishers.candle_aggregator import SUPPORTED_SYNTHESIS_TIMEFRAMES
+from snapper.messaging.publishers.candle_aggregator import CandleAggregator
 from snapper.messaging.publishers.kraken import KrakenMarketDataPublisher
 from snapper.messaging.publishers.minute_completion import MINUTE_SWEEP_MARGIN_S
 from snapper.messaging.publishers.minute_completion import MinuteCompletionEmitter
+from snapper.messaging.schemas.data import CandleData
 
 
 @pytest.fixture(autouse=True)
@@ -1886,3 +1898,156 @@ class TestShadowConsumerOnTheRealStream:
         assert client._trade_candle_overflows == 1
         assert client._trade_candle_lost_bars == 2
         assert repository.live_rows == []
+
+
+def _spot_1m_row(instrument_id: str, t0: datetime, minute_offset: int) -> CandleUpsertRow:
+    """Build one complete 1m Spot fixture candle row at ``t0 + minute_offset`` minutes."""
+    opened = t0 + timedelta(minutes=minute_offset)
+    return cast(
+        CandleUpsertRow,
+        {
+            "instrument_public_id": instrument_id,
+            "timeframe": "1m",
+            "open_at": opened,
+            "timestamp": opened + timedelta(minutes=1),
+            "session_id": "spot-fixture",
+            "sequence_id": minute_offset + 1,
+            "open": 100.0,
+            "high": 100.0,
+            "low": 100.0,
+            "close": 100.0,
+            "volume": 1.0,
+            "vwap": 100.0,
+            "trades": 1,
+            "source": "calculated",
+            "complete": True,
+        },
+    )
+
+
+async def _seed_spot_repair_repo(tmp_path: Path, t0: datetime) -> tuple[SQLAlchemyRepository, str]:
+    """Create a SQLite repository seeded with ``BTC-USD`` Spot 1m bars missing minute 2."""
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'spot_announce.db'}")
+    await repo.create_all()
+    symbol_id, instrument_id = str(uuid7()), str(uuid7())
+    async with repo.session() as session:
+        session.add(
+            Symbol(
+                public_id=symbol_id,
+                native_symbol="BTC-USD",
+                base="BTC",
+                quote="USD",
+                created_at=t0,
+                timestamp=t0,
+                session_id="spot-fixture",
+                sequence_id=1,
+            )
+        )
+        session.add(
+            Instrument(
+                public_id=instrument_id,
+                symbol_public_id=symbol_id,
+                exchange=ExchangeEnum.KRAKEN,
+                timestamp=t0,
+                session_id="spot-fixture",
+                sequence_id=1,
+            )
+        )
+        await session.commit()
+    await repo.upsert_candles([_spot_1m_row(instrument_id, t0, i) for i in (0, 1, 3, 4)])
+    return repo, instrument_id
+
+
+@pytest.mark.asyncio
+async def test_spot_voided_5m_parked_repair_publishes_external_write_before_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Announceable Spot voided repairs keep 15s checks and publish external writes on time.
+
+    Given: A voided Spot 5m window closing at T+300s (announceable through T+600s) missing one
+        1m row in SQLite when parked at T+301s, plus an already-expired voided 5m window.
+    When: An external writer commits the missing 1m row at T+360s without triggering an in-process
+        wake, and due repairs execute as time advances before T+600s and after T+900s.
+    Then: The announceable repair retries every 15s instead of waiting ~10m, persists and
+        publishes the live recovered 5m candle before T+600s, and expired voided windows
+        switch back to the spread ~10m fallback.
+    """
+    t0 = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    utc_now = [t0 + timedelta(seconds=330)]
+    mono_now = [1000.0]
+
+    class _FixedDatetime(datetime):
+        """Frozen UTC clock controllable inside the repair lifecycle."""
+
+        @classmethod
+        def now(cls, tz: object = None) -> datetime:
+            """Return the simulated UTC time."""
+            return utc_now[0]
+
+    repo, instrument_id = await _seed_spot_repair_repo(tmp_path, t0)
+    try:
+        pub = KrakenMarketDataPublisher(symbols=["BTC-USD"])
+        pub.settings = MagicMock(
+            timeframes=["1m", "5m"],
+            candle_minute_completion=False,
+            live_candle_publish_mode="all",
+            exchange_publish_enabled=True,
+            spot_candle_source="candle",
+            spot_completion_follows_consumer=False,
+        )
+        pub.repository = repo
+        pub._candle_aggregator = CandleAggregator(["5m"], live_epoch=t0, forward_fill=True)
+        pub._instrument_cache["BTC-USD"] = instrument_id
+        pub._instrument_id_to_symbol[instrument_id] = "BTC-USD"
+
+        published: list[tuple[str, CandleData]] = []
+
+        async def _capture_publish(topic: str, message: CandleData) -> int:
+            published.append((topic, message))
+            return 1
+
+        monkeypatch.setattr(pub, "_publish_message", _capture_publish)
+        monkeypatch.setattr(base_module, "datetime", _FixedDatetime)
+        monkeypatch.setattr(base_module, "monotonic", lambda: mono_now[0])
+
+        key = _CandleRepairKey("BTC-USD", "5m", t0)
+        pub._voided_candle_windows.add(key)
+        pub._schedule_seeded_incomplete_candle_repair_key(
+            key, frozenset(t0 + timedelta(minutes=i) for i in range(5)), historical_only=True
+        )
+
+        await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        pending = pub._pending_candle_repairs[key]
+        assert pending.waiting_for_source is True
+        assert pending.recovery_retry_at == 1000.0 + _RECOVERED_CANDLE_RETRY_S
+
+        utc_now[0] = t0 + timedelta(seconds=360)
+        mono_now[0] = 1059.0
+        await repo.upsert_candles([_spot_1m_row(instrument_id, t0, 2)])
+
+        utc_now[0] = t0 + timedelta(seconds=361)
+        mono_now[0] = 1060.0
+        await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+
+        assert key not in pub._pending_candle_repairs
+        assert key not in pub._voided_candle_windows
+        assert len(published) == 1
+        assert published[0][0] == "market.kraken.BTC-USD.candles.5m"
+        assert published[0][1].complete is True and published[0][1].open_at == t0
+
+        expired_window = t0 + timedelta(minutes=5)
+        expired_key = _CandleRepairKey("BTC-USD", "5m", expired_window)
+        utc_now[0] = t0 + timedelta(seconds=901)
+        mono_now[0] = 1600.0
+        pub._voided_candle_windows.add(expired_key)
+        pub._schedule_seeded_incomplete_candle_repair_key(
+            expired_key,
+            frozenset(expired_window + timedelta(minutes=i) for i in range(5)),
+            historical_only=True,
+        )
+        await pub._run_due_candle_repairs(ExchangeEnum.KRAKEN)
+        assert pub._pending_candle_repairs[expired_key].recovery_retry_at >= (
+            1600.0 + _PARKED_REPAIR_SLOW_RETRY_S
+        )
+    finally:
+        await repo.engine.dispose()
