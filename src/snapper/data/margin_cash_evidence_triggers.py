@@ -10,6 +10,23 @@ MARGIN_CASH_EVIDENCE_TABLES = (
 MARGIN_CASH_REJECT_MUTATION_FUNCTION = "margin_cash_reject_evidence_mutation"
 
 
+def install_margin_cash_reject_mutation_function(connection: Connection) -> None:
+    """Install the shared PostgreSQL function before creating its first trigger.
+
+    Args:
+        connection: Active PostgreSQL DDL connection in the evidence table's schema.
+    """
+    function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
+    connection.execute(
+        text(
+            f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN RAISE EXCEPTION USING "
+            "MESSAGE = 'margin cash evidence is append-only: ' || TG_OP || ' forbidden', "
+            "ERRCODE = 'raise_exception', TABLE = TG_TABLE_NAME; RETURN NULL; END; $$"
+        )
+    )
+
+
 def _sqlite_guards(table_name: str) -> tuple[str, ...]:
     """Reject evidence rewrites even when SQLite REPLACE skips delete triggers."""
     row_guards = tuple(
@@ -44,12 +61,6 @@ def _postgresql_guards(table_name: str) -> tuple[str, ...]:
     function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
     return (
         (
-            f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ "
-            "BEGIN RAISE EXCEPTION USING "
-            "MESSAGE = 'margin cash evidence is append-only: ' || TG_OP || ' forbidden', "
-            "ERRCODE = 'raise_exception', TABLE = TG_TABLE_NAME; RETURN NULL; END; $$"
-        ),
-        (
             f"CREATE TRIGGER {table_name}_reject_row_mutation BEFORE UPDATE OR DELETE "
             f"ON {table_name} FOR EACH ROW EXECUTE FUNCTION {function}()"
         ),
@@ -75,6 +86,7 @@ def install_margin_cash_evidence_triggers(connection: Connection, table_name: st
     if dialect == "sqlite":
         guards = _sqlite_guards(table_name)
     elif dialect == "postgresql":
+        install_margin_cash_reject_mutation_function(connection)
         guards = _postgresql_guards(table_name)
     else:
         raise NotImplementedError(f"Margin cash evidence guards unsupported for {dialect}")

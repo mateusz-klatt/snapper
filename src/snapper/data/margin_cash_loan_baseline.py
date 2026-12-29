@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
 
 from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
+from snapper.data.margin_cash_evidence_triggers import install_margin_cash_reject_mutation_function
 from snapper.data.models import Base
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
@@ -311,6 +312,7 @@ def _install_loan_baseline_guards(target: object, connection: Connection, **_: o
     """Install physical immutability in model-created and migration-created databases."""
     dialect = connection.dialect.name
     if dialect == "postgresql":
+        install_margin_cash_reject_mutation_function(connection)
         guards = _postgresql_guards()
     elif dialect == "sqlite":
         guards = _sqlite_guards()
@@ -324,7 +326,7 @@ def create_margin_cash_loan_baseline_schema(connection: Connection) -> None:
     """Install the baseline table inside the migration's existing transaction.
 
     Args:
-        connection: DDL connection carrying the existing immutable cash evidence function.
+        connection: DDL connection holding the baseline table's migration transaction.
     """
     _BASELINE_0094.create(connection)
 

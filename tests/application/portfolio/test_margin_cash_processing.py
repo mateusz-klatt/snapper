@@ -51,19 +51,16 @@ _EMPTY_CATALOG = MarginCashAssetCatalog({}, {}, {"ZEUR": "EUR"})
 
 
 @pytest.mark.parametrize(
-    ("status", "catalog", "reason"),
+    ("status", "reason"),
     [
-        ("ledger_backlog", _CATALOG, "ledger_backlog"),
-        ("Private exchange failure", _CATALOG, "cash_receipt_processing_failed"),
-        (None, None, "native_cash_asset_catalog_missing"),
+        ("ledger_backlog", "ledger_backlog"),
+        ("Private exchange failure", "cash_receipt_processing_failed"),
     ],
 )
-async def test_unavailable_evidence_short_circuits_repository(
-    status: str | None, catalog: MarginCashAssetCatalog | None, reason: str
-) -> None:
-    """Refuse unusable receipt or market metadata before opening a database session.
+async def test_unavailable_evidence_short_circuits_repository(status: str, reason: str) -> None:
+    """Refuse an unusable receipt before opening a database session.
 
-    Given: A collector refusal or an absent asset catalog.
+    Given: A native collector refusal.
     When: The receipt is presented to the processor.
     Then: The processor returns a safe reason without opening a repository session.
     """
@@ -76,10 +73,29 @@ async def test_unavailable_evidence_short_circuits_repository(
         evaluated_at=_LEDGER_TIME,
         evaluation_session_id=str(uuid7()),
         evaluation_sequence_id=1,
-        asset_catalog=catalog,
+        asset_catalog=_CATALOG,
     )
     assert result == MarginCashProcessingResult("incomplete", reason)
     repository.session.assert_not_called()
+
+
+async def test_missing_asset_catalog_only_allows_an_exact_committed_replay(run: _Run) -> None:
+    """Refuse a new cash verdict when no trusted native asset catalog is available.
+
+    Given: No committed cut for the supplied pending ID and no market metadata.
+    When: The processor checks whether an existing historical result can be replayed.
+    Then: It refuses a new evaluation without publishing an opening or closing verdict.
+    """
+    result = await process_margin_cash_receipt(
+        run.repository,
+        run.scope.wallet_public_id,
+        _RECEIPT,
+        pending_capture_public_id=str(uuid7()),
+        evaluated_at=_LEDGER_TIME,
+        evaluation_session_id=run.evaluation_session_id,
+        evaluation_sequence_id=1,
+    )
+    assert result == MarginCashProcessingResult("incomplete", "native_cash_asset_catalog_missing")
 
 
 @pytest.mark.parametrize(
@@ -219,8 +235,8 @@ async def test_replay_of_a_disposed_opening_cannot_write_again(
     assert await _process(run, first.receipt, pending_id, 1) == MarginCashProcessingResult(
         "opening_recorded"
     )
-    replay = await _process(run, first.receipt, pending_id, 2)
-    assert replay == MarginCashProcessingResult("incomplete", "cash_capture_already_disposed")
+    replay = await _process(run, first.receipt, pending_id, 1)
+    assert replay == MarginCashProcessingResult("opening_recorded", replayed=True)
     async with run.repository.session() as session, session.begin():
         head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
         assert head is not None and head.opening_cut_public_id == pending_id

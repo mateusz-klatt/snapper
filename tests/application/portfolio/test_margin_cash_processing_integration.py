@@ -410,6 +410,13 @@ async def test_two_cycles_publish_an_authoritative_match_for_the_exact_pending_i
     assert result.reconciliation_state_id is not None
     await _assert_closing_evidence(run, first, last)
 
+    replay = await _process(run, last.receipt, last.pending.public_id, 2)
+    assert replay == MarginCashProcessingResult(
+        "matched", reconciliation_state_id=result.reconciliation_state_id, replayed=True
+    )
+    conflict = await _process(run, last.receipt, last.pending.public_id, 3)
+    assert conflict == MarginCashProcessingResult("incomplete", "cash_capture_already_disposed")
+
     await _assert_pending_isolation(run, last, result.reconciliation_state_id)
     (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
         [run.scope.wallet_public_id]
