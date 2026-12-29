@@ -10,6 +10,8 @@ from uuid import uuid7
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy import func
+from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.engine import Dialect
 from sqlalchemy.engine import make_url
@@ -20,6 +22,8 @@ from sqlalchemy.schema import DropSchema
 
 from snapper.application.portfolio.margin_cash_processing import MarginCashProcessingResult
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data.models import VenueAccountObservation
+from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
 from tests.application.portfolio import test_margin_cash_processing_integration as integration
 from tests.data.test_margin_cash_verdict_store import _seed_scope
@@ -83,8 +87,9 @@ async def test_two_postgresql_cycles_match_then_demote_on_contradiction(
     """Exercise the full cash writer and read authority on PostgreSQL.
 
     Given: Two compatible raw cash captures and continuous native terminal receipts.
-    When: Both captures are processed and the next ordinary account observation disagrees.
-    Then: PostgreSQL retains the matched certificate and revokes its current read authority.
+    When: Both captures are processed and an ordinary account observation disagrees before its
+        original balances return.
+    Then: PostgreSQL retains the matched certificate and its current authority stays revoked.
     """
     run = postgres_run
     wallet = run.scope.wallet_public_id
@@ -102,16 +107,28 @@ async def test_two_postgresql_cycles_match_then_demote_on_contradiction(
     (before,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
     assert build_portfolio_reconciliation_view(before, datetime.now(UTC)).is_authoritative
 
-    later = integration._Cycle(3, 262, 0, 0, observed_total="12.5000")
-    read_at = run.origin + timedelta(seconds=later.account_read)
+    # The first two cycles use explicit fixture IDs. Start live-style account inserts after them.
     async with run.repository.session() as session, session.begin():
-        await integration._store_ordinary_account(
-            session, later.attempt, read_at, later.observed_total, last
-        )
+        for model in (VenueAccountObservation, VenueAccountState):
+            maximum_id = select(func.max(model.id)).scalar_subquery()
+            sequence_name = func.pg_get_serial_sequence(model.__tablename__, "id")
+            await session.execute(select(func.setval(sequence_name, maximum_id)))
 
-    (after,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
-    view = build_portfolio_reconciliation_view(after, datetime.now(UTC))
-    assert after["state"] is not None and after["state"]["current_evaluation_status"] == "matched"
-    assert not view.is_authoritative
-    assert view.effective_status == "incomplete"
-    assert view.error == "margin_cash_authority_unavailable"
+    contradicted_at = run.origin + timedelta(seconds=262)
+    restored_at = contradicted_at + timedelta(seconds=1)
+    assert (
+        last.receipt.observed_at < contradicted_at < restored_at < last.pending.authoritative_until
+    )
+    attempts = (
+        integration._ordinary_attempt(run, 3, contradicted_at, "12.5000"),
+        integration._ordinary_attempt(run, 4, restored_at, integration._BALANCE_TOTAL),
+    )
+    for attempt in attempts:
+        await run.repository.record_venue_account_snapshot(attempt)
+        (after,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+        assert after["account_state"]["timestamp"] == attempt["bus_time"]
+        assert after["state"] == before["state"]
+        view = build_portfolio_reconciliation_view(after, datetime.now(UTC))
+        assert not view.is_authoritative
+        assert view.effective_status == "incomplete"
+        assert view.error == "margin_cash_authority_unavailable"
