@@ -2272,10 +2272,13 @@ snapper futures-keeper --idempotency-key OTHER_KEY flat --instrument ETH-USD-PER
     decided before the request, so it opens nothing on it any more. A newer signal of
     the strategy counts again, but a contract whose position was closed gets no second
     one on the same day.
-- **`flat --mode live`** sends a closing order for one test by hand. It never closes a
-    position of the strategy, which ends at its own time. `--request-id` names the test,
-    as `test-target` has printed it. The test has to be one of the same contract, else
-    nothing happens. Without this option it is the open test of the contract.
+- **`flat --mode live`** sends a reduce-only closing order for the open round of the
+    contract. `--request-id` names a specific manual test, as `test-target` has printed
+    it; the test has to be one of the same contract, else nothing happens. Without
+    `--request-id`, it closes the active manual test handle (including a bound `claimed`
+    opening whose `SENT` record is already committed) or, when no manual handle exists,
+    persists a wallet- and round-scoped reduce-only early exit for an open strategy or
+    pre-cutover manual round.
 - **`test-target`** opens one small position that ends by itself after an hour. It
     is only played, unless you add `--confirm-real-money`. Then the loop sends a
     real order. The switch has to be `dry_run` for a played test and `on` for a real

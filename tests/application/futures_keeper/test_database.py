@@ -16,6 +16,7 @@ from sqlalchemy.schema import DropSchema
 
 from snapper.application.futures_keeper import database
 from snapper.application.futures_keeper.database import KeeperTables
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
@@ -23,6 +24,8 @@ from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import LiveExitIntent
+from snapper.application.futures_keeper.settings import read_live_exit
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.application.trade.live_halt import LiveHaltActor
@@ -476,3 +479,44 @@ async def test_hanging_database_costs_little_time(
         with pytest.raises(TimeoutError):
             await call(tables)
     assert not patience.expired()
+
+
+async def test_legacy_live_close_carries_through_and_live_exit_persists(
+    tables: KeeperTables, settings: FakeSettings
+) -> None:
+    """Carry pre-cutover close-only live requests across upgrade and persist scoped exits.
+
+    Given: A legacy ``futures_keeper_request`` holding a close-only live ``flat`` (``side=None``),
+        and a validated :class:`LiveExitIntent`.
+    When: ``read_instructions`` and ``save_live_exit`` run.
+    Then: The legacy close-only live request is preserved in ``instructions.request``, while
+        ``save_live_exit`` writes and merges per-contract entries in ``futures_keeper_live_exit``.
+    """
+    legacy_close = {
+        "instrument": ETH,
+        "mode": "live",
+        "side": None,
+        "size": None,
+        "asked_at": at("10:00").isoformat(),
+        "asked_by": "pre-upgrade-operator",
+    }
+    settings.values[FUTURES_KEEPER_REQUEST] = legacy_close
+    instructions = await tables.read_instructions()
+    assert instructions.request == legacy_close
+    assert instructions.request_for("live") == legacy_close
+
+    intent = LiveExitIntent(
+        wallet_public_id=scope_of().wallet_public_id,
+        native_account_id="acc-live",
+        environment="production",
+        instrument=ETH,
+        trading_day=at("10:00").date(),
+        round_number=0,
+        first_sent_client_order_id="cid-strat-0",
+        asked_at=at("10:05"),
+        asked_by="operator",
+    )
+    await tables.save_live_exit(intent)
+    after = await tables.read_instructions()
+    assert FUTURES_KEEPER_LIVE_EXIT in settings.values
+    assert read_live_exit(after.live_exits, scope_of()) == intent

@@ -132,8 +132,10 @@ class _Floor:
         self.loop = self.start(LOADED)
         self.request_id = ""
 
-    def start(self, credential: KeeperCredential | None) -> FuturesTargetKeeper:
-        """Start a loop that remembers nothing."""
+    def start(
+        self, credential: KeeperCredential | KeeperAccountBinding | None
+    ) -> FuturesTargetKeeper:
+        """Start a loop that remembers nothing (optionally with startup binding handover)."""
         self.loop = FuturesTargetKeeper(
             self.tables, self.kraken, WALLET, self.clock, credential=credential
         )
@@ -310,17 +312,17 @@ async def test_flat_ignores_older_strategy_signals_after_close_and_restart(
         while the newer 13:05 signal opens normally (and an unreadable close-time table
         after restart withholds new strategy opens until readable).
     """
-    window_target = {**TARGET, "open_from": "13:45", "open_until": "14:30", "close_at": "15:00"}
+    window_target = {**TARGET, "open_from": "13:25", "open_until": "14:30", "close_at": "15:00"}
     floor.tables.instructions = replace(floor.tables.instructions, targets={ETH: window_target})
     await floor.ask()
     await floor.pass_at("12:00:05")
     assert floor.end == ("open", None)
 
-    floor.tables.signal = KeeperWish(BUY, at("12:58"), "earlier strategy signal")
-    floor.clock.move_to("12:59")
+    floor.tables.signal = KeeperWish(BUY, at("13:26"), "earlier strategy signal")
+    floor.clock.move_to("13:27")
     close_id = await floor.ask_to_close()
     floor.kraken.problem = NO_REPLY
-    await floor.pass_at("12:59:10")
+    await floor.pass_at("13:27:10")
     assert floor.tables.manual_requests[close_id].status == "venue_unknown"
 
     floor.kraken.problem = None
@@ -343,6 +345,7 @@ async def test_flat_ignores_older_strategy_signals_after_close_and_restart(
     floor.tables.signal = KeeperWish(BUY, at("13:50"), "newer strategy signal")
     floor.start(LOADED)
     floor.tables.failures.add("latest_live_close_times")
+    floor.tables.instructions = replace(floor.tables.instructions, live_exits=None)
     await floor.pass_at("13:50:10")
     assert len(floor.kraken.sent) == sent_after_close
     assert floor.kraken.sizes[ETH] == 0
@@ -357,6 +360,176 @@ async def test_flat_ignores_older_strategy_signals_after_close_and_restart(
     floor.tables.signal = KeeperWish(None, at("13:51"), "strategy asks flat")
     await floor.pass_at("13:51:10")
     assert floor.kraken.sizes[ETH] == 0
+
+
+async def test_delayed_unexecuted_close_blocks_fresh_same_side_reentry_until_settled(
+    floor: _Floor,
+) -> None:
+    """Block a fresh same-side entry while a prior delayed close has no definitive settlement.
+
+    Given: A manual long flattened via ``flat`` whose first closing order hangs unexecuted
+        in transit while a retry close flattens Kraken and finishes the manual round.
+    When: A fresh strategy BUY signal arrives after ``flat`` inside ``open_from..open_until``,
+        first while Close #1 is still unsettled and then after Close #1 settles ``empty``.
+    Then: The fresh BUY is held until Close #1 settles, preventing a late reduce-only close
+        from shrinking the new strategy long, and opens cleanly once Close #1 is settled.
+    """
+    window_target = {**TARGET, "open_from": "13:25", "open_until": "14:30", "close_at": "15:00"}
+    floor.tables.instructions = replace(floor.tables.instructions, targets={ETH: window_target})
+    await floor.ask()
+    await floor.pass_at("12:00:05")
+    assert floor.end == ("open", None)
+
+    floor.clock.move_to("13:27")
+    await floor.ask_to_close()
+    floor.kraken.problem = NO_REPLY
+    floor.kraken.delay_no_reply = True
+    await floor.pass_at("13:27:10")
+    delayed_close = floor.kraken.sent[-1].order
+    assert floor.kraken.sizes[ETH] == SIZE
+
+    floor.kraken.problem = None
+    floor.kraken.delay_no_reply = False
+    await floor.pass_at("13:27:30", "13:28:35", "13:28:55")
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.end == ("closed", None)
+
+    floor.tables.signal = KeeperWish(BUY, at("13:30"), "fresh buy after flat")
+    sent_before_signal = len(floor.kraken.sent)
+    status = await floor.pass_at("13:30:10")
+    assert status.note == "a closing order from an earlier round is still unsettled"
+    assert len(floor.kraken.sent) == sent_before_signal
+    assert floor.kraken.sizes[ETH] == 0
+
+    floor.start(LOADED)
+    status = await floor.pass_at("13:30:30")
+    assert status.note == "a closing order from an earlier round is still unsettled"
+    assert len(floor.kraken.sent) == sent_before_signal
+
+    floor.tables.records.append(
+        KeeperRecord(delayed_close, EMPTY, SELL, Decimal(0), at("13:31"), PRICE)
+    )
+    await floor.pass_at("13:31:10")
+    assert len(floor.kraken.sent) == sent_before_signal + 1
+    assert floor.kraken.sizes[ETH] == LOT
+
+
+async def test_early_flat_closes_after_restart_when_active_requests_cannot_be_read(
+    floor: _Floor,
+) -> None:
+    """Close an open test early after restart even if ``list_active_live_requests`` fails.
+
+    Given: An open live manual test queued to close early via ``flat``, followed by a
+        restart before the loop sees the close and failures on active-request reads.
+    When: A restarted loop runs well before the test's scheduled close time (both with a
+        foreign binding and with the account's own key).
+    Then: A foreign key never acts on the exit intent, while the account's own key closes
+        immediately via the persisted account-bound ``LiveExitIntent`` and reconciles both
+        durable rows to ``closed`` once reads recover.
+    """
+    await floor.ask()
+    await floor.pass_at("12:00:05")
+    floor.clock.move_to("12:05")
+    close_id = await floor.ask_to_close()
+
+    floor.start(FOREIGN)
+    floor.tables.failures.update({"list_active_live_requests", "latest_live_close_times"})
+    await floor.pass_at("12:05:10")
+    assert floor.kraken.sizes[ETH] == SIZE
+
+    floor.start(LOADED)
+    await floor.pass_at("12:05:20", "12:06:30", "12:06:50")
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.clock() < at("13:00")
+
+    floor.tables.failures.clear()
+    await floor.pass_at("12:07:10")
+    assert floor.end == ("closed", None)
+    assert floor.tables.manual_requests[close_id].status == "closed"
+
+
+async def test_same_account_key_rotation_handover_closes_on_time_without_proof_lookup(
+    floor: _Floor,
+) -> None:
+    """Proceed with a due close after same-account key rotation when proof lookup is down.
+
+    Given: An open manual test followed by same-account key rotation (``ROTATED``) and
+        restart handing over the verified binding while proof lookup fails.
+    When: The test reaches its scheduled exit time (and also when a foreign binding is
+        handed over).
+    Then: A foreign handover still blocks with ``account_unproven``, whereas the rotated
+        same-account handover closes immediately on schedule without waiting for proof reads.
+    """
+    await floor.ask()
+    await floor.pass_at("12:00:05")
+    floor.tables.proofs = []
+    floor.tables.failures.add("resolve_loaded_binding")
+
+    floor.kraken.looks.clear()
+    floor.start(FOREIGN)
+    blocked = await floor.pass_at("13:01")
+    assert blocked.troubles == (ACCOUNT_UNPROVEN,)
+    assert ETH not in floor.kraken.looks
+
+    floor.start(ROTATED)
+    status = await floor.pass_at("13:02", "13:03:10", "13:03:30")
+    assert ACCOUNT_UNPROVEN not in status.troubles
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.end == ("closed", None)
+
+
+@pytest.mark.parametrize("use_request_id", [False, True], ids=["by-contract", "by-request-id"])
+async def test_flat_closes_bound_claimed_position_before_first_restart_reconciliation(
+    floor: _Floor, use_request_id: bool
+) -> None:
+    """Allow ``flat`` before restart reconciliation when a crash left a bound ``claimed`` open.
+
+    Given: A manual open whose opening ``SENT`` record committed and Kraken filled before a
+        crash left the durable request in ``claimed`` status (``opened_at=None``).
+    When: A fresh operator calls ``KeeperDesk.close`` (by contract or by request ID) before
+        any restart reconciliation pass runs, and the restarted loop steps forward.
+    Then: The close request is accepted, Kraken flattens immediately, the close settles as
+        ``closed``, and the opening settles as ``opening_unknown_account_flat``.
+    """
+    await floor.ask()
+    floor.clock.move_to("12:00:05")
+    claimed = await floor.tables.claim_live_request(
+        default_live_binding().account_slot("live"), WALLET, now=at("12:00:05")
+    )
+    assert claimed is not None
+    order = KeeperOrder(scope_of(), at("12:00:05").date(), 12 * 3600 + 1, "open", 1)
+    sent = KeeperRecord(
+        order, SENT, BUY, SIZE, at("12:00:05"), PRICE, reason="test", ends_at=at("13:00:05")
+    )
+    assert await floor.tables.claim_live_opening(
+        sent, manual_request_id=claimed.public_id, key=default_live_binding(), now=at("12:00:05")
+    )
+    floor.kraken.sizes[ETH] = SIZE
+    assert floor.end == ("claimed", None)
+
+    floor.start(LOADED)
+    floor.clock.move_to("12:01")
+    close_request = KeeperRequest(
+        mode="live",
+        instrument=ETH,
+        side=None,
+        size=None,
+        asked_at=at("12:01"),
+        asked_by=OWNER_ACTOR,
+    )
+
+    async def _step_loop(_seconds: float) -> None:
+        floor.clock.now += timedelta(seconds=20)
+        await floor.loop.make_pass()
+
+    desk = KeeperDesk(floor.tables, floor.clock, _step_loop, lambda _msg: None)
+    answer = await desk.close(
+        close_request,
+        request_id=floor.request_id if use_request_id else None,
+    )
+    assert answer == "The position is closed."
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.end == ("refused", OPENING_UNKNOWN_REASON)
 
 
 @pytest.mark.parametrize("use_request_id", [False, True], ids=["by-contract", "by-request-id"])

@@ -15,7 +15,9 @@ from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperSwitch
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import choose_wish
+from snapper.application.futures_keeper.settings import read_live_exit
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.futures_keeper.settings import read_target
@@ -492,3 +494,54 @@ def test_rehearsal_of_an_older_version_still_counts() -> None:
     assert replace(before, rehearsal={"new": True}).request_for("dry_run") == {"new": True}
     real = KeeperInstructions("dry_run", None, _asked(at("9:30")).document, None)
     assert real.request_for("dry_run") is None
+
+
+def test_live_exit_intent_validation_and_legacy_live_close_carryover() -> None:
+    """Validate account-bound live exit intents and carry legacy close-only live requests.
+
+    Given: Valid and malformed ``futures_keeper_live_exit`` payloads, plus a legacy live
+        close-only ``futures_keeper_request`` alongside a legacy live open.
+    When: ``read_live_exit``, ``LiveExitIntent.matches_round``, and ``KeeperInstructions``
+        read them.
+    Then: Valid live exits match only their exact wallet/contract/round, unknown contracts or
+        non-dict mappings raise ValueError, dry-run ignores live exits, and only legacy
+        close-only live requests carry through ``request_for('live')``.
+    """
+    scope = scope_of()
+    intent = LiveExitIntent(
+        wallet_public_id=scope.wallet_public_id,
+        native_account_id="acc-1",
+        environment="production",
+        instrument=ETH,
+        trading_day=DAY,
+        round_number=0,
+        first_sent_client_order_id="cid-0",
+        asked_at=at("10:00"),
+        asked_by="operator",
+    )
+    assert intent.reason == "operator asked for no position"
+    raw: JsonObject = {ETH: intent.document}
+    assert read_live_exit(raw, scope) == intent
+    assert read_live_exit(raw, scope_of(BTC, "live")) is None
+    assert read_live_exit(raw, scope_of(ETH, "dry_run")) is None
+    assert read_live_exit(None, scope) is None
+    other_wallet = replace(scope, wallet_public_id="01975a8b-3c7d-7000-8000-000000000000")
+    assert read_live_exit(raw, other_wallet) is None
+    with pytest.raises(ValueError, match="must be an object"):
+        read_live_exit("bad", scope)
+    with pytest.raises(ValueError, match="not a contract of the target keeper"):
+        LiveExitIntent(
+            wallet_public_id=scope.wallet_public_id,
+            native_account_id="acc-1",
+            environment="production",
+            instrument="SOL-USD-PERP",
+            trading_day=DAY,
+            round_number=0,
+            first_sent_client_order_id="cid-0",
+            asked_at=at("10:00"),
+            asked_by="operator",
+        )
+    legacy_close = _asked(at("9:30")).document
+    legacy_open = _asked(at("9:30"), BUY).document
+    assert KeeperInstructions("on", None, legacy_close, None).request_for("live") == legacy_close
+    assert KeeperInstructions("on", None, legacy_open, None).request_for("live") is None

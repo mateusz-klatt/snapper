@@ -25,6 +25,7 @@ from uuid import uuid4
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import delete
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
@@ -52,6 +53,7 @@ from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.types import TradeSideEnum
 from snapper.data import futures_keeper_request_store as store_mod
 from snapper.data.futures_keeper_request_store import bind_open_round
@@ -1236,3 +1238,77 @@ async def test_requests_of_a_wallet_are_listed_for_one_or_all_environments(
         both = await list_active_wallet_requests(session, wallet, None, "live")
     assert [row.public_id for row in only] == [real.public_id]
     assert {row.public_id for row in both} == {real.public_id, played.public_id}
+
+
+async def test_bound_claimed_parent_requires_exact_sent_record_to_close(
+    sqlite_cluster: _Cluster,
+) -> None:
+    """Allow closing a bound ``claimed`` parent only when its exact opening ``SENT`` row exists.
+
+    Given: A manual open request claimed and bound to a round (simulating a crash right
+        after committing opening ``SENT`` before recording ``venue_unknown``).
+    When: Close enqueue runs before the ``SENT`` record exists, after the exact ``SENT``
+        record is inserted, and ``mark_request_closing`` runs both with and without the
+        ``SENT`` record present.
+    Then: Close enqueue refuses without the ``SENT`` row, succeeds once the exact ``SENT``
+        row exists, ``mark_request_closing`` transitions the child to ``closing`` while
+        preserving ``parent.status == 'claimed'`` and ``parent.opened_at is None``, and
+        a missing ``SENT`` row fails closed inside ``_require_closable_parent``.
+    """
+    binding, actor = _binding(), str(uuid7())
+    slot = binding.account_slot("live")
+    rb = KeeperRoundBinding(_DAY, 11, str(uuid7()))
+    async with sqlite_cluster.first.session() as session:
+        opened = await enqueue_open_request(
+            session, _open_req(binding, actor, "k-claimed-parent"), now=_NOW
+        )
+        await claim_next_request(session, slot, now=_NOW)
+        await bind_open_round(session, opened.public_id, rb, now=_NOW)
+        with pytest.raises(KeeperRequestConflictError) as missing_sent:
+            await enqueue_close_request(
+                session, _close_req(binding, actor, opened.public_id, "k-no-sent"), now=_NOW
+            )
+        assert missing_sent.value.code == REQUEST_CLOSE_TARGET_NOT_OPEN
+
+        session.add(
+            FuturesKeeperRecord(
+                wallet_public_id=binding.wallet_public_id,
+                mode="live",
+                instrument="BTC-USD-PERP",
+                trading_day=rb.trading_day,
+                round_number=rb.round_number,
+                purpose="open",
+                attempt=1,
+                client_order_id=rb.first_sent_client_order_id,
+                event=SENT,
+                side="buy",
+                size="0.001",
+                happened_at=_NOW,
+                recorded_at=_NOW,
+                price="50000",
+                reason="sent",
+                ends_at=_NOW + timedelta(hours=1),
+            )
+        )
+        await session.flush()
+
+        child = await enqueue_close_request(
+            session, _close_req(binding, actor, opened.public_id, "k-with-sent"), now=_NOW
+        )
+        await claim_next_request(session, slot, now=_NOW + timedelta(seconds=1))
+        closing_child = await mark_request_closing(session, child.public_id)
+        parent_after = await get_request_by_id(session, opened.public_id)
+        assert closing_child.status == "closing"
+        assert parent_after is not None
+        assert parent_after.status == "claimed" and parent_after.opened_at is None
+
+        await mark_request_venue_unknown(session, child.public_id)
+        await session.execute(
+            delete(FuturesKeeperRecord).where(
+                FuturesKeeperRecord.client_order_id == rb.first_sent_client_order_id
+            )
+        )
+        with pytest.raises(KeeperRequestConflictError) as vanished:
+            await mark_request_closing(session, child.public_id)
+        assert vanished.value.code == REQUEST_INVALID_STATE_TRANSITION
+        await session.rollback()

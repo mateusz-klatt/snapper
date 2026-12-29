@@ -168,17 +168,87 @@ async def test_closing_manual_live_works_while_switch_is_off_and_halt_set(
     assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
 
 
-async def test_live_close_refuses_global_flatten_of_strategy_round(office: Office) -> None:
-    """Refuse live close when only a strategy round is open without a manual handle.
+async def test_live_close_flattens_strategy_and_pre_cutover_manual_rounds_scoped(
+    office: Office,
+) -> None:
+    """Allow wallet- and round-scoped early ``flat`` for strategy and pre-cutover manual rounds.
 
-    Given: An open live strategy round and no durable manual open request.
-    When: An operator invokes live close.
-    Then: The command refuses without disturbing the strategy position.
+    Given: (1) An open live strategy round (round 0) without a durable manual handle,
+        (2) an open pre-cutover manual round (positive round number) without a durable handle,
+        (3) a pending pre-cutover close-only legacy ``futures_keeper_request`` carried across
+        upgrade, and (4) ``save_live_exit`` failure / dead-loop timeout / malformed live_exits.
+    When: Operators invoke ``flat`` or the loop runs after cutover.
+    Then: Each open round closes cleanly with reduce-only, malformed ``live_exits`` sets
+        ``bad_settings`` without blocking closes, and save/timeout failures surface cleanly.
     """
     office.book("09:10")
-    with pytest.raises(KeeperRequestError, match="live close requires a manual open handle"):
+    assert await office.desk.close(office.request(None, mode="live")) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0
+    assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
+
+    pre_cutover = KeeperOrder(scope_of(), at("11:00").date(), 39601, "open", 1)
+    office.tables.records += [
+        KeeperRecord(pre_cutover, SENT, BUY, SIZE, at("11:00"), PRICE, ends_at=at("13:00")),
+        KeeperRecord(pre_cutover, ACCEPTED, BUY, SIZE, at("11:00"), PRICE),
+    ]
+    office.kraken.sizes[ETH] = SIZE
+    assert await office.desk.close(office.request(None, mode="live")) == "The position is closed."
+    assert office.kraken.sizes[ETH] == 0
+
+    legacy_open = KeeperOrder(scope_of(), at("11:30").date(), 41401, "open", 1)
+    office.tables.records += [
+        KeeperRecord(legacy_open, SENT, BUY, SIZE, at("11:30"), PRICE, ends_at=at("13:30")),
+        KeeperRecord(legacy_open, ACCEPTED, BUY, SIZE, at("11:30"), PRICE),
+    ]
+    office.kraken.sizes[ETH] = SIZE
+    office.tables.instructions = replace(
+        office.tables.instructions,
+        request={
+            "instrument": ETH,
+            "mode": "live",
+            "side": None,
+            "size": None,
+            "asked_at": at("11:35").isoformat(),
+            "asked_by": "pre-upgrade",
+        },
+        live_exits="malformed",
+    )
+    for _ in range(8):
+        office.clock.now += timedelta(seconds=20)
+        await office.loop.make_pass()
+    assert office.kraken.sizes[ETH] == 0
+
+    office.tables.instructions = replace(office.tables.instructions, request=None, live_exits=None)
+    pre_err = KeeperOrder(scope_of(), at("12:30").date(), 45001, "open", 1)
+    office.tables.records += [
+        KeeperRecord(pre_err, SENT, BUY, SIZE, at("12:30"), PRICE, ends_at=at("14:30")),
+        KeeperRecord(pre_err, ACCEPTED, BUY, SIZE, at("12:30"), PRICE),
+    ]
+    office.kraken.sizes[ETH] = SIZE
+    office.tables.failures.add("save_live_exit")
+    with pytest.raises(KeeperRequestUnknownError):
         await office.desk.close(office.request(None, mode="live"))
-    assert office.kraken.sizes[ETH] == LOT
+    office.tables.failures.clear()
+
+    office.is_alive = False
+    failed_once = False
+
+    async def fail_load_once(seconds: float) -> None:
+        """Fail ``load`` on the first poll inside ``_wait_live_round_exit``."""
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            office.tables.failures.add("load")
+        else:
+            office.tables.failures.discard("load")
+        await office.wait(seconds)
+
+    flaky_desk = replace(office.desk, sleep=fail_load_once)
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether"):
+        await flaky_desk.close(office.request(None, mode="live"))
+    office.tables.failures.clear()
+    with pytest.raises(KeeperRequestError, match="Nobody knows whether"):
+        await office.desk.close(office.request(None, mode="live"))
 
 
 async def test_close_needs_the_id_of_a_test_of_the_same_contract(office: Office) -> None:

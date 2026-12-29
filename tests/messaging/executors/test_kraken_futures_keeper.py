@@ -43,6 +43,7 @@ from tests.application.futures_keeper.fakes import FakeKraken
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import FakeTables
 from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import default_live_binding
 
 KEY, SECRET = "a key", "a secret"
 
@@ -358,3 +359,52 @@ def test_clock_is_the_real_one_with_a_zone() -> None:
     """
     before = datetime.now(UTC)
     assert before <= module._our_clock() <= datetime.now(UTC)
+
+
+async def test_resolve_credentials_captures_and_hands_over_keeper_binding(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Capture the loaded key's verified binding at startup and hand it to the keeper.
+
+    Given: An executor whose ``_resolve_credentials`` resolves a loaded key with (1) a
+        verified binding, (2) a failing proof lookup, and (3) no loaded credential revision.
+    When: ``_resolve_credentials`` and ``_create_supervised_tasks`` run in each case.
+    Then: The verified binding is handed over via ``binding=``, a lookup failure degrades
+        cleanly to ``binding=None`` without failing startup, and missing credentials skip
+        binding lookup cleanly.
+    """
+    binding = default_live_binding()
+    loaded = CredentialVersion(
+        CREDENTIAL, WALLET, "kraken_futures", "api_key_secret", binding.credential_timestamp
+    )
+
+    async def fake_base_resolve(self: KrakenFuturesOrderExecutor, _exchange: object) -> None:
+        """Populate loaded credentials without hitting wallet_credentials."""
+        self._credentials = {"api_key": KEY, "api_secret": SECRET, "environment": "production"}
+        self._credential_version = loaded
+
+    monkeypatch.setattr(ExchangeExecutorService, "_resolve_credentials", fake_base_resolve)
+    monkeypatch.setattr(module, "resolve_credential_binding", AsyncMock(return_value=binding))
+    await desk.executor._resolve_credentials("kraken_futures")
+    assert desk.executor._keeper_binding == binding
+    keeper = MagicMock()
+    monkeypatch.setattr(module, "FuturesTargetKeeper", keeper)
+    monkeypatch.setattr(desk.executor, "_keep_futures", AsyncMock())
+    [task] = desk.executor._create_supervised_tasks(True)
+    await task
+    assert keeper.call_args.kwargs["credential"] == binding
+
+    monkeypatch.setattr(
+        module, "resolve_credential_binding", AsyncMock(side_effect=RuntimeError("proof down"))
+    )
+    await desk.executor._resolve_credentials("kraken_futures")
+    assert desk.executor._keeper_binding is None
+
+    async def fake_empty_resolve(self: KrakenFuturesOrderExecutor, _exchange: object) -> None:
+        """Simulate startup with no loaded credential version."""
+        self._credentials = None
+        self._credential_version = None
+
+    monkeypatch.setattr(ExchangeExecutorService, "_resolve_credentials", fake_empty_resolve)
+    await desk.executor._resolve_credentials("kraken_futures")
+    assert desk.executor._keeper_binding is None

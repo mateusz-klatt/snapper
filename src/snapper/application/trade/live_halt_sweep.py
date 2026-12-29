@@ -245,25 +245,52 @@ async def sweep_live_halt(
             for order in orders
             if effective[order.target.public_id].decision == "cancel"
         ]
-        refused_manual = await refuse_live_pre_send_manual_opens(session, now=write.now)
-        keeper_results = [
-            _keeper_opening_result(opening)
-            for opening in await unsettled_live_keeper_openings(session)
-        ]
-        refused_ids = [row.public_id for row in refused_manual]
         acted = any(r.outcome in ("requested", "unrequested") for r in results)
-        if acted or refused_ids:
+        if acted:
             audit_live_halt(
                 session,
                 "live-halt-sweep",
-                _sweep_document(state, results, refused_manual_ids=refused_ids),
+                _sweep_document(state, results),
                 write,
             )
-        if changed or acted or refused_ids:
+        if changed or acted:
             await session.commit()
-        return LiveHaltSweepReport(
-            state=state, already_latched=True, results=(*results, *keeper_results)
+    keeper_results = await _sweep_live_keeper(repository, actor)
+    return LiveHaltSweepReport(
+        state=state, already_latched=True, results=(*results, *keeper_results)
+    )
+
+
+async def _sweep_live_keeper(
+    repository: Repository,
+    actor: LiveHaltActor,
+) -> tuple[LiveHaltCancelResult, ...]:
+    """Refuse pre-send manual opens and collect unsettled keeper openings in a separate tx.
+
+    Runs after ordinary stop cancels have already committed so a keeper lookup timeout
+    or database error can never roll back ordinary order cancels.
+    """
+    async with repository.session() as session:
+        await reserve_live_halt_write(session)
+        state = await read_live_halt(session)
+        if not state.latched:
+            return ()
+        write = HaltWrite(actor, datetime.now(UTC), SequenceTracker())
+        refused_manual = await refuse_live_pre_send_manual_opens(session, now=write.now)
+        keeper_results = tuple(
+            _keeper_opening_result(opening)
+            for opening in await unsettled_live_keeper_openings(session)
         )
+        refused_ids = [row.public_id for row in refused_manual]
+        if refused_ids:
+            audit_live_halt(
+                session,
+                "live-halt-sweep",
+                _sweep_document(state, (), refused_manual_ids=refused_ids),
+                write,
+            )
+            await session.commit()
+        return keeper_results
 
 
 async def _decide_before_lock(

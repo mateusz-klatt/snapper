@@ -14,12 +14,16 @@ from decimal import Decimal
 from typing import Final
 from typing import cast
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import LiveExitIntent
+from snapper.application.futures_keeper.settings import is_legacy_live_close
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
@@ -257,20 +261,40 @@ class KeeperTables:
     async def read_instructions(self) -> KeeperInstructions:
         """Read the active keeper settings, the trading mode, and the stop.
 
-        Never reads the retired ``futures_keeper_request`` setting; live manual
-        requests come exclusively from ``futures_keeper_requests``.
+        Never reads legacy live open requests from ``futures_keeper_request``; only a
+        pre-cutover close-only live ``flat`` carries across upgrade. Account-bound early
+        live exits are read from ``futures_keeper_live_exit``.
 
         Returns:
             What the settings and stop say right now.
         """
         async with asyncio.timeout(DATABASE_PATIENCE):
             fresh = self._settings.get_setting_fresh
+            legacy = await fresh(FUTURES_KEEPER_REQUEST)
+            live_exits = await fresh(FUTURES_KEEPER_LIVE_EXIT)
             return KeeperInstructions(
                 switch=read_switch(await fresh(FUTURES_KEEPER_SWITCH)),
                 targets=await fresh(FUTURES_KEEPER_TARGETS),
-                request=None,
+                request=legacy if is_legacy_live_close(legacy) else None,
                 obstacle=await self._read_obstacle(),
                 rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
+                live_exits=live_exits,
+            )
+
+    async def save_live_exit(self, intent: LiveExitIntent) -> None:
+        """Persist an account- and round-scoped early live exit intent alongside settings.
+
+        Args:
+            intent: Validated account- and round-scoped reduce-only exit intent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE):
+            existing = await self._settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT)
+            mapping: JsonObject = dict(existing) if isinstance(existing, dict) else {}
+            mapping[intent.instrument] = intent.document
+            await self._settings.update_setting(
+                FUTURES_KEEPER_LIVE_EXIT,
+                mapping,
+                updated_by=intent.asked_by,
             )
 
     async def _read_obstacle(self) -> str | None:
@@ -496,7 +520,7 @@ class KeeperTables:
     async def enqueue_live_close(
         self, request: NewKeeperCloseRequest, *, now: datetime | None = None
     ) -> LiveManualRequest:
-        """Store one durable live child close request and commit.
+        """Store one durable live child close request, commit, and mirror its exit intent.
 
         Args:
             request: Validated manual close request bound to an open handle.
@@ -508,7 +532,26 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await enqueue_close_request(session, request, now=now)
             await session.commit()
-            return _snapshot(row)
+            snapshot = _snapshot(row)
+        assert (
+            snapshot.trading_day is not None
+            and snapshot.round_number is not None
+            and snapshot.first_sent_client_order_id is not None
+        )
+        await self.save_live_exit(
+            LiveExitIntent(
+                wallet_public_id=snapshot.wallet_public_id,
+                native_account_id=snapshot.native_account_id,
+                environment=snapshot.environment,
+                instrument=snapshot.instrument,
+                trading_day=snapshot.trading_day,
+                round_number=snapshot.round_number,
+                first_sent_client_order_id=snapshot.first_sent_client_order_id,
+                asked_at=snapshot.created_at,
+                asked_by=snapshot.requested_by_user_public_id,
+            )
+        )
+        return snapshot
 
     async def get_live_request(self, public_id: str) -> LiveManualRequest | None:
         """Fetch one durable manual request by UUID.

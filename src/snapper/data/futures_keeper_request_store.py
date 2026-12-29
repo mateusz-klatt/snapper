@@ -65,6 +65,7 @@ from snapper.core.futures_keeper_requests import canonical_decimal_text
 from snapper.core.futures_keeper_requests import canonical_uuid
 from snapper.core.futures_keeper_requests import require_aware_datetime
 from snapper.core.futures_target_keeper import FINISHED
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperMode
 from snapper.data.models import FuturesKeeperRecord
 from snapper.data.models import FuturesKeeperRequest
@@ -352,6 +353,30 @@ async def enqueue_open_request(
     return row
 
 
+async def _has_exact_sent_record(session: AsyncSession, parent: FuturesKeeperRequest) -> bool:
+    """Return True when the exact opening ``SENT`` journal row exists for ``parent``."""
+    assert (
+        parent.trading_day is not None
+        and parent.round_number is not None
+        and parent.first_sent_client_order_id is not None
+    )
+    found = await session.scalar(
+        select(FuturesKeeperRecord.client_order_id)
+        .where(
+            FuturesKeeperRecord.wallet_public_id == parent.wallet_public_id,
+            FuturesKeeperRecord.mode == parent.mode,
+            FuturesKeeperRecord.instrument == parent.instrument,
+            FuturesKeeperRecord.trading_day == parent.trading_day,
+            FuturesKeeperRecord.round_number == parent.round_number,
+            FuturesKeeperRecord.purpose == "open",
+            FuturesKeeperRecord.client_order_id == parent.first_sent_client_order_id,
+            FuturesKeeperRecord.event == SENT,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 def _validate_close_parent(
     parent: FuturesKeeperRequest | None, request: NewKeeperCloseRequest
 ) -> FuturesKeeperRequest:
@@ -377,7 +402,7 @@ def _validate_close_parent(
             "close target does not match the caller actor, wallet, native account, or mode",
         )
     if (
-        parent.status not in ("open", "venue_unknown")
+        parent.status not in ("open", "venue_unknown", "claimed")
         or parent.trading_day is None
         or parent.round_number is None
         or parent.first_sent_client_order_id is None
@@ -427,6 +452,11 @@ async def enqueue_close_request(
         .execution_options(populate_existing=True)
     )
     parent = _validate_close_parent(parent_row, request)
+    if parent.status == "claimed" and not await _has_exact_sent_record(session, parent):
+        raise KeeperRequestConflictError(
+            REQUEST_CLOSE_TARGET_NOT_OPEN,
+            "originating claimed open request has no committed opening SENT record",
+        )
 
     active_close = await session.scalar(
         select(FuturesKeeperRequest.public_id)
@@ -676,10 +706,15 @@ async def _require_closable_parent(
         .where(FuturesKeeperRequest.public_id == parent_open_public_id)
         .execution_options(populate_existing=True)
     )
-    if parent is None or parent.status not in ("open", "closing", "venue_unknown"):
+    if parent is None or parent.status not in ("open", "closing", "venue_unknown", "claimed"):
         raise KeeperRequestConflictError(
             REQUEST_INVALID_STATE_TRANSITION,
             "originating open request is not closable from its current state",
+        )
+    if parent.status == "claimed" and not await _has_exact_sent_record(session, parent):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "originating claimed open request has no committed opening SENT record",
         )
     return parent
 
@@ -706,7 +741,7 @@ async def mark_request_closing(session: AsyncSession, public_id: str) -> Futures
                 "close request must be claimed or venue_unknown before closing",
             )
         parent = await _require_closable_parent(session, row.parent_open_public_id)
-        if parent.status not in ("open", "venue_unknown"):
+        if parent.status not in ("open", "venue_unknown", "claimed"):
             raise KeeperRequestConflictError(
                 REQUEST_INVALID_STATE_TRANSITION,
                 "originating open request is already closing or not in open state",

@@ -648,3 +648,31 @@ async def test_foreign_ack_never_releases_held_cancel(
     await add_rows(halt_repo, own)
     await sweeper.run_once()
     assert (await _cancels(halt_repo))[0].exchange_order_id == "own"
+
+
+async def test_keeper_lookup_failure_never_rolls_back_ordinary_stop_cancels(
+    halt_repo: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commit ordinary stop cancels independently before running keeper halt lookups.
+
+    Given: A working live order and a failing keeper lookup during the sweep, plus a
+        concurrent unlatch before the second keeper sweep transaction.
+    When: ``stop_live_trading`` runs with ``unsettled_live_keeper_openings`` failing, and
+        ``_sweep_live_keeper`` runs against an unlatched database.
+    Then: The stop latch stays set, the ordinary cancel command stays durably committed
+        despite the reported sweep error, and an unlatched keeper sweep returns empty.
+    """
+    assert await live_halt_sweep._sweep_live_keeper(halt_repo, SYSTEM_ACTOR) == ()
+    await add_rows(halt_repo, halt_order("resting-keep-committed"))
+
+    async def fail_keeper(_session: object) -> list[object]:
+        """Inject a keeper lookup timeout after ordinary cancels commit."""
+        raise TimeoutError("keeper table unavailable")
+
+    monkeypatch.setattr(live_halt_sweep, "unsettled_live_keeper_openings", fail_keeper)
+    report = await stop(halt_repo, "Stop despite keeper timeout")
+    assert report.state.latched is True
+    assert report.sweep_error == "TimeoutError"
+    cancels = await _cancels(halt_repo)
+    assert [row.client_order_id for row in cancels] == ["resting-keep-committed"]

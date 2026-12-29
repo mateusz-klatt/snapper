@@ -18,6 +18,7 @@ from snapper.application.futures_keeper.database import LiveManualRequest
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.services.settings import SettingsService
 from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import ACTIVE_OPEN_STATUSES
@@ -249,6 +250,14 @@ class FakeTables(KeeperTables):
             return True
         return await self.save([record]) == 1
 
+    async def save_live_exit(self, intent: LiveExitIntent) -> None:
+        """Store an account- and round-scoped early live exit intent in instructions."""
+        self.answer("save_live_exit")
+        existing = self.instructions.live_exits
+        mapping: JsonObject = dict(existing) if isinstance(existing, dict) else {}
+        mapping[intent.instrument] = intent.document
+        self.instructions = replace(self.instructions, live_exits=mapping)
+
     async def save_request(self, request: KeeperRequest) -> None:
         """Store a rehearsal request in instructions."""
         self.answer("save_request")
@@ -364,9 +373,16 @@ class FakeTables(KeeperTables):
         parent = self.manual_requests.get(request.parent_open_public_id)
         if parent is None or parent.action != "open":
             raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_FOUND)
+        has_sent = any(
+            record.order.client_order_id == parent.first_sent_client_order_id
+            and record.order.purpose == "open"
+            and record.event == SENT
+            for record in self.records
+        )
         if (
-            parent.status not in ("open", "venue_unknown")
+            parent.status not in ("open", "venue_unknown", "claimed")
             or parent.first_sent_client_order_id is None
+            or (parent.status == "claimed" and not has_sent)
         ):
             raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
         if any(
@@ -407,6 +423,24 @@ class FakeTables(KeeperTables):
             resolved_at=None,
         )
         self.manual_requests[row.public_id] = row
+        assert (
+            row.trading_day is not None
+            and row.round_number is not None
+            and row.first_sent_client_order_id is not None
+        )
+        await self.save_live_exit(
+            LiveExitIntent(
+                wallet_public_id=row.wallet_public_id,
+                native_account_id=row.native_account_id,
+                environment=row.environment,
+                instrument=row.instrument,
+                trading_day=row.trading_day,
+                round_number=row.round_number,
+                first_sent_client_order_id=row.first_sent_client_order_id,
+                asked_at=row.created_at,
+                asked_by=row.requested_by_user_public_id,
+            )
+        )
         return row
 
     @override
@@ -710,6 +744,7 @@ class FakeKraken:
         self.fills: list[KeeperRecord] = []
         self.failures: set[str] = set()
         self.problem: str | None = None
+        self.delay_no_reply: bool = False
 
     def answer(self, method: str) -> None:
         """Fail if the test wants this method to fail."""
@@ -744,6 +779,8 @@ class FakeKraken:
         self.sent_deadlines.append(expires_at)
         if "send" in self.failures:
             raise RuntimeError("a mistake in the venue")
+        if self.problem == NO_REPLY and self.delay_no_reply:
+            return KeeperAnswer(None, NO_REPLY)
         size = self._execute(record)
         event = ACCEPTED if size else EMPTY
         answer = KeeperRecord(record.order, event, record.side, size, self.clock(), PRICE)

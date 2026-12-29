@@ -904,6 +904,13 @@ def _closing_order(
     return KeeperRecord(order, SENT, side, size, look.now, price, reason=reason)
 
 
+def _has_unsettled_opposite_close(rounds: Sequence[KeeperRound], side: TradeSideEnum) -> bool:
+    """Report whether any earlier round still has an unsettled opposite-side closing order."""
+    return any(
+        state.fate == "unknown" and state.side != side for item in rounds for state in item.closings
+    )
+
+
 def _open(
     plan: KeeperPlan, rounds: Sequence[KeeperRound], look: KeeperLook
 ) -> KeeperRecord | KeeperWait:
@@ -919,6 +926,8 @@ def _open(
         return KeeperWait("it is not the time for opening orders")
     if _is_too_soon(rounds, look):
         return KeeperWait("the last order is less than 15 seconds old")
+    if _has_unsettled_opposite_close(rounds, wish.side):
+        return KeeperWait("a closing order from an earlier round is still unsettled")
     position, account = look.position, look.account
     if look.obstacle is not None:
         return KeeperWait(look.obstacle)

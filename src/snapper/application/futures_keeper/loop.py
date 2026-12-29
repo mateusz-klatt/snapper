@@ -56,9 +56,11 @@ from snapper.application.futures_keeper.rehearsal import RehearsalVenue
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
+from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import choose_wish
 from snapper.application.futures_keeper.settings import is_strategy_window_active
 from snapper.application.futures_keeper.settings import next_strategy_reservation_start
+from snapper.application.futures_keeper.settings import read_live_exit
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
@@ -169,6 +171,7 @@ class _Brief:
     target: KeeperTarget | None
     request: KeeperRequest | None
     is_wrong: bool
+    live_exit: LiveExitIntent | None = None
 
     @property
     def plan(self) -> KeeperPlan | None:
@@ -362,7 +365,7 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     No error may leave this function, whatever is written in the settings. Otherwise an open
     position would not be closed at its end.
     """
-    target, request, is_wrong = None, None, False
+    target, request, live_exit, is_wrong = None, None, None, False
     try:
         target = read_target(instructions.targets, scope)
     except Exception as error:
@@ -373,7 +376,32 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     except Exception as error:
         logger.warning("Futures keeper: the last request is wrong: {}", error)
         is_wrong = True
-    return _Brief(target, request, is_wrong)
+    try:
+        live_exit = read_live_exit(instructions.live_exits, scope)
+    except Exception as error:
+        logger.warning("Futures keeper: the live exit intent is wrong: {}", error)
+        is_wrong = True
+    return _Brief(target, request, is_wrong, live_exit)
+
+
+def _live_exit_wish(
+    scope: KeeperScope,
+    rounds: Sequence[KeeperRound],
+    live_exit: LiveExitIntent | None,
+    key: KeeperAccountBinding | None,
+) -> KeeperWish | None:
+    """Return a round-scoped close wish when a live exit intent matches an open round."""
+    if live_exit is None:
+        return None
+    if key is not None and (key.native_account_id, key.environment) != (
+        live_exit.native_account_id,
+        live_exit.environment,
+    ):
+        return None
+    matched = next((item for item in rounds if live_exit.matches_round(scope, item)), None)
+    if matched is None:
+        return None
+    return KeeperWish(None, live_exit.asked_at, live_exit.reason, live_exit.round_number)
 
 
 def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tuple[str, ...]:
@@ -407,7 +435,7 @@ class FuturesTargetKeeper:
         wallet_public_id: str,
         clock: Callable[[], datetime],
         *,
-        credential: KeeperCredential | None,
+        credential: KeeperCredential | KeeperAccountBinding | None,
     ) -> None:
         """Remember where everything comes from. Nothing is read before the first pass.
 
@@ -416,14 +444,20 @@ class FuturesTargetKeeper:
             kraken: The real venue.
             wallet_public_id: Wallet with the futures account.
             clock: Returns the current time.
-            credential: Environment and revision of the key that the venue signs with, or None
-                if nobody knows them. Then no test by hand runs.
+            credential: Environment and revision of the key that the venue signs with (or its
+                pre-verified :class:`KeeperAccountBinding` handed over at startup so a rotated
+                key of the same account never delays a due close when proof reads are down),
+                or None if nobody knows them. Then no test by hand runs.
         """
         self._tables = tables
         self._clock = clock
         self._wallet_public_id = wallet_public_id
-        self._credential = credential
-        self._key: KeeperAccountBinding | None = None
+        if isinstance(credential, KeeperAccountBinding):
+            self._credential: KeeperCredential | None = credential.credential
+            self._key: KeeperAccountBinding | None = credential
+        else:
+            self._credential = credential
+            self._key = None
         self._requests: tuple[LiveManualRequest, ...] | None = None
         self._flat_times: dict[str, datetime] | None = None
         venues: dict[KeeperMode, KeeperVenue] = {
@@ -547,7 +581,7 @@ class FuturesTargetKeeper:
         }
         if active_closes:
             self._flat_times = _merge_flat_times(self._flat_times, active_closes)
-        if self._requests and self._key is None and self._credential is not None:
+        if self._key is None and self._credential is not None:
             self._key = await _ask(
                 "reading the account of the loaded key",
                 self._tables.resolve_loaded_binding(self._wallet_public_id, self._credential),
@@ -679,11 +713,20 @@ class FuturesTargetKeeper:
             )
             if synced is not None:
                 manual = synced
+        if brief.live_exit is not None:
+            self._flat_times = _merge_flat_times(
+                self._flat_times, {book.scope.instrument: brief.live_exit.asked_at}
+            )
+            tests = replace(tests, flat_times=self._flat_times)
         if manual.override_strategy:
             wish = manual.wish
         else:
-            effective_signal = _signal_after_live_flat(book.scope, rounds, signal, tests)
-            wish = choose_wish(rounds, brief.request, effective_signal, now)
+            exit_wish = _live_exit_wish(book.scope, rounds, brief.live_exit, tests.key)
+            if exit_wish is not None:
+                wish = exit_wish
+            else:
+                effective_signal = _signal_after_live_flat(book.scope, rounds, signal, tests)
+                wish = choose_wish(rounds, brief.request, effective_signal, now)
         look = KeeperLook(
             now=now,
             wish=wish,
@@ -768,7 +811,7 @@ class FuturesTargetKeeper:
         if (
             close_req is not None
             and close_req.status == "claimed"
-            and (open_req is None or open_req.status in ("open", "venue_unknown"))
+            and (open_req is None or open_req.status in ("open", "venue_unknown", "claimed"))
         ):
             await _ask(
                 "marking manual close closing", self._tables.mark_live_closing(close_req.public_id)
