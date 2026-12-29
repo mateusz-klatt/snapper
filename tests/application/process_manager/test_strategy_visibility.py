@@ -298,7 +298,7 @@ class TestExposureAndHiddenSets:
         repo = MagicMock(spec=SQLAlchemyRepository)
         assert await strategy_has_open_exposure(None, "s1", {}) is True
         assert await strategy_has_open_exposure(repo, "s1", None) is True
-        assert await strategy_has_open_exposure(repo, "missing", {}) is False
+        assert await strategy_has_open_exposure(repo, "missing", {}) is True
 
         stored = {"s1": {"role": "strategy"}}
         with patch(

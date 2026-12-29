@@ -229,7 +229,7 @@ async def strategy_has_open_exposure(
         return True
     raw = stored_configs.get(name)
     if raw is None:
-        return False
+        return True
     try:
         async with asyncio.timeout(READ_TIMEOUT_SECONDS):
             live_configs = await read_live_configs(repository, name, raw)
