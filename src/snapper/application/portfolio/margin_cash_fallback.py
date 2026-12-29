@@ -38,6 +38,7 @@ _CONTRADICTORY_REASONS = frozenset(
         "cash_loan_posting_seen",
         "cash_opening_ledger_balance_mismatch",
         "credit_used",
+        "flexline_posting_unsupported",
         "margin_conversion_rate_unproven",
         "margin_conversion_unproven",
         "margin_execution",

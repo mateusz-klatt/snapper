@@ -1,6 +1,7 @@
 """Verify a Kraken cash opening and its first verdict through the ordinary account observer."""
 
 import asyncio
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -28,6 +29,7 @@ from snapper.infrastructure.exchanges.contracts import NativeBalanceObservation
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 from tests.application.portfolio import test_margin_cash_processing_integration as cash
+from tests.application.portfolio.test_kraken_margin_ledger_observer import _entry
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _executor
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _LedgerExecutor
 from tests.application.portfolio.test_kraken_margin_ledger_observer import _page
@@ -237,6 +239,8 @@ async def test_interrupted_or_inconsistent_opening_stays_incomplete(
         ("raw", "cash_account_native_totals_disagree"),
         ("held", "cash_account_holds_disagree"),
         ("credit", "account_capture_checks_failed"),
+        ("flexlinetransfer", "flexline_posting_unsupported"),
+        ("flexlineinterest", "flexline_posting_unsupported"),
     ],
 )
 async def test_conflicting_third_capture_disarms_unexpired_match(
@@ -245,7 +249,7 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
     """Distinguish a contradictory capture from a missed check on the same account.
 
     Given: Two quiet cash readings already established a fresh authoritative match.
-    When: Total cash stays equal but private reads show a discrepancy, held funds or credit.
+    When: Total cash stays equal but private reads reveal a discrepancy, holds or borrowing.
     Then: The old verdict remains in history and is no longer presented as authoritative.
     """
     run = seeded_wallet
@@ -276,9 +280,20 @@ async def test_conflicting_third_capture_disarms_unexpired_match(
             client.read_native_balance_observation.return_value = NativeBalanceObservation(
                 [NativeBalanceEntry("EUR", 10.0, 7.0, 3.0)]
             )
-        else:
+        elif fault == "credit":
             client.read_cut_trade_balance.return_value = KrakenTradeBalance(
                 "10.00", "10.00", "0", "0", "0", "0", None, "1.00"
+            )
+        else:
+            posted = int(start.timestamp()) + 280
+            client.read_venue_ledger_cursor_page.return_value = _page(
+                replace(_entry("in", posted), ledger_type="deposit", balance="11.0000"),
+                replace(
+                    _entry("out", posted + 5),
+                    ledger_type=fault,
+                    amount="-1.0000",
+                    balance="10.0000",
+                ),
             )
         assert await service._observe_account_once()
         (context,) = await run.repository.get_portfolio_reconciliation_read_contexts(
