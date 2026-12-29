@@ -235,6 +235,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
 from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFill
 from snapper.infrastructure.exchanges.implementations.kraken_futures import KrakenFuturesOrderFills
 from snapper.infrastructure.exchanges.implementations.kraken_futures import total_fill_size
+from snapper.infrastructure.exchanges.kraken_cancel_client import is_unanswered_cancel_error
 from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 from snapper.infrastructure.network.egress_pool import initialize_executor_egress
@@ -6007,7 +6008,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 logger.error(
                     f"[{exchange_name}] Error cancelling order {cancel.exchange_order_id}: {e}"
                 )
-                await self._settle_refused_cancel(cancel, exchange_name, str(e) or type(e).__name__)
+                await self._settle_refused_cancel(
+                    cancel,
+                    exchange_name,
+                    str(e) or type(e).__name__,
+                    read_back=not is_unanswered_cancel_error(e),
+                )
                 return
             await self._handle_cancel_result(cancel, result, exchange_name)
         finally:
@@ -6019,17 +6025,23 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                     self._in_flight_cancel_cids.pop(pin_cid, None)
 
     async def _settle_refused_cancel(
-        self, cancel: OrderCancelData, exchange_name: OrderExchange, error: str
+        self,
+        cancel: OrderCancelData,
+        exchange_name: OrderExchange,
+        error: str,
+        *,
+        read_back: bool = True,
     ) -> None:
         """Publish a refused cancel and record it on its durable command.
 
         A venue also refuses a cancel for an order that already ended, so the
-        order is read back first. An order that is cancelled completes the
-        cancel. One that still works marks this attempt ``failed``, which
-        lets the live halt sweep retry it. Any other answer leaves the
-        command as sent, and reconciliation settles it from the order's end.
+        order is read back first unless the cancel itself failed to receive an
+        answer. An order that is cancelled completes the cancel. One that still
+        works marks this attempt ``failed``, which lets the live halt sweep
+        retry it. Any other answer leaves the command as sent, and
+        reconciliation settles it from the order's end.
         """
-        snapshot = await self._read_back_cancel_target(cancel, exchange_name)
+        snapshot = await self._read_back_cancel_target(cancel, exchange_name) if read_back else None
         if snapshot is not None and snapshot.status == ExchangeOrderStatusEnum.CANCELED:
             await self._handle_cancel_result(cancel, snapshot, exchange_name)
             return

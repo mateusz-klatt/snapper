@@ -137,6 +137,8 @@ from snapper.infrastructure.exchanges.kraken_call_counter import ACCOUNT_READING
 from snapper.infrastructure.exchanges.kraken_call_counter import KrakenCallCounter
 from snapper.infrastructure.exchanges.kraken_call_counter import call_limit
 from snapper.infrastructure.exchanges.kraken_call_counter import is_call_limit_refusal
+from snapper.infrastructure.exchanges.kraken_cancel_client import bounded_ccxt_cancel_method
+from snapper.infrastructure.exchanges.kraken_cancel_client import run_bounded_spot_sdk_cancel
 from snapper.infrastructure.exchanges.kraken_closed_candles import ClosedCandleRequest
 from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_candles
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
@@ -2500,7 +2502,7 @@ class KrakenExchangeClient(ExchangeClientBase):
         try:
             ccxt_symbol = native_to_ccxt(symbol) if symbol else None
             await self._with_retry(
-                self._ccxt_client.cancel_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "cancel_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
@@ -2509,7 +2511,7 @@ class KrakenExchangeClient(ExchangeClientBase):
                 egress_target=ccxt_proxy_target(self._ccxt_client),
             )
             order_data = await self._with_retry(
-                self._ccxt_client.fetch_order,
+                bounded_ccxt_cancel_method(self._ccxt_client, "fetch_order"),
                 order_id,
                 ccxt_symbol,
                 retry_network_errors=False,
@@ -2529,7 +2531,9 @@ class KrakenExchangeClient(ExchangeClientBase):
                     operation="native_cancel_order",
                     kind="private_mutation",
                     target=spot_sdk_proxy_target(trade_client),
-                    sync_call=lambda: trade_client.cancel_order(txid=order_id),
+                    sync_call=lambda: run_bounded_spot_sdk_cancel(
+                        trade_client, lambda: trade_client.cancel_order(txid=order_id)
+                    ),
                 )
                 return await self._get_order_native(order_id, symbol)
             except Exception as fallback_error:

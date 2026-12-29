@@ -1159,9 +1159,14 @@ reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
 was never sent to Kraken`. If the executor held a closing order before, the line
 also says what held it last, for example `an earlier order for this quantity is
-not settled yet. Check whether it was filled before you try again`. The alert
-carries the same text. A restart forgets the cause, and then only the first
-sentence is left.
+not settled yet. Check whether it was filled before you try again`. For any
+other unsent closing order, the rejection adds `The position may still be open;
+please close it again`. The alert carries the same text. A restart forgets the
+held cause, leaving the unsent notice and the closing guidance. Kraken Spot
+cancel requests and their immediate order read-backs use a 5-second socket
+timeout and skip synchronous post-failure order read-backs after transport
+timeouts so a lost cancel reply does not outlive the 30-second dispatch TTL of a
+queued exit.
 
 The share of the wallet that such an order had reserved is free before that. As soon
 as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the

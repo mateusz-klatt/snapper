@@ -57,6 +57,7 @@ wallet_clock = wallet_admission_tests.wallet_clock
 
 _REJECTED_TOPIC = "orders.events.kraken.BTC-EUR.rejected"
 _NEVER_SENT = "command was never sent to Kraken"
+_UNSENT_EXIT = f"{_NEVER_SENT}. The position may still be open; please close it again"
 
 type FenceWitness = Callable[[WalletCase, pytest.MonkeyPatch], Awaitable[None]]
 
@@ -703,11 +704,34 @@ async def test_held_exit_ends_when_its_frame_expires(
 
     outage.lookup.assert_not_awaited()
     assert outage.published() == [_REJECTED_TOPIC]
-    assert await outage.rejections(request) == [_NEVER_SENT]
+    assert await outage.rejections(request) == [_UNSENT_EXIT]
     assert request.client_order_id not in outage.executor.pending_orders
     case.venue.failing.clear()
     assert await case.command(replace(request, client_order_id=str(uuid7())))
     case.venue.create_order.assert_not_awaited()
+
+
+async def test_stale_untracked_exit_rejection_tells_owner_to_close_again(
+    outage: _Outage,
+) -> None:
+    """An unsent exit rejected before tracking still advises the owner to close again.
+
+    Given: A covered sell whose frame arrives 40 seconds after creation with no pending entry.
+    When: ``_reject_if_stale`` rejects the unsent frame while Kraken answers nothing.
+    Then: Both the published event and durable rejection include the close-again guidance.
+    """
+    case = outage.case
+    case.venue.failing.clear()
+    await case.observation("0.2")
+    case.venue.failing = {"GetApiKeyInfo", "OpenOrders", "Balance", "OpenPositions"}
+    request = case.request(0.2, OrderSideEnum.SELL)
+    await outage.dispatched(request, created_s=40, dispatched_s=39)
+
+    assert await outage.executor._reject_if_stale(await outage.frame(request))
+
+    assert outage.published() == [_REJECTED_TOPIC]
+    assert [call.args[1].reason for call in outage.send.await_args_list] == [_UNSENT_EXIT]
+    assert await outage.rejections(request) == [_UNSENT_EXIT]
 
 
 @pytest.mark.parametrize(
@@ -715,7 +739,10 @@ async def test_held_exit_ends_when_its_frame_expires(
     [
         (
             [LIVE_WALLET_EXPOSURE_UNVERIFIABLE],
-            "Snapper could not verify the account (live_wallet_exposure_unverifiable)",
+            (
+                "Snapper could not verify the account (live_wallet_exposure_unverifiable)."
+                " The position may still be open; please close it again"
+            ),
         ),
         (
             [LIVE_WALLET_EXPOSURE_UNVERIFIABLE, LIVE_WALLET_EXIT_CONTESTED],
@@ -726,7 +753,10 @@ async def test_held_exit_ends_when_its_frame_expires(
         ),
         (
             [LIVE_WALLET_EXIT_CONTESTED, LIVE_HALT_STATE_UNAVAILABLE],
-            LIVE_HALT_STATE_UNAVAILABLE,
+            (
+                f"{LIVE_HALT_STATE_UNAVAILABLE}."
+                " The position may still be open; please close it again"
+            ),
         ),
     ],
     ids=["account-not-verified", "earlier-order-not-settled", "code-without-a-text"],

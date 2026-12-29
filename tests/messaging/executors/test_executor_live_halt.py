@@ -12,6 +12,7 @@ from unittest.mock import MagicMock
 from unittest.mock import patch
 from uuid import uuid7
 
+import ccxt
 import pytest
 from sqlalchemy import select
 from sqlalchemy import update
@@ -1790,3 +1791,47 @@ async def test_first_submit_reduce_only_margin_exit_retries_after_unreadable_mod
     venue.create_order.assert_awaited_once()
     assert executor.pending_orders["order"] is pending
     assert pending.exchange_order_id == "venue-order"
+
+
+@pytest.mark.parametrize(
+    "timeout_error",
+    [
+        ccxt.RequestTimeout("kraken POST CancelOrder timed out"),
+        TimeoutError("socket read timed out"),
+    ],
+)
+async def test_timed_out_cancel_skips_read_back_and_lets_queued_exit_submit(
+    halt_repo: SQLAlchemyRepository,
+    executor: _HaltExecutor,
+    venue: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+    timeout_error: Exception,
+) -> None:
+    """Skip synchronous get_order read-back after a cancel timeout so a queued exit sends.
+
+    Given: A latched stop with an open 2x long position, a resting buy whose cancel
+        times out without a venue refusal, and a reduce-only exit queued right behind it.
+    When: ``_process_cancel`` handles the timed-out cancel and ``_process_order`` handles
+        the queued exit immediately afterwards.
+    Then: ``venue.get_order`` is not called during the cancel failure, the cancel command
+        remains ``dispatched`` for reconciliation, and the exit submits within the TTL.
+    """
+    await seed_position(halt_repo, 1.0, leverage=2)
+    await add_rows(halt_repo, halt_order("resting-buy"))
+    cancel = await _stopped_cancel(halt_repo, "resting-buy")
+    exit_cmd = halt_order(
+        "manual-exit", side="sell", status="dispatched", age=timedelta(seconds=6), leverage=2
+    )
+    exit_cmd.reduce_only = True
+    exit_order = await _queued(halt_repo, exit_cmd)
+    monkeypatch.setattr(executor, "_resolve_dispatch_ttl", lambda: 30.0)
+    venue.cancel_order = AsyncMock(side_effect=timeout_error)
+    venue.get_order = AsyncMock(side_effect=AssertionError("unexpected post-timeout read-back"))
+
+    await executor._process_cancel(cancel)
+    await executor._process_order(exit_order)
+
+    venue.get_order.assert_not_awaited()
+    assert (await _command(halt_repo, cancel.command_public_id)).status == "dispatched"
+    venue.create_order.assert_awaited_once()
+    assert executor.pending_orders["manual-exit"].exchange_order_id == "venue-order"
