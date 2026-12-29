@@ -64,7 +64,9 @@ For production, `make migrate-prod` and `make docker-migrate-prod` run
 wins. The loader checks `data/seed/prod.toml`, then `proprietary/data/seed/prod.toml`,
 then the packaged profile. A host override must contain the entire intended
 profile. Docker mounts the deployment's `data` directory at `/app/data` during
-the migration.
+the migration. The image contains no private profile. If the checkout has any in
+`proprietary/data/seed`, `make docker-migrate-prod` mounts that folder read-only.
+The user of the container (UID 888) must be able to read the files.
 
 Treat the seed as a secret. Database encryption only protects the stored row.
 Keep the source profile, its backups, build contexts and any images containing
@@ -115,6 +117,14 @@ To rotate a key, change public options or recover from a broken sender:
 
 ```sh
 snapper android-push-apply --profile prod --expected-setting-id 123
+```
+
+In Docker, run it in a one-shot container that can see the profile:
+
+```sh
+docker compose run --rm --no-deps \
+    -v "$PWD/proprietary/data/seed:/app/proprietary/data/seed:ro" \
+    snapper android-push-apply --profile prod --expected-setting-id 123
 ```
 
 The command checks the row ID and configuration revision, encrypts the

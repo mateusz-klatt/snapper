@@ -223,3 +223,25 @@ def test_docker_build_context_does_not_exclude_delegate_source() -> None:
         "**/snapper-delegate/**",
     }
     assert forbidden_rules.isdisjoint(active_rules)
+
+
+def test_private_files_never_reach_the_docker_build() -> None:
+    """Spec — no image contains a private file.
+
+    A build reads ``Dockerfile.dockerignore`` instead of ``.dockerignore``
+    if that file exists, and a rule with ``!`` can bring files back.
+
+    Given: The root Docker build context, its ignore rules and the Dockerfile,
+    When: Everything that could bring the private submodule into an image is inspected,
+    Then: The context leaves it out and no build instruction names it.
+    """
+    rules = _DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
+    instructions = [
+        line
+        for line in _DOCKERFILE.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("#")
+    ]
+    assert "proprietary/" in rules
+    assert [rule for rule in rules if rule.startswith("!")] == ["!README.md"]
+    assert not _DOCKERFILE.with_name("Dockerfile.dockerignore").exists()
+    assert "proprietary" not in "\n".join(instructions)

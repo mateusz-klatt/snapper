@@ -887,10 +887,9 @@ note = "single instrument delegation"
     ) -> None:
         """The declared tier records authorship, not the resolved slot.
 
-        The container image copies the proprietary tier-2 profiles into
-        the package-bundled tier-3 slot, so one authored file resolves
-        from different tiers depending on packaging and the declared tier
-        cannot be an equality check.
+        A deployment may keep a copy of a proprietary tier-2 profile in
+        ``data/seed``, so one authored file resolves from different tiers
+        and the declared tier cannot be an equality check.
 
         Given: a profile declaring tier 2 loaded from an arbitrary path,
         When: the profile is loaded,

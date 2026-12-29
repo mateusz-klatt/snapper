@@ -814,6 +814,9 @@ docker pull klattm/snapper@sha256:<digest>
 docker tag klattm/snapper@sha256:<digest> klattm/snapper:<short commit>
 ```
 
+The image contains no private files: `.dockerignore` keeps `proprietary/` out of the build. The strategies and the
+private seed profiles reach a container as read-only mounts.
+
 ### Run
 
 ```bash

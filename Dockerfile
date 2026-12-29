@@ -31,7 +31,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY pyproject.toml poetry.lock README.md LICENSE NOTICE ./
 COPY src/ ./src/
-COPY *proprietary/data/seed/ ./src/snapper/data/seed/
 
 RUN python -m venv /opt/poetry \
  && /opt/poetry/bin/pip install --only-binary :all: "poetry==${POETRY_VERSION}" \
@@ -83,7 +82,6 @@ COPY docker/web/Caddyfile /etc/caddy/Caddyfile
 
 COPY alembic.ini ./
 COPY src/snapper/data/migrations ./src/snapper/data/migrations
-COPY *proprietary/data/migrations ./proprietary/data/migrations
 COPY integrations/snapper-delegate/src ./integrations/snapper-delegate/src
 
 RUN mkdir -p /app/data/log/delegate/model \
