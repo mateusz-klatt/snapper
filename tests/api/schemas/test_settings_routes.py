@@ -795,7 +795,12 @@ async def test_set_ai_principal_limit_rejects_invalid_values(value: str) -> None
 
 @pytest.mark.asyncio
 async def test_set_strategies_show_builtin_rejects_invalid_and_canonicalizes() -> None:
-    """Reject non-boolean tokens with 422 and store canonical lowercase booleans."""
+    """Reject non-boolean tokens with 422 and store canonical lowercase booleans.
+
+    Given: An admin updating the strategies_show_builtin setting.
+    When: An invalid token and valid mixed-case boolean tokens are submitted.
+    Then: Invalid input fails with 422 and valid values persist in canonical lowercase.
+    """
     user = AuthPrincipal(username="admin", role=UserRole.ADMIN)
     invalid = SettingUpdate(
         session_id="test-sid",
