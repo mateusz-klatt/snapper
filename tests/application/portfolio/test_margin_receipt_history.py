@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from decimal import Decimal
 from uuid import uuid7
 
@@ -39,6 +40,7 @@ from tests.data.test_venue_ledger_repository import _entry
 _ORIGIN = datetime(2026, 12, 1, tzinfo=UTC)
 _SECOND = int(_ORIGIN.timestamp())
 _MARGIN = Decimal(60)
+_WITNESS = _ORIGIN + timedelta(seconds=10, microseconds=123456)
 
 
 @dataclass(frozen=True)
@@ -468,3 +470,107 @@ async def test_history_changed_between_size_and_payload_reads(
     monkeypatch.setattr(history, "scalars", earlier_snapshot)
     assert not (await _history(history, last)).certified
     assert reads == 2
+
+
+def _fractional_posting(name: str, kind: str, fraction: str) -> VenueLedgerInsertRow:
+    """Keep the original venue precision around the first account witness."""
+    row = _trade(name, 10)
+    row["ledger_type"] = kind
+    row["subtype"] = ""
+    row["ledger_time_text"] = f"{_SECOND + 10}.{fraction}"
+    return row
+
+
+@pytest.mark.parametrize("kind", ["flexlinetransfer", "flexlineinterest", "unknown"])
+async def test_prior_posting_remains_in_proof_without_a_current_refusal(
+    history: AsyncSession, kind: str
+) -> None:
+    """Scope classification to the earlier witness while retaining the whole native window.
+
+    Given: One unsupported posting ten nanoseconds before a verified account reading.
+    When: The exact same page is checked with and without that reading.
+    Then: Only the scoped proof succeeds and both proofs retain the original posting.
+    """
+    prior = _fractional_posting("prior", kind, "12345599")
+    receipt = await _append(history, _Window(0, 60, (prior,)))
+    ordinary = await load_margin_receipt_proof(
+        history, _WALLET, receipt, settle_margin_seconds=_MARGIN
+    )
+    assert not ordinary.certified and ordinary.witness_since is None
+    assert ordinary.unsupported_ids == ("prior",)
+    assert ordinary.flexline_ids == (() if kind == "unknown" else ("prior",))
+    proof = await _history(history, receipt, _WITNESS)
+    assert proof.certified and proof.reason is None
+    assert proof.witness_since == _WITNESS
+    assert proof.flexline_ids == proof.unsupported_ids == ()
+    assert proof.postings == ordinary.postings
+    assert proof.postings[0].ledger_time_text == prior["ledger_time_text"]
+
+
+@pytest.mark.parametrize("fraction", ["123456", "12345600", "12345601"])
+@pytest.mark.parametrize("kind", ["flexlineinterest", "unknown"])
+async def test_classification_includes_the_witness_instant(
+    history: AsyncSession, fraction: str, kind: str
+) -> None:
+    """Report only unsupported postings at or after the exact witness time.
+
+    Given: A prior loan and a second unsupported posting in the same whole second.
+    When: The second is exactly at or ten nanoseconds beyond a non-UTC witness.
+    Then: The whole history is refused with only the second posting classified.
+    """
+    prior = _fractional_posting("prior", "flexlinetransfer", "12345599")
+    current = _fractional_posting("current", kind, fraction)
+    first = await _append(history, _Window(0, 60, (prior, current)))
+    last = await _append(history, _Window(60, 120, (_trade("later", 90),)), first)
+    since = _WITNESS.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    proof = await _history(history, last, since)
+    assert not proof.certified and proof.witness_since == since
+    assert proof.unsupported_ids == ("current",)
+    assert proof.flexline_ids == (() if kind == "unknown" else ("current",))
+    assert [row.venue_ledger_id for row in proof.postings] == ["prior", "current", "later"]
+
+
+@pytest.mark.parametrize("fault", ["absent", "conflict", "extra"])
+async def test_pre_witness_integrity_still_covers_both_directions(
+    history: AsyncSession, fault: str
+) -> None:
+    """A witness limits liability classification only.
+
+    Given: A proven earlier posting in the first window and a later terminal.
+    When: The local posting is absent, disagrees in amount or has an unreported companion.
+    Then: The same history loses certification despite every discrepancy predating the witness.
+    """
+    prior = _fractional_posting("prior", "flexlineinterest", "12345599")
+    first = await _append(history, _Window(0, 60, (prior,)))
+    last = await _append(history, _Window(60, 120), first)
+    valid = await _history(history, last, _WITNESS)
+    assert valid.certified and valid.witness_since == _WITNESS
+    assert [row.venue_ledger_id for row in valid.postings] == ["prior"]
+    if fault == "extra":
+        extra = _fractional_posting("extra", "unknown", "12345598")
+        history.add(VenueLedgerEntry(**extra))
+    elif fault == "absent":
+        await history.execute(update(VenueLedgerEntry).values(wallet_public_id=str(uuid7())))
+    else:
+        await history.execute(update(VenueLedgerEntry).values(amount_text="1.26"))
+    await history.commit()
+    proof = await _history(history, last, _WITNESS)
+    assert not proof.certified
+    if fault == "conflict":
+        assert proof.conflicting_ids == ("prior",)
+    else:
+        assert proof.missing_stored_ids == (("extra",) if fault == "extra" else ("prior",))
+
+
+async def test_witness_cannot_skip_a_gap_after_a_prior_loan(history: AsyncSession) -> None:
+    """Do not truncate the interval as soon as the first posting is classified.
+
+    Given: A loan before the witness and a later interval missing a full second.
+    When: The receipt loader requests the whole period from the witness.
+    Then: The proof still detects the gap after the witness.
+    """
+    prior = _fractional_posting("prior", "flexlinetransfer", "12345599")
+    first = await _append(history, _Window(0, 60, (prior,)))
+    last = await _append(history, _Window(61, 120), first)
+    proof = await _history(history, last, _WITNESS)
+    assert not proof.certified and proof.reason == "window_chain_gap"

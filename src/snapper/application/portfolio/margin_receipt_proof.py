@@ -330,6 +330,7 @@ async def _cross_check(
         expected_scope=proof.scope,
         settle_margin_seconds=settle_margin_seconds,
         stored_entries=stored,
+        witness_since=proof.witness_since,
     )
     if not checked.certified:
         return checked
@@ -404,14 +405,10 @@ async def load_margin_receipt_proof(
             wallet_public_id=wallet,
             expected_scope=scope,
             settle_margin_seconds=settle_margin_seconds,
+            witness_since=since,
         )
         if not proof.certified:
             return proof
-        if since is not None and (
-            proof.logical_start_second is None
-            or proof.logical_start_second > ledger_unix_second(since)
-        ):
-            raise _ReceiptError("witness_history_gap")
         checked = await _cross_check(session, chains, proof, settle_margin_seconds)
         if not await _current(session, checked, receipt, pin=options.get("pin", False)):
             raise _ReceiptError("stale_ledger_receipt")
