@@ -108,9 +108,7 @@ from snapper.application.process_manager.strategy_scope import (
 )
 from snapper.application.process_manager.strategy_scope import resolve_role_for_class_path
 from snapper.application.process_manager.strategy_scope import strategy_registry_name
-from snapper.application.process_manager.strategy_visibility import find_hidden_strategy_names
 from snapper.application.process_manager.strategy_visibility import is_builtin_registry_entry
-from snapper.application.process_manager.strategy_visibility import is_hidden_candidate
 from snapper.application.process_manager.strategy_visibility import read_strategies_show_builtin
 from snapper.auth.dependencies import enforce_permission
 from snapper.auth.dependencies import enforce_permissions
@@ -139,7 +137,6 @@ from snapper.server.command_ack_registry import ProcessCommandAckRegistry
 from snapper.server.json_body import json_body
 from snapper.server.json_body import openapi_schema
 from snapper.server.remote_summary_cache import RemoteSummaryCache
-from snapper.strategies.factory import StrategyFactory
 
 _REST_STREAM = "rest.control"
 _PROCESS_INVALID_REQUEST_DESCRIPTION = "Invalid process request"
@@ -1025,48 +1022,12 @@ async def list_available_processes(
     )
 
 
-async def _hidden_configured_strategy_names(
-    request: Request,
-    rows: list[tuple[ProcessConfigModel, bool, str | None, bool, bool]],
-    *,
-    include_hidden: bool,
-) -> set[str]:
-    """Resolve configured built-in strategy names omitted from default lists."""
-    show_builtin = read_strategies_show_builtin(
-        getattr(request.app.state, "settings_service", None)
-    )
-    if include_hidden or show_builtin:
-        return set()
-    registry = get_registered_processes()
-    strategy_classes = StrategyFactory.STRATEGY_CLASSES
-    items = [(config, running) for config, running, _coordinator, _remote, _tmpl in rows]
-    needs_repo = any(
-        is_hidden_candidate(
-            config,
-            running=running,
-            show_builtin=show_builtin,
-            registry=registry,
-            strategy_classes=strategy_classes,
-        )
-        for config, running in items
-    )
-    repository = get_repository_for_processes() if needs_repo else None
-    return await find_hidden_strategy_names(
-        items,
-        show_builtin=show_builtin,
-        registry=registry,
-        strategy_classes=strategy_classes,
-        repository=repository,
-    )
-
-
 @router.get("/configured")
 async def list_configured_processes(
     request: Request,
     factory: Annotated[ProcessLauncherService, Depends(get_process_factory)],
     cache: Annotated[RemoteSummaryCache | None, Depends(get_remote_summary_cache)],
     _user: Annotated[AuthPrincipal, Depends(require_permission(Permission.READ_PROCESSES))],
-    include_hidden: Annotated[bool, Query()] = False,
 ) -> ConfiguredProcessesResponse:
     """List configured processes — DB templates plus runtime per-wallet instances.
 
@@ -1088,27 +1049,19 @@ async def list_configured_processes(
     render feed-container-owned publishers as running (via the
     cross-coordinator summary cache) and disable Start/Stop on them
     instead of spawning a duplicate publisher in the API container.
-    When ``strategies_show_builtin`` and ``include_hidden`` are false,
-    idle built-in strategies without open live exposure are omitted.
+    Never omits built-in strategies so operational callers always observe
+    the complete configured process set.
     """
     sid, seq, pid, ts = _mint_provenance(request)
     configs = await factory.get_process_configs()
-    resolved_rows: list[tuple[ProcessConfigModel, bool, str | None, bool, bool]] = []
+    processes: list[ConfiguredProcess] = []
     for config in configs:
         is_template_row = is_executor_template(config.name)
+        kind: Literal["template", "instance"] = "template" if is_template_row else "instance"
         local_running = False if is_template_row else config.name in factory.started_processes
         running, coordinator, managed_remotely = _resolve_configured_ownership(
             factory, cache, config, local_running=local_running
         )
-        resolved_rows.append((config, running, coordinator, managed_remotely, is_template_row))
-    hidden_names = await _hidden_configured_strategy_names(
-        request, resolved_rows, include_hidden=include_hidden
-    )
-    processes: list[ConfiguredProcess] = []
-    for config, running, coordinator, managed_remotely, is_template_row in resolved_rows:
-        if config.name in hidden_names:
-            continue
-        kind: Literal["template", "instance"] = "template" if is_template_row else "instance"
         active_public_id = None if is_template_row else factory.active_runs.get(config.name)
         processes.append(
             ConfiguredProcess(

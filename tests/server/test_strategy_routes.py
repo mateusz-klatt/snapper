@@ -436,6 +436,7 @@ class TestListStrategies:
             assert vis.payload.show_builtin is False
             assert vis.payload.hidden_strategy_names == ["builtin_idle"]
             assert vis.payload.hidden_template_names == ["builtin_idle"]
+            mock_factory.get_process_configs.reset_mock()
             command = UpdateStrategyVisibilityCommand(
                 session_id="test-sid",
                 sequence_id=1,
@@ -454,4 +455,5 @@ class TestListStrategies:
             assert updated.payload.show_builtin is True
             assert updated.payload.hidden_strategy_names == []
             assert updated.payload.hidden_template_names == []
+            mock_factory.get_process_configs.assert_not_awaited()
             settings_svc.update_setting.assert_awaited_once()

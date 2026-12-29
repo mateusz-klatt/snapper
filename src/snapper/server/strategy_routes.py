@@ -264,7 +264,11 @@ async def set_strategy_visibility(
         Depends(json_body(UpdateStrategyVisibilityCommand)),
     ],
 ) -> StrategyVisibilityResponse:
-    """Persist ``strategies_show_builtin`` and return the updated visibility state.
+    """Persist ``strategies_show_builtin`` and immediately acknowledge the saved flag.
+
+    Does not run process or open-exposure reads after committing so a slow
+    exposure check can never turn a committed write into a client timeout.
+    Callers refresh exact hidden names via ``GET /api/strategies/visibility``.
 
     Args:
         request: FastAPI request containing app state.
@@ -273,7 +277,7 @@ async def set_strategy_visibility(
         body: Desired built-in visibility setting.
 
     Returns:
-        Updated visibility flag and currently hidden strategy/template names.
+        Saved visibility flag with empty hidden-name lists.
     """
     show_builtin = body.payload.show_builtin
     settings = get_settings()
@@ -285,4 +289,21 @@ async def set_strategy_visibility(
         description=STRATEGIES_SHOW_BUILTIN_DESCRIPTION,
         updated_by=user.username,
     )
-    return await _build_visibility_response(request, show_builtin=show_builtin)
+    tracker: SequenceTracker = request.app.state.rest_tracker
+    sid = tracker.session_id
+    ts = dt.datetime.now(dt.UTC)
+    return StrategyVisibilityResponse(
+        session_id=sid,
+        sequence_id=tracker.next_sequence(_REST_STREAM),
+        public_id=str(uuid7()),
+        timestamp=ts,
+        payload=StrategyVisibilityRead(
+            session_id=sid,
+            sequence_id=tracker.next_sequence(_REST_STREAM),
+            public_id=str(uuid7()),
+            timestamp=ts,
+            show_builtin=show_builtin,
+            hidden_strategy_names=[],
+            hidden_template_names=[],
+        ),
+    )

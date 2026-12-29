@@ -1,5 +1,6 @@
 """Tests for built-in strategy visibility filtering (#1314)."""
 
+import asyncio
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import patch
@@ -199,7 +200,7 @@ class TestOriginClassification:
             StrategyFactory.STRATEGY_CLASSES.update(saved_cls)
 
     def test_is_builtin_strategy_config_exact_lookup_order(self) -> None:
-        """Template, name, and exact tag lookup classify correctly; unknown stays visible."""
+        """Name beats template; ambiguous tag collisions stay unknown and visible."""
         registry = {
             "builtin_tmpl": _make_entry(source_module="snapper.strategies.macd"),
             "mounted_tmpl": _make_entry(source_module="strategies.h11"),
@@ -207,8 +208,11 @@ class TestOriginClassification:
         classes: dict[str, type[BaseStrategy]] = {
             "BuiltinTag": _make_strategy_cls("snapper.strategies.rsi"),
             "MountedTag": _make_strategy_cls("strategies.custom"),
+            "DupCase": _make_strategy_cls("snapper.strategies.rsi"),
+            "dupcase": _make_strategy_cls("strategies.custom"),
         }
         assert resolve_strategy_class_key(("strategy", "builtintag"), classes) == "BuiltinTag"
+        assert resolve_strategy_class_key(("strategy", "dupcase"), classes) is None
         assert resolve_strategy_class_key(("strategy", "missing"), classes) is None
         assert (
             is_builtin_strategy_config(
@@ -228,6 +232,18 @@ class TestOriginClassification:
             )
             is False
         )
+        assert (
+            is_builtin_strategy_config(
+                _make_config("mounted_tmpl", template="builtin_tmpl"), registry, classes
+            )
+            is False
+        )
+        assert (
+            is_builtin_strategy_config(
+                _make_config("builtin_tmpl", template="mounted_tmpl"), registry, classes
+            )
+            is True
+        )
         assert is_builtin_strategy_config(_make_config("builtin_tmpl"), registry, classes) is True
         assert (
             is_builtin_strategy_config(
@@ -238,6 +254,12 @@ class TestOriginClassification:
         assert (
             is_builtin_strategy_config(
                 _make_config("tag_mounted", tags=("strategy", "mountedtag")), registry, classes
+            )
+            is False
+        )
+        assert (
+            is_builtin_strategy_config(
+                _make_config("tag_ambiguous", tags=("strategy", "dupcase")), registry, classes
             )
             is False
         )
@@ -375,3 +397,46 @@ class TestExposureAndHiddenSets:
                 repository=repo,
             )
         assert hidden == {"builtin_idle"}
+
+    @pytest.mark.asyncio
+    async def test_find_hidden_strategy_names_keeps_unchecked_visible_on_budget_timeout(
+        self,
+    ) -> None:
+        """Shared exposure timeout stops scanning multi-candidate chains and keeps all visible."""
+        registry = {
+            "builtin_a": _make_entry(source_module="snapper.strategies.rsi"),
+            "builtin_b": _make_entry(source_module="snapper.strategies.macd"),
+        }
+        items = [(_make_config("builtin_a"), False), (_make_config("builtin_b"), False)]
+        repo = MagicMock(spec=SQLAlchemyRepository)
+        scanned: list[str] = []
+
+        async def _slow_exposure(_r: object, name: str, _s: object) -> bool:
+            """Record candidate order and exceed the shortened shared budget."""
+            scanned.append(name)
+            await asyncio.sleep(0.2)
+            return False
+
+        with (
+            patch(
+                "snapper.application.process_manager.strategy_visibility._VISIBILITY_EXPOSURE_BUDGET_S",
+                0.03,
+            ),
+            patch(
+                "snapper.application.process_manager.strategy_visibility.load_stored_process_configs_for_visibility",
+                AsyncMock(return_value={"builtin_a": {}, "builtin_b": {}}),
+            ),
+            patch(
+                "snapper.application.process_manager.strategy_visibility.strategy_has_open_exposure",
+                _slow_exposure,
+            ),
+        ):
+            hidden = await find_hidden_strategy_names(
+                items,
+                show_builtin=False,
+                registry=registry,
+                strategy_classes={},
+                repository=repo,
+            )
+        assert hidden == set()
+        assert scanned == ["builtin_a"]

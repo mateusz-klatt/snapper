@@ -38,6 +38,7 @@ STRATEGIES_SHOW_BUILTIN_DESCRIPTION: Final[str] = (
     "Show bundled open-source strategies in strategy lists and pickers."
 )
 _BUILTIN_STRATEGY_PREFIX: Final[str] = "snapper.strategies."
+_VISIBILITY_EXPOSURE_BUDGET_S: Final[float] = 2.0
 _FALSE_TOKENS: Final[frozenset[str]] = frozenset({"false", "0"})
 _TRUE_TOKENS: Final[frozenset[str]] = frozenset({"true", "1"})
 
@@ -113,18 +114,24 @@ def resolve_strategy_class_key(
 ) -> str | None:
     """Recover the exact StrategyFactory key from a strategy process's tags.
 
+    Treats ambiguous case-folded collisions as unknown (``None``) so visibility
+    filtering never misclassifies a mounted strategy as built-in.
+
     Args:
         tags: The process config tags.
         strategy_classes: Registered strategy class mapping.
 
     Returns:
-        The exact registered strategy_class key, or None when no tag matches.
+        The unique registered strategy_class key, or None when missing or ambiguous.
     """
-    by_lower = {key.casefold(): key for key in strategy_classes}
+    matches_by_lower: dict[str, list[str]] = {}
+    for key in strategy_classes:
+        matches_by_lower.setdefault(key.casefold(), []).append(key)
     for tag in tags:
-        match = by_lower.get(tag.casefold())
-        if match is not None:
-            return match
+        candidates = matches_by_lower.get(tag.casefold())
+        if not candidates:
+            continue
+        return candidates[0] if len(candidates) == 1 else None
     return None
 
 
@@ -135,9 +142,10 @@ def is_builtin_strategy_config(
 ) -> bool:
     """Determine whether a configured process is a bundled strategy.
 
-    Uses exact template/process-name lookup into the registry before falling
-    back to exact tag lookup against ``StrategyFactory.STRATEGY_CLASSES``.
-    Unknown origins return ``False`` so they are never hidden accidentally.
+    Mirrors ``import_process_class`` resolution order: exact ``name`` lookup
+    before ``template`` lookup, then unambiguous case-folded tag lookup
+    against ``StrategyFactory.STRATEGY_CLASSES``. Unknown or ambiguous origins
+    return ``False`` so they are never hidden accidentally.
 
     Args:
         config: Configured process row.
@@ -149,10 +157,10 @@ def is_builtin_strategy_config(
     """
     if config.role is not ProcessRoleEnum.STRATEGY:
         return False
-    if config.template is not None and config.template in registry:
-        return is_builtin_registry_entry(registry[config.template])
     if config.name in registry:
         return is_builtin_registry_entry(registry[config.name])
+    if config.template is not None and config.template in registry:
+        return is_builtin_registry_entry(registry[config.template])
     class_key = resolve_strategy_class_key(config.tags, strategy_classes)
     if class_key is None:
         return False
@@ -270,7 +278,8 @@ async def find_hidden_strategy_names(
     """Compute exact names of configured strategies currently hidden by policy.
 
     Skips DB reads completely when ``show_builtin`` is ``True`` or no idle
-    built-in strategy exists.
+    built-in strategy exists. Enforces one shared timeout budget across all
+    exposure checks; if it expires, unchecked strategies stay visible.
 
     Args:
         items: Pairs of ``(ProcessConfigModel, effective_running)``.
@@ -295,11 +304,18 @@ async def find_hidden_strategy_names(
     ]
     if not candidates:
         return set()
-    stored = await load_stored_process_configs_for_visibility(repository)
     hidden: set[str] = set()
-    for name in candidates:
-        if not await strategy_has_open_exposure(repository, name, stored):
-            hidden.add(name)
+    try:
+        async with asyncio.timeout(_VISIBILITY_EXPOSURE_BUDGET_S):
+            stored = await load_stored_process_configs_for_visibility(repository)
+            for name in candidates:
+                if not await strategy_has_open_exposure(repository, name, stored):
+                    hidden.add(name)
+    except TimeoutError:
+        logger.warning(
+            "Strategy visibility exposure budget ({}s) exceeded; keeping remaining strategies visible",
+            _VISIBILITY_EXPOSURE_BUDGET_S,
+        )
     return hidden
 
 

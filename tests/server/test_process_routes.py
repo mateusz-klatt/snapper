@@ -5451,16 +5451,8 @@ class TestBuiltinStrategyVisibilityRoutes:
                 "mounted_strat",
                 "core_feed",
             ]
-            cfg_filtered = await list_configured_processes(
-                request=request, factory=factory, cache=None, _user=MagicMock()
-            )
-            assert [p.name for p in cfg_filtered.payload] == ["builtin_active", "mounted_strat"]
             cfg_all = await list_configured_processes(
-                request=request,
-                factory=factory,
-                cache=None,
-                _user=MagicMock(),
-                include_hidden=True,
+                request=request, factory=factory, cache=None, _user=MagicMock()
             )
             assert [p.name for p in cfg_all.payload] == [
                 "builtin_idle",
