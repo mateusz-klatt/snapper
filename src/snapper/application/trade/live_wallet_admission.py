@@ -33,10 +33,17 @@ from snapper.application.trade.live_notional import current_live_notional_eur
 from snapper.application.trade.live_notional import marked_kraken_notional
 from snapper.application.trade.live_notional import marked_usd_cash_eur
 from snapper.application.trade.live_notional import require_live_order_notional
+from snapper.application.trade.margin_residual_close import MarginResidualCheckInput
+from snapper.application.trade.margin_residual_close import (
+    persist_margin_residual_refusal_if_applicable,
+)
+from snapper.application.trade.margin_residual_close import verify_below_min_margin_close
 from snapper.application.trade.spot_financing_admission import SpotFinancingContext
 from snapper.application.trade.spot_financing_admission import require_spot_financing_admission
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_halt_risk import LIVE_WALLET_EXIT_CONTESTED
+from snapper.core.live_margin_residual import LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH
+from snapper.core.live_margin_residual import BelowMinMarginClosePin
 from snapper.core.live_order_risk import LIVE_PROTECTIVE_REPLACEMENT_NOT_CURRENT
 from snapper.core.live_order_risk import parse_live_risk_setting
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXIT_NOT_COVERED
@@ -106,6 +113,15 @@ class WalletSendRequest:
     user_public_id: str | None = None
     plan_public_id: str | None = None
     cap_exemption: PendingCapExemption | None = None
+    strategy_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class WalletSendClaim:
+    """Committed once-only send claim and optional verified below-minimum close mode."""
+
+    deadline: datetime
+    close_remaining_margin: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +183,7 @@ async def insert_wallet_admitted_command(
             row, ownership=None, wallet_admission=admission
         )
     except LiveSubmitRefusalError as exc:
+        await persist_margin_residual_refusal_if_applicable(repository, row, exc)
         raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
     except OrderResolutionRefusalError as exc:
         raise CapsViolationError(exc.refusal_reason, detail=exc.detail) from exc
@@ -221,6 +238,7 @@ def wallet_command_admission(
                     user_public_id=row.get("user_public_id"),
                     plan_public_id=row.get("plan_public_id"),
                     cap_exemption=cap_exemption,
+                    strategy_id=row.get("strategy_id"),
                 )
                 await reserve_wallet_order(
                     repository, store, request, snapshot, close_inventory_owner
@@ -334,6 +352,36 @@ async def reserve_wallet_order(
             intent["close_inventory_strategy_public_id"] = close_inventory_owner.strategy_public_id
         else:
             intent["close_inventory_name"] = close_inventory_owner.strategy_name
+    expected_strategy_id = request.strategy_id or (
+        None if close_inventory_owner is None else close_inventory_owner.strategy_name
+    )
+    residual = await verify_below_min_margin_close(
+        store.session,
+        MarginResidualCheckInput(
+            wallet_id=store.wallet_id,
+            client_id=client_id,
+            terms=terms,
+            snapshot=snapshot,
+            sibling_reservations=[*claims.counted, *claims.unconfirmed],
+            contradicted_ids=claims.contradicted_ids,
+            expected_strategy_id=expected_strategy_id,
+        ),
+    )
+    if residual.outcome == "refused":
+        raise LiveSubmitRefusalError(
+            residual.reason or LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+            residual.detail,
+        )
+    if residual.use_venue_volume_zero:
+        assert residual.verified_opening_ordertxid is not None
+        pin = BelowMinMarginClosePin(
+            opening_ordertxid=residual.verified_opening_ordertxid,
+            account_id=snapshot.account_id,
+            owner_strategy_id=residual.verified_owner_strategy_id,
+        )
+        intent["below_min_margin_close"] = True
+        intent["verified_opening_ordertxid"] = pin.opening_ordertxid
+        intent["below_min_margin_pin"] = pin.document()
     upper_eur = await _require_exposure(repository, store, request, evidence, claims)
     store.session.add(
         LiveWalletReservation(
@@ -353,6 +401,30 @@ async def claim_wallet_send(
 ) -> datetime:
     """Recheck the cap on a fresh snapshot and claim the only venue send.
 
+    Args:
+        repository: Market and instrument evidence for EUR valuation.
+        store: Fenced wallet transaction.
+        request: Order the executor will send.
+        snapshot: Account snapshot read under this fence.
+        venue_volume_zero_supported: True only when the venue adapter supports
+            both per-position ``OpenPositions`` capture and sending ``volume="0"``.
+
+    Returns:
+        The deadline Kraken must enforce on this order.
+    """
+    return (await claim_wallet_send_with_plan(repository, store, request, snapshot)).deadline
+
+
+async def claim_wallet_send_with_plan(
+    repository: Repository,
+    store: LiveWalletStore,
+    request: WalletSendRequest,
+    snapshot: WalletSnapshot,
+    *,
+    venue_volume_zero_supported: bool = False,
+) -> WalletSendClaim:
+    """Recheck all wallet, halt, financing, and residual invariants and claim the send.
+
     The caller has already refused a client ID that holds a claim, under the
     same fence.
 
@@ -371,9 +443,12 @@ async def claim_wallet_send(
         store: Fenced wallet transaction.
         request: Order the executor will send.
         snapshot: Account snapshot read under this fence.
+        venue_volume_zero_supported: True only when the venue adapter supports
+            both per-position ``OpenPositions`` capture and sending ``volume="0"``.
 
     Returns:
-        The deadline Kraken must enforce on this order.
+        The committed deadline and whether a verified below-minimum margin close
+        should send Kraken's ``volume="0"``.
     """
     client_id, terms = request.client_id, request.terms
     if terms.reduce_only:
@@ -397,22 +472,53 @@ async def claim_wallet_send(
         await _require_owned_close(
             store, terms, reservation.close_inventory_owner, claims.exits(snapshot.evidence)
         )
+    pin = reservation.below_min_margin_pin
+    if reservation.below_min_margin_close and pin is None:
+        raise LiveSubmitRefusalError(
+            LIVE_MARGIN_RESIDUAL_POSITION_MISMATCH,
+            "below-minimum margin close reservation lacks verified opening pin",
+        )
+    residual = await verify_below_min_margin_close(
+        store.session,
+        MarginResidualCheckInput(
+            wallet_id=store.wallet_id,
+            client_id=client_id,
+            terms=terms,
+            snapshot=snapshot,
+            sibling_reservations=[*claims.counted, *claims.unconfirmed],
+            contradicted_ids=claims.contradicted_ids,
+            expected_account_id=None if pin is None else pin.account_id,
+            expected_strategy_id=(
+                None
+                if pin is not None or reservation.close_inventory_owner is None
+                else reservation.close_inventory_owner.strategy_name
+            ),
+            expected_opening_ordertxid=None if pin is None else pin.opening_ordertxid,
+            expected_owner_strategy=None if pin is None else (pin.owner_strategy_id,),
+            explicit_below_min=reservation.below_min_margin_close,
+            venue_volume_zero_supported=venue_volume_zero_supported,
+        ),
+    )
+    if residual.outcome == "refused":
+        raise LiveSubmitRefusalError(
+            residual.reason or LIVE_WALLET_EXPOSURE_UNVERIFIABLE,
+            residual.detail,
+        )
     await _require_exposure(repository, store, request, snapshot.evidence, claims)
     key = GuardKey(store.wallet_id, ExchangeEnum.KRAKEN, client_id)
     await require_wallet_dispatch_guard(
         store.session, repository.dialect_name, key, terms, covered_exit=_closes_only(terms)
     )
     deadline = (datetime.now(UTC) + ORDER_DEADLINE).replace(microsecond=0)
-    store.record_fact(
-        client_id,
-        "started",
-        {
-            "account_id": snapshot.account_id,
-            "quantity": str(terms.quantity),
-            "deadline": deadline.isoformat(),
-        },
-    )
-    return deadline
+    started_detail: dict[str, str | bool] = {
+        "account_id": snapshot.account_id,
+        "quantity": str(terms.quantity),
+        "deadline": deadline.isoformat(),
+    }
+    if residual.use_venue_volume_zero:
+        started_detail["close_remaining_margin"] = True
+    store.record_fact(client_id, "started", dict(started_detail))
+    return WalletSendClaim(deadline=deadline, close_remaining_margin=residual.use_venue_volume_zero)
 
 
 async def _require_current_protective_replacement(store: LiveWalletStore, client_id: str) -> None:

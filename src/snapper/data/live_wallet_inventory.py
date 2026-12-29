@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
+from snapper.core.live_margin_residual import BelowMinMarginClosePin
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
 from snapper.core.live_wallet_risk import WalletSend
@@ -79,6 +80,7 @@ def command_wallet_terms(row: TradeCommandInsertRow) -> WalletOrderTerms:
         wallet_limit_price(row["order_type"], row.get("price")),
         row.get("leverage"),
         bool(row.get("reduce_only")),
+        bool(row.get("post_only")),
     )
 
 
@@ -270,6 +272,16 @@ def _close_inventory_owner(row: LiveWalletReservation) -> CloseInventoryOwner | 
     return CloseInventoryOwner(None, name)
 
 
+def _below_min_margin_pin(row: LiveWalletReservation) -> BelowMinMarginClosePin | None:
+    """Restore any reservation-pinned below-minimum margin close identity fail-closed."""
+    raw = row.intent.get("below_min_margin_pin")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid below_min_margin_pin in reservation intent")
+    return BelowMinMarginClosePin.from_document(raw)
+
+
 def _reservation(
     row: LiveWalletReservation, facts: dict[str, LiveWalletReservationFact]
 ) -> WalletReservation:
@@ -302,6 +314,8 @@ def _reservation(
         "accepted" in facts or terminal is not None or unusable is not None,
         None if unusable is None else unusable.recorded_at,
         close_inventory_owner=_close_inventory_owner(row),
+        below_min_margin_close=row.intent.get("below_min_margin_close") is True,
+        below_min_margin_pin=_below_min_margin_pin(row),
     )
 
 

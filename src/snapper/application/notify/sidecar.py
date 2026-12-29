@@ -73,6 +73,12 @@ from snapper.application.notify.live_wallet_paging import LIVE_WALLET_PAGE_PREFI
 from snapper.application.notify.live_wallet_paging import LIVE_WALLET_SAFETY_TOPIC
 from snapper.application.notify.live_wallet_paging import LiveWalletSafetyPage
 from snapper.application.notify.live_wallet_paging import build_wallet_safety_alert_rows
+from snapper.application.notify.margin_residual_paging import MARGIN_RESIDUAL_INCIDENT_TOPIC
+from snapper.application.notify.margin_residual_paging import MarginResidualIncidentPage
+from snapper.application.notify.margin_residual_paging import MarginResidualPagingScanner
+from snapper.application.notify.margin_residual_paging import (
+    build_margin_residual_incident_alert_rows,
+)
 from snapper.application.notify.portfolio_drift_paging import PORTFOLIO_DRIFT_ALERT_TYPE
 from snapper.application.notify.portfolio_drift_recovery import PortfolioDriftRecoveryScanner
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -443,6 +449,9 @@ class NotifySidecar(RegisterableProcess):
         self._silent_strategy_paging_scanner = SilentStrategyPagingScanner(
             repo=repo, emit_alert_row=self._persist_and_fanout_row
         )
+        self._margin_residual_paging_scanner = MarginResidualPagingScanner(
+            repo=repo, emit_alert_row=self._persist_and_fanout_row
+        )
 
     def configure_android(self, sender: FcmClient) -> None:
         """Attach an independently configured sender while preserving APNs defaults.
@@ -474,6 +483,7 @@ class NotifySidecar(RegisterableProcess):
             self._subscriber.subscribe("admin.user_deactivated")
             self._subscriber.subscribe("admin.membership_revoked")
             self._subscriber.subscribe(LIVE_WALLET_SAFETY_TOPIC)
+            self._subscriber.subscribe(MARGIN_RESIDUAL_INCIDENT_TOPIC)
             self._subscriber.subscribe(RECOVERY_REFUSAL_TOPIC)
             self._subscriber.subscribe(UNMATCHED_FILL_TOPIC)
             await self._drain_outbox(self._clock())
@@ -482,6 +492,7 @@ class NotifySidecar(RegisterableProcess):
             await self._futures_keeper_paging_scanner.start()
             await self._stop_ended_paging_scanner.start()
             await self._silent_strategy_paging_scanner.start()
+            await self._margin_residual_paging_scanner.start()
             await self._portfolio_drift_recovery_scanner.start()
             await self._run_workers()
         except BaseException as exc:
@@ -569,7 +580,8 @@ class NotifySidecar(RegisterableProcess):
             f"loss={_describe_scanner_state(self._live_loss_paging_scanner)},"
             f"keeper={_describe_scanner_state(self._futures_keeper_paging_scanner)},"
             f"stop={_describe_scanner_state(self._stop_ended_paging_scanner)},"
-            f"silent={_describe_scanner_state(self._silent_strategy_paging_scanner)}"
+            f"silent={_describe_scanner_state(self._silent_strategy_paging_scanner)},"
+            f"margin_residual={_describe_scanner_state(self._margin_residual_paging_scanner)}"
         )
         return (
             f"running={self._running} stop={self._stop_event.is_set()} "
@@ -595,6 +607,7 @@ class NotifySidecar(RegisterableProcess):
             self._futures_keeper_paging_scanner.stop(),
             self._stop_ended_paging_scanner.stop(),
             self._silent_strategy_paging_scanner.stop(),
+            self._margin_residual_paging_scanner.stop(),
             return_exceptions=True,
         )
         for scanner_failure in scanner_results:
@@ -650,16 +663,7 @@ class NotifySidecar(RegisterableProcess):
                 frame, reused for every SCD2 write performed while
                 handling it).
         """
-        if topic == LIVE_WALLET_SAFETY_TOPIC:
-            await self._dispatch_wallet_safety(payload, now)
-            return
-        if topic == RECOVERY_REFUSAL_TOPIC:
-            await self._dispatch_recovery_refusal(payload, now)
-            return
-        if topic == UNMATCHED_FILL_TOPIC:
-            await self._dispatch_unmatched_fill(payload, now)
-            return
-        if await self._dispatch_admin_revocation(topic, payload, now):
+        if await self._dispatch_direct_topic(topic, payload, now):
             return
         self._silent_strategy_paging_scanner.observe(topic, payload, now)
         matching = self._registry.get_longest_match(topic)
@@ -685,6 +689,20 @@ class NotifySidecar(RegisterableProcess):
                     on_exhausted=partial(rule.on_alert_persist_exhausted, alert_row, now),
                 )
 
+    async def _dispatch_direct_topic(self, topic: str, payload: bytes, now: datetime) -> bool:
+        """Handle internal paging topics that bypass rule-registry matching."""
+        direct_handlers = {
+            LIVE_WALLET_SAFETY_TOPIC: self._dispatch_wallet_safety,
+            MARGIN_RESIDUAL_INCIDENT_TOPIC: self._dispatch_margin_residual_incident,
+            RECOVERY_REFUSAL_TOPIC: self._dispatch_recovery_refusal,
+            UNMATCHED_FILL_TOPIC: self._dispatch_unmatched_fill,
+        }
+        handler = direct_handlers.get(topic)
+        if handler is not None:
+            await handler(payload, now)
+            return True
+        return await self._dispatch_admin_revocation(topic, payload, now)
+
     async def _dispatch_wallet_safety(self, payload: bytes, now: datetime) -> None:
         """Route internal bus safety notices through normal persistence and fanout."""
         try:
@@ -704,6 +722,20 @@ class NotifySidecar(RegisterableProcess):
                 await self._persist_and_fanout_row(row, now)
             except Exception as exc:
                 logger.warning("Could not handle live wallet safety page: {}", type(exc).__name__)
+
+    async def _dispatch_margin_residual_incident(self, payload: bytes, now: datetime) -> None:
+        """Page wallet owners when a below-minimum margin close cannot proceed safely."""
+        try:
+            page = MarginResidualIncidentPage.model_validate_json(payload)
+            rows = await build_margin_residual_incident_alert_rows(self._repo, page, now)
+        except Exception as exc:
+            logger.warning("Could not read a margin residual incident: {}", type(exc).__name__)
+            return
+        for row in rows:
+            try:
+                await self._persist_and_fanout_row(row, now)
+            except Exception as exc:
+                logger.warning("Could not page a margin residual incident: {}", type(exc).__name__)
 
     async def _dispatch_recovery_refusal(self, payload: bytes, now: datetime) -> None:
         """Page a refusal once per user; the trader's next notice retries a failure."""

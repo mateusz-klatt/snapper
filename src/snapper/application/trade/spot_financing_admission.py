@@ -380,6 +380,28 @@ async def _open_db_order_states(
     return {_order_financing(leverage) for leverage in (*cmd_leverages, *order_leverages)}
 
 
+async def shard_pool_financing_state(
+    session: AsyncSession,
+    wallet_id: str,
+    instrument_id: str,
+    native_symbol: str,
+) -> tuple[_PoolState, Decimal]:
+    """Return the active Kraken Spot pool financing state and signed quantity.
+
+    Args:
+        session: Caller-owned session inside the wallet admission transaction.
+        wallet_id: Canonical live wallet public ID.
+        instrument_id: Active Kraken instrument public ID.
+        native_symbol: Canonical native ``BASE-QUOTE`` symbol.
+
+    Returns:
+        Tuple of resolved pool state (``flat``, ``spot``, ``margin``,
+        ``unknown``, or ``conflict``) and signed replayed quantity.
+    """
+    pool = await _shard_pool_state(session, wallet_id, instrument_id, native_symbol)
+    return pool.state, pool.quantity
+
+
 async def _shard_pool_state(
     session: AsyncSession,
     wallet_id: str,
