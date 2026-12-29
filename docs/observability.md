@@ -179,14 +179,26 @@ Coordinator instance 0 runs two incremental database monitors every
 one `public_id`. The current U2 constraint and active-identity partial
 unique index make those conditions impossible, establishing the
 required zero baseline before U2 is widened.
-First startup does not pre-credit the window: completed coverage starts
-at the overlap boundary, advances monotonically per committed clean full
-page up to the greatest row timestamp strictly below the page's last row
-(never advancing when every row in the page shares one timestamp, and
-never lowering `covered_through` when a new pass restarts at the overlap
-boundary), and reaches at least `scan_end` when a pass completes.
 
-For rows reached through the recent sweep, each probe considers only
+The sweep follows `trades.id` and checks each new row once. A live row that
+is committed late still gets a new, higher ID, however old its bus time is,
+so nothing has to be read again to find it. A new monitor starts with the
+rows of the last 6.5 hours. After the upgrade from the time-based sweep it
+starts 6.5 hours before the coverage certified so far.
+
+PostgreSQL hands out an ID before the row is committed. Each scan therefore
+ends at a ceiling, the newest committed ID at one moment, and starts only
+when every transaction that was open at the following tick has ended. If one
+of them stays open for more than ten minutes
+(`TRADE_INTEGRITY_CEILING_WAIT_LIMIT`), the monitor goes on to newer rows,
+reports `monitor_lagged`, keeps `covered_through` where it is, and reads the
+IDs from that point again once the transaction has ended.
+
+The sweep doesn't see rows that are written with an explicit older ID, for
+example by a restore or an attached partition, or rows changed in place.
+Such work has to add worklog obligations.
+
+For rows reached through the sweep, each probe considers only
 stored rows whose `executed_at` lies within seven days
 (`TRADE_INTEGRITY_PROBE_WINDOW`) before or after the swept row's own
 `executed_at`, so it reads only the daily `trades` partitions around
@@ -201,7 +213,7 @@ every partition. Completed sweep coverage therefore certifies only
 conflicts inside the window. Heartbeat metadata reports the window as
 `probe_window_days`.
 
-Each monitor starts with limits of 25,000 recent sweep rows and 2,000
+Each monitor starts with limits of 25,000 new sweep rows and 2,000
 durable restore/import worklog rows per run, then performs targeted
 index-backed identity probes for at most 27,000 distinct candidates,
 in chunks of at most 1,000 and with one cap of 20 findings per monitor
@@ -255,59 +267,24 @@ about 147 seconds for either monitor, publication overhead excluded.
 Counted from the start of the scheduled wait, the bounds are at most
 about 109 seconds for M1 and 158 seconds for M2.
 
-Sweep coverage advances one page per monitor per tick, `covered_through`
-advances monotonically per committed clean page to the strict bound
-below the page's last row, and completed passes advance incrementally
-from the last scanned row between 30-minute UTC boundaries
-(`TRADE_INTEGRITY_OVERLAP_REPEAT_INTERVAL`) so intermediate ticks scan
-only newly settled rows. Whenever `scan_end` crosses a 30-minute
-boundary, the next pass rewinds by `TRADE_INTEGRITY_OVERLAP_REWIND`
-(six hours plus one 30-minute repeat interval, i.e. 6.5 hours) so live
-rows committed late up to the full six-hour overlap remain covered even
-if they arrive just after the previous repeat.
-With `X` swept rows processed per minute (one page divided by
-`max(interval, tick_duration)`, including both monitors, publication and
-any wait) and an ingestion rate `I` across all venues, steady
-back-to-back passes last about `T = 6.5 h × r / (1 − r)` with
-`r = I / X` while `I` stays below `X`, and completed coverage updates
-smoothly per page rather than waiting until pass completion. At the
-default 25,000-row page, `X` is up to 25,000 rows a minute when ticks
-finish inside the 60-second cadence, and about 15,300 rows a minute
-(25,000 × 60 / ~98 s) when both calls use their full budget. Measured
-ingestion is about 2,700 to 2,900 trades a minute outside the US
-session (roughly 42 to 74 minutes to read a 6.5-hour rewind at the
-15,300 to 25,000 rows/minute 60-second throughput), a weekday average of
-6,700 to 12,600 (roughly 105 to 197 minutes at full pages every 60 s, or
-52 to 98 minutes at 30 s, slowing further when ticks exceed the
-interval), and about 45,000 a minute during the US session, mostly
-equities. On a quiet Sunday in #1149 around 1,000 trades a minute (about
-14 pages), a 6.5-hour rewind takes roughly 7 minutes at the deployed
-30-second interval or 14 minutes at 60 s.
-Outside the US session `I` therefore stays below `X`, while during the
-US session `I` still exceeds `X`. A pass keeps a fixed end and can still
-complete, but while ingestion meets or exceeds sweep throughput,
-successive passes take longer, completed-coverage lag has no finite
-steady state, and the lag warning keeps firing until the pass design
-changes. A completed pass is no proof of sufficient capacity. Adaptive
-page reductions lower `X` further.
-A newly settled cursor-only violation is detected on the next
-incremental tick once a pass reaches its bus time (or after the current
-overlap pass finishes when an overlap repeat is running). When overlap
-passes finish within their 30-minute window, a late live row committed
-behind the incremental cursor waits for the next 30-minute repeat
-boundary plus that repeat pass's traversal time `T`: up to about
-`30 min + T` after commit (plus the five-minute settlement grace counted
-from its bus time). If a long overlap pass is still running past a
-30-minute boundary, the next rewind is deferred until that running pass
-completes. Passes after a cursor move are transient and do not follow
-these steady-state formulas. These are operational bounds, not
-mathematical guarantees: the live publisher retries retained batches
-without a time limit, so a commit stalled for more than the six-hour
-overlap (after accounting for the repeat pass's traversal time) is
-outside enforced live-row coverage. Archive restore, historical paper
-replay, and the local-UAT trade import do not share that exposure
-because their trade write and exact monitor obligations commit in one
-transaction.
+Sweep coverage advances by at most one page per monitor per tick.
+`covered_through` never falls: a full page raises it to the bus time of its
+last row as an estimate of the progress, and a finished scan raises it to
+the moment at which the ceiling was fixed. A page of 25,000 rows
+per tick is up to 50,000 rows a minute at a 30-second interval and 25,000 at
+60 seconds, when ticks finish inside the interval. Measured ingestion is
+about 2,700 to 2,900 trades a minute outside the US session and about 45,000
+during it, mostly equities. At 60 seconds the monitor can therefore fall
+behind during the US session and catch up afterwards. It warns once completed
+coverage is more than three hours behind. Adaptive page reductions lower
+these rates.
+
+A violation is found by the first tick that reads its newer row. The ceiling
+is fixed one tick after the previous scan ended and needs one more tick to
+settle, so without a backlog that is usually within three ticks of the
+commit. Archive restore, historical paper replay, and the local-UAT trade
+import commit their trade write and exact monitor obligations in one
+transaction, so they don't depend on the sweep.
 
 An M1 or M2 finding blocks the U2-to-U3 widening: inspect the identities
 in heartbeat metadata and database logs, stop the responsible

@@ -2,7 +2,7 @@
 
 The mocked dialect tests pin statement text and binds only. This module runs
 the real windowed statements against a daily range-partitioned ``trades``
-table on the production dialect and proves three things:
+table on the production dialect and proves four things:
 
 - in-window conflicts are findings and out-of-window ones are not, for both
   monitors, and an obligation without an execution time is a finding;
@@ -11,7 +11,9 @@ table on the production dialect and proves three things:
   in-window control partition, under a custom and under a forced generic
   plan, with the parameter types the driver binds;
 - one complete repository call of a 25,000-row windowed page and a full
-  2,000-row worklog batch finishes inside the 45-second monitor budget.
+  2,000-row worklog batch finishes inside the 45-second monitor budget;
+- a row whose transaction is still open when newer ids commit is checked after
+  it commits, also when the monitor went on without it.
 
 Every test SKIPS unless the session database URL (``DB_URL``, the Makefile's
 ``TEST_DB_URL`` pass-through) is a PostgreSQL URL, so the default SQLite
@@ -53,6 +55,7 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import TradeIntegrityFinding
+from snapper.data.repository_types import TradeIntegrityRunResult
 from snapper.data.trade_integrity import _M1_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import _M2_WINDOWED_POSTGRES_QUERY
 from snapper.data.trade_integrity import _find_m1_postgresql
@@ -203,7 +206,12 @@ def _schema_statements(schema: str) -> list[str]:
             scan_cursor_timestamp timestamptz NOT NULL,
             scan_cursor_id bigint NOT NULL,
             scan_end timestamptz NOT NULL,
-            updated_at timestamptz NOT NULL
+            updated_at timestamptz NOT NULL,
+            scanned_id bigint,
+            ceiling_id bigint,
+            ceiling_xid bigint,
+            recheck_id bigint,
+            recheck_xid bigint
         )
         """,
     ]
@@ -213,6 +221,7 @@ def _schema_statements(schema: str) -> list[str]:
             f"FOR VALUES FROM ('{_day(offset).isoformat()}') "
             f"TO ('{_day(offset + 1).isoformat()}')"
         )
+        statements.append(f"ALTER TABLE {schema}.{_partition_name(offset)} ADD PRIMARY KEY (id)")
     return statements
 
 
@@ -581,11 +590,77 @@ async def test_windowed_and_exact_probes_report_findings_on_postgresql(
     )
 
 
+def _repository(engine: AsyncEngine) -> SQLAlchemyRepository:
+    """Build a repository on the private schema without its own engine."""
+    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
+    repository.engine = engine
+    repository.session_factory = async_sessionmaker(
+        engine, expire_on_commit=False, class_=AsyncSession
+    )
+    return repository
+
+
+@pytest.mark.parametrize("wait_minutes", [2, 11])
+async def test_row_committed_after_newer_ids_is_still_checked(
+    schema_engine: AsyncEngine, wait_minutes: int
+) -> None:
+    """Find a conflict whose lower id commits after the ceiling was fixed.
+
+    Given: An open transaction holding a conflicting trade, and a newer committed trade.
+    When: M1 runs before the wait limit or after it, and then the transaction commits.
+    Then: No pass passes the open id for good, and the conflict is found after the commit.
+    """
+    instrument = str(uuid4())
+    repository = _repository(schema_engine)
+
+    async def tick(minutes: float) -> TradeIntegrityRunResult:
+        """Run one M1 pass the given minutes after the reference time."""
+        return await repository.run_trade_integrity_monitor(
+            monitor="m1",
+            now=_BUDGET_NOW + timedelta(minutes=minutes),
+            sweep_limit=100,
+            worklog_limit=100,
+        )
+
+    async def insert(session: AsyncSession, trade_id: str, shift: timedelta) -> None:
+        """Insert one trade received inside the first sweep."""
+        await _insert_trade(
+            session,
+            public_id=str(uuid4()),
+            instrument_public_id=instrument,
+            trade_id=trade_id,
+            executed_at=_CANDIDATE_TIME + shift,
+        )
+        await session.execute(
+            text("UPDATE trades SET timestamp = :bus WHERE trade_id = :trade_id"),
+            {"bus": _BUDGET_NOW - timedelta(hours=1), "trade_id": trade_id},
+        )
+
+    async with repository.session() as older, repository.session() as newer:
+        await insert(newer, "first", timedelta(0))
+        await newer.commit()
+        await insert(older, "torn", timedelta(0))
+        await insert(older, "torn", timedelta(seconds=1))
+        await insert(newer, "newest", timedelta(0))
+        await newer.commit()
+
+        assert (await tick(0)).sweep_rows == 0
+        waiting = await tick(wait_minutes)
+        assert (waiting.sweep_rows, waiting.lagged) == (
+            (0, False) if wait_minutes < 10 else (2, True)
+        )
+        assert waiting.findings == ()
+        await older.commit()
+
+    found = await tick(wait_minutes + 0.5)
+    assert [finding.trade_id for finding in found.findings] == ["torn"]
+
+
 async def _stage_budget_rows(engine: AsyncEngine) -> None:
     """Stage one full windowed page and one full batch of clean obligations.
 
     The 25,000 swept rows have bus times inside the first sweep of
-    ``_BUDGET_NOW`` and execution times over three days. The 2,000 owed rows
+    ``_BUDGET_NOW`` and execution times over three days. The 2,001 owed rows
     have bus times before the sweep and execution times over all 25
     partitions, and each has a worklog obligation with its own values, so
     every exact probe reads every partition and finds nothing.
@@ -636,7 +711,7 @@ async def _stage_budget_rows(engine: AsyncEngine) -> None:
                 "session_id": _SESSION_ID,
                 "instrument": instrument,
                 "first_day": _day(_FIRST_DAY_OFFSET),
-                "rows": _BUDGET_WORKLOG_ROWS,
+                "rows": _BUDGET_WORKLOG_ROWS + 1,
             },
         )
         await connection.execute(
@@ -659,25 +734,23 @@ async def test_complete_call_with_full_page_and_worklog_fits_the_budget(
     """Finish one complete repository call inside the 45-second monitor budget.
 
     Given: A first sweep of 25,000 clean rows and 2,000 clean worklog
-        obligations spread over 25 daily partitions.
+        obligations spread over 25 daily partitions, after a pass that fixed
+        the ceiling and took one more obligation.
     When: The repository runs one complete pass of the monitor with the
         default page, a full worklog batch and the derived statement timeout.
     Then: The pass reads the whole page and batch, finds nothing and finishes
         inside 45 seconds.
     """
     await _stage_budget_rows(schema_engine)
-    repository = SQLAlchemyRepository.__new__(SQLAlchemyRepository)
-    repository.engine = schema_engine
-    repository.session_factory = async_sessionmaker(
-        schema_engine,
-        expire_on_commit=False,
-        class_=AsyncSession,
+    repository = _repository(schema_engine)
+    await repository.run_trade_integrity_monitor(
+        monitor=monitor, now=_BUDGET_NOW, sweep_limit=_BUDGET_SWEEP_ROWS, worklog_limit=1
     )
 
     started = time.perf_counter()
     result = await repository.run_trade_integrity_monitor(
         monitor=monitor,
-        now=_BUDGET_NOW,
+        now=_BUDGET_NOW + timedelta(seconds=30),
         sweep_limit=_BUDGET_SWEEP_ROWS,
         worklog_limit=_BUDGET_WORKLOG_ROWS,
         statement_timeout_seconds=_BUDGET_SECONDS - 2.0,

@@ -198,15 +198,15 @@ class TradeIntegrityRunResult:
     Attributes:
         monitor: Monitor that ran.
         findings: Violating identities, capped by the repository.
-        sweep_rows: Recent-window trade rows examined.
+        sweep_rows: New trade rows examined.
         worklog_rows: Outstanding restore identities examined.
-        cursor_timestamp: Durable page cursor after the pass.
-        cursor_id: Durable ID tie-breaker after the pass.
+        cursor_timestamp: Bus time matching the completed coverage.
+        cursor_id: Last checked trade row id after the pass.
         covered_through: Monotone bus-time watermark covered by committed clean
             sweep pages and completed passes.
         lag_seconds: Distance from the settled horizon to completed coverage.
-        lagged: Whether lag breached half of the fixed overlap.
-        pass_completed: Whether this pass reached its fixed scan end.
+        lagged: Whether lag breached its threshold or ids wait for a second reading.
+        pass_completed: Whether this pass reached its fixed ceiling.
     """
 
     monitor: TradeIntegrityMonitor

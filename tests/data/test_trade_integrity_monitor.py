@@ -7,22 +7,23 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Literal
 from typing import Protocol
+from typing import cast
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 from asyncpg.exceptions import QueryCanceledError
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.data_quality.trade_integrity import TradeIntegrityMonitorConfig
 from snapper.application.data_quality.trade_integrity import TradeIntegrityWatchdog
 from snapper.data import trade_integrity as integrity_module
-from snapper.data.models import Trade
 from snapper.data.models import TradeIntegrityMonitorCursor
 from snapper.data.repository import SQLAlchemyRepository
-from snapper.data.trade_integrity import TRADE_INTEGRITY_LAG_THRESHOLD
-from snapper.data.trade_integrity import TRADE_INTEGRITY_OVERLAP_REWIND
 from snapper.data.trade_integrity import TradeIntegrityPassRequest
+from snapper.data.trade_integrity import TradeSweepRow
 
 _NOW = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
 _ACTIVE = "9999-12-31 23:59:59.000000"
@@ -106,7 +107,12 @@ def _create_constraint_free_monitor_db(path: Path) -> None:
             scan_cursor_timestamp DATETIME NOT NULL,
             scan_cursor_id BIGINT NOT NULL,
             scan_end DATETIME NOT NULL,
-            updated_at DATETIME NOT NULL
+            updated_at DATETIME NOT NULL,
+            scanned_id BIGINT,
+            ceiling_id BIGINT,
+            ceiling_xid BIGINT,
+            recheck_id BIGINT,
+            recheck_xid BIGINT
         );
         """)
     connection.commit()
@@ -166,20 +172,20 @@ def _insert_trade(
     connection.close()
 
 
-def _close_trade(path: Path, public_id: str, known_to: datetime) -> None:
+def _close_trade(path: Path, trade_id: str, known_to: datetime) -> None:
     """Close one staged trade version.
 
     Args:
         path: SQLite database path.
-        public_id: Logical identity to close.
+        trade_id: Venue trade identity of the version to close.
         known_to: Replacement SCD2 upper bound.
     """
     connection = sqlite3.connect(path)
     connection.execute(
-        "UPDATE trades SET known_to = ? WHERE public_id = ?",
+        "UPDATE trades SET known_to = ? WHERE trade_id = ?",
         (
             known_to.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds"),
-            public_id,
+            trade_id,
         ),
     )
     connection.commit()
@@ -405,7 +411,7 @@ async def test_m2_does_not_fire_on_clean_or_closed_versions(tmp_path: Path) -> N
         executed_at=_NOW - timedelta(minutes=20),
         timestamp=bus_time,
     )
-    _close_trade(path, public_id, _NOW - timedelta(minutes=5))
+    _close_trade(path, "venue-version-1", _NOW - timedelta(minutes=5))
     _insert_trade(
         path,
         public_id=public_id,
@@ -450,7 +456,7 @@ async def test_cursor_survives_restart_and_advances_from_saved_page(tmp_path: Pa
     second_cursor = (second_result.cursor_timestamp, second_result.cursor_id)
 
     assert second_cursor > first_cursor
-    assert first_result.covered_through == _NOW - timedelta(hours=6, minutes=5)
+    assert first_result.covered_through == bus_time
     assert not first_result.pass_completed
     assert second_result.sweep_rows == 1
     await second_repository.engine.dispose()
@@ -503,13 +509,14 @@ async def test_timeout_rolls_back_obligations_then_retry_commits_coverage(
     )
     advance_cursor = integrity_module._advance_cursor
 
-    def fail_before_commit(
+    async def fail_before_commit(
+        session: AsyncSession,
         state: TradeIntegrityMonitorCursor,
-        sweep: list[Trade],
+        sweep: list[TradeSweepRow],
         request: TradeIntegrityPassRequest,
     ) -> bool:
         """Raise after every tentative cursor and worklog change is applied."""
-        advance_cursor(state, sweep, request)
+        await advance_cursor(session, state, sweep, request)
         raise failure
 
     with monkeypatch.context() as cancellation:
@@ -519,7 +526,7 @@ async def test_timeout_rolls_back_obligations_then_retry_commits_coverage(
     async with repository.session() as session:
         saved = await session.get(TradeIntegrityMonitorCursor, monitor)
         assert saved is not None
-        assert (saved.scan_cursor_timestamp, saved.scan_cursor_id, saved.covered_through) == (
+        assert (saved.scan_cursor_timestamp, saved.scanned_id, saved.covered_through) == (
             initial_result.cursor_timestamp,
             initial_result.cursor_id,
             initial_result.covered_through,
@@ -540,7 +547,7 @@ async def test_timeout_rolls_back_obligations_then_retry_commits_coverage(
     async with repository.session() as session:
         saved = await session.get(TradeIntegrityMonitorCursor, monitor)
         assert saved is not None
-        assert (saved.scan_cursor_timestamp, saved.scan_cursor_id, saved.covered_through) == (
+        assert (saved.scan_cursor_timestamp, saved.scanned_id, saved.covered_through) == (
             result.cursor_timestamp,
             result.cursor_id,
             result.covered_through,
@@ -552,9 +559,9 @@ async def test_timeout_rolls_back_obligations_then_retry_commits_coverage(
 
 
 @pytest.mark.asyncio
-async def test_overlap_detects_late_row_behind_completed_cursor(tmp_path: Path) -> None:
-    """A late commit inside the fixed overlap remains visible after coverage advances."""
-    path = tmp_path / "m1-overlap.db"
+async def test_late_row_behind_completed_coverage_is_found(tmp_path: Path) -> None:
+    """A row committed late is checked although coverage already passed its bus time."""
+    path = tmp_path / "m1-late.db"
     _create_constraint_free_monitor_db(path)
     first_repository, first_result = await _run_monitor(path, "m1")
     await first_repository.engine.dispose()
@@ -562,23 +569,25 @@ async def test_overlap_detects_late_row_behind_completed_cursor(tmp_path: Path) 
     _insert_trade(
         path,
         public_id="34400000-0000-0000-0000-000000000001",
-        trade_id="late-overlap",
+        trade_id="late-commit",
         executed_at=_NOW - timedelta(hours=2),
         timestamp=late_bus_time,
     )
     _insert_trade(
         path,
         public_id="34400000-0000-0000-0000-000000000002",
-        trade_id="late-overlap",
+        trade_id="late-commit",
         executed_at=_NOW - timedelta(hours=2, minutes=1),
         timestamp=late_bus_time + timedelta(microseconds=1),
     )
 
+    quiet_repository, _ = await _run_monitor(path, "m1")
+    await quiet_repository.engine.dispose()
     second_repository, second_result = await _run_monitor(path, "m1")
 
     assert first_result.pass_completed
     assert len(second_result.findings) == 1
-    assert second_result.findings[0].trade_id == "late-overlap"
+    assert second_result.findings[0].trade_id == "late-commit"
     await second_repository.engine.dispose()
 
 
@@ -784,17 +793,17 @@ async def test_m1_windowed_probe_reads_only_inside_the_window(
     executed_at = _NOW - timedelta(minutes=20)
     _insert_trade(
         path,
-        public_id="37000000-0000-0000-0000-000000000001",
-        trade_id="window-1",
-        executed_at=executed_at,
-        timestamp=_SWEPT_BUS_TIME,
-    )
-    _insert_trade(
-        path,
         public_id="37000000-0000-0000-0000-000000000002",
         trade_id="window-1",
         executed_at=executed_at + offset,
         timestamp=_UNSWEPT_BUS_TIME,
+    )
+    _insert_trade(
+        path,
+        public_id="37000000-0000-0000-0000-000000000001",
+        trade_id="window-1",
+        executed_at=executed_at,
+        timestamp=_SWEPT_BUS_TIME,
     )
 
     repository, result = await _run_monitor(path, "m1")
@@ -922,14 +931,6 @@ def _stage_m2_rows_around_closed_candidate(path: Path, later_offset: timedelta) 
     _insert_trade(
         path,
         public_id=public_id,
-        trade_id="m2-window-closed",
-        executed_at=candidate_time,
-        timestamp=_SWEPT_BUS_TIME,
-    )
-    _close_trade(path, public_id, _NOW - timedelta(minutes=5))
-    _insert_trade(
-        path,
-        public_id=public_id,
         trade_id="m2-window-early",
         executed_at=candidate_time - timedelta(days=6),
         timestamp=_UNSWEPT_BUS_TIME,
@@ -941,6 +942,14 @@ def _stage_m2_rows_around_closed_candidate(path: Path, later_offset: timedelta) 
         executed_at=candidate_time + later_offset,
         timestamp=_UNSWEPT_BUS_TIME + timedelta(microseconds=1),
     )
+    _insert_trade(
+        path,
+        public_id=public_id,
+        trade_id="m2-window-closed",
+        executed_at=candidate_time,
+        timestamp=_SWEPT_BUS_TIME,
+    )
+    _close_trade(path, "m2-window-closed", _NOW - timedelta(minutes=5))
     return public_id
 
 
@@ -1069,216 +1078,13 @@ async def test_exact_and_windowed_chunks_share_one_finding_cap(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("monitor", ["m1", "m2"])
-async def test_full_page_advances_covered_through_to_strict_bound_and_shrinks_lag(
-    tmp_path: Path,
-    monitor: _Monitor,
-) -> None:
-    """Advance covered_through per clean full page up to the strict bound.
-
-    Given: Eight clean trades spanning five hours before now, with ties at the
-        boundary of each four-row page so rows with the last timestamp remain
-        unscanned across page boundaries.
-    When: The monitor runs two full four-row pages followed by pass completion.
-    Then: Each full page advances covered_through only to the greatest
-        timestamp strictly below its last row, shrinking lag_seconds and
-        clearing lagged once within three hours, and completion reaches scan_end.
-    """
-    path = tmp_path / f"strict-bound-{monitor}.db"
-    _create_constraint_free_monitor_db(path)
-    timestamps = (
-        _NOW - timedelta(hours=5),
-        _NOW - timedelta(hours=4),
-        _NOW - timedelta(hours=2),
-        _NOW - timedelta(hours=2),
-        _NOW - timedelta(hours=2),
-        _NOW - timedelta(hours=1),
-        _NOW - timedelta(minutes=30),
-        _NOW - timedelta(minutes=30),
-    )
-    for index, timestamp in enumerate(timestamps):
-        _insert_trade(
-            path,
-            public_id=f"3c000000-0000-0000-0000-{index + 1:012d}",
-            trade_id=f"strict-{index}",
-            executed_at=timestamp - timedelta(minutes=1),
-            timestamp=timestamp,
-        )
-
-    repository, first_result = await _run_monitor(path, monitor, sweep_limit=4)
-    second_result = await repository.run_trade_integrity_monitor(
-        monitor=monitor,
-        now=_NOW,
-        sweep_limit=4,
-        worklog_limit=100,
-    )
-    final_result = await repository.run_trade_integrity_monitor(
-        monitor=monitor,
-        now=_NOW,
-        sweep_limit=4,
-        worklog_limit=100,
-    )
-
-    assert first_result.sweep_rows == 4
-    assert not first_result.pass_completed
-    assert first_result.covered_through == _NOW - timedelta(hours=4)
-    assert first_result.lag_seconds == int(timedelta(hours=3, minutes=55).total_seconds())
-    assert first_result.lagged
-
-    assert second_result.sweep_rows == 4
-    assert not second_result.pass_completed
-    assert second_result.covered_through == _NOW - timedelta(hours=1)
-    assert second_result.lag_seconds == int(timedelta(minutes=55).total_seconds())
-    assert not second_result.lagged
-
-    assert final_result.sweep_rows == 0
-    assert final_result.pass_completed
-    assert final_result.covered_through == _NOW - timedelta(minutes=5)
-    assert final_result.lag_seconds == 0
-    assert not final_result.lagged
-    await repository.engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_single_timestamp_page_does_not_advance_covered_through(tmp_path: Path) -> None:
-    """Keep covered_through unchanged when all rows in a full page share one timestamp.
-
-    Given: A full initial page whose rows share one timestamp, followed by a
-        full page with mixed timestamps, followed by another single-timestamp
-        full page.
-    When: M1 advances across those pages with sweep_limit equal to two.
-    Then: Both single-timestamp pages advance the durable cursor without moving
-        covered_through, while the mixed-timestamp page advances it.
-    """
-    path = tmp_path / "same-timestamp-page.db"
-    _create_constraint_free_monitor_db(path)
-    t_initial = _NOW - timedelta(hours=5)
-    t_later = _NOW - timedelta(hours=3)
-    t_flat = _NOW - timedelta(hours=1)
-    for index, timestamp in enumerate((t_initial, t_initial, t_initial, t_later, t_flat, t_flat)):
-        _insert_trade(
-            path,
-            public_id=f"3d000000-0000-0000-0000-{index + 1:012d}",
-            trade_id=f"flat-{index}",
-            executed_at=timestamp - timedelta(minutes=1),
-            timestamp=timestamp,
-        )
-
-    repository, first_result = await _run_monitor(path, "m1", sweep_limit=2)
-    second_result = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=_NOW,
-        sweep_limit=2,
-        worklog_limit=100,
-    )
-    third_result = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=_NOW,
-        sweep_limit=2,
-        worklog_limit=100,
-    )
-
-    assert not first_result.pass_completed
-    assert first_result.covered_through == _NOW - timedelta(hours=6, minutes=5)
-    assert first_result.cursor_timestamp == t_initial
-    assert first_result.cursor_id == 2
-
-    assert not second_result.pass_completed
-    assert second_result.covered_through == t_initial
-
-    assert not third_result.pass_completed
-    assert third_result.covered_through == t_initial
-    assert (third_result.cursor_timestamp, third_result.cursor_id) == (t_flat, 6)
-    await repository.engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_covered_through_remains_monotone_across_overlap_restart_and_completion(
-    tmp_path: Path,
-) -> None:
-    """Never lower covered_through when a pass restarts inside the six-hour overlap.
-
-    Given: Clean trades inside the initial overlap window and newer trades
-        settling before the following pass starts.
-    When: Pass one completes at scan_end, pass two pages through the overlap
-        and sets a newer scan_end on completion, and pass three pages from
-        the restarted overlap to the newer scan_end.
-    Then: Covered_through stays at pass one's scan_end throughout every page
-        inside the overlap and advances monotonically past it only once a page
-        strict bound or completion exceeds it.
-    """
-    path = tmp_path / "monotone-restart.db"
-    _create_constraint_free_monitor_db(path)
-    overlap_times = (
-        _NOW - timedelta(hours=4),
-        _NOW - timedelta(hours=3),
-        _NOW - timedelta(hours=2),
-    )
-    for index, timestamp in enumerate(overlap_times):
-        _insert_trade(
-            path,
-            public_id=f"3e000000-0000-0000-0000-{index + 1:012d}",
-            trade_id=f"overlap-{index}",
-            executed_at=timestamp - timedelta(minutes=1),
-            timestamp=timestamp,
-        )
-
-    repository, pass_one = await _run_monitor(path, "m1", sweep_limit=10)
-    first_scan_end = _NOW - timedelta(minutes=5)
-    assert pass_one.pass_completed
-    assert pass_one.covered_through == first_scan_end
-
-    later_now = _NOW + timedelta(minutes=6)
-    second_scan_end = later_now - timedelta(minutes=5)
-    for index, offset_minutes in enumerate((2, 1, 0), start=4):
-        timestamp = second_scan_end - timedelta(minutes=offset_minutes)
-        _insert_trade(
-            path,
-            public_id=f"3e000000-0000-0000-0000-{index:012d}",
-            trade_id=f"new-{index}",
-            executed_at=timestamp - timedelta(minutes=1),
-            timestamp=timestamp,
-        )
-
-    pass_two = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=later_now,
-        sweep_limit=2,
-        worklog_limit=100,
-    )
-    pass_three_pages = [
-        await repository.run_trade_integrity_monitor(
-            monitor="m1",
-            now=later_now,
-            sweep_limit=2,
-            worklog_limit=100,
-        )
-        for _ in range(4)
-    ]
-
-    assert pass_two.pass_completed
-    assert pass_two.sweep_rows == 0
-    assert pass_two.covered_through == first_scan_end
-    assert pass_two.cursor_timestamp == first_scan_end - TRADE_INTEGRITY_OVERLAP_REWIND
-    assert pass_two.cursor_id == 0
-    assert [page.pass_completed for page in pass_three_pages] == [False, False, False, True]
-    assert [page.covered_through for page in pass_three_pages] == [
-        first_scan_end,
-        first_scan_end,
-        second_scan_end - timedelta(minutes=1),
-        second_scan_end,
-    ]
-    await repository.engine.dispose()
-
-
-@pytest.mark.asyncio
 async def test_findings_do_not_advance_covered_through(tmp_path: Path) -> None:
     """Keep covered_through pinned when a sweep page detects a finding.
 
     Given: Two clean trades on page one and a violating trade pair on page two
         with distinct timestamps inside the page.
     When: Page one commits cleanly and page two encounters the violation.
-    Then: Page one advances covered_through to its strict bound, while page
+    Then: Page one advances covered_through to its last row, while page
         two holds both the cursor and covered_through unchanged.
     """
     path = tmp_path / "finding-freezes-coverage.db"
@@ -1321,7 +1127,7 @@ async def test_findings_do_not_advance_covered_through(tmp_path: Path) -> None:
     )
 
     assert clean_page.findings == ()
-    assert clean_page.covered_through == _NOW - timedelta(hours=5)
+    assert clean_page.covered_through == _NOW - timedelta(hours=4)
     assert len(violating_page.findings) == 1
     assert not violating_page.pass_completed
     assert violating_page.covered_through == clean_page.covered_through
@@ -1332,290 +1138,249 @@ async def test_findings_do_not_advance_covered_through(tmp_path: Path) -> None:
     await repository.engine.dispose()
 
 
+def _stage_trades(path: Path, bus_times: list[datetime]) -> None:
+    """Insert clean trades with consecutive ids at the given bus times."""
+    for index, bus_time in enumerate(bus_times):
+        _insert_trade(
+            path,
+            public_id=f"3c000000-0000-0000-0000-{index + 1:012d}",
+            trade_id=f"staged-{index}",
+            executed_at=bus_time - timedelta(minutes=1),
+            timestamp=bus_time,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("monitor", ["m1", "m2"])
-async def test_incremental_ticks_skip_overlap_until_next_repeat_finds_late_row(
-    tmp_path: Path,
-    monitor: _Monitor,
+async def test_each_row_is_checked_once_and_a_late_pair_still_found(
+    tmp_path: Path, monitor: _Monitor
 ) -> None:
-    """Scan only new rows between overlap repeats, then catch late commits on repeat.
+    """Never read a checked row again, and find a pair however late it commits.
 
-    Given: A completed initial pass over clean trades inside the six-hour
-        overlap, followed by a newly settled clean trade and a late-committed
-        violating pair written behind the completed cursor.
-    When: Ticks run inside the same 30-minute repeat window, and then advance
-        past the next 30-minute boundary.
-    Then: Intermediate ticks read only newly settled rows without re-reading
-        the six-hour overlap, and the overlap repeat triggered at the 30-minute
-        boundary detects the late-committed violation.
+    Given: Three checked trades, and ticks over the following hours without new rows.
+    When: A contradicting pair with a bus time nine hours in the past commits.
+    Then: The quiet ticks read nothing, and the next tick after the commit reports the pair.
     """
-    path = tmp_path / f"overlap-cadence-{monitor}.db"
+    path = tmp_path / f"once-{monitor}.db"
     _create_constraint_free_monitor_db(path)
-    for index, offset_hours in enumerate((4, 3, 2)):
-        timestamp = _NOW - timedelta(hours=offset_hours)
+    _stage_trades(path, [_NOW - timedelta(hours=hours) for hours in (4, 3, 2)])
+    repository, first = await _run_monitor(path, monitor)
+    assert (first.sweep_rows, first.pass_completed, first.cursor_id) == (3, True, 3)
+    assert first.covered_through == _NOW
+
+    for minutes in (1, 31, 61, 121):
+        quiet = await repository.run_trade_integrity_monitor(
+            monitor=monitor,
+            now=_NOW + timedelta(minutes=minutes),
+            sweep_limit=100,
+            worklog_limit=100,
+        )
+        assert (quiet.sweep_rows, quiet.pass_completed, quiet.findings) == (0, True, ())
+        assert not quiet.lagged
+
+    late = _NOW - timedelta(hours=9)
+    for index in range(2):
         _insert_trade(
             path,
-            public_id=f"40000000-0000-0000-0000-{index + 1:012d}",
-            trade_id=f"initial-{index}",
-            executed_at=timestamp - timedelta(minutes=1),
-            timestamp=timestamp,
+            public_id=f"40000000-0000-0000-0000-{0 if monitor == 'm2' else index:012d}",
+            trade_id="late" if monitor == "m1" else f"late-{index}",
+            executed_at=late - timedelta(minutes=index),
+            timestamp=late,
         )
-
-    repository, initial = await _run_monitor(path, monitor, sweep_limit=100)
-    assert initial.pass_completed
-    assert initial.sweep_rows == 3
-    assert initial.cursor_timestamp == _NOW - timedelta(hours=2)
-
-    late_bus_time = _NOW - timedelta(hours=3, minutes=30)
-    conflict_public_id = (
-        "40000000-0000-0000-0000-000000000099"
-        if monitor == "m2"
-        else "40000000-0000-0000-0000-000000000098"
-    )
-    _insert_trade(
-        path,
-        public_id=conflict_public_id,
-        trade_id="late-conflict",
-        executed_at=_NOW - timedelta(hours=4),
-        timestamp=late_bus_time,
-    )
-    _insert_trade(
-        path,
-        public_id=(
-            conflict_public_id if monitor == "m2" else "40000000-0000-0000-0000-000000000099"
-        ),
-        trade_id="late-conflict" if monitor == "m1" else "late-conflict-2",
-        executed_at=_NOW - timedelta(hours=4, minutes=1),
-        timestamp=late_bus_time + timedelta(microseconds=1),
-    )
-
-    new_trade_time = _NOW - timedelta(minutes=4)
-    _insert_trade(
-        path,
-        public_id="40000000-0000-0000-0000-000000000010",
-        trade_id="new-clean",
-        executed_at=new_trade_time - timedelta(minutes=1),
-        timestamp=new_trade_time,
-    )
-
-    tick_1 = await repository.run_trade_integrity_monitor(
+    found = await repository.run_trade_integrity_monitor(
         monitor=monitor,
-        now=_NOW + timedelta(minutes=2),
+        now=_NOW + timedelta(minutes=122),
         sweep_limit=100,
         worklog_limit=100,
     )
-    tick_2 = await repository.run_trade_integrity_monitor(
+    assert found.sweep_rows == 0
+    found = await repository.run_trade_integrity_monitor(
         monitor=monitor,
-        now=_NOW + timedelta(minutes=3),
+        now=_NOW + timedelta(minutes=123),
         sweep_limit=100,
         worklog_limit=100,
     )
-    assert tick_1.pass_completed and tick_1.sweep_rows == 0 and tick_1.findings == ()
-    assert tick_2.pass_completed and tick_2.sweep_rows == 1 and tick_2.findings == ()
-    assert tick_2.cursor_timestamp == new_trade_time
-    assert not tick_2.lagged
-
-    boundary_tick = await repository.run_trade_integrity_monitor(
-        monitor=monitor,
-        now=_NOW + timedelta(minutes=6),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert boundary_tick.pass_completed
-    assert boundary_tick.findings == ()
-    assert boundary_tick.cursor_id == 0
-    assert boundary_tick.cursor_timestamp == (
-        (_NOW - timedelta(minutes=2)) - TRADE_INTEGRITY_OVERLAP_REWIND
-    )
-
-    repeat_tick = await repository.run_trade_integrity_monitor(
-        monitor=monitor,
-        now=_NOW + timedelta(minutes=7),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert len(repeat_tick.findings) == 1
-    if monitor == "m1":
-        assert repeat_tick.findings[0].trade_id == "late-conflict"
-    else:
-        assert repeat_tick.findings[0].public_id == conflict_public_id
+    assert len(found.findings) == 1
     await repository.engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_overlap_cadence_keeps_coverage_lag_far_below_alert_threshold(
-    tmp_path: Path,
-) -> None:
-    """Keep completed-coverage lag tiny across incremental ticks and 30-minute repeats.
+async def test_pages_follow_ids_and_coverage_never_falls(tmp_path: Path) -> None:
+    """Advance by row id although bus times are out of order.
 
-    Given: Steady live trades arriving every minute over a 60-minute window
-        with a small page limit so each six-hour overlap repeat spans several
-        pages.
-    When: M1 runs once per minute from 12:01 through 13:00 UTC.
-    Then: Two 30-minute overlap repeats run automatically, intermediate ticks
-        stay incremental with minimal row scans, and lag stays far below
-        ``TRADE_INTEGRITY_LAG_THRESHOLD`` on every tick.
+    Given: Five trades whose third one has the oldest bus time.
+    When: M1 reads them two rows at a time.
+    Then: Every page repeats only its last id, and neither the cursor nor coverage goes back.
     """
-    path = tmp_path / "cadence-lag.db"
+    path = tmp_path / "pages.db"
     _create_constraint_free_monitor_db(path)
-    seq = 1
-    for offset_minutes in range(360, 5, -15):
-        timestamp = _NOW - timedelta(minutes=offset_minutes)
-        _insert_trade(
-            path,
-            public_id=f"41000000-0000-0000-0000-{seq:012d}",
-            trade_id=f"seed-{seq}",
-            executed_at=timestamp - timedelta(seconds=30),
-            timestamp=timestamp,
-        )
-        seq += 1
-
+    _stage_trades(path, [_NOW - timedelta(hours=hours) for hours in (5, 4, 6, 2, 1)])
     repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
-    initial = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=_NOW,
-        sweep_limit=10,
-        worklog_limit=100,
-    )
-    while not initial.pass_completed:
-        initial = await repository.run_trade_integrity_monitor(
-            monitor="m1",
-            now=_NOW,
-            sweep_limit=10,
-            worklog_limit=100,
+    pages = [
+        await repository.run_trade_integrity_monitor(
+            monitor="m1", now=_NOW, sweep_limit=2, worklog_limit=100
         )
-
-    overlap_restarts = 0
-    incremental_ticks = 0
-    max_lag_seconds = 0
-    for minute in range(1, 61):
-        tick_now = _NOW + timedelta(minutes=minute)
-        settled_time = tick_now - timedelta(minutes=5)
-        for sub in range(2):
-            trade_time = settled_time - timedelta(seconds=30 - sub * 10)
-            _insert_trade(
-                path,
-                public_id=f"41000000-0000-0000-0000-{seq:012d}",
-                trade_id=f"live-{seq}",
-                executed_at=trade_time - timedelta(seconds=5),
-                timestamp=trade_time,
-            )
-            seq += 1
-        result = await repository.run_trade_integrity_monitor(
-            monitor="m1",
-            now=tick_now,
-            sweep_limit=10,
-            worklog_limit=100,
-        )
-        assert result.findings == ()
-        assert not result.lagged
-        max_lag_seconds = max(max_lag_seconds, result.lag_seconds)
-        if result.pass_completed and result.cursor_id == 0:
-            overlap_restarts += 1
-        elif result.pass_completed and result.sweep_rows <= 4:
-            incremental_ticks += 1
-
-    assert overlap_restarts == 2
-    assert incremental_ticks >= 30
-    assert max_lag_seconds < int(TRADE_INTEGRITY_LAG_THRESHOLD.total_seconds()) // 4
+        for _ in range(5)
+    ]
+    assert [page.cursor_id for page in pages] == [1, 2, 3, 4, 5]
+    assert [page.pass_completed for page in pages] == [False, False, False, False, True]
+    assert [page.covered_through for page in pages] == [
+        _NOW - timedelta(hours=4),
+        _NOW - timedelta(hours=4),
+        _NOW - timedelta(hours=2),
+        _NOW - timedelta(hours=1),
+        _NOW,
+    ]
     await repository.engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_periodic_overlap_rewind_catches_late_row_near_six_hour_cutoff(
-    tmp_path: Path,
-) -> None:
-    """Preserve the full six-hour late-commit window across the 30-minute repeat gap.
-
-    Given: An incremental monitor whose settled horizon reached 12:06 UTC
-        (after the 12:11 UTC tick) inside the 12:00..12:30 repeat bucket.
-    When: A violating live trade pair timestamped 06:12 UTC (5 h 59 m behind
-        the 12:11 UTC tick, strictly inside six hours yet before the unpadded
-        06:29 UTC cutoff) commits behind the incremental cursor, and ticks
-        advance incrementally until the 12:30 UTC overlap repeat triggers.
-    Then: The padded 6 h 30 m rewind starts at 05:59 UTC (before 06:12 UTC) and
-        the repeat pass detects the late violation instead of skipping it.
-    """
-    path = tmp_path / "six-hour-cutoff-edge.db"
+async def test_same_id_in_two_partitions_is_not_split_by_a_page(tmp_path: Path) -> None:
+    """Read the last id of a page again, because a second partition can hold it too."""
+    path = tmp_path / "twins.db"
     _create_constraint_free_monitor_db(path)
-    base = datetime(2026, 7, 29, 12, 5, tzinfo=UTC)
-    _insert_trade(
-        path,
-        public_id="42000000-0000-0000-0000-000000000001",
-        trade_id="seed-clean",
-        executed_at=datetime(2026, 7, 29, 11, 58, tzinfo=UTC),
-        timestamp=datetime(2026, 7, 29, 11, 59, tzinfo=UTC),
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        "ALTER TABLE trades RENAME TO keyed; CREATE TABLE trades AS SELECT * FROM keyed;"
     )
-    repository = SQLAlchemyRepository(f"sqlite+aiosqlite:///{path}")
-    first = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=base,
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert first.pass_completed
+    connection.close()
+    _stage_trades(path, [_NOW - timedelta(hours=hours) for hours in (4, 3, 2)])
+    connection = sqlite3.connect(path)
+    connection.execute("UPDATE trades SET id = min(rowid, 2)")
+    connection.commit()
+    connection.close()
 
-    _insert_trade(
-        path,
-        public_id="42000000-0000-0000-0000-000000000002",
-        trade_id="live-1204",
-        executed_at=datetime(2026, 7, 29, 12, 3, tzinfo=UTC),
-        timestamp=datetime(2026, 7, 29, 12, 4, tzinfo=UTC),
+    repository, first = await _run_monitor(path, "m1", sweep_limit=2)
+    second = await repository.run_trade_integrity_monitor(
+        monitor="m1", now=_NOW, sweep_limit=100, worklog_limit=100
     )
-    inc_1 = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=datetime(2026, 7, 29, 12, 10, tzinfo=UTC),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    inc_2 = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=datetime(2026, 7, 29, 12, 11, tzinfo=UTC),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert inc_1.pass_completed and inc_2.pass_completed and inc_2.findings == ()
-
-    late_ts = datetime(2026, 7, 29, 6, 12, tzinfo=UTC)
-    _insert_trade(
-        path,
-        public_id="42000000-0000-0000-0000-000000000010",
-        trade_id="cutoff-edge-conflict",
-        executed_at=late_ts - timedelta(minutes=1),
-        timestamp=late_ts,
-    )
-    _insert_trade(
-        path,
-        public_id="42000000-0000-0000-0000-000000000011",
-        trade_id="cutoff-edge-conflict",
-        executed_at=late_ts - timedelta(minutes=2),
-        timestamp=late_ts + timedelta(microseconds=1),
-    )
-
-    pre_boundary = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=datetime(2026, 7, 29, 12, 34, tzinfo=UTC),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert pre_boundary.pass_completed and pre_boundary.findings == ()
-
-    boundary = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=datetime(2026, 7, 29, 12, 35, tzinfo=UTC),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert boundary.pass_completed
-    assert boundary.cursor_id == 0
-    assert boundary.cursor_timestamp == datetime(2026, 7, 29, 5, 59, tzinfo=UTC)
-
-    repeat = await repository.run_trade_integrity_monitor(
-        monitor="m1",
-        now=datetime(2026, 7, 29, 12, 36, tzinfo=UTC),
-        sweep_limit=100,
-        worklog_limit=100,
-    )
-    assert len(repeat.findings) == 1
-    assert repeat.findings[0].trade_id == "cutoff-edge-conflict"
+    assert (first.sweep_rows, first.cursor_id) == (2, 1)
+    assert (second.sweep_rows, second.cursor_id) == (2, 2)
     await repository.engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("covered_ago", "expected_rows"),
+    [
+        pytest.param(timedelta(minutes=10), 2, id="current"),
+        pytest.param(timedelta(days=3), 4, id="days-behind"),
+    ],
+)
+async def test_change_over_starts_where_the_time_sweep_would_replay(
+    tmp_path: Path, covered_ago: timedelta, expected_rows: int
+) -> None:
+    """Continue a cursor saved by the time-based version without a gap.
+
+    Given: A saved time-based cursor that is current or days behind, and trades of four days.
+    When: M1 runs for the first time with id progress.
+    Then: It reads every trade since 6.5 hours before the certified coverage, although the
+        saved scan end is much later, and keeps a usable time cursor.
+    """
+    path = tmp_path / "change-over.db"
+    _create_constraint_free_monitor_db(path)
+    _stage_trades(path, [_NOW - timedelta(hours=hours) for hours in (90, 77, 40, 6, 1)])
+    covered, saved_end = (
+        moment.replace(tzinfo=None).isoformat(sep=" ", timespec="microseconds")
+        for moment in (_NOW - covered_ago, _NOW - timedelta(minutes=10))
+    )
+    connection = sqlite3.connect(path)
+    connection.execute(
+        "INSERT INTO trade_integrity_monitor_cursors (monitor, covered_through, "
+        "scan_cursor_timestamp, scan_cursor_id, scan_end, updated_at) VALUES ('m1', ?, ?, 7, ?, ?)",
+        (covered, covered, saved_end, saved_end),
+    )
+    connection.commit()
+    connection.close()
+
+    repository, result = await _run_monitor(path, "m1")
+    async with repository.session() as session:
+        saved = await session.get(TradeIntegrityMonitorCursor, "m1")
+    assert saved is not None
+    assert (result.sweep_rows, result.cursor_id) == (expected_rows, 5)
+    assert (saved.scan_cursor_timestamp, saved.scan_cursor_id) == (result.covered_through, 0)
+    assert saved.covered_through == _NOW
+    await repository.engine.dispose()
+
+
+def _waiting_cursor(ceiling_xid: int | None) -> TradeIntegrityMonitorCursor:
+    """Build a cursor whose ceiling was fixed at the reference time."""
+    return TradeIntegrityMonitorCursor(
+        monitor="m1",
+        covered_through=_NOW,
+        scan_cursor_timestamp=_NOW,
+        scan_cursor_id=0,
+        scan_end=_NOW,
+        updated_at=_NOW,
+        scanned_id=10,
+        ceiling_id=20,
+        ceiling_xid=ceiling_xid,
+    )
+
+
+async def _ready(state: TradeIntegrityMonitorCursor, oldest: int, following: int, at: int) -> bool:
+    """Ask whether the scan may start, given one PostgreSQL snapshot and minutes passed."""
+    answer = MagicMock()
+    answer.mappings.return_value.one.return_value = {
+        "oldest_open": oldest,
+        "next_unassigned": following,
+    }
+    session = cast(AsyncSession, AsyncMock(execute=AsyncMock(return_value=answer)))
+    return await integrity_module._ceiling_ready(
+        session, "postgresql", state, _NOW + timedelta(minutes=at)
+    )
+
+
+@pytest.mark.asyncio
+async def test_scan_waits_for_transactions_open_at_the_ceiling() -> None:
+    """Read up to the ceiling only after every transaction from its time has ended.
+
+    Given: A ceiling fixed at the reference time while transaction 100 is open.
+    When: Later snapshots show 100 still open, and then ended while newer ones run.
+    Then: The scan waits for 100 alone, and its mark comes from a later pass than the ceiling.
+    """
+    state = _waiting_cursor(None)
+    assert not await _ready(state, 100, 105, 0)
+    assert state.ceiling_xid is None
+    assert not await _ready(state, 100, 106, 1)
+    assert state.ceiling_xid == 106
+    assert not await _ready(state, 105, 200, 2)
+    assert await _ready(state, 106, 300, 3)
+    assert (state.scanned_id, state.recheck_id) == (10, None)
+
+
+@pytest.mark.asyncio
+async def test_hanging_transaction_delays_nothing_and_its_ids_are_read_again() -> None:
+    """Go on after ten minutes, stay lagged, and read the uncertain ids again at the end.
+
+    Given: Transaction 100 hangs while the monitor waits at a ceiling.
+    When: Ten minutes pass, a further ceiling follows, and then 100 ends.
+    Then: Newer ids are read without further waiting, coverage stands still, the result is
+        lagged, and the cursor returns to the first uncertain id once.
+    """
+    state = _waiting_cursor(106)
+    assert not await _ready(state, 100, 110, 9)
+    assert await _ready(state, 100, 111, 10)
+    assert (state.recheck_id, state.recheck_xid) == (10, 106)
+
+    state.scanned_id, state.ceiling_id, state.ceiling_xid = 20, 30, None
+    integrity_module._raise_coverage(state, _NOW + timedelta(minutes=10))
+    assert state.covered_through == _NOW
+    assert await _ready(state, 100, 150, 11)
+    assert (state.scanned_id, state.recheck_id, state.recheck_xid) == (20, 10, 150)
+    request = TradeIntegrityPassRequest("m1", _NOW + timedelta(minutes=11), 100, 100)
+    outcome = integrity_module._PassOutcome((), 0, 0, False, True)
+    assert integrity_module._result(state, request, outcome).lagged
+
+    assert await _ready(state, 150, 160, 12)
+    assert (state.scanned_id, state.recheck_id, state.recheck_xid) == (10, None, None)
+    assert not integrity_module._result(state, request, outcome).lagged
+
+
+@pytest.mark.parametrize(("waiting", "lagged"), [(True, False), (False, True)])
+def test_only_a_scanning_pass_judges_old_coverage(waiting: bool, lagged: bool) -> None:
+    """Raise no alert for a new monitor that still waits for its first scan."""
+    state = _waiting_cursor(106)
+    request = TradeIntegrityPassRequest("m1", _NOW + timedelta(hours=7), 100, 100)
+    outcome = integrity_module._PassOutcome((), 0, 0, False, waiting)
+    assert integrity_module._result(state, request, outcome).lagged is lagged

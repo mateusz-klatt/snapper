@@ -1002,7 +1002,16 @@ class TradeIntegrityWorkItem(Base):
 
 
 class TradeIntegrityMonitorCursor(Base):
-    """Durable bounded-sweep progress for one trade integrity monitor."""
+    """Durable bounded-sweep progress for one trade integrity monitor.
+
+    The sweep follows ``trades.id``: ``scanned_id`` is the last checked id and
+    ``ceiling_id`` the end of the current scan, which waits for the
+    transactions numbered before ``ceiling_xid``. ``recheck_id`` and
+    ``recheck_xid`` mark ids that were read before such a transaction ended
+    and are read again afterwards. The five columns are empty until the first
+    pass. ``scan_cursor_timestamp`` and ``scan_cursor_id`` keep the position
+    for a version that sweeps by time.
+    """
 
     __tablename__ = "trade_integrity_monitor_cursors"
     __table_args__ = (
@@ -1021,6 +1030,11 @@ class TradeIntegrityMonitorCursor(Base):
     scan_cursor_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     scan_end: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    scanned_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ceiling_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    recheck_xid: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class Order(TemporalMixin, Base):
