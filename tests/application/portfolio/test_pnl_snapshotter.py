@@ -47,6 +47,7 @@ from snapper.application.process_manager.executor_topology import MINT_WALLET_PI
 from snapper.application.process_manager.executor_topology import ExecutorTopology
 from snapper.application.services.settings import SettingsService
 from snapper.core.json_types import JsonValue
+from snapper.data.pnl_correction_state import DERIVE_PRIOR_PEAK
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
 from snapper.data.pnl_correction_state import PnlCorrectionEdit
@@ -538,7 +539,15 @@ class _FakeRepo:
         key = self._correction_key(scope)
         if self._frontiers.get(key) != expected:
             raise PortfolioPnlCorrectionConflictError("synthetic stale frontier")
-        frontier = start_correction_frontier(key, request, expected)
+        if request.derives_prior_peak:
+            window_start = request.effective_window_start(expected)
+            self.peak_before.append(window_start)
+            derived = self._peak_before(scope, list(self._samples.values()), window_start)
+            frontier = start_correction_frontier(
+                key, replace(request, prior_peak=derived), expected
+            )
+        else:
+            frontier = start_correction_frontier(key, request, expected)
         if self._peak_before(scope, list(self._samples.values()), frontier.window_start) != (
             frontier.prior_peak
         ):
@@ -3181,3 +3190,60 @@ class TestWithheldMinuteAlarm:
         )
         assert spy.await_args is not None
         assert spy.await_args.kwargs["policy"].public_read is False
+
+    @pytest.mark.asyncio
+    async def test_start_replay_derives_prior_peak_under_fence_without_evidence_read(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Ensure ``_start_replay`` avoids unlocked ``get_portfolio_pnl_correction_evidence`` calls.
+
+        Given: A scope with a persisted complete sample at M1 (equity 1000.0) and a
+            settled replay at M1.
+        When: ``_tick_once`` opens a new generation at M2..M3 and advances it.
+        Then: ``invalidate_portfolio_pnl_correction`` receives ``DERIVE_PRIOR_PEAK`` and
+            ``get_portfolio_pnl_correction_evidence`` runs only once (for chunk planning in
+            ``_advance_replay``), never during ``_start_replay``.
+        """
+        persisted_m1 = _persisted_sample(_minute(1))
+        persisted_m1["valuation_status"] = "complete"
+        persisted_m1["unrealized_pnl"] = 0.0
+        persisted_m1["cash_usd"] = 850.0
+        persisted_m1["position_value_usd"] = 150.0
+        persisted_m1["drawdown"] = 0.0
+        persisted_m1["mark_source"] = "candle_1m"
+        persisted_m1["mark_time"] = _minute(1)
+        repo = _FakeRepo(credentials=[_cred("kraken")], anchor=_anchor(), persisted=[persisted_m1])
+        repo.seed_completed_replay(_minute(1), seq=4)
+        snap = _snapshotter(repo, _minute(5))
+        seen_requests: list[PnlCorrectionRequest] = []
+        original_invalidate = repo.invalidate_portfolio_pnl_correction
+        original_evidence = repo.get_portfolio_pnl_correction_evidence
+        evidence_windows: list[tuple[datetime, datetime]] = []
+
+        async def spy_invalidate(
+            scope: PortfolioPnlSampleScope,
+            request: PnlCorrectionRequest,
+            expected: PnlCorrectionFrontier | None,
+        ) -> PnlCorrectionFrontier:
+            """Capture the invalidation request before fenced derivation."""
+            seen_requests.append(request)
+            assert evidence_windows == []
+            return await original_invalidate(scope, request, expected)
+
+        async def spy_evidence(
+            scope: PortfolioPnlSampleScope, start: datetime, end: datetime
+        ) -> PnlCorrectionEvidence:
+            """Record every chunk evidence window read during the tick."""
+            evidence_windows.append((start, end))
+            return await original_evidence(scope, start, end)
+
+        monkeypatch.setattr(repo, "invalidate_portfolio_pnl_correction", spy_invalidate)
+        monkeypatch.setattr(repo, "get_portfolio_pnl_correction_evidence", spy_evidence)
+
+        with _patched_series(seq=7):
+            await snap._tick_once()
+
+        assert len(seen_requests) == 1
+        assert seen_requests[0].prior_peak is DERIVE_PRIOR_PEAK
+        assert evidence_windows == [(_minute(2), _minute(3))]
+        assert repo.frontier().prior_peak == 1000.0

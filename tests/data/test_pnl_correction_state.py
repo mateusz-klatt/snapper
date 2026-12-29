@@ -9,6 +9,7 @@ from typing import cast
 
 import pytest
 
+from snapper.data.pnl_correction_state import DERIVE_PRIOR_PEAK
 from snapper.data.pnl_correction_state import IdAggregate
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
 from snapper.data.pnl_correction_state import PnlCorrectionEdit
@@ -924,3 +925,39 @@ def test_opening_checkpoint_write_and_record_are_frozen_and_validated() -> None:
             state_json='{"v":1}',
             updated_at=cast(datetime, "2026-11-20"),
         )
+
+
+def test_unpinned_prior_peak_sentinel_and_effective_window_start_semantics() -> None:
+    """Verify PnlCorrectionRequest sentinel defaults, window start selection, and frontier guard.
+
+    Given: A PnlCorrectionRequest omitted prior_peak and explicit prior_peak variants.
+    When: ``derives_prior_peak``, ``effective_window_start``, and ``start_correction_frontier``
+        evaluate the request against absent, active, and completed frontiers.
+    Then: Omitted ``prior_peak`` defaults to ``DERIVE_PRIOR_PEAK``, ``effective_window_start``
+        retains an earlier unfinished ``next_minute``, and ``start_correction_frontier``
+        refuses an unresolved sentinel.
+    """
+    unpinned = PnlCorrectionRequest(
+        start=samples._M3,
+        tip=samples._M4,
+        as_of=samples._M5,
+        baseline_watermarks={"kraken": 1},
+        pending_watermarks={"kraken": 5},
+    )
+    assert unpinned.prior_peak is DERIVE_PRIOR_PEAK
+    assert unpinned.derives_prior_peak is True
+    assert replace(unpinned, prior_peak=None).derives_prior_peak is False
+    assert replace(unpinned, prior_peak=100.0).derives_prior_peak is False
+
+    partial = advance_correction_frontier(_frontier(), _chunk(samples._M1, (), 1300.0))
+    completed = advance_correction_frontier(
+        partial, _chunk(samples._M3, (), 1300.0, start=samples._M2)
+    )
+    assert unpinned.effective_window_start(None) == samples._M3
+    assert unpinned.effective_window_start(completed) == samples._M3
+    assert unpinned.effective_window_start(partial) == samples._M2
+    earlier = replace(unpinned, start=samples._M1)
+    assert earlier.effective_window_start(partial) == samples._M1
+
+    with pytest.raises(ValueError, match="resolved causal peak"):
+        start_correction_frontier(KEY, unpinned, None)

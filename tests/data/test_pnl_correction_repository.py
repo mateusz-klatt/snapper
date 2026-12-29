@@ -17,6 +17,7 @@ from sqlalchemy import delete
 from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.schema import CreateSchema
 from sqlalchemy.schema import DropSchema
 
@@ -29,12 +30,14 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioPnlCorrectionFrontier
 from snapper.data.models import PortfolioPnlOpeningCheckpoint
 from snapper.data.models import PortfolioPnlPoint
+from snapper.data.pnl_correction_state import DERIVE_PRIOR_PEAK
 from snapper.data.pnl_correction_state import PnlCorrectionChunk
 from snapper.data.pnl_correction_state import PnlCorrectionEdit
 from snapper.data.pnl_correction_state import PnlCorrectionFrontier
 from snapper.data.pnl_correction_state import PnlCorrectionRequest
 from snapper.data.pnl_correction_state import PnlCorrectionSampleVersion
 from snapper.data.pnl_correction_state import PortfolioPnlCorrectionConflictError
+from snapper.data.repository import PortfolioPnlSampleScope
 from snapper.data.repository import PortfolioPnlSampleScopeError
 from snapper.data.repository import PortfolioPnlSampleSupersedeError
 from snapper.data.repository import SQLAlchemyRepository
@@ -1588,3 +1591,111 @@ async def test_postgresql_correction_evidence_enforces_final_minute_and_max_time
                 await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
         finally:
             await control.engine.dispose()
+
+
+async def test_invalidate_derives_prior_peak_once_under_fence_and_detects_stale_frontier(
+    repository: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Derive ``prior_peak`` once inside ``invalidate_portfolio_pnl_correction`` under the lock.
+
+    Given: A repository whose ``_read_pnl_correction_peak`` calls are counted.
+    When: ``invalidate_portfolio_pnl_correction`` runs with ``DERIVE_PRIOR_PEAK`` on an
+        empty scope, after recording a complete sample, and against an in-progress
+        frontier whose stored ``prior_peak`` disagrees with physical history.
+    Then: Each invalidation performs at most one ``_read_pnl_correction_peak`` call and
+        still raises ``PortfolioPnlCorrectionConflictError`` when an inherited frontier's
+        ``prior_peak`` is stale.
+    """
+    scope = samples._scope()
+    peak_calls: list[datetime] = []
+    original_read_peak = repository._read_pnl_correction_peak
+
+    async def counted_read_peak(
+        session: AsyncSession, target_scope: PortfolioPnlSampleScope, before: datetime
+    ) -> float | None:
+        """Record each causal peak read executed inside the repository."""
+        peak_calls.append(before)
+        return await original_read_peak(session, target_scope, before)
+
+    monkeypatch.setattr(repository, "_read_pnl_correction_peak", counted_read_peak)
+
+    first = await repository.invalidate_portfolio_pnl_correction(
+        scope,
+        PnlCorrectionRequest(
+            start=samples._M1,
+            tip=samples._M3,
+            as_of=samples._M5,
+            baseline_watermarks={"kraken": 1},
+            pending_watermarks={"kraken": 5},
+            prior_peak=DERIVE_PRIOR_PEAK,
+        ),
+        None,
+    )
+    assert first.prior_peak is None
+    assert peak_calls == [samples._M1]
+
+    row_m1 = samples._complete_sample(samples._M1)
+    plan_m1 = await _plan(repository, first, samples._M1, (row_m1,))
+    peak_calls.clear()
+    after_m1 = await repository.commit_portfolio_pnl_correction_chunk(scope, first, plan_m1)
+    assert after_m1.next_minute == samples._M2
+    assert after_m1.prior_peak == 1250.0
+
+    peak_calls.clear()
+    resumed = await repository.invalidate_portfolio_pnl_correction(
+        scope,
+        PnlCorrectionRequest(
+            start=samples._M3,
+            tip=samples._M4,
+            as_of=samples._M5,
+            baseline_watermarks={"kraken": 1},
+            pending_watermarks={"kraken": 6},
+            prior_peak=DERIVE_PRIOR_PEAK,
+        ),
+        after_m1,
+    )
+    assert resumed.window_start == samples._M2
+    assert resumed.prior_peak == 1250.0
+    assert peak_calls == [samples._M2]
+
+    await repository.supersede_portfolio_pnl_sample(
+        scope,
+        samples._mutate(
+            row_m1,
+            cash_usd=500.0,
+            position_value_usd=100.0,
+            timestamp=samples._M1 + timedelta(minutes=4),
+        ),
+        derived_suffix_reconciliation=True,
+        expected_public_id=row_m1["public_id"],
+    )
+    peak_calls.clear()
+    with pytest.raises(PortfolioPnlCorrectionConflictError, match="initial causal peak"):
+        await repository.invalidate_portfolio_pnl_correction(
+            scope,
+            PnlCorrectionRequest(
+                start=samples._M3,
+                tip=samples._M4,
+                as_of=samples._M5,
+                baseline_watermarks={"kraken": 1},
+                pending_watermarks={"kraken": 7},
+                prior_peak=DERIVE_PRIOR_PEAK,
+            ),
+            resumed,
+        )
+    assert peak_calls == [samples._M2]
+
+    with pytest.raises(PortfolioPnlCorrectionConflictError, match="initial causal peak"):
+        await repository.invalidate_portfolio_pnl_correction(
+            scope,
+            PnlCorrectionRequest(
+                start=samples._M2,
+                tip=samples._M4,
+                as_of=samples._M5,
+                baseline_watermarks={"kraken": 1},
+                pending_watermarks={"kraken": 7},
+                prior_peak=None,
+            ),
+            resumed,
+        )

@@ -2565,7 +2565,12 @@ isolated breach can age out. All funding and anchor versions remain.
 Outage steps belong to the budget, so a re-anchor on the outage's own sample
 starts with none consumed. A host clock more than five seconds behind a stored
 funding or anchor version fails closed: the sample is not stored and admin
-actions answer 503. Funding values use 50 digits, rounded towards a larger loss.
+actions answer 503. Live-loss admin actions (`seal`, `confirm-funding`,
+`re-anchor`, and `reclassify-futures-results`) also pin the current Kraken
+credential and refuse any sample or wallet snapshot requested at or before that
+credential's timestamp plus five seconds of clock skew; after rotating or
+restoring a key, restart the executor and wait for a new sample beyond that
+window. Funding values use 50 digits, rounded towards a larger loss.
 Downgrade locks the loss tables before checking and refuses even a closed
 anchor. Do not remove history to force a downgrade.
 

@@ -385,9 +385,11 @@ def _store_execution(url: str, wallet_id: str, row: JsonObject, filled: str) -> 
         engine.dispose()
 
 
-async def _add_wallet(repository: SQLAlchemyRepository, label: str) -> CredentialVersion:
+async def _add_wallet(
+    repository: SQLAlchemyRepository, label: str, *, age: timedelta = timedelta(0)
+) -> CredentialVersion:
     """Persist one live wallet with a Kraken credential."""
-    now = datetime.now(UTC)
+    now = datetime.now(UTC) - age
     clock = {"session_id": str(uuid7()), "sequence_id": 1, "timestamp": now}
     wallet_id, credential_id = str(uuid7()), str(uuid7())
     async with repository.session() as session:
@@ -451,7 +453,7 @@ async def _seed_wallet_case(
             }.items()
         )
         await session.commit()
-    credential = await _add_wallet(primary, "live test")
+    credential = await _add_wallet(primary, "live test", age=timedelta(minutes=1))
     await seed_loss_anchor(primary, credential.wallet_public_id)
     venue = KrakenAccount()
     return WalletCase(primary, rival, credential, venue, venue.client(monkeypatch), instrument_id)
