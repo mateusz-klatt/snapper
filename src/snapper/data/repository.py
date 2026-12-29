@@ -429,8 +429,6 @@ from snapper.data.pnl_correction_state import correction_watermarks
 from snapper.data.pnl_correction_state import start_correction_frontier
 from snapper.data.pnl_correction_state import validate_correction_manifest_digest
 from snapper.data.pnl_correction_state import validate_correction_minute
-from snapper.data.recovered_order_recipient import RecoveredOrderRecipientScope
-from snapper.data.recovered_order_recipient import resolve_recovered_order_alert_recipient
 from snapper.data.repository_types import ORDER_FILL_REPORTED
 from snapper.data.repository_types import PNL_SAMPLE_CALC_VERSION
 from snapper.data.repository_types import PNL_SAMPLE_DIAGNOSTIC_REQUIRED_KEYS
@@ -2021,10 +2019,11 @@ class FillAlertScope:
 
     wallet_public_id: str
     operator_public_id: str | None
-    user_public_id: str
+    user_public_id: str | None
     instrument: str
     side: str
     exchange_order_id: str | None
+    mode: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2231,27 +2230,32 @@ def _fill_alert_scope(
 
     An order can fill before its venue ID reaches the command. Do not remove
     such a candidate from the ambiguity check. If the event has no venue ID,
-    all commands in the same scope remain candidates.
+    all commands in the same scope remain candidates. When ``user_public_id``
+    is ``None`` (such as an event emitted after executor recovery), every
+    command matching the wallet, mode, and order scope remains a candidate so
+    authored and unauthored commands both count toward ambiguity.
     """
     if scope is None:
         return ()
-    terms = (
+    terms: list[ColumnElement[bool]] = [
         _scope_identity(TradeCommand.wallet_public_id.expression, dialect)
         == _scope_value(scope.wallet_public_id),
         TradeCommand.operator_public_id == scope.operator_public_id,
-        TradeCommand.user_public_id == scope.user_public_id,
         TradeCommand.instrument == scope.instrument,
         TradeCommand.side == scope.side,
-    )
-    if scope.exchange_order_id is None:
-        return terms
-    return (
-        *terms,
-        or_(
-            TradeCommand.exchange_order_id.is_(None),
-            TradeCommand.exchange_order_id == scope.exchange_order_id,
-        ),
-    )
+    ]
+    if scope.user_public_id is not None:
+        terms.append(TradeCommand.user_public_id == scope.user_public_id)
+    if scope.mode is not None:
+        terms.append(TradeCommand.mode == scope.mode)
+    if scope.exchange_order_id is not None:
+        terms.append(
+            or_(
+                TradeCommand.exchange_order_id.is_(None),
+                TradeCommand.exchange_order_id == scope.exchange_order_id,
+            )
+        )
+    return tuple(terms)
 
 
 def _create_scope(scope: TradeCommandRow | None, dialect: str) -> tuple[ColumnElement[bool], ...]:
@@ -9795,22 +9799,6 @@ class Repository(ABC):
             TradeCommandMaterialUnavailableError: If this repository lacks lineage proof.
         """
         raise TradeCommandMaterialUnavailableError(None, "repository_lineage_proof_unsupported")
-
-    async def get_recovered_order_alert_recipient(
-        self,
-        scope: RecoveredOrderRecipientScope,
-    ) -> str | None:
-        """Resolve an unambiguous alert recipient for a recovered order row.
-
-        Args:
-            scope: Exact venue, order, and account identity of the recovered order.
-
-        Returns:
-            Original author's ``user_public_id`` when one durable ``create``/``submit``
-            command provably matches ``scope``, otherwise ``None``.
-        """
-        del scope
-        return None
 
     async def require_consistent_trade_command_material(
         self, command_public_id: str
@@ -31473,9 +31461,12 @@ class SQLAlchemyRepository(Repository):
             RuntimeError: When multiple active create/submit rows match.
         """
         async with self.session() as s:
+            effective_fill_scope = await self._with_resolved_fill_alert_mode(
+                s, exchange, fill_alert_scope
+            )
             result = await s.execute(
                 select(TradeCommand).where(
-                    *_fill_alert_scope(fill_alert_scope, self.dialect_name),
+                    *_fill_alert_scope(effective_fill_scope, self.dialect_name),
                     *_create_scope(scope, self.dialect_name),
                     TradeCommand.client_order_id == client_order_id,
                     TradeCommand.exchange == exchange,
@@ -31484,7 +31475,7 @@ class SQLAlchemyRepository(Repository):
                 )
             )
             rows = result.scalars().all()
-            if not rows or (fill_alert_scope is not None and len(rows) > 1):
+            if not rows or (effective_fill_scope is not None and len(rows) > 1):
                 return None
             if len(rows) > 1:
                 raise RuntimeError(
@@ -31494,13 +31485,42 @@ class SQLAlchemyRepository(Repository):
                 )
             return self._trade_command_to_row(rows[0])
 
-    async def get_recovered_order_alert_recipient(
+    async def _with_resolved_fill_alert_mode(
         self,
-        scope: RecoveredOrderRecipientScope,
-    ) -> str | None:
-        """Resolve an unambiguous alert recipient for a recovered order row."""
-        async with self.session() as s:
-            return await resolve_recovered_order_alert_recipient(s, scope)
+        session: AsyncSession,
+        exchange: str,
+        fill_alert_scope: FillAlertScope | None,
+    ) -> FillAlertScope | None:
+        """Infer execution mode from venue or durable wallet metadata when omitted.
+
+        Args:
+            session: Open caller-owned async session.
+            exchange: Execution venue name.
+            fill_alert_scope: Optional fill-alert scope from ``OrderFillFullRule``.
+
+        Returns:
+            Scope populated with ``mode`` when determinable from ``exchange`` or
+            the active ``Wallet`` row, otherwise the original scope unchanged.
+        """
+        if fill_alert_scope is None or fill_alert_scope.mode is not None:
+            return fill_alert_scope
+        if exchange == ExchangeEnum.PAPER.value:
+            return replace(fill_alert_scope, mode=ExecutionModeEnum.PAPER.value)
+        if not fill_alert_scope.wallet_public_id:
+            return fill_alert_scope
+        is_paper = await session.scalar(
+            select(Wallet.is_paper)
+            .where(
+                _scope_identity(Wallet.public_id.expression, self.dialect_name)
+                == _scope_value(fill_alert_scope.wallet_public_id),
+                Wallet.known_to == _active_known_to_literal(),
+            )
+            .limit(1)
+        )
+        if is_paper is None:
+            return fill_alert_scope
+        mode = ExecutionModeEnum.PAPER.value if is_paper else ExecutionModeEnum.LIVE.value
+        return replace(fill_alert_scope, mode=mode)
 
     _TRADE_COMMAND_LIFECYCLE_FIELDS: frozenset[str] = TRADE_COMMAND_LIFECYCLE_FIELDS
 

@@ -179,7 +179,6 @@ from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import retire_expired_protective_child
-from snapper.data.recovered_order_recipient import RecoveredOrderRecipientScope
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
@@ -839,13 +838,6 @@ non-paper submit (the ZMQ-refreshed cache is best-effort — a lost
 wedged database must not starve the serialized per-wallet handler and
 its queued cancels, so the read is time-boxed and a timeout fails
 closed to blocked.
-"""
-_RECOVERED_ALERT_RECIPIENT_TIMEOUT_S = 1.0
-"""Short bound on post-recovery alert-recipient attribution lookup.
-
-Alert recipient attribution runs strictly after a recovered order is
-registered and replayed so a slow or hung database can never delay order
-ownership, fill replay, or terminal handling.
 """
 _INTERLOCK_REASON_HALTED = "live_trading_halted"
 _INTERLOCK_REASON_REDUCE_ONLY = "live_trading_reduce_only_unavailable"
@@ -2461,16 +2453,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         expired, cum_qty = self._validated_terminal_restore_fields(
             terminal, self._snapshot_of_final_fill(terminal, snapshot)
         )
-        exec_type: Literal["expired", "canceled"]
-        exec_type, order_status = (
-            ("expired", ExchangeOrderStatusEnum.EXPIRED)
-            if expired
-            else ("canceled", ExchangeOrderStatusEnum.CANCELED)
-        )
         update = _SyntheticTerminal(
             order_id=venue_id,
-            exec_type=exec_type,
-            order_status=order_status,
+            exec_type="expired" if expired else "canceled",
+            order_status=(
+                ExchangeOrderStatusEnum.EXPIRED if expired else ExchangeOrderStatusEnum.CANCELED
+            ),
             symbol=order["instrument"],
             side=side,
             order_type=wire_type,
@@ -2480,29 +2468,27 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         pending, fills = self._register_recovered_pending(
             order, venue_id, snapshot, seeds, exchange
         )
-        replayed: set[str] = set()
-        try:
-            await self._attach_recovered_alert_recipient(
-                pending, order, client_id, venue_id, exchange
-            )
-            async with pending.fill_lock:
+        replayed = {
+            row["exec_id"]
+            for row in fills
+            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
+        }
+        async with pending.fill_lock:
+            try:
+                await self._republish_recovery_fill_rows(
+                    fills, venue_id, pending, exchange, lock_held=True
+                )
                 if self.pending_orders.get(client_id) is pending:
-                    replayed = self._unseen_recovery_exec_ids(fills)
-                    await self._republish_recovery_fill_rows(
-                        fills, venue_id, pending, exchange, lock_held=True
-                    )
-                    if self.pending_orders.get(client_id) is pending:
-                        if cum_qty is None:
-                            await self._resume_native_review(pending, terminal, snapshot, reported)
-                        if cum_qty is None and await self._review_unproven_cancel(
-                            pending, exchange
-                        ):
-                            pending.remember_terminal(update, private_stream=False)
-                        else:
-                            await self._handle_cancellation(update, venue_id, client_id, exchange)
-        except BaseException:
-            self._rollback_if_owned(pending, client_id, venue_id, replayed)
-            raise
+                    if cum_qty is None:
+                        await self._resume_native_review(pending, terminal, snapshot, reported)
+                    if cum_qty is None and await self._review_unproven_cancel(pending, exchange):
+                        pending.remember_terminal(update, private_stream=False)
+                    else:
+                        await self._handle_cancellation(update, venue_id, client_id, exchange)
+            except BaseException:
+                if self.pending_orders.get(client_id) is pending:
+                    self._roll_back_restore(pending, venue_id, replayed)
+                raise
         await self._flush_orphaned_inline(venue_id)
         return True
 
@@ -2726,30 +2712,30 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
-        replayed: set[str] = set()
-        try:
-            await self._attach_recovered_alert_recipient(
-                pending, db_order, client_order_id, exchange_order_id, exchange_name
-            )
-            async with pending.fill_lock:
-                if self.pending_orders.get(client_order_id) is pending:
-                    replayed = self._unseen_recovery_exec_ids(fill_rows)
-                    if classification == "open":
-                        await self._republish_adopted_acceptance(
-                            pending, client_order_id, exchange_order_id, exchange_name
-                        )
-                    await self._republish_recovery_fill_rows(
-                        fill_rows, exchange_order_id, pending, exchange_name, lock_held=True
+        replayed = {
+            row["exec_id"]
+            for row in fill_rows
+            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
+        }
+        async with pending.fill_lock:
+            try:
+                if classification == "open":
+                    await self._republish_adopted_acceptance(
+                        pending, client_order_id, exchange_order_id, exchange_name
                     )
-                    if pending.execution_backfill_pending:
-                        pending.execution_backfill_pending = (
-                            not await self._backfill_missing_executions(pending, exchange_name)
-                        )
-                        if not pending.execution_backfill_pending:
-                            await self._sync_backfilled_order_filled_size(pending)
-        except BaseException:
-            self._rollback_if_owned(pending, client_order_id, exchange_order_id, replayed)
-            raise
+                await self._republish_recovery_fill_rows(
+                    fill_rows, exchange_order_id, pending, exchange_name, lock_held=True
+                )
+                if pending.execution_backfill_pending:
+                    pending.execution_backfill_pending = (
+                        not await self._backfill_missing_executions(pending, exchange_name)
+                    )
+                    if not pending.execution_backfill_pending:
+                        await self._sync_backfilled_order_filled_size(pending)
+            except BaseException:
+                if self.pending_orders.get(client_order_id) is pending:
+                    self._roll_back_restore(pending, exchange_order_id, replayed)
+                raise
         await self._flush_orphaned_inline(exchange_order_id)
         return await self._finish_recovered_order(
             client_order_id,
@@ -3427,175 +3413,11 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return None
 
-    def _recovered_recipient_scope(
-        self,
-        db_order: OrderRow,
-        client_order_id: str,
-        exchange_order_id: str,
-        exchange_name: OrderExchange,
-    ) -> RecoveredOrderRecipientScope | None:
-        """Build a verified recovery lookup scope from the order row and executor.
-
-        Args:
-            db_order: Recovered order row from DB recovery query.
-            client_order_id: Client order ID of the recovered order.
-            exchange_order_id: Verified venue order ID for the recovered order.
-            exchange_name: Executor's venue identifier.
-
-        Returns:
-            Scope when the order row and executor agree across venue, mode, and
-            wallet, otherwise ``None``.
-        """
-        order_wallet = db_order.get("wallet_public_id") or ""
-        if not order_wallet:
-            return None
-        if self.wallet_public_id and canonical_wallet(order_wallet) != canonical_wallet(
-            self.wallet_public_id
-        ):
-            return None
-        expected_mode = (
-            ExecutionModeEnum.PAPER.value
-            if exchange_name == ExchangeEnum.PAPER
-            else ExecutionModeEnum.LIVE.value
-        )
-        order_exchange = db_order.get("exchange")
-        order_mode = db_order.get("mode")
-        if (order_exchange and order_exchange != exchange_name) or (
-            order_mode and order_mode != expected_mode
-        ):
-            return None
-        return RecoveredOrderRecipientScope(
-            client_order_id=client_order_id,
-            exchange=exchange_name,
-            mode=expected_mode,
-            instrument=db_order["instrument"],
-            side=db_order["side"],
-            wallet_public_id=order_wallet,
-            operator_public_id=db_order.get("operator_public_id"),
-            exchange_order_id=exchange_order_id,
-            plan_public_id=db_order.get("plan_public_id"),
-        )
-
-    async def _resolve_recovered_alert_recipient(
-        self,
-        db_order: OrderRow,
-        client_order_id: str,
-        exchange_order_id: str,
-        exchange_name: OrderExchange,
-    ) -> str | None:
-        """Restore the original alert recipient from a matching durable CREATE command.
-
-        Fails closed to ``None`` on missing, conflicting, ambiguous, or unreadable
-        command records without impeding execution or cancellation recovery.
-
-        Args:
-            db_order: Recovered order row from DB recovery query.
-            client_order_id: Client order ID of the recovered order.
-            exchange_order_id: Verified venue order ID for the recovered order.
-            exchange_name: Executor's venue identifier.
-
-        Returns:
-            Proven original author's ``user_public_id``, or ``None``.
-        """
-        if self.repository is None:
-            return None
-        scope = self._recovered_recipient_scope(
-            db_order, client_order_id, exchange_order_id, exchange_name
-        )
-        if scope is None:
-            return None
-        try:
-            async with asyncio.timeout(_RECOVERED_ALERT_RECIPIENT_TIMEOUT_S):
-                resolved = await self.repository.get_recovered_order_alert_recipient(scope)
-        except Exception as exc:
-            logger.warning(
-                f"[{exchange_name}] Could not resolve alert recipient for recovered order "
-                f"{client_order_id}: {type(exc).__name__}: {exc}"
-            )
-            return None
-        if isinstance(resolved, str) and resolved.strip():
-            return resolved
-        return None
-
-    def _unseen_recovery_exec_ids(self, fill_rows: list[VenueEventRow]) -> set[str]:
-        """Collect execution IDs from ``fill_rows`` not yet marked seen locally.
-
-        Args:
-            fill_rows: Durable ``fill_observed`` rows queued for recovery replay.
-
-        Returns:
-            Set of non-empty execution IDs absent from ``_seen_exec_ids``.
-        """
-        return {
-            row["exec_id"]
-            for row in fill_rows
-            if row["exec_id"] and row["exec_id"] not in self._seen_exec_ids
-        }
-
-    def _rollback_if_owned(
-        self,
-        pending: PendingOrderState,
-        client_order_id: str,
-        exchange_order_id: str,
-        replayed: set[str],
-    ) -> None:
-        """Roll back recovery registration when ``pending`` is still the active entry.
-
-        Args:
-            pending: Recovered pending state registered by the failing call.
-            client_order_id: Client order ID of the recovered order.
-            exchange_order_id: Venue order ID of the recovered order.
-            replayed: Execution IDs newly added to ``_seen_exec_ids`` during replay.
-        """
-        if self.pending_orders.get(client_order_id) is pending:
-            self._roll_back_restore(pending, exchange_order_id, replayed)
-
-    async def _attach_recovered_alert_recipient(
-        self,
-        pending: PendingOrderState,
-        db_order: OrderRow,
-        client_order_id: str,
-        exchange_order_id: str,
-        exchange_name: OrderExchange,
-    ) -> None:
-        """Resolve and attach the original alert recipient immediately after registration.
-
-        Runs after ``_register_recovered_pending`` and before fill replay or
-        terminal handling without holding ``pending.fill_lock`` during the
-        bounded database lookup, so a slow or failing lookup never leaves
-        recovered orders unowned or blocks incoming fills while normal recovery
-        still attributes replayed fills and terminal events.
-
-        Args:
-            pending: Newly registered pending order state.
-            db_order: Recovered order row from DB recovery query.
-            client_order_id: Client order ID of the recovered order.
-            exchange_order_id: Verified venue order ID for the recovered order.
-            exchange_name: Executor's venue identifier.
-        """
-        if self.pending_orders.get(client_order_id) is not pending:
-            return
-        user_public_id = await self._resolve_recovered_alert_recipient(
-            db_order, client_order_id, exchange_order_id, exchange_name
-        )
-        if user_public_id is None:
-            return
-        async with pending.fill_lock:
-            if self.pending_orders.get(client_order_id) is pending:
-                pending.request = self._build_recovered_request(
-                    db_order,
-                    client_order_id,
-                    exchange_name,
-                    user_public_id=user_public_id,
-                )
-
     def _build_recovered_request(
         self,
         db_order: OrderRow,
         client_order_id: str,
         exchange_name: OrderExchange,
-        *,
-        user_public_id: str | None = None,
     ) -> OrderRequestData:
         """Reconstruct the order request facade for a recovered order.
 
@@ -3603,8 +3425,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             db_order: Order row from DB recovery query.
             client_order_id: Client order id of the recovering order.
             exchange_name: Exchange identifier.
-            user_public_id: Proven original author from a matching durable CREATE
-                command, or ``None`` when attribution could not be established.
 
         Returns:
             OrderRequestData carrying the recovered order's identity.
@@ -3632,7 +3452,6 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange=exchange_name,
             wallet_public_id=db_order.get("wallet_public_id") or self.wallet_public_id,
             operator_public_id=db_order.get("operator_public_id"),
-            user_public_id=user_public_id,
         )
 
     @staticmethod
