@@ -919,6 +919,51 @@ def test_rollover_shifted_negative_fee_malformed_time_and_later_negative_rollove
     )
 
 
+def test_fill_only_validation_order_and_leading_rollover_guard() -> None:
+    """Preserve fill-only row validation order and refuse non-margin rows when rollover is leading.
+
+    Given: A fill-only interval whose first row is ``settled`` (empty subtype) and whose second
+        row has an empty timestamp, plus a leveraged interval with a rollover at ``<= start``
+        and a non-margin ``settled`` leveraged row inside ``(start, end]``.
+    When: Both are evaluated through ``compare_margin_cash``.
+    Then: Both refuse with ``unsupported_posting`` rather than ``invalid_decimal`` or replay.
+    """
+    bad_first = replace(_EUR, ledger_type="settled", subtype="")
+    bad_second = replace(_XRP, ledger_time_text="")
+    _assert_incomplete(
+        replace(_REQUEST, native_window=replace(_NATIVE, postings=(bad_first, bad_second))),
+        "unsupported_posting",
+    )
+
+    request = _levered()
+    entry, leave = request.native_window.postings
+    leading_rollover = replace(
+        entry,
+        venue_ledger_id="leading-rollover",
+        ledger_time_text="100",
+        ledger_type="rollover",
+        amount_text="0.0000",
+        fee_text="0.0200",
+    )
+    settled_close = replace(leave, ledger_type="settled", subtype="")
+    _assert_incomplete(
+        replace(
+            request,
+            native_window=replace(
+                request.native_window, postings=(leading_rollover, entry, settled_close)
+            ),
+        ),
+        "unsupported_posting",
+    )
+    matched = compare_margin_cash(
+        replace(
+            request,
+            native_window=replace(request.native_window, postings=(leading_rollover, entry, leave)),
+        )
+    )
+    assert (matched.status, matched.reason) == ("matched", None)
+
+
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:
     """Require the catalog provenance data consumed by the existing asset mapper.
 

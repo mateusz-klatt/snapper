@@ -205,10 +205,21 @@ def _nonnegative_time(text: str, reason: str) -> Decimal:
     _require(
         isinstance(text, str)
         and len(text) <= 64
-        and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", text) is not None,
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text) is not None,
         reason,
     )
     return Decimal(text)
+
+
+def _try_nonnegative_time(text: str) -> Decimal | None:
+    """Return parsed nonnegative ledger time or None when malformed."""
+    if (
+        isinstance(text, str)
+        and len(text) <= 64
+        and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text) is not None
+    ):
+        return Decimal(text)
+    return None
 
 
 def _inventory(cut: CashCut) -> _Balances:
@@ -418,6 +429,12 @@ def _native_legs(
         for posting in replay.postings
         if posting.entry.ledger_type == "rollover"
     )
+    rollover_moments = frozenset(
+        (posting.entry.refid, parsed)
+        for posting in replay.postings
+        if posting.entry.ledger_type == "rollover"
+        and (parsed := _try_nonnegative_time(posting.entry.ledger_time_text)) is not None
+    )
     has_rollover = bool(rollover_refs)
     for posting in replay.postings:
         row = posting.entry
@@ -437,9 +454,10 @@ def _native_legs(
         _require(start < stamp <= end and last <= stamp, "native_ordering_unproven")
         last = stamp
         if row.ledger_type in LEVERAGE_TYPES or leveraged_non_margin:
-            malformed = (
-                "margin_rollover_unproven" if row.ledger_type == "rollover" else "invalid_decimal"
+            is_rollover_group = row.ledger_type == "rollover" or (
+                row.ledger_type == "collateralconversion" and (row.refid, stamp) in rollover_moments
             )
+            malformed = "margin_rollover_unproven" if is_rollover_group else "invalid_decimal"
             _apply_posting(
                 row,
                 asset,
@@ -451,7 +469,7 @@ def _native_legs(
             continue
         key = row.refid, asset
         if has_rollover and replay.interval.margin_free is not True and key not in local_keys:
-            _apply_posting(row, asset, ledger)
+            _apply_posting(row, asset, ledger, defer_negative_fee=True)
             leveraged.append(posting)
             continue
         _require(key not in legs, "ambiguous_trade_legs")

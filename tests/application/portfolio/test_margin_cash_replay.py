@@ -893,3 +893,152 @@ def test_unmatched_tradespot_respects_earlier_rollover_timeline_in_cash_replay()
             postings=(m1, roll, m2, extra_spot),
         )
         assert evaluate_cash_replay(replay).reason == expected
+
+    neg_fee_spot = _posting("t-neg", "unknown", "14512", _EUR, ("1.0000", "-0.0001", "101.9099"))
+    overcap_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0402", "99.9398")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_over = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9098",
+        ),
+    )
+    neg_over_replay = replace(
+        _MARGIN_TRIP,
+        current=replace(
+            _MARGIN_TRIP.current,
+            time_text="15000",
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "101.9099")),
+        ),
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("m1", "r1", "m2", "t-neg")),
+        postings=(m1, overcap_roll, m2_over, neg_fee_spot),
+    )
+    assert evaluate_cash_replay(neg_over_replay).reason == "margin_rollover_unproven"
+
+    valid_roll = replace(
+        _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")),
+        entry=replace(
+            _posting("r1", "buy", "14510.125", _EUR, ("0.0000", "0.0200", "99.9600")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2_ok = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(
+            _MARGIN_TRIP.postings[1].entry,
+            ledger_time_text="14511",
+            balance_text="100.9300",
+        ),
+    )
+    neg_fee_ok = _posting("t-neg", "unknown", "14512", _EUR, ("1.0000", "-0.0001", "101.9301"))
+    neg_ok_replay = replace(
+        _MARGIN_TRIP,
+        current=replace(
+            _MARGIN_TRIP.current,
+            time_text="15000",
+            balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "101.9301")),
+        ),
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("m1", "r1", "m2", "t-neg")),
+        postings=(m1, valid_roll, m2_ok, neg_fee_ok),
+    )
+    assert evaluate_cash_replay(neg_ok_replay).reason == "unsupported_fee"
+
+
+def test_off_grid_and_malformed_rollover_conversion_and_leading_zero_fill_only() -> None:
+    """Reject off-grid/malformed rollover conversion debits and keep fill-only leading zeros.
+
+    Given: (1) A EURC rollover at 14510.125 paid with an 11-decimal XXBT debit under a
+        10-decimal XXBT rule; (2) the same EURC rollover group with empty ``amount_text`` or
+        ``fee_text`` on its conversion debit; and (3) fill-only ``_ROUND_TRIP`` with leading-
+        zero buy timestamps ``0110.125``.
+    When: Evaluated by ``evaluate_cash_replay``.
+    Then: Cases (1) and (2) refuse with ``margin_rollover_unproven``, while case (3) matches
+        identically to #1306.
+    """
+    eurc = CashAsset("spot", "currency", "EURC")
+    rules = (*_MARGIN_TRIP.interval.posting_rules, CashHalfUpPolicy(eurc, 6, 6))
+    assert _MARGIN_TRIP.anchor is not None and _MARGIN_TRIP.current is not None
+    anchor = replace(
+        _MARGIN_TRIP.anchor,
+        balances=(CashBalance(_BTC, "1"), CashBalance(_EUR, "100"), CashBalance(eurc, "0")),
+    )
+    current = replace(
+        _MARGIN_TRIP.current,
+        time_text="15000",
+        balances=(
+            CashBalance(_BTC, "0.99979999999"),
+            CashBalance(_EUR, "100.9500"),
+            CashBalance(eurc, "0"),
+        ),
+    )
+    conv_credit = replace(
+        _posting("cc", "buy", "14510.125", eurc, ("0.020000", "0.000000", "0.020000")),
+        entry=replace(
+            _posting("cc", "buy", "14510.125", eurc, ("0.020000", "0.000000", "0.020000")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    conv_debit = replace(
+        _posting("cd", "buy", "14510.125", _BTC, ("-0.00020000001", "0", "0.99979999999")),
+        entry=replace(
+            _posting(
+                "cd", "buy", "14510.125", _BTC, ("-0.00020000001", "0", "0.99979999999")
+            ).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    eurc_roll = replace(
+        _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")),
+        entry=replace(
+            _posting("rr", "buy", "14510.125", eurc, ("0.000000", "0.020000", "0.000000")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    m2 = replace(
+        _MARGIN_TRIP.postings[1],
+        entry=replace(_MARGIN_TRIP.postings[1].entry, ledger_time_text="14511"),
+    )
+    off_grid_replay = replace(
+        _MARGIN_TRIP,
+        anchor=anchor,
+        current=current,
+        interval=replace(
+            _MARGIN_TRIP.interval,
+            posting_rules=rules,
+            venue_ledger_ids=("m1", "cc", "cd", "rr", "m2"),
+        ),
+        postings=(_MARGIN_TRIP.postings[0], conv_credit, conv_debit, eurc_roll, m2),
+    )
+    assert evaluate_cash_replay(off_grid_replay).reason == "margin_rollover_unproven"
+
+    for field_name in ("amount_text", "fee_text"):
+        bad_debit = replace(conv_debit, entry=replace(conv_debit.entry, **{field_name: ""}))
+        bad_replay = replace(
+            off_grid_replay,
+            postings=(_MARGIN_TRIP.postings[0], conv_credit, bad_debit, eurc_roll, m2),
+        )
+        assert evaluate_cash_replay(bad_replay).reason == "margin_rollover_unproven"
+
+    leading_zero_postings = tuple(
+        (
+            replace(p, entry=replace(p.entry, ledger_time_text="0110.125"))
+            if p.entry.ledger_time_text == "110.125"
+            else p
+        )
+        for p in _ROUND_TRIP.postings
+    )
+    assert evaluate_cash_replay(replace(_ROUND_TRIP, postings=leading_zero_postings)).status == (
+        "matched"
+    )
