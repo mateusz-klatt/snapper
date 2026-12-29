@@ -16,6 +16,12 @@ from snapper.application.portfolio import margin_round_trips
 from snapper.application.portfolio.margin_round_trips import LeveragedTrade
 from snapper.application.portfolio.margin_round_trips import RoundTripRequest
 from snapper.application.portfolio.margin_round_trips import RoundTripResult
+from snapper.application.portfolio.margin_round_trips import _affine_reduce
+from snapper.application.portfolio.margin_round_trips import _count_bounds
+from snapper.application.portfolio.margin_round_trips import _expand_half_sums
+from snapper.application.portfolio.margin_round_trips import _meet_in_the_middle
+from snapper.application.portfolio.margin_round_trips import _order_subset_groups
+from snapper.application.portfolio.margin_round_trips import _passes_modular_checks
 from snapper.application.portfolio.margin_round_trips import _reachable_mod
 from snapper.application.portfolio.margin_round_trips import _subset_search
 from snapper.application.portfolio.margin_round_trips import evaluate_round_trips
@@ -1712,12 +1718,36 @@ def test_affine_and_meet_in_the_middle_exact_subset_sum_at_default_budget() -> N
         RoundTripRequest(trades=pow3_trades, postings=pow3_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
-    mitm_base = 200_000
-    mitm_closes = [
-        *[Decimal(mitm_base) * unit8 for _ in range(2)],
-        *[Decimal(mitm_base + 14_400 * (3**i)) * unit8 for i in range(19)],
-    ]
-    mitm_open = Decimal(2 * mitm_base + 2 * 14_400 * (3**17)) * unit8
+    mitm_values = (
+        12_000,
+        12_000,
+        12_000,
+        12_000,
+        12_001,
+        12_005,
+        12_017,
+        12_053,
+        12_161,
+        12_485,
+        25_003,
+        37_007,
+    )
+    mitm_target = 72_017
+    mitm_groups = _order_subset_groups(mitm_values)
+    mitm_bounds = _count_bounds(mitm_groups, mitm_target)
+    assert _passes_modular_checks(mitm_groups, mitm_target, mitm_bounds) is True
+    assert _affine_reduce(mitm_groups, mitm_target, mitm_bounds) is None
+    assert (
+        _meet_in_the_middle(
+            mitm_groups,
+            mitm_target,
+            margin_round_trips._MITM_HALF_LIMIT,
+            margin_round_trips._SUBSET_STEP_LIMIT,
+        )
+        == "absent"
+    )
+    mitm_closes = [Decimal(value) * unit8 for value in mitm_values]
+    mitm_open = Decimal(mitm_target) * unit8
     mitm_trades = [
         LeveragedTrade("open", "XXRP", "ZEUR", "buy", mitm_open, Decimal(100), Decimal("0.01")),
         *[
@@ -1736,6 +1766,9 @@ def test_affine_and_meet_in_the_middle_exact_subset_sum_at_default_budget() -> N
         RoundTripRequest(trades=mitm_trades, postings=mitm_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
+    assert _subset_search([1] * 16_000 + [2] * 16_000 + [3] * 16_000, 80_001) == "found"
+    assert _expand_half_sums([(10, 1), (3, 1)], 5, 16, 16) == ({0, 3}, 1)
+    assert _expand_half_sums([(2, 5)], 10, 16, 2) is None
     assert _reachable_mod([(32, 2)], 1, 64) is False
     assert _reachable_mod([(1 << i, 1) for i in range(14)], 100_000, 100_003) is True
     assert _subset_search([100_000, 100_001, 100_002], 250_000) == "absent"
@@ -1756,3 +1789,122 @@ def test_affine_and_meet_in_the_middle_exact_subset_sum_at_default_budget() -> N
     assert _subset_search(colliding, 400202, memo_limit=1, mitm_limit=1) == "absent"
     assert _subset_search([100_001, 100_002, 100_005, 100_011], 200_013, mitm_limit=1) == "found"
     assert _subset_search([100_001, 100_001, 200_003, 200_007], 400_010, mitm_limit=3) == "found"
+
+
+def test_exhausted_search_validation_order_and_chronological_scaling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted search defers to timeline, event validation ignores multi-fill order, closes scale.
+
+    Given: A forced-limit over-close whose earlier opening misses its EURC conversion, competing
+        invalid multi-fill and singleton event rows across storage permutations, and a position
+        closed across 200 distinct timestamps.
+    When: ``evaluate_round_trips`` evaluates each case.
+    Then: Exhaustion defers behind the earlier opening conversion failure, multi-fill validation
+        yields a permutation-invariant refusal while singletons retain request order, and the
+        200-close round trip settles cleanly.
+    """
+    monkeypatch.setattr(margin_round_trips, "_MITM_HALF_LIMIT", 1)
+    monkeypatch.setattr(margin_round_trips, "_SUBSET_STEP_LIMIT", 1)
+    cap_sizes = (
+        "1.00001",
+        "1.00003",
+        "1.00007",
+        "1.00019",
+        "1.00043",
+        "1.00069",
+        "1.00109",
+        "1.00153",
+        "1.00207",
+        "1.00267",
+    )
+    cap_trades = (
+        LeveragedTrade(
+            "open", "XXRP", "ZEUR", "buy", Decimal("3.00101"), Decimal(100), Decimal("0.01")
+        ),
+        *[
+            LeveragedTrade(
+                f"c-{i}", "XXRP", "ZEUR", "sell", Decimal(size), Decimal(10), Decimal("0.01")
+            )
+            for i, size in enumerate(cap_sizes)
+        ],
+    )
+    cap_postings = (
+        _posting("open", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        *[
+            _posting(f"c-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+            for i in range(len(cap_sizes))
+        ],
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=cap_trades, postings=cap_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    eth_e1 = LeveragedTrade("e1", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
+    eth_e2 = LeveragedTrade("e2", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
+    xrp_x = LeveragedTrade("x1", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01"))
+    mixed_postings = (
+        _posting("e1", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e1", "2", "collateralconversion", "ZEUR", ("-0.0100", "0.0000")),
+        _posting("e2", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x1", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        replace(
+            _posting("x1", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+            venue_ledger_id="x1:1:margin:ZEUR:2",
+        ),
+    )
+    for perm in ((eth_e1, xrp_x, eth_e2), (xrp_x, eth_e2, eth_e1), (eth_e2, eth_e1, xrp_x)):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=mixed_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+    xrp_x2 = LeveragedTrade("x2", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01"))
+    two_group_postings = (
+        *mixed_postings,
+        _posting("x2", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    for perm in ((eth_e1, eth_e2, xrp_x, xrp_x2), (xrp_x2, xrp_x, eth_e2, eth_e1)):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=two_group_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("unsupported_posting", False, {})
+
+    conv_only_postings = (
+        _posting("e1", "1", "collateralconversion", "ZEUR", ("-0.0100", "0.0000")),
+        _posting("e2", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x1", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(eth_e1, xrp_x, eth_e2), postings=conv_only_postings, decimals=_DECIMALS
+        )
+    ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+    many_count = 200
+    many_trades = [
+        LeveragedTrade(
+            "open",
+            "XETH",
+            "ZEUR",
+            "buy",
+            Decimal(many_count),
+            Decimal(many_count * 100),
+            Decimal("1.00"),
+        ),
+        *[
+            LeveragedTrade(
+                f"cl-{i}", "XETH", "ZEUR", "sell", Decimal(1), Decimal(101), Decimal("0.01")
+            )
+            for i in range(many_count)
+        ],
+    ]
+    many_postings = [
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "1.0000")),
+        *[
+            _posting(f"cl-{i}", str(i + 2), "margin", "ZEUR", ("1.0000", "0.0100"))
+            for i in range(many_count)
+        ],
+    ]
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=many_trades, postings=many_postings, decimals=_DECIMALS)
+    ) == RoundTripResult(None, True, {"ZEUR": Decimal("197.0000")})

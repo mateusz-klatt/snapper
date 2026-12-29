@@ -694,8 +694,8 @@ new opening:
 - `margin_split_opening_unproven`: a position opened in several fills and closed
     in one fill failed the result sum or opening-price bounds.
 - `margin_partial_close_unproven`: a closing fill was larger than what was open,
-    or a position closed in several fills failed the result sum or opening-price
-    bounds.
+    a single closing fill left a residual open position, or a position closed in
+    several fills failed the result sum or opening-price bounds.
 - `margin_fill_order_unproven`: fills of one market at the same time mixed
     purchases and sales, ended a position while another fill of that market
     shared the same time, or exceeded the open position without proving within
