@@ -204,6 +204,25 @@ async def test_cash_history_has_no_witness_classification(history: AsyncSession)
     assert not ambiguous.certified and ambiguous.reason == "ambiguous_native_history_start"
 
 
+async def test_cash_history_refuses_when_earliest_window_starts_after_opening_cutoff(
+    history: AsyncSession,
+) -> None:
+    """Refuse ordinary cash replay when stored windows do not reach back to the opening cut.
+
+    Given: A single complete window covering seconds 60..120 without an earlier 0..60 window.
+    When: Ordinary cash history is requested with ``cash_since`` at second 0.
+    Then: The proof is withheld with ``cash_history_gap``.
+    """
+    later_only = await _append(history, _Window(60, 120, (_trade("late", 119),)))
+
+    result = await load_margin_receipt_proof(
+        history, _WALLET, later_only, settle_margin_seconds=_MARGIN, cash_since=_ORIGIN
+    )
+
+    assert not result.certified
+    assert result.reason == "cash_history_gap"
+
+
 @pytest.mark.parametrize(
     ("since", "allowed"),
     [
