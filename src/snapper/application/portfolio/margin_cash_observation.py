@@ -35,6 +35,7 @@ from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 
+_PENDING_WRITE_TIMEOUT_S = 1
 _SETTLE_SLEEP_MARGIN_S = 0.05
 _LEDGER_PASS_TIMEOUT_S = 30
 _LEDGER_RETRY_RESERVE_S = 3
@@ -122,7 +123,7 @@ def _check_capture(
 
 async def _retain(request: MarginCashObservation, pending: PendingMarginRead) -> None:
     """Pin current authority for a short database-only write."""
-    async with asyncio.timeout(1):
+    async with asyncio.timeout(_PENDING_WRITE_TIMEOUT_S):
         async with request.repository.live_wallet_writer(
             request.identity.wallet_public_id
         ) as session:
