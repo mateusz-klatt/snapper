@@ -1,0 +1,538 @@
+"""Pure contract, validation, and schema invariants for durable futures keeper requests.
+
+Manual open and close requests for the futures target keeper are persisted in
+their own table rather than a global wallet-less setting. Every request binds:
+
+- the canonical wallet, verified Kraken Futures native account UID, explicit
+  environment (``production`` or ``demo``), exact credential revision, and
+  retained native identity proof reference/digest;
+- the requesting owner actor and caller-supplied idempotency key;
+- for ``open`` requests: contract (``BTC-USD-PERP`` or ``ETH-USD-PERP``),
+  direction, step-aligned size within existing notional and contract caps,
+  reference price, and short opening expiry;
+- for ``close`` requests: an opaque handle referencing the originating ``open``
+  request (never a global flatten or raw client-supplied round parameters).
+
+The stable concurrency slot for one Kraken Futures account is
+``(environment, native_account_id, mode)`` rather than the identity proof
+digest, because the digest includes attempt timestamps and changes across reads
+of the same underlying account.
+"""
+
+from dataclasses import dataclass
+from datetime import date
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from typing import Final
+from typing import Literal
+from typing import cast
+from uuid import UUID
+
+from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
+from snapper.core.futures_target_keeper import MAX_VALUE_USD
+from snapper.core.futures_target_keeper import TEST_PATIENCE
+from snapper.core.futures_target_keeper import KeeperMode
+from snapper.core.native_account_identity import NativeAccountIdentityProofPayload
+from snapper.core.native_account_identity import native_account_identity_digest
+from snapper.core.types import TradeSideEnum
+
+type KeeperRequestAction = Literal["open", "close"]
+type KeeperRequestEnvironment = Literal["production", "demo"]
+type KeeperRequestStatus = Literal[
+    "queued",
+    "claimed",
+    "venue_unknown",
+    "open",
+    "closing",
+    "closed",
+    "expired",
+    "refused",
+]
+
+ACTIVE_OPEN_STATUSES: Final[tuple[KeeperRequestStatus, ...]] = (
+    "queued",
+    "claimed",
+    "venue_unknown",
+    "open",
+    "closing",
+)
+"""Statuses during which an open request occupies the account's active-open slot."""
+
+ACTIVE_CLOSE_STATUSES: Final[tuple[KeeperRequestStatus, ...]] = (
+    "queued",
+    "claimed",
+    "venue_unknown",
+    "closing",
+)
+"""Statuses during which a child close request occupies its round's active-close slot."""
+
+TERMINAL_REQUEST_STATUSES: Final[frozenset[KeeperRequestStatus]] = frozenset(
+    {"closed", "expired", "refused"}
+)
+"""Final request statuses that can never transition again."""
+
+MAX_REQUEST_KEY_LENGTH: Final[int] = 128
+MAX_REFUSAL_CODE_LENGTH: Final[int] = 64
+DEFAULT_OPEN_EXPIRY: Final[timedelta] = TEST_PATIENCE
+
+STRATEGY_CONFLICT_REASON: Final[str] = "strategy_conflict"
+REQUEST_IDEMPOTENCY_CONFLICT: Final[str] = "request_idempotency_conflict"
+REQUEST_ACCOUNT_ACTIVE: Final[str] = "request_account_active"
+REQUEST_CLOSE_ALREADY_ACTIVE: Final[str] = "request_close_already_active"
+REQUEST_CLOSE_TARGET_NOT_FOUND: Final[str] = "request_close_target_not_found"
+REQUEST_CLOSE_TARGET_NOT_OPEN: Final[str] = "request_close_target_not_open"
+REQUEST_CLOSE_TARGET_MISMATCH: Final[str] = "request_close_target_mismatch"
+REQUEST_INVALID_STATE_TRANSITION: Final[str] = "request_invalid_state_transition"
+REQUEST_INVALID_IDENTITY: Final[str] = "request_invalid_identity"
+REQUEST_INVALID_PAYLOAD: Final[str] = "request_invalid_payload"
+
+CK_FKR_ENVIRONMENT: Final[str] = "environment IN ('production', 'demo')"
+CK_FKR_MODE: Final[str] = "mode IN ('live', 'dry_run')"
+CK_FKR_ACTION: Final[str] = "action IN ('open', 'close')"
+CK_FKR_INSTRUMENT: Final[str] = "instrument IN ('BTC-USD-PERP', 'ETH-USD-PERP')"
+CK_FKR_STATUS: Final[str] = (
+    "status IN ('queued', 'claimed', 'venue_unknown', 'open', 'closing', "
+    "'closed', 'expired', 'refused')"
+)
+CK_FKR_OPEN_SHAPE: Final[str] = (
+    "(action = 'open') = ("
+    "parent_open_public_id IS NULL "
+    "AND side IN ('buy', 'sell') "
+    "AND size IS NOT NULL "
+    "AND reference_price IS NOT NULL "
+    "AND reference_price_at IS NOT NULL "
+    "AND expires_at IS NOT NULL)"
+)
+CK_FKR_CLOSE_SHAPE: Final[str] = (
+    "(action = 'close') = ("
+    "parent_open_public_id IS NOT NULL "
+    "AND side IS NULL "
+    "AND size IS NULL "
+    "AND reference_price IS NULL "
+    "AND reference_price_at IS NULL "
+    "AND expires_at IS NULL)"
+)
+CK_FKR_CLOSE_NOT_OPEN: Final[str] = "action <> 'close' OR status <> 'open'"
+CK_FKR_ROUND_TUPLE: Final[str] = (
+    "(trading_day IS NULL AND round_number IS NULL AND first_sent_client_order_id IS NULL) "
+    "OR (trading_day IS NOT NULL AND round_number >= 1 AND first_sent_client_order_id IS NOT NULL)"
+)
+CK_FKR_ROUND_REQUIRED: Final[str] = (
+    "(action <> 'close' AND status NOT IN ('open', 'closing', 'closed')) "
+    "OR (trading_day IS NOT NULL AND round_number >= 1 AND first_sent_client_order_id IS NOT NULL)"
+)
+CK_FKR_CLAIMED_AT: Final[str] = (
+    "status IN ('queued', 'expired', 'refused') OR claimed_at IS NOT NULL"
+)
+CK_FKR_RESOLVED_AT: Final[str] = (
+    "(status IN ('closed', 'expired', 'refused')) = (resolved_at IS NOT NULL)"
+)
+CK_FKR_REFUSAL_CODE: Final[str] = "(status = 'refused') = (refusal_code IS NOT NULL)"
+CK_FKR_EXPIRY: Final[str] = "expires_at IS NULL OR expires_at > created_at"
+CK_FKR_PROOF_DIGEST: Final[str] = "length(identity_proof_digest) = 64"
+CK_FKR_IDEMPOTENCY_KEY: Final[str] = "length(trim(idempotency_key)) > 0"
+
+
+class KeeperRequestStoreError(ValueError):
+    """Base error raised when a durable futures keeper request cannot be accepted or moved.
+
+    Attributes:
+        code: Stable machine-readable error code safe to surface to callers.
+    """
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        """Record the stable error code and optional human-readable detail."""
+        super().__init__(message or code)
+        self.code = code
+
+
+class KeeperRequestValidationError(KeeperRequestStoreError):
+    """The request payload, identity binding, or contract sizing violates invariants."""
+
+
+class KeeperRequestConflictError(KeeperRequestStoreError):
+    """The request conflicts with idempotency, slot occupancy, close target, or lifecycle."""
+
+
+def canonical_uuid(raw: str, label: str) -> str:
+    """Parse and return lowercase canonical UUID text, raising validation error on junk.
+
+    Args:
+        raw: Caller-supplied UUID text.
+        label: Field name included in the error message.
+
+    Returns:
+        Canonical lowercase dashed UUID string.
+
+    Raises:
+        KeeperRequestValidationError: When ``raw`` is not a valid UUID string.
+    """
+    try:
+        return str(UUID(raw))
+    except (TypeError, ValueError) as exc:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"Invalid UUID for {label}"
+        ) from exc
+
+
+def require_aware_datetime(value: datetime, label: str) -> datetime:
+    """Require a timezone-aware datetime so persistence never invents a zone.
+
+    Args:
+        value: Datetime to validate.
+        label: Field name included in the error message.
+
+    Returns:
+        The validated aware datetime.
+
+    Raises:
+        KeeperRequestValidationError: When ``value`` is naive.
+    """
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"{label} must be timezone-aware"
+        )
+    return value
+
+
+def normalize_idempotency_key(raw: str) -> str:
+    """Validate and trim a caller idempotency key.
+
+    Args:
+        raw: Caller-supplied idempotency key.
+
+    Returns:
+        Trimmed non-empty key within :data:`MAX_REQUEST_KEY_LENGTH`.
+
+    Raises:
+        KeeperRequestValidationError: When blank or longer than allowed.
+    """
+    cleaned = raw.strip()
+    if not cleaned or len(cleaned) > MAX_REQUEST_KEY_LENGTH:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD,
+            f"idempotency_key must be 1..{MAX_REQUEST_KEY_LENGTH} non-blank characters",
+        )
+    return cleaned
+
+
+def validate_hex_digest(raw: str, label: str) -> str:
+    """Validate a 64-character lowercase hexadecimal SHA-256 digest.
+
+    Args:
+        raw: Digest string.
+        label: Field name included in the error message.
+
+    Returns:
+        Validated lowercase 64-char hex digest.
+
+    Raises:
+        KeeperRequestValidationError: When not 64 lowercase hex characters.
+    """
+    if len(raw) != 64 or any(ch not in "0123456789abcdef" for ch in raw):
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_IDENTITY, f"{label} must be a 64-character lowercase SHA-256 hex digest"
+        )
+    return raw
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperAccountBinding:
+    """Verified wallet, native Kraken Futures account, environment, and credential binding.
+
+    Attributes:
+        wallet_public_id: Canonical local wallet UUID.
+        native_account_id: Canonical Kraken Futures native account UUID.
+        environment: Explicit venue environment (``production`` or ``demo``).
+        credential_public_id: Public UUID of the pinned wallet credential.
+        credential_timestamp: Exact revision timestamp of the pinned credential.
+        identity_proof_public_id: Public UUID of the retained native identity proof.
+        identity_proof_digest: SHA-256 digest of the retained native identity proof.
+    """
+
+    wallet_public_id: str
+    native_account_id: str
+    environment: KeeperRequestEnvironment
+    credential_public_id: str
+    credential_timestamp: datetime
+    identity_proof_public_id: str
+    identity_proof_digest: str
+
+    def __post_init__(self) -> None:
+        """Canonicalize UUID fields and enforce explicit environment and proof invariants."""
+        object.__setattr__(
+            self, "wallet_public_id", canonical_uuid(self.wallet_public_id, "wallet_public_id")
+        )
+        object.__setattr__(
+            self, "native_account_id", canonical_uuid(self.native_account_id, "native_account_id")
+        )
+        if self.environment not in ("production", "demo"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY, "environment must be production or demo"
+            )
+        object.__setattr__(
+            self,
+            "credential_public_id",
+            canonical_uuid(self.credential_public_id, "credential_public_id"),
+        )
+        require_aware_datetime(self.credential_timestamp, "credential_timestamp")
+        object.__setattr__(
+            self,
+            "identity_proof_public_id",
+            canonical_uuid(self.identity_proof_public_id, "identity_proof_public_id"),
+        )
+        object.__setattr__(
+            self,
+            "identity_proof_digest",
+            validate_hex_digest(self.identity_proof_digest, "identity_proof_digest"),
+        )
+
+    @classmethod
+    def from_identity_proof(
+        cls,
+        proof_public_id: str,
+        proof: NativeAccountIdentityProofPayload,
+    ) -> KeeperAccountBinding:
+        """Build a binding directly from a verified ``NativeAccountIdentityProofPayload``.
+
+        Args:
+            proof_public_id: Durable public UUID of the stored identity proof record.
+            proof: Verified public native account identity proof payload.
+
+        Returns:
+            Canonical :class:`KeeperAccountBinding` referencing the verified account.
+
+        Raises:
+            KeeperRequestValidationError: If the proof fails owner agreement or
+                does not belong to an authenticated Kraken Futures credential.
+        """
+        validated = NativeAccountIdentityProofPayload.model_validate(proof)
+        if not validated.matches_owner:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY, "Native account identity proof conflicts with owner root"
+            )
+        selected = validated.observation.client_selection
+        environment = cast(KeeperRequestEnvironment, selected.environment)
+        credential_public_id = cast(str, selected.credential_public_id)
+        credential_timestamp = cast(datetime, selected.credential_timestamp)
+        return cls(
+            wallet_public_id=selected.wallet_public_id,
+            native_account_id=validated.observation.account_uid,
+            environment=environment,
+            credential_public_id=credential_public_id,
+            credential_timestamp=credential_timestamp,
+            identity_proof_public_id=proof_public_id,
+            identity_proof_digest=native_account_identity_digest(validated),
+        )
+
+    def account_slot(self, mode: KeeperMode) -> KeeperAccountSlot:
+        """Return the stable concurrency slot for this account, environment, and mode.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            Canonical :class:`KeeperAccountSlot` shared across alias wallets and
+            rotated credentials for the same Kraken Futures account.
+        """
+        return KeeperAccountSlot(
+            native_account_id=self.native_account_id,
+            environment=self.environment,
+            mode=mode,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperAccountSlot:
+    """Stable concurrency slot for one Kraken Futures native account and mode.
+
+    Attributes:
+        native_account_id: Canonical Kraken Futures native account UUID.
+        environment: Explicit venue environment (``production`` or ``demo``).
+        mode: ``live`` or ``dry_run``.
+    """
+
+    native_account_id: str
+    environment: KeeperRequestEnvironment
+    mode: KeeperMode
+
+    def __post_init__(self) -> None:
+        """Canonicalize account UUID and validate explicit environment and mode."""
+        object.__setattr__(
+            self, "native_account_id", canonical_uuid(self.native_account_id, "native_account_id")
+        )
+        if self.environment not in ("production", "demo"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY, "environment must be production or demo"
+            )
+        if self.mode not in ("live", "dry_run"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "mode must be live or dry_run"
+            )
+
+    @property
+    def lock_key(self) -> str:
+        """Return the stable PostgreSQL advisory lock key text for this slot.
+
+        Returns:
+            Colon-delimited ``environment:native_account_id:mode`` slot key.
+        """
+        return f"{self.environment}:{self.native_account_id}:{self.mode}"
+
+
+@dataclass(frozen=True, slots=True)
+class KeeperRoundBinding:
+    """Exact manual round identity bound after the opening claim commits its first ``SENT``.
+
+    Attributes:
+        trading_day: Trading date of the manual round.
+        round_number: Positive manual round number (round 0 belongs to the strategy).
+        first_sent_client_order_id: Client order UUID of the round's first opening ``SENT``.
+    """
+
+    trading_day: date
+    round_number: int
+    first_sent_client_order_id: str
+
+    def __post_init__(self) -> None:
+        """Require a positive manual round number and canonical client order UUID."""
+        if isinstance(self.round_number, bool) or self.round_number < 1:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "Manual keeper round_number must be >= 1"
+            )
+        object.__setattr__(
+            self,
+            "first_sent_client_order_id",
+            canonical_uuid(self.first_sent_client_order_id, "first_sent_client_order_id"),
+        )
+
+
+def validate_open_sizing(instrument: str, size: Decimal, reference_price: Decimal) -> None:
+    """Validate contract membership, step alignment, contract cap, and 25 USD ceiling.
+
+    Args:
+        instrument: Canonical futures contract name.
+        size: Positive requested contract size.
+        reference_price: Positive USD reference price at request creation.
+
+    Raises:
+        KeeperRequestValidationError: When the contract is unsupported, sizes are
+            non-finite or non-positive, step alignment fails, or caps are exceeded.
+    """
+    contract = KEEPER_CONTRACTS.get(instrument)
+    if contract is None:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"{instrument} is not an allowed keeper contract"
+        )
+    if not size.is_finite() or size <= 0:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, "size must be positive and finite"
+        )
+    if not reference_price.is_finite() or reference_price <= 0:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, "reference_price must be positive and finite"
+        )
+    if size % contract.step != 0:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"size must align with contract step {contract.step}"
+        )
+    if size > contract.max_size:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"size exceeds contract maximum {contract.max_size}"
+        )
+    if size * reference_price > MAX_VALUE_USD:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"notional exceeds {MAX_VALUE_USD} USD cap"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NewKeeperOpenRequest:
+    """Validated manual futures keeper open request ready for durable enqueue.
+
+    Attributes:
+        binding: Verified wallet, native account, environment, credential, and proof.
+        requested_by_user_public_id: Canonical UUID of the owner requesting the open.
+        mode: ``live`` or ``dry_run``.
+        instrument: Canonical keeper contract (``BTC-USD-PERP`` or ``ETH-USD-PERP``).
+        side: Opening trade side (``buy`` or ``sell``).
+        size: Positive step-aligned contract size within contract and USD caps.
+        reference_price: Positive USD reference price verifying the 25 USD cap.
+        reference_price_at: Aware timestamp of ``reference_price``.
+        idempotency_key: Caller idempotency key unique per actor.
+        valid_for: Opening patience window (``0 < valid_for <= TEST_PATIENCE``).
+    """
+
+    binding: KeeperAccountBinding
+    requested_by_user_public_id: str
+    mode: KeeperMode
+    instrument: str
+    side: TradeSideEnum
+    size: Decimal
+    reference_price: Decimal
+    reference_price_at: datetime
+    idempotency_key: str
+    valid_for: timedelta = DEFAULT_OPEN_EXPIRY
+
+    def __post_init__(self) -> None:
+        """Validate actor, mode, sizing, pricing, idempotency key, and expiry window."""
+        object.__setattr__(
+            self,
+            "requested_by_user_public_id",
+            canonical_uuid(self.requested_by_user_public_id, "requested_by_user_public_id"),
+        )
+        if self.mode not in ("live", "dry_run"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "mode must be live or dry_run"
+            )
+        validate_open_sizing(self.instrument, self.size, self.reference_price)
+        require_aware_datetime(self.reference_price_at, "reference_price_at")
+        object.__setattr__(self, "idempotency_key", normalize_idempotency_key(self.idempotency_key))
+        if self.valid_for <= timedelta(0) or self.valid_for > TEST_PATIENCE:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD,
+                f"valid_for must be positive and at most {int(TEST_PATIENCE.total_seconds())}s",
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class NewKeeperCloseRequest:
+    """Validated manual futures keeper close request targeting one originating open.
+
+    The caller supplies only the opaque ``parent_open_public_id`` handle along
+    with its verified account binding, actor, mode, and idempotency key; the
+    store resolves and verifies the exact contract, trading day, positive round
+    number, and first ``SENT`` client order ID from the persisted parent row.
+
+    Attributes:
+        binding: Verified wallet, native account, environment, credential, and proof.
+        requested_by_user_public_id: Canonical UUID of the owner requesting the close.
+        mode: ``live`` or ``dry_run``.
+        parent_open_public_id: Opaque UUID handle of the originating ``open`` request.
+        idempotency_key: Separate idempotency key for this close request.
+    """
+
+    binding: KeeperAccountBinding
+    requested_by_user_public_id: str
+    mode: KeeperMode
+    parent_open_public_id: str
+    idempotency_key: str
+
+    def __post_init__(self) -> None:
+        """Canonicalize UUIDs and validate mode and idempotency key."""
+        object.__setattr__(
+            self,
+            "requested_by_user_public_id",
+            canonical_uuid(self.requested_by_user_public_id, "requested_by_user_public_id"),
+        )
+        if self.mode not in ("live", "dry_run"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD, "mode must be live or dry_run"
+            )
+        object.__setattr__(
+            self,
+            "parent_open_public_id",
+            canonical_uuid(self.parent_open_public_id, "parent_open_public_id"),
+        )
+        object.__setattr__(self, "idempotency_key", normalize_idempotency_key(self.idempotency_key))
