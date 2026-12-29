@@ -207,7 +207,7 @@ def test_postgres_query_extracts_native_format_from_json_text() -> None:
     Then: Only the receipt payload is cast for JSON extraction.
     """
     terminal = _receipt(later=False)
-    statement = _later_posting_times(_cut(terminal, Decimal(200)), terminal, "postgresql")
+    statement = _later_posting_times(terminal, "postgresql")
     sql = str(statement.compile(dialect=postgresql.dialect()))
     assert "CAST(venue_ledger_window_observations.pages_json AS JSON) ->>" in sql
     assert "SELECT venue_ledger_entries.ledger_time_text" in sql
