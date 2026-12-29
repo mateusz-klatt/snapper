@@ -322,7 +322,13 @@ def _local_legs(
     return legs, trades
 
 
-def _native_key(posting: CashPosting, wallet: str, margin_free: bool) -> CashAsset:
+def _native_key(
+    posting: CashPosting,
+    wallet: str,
+    margin_free: bool,
+    *,
+    allow_leveraged_posting: bool = False,
+) -> CashAsset:
     """Reject foreign postings and movements without a supported trade policy."""
     row = posting.entry
     _identity(row.venue_ledger_id, row.refid, posting.stream, row.aclass, row.asset)
@@ -332,17 +338,46 @@ def _native_key(posting: CashPosting, wallet: str, margin_free: bool) -> CashAss
     )
     _require(
         (row.ledger_type == "trade" and row.subtype == "tradespot")
+        or allow_leveraged_posting
         or (margin_free is not True and row.ledger_type in LEVERAGE_TYPES),
         "unsupported_posting",
     )
     return CashAsset(posting.stream, row.aclass, row.asset)
 
 
-def _apply_posting(row: VenueLedgerEntryRecord, asset: CashAsset, ledger: _Balances) -> _Leg:
+def _try_number(value: str) -> Decimal | None:
+    """Parse a valid plain decimal timestamp without interrupting earlier row validation."""
+    try:
+        return _number(value)
+    except _IncompleteError:
+        return None
+
+
+def _posting_stamp(row: VenueLedgerEntryRecord, rollover_refs: frozenset[str]) -> Decimal:
+    """Read a posting timestamp, classifying malformed rollover-related timestamps safely."""
+    is_rollover_related = row.ledger_type == "rollover" or (
+        row.ledger_type == "collateralconversion" and row.refid in rollover_refs
+    )
+    if is_rollover_related:
+        parsed = _try_number(row.ledger_time_text)
+        _require(parsed is not None, "margin_rollover_unproven")
+        assert parsed is not None
+        return parsed
+    return _number(row.ledger_time_text)
+
+
+def _apply_posting(
+    row: VenueLedgerEntryRecord,
+    asset: CashAsset,
+    ledger: _Balances,
+    *,
+    defer_negative_fee: bool = False,
+) -> _Leg:
     """Verify running venue balances before comparing against local fills."""
     _require(asset in ledger, "unknown_balance_stream")
     leg = _Leg(_number(row.amount_text), _number(row.fee_text))
-    _require(leg.fee >= 0, "unsupported_fee")
+    if not defer_negative_fee:
+        _require(leg.fee >= 0, "unsupported_fee")
     after = ledger[asset] + leg.amount - leg.fee
     _require(after == _number(row.balance_text), "native_balance_chain_break")
     _require(after >= 0, "negative_balance")
@@ -351,7 +386,10 @@ def _apply_posting(row: VenueLedgerEntryRecord, asset: CashAsset, ledger: _Balan
 
 
 def _native_legs(
-    replay: CashReplay, anchor: CashCut, ledger: _Balances
+    replay: CashReplay,
+    anchor: CashCut,
+    ledger: _Balances,
+    leveraged_refs: frozenset[str],
 ) -> tuple[_Legs, list[CashPosting]]:
     """Replay the certified ordered manifest without sorting or silently deduplicating.
 
@@ -366,14 +404,31 @@ def _native_legs(
     trade_times: dict[str, Decimal] = {}
     legs: _Legs = {}
     leveraged: list[CashPosting] = []
+    rollover_refs = frozenset(
+        posting.entry.refid
+        for posting in replay.postings
+        if posting.entry.ledger_type == "rollover"
+    )
+    has_rollover = bool(rollover_refs)
     for posting in replay.postings:
         row = posting.entry
-        asset = _native_key(posting, anchor.wallet_public_id, replay.interval.margin_free)
-        stamp = _number(row.ledger_time_text)
+        leveraged_non_margin = (
+            has_rollover
+            and replay.interval.margin_free is not True
+            and row.ledger_type not in LEVERAGE_TYPES
+            and row.refid in leveraged_refs
+        )
+        asset = _native_key(
+            posting,
+            anchor.wallet_public_id,
+            replay.interval.margin_free,
+            allow_leveraged_posting=leveraged_non_margin,
+        )
+        stamp = _posting_stamp(row, rollover_refs)
         _require(start < stamp <= end and last <= stamp, "native_ordering_unproven")
         last = stamp
-        if row.ledger_type in LEVERAGE_TYPES:
-            _apply_posting(row, asset, ledger)
+        if row.ledger_type in LEVERAGE_TYPES or leveraged_non_margin:
+            _apply_posting(row, asset, ledger, defer_negative_fee=has_rollover)
             leveraged.append(posting)
             continue
         key = row.refid, asset
@@ -440,7 +495,9 @@ def _compare(replay: CashReplay) -> CashResult:
     _require(count == len(replay.fills), "missing_executions")
     rules = _posting_rules(replay.interval)
     local, trades = _local_legs(anchor, replay, rules)
-    native, leveraged = _native_legs(replay, anchor, ledger)
+    native, leveraged = _native_legs(
+        replay, anchor, ledger, frozenset(trade.refid for trade in trades)
+    )
     _require(local.keys() == native.keys(), "unattributed_trade_legs")
     for (_, asset), leg in local.items():
         expected[asset] += leg.amount - leg.fee

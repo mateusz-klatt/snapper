@@ -704,8 +704,11 @@ new opening:
     purchases and sales, ended a position while another fill of that market
     shared the same time, or exceeded the open position without proving within
     the search limit that no subset ended it.
-- `margin_rollover_unproven`: Kraken charged for a position that was open for
-    hours.
+- `margin_rollover_unproven`: a rollover charge did not belong to an opening
+    fill while its position was open, arrived earlier than four hours per
+    billing period, exceeded 0.04% of the fill's cost plus one posting unit, was
+    booked in an unsupported asset (such as the traded coin), or had an
+    unsupported shape or amount.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
     the pair to pay for the fee or a loss.
 

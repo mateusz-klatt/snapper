@@ -2006,3 +2006,839 @@ def test_exhausted_search_validation_order_and_chronological_scaling(
     assert evaluate_round_trips(
         RoundTripRequest(trades=many_trades, postings=many_postings, decimals=_DECIMALS)
     ) == RoundTripResult(None, True, {"ZEUR": Decimal("197.0000")})
+
+
+def test_recorded_rollover_fixtures_t15_agrees_and_t16_stays_refused() -> None:
+    """Accept recorded L30 rollover charge on T15, keep L31 XXBT fill & T16 SOL.F refused.
+
+    Given: The recorded T15 trade with rollover L30 (ZEUR, 4h01m after opening, 0.01% fee)
+        and historical XXBT margin row L31, plus recorded T16 with rollover L32 (SOL.F)
+        from ``tests/fixtures/margin_ledger_slice1.json``.
+    When: T15/L30 is evaluated with a valid ZEUR opening row and synthetic closing fill,
+        T15/L30 is also evaluated with recorded L31 (XXBT) intact, and T16/L32 is evaluated
+        with a synthetic ZEUR opening and close.
+    Then: The recorded L30 rollover charge agrees and deducts 0.0473 ZEUR, retaining L31
+        preserves ``unsupported_result_asset``, and T16/L32 refuses with
+        ``margin_rollover_unproven``.
+    """
+    fixture = margin_ledger_contract()
+    trades_by_alias = {item.alias: item for item in fixture.trades}
+    rows_by_alias = {item.alias: item for item in fixture.ledgers}
+
+    t15 = trades_by_alias["T15"]
+    l30, l31 = rows_by_alias["L30"], rows_by_alias["L31"]
+    t15_cost = (Decimal(t15.margin) * t15.leverage).quantize(
+        Decimal("0.00001"), rounding=ROUND_HALF_UP
+    )
+    t15_open = LeveragedTrade(
+        "T15", "XXBT", "ZEUR", t15.side, Decimal("0.5"), t15_cost, Decimal(t15.fee_value)
+    )
+    t15_close = LeveragedTrade(
+        "T15-close", "XXBT", "ZEUR", "buy", Decimal("0.5"), t15_cost - Decimal(1), Decimal("0.50")
+    )
+    t15_open_time = _timestamp(l31.at)
+    t15_roll_time = _timestamp(l30.at)
+    t15_close_time = f"{Decimal(t15_roll_time) + Decimal(600):f}"
+    l30_row = replace(
+        _posting("T15", t15_roll_time, l30.type, l30.asset, (l30.amount, l30.fee)),
+        venue_ledger_id=l30.alias,
+        balance_text=l30.balance,
+    )
+    t15_close_row = _posting("T15-close", t15_close_time, "margin", "ZEUR", ("1.0000", "0.5000"))
+    t15_req = RoundTripRequest(
+        trades=(t15_open, t15_close),
+        postings=(
+            _posting("T15", t15_open_time, "margin", "ZEUR", ("0.0000", "1.2758")),
+            l30_row,
+            t15_close_row,
+        ),
+        decimals=_DECIMALS,
+    )
+    assert evaluate_round_trips(t15_req) == RoundTripResult(
+        None,
+        True,
+        {"ZEUR": Decimal("1.0000") - Decimal("1.2758") - Decimal("0.0473") - Decimal("0.5000")},
+    )
+    l31_row = replace(
+        _posting("T15", t15_open_time, l31.type, l31.asset, (l31.amount, l31.fee)),
+        venue_ledger_id=l31.alias,
+        balance_text=l31.balance,
+    )
+    assert evaluate_round_trips(
+        replace(t15_req, postings=(l31_row, l30_row, t15_close_row))
+    ) == RoundTripResult("unsupported_result_asset", False, {})
+
+    t16 = trades_by_alias["T16"]
+    l32 = rows_by_alias["L32"]
+    t16_cost = (Decimal(t16.margin) * t16.leverage).quantize(
+        Decimal("0.00001"), rounding=ROUND_HALF_UP
+    )
+    t16_open = LeveragedTrade(
+        "T16", "SOL", "ZEUR", t16.side, Decimal(10), t16_cost, Decimal(t16.fee_value)
+    )
+    t16_close = LeveragedTrade(
+        "T16-close", "SOL", "ZEUR", "sell", Decimal(10), t16_cost + Decimal(1), Decimal("0.50")
+    )
+    t16_open_time = _timestamp(t16.at)
+    t16_roll_time = _timestamp(l32.at)
+    t16_close_time = f"{Decimal(t16_roll_time) + Decimal(600):f}"
+    t16_req = RoundTripRequest(
+        trades=(t16_open, t16_close),
+        postings=(
+            _posting("T16", t16_open_time, "margin", "ZEUR", ("0.0000", "9.3411")),
+            replace(
+                _posting("T16", t16_roll_time, l32.type, l32.asset, (l32.amount, l32.fee)),
+                venue_ledger_id=l32.alias,
+                balance_text=l32.balance,
+            ),
+            _posting("T16-close", t16_close_time, "margin", "ZEUR", ("1.0000", "0.5000")),
+        ),
+        decimals={**_DECIMALS, "SOL": 10, "SOL.F": 10},
+    )
+    assert evaluate_round_trips(t16_req) == RoundTripResult("margin_rollover_unproven", False, {})
+
+
+def test_rollover_schedule_exact_boundaries_and_same_time_as_close() -> None:
+    """Accept k*4h rollovers up to the closing timestamp and refuse early or post-close charges.
+
+    Given: A position opened at t=1 and closed at t=28801 (8 hours later).
+    When: Two rollover charges arrive at t=14401 (4h) and t=28801 (8h, same timestamp as the
+        closing fill), stored in reversed order, versus charges 1 microsecond early, on a
+        closing fill, or 1 microsecond after close (even with a later position reopened).
+    Then: The valid same-time-as-close schedule agrees and deducts both fees, while every
+        timing or closing-fill violation refuses with ``margin_rollover_unproven``.
+    """
+    close_at_8h = replace(_EXIT, ledger_time_text="28801")
+    r1 = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    r2 = _posting("open", "28801", "rollover", "ZEUR", ("0.0000", "0.0401"))
+    ok = evaluate_round_trips(replace(_TRIP, postings=(r2, close_at_8h, r1, _ENTRY)))
+    assert ok == RoundTripResult(None, True, {"ZEUR": Decimal("0.8899")})
+
+    early_first = replace(r1, ledger_time_text="14400.999999")
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, early_first, close_at_8h))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    early_second = replace(r2, ledger_time_text="28800.999999")
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, r1, early_second, close_at_8h))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    after_close = replace(r2, ledger_time_text="28801.000001")
+    reopen_open = replace(_OPEN, refid="open-2")
+    reopen_close = replace(_CLOSE, refid="close-2")
+    reopen_entry = replace(_ENTRY, refid="open-2", ledger_time_text="28801.000001")
+    reopen_exit = replace(_EXIT, refid="close-2", ledger_time_text="40000")
+    assert evaluate_round_trips(
+        replace(
+            _TRIP,
+            trades=(_OPEN, _CLOSE, reopen_open, reopen_close),
+            postings=(_ENTRY, close_at_8h, after_close, reopen_entry, reopen_exit),
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    close_roll = _posting("close", "44401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, close_at_8h, close_roll))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+
+@pytest.mark.parametrize(
+    "extra_rows",
+    [
+        (_posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0402")),),
+        (_posting("open", "14401", "rollover", "ZEUR", ("0.0001", "0.0200")),),
+        (_posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0000")),),
+        (_posting("open", "14401", "rollover", "ZEUR", ("0.0000", "-0.0001")),),
+        (_posting("open", "1", "rollover", "ZEUR", ("0.0000", "0.0200")),),
+        (
+            _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200")),
+            replace(
+                _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200")),
+                venue_ledger_id="dup",
+            ),
+        ),
+        (
+            replace(
+                _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200")),
+                subtype="margin",
+            ),
+        ),
+        (
+            _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200")),
+            _posting("open", "14401", "trade", "ZEUR", ("0.0000", "0.0000")),
+        ),
+        (_posting("open", "14401", "rollover", "XETH", ("0.0000000000", "0.0006000000")),),
+        (_posting("unknown", "14401", "rollover", "ZEUR", ("0.0000", "0.0200")),),
+        (
+            _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.020000")),
+            _posting("open", "14401.000001", "collateralconversion", "EURC", ("0.020000", "0")),
+            _posting("open", "14401.000001", "collateralconversion", "ZEUR", ("-0.0200", "0")),
+        ),
+        (
+            _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.0200001")),
+            _posting("open", "14401", "collateralconversion", "EURC", ("0.0200001", "0.000000")),
+            _posting("open", "14401", "collateralconversion", "ZEUR", ("-0.0200", "0.0000")),
+        ),
+        (
+            _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.040002")),
+            _posting("open", "14401", "collateralconversion", "EURC", ("0.040002", "0.000000")),
+            _posting("open", "14401", "collateralconversion", "ZEUR", ("-0.0400", "0.0000")),
+        ),
+    ],
+    ids=[
+        "fee-over-cap",
+        "non-zero-amount",
+        "zero-fee",
+        "negative-fee",
+        "same-time-as-fill",
+        "duplicate-same-time",
+        "non-empty-subtype",
+        "extra-non-conversion-row",
+        "charged-in-coin",
+        "unknown-refid-rollover",
+        "misaligned-conversion-timestamp",
+        "off-grid-eurc-fee",
+        "eurc-fee-over-cap",
+    ],
+)
+def test_rollover_fee_cap_and_shape_refusals(
+    extra_rows: tuple[VenueLedgerEntryRecord, ...],
+) -> None:
+    """Refuse malformed, over-cap, off-grid, unattributed, or unsupported-asset rollovers.
+
+    Given: A valid long position held for more than four hours.
+    When: A rollover posting exceeds 0.04% + 1 unit (ZEUR or EURC), carries off-grid
+        decimals, has non-zero amount or non-positive fee, shares the fill timestamp,
+        duplicates at one time, carries a subtype or non-conversion sibling, has a
+        misaligned conversion timestamp, references an unknown trade ID, or is booked in
+        the traded coin.
+    Then: Evaluation refuses with ``margin_rollover_unproven``.
+    """
+    req = replace(_TRIP, postings=(_ENTRY, *extra_rows, _EXIT))
+    assert evaluate_round_trips(req) == RoundTripResult("margin_rollover_unproven", False, {})
+
+
+def test_rollover_only_trade_and_same_time_competing_fill_failure() -> None:
+    """Preserve ``margin_rollover_unproven`` on rollover-only trades and same-time closes.
+
+    Given: (1) An opening trade ID whose postings contain only a rollover row (no margin
+        row), and (2) an over-cap rollover at t=14401 sharing its timestamp with a closing
+        fill booked in ZUSD.
+    When: Evaluated in forward and reversed storage orders.
+    Then: Both cases return ``margin_rollover_unproven`` (taking charges before same-time
+        fills).
+    """
+    rollover_only = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    assert evaluate_round_trips(replace(_TRIP, postings=(rollover_only, _EXIT))) == RoundTripResult(
+        "margin_rollover_unproven", False, {}
+    )
+
+    bad_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0402"))
+    bad_close = replace(_EXIT, ledger_time_text="14401", asset="ZUSD")
+    fwd = replace(_TRIP, postings=(_ENTRY, bad_roll, bad_close))
+    rev = replace(
+        _TRIP, trades=tuple(reversed(_TRIP.trades)), postings=(bad_close, bad_roll, _ENTRY)
+    )
+    expected = RoundTripResult("margin_rollover_unproven", False, {})
+    assert evaluate_round_trips(fwd) == expected
+    assert evaluate_round_trips(rev) == expected
+
+
+@pytest.mark.parametrize(
+    ("asset", "taken", "reason"),
+    [
+        ("XETH", "0.000546", None),
+        ("XETH", "0.000666", None),
+        ("XETH", "0.000545", "margin_rollover_unproven"),
+        ("XETH", "0.000667", "margin_rollover_unproven"),
+        ("ZEUR", "0.0200", None),
+        ("ZEUR", "0.0202", "margin_rollover_unproven"),
+        ("XXRP", "0.02", "margin_rollover_unproven"),
+    ],
+)
+def test_rollover_eurc_conversion_uses_ten_percent_opening_price_bound(
+    asset: str, taken: str, reason: str | None
+) -> None:
+    """Validate EURC rollover conversions with 10% opening-price tolerance on the coin.
+
+    Given: A long opened at 100 EUR for 3 ETH (0.0006 ETH = 0.02 EUR at opening price)
+        and a 0.020000 EURC rollover charge at t=14401 (plus exact EURC cap 0.040001).
+    When: Collateral conversion takes ETH within or outside 10% of the opening price,
+        takes EUR within or outside rounding, or takes a third asset (XRP).
+    Then: Up to 10% coin deviation and exact EUR conversion agree with zero net EURC
+        movement, while out-of-range rates or third assets refuse with
+        ``margin_rollover_unproven``.
+    """
+    rollover = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.020000"))
+    credit = _posting("open", "14401", "collateralconversion", "EURC", ("0.020000", "0.000000"))
+    debit = _posting("open", "14401", "collateralconversion", asset, (f"-{taken}", "0"))
+    result = evaluate_round_trips(replace(_TRIP, postings=(_ENTRY, rollover, credit, debit, _EXIT)))
+    assert (result.reason, result.agrees) == (reason, reason is None)
+    if reason is None:
+        expected_moves: dict[str, Decimal] = {"ZEUR": Decimal("0.9500"), "EURC": Decimal(0)}
+        expected_moves[asset] = expected_moves.get(asset, Decimal(0)) - Decimal(taken)
+        assert result.movements == expected_moves
+
+    cap_roll = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.040001"))
+    cap_credit = _posting("open", "14401", "collateralconversion", "EURC", ("0.040001", "0.000000"))
+    cap_debit = _posting("open", "14401", "collateralconversion", "ZEUR", ("-0.0400", "0.0000"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, cap_roll, cap_credit, cap_debit, _EXIT))
+    ) == RoundTripResult(None, True, {"ZEUR": Decimal("0.9100"), "EURC": Decimal(0)})
+
+
+def test_rollover_exact_ten_percent_boundary_keeps_fill_1290_decimal_behavior() -> None:
+    """Use exact rational 10% bounds for rollovers while preserving #1290 Decimal fill math.
+
+    Given: A long opened at 200 EUR for 3 ETH (repeating price 200/3).
+    When: (1) A fill with 0.066000 EURC fee and 0.001 ETH debit (no rollover) is evaluated,
+        and (2) a 0.060000 EURC rollover with 0.001 ETH debit (exact 10% boundary:
+        200/3 * 0.001 = 1/15, 0.9 * 1/15 = 0.06 exactly) is evaluated.
+    Then: The fill preserves #1290's ``margin_conversion_rate_unproven`` under Decimal
+        precision, while the rollover conversion agrees under exact rational arithmetic.
+    """
+    open_200 = replace(_OPEN, cost=Decimal(200), fee=Decimal("0.066000"))
+    close_200 = replace(_CLOSE, cost=Decimal(201))
+    fill_only = RoundTripRequest(
+        trades=(open_200, close_200),
+        postings=(
+            replace(_EURC_ENTRY, fee_text="0.066000"),
+            replace(_CREDIT, amount_text="0.066000"),
+            replace(_DEBIT, asset="XETH", amount_text="-0.001"),
+            _EXIT,
+        ),
+        decimals=_DECIMALS,
+    )
+    assert evaluate_round_trips(fill_only) == RoundTripResult(
+        "margin_conversion_rate_unproven", False, {}
+    )
+
+    open_200_eur = replace(_OPEN, cost=Decimal(200))
+    rollover = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.060000"))
+    credit = _posting("open", "14401", "collateralconversion", "EURC", ("0.060000", "0.000000"))
+    debit = _posting("open", "14401", "collateralconversion", "XETH", ("-0.001", "0"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(open_200_eur, close_200),
+            postings=(_ENTRY, rollover, credit, debit, _EXIT),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult(
+        None,
+        True,
+        {"ZEUR": Decimal("0.9500"), "EURC": Decimal(0), "XETH": Decimal("-0.001")},
+    )
+
+
+def test_rollover_conversion_shape_and_multi_fill_rollovers() -> None:
+    """Check rollover conversion requirements and multi-fill positions with multiple openings.
+
+    Given: A ZEUR rollover with a stray conversion, an EURC rollover missing a conversion,
+        and a split-opening / partial-closing position with rollovers on both openings
+        (including one coinciding with a partial close and one with the final close).
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Malformed rollover conversions refuse with ``margin_rollover_unproven``, while
+        the multi-fill position with valid EUR and EURC rollovers agrees with exact net
+        movements across currencies.
+    """
+    eur_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    stray_conv = _posting("open", "14401", "collateralconversion", "ZEUR", ("-0.0200", "0.0000"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, eur_roll, stray_conv, _EXIT))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    eurc_roll = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.020000"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, eurc_roll, _EXIT))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("0", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("3600", "buy", Decimal(1), Decimal(120), Decimal("0.01"), "ZEUR"),
+        ("18000", "sell", Decimal(1), Decimal(115), Decimal("0.01"), "ZEUR"),
+        ("36000", "sell", Decimal(1), Decimal(125), Decimal("0.01"), "ZEUR"),
+    ]
+    results = _simulate_results(steps, method="fifo")
+    base_req = _build_multi_request(steps, results)
+    extra_rollovers = (
+        _posting("f-0", "14400", "rollover", "ZEUR", ("0.0000", "0.0200")),
+        _posting("f-0", "28800", "rollover", "ZEUR", ("0.0000", "0.0200")),
+        _posting("f-1", "18000", "rollover", "EURC", ("0.000000", "0.024000")),
+        _posting("f-1", "18000", "collateralconversion", "EURC", ("0.024000", "0.000000")),
+        _posting("f-1", "18000", "collateralconversion", "XETH", ("-0.0002100000", "0")),
+        _posting("f-1", "36000", "rollover", "ZEUR", ("0.0000", "0.0240")),
+    )
+    req = replace(base_req, postings=(*base_req.postings, *extra_rollovers))
+    assert evaluate_round_trips(req) == RoundTripResult(
+        None,
+        True,
+        {
+            "ZEUR": Decimal("20.0000") - Decimal("0.0400") - Decimal("0.0640"),
+            "EURC": Decimal(0),
+            "XETH": Decimal("-0.0002100000"),
+        },
+    )
+
+
+def test_rollover_priority_over_overclose_cross_market_and_misplaced_conversion() -> None:
+    """Enforce charge-first priority over over-closes, cross-market closes, and misplaced rows.
+
+    Given: (1) Buy 2 ETH @ t=1, sell 1 ETH @ t=2, then over-cap 0.0402 rollover + over-close
+        sell 2 ETH at t=14401; (2) multi-fill ETH with invalid rollover at t=14401 beside a
+        single-fill XRP close in ZUSD at t=14401; and (3) a ZEUR opening at t=1 with an EURC
+        rollover at t=14401 whose conversion rows were placed at t=1.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Every case returns ``margin_rollover_unproven``.
+    """
+    overclose_trades = (
+        LeveragedTrade("o", "XETH", "ZEUR", "buy", Decimal(2), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("c1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("c2", "XETH", "ZEUR", "sell", Decimal(2), Decimal(100), Decimal("0.01")),
+    )
+    overclose_postings = (
+        _posting("o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("c1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("o", "14401", "rollover", "ZEUR", ("0.0000", "0.0402")),
+        _posting("c2", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=overclose_trades, postings=overclose_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    cross_trades = (
+        LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01")),
+        LeveragedTrade("x-c", "XXRP", "ZEUR", "sell", Decimal(5), Decimal(6), Decimal("0.01")),
+        LeveragedTrade("e-o", "XETH", "ZEUR", "buy", Decimal(2), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("e-c1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("e-c2", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+    )
+    cross_postings = (
+        _posting("x-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x-c", "14401", "margin", "ZUSD", ("1.0000", "0.0100")),
+        _posting("e-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-c1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-o", "14401", "rollover", "ZEUR", ("0.0000", "0.0402")),
+        _posting("e-c2", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=cross_trades, postings=cross_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    misplaced_roll = _posting("open", "14401", "rollover", "EURC", ("0.000000", "0.020000"))
+    misplaced_credit = _posting("open", "1", "collateralconversion", "EURC", ("0.020000", "0"))
+    misplaced_debit = _posting("open", "1", "collateralconversion", "ZEUR", ("-0.0200", "0"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, misplaced_credit, misplaced_debit, misplaced_roll, _EXIT))
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+
+def test_rollover_deferred_subtype_fill_only_order_stray_conversion_and_unclosed_rollover() -> None:
+    """Verify deferred fill-group subtype checks, fill-only market order, and valid rollover controls.
+
+    Given: (1) Cross-market ETH invalid 0.0402 rollover at t=14401 alongside an XRP close
+        with non-empty subtype at t=14401 (plus control with valid 0.0200 rollover); (2) a
+        fill-only cross-market request (ETH buy 1 @ t=1, XRP buy+sell @ t=2, ETH sell 2 @ t=4);
+        (3) a ZEUR open at t=1 with stray conversion rows alongside a valid 0.0200 ZEUR
+        rollover at t=14401; and (4) an unclosed position holding a valid rollover at t=14401.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Case (1) returns ``margin_rollover_unproven`` (and control returns
+        ``unsupported_posting``), case (2) preserves #1306 chronological
+        ``margin_fill_order_unproven``, case (3) returns ``margin_conversion_unproven``,
+        and case (4) returns ``margin_position_open``.
+    """
+    cross_trades = (
+        LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01")),
+        LeveragedTrade("x-c", "XXRP", "ZEUR", "sell", Decimal(5), Decimal(6), Decimal("0.01")),
+        LeveragedTrade("e-o", "XETH", "ZEUR", "buy", Decimal(2), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("e-c1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("e-c2", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+    )
+    subtype_close = replace(
+        _posting("x-c", "14401", "margin", "ZEUR", ("1.0000", "0.0100")), subtype="margin"
+    )
+    bad_roll_postings = (
+        _posting("x-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        subtype_close,
+        _posting("e-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-c1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-o", "14401", "rollover", "ZEUR", ("0.0000", "0.0402")),
+        _posting("e-c2", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=cross_trades, postings=bad_roll_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=tuple(reversed(cross_trades)),
+            postings=tuple(reversed(bad_roll_postings)),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    good_roll_postings = tuple(
+        replace(row, fee_text="0.0200") if row.ledger_type == "rollover" else row
+        for row in bad_roll_postings
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=cross_trades, postings=good_roll_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_posting", False, {})
+
+    fill_only_trades = (
+        LeveragedTrade("e-o", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("x-b", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(1), Decimal("0.01")),
+        LeveragedTrade("x-s", "XXRP", "ZEUR", "sell", Decimal(1), Decimal(1), Decimal("0.01")),
+        LeveragedTrade("e-c", "XETH", "ZEUR", "sell", Decimal(2), Decimal(200), Decimal("0.01")),
+    )
+    fill_only_postings = (
+        _posting("e-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x-b", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("x-s", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-c", "4", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=fill_only_trades, postings=fill_only_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
+
+    valid_eur_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    stray_credit = _posting("open", "1", "collateralconversion", "EURC", ("0.020000", "0"))
+    stray_debit = _posting("open", "1", "collateralconversion", "ZEUR", ("-0.0200", "0"))
+    assert evaluate_round_trips(
+        replace(_TRIP, postings=(_ENTRY, stray_credit, stray_debit, valid_eur_roll, _EXIT))
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(_OPEN,), postings=(_ENTRY, valid_eur_roll), decimals=_DECIMALS)
+    ) == RoundTripResult("margin_position_open", False, {})
+
+
+def test_rollover_duplicate_margin_deferred_overclose_and_multi_market_open() -> None:
+    """Verify charge-first on duplicate/non-margin closes, deferred over-close, and open markets.
+
+    Given: (1) Cross-market ETH 0.0402 invalid rollover at t=14401 beside an XRP close at
+        t=14401 with two margin rows (or one non-margin trade row), plus valid-rollover
+        controls; (2) Buy 3 ETH (EURC fee without conversion) @ t=1 + valid 0.0200 ZEUR
+        rollover @ t=14401 + Sell 4 ETH @ t=14401 (plus fill-only and valid-open controls);
+        and (3) unclosed XRP @ t=1 (EURC missing conversion) beside unclosed ETH @ t=2 with
+        valid rollover @ t=14402.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Case (1) returns ``margin_rollover_unproven`` (and valid-rollover controls return
+        ``ambiguous_trade_legs`` / ``unsupported_posting``); case (2) returns
+        ``margin_conversion_unproven`` (and valid-open control returns
+        ``margin_partial_close_unproven``); case (3) returns ``margin_conversion_unproven``.
+    """
+    cross_trades = (
+        LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01")),
+        LeveragedTrade("x-c", "XXRP", "ZEUR", "sell", Decimal(5), Decimal(6), Decimal("0.01")),
+        LeveragedTrade("e-o", "XETH", "ZEUR", "buy", Decimal(2), Decimal(100), Decimal("0.01")),
+        LeveragedTrade("e-c1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+        LeveragedTrade("e-c2", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01")),
+    )
+    base_eth = (
+        _posting("x-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-o", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-c1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e-c2", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    bad_roll = _posting("e-o", "14401", "rollover", "ZEUR", ("0.0000", "0.0402"))
+    good_roll = _posting("e-o", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    dup_close = (
+        replace(
+            _posting("x-c", "14401", "margin", "ZEUR", ("1.0000", "0.0100")), venue_ledger_id="d1"
+        ),
+        replace(
+            _posting("x-c", "14401", "margin", "ZEUR", ("1.0000", "0.0100")), venue_ledger_id="d2"
+        ),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=cross_trades, postings=(*base_eth, bad_roll, *dup_close), decimals=_DECIMALS
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=cross_trades, postings=(*base_eth, good_roll, *dup_close), decimals=_DECIMALS
+        )
+    ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+    trade_only_close = _posting("x-c", "14401", "trade", "ZEUR", ("1.0000", "0.0100"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=cross_trades,
+            postings=(*base_eth, bad_roll, trade_only_close),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=cross_trades,
+            postings=(*base_eth, good_roll, trade_only_close),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_posting", False, {})
+
+    over_close = replace(_CLOSE, size=Decimal(4))
+    over_exit = replace(_EXIT, ledger_time_text="14401")
+    valid_open_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_EURC_ENTRY, valid_open_roll, over_exit),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_EURC_ENTRY, over_exit),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+    after_over = LeveragedTrade(
+        "after", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01")
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close, after_over),
+            postings=(
+                _ENTRY,
+                valid_open_roll,
+                over_exit,
+                _posting("after", "14402", "margin", "ZEUR", ("0.0000", "0.0100")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    xrp_open = LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01"))
+    eth_open = LeveragedTrade(
+        "e-o", "XETH", "ZEUR", "buy", Decimal(3), Decimal(100), Decimal("0.02")
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(xrp_open, eth_open),
+            postings=(
+                _posting("x-o", "1", "margin", "EURC", ("0.000000", "0.010000")),
+                _posting("e-o", "2", "margin", "ZEUR", ("0.0000", "0.0200")),
+                _posting("e-o", "14402", "rollover", "ZEUR", ("0.0000", "0.0200")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    later_roll = _posting("open", "28801", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_EURC_ENTRY, valid_open_roll, over_exit, later_roll),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_ENTRY, valid_open_roll, over_exit, later_roll),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    end_s3 = LeveragedTrade("s3", "XETH", "ZEUR", "sell", Decimal(3), Decimal(100), Decimal("0.01"))
+    end_s1 = LeveragedTrade("s1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(33), Decimal("0.01"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, end_s3, end_s1),
+            postings=(
+                _EURC_ENTRY,
+                valid_open_roll,
+                _posting("s3", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+                _posting("s1", "14401", "margin", "ZEUR", ("0.0000", "0.0100")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
+
+
+def test_deferred_malformed_rollovers_and_fill_errors_resolve_chronologically() -> None:
+    """Resolve malformed rollovers and fill-parsing errors in time order, charges first.
+
+    Given: (1) An EURC opening without conversion at t=1, valid rollover and over-close at
+        t=14401, and a zero-fee rollover at t=28801; (2) a trade with two margin rows at t=1
+        and t=5 alongside a trade with a malformed rollover at t=28801 (and at t=1) in both
+        input orders; and (3) missing-margin trades paired with rollovers.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Case (1) surfaces ``margin_conversion_unproven`` from t=1 ahead of the t=28801
+        malformed rollover; case (2) is input-order invariant, raising ``ambiguous_trade_legs``
+        before t=28801 and ``margin_rollover_unproven`` first at shared t=1; and case (3)
+        surfaces exact charge-first and missing-margin refusals chronologically.
+    """
+    over_close = replace(_CLOSE, size=Decimal(4))
+    over_exit = replace(_EXIT, ledger_time_text="14401")
+    valid_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    zero_roll = _posting("open", "28801", "rollover", "ZEUR", ("0.0000", "0.0000"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_EURC_ENTRY, valid_roll, over_exit, zero_roll),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
+    dup_trade = LeveragedTrade(
+        "dup", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01")
+    )
+    dup_postings = (
+        _posting("dup", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("dup", "5", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    later_zero_postings = (*dup_postings, _ENTRY, valid_roll, zero_roll)
+    for perm in ((dup_trade, _OPEN), (_OPEN, dup_trade)):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=later_zero_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("ambiguous_trade_legs", False, {})
+
+    shared_bad_roll = _posting("open", "1", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    shared_postings = (*dup_postings, _ENTRY, shared_bad_roll)
+    for perm in ((dup_trade, _OPEN), (_OPEN, dup_trade)):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=shared_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    dup_with_roll = (*dup_postings, _posting("dup", "1", "rollover", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(dup_trade,), postings=dup_with_roll, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    missing_with_roll_only = (_posting("dup", "14401", "rollover", "ZEUR", ("0.0000", "0.0100")),)
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(dup_trade,), postings=missing_with_roll_only, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    missing_mixed_postings = (
+        _posting("dup", "2", "settled", "ZEUR", ("0.0000", "0.0100")),
+        _posting("dup", "14401", "rollover", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(dup_trade,), postings=missing_mixed_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_posting", False, {})
+
+    missing_tradespot_postings = (
+        replace(
+            _posting("dup", "2", "trade", "ZEUR", ("0.0000", "0.0100")),
+            subtype="tradespot",
+        ),
+        _posting("dup", "14401", "rollover", "ZEUR", ("0.0000", "0.0100")),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(dup_trade,), postings=missing_tradespot_postings, decimals=_DECIMALS
+        )
+    ) == RoundTripResult("unattributed_trade_legs", False, {})
+
+
+def test_rollover_unmatched_order_stray_group_precedence_and_canonical_ties() -> None:
+    """Enforce chronological unmatched/stray refusals and canonical tie-breaks with rollovers.
+
+    Given: (1) ETH open @ t=1 + over-close @ t=14401 + unmatched-refid zero-fee rollover
+        @ t=28801, plus unmatched non-rollover postings before and at an invalid rollover;
+        (2) ETH open @ t=1 + valid XRP open @ t=2 with a same-ref XRP ``settled`` or
+        negative-fee conversion at t=30000 beside an ETH over-cap (or valid) rollover at
+        t=14401, plus fill-group negative fee; and (3) tied ETH and XRP openings at t=1
+        with competing refusals and a valid rollover at t=14401 in both input orders.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Earlier refusals never get masked by later unmatched/stray rows, negative fill
+        and stray-conversion fees return ``unsupported_fee``, and tied openings/closings
+        on the rollover path are completely invariant across trade/posting permutations.
+    """
+    over_close = replace(_CLOSE, size=Decimal(4))
+    over_exit = replace(_EXIT, ledger_time_text="14401")
+    late_unknown_roll = _posting("unknown", "28801", "rollover", "ZEUR", ("0.0000", "0.0000"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, over_close),
+            postings=(_ENTRY, over_exit, late_unknown_roll),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    valid_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0200"))
+    early_unknown_margin = _posting("unknown", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE),
+            postings=(_ENTRY, early_unknown_margin, valid_roll, _EXIT),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unattributed_trade_legs", False, {})
+
+    same_time_unknown = _posting("unknown", "14401", "margin", "ZEUR", ("0.0000", "0.0100"))
+    bad_roll = _posting("open", "14401", "rollover", "ZEUR", ("0.0000", "0.0402"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE),
+            postings=(_ENTRY, bad_roll, same_time_unknown, _EXIT),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+
+    xrp_open = LeveragedTrade("x-o", "XXRP", "ZEUR", "buy", Decimal(5), Decimal(5), Decimal("0.01"))
+    xrp_close = LeveragedTrade(
+        "x-c", "XXRP", "ZEUR", "sell", Decimal(5), Decimal(6), Decimal("0.01")
+    )
+    xrp_entry = _posting("x-o", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+    xrp_exit = _posting("x-c", "14403", "margin", "ZEUR", ("1.0000", "0.0100"))
+    xrp_settled_late = _posting("x-o", "30000", "settled", "ZEUR", ("0.0000", "0.0000"))
+    eth_close_late = replace(_EXIT, ledger_time_text="14402")
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE, xrp_open, xrp_close),
+            postings=(_ENTRY, xrp_entry, bad_roll, eth_close_late, xrp_exit, xrp_settled_late),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_rollover_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE, xrp_open, xrp_close),
+            postings=(_ENTRY, xrp_entry, valid_roll, eth_close_late, xrp_exit, xrp_settled_late),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_posting", False, {})
+
+    xrp_stray_neg_conv = _posting(
+        "x-o", "30000", "collateralconversion", "ZEUR", ("-0.0100", "-0.0001")
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE, xrp_open, xrp_close),
+            postings=(
+                _ENTRY,
+                xrp_entry,
+                valid_roll,
+                eth_close_late,
+                xrp_exit,
+                xrp_stray_neg_conv,
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_fee", False, {})
+
+    neg_fill_entry = replace(_ENTRY, fee_text="-0.0001")
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, _CLOSE),
+            postings=(neg_fill_entry, valid_roll, eth_close_late),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_fee", False, {})
+
+    tied_eth_open = replace(_ENTRY, asset="XETH")
+    tied_xrp_open = _posting("x-o", "1", "margin", "EURC", ("0.000000", "0.010000"))
+    tied_postings = (tied_eth_open, tied_xrp_open, valid_roll, eth_close_late, xrp_exit)
+    fwd_trades = (_OPEN, xrp_open, _CLOSE, xrp_close)
+    rev_trades = (xrp_open, _OPEN, xrp_close, _CLOSE)
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=fwd_trades, postings=tied_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_result_asset", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=rev_trades, postings=tuple(reversed(tied_postings)), decimals=_DECIMALS
+        )
+    ) == RoundTripResult("unsupported_result_asset", False, {})

@@ -779,3 +779,60 @@ def test_leveraged_and_cash_round_trips_can_share_a_ledger() -> None:
     assert (result.status, result.reason) == ("matched", None)
     total = Decimal("101.93")
     assert result.comparisons[1] == CashComparison(_EUR, total, total, total)
+
+
+def test_malformed_rollover_and_conversion_timestamps_report_margin_rollover_unproven() -> None:
+    """Classify malformed rollover and rollover-ref conversion timestamps as contradictory.
+
+    Given: A certified replay with (1) a rollover row having an empty or non-decimal
+        timestamp, (2) a collateral conversion sharing a rollover's refid with a non-decimal
+        timestamp, and (3) a non-rollover margin row with a non-decimal timestamp.
+    When: ``evaluate_cash_replay`` evaluates each replay.
+    Then: Both rollover-related cases refuse with ``margin_rollover_unproven`` while the
+        non-rollover margin row preserves ``invalid_decimal``.
+    """
+    for bad_time in ("", "not-a-decimal"):
+        base = _posting("r-bad", "ref-1", bad_time, _EUR, ("0.0000", "0.0200", "99.9800"))
+        bad_roll = replace(base, entry=replace(base.entry, ledger_type="rollover", subtype=""))
+        replay = replace(
+            _MARGIN_TRIP,
+            interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-bad",)),
+            postings=(bad_roll,),
+        )
+        assert evaluate_cash_replay(replay).reason == "margin_rollover_unproven"
+
+    good_roll = replace(
+        _posting("r-ok", "ref-1", "115", _EUR, ("0.0000", "0.0200", "99.9800")),
+        entry=replace(
+            _posting("r-ok", "ref-1", "115", _EUR, ("0.0000", "0.0200", "99.9800")).entry,
+            ledger_type="rollover",
+            subtype="",
+        ),
+    )
+    bad_conv = replace(
+        _posting("c-bad", "ref-1", "bad-ts", _EUR, ("-0.0200", "0.0000", "99.9600")),
+        entry=replace(
+            _posting("c-bad", "ref-1", "bad-ts", _EUR, ("-0.0200", "0.0000", "99.9600")).entry,
+            ledger_type="collateralconversion",
+            subtype="",
+        ),
+    )
+    conv_replay = replace(
+        _MARGIN_TRIP,
+        interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-ok", "c-bad")),
+        postings=(good_roll, bad_conv),
+    )
+    assert evaluate_cash_replay(conv_replay).reason == "margin_rollover_unproven"
+
+    bad_margin = replace(
+        _MARGIN_TRIP.postings[0],
+        entry=replace(_MARGIN_TRIP.postings[0].entry, ledger_time_text="bad-ts"),
+    )
+    margin_replay = replace(
+        _MARGIN_TRIP,
+        interval=replace(
+            _MARGIN_TRIP.interval, venue_ledger_ids=(bad_margin.entry.venue_ledger_id,)
+        ),
+        postings=(bad_margin,),
+    )
+    assert evaluate_cash_replay(margin_replay).reason == "invalid_decimal"
