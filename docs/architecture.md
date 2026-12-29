@@ -1416,9 +1416,10 @@ external debt. A new credit liability, an unsupported posting, a gap in
 coverage or a revoked source prevents continuation.
 
 Transfers and borrowing require evidence outside this comparison. A trade with
-leverage is compared if one fill opened the position and one fill closed all of
-it in the interval. Its fee and result have to agree with Kraken's rows, and
-what Kraken took to pay for them has to agree with the price of the trade.
+leverage is compared if its position starts flat and ends flat in the interval
+(whether opened or closed in one fill or in several fills). Its fee and result
+have to agree with Kraken's rows, and what Kraken took to pay for them has to
+agree with the price of the trade.
 `margin_round_trips.py` names every other shape, and each of them is refused.
 A standalone snapshot cannot replace a settled capture.
 

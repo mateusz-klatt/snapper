@@ -471,6 +471,103 @@ def test_a_refused_trade_with_leverage_keeps_its_reason() -> None:
     _assert_incomplete(replace(request, executions=plain), "unattributed_trade_legs")
 
 
+def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() -> None:
+    """Compare a multi-fill leveraged round trip end-to-end through certified cash replay.
+
+    Given: Two opening buys (3 + 2 XRP) and two closing sells (2 + 3 XRP) with 2x leverage
+        whose posted margin fees and results net -4.5000 ZEUR.
+    When: Evaluated through ``compare_margin_cash`` with matching and mismatched closing
+        totals.
+    Then: The matching closing balance produces ``matched`` and any other balance produces
+        ``mismatched`` (``closing_balance_mismatch``).
+    """
+    base_exec = replace(_EXECUTION, leverage=2, fee_decimal="0.5")
+    executions = (
+        replace(
+            base_exec,
+            scope_sequence=5,
+            refid="o1",
+            size_decimal="3",
+            counter_amount_decimal="60",
+        ),
+        replace(
+            base_exec,
+            scope_sequence=6,
+            refid="o2",
+            size_decimal="2",
+            counter_amount_decimal="40",
+        ),
+        replace(
+            base_exec,
+            scope_sequence=7,
+            refid="c1",
+            side="sell",
+            size_decimal="2",
+            counter_amount_decimal="39",
+        ),
+        replace(
+            base_exec,
+            scope_sequence=8,
+            refid="c2",
+            side="sell",
+            size_decimal="3",
+            counter_amount_decimal="58.5",
+        ),
+    )
+    margin = replace(_EUR, ledger_type="margin", subtype="")
+    rows = (
+        replace(
+            margin,
+            venue_ledger_id="o1",
+            refid="o1",
+            ledger_time_text="110.5",
+            amount_text="0.0000",
+            fee_text="0.5000",
+            balance_text="99.5000",
+        ),
+        replace(
+            margin,
+            venue_ledger_id="o2",
+            refid="o2",
+            ledger_time_text="112.5",
+            amount_text="0.0000",
+            fee_text="0.5000",
+            balance_text="99.0000",
+        ),
+        replace(
+            margin,
+            venue_ledger_id="c1",
+            refid="c1",
+            ledger_time_text="115.5",
+            amount_text="-1.0000",
+            fee_text="0.5000",
+            balance_text="97.5000",
+        ),
+        replace(
+            margin,
+            venue_ledger_id="c2",
+            refid="c2",
+            ledger_time_text="117.5",
+            amount_text="-1.5000",
+            fee_text="0.5000",
+            balance_text="95.5000",
+        ),
+    )
+    req = replace(
+        _REQUEST,
+        closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5000", "0.00000000")),
+        executions=executions,
+        native_window=replace(_NATIVE, postings=rows),
+    )
+    matched = compare_margin_cash(req)
+    assert (matched.status, matched.reason) == ("matched", None)
+    assert matched.venue_ledger_ids == ("o1", "o2", "c1", "c2")
+    mismatch = compare_margin_cash(
+        replace(req, closing=_cut(120, 8, _CLOSING_RECEIPT, _balances("95.5001", "0.00000000")))
+    )
+    assert (mismatch.status, mismatch.reason) == ("mismatched", "closing_balance_mismatch")
+
+
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:
     """Require the catalog provenance data consumed by the existing asset mapper.
 
