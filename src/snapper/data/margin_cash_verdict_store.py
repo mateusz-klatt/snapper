@@ -152,6 +152,56 @@ class MarginCashOpeningWrite:
     reverify: MarginCashVerdictVerifier
 
 
+@dataclass(frozen=True, slots=True)
+class MarginCashBoundAccountSnapshot:
+    """The authentic time and balances of the ordinary account reading before the raw capture."""
+
+    observed_at: datetime
+    balances_json: str
+
+
+def _account_payloads_agree(earlier: VenueAccountState, latest: VenueAccountState) -> bool:
+    """Check stable balances and a flat current observation across successive account rows."""
+    if (
+        latest.sync_status != "observed"
+        or latest.balance_status != "observed"
+        or latest.position_status != "observed"
+        or latest.balance_payload_source_observation_id != latest.current_attempt_observation_id
+        or latest.position_payload_source_observation_id != latest.current_attempt_observation_id
+    ):
+        return False
+    try:
+        original_positions = json.loads(earlier.open_positions_json or "null")
+        latest_positions = json.loads(latest.open_positions_json or "null")
+        if original_positions != [] or latest_positions != []:
+            return False
+        original_balances = json.loads(earlier.balances_json or "null")
+        latest_balances = json.loads(latest.balances_json or "null")
+    except ValueError:
+        return False
+    if not isinstance(original_balances, list) or not isinstance(latest_balances, list):
+        return isinstance(original_balances, dict) and original_balances == latest_balances
+    return sorted(json.dumps(row, sort_keys=True) for row in original_balances) == sorted(
+        json.dumps(row, sort_keys=True) for row in latest_balances
+    )
+
+
+async def _current_account_agrees(
+    session: AsyncSession, state: VenueAccountState, *, lock: bool = False
+) -> bool:
+    """Require a current usable account snapshot that agrees with the certified attempt."""
+    statement = select(VenueAccountState).where(
+        VenueAccountState.wallet_public_id == state.wallet_public_id,
+        VenueAccountState.exchange == state.exchange,
+        VenueAccountState.mode == state.mode,
+        VenueAccountState.known_to == KNOWN_TO_MAX,
+    )
+    if lock:
+        statement = statement.with_for_update()
+    latest = (await session.scalars(statement)).one_or_none()
+    return latest is not None and _account_payloads_agree(state, latest)
+
+
 def _pending_scope_matches_cut(pending: MarginCashPendingCapture, cut: MarginCashCutRow) -> bool:
     """Require the closing cut to restate the exact retained observation and scope."""
     scope = pending.scope
@@ -186,6 +236,25 @@ async def require_margin_cash_bound_account_clock(
     Raises:
         RuntimeError: When the account attempt's identity, authority, or timestamps differ.
     """
+    return (await require_margin_cash_bound_account_snapshot(session, pending)).observed_at
+
+
+async def require_margin_cash_bound_account_snapshot(
+    session: AsyncSession, pending: MarginCashPendingCapture, *, pin_current: bool = False
+) -> MarginCashBoundAccountSnapshot:
+    """Resolve the ordinary reading and make sure no current observation contradicts it.
+
+    Args:
+        session: Current transaction that loads the physical observation history.
+        pending: Retained raw capture bound to the exact earlier account attempt.
+        pin_current: Lock the current account row through a proposed publication.
+
+    Returns:
+        The earlier balance or position timestamp and its captured balance payload.
+
+    Raises:
+        RuntimeError: When any of the account identity, authority or current evidence has changed.
+    """
     state = await session.get(VenueAccountState, pending.venue_account_state_id)
     if state is None or (
         state.wallet_public_id,
@@ -209,6 +278,7 @@ async def require_margin_cash_bound_account_clock(
         or state.position_payload_source_observation_id != pending.venue_account_observation_id
         or state.balance_observed_at is None
         or state.position_observed_at is None
+        or state.balances_json is None
     ):
         raise RuntimeError("Stored margin cash capture does not cover its account attempt")
     first = min(state.balance_observed_at, state.position_observed_at)
@@ -227,6 +297,8 @@ async def require_margin_cash_bound_account_clock(
         observation.position_status,
         observation.balance_observed_at,
         observation.position_observed_at,
+        observation.balances_json,
+        observation.open_positions_json,
     ) != (
         pending.scope.wallet_public_id,
         pending.scope.exchange,
@@ -236,9 +308,13 @@ async def require_margin_cash_bound_account_clock(
         "observed",
         state.balance_observed_at,
         state.position_observed_at,
+        state.balances_json,
+        state.open_positions_json,
     ):
         raise RuntimeError("Margin cash state has no matching immutable account observation")
-    return first
+    if not await _current_account_agrees(session, state, lock=pin_current):
+        raise RuntimeError("cash_account_balance_superseded")
+    return MarginCashBoundAccountSnapshot(first, state.balances_json)
 
 
 async def append_margin_cash_verdict_evidence(
@@ -571,6 +647,26 @@ async def _native_source_is_current(
     )
 
 
+async def _published_account_is_current(
+    session: AsyncSession, lineage: MarginCashCertificateLineage
+) -> bool:
+    """Keep a published comparison current only while normal account observations agree."""
+    closing = lineage.closing
+    original = (
+        await session.scalars(
+            select(VenueAccountState).where(
+                VenueAccountState.wallet_public_id == closing.wallet_public_id,
+                VenueAccountState.exchange == "kraken",
+                VenueAccountState.mode == "live",
+                VenueAccountState.public_id == closing.venue_account_state_public_id,
+                VenueAccountState.current_attempt_observation_id
+                == closing.venue_account_observation_id,
+            )
+        )
+    ).one_or_none()
+    return original is not None and await _current_account_agrees(session, original)
+
+
 async def load_margin_cash_read_authority(
     session: AsyncSession,
     certificate_public_id: str | None,
@@ -614,6 +710,7 @@ async def load_margin_cash_read_authority(
             await get_margin_cash_cut_loan_evidence(session, lineage.opening.public_id) is not None
             and await get_margin_cash_cut_loan_evidence(session, lineage.closing.public_id)
             is not None
+            and await _published_account_is_current(session, lineage)
             and await _execution_source_is_current(session, lineage)
             and await _native_source_is_current(session, lineage)
         ),

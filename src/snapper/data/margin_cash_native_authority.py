@@ -21,7 +21,7 @@ _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 def _later_posting_times(
     closing: MarginCashCutLineage, terminal: VenueLedgerWindowObservation, dialect: str
-) -> Select[tuple[str]]:
+) -> Select[str]:
     """Select only first observations from later native passes of the same ledger."""
     entry = VenueLedgerEntry
     receipt = VenueLedgerWindowObservation

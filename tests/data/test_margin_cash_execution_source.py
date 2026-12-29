@@ -25,7 +25,12 @@ from snapper.data.models import Symbol
 _START = datetime(2026, 12, 29, tzinfo=UTC)
 _AS_OF = _START + timedelta(minutes=5)
 _NEXT = _AS_OF + timedelta(seconds=1)
-_WALLET, _ORDER, _INSTRUMENT, _SYMBOL, _SESSION = (str(uuid7()) for _ in range(5))
+_WALLET = "00000000-0000-7000-8000-000000000a01"
+_ORDER = "00000000-0000-7000-8000-000000000a02"
+_INSTRUMENT = "00000000-0000-7000-8000-000000000a03"
+_SYMBOL = "00000000-0000-7000-8000-000000000a04"
+_SESSION = "00000000-0000-7000-8000-000000000a05"
+_UNRELATED_ID = "00000000-0000-7000-8000-000000000a06"
 
 
 @pytest.fixture
@@ -257,13 +262,13 @@ async def test_conflicting_historical_versions_are_ambiguous(
 @pytest.mark.parametrize(
     ("position", "attribute", "value"),
     (
-        (0, "public_id", str(uuid7())),
-        (0, "wallet_public_id", str(uuid7())),
+        (0, "public_id", _UNRELATED_ID),
+        (0, "wallet_public_id", _UNRELATED_ID),
         (0, "mode", "paper"),
         (0, "side", "sell"),
         (1, "exchange", "kraken_futures"),
-        (1, "public_id", str(uuid7())),
-        (2, "public_id", str(uuid7())),
+        (1, "public_id", _UNRELATED_ID),
+        (2, "public_id", _UNRELATED_ID),
         (2, "native_symbol", "BTC/EUR"),
     ),
 )

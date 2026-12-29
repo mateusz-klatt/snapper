@@ -176,6 +176,11 @@ def inspect_kraken_spot_loan_account(
 
     The command reads the configured database. This digest identifies the
     witness scope and says nothing about current borrowing.
+
+    Args:
+        wallet: Public ID of the live Kraken Spot wallet.
+        credential: Expected current Kraken API credential public ID.
+        credential_timestamp: Exact credential revision timestamp in UTC.
     """
     revision = _expected_revision(credential, credential_timestamp)
     try:
@@ -209,6 +214,13 @@ def record_kraken_spot_loan_witness(
     The configured database owns credential and native ledger authority. The
     receipt only stores witness names, opaque private references, observation
     times, both absence confirmations and SHA-256 digests.
+
+    Args:
+        wallet: Public ID of the live Kraken Spot wallet.
+        credential: Expected current Kraken API credential public ID.
+        credential_timestamp: Exact credential revision timestamp in UTC.
+        evidence: Local JSON file containing two independent observations.
+        confirm_record_observation: Explicit confirmation to persist the observations.
     """
     if not confirm_record_observation:
         refuse("Pass --confirm-record-observation to write the Kraken Spot loan witness receipt.")

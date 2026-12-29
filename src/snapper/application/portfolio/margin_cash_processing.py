@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC
@@ -25,6 +26,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.margin_cash_account_agreement import (
+    check_margin_cash_account_agreement,
+)
+from snapper.application.portfolio.margin_cash_anchor_consistency import (
+    check_margin_cash_opening_ledger_balances,
+)
 from snapper.application.portfolio.margin_cash_assets import read_cash_balances
 from snapper.application.portfolio.margin_cash_certificate import CashCutCertificate
 from snapper.application.portfolio.margin_cash_comparison import MarginCashComparisonCut
@@ -69,6 +76,7 @@ class MarginCashAssetCatalog:
 
     native_assets: Mapping[str, JsonValue]
     native_pairs: Mapping[str, JsonValue]
+    normalized_currency_codes: Mapping[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +86,7 @@ class MarginCashProcessingResult:
     status: Literal["opening_recorded", "matched", "mismatched", "incomplete"]
     reason: str | None = None
     reconciliation_state_id: int | None = None
+    evaluation: PortfolioReconciliationEvaluationRow | None = None
 
 
 class _EvaluationOptions(TypedDict):
@@ -88,6 +97,7 @@ class _EvaluationOptions(TypedDict):
     evaluation_sequence_id: int
     pending_capture_public_id: str
     asset_catalog: NotRequired[MarginCashAssetCatalog | None]
+    order_interrupted: NotRequired[Callable[[], bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +309,34 @@ def _manifest(history: NativeWindowProof) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _require_account_balance_agreement(
+    catalog: MarginCashAssetCatalog, verified: VerifiedMarginCashCut
+) -> None:
+    """Use the retained ordinary balance reading to corroborate the exact BalanceEx cut."""
+    actual = read_cash_balances(verified.capture.balances(), catalog.native_assets)
+    if actual.reason is not None:
+        raise _IncompleteProcessingError(actual.reason)
+    reason = check_margin_cash_account_agreement(
+        actual.balances, verified.account_balances_json, catalog.normalized_currency_codes
+    )
+    if reason is not None:
+        raise _IncompleteProcessingError(reason)
+
+
+def _require_opening_ledger_agreement(verified: VerifiedMarginCashCut) -> None:
+    """Reject an opening contradicted by witnessed native account balances."""
+    reason = check_margin_cash_opening_ledger_balances(verified.capture, verified.loan_history)
+    if reason is not None:
+        raise _IncompleteProcessingError(reason)
+
+
+def _require_uninterrupted(request: _Processing) -> None:
+    """Keep an interrupted account capture from publishing a cash cut."""
+    interrupted = request.options.get("order_interrupted")
+    if interrupted is not None and interrupted():
+        raise _IncompleteProcessingError("order_interrupted_capture")
+
+
 def _verifier(
     request: _Processing, opening_at: datetime | None = None
 ) -> MarginCashVerdictVerifier:
@@ -308,19 +346,25 @@ def _verifier(
         session: AsyncSession, pending: MarginCashPendingCapture, now: datetime
     ) -> MarginCashVerdictVerification:
         """Rebuild the claimed receipt using the original deadline and the real write clock."""
+        _require_uninterrupted(request)
         verified = await verify_persisted_margin_cash_cut(
             session, pending, request.receipt, now=now, pin=True
         )
+        _require_account_balance_agreement(request.catalog, verified)
+        if opening_at is None:
+            _require_opening_ledger_agreement(verified)
         history = (
             verified.loan_history
             if opening_at is None
             else await _comparison_window(session, request, opening_at)
         )
-        return MarginCashVerdictVerification(
+        evidence = MarginCashVerdictVerification(
             settled=verified.settled,
             loan_evidence=verified.loan_evidence,
             native_manifest_ref=_manifest(history),
         )
+        _require_uninterrupted(request)
+        return evidence
 
     return verify
 
@@ -329,9 +373,7 @@ async def _prepare_opening(
     request: _Processing, pending: MarginCashPendingCapture, verified: VerifiedMarginCashCut
 ) -> MarginCashOpeningWrite:
     """Create the first generation only, with the exact captured Spot execution prefix."""
-    balances = read_cash_balances(verified.capture.balances(), request.catalog.native_assets)
-    if balances.reason is not None:
-        raise _IncompleteProcessingError(balances.reason)
+    _require_opening_ledger_agreement(verified)
     tip = await request.repository.get_spot_execution_chain_tip(
         request.wallet,
         "kraken",
@@ -472,11 +514,13 @@ async def _prepare_verdict(
 
 async def _prepare(request: _Processing) -> MarginCashOpeningWrite | _PreparedVerdict:
     """Prepare a first opening or a closing from distinct immutable account attempts."""
+    _require_uninterrupted(request)
     async with request.repository.session() as session, session.begin():
         pending = await _candidate(session, request)
         verified = await verify_persisted_margin_cash_cut(
             session, pending, request.receipt, now=request.now, pin=False
         )
+        _require_account_balance_agreement(request.catalog, verified)
         head = await get_margin_cash_opening_head(session, request.wallet)
         if head is None:
             return await _prepare_opening(request, pending, verified)
@@ -520,7 +564,7 @@ async def process_margin_cash_receipt(
         receipt: Exact reference returned by the native collector.
         **options: Exact pending_capture_public_id supplied by the caller, original
             evaluated_at, evaluation_session_id and evaluation_sequence_id, with an
-            explicitly supplied trusted asset_catalog.
+            explicitly supplied trusted asset_catalog and optional order_interrupted guard.
 
     Returns:
         The committed opening or cash verdict, or an incomplete result with no publication.
@@ -544,7 +588,10 @@ async def process_margin_cash_receipt(
             prepared.evaluation, prepared.evidence
         )
         return MarginCashProcessingResult(
-            prepared.evidence.certificate["evaluation_status"], prepared.reason, state_id
+            prepared.evidence.certificate["evaluation_status"],
+            prepared.reason,
+            state_id,
+            prepared.evaluation,
         )
     except (
         RuntimeError,

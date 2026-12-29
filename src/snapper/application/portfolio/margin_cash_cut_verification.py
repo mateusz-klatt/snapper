@@ -24,7 +24,7 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import get_latest_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
-from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_account_clock
+from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_account_snapshot
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +35,7 @@ class VerifiedMarginCashCut:
     settled: SettledMarginCashCapture
     loan_evidence: MarginCashCutLoanEvidence
     loan_history: NativeWindowProof
+    account_balances_json: str
 
 
 async def verify_persisted_margin_cash_cut(
@@ -61,7 +62,8 @@ async def verify_persisted_margin_cash_cut(
         RuntimeError: When the native history, capture or original account authority is unproven.
         ValueError: When durable evidence is malformed.
     """
-    quiet_since = await require_margin_cash_bound_account_clock(session, pending)
+    account = await require_margin_cash_bound_account_snapshot(session, pending, pin_current=pin)
+    quiet_since = account.observed_at
     wallet = pending.scope.wallet_public_id
     primary = await load_margin_receipt_proof(
         session, wallet, receipt, settle_margin_seconds=Decimal(60), pin=pin
@@ -123,4 +125,5 @@ async def verify_persisted_margin_cash_cut(
             trade_balance_credit_line=loan.proof.trade_balance_credit_line,
         ),
         loan_history=native,
+        account_balances_json=account.balances_json,
     )

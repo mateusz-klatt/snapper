@@ -114,7 +114,12 @@ def repository(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 def test_writes_exact_witnesses_and_prints_only_public_uuid(
     repository: MagicMock, tmp_path: Path
 ) -> None:
-    """Pass only typed observations and the explicit revision to the configured repository."""
+    """Pass typed observations and the explicit revision to the configured repository.
+
+    Given: Two independent witness observations and an exact credential revision.
+    When: An operator explicitly confirms the write.
+    Then: The repository receives the typed evidence and the CLI prints the public UUID.
+    """
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(_receipt()), encoding="utf-8")
     result = _invoke(path, _CONFIRM)
@@ -162,7 +167,12 @@ def test_writes_exact_witnesses_and_prints_only_public_uuid(
 def test_refuses_unconfirmed_write_and_invalid_credential_time(
     repository: MagicMock, tmp_path: Path, flags: tuple[str, ...], revision_stamp: str, reason: str
 ) -> None:
-    """Refuse before loading any credential, opening a connection, or attempting a write."""
+    """Refuse before opening a database connection or attempting a write.
+
+    Given: An unconfirmed write or an invalid credential timestamp.
+    When: The operator invokes the witness command.
+    Then: The invocation fails with a bounded message and records no evidence.
+    """
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(_receipt()), encoding="utf-8")
     result = _invoke(path, *flags, revision_stamp=revision_stamp)
@@ -191,7 +201,12 @@ def test_refuses_unconfirmed_write_and_invalid_credential_time(
 def test_refuses_invalid_or_nonindependent_witness(
     repository: MagicMock, tmp_path: Path, field: str, value: JsonValue
 ) -> None:
-    """Require both confirmations, valid digests, UTC timestamps, and independent identities."""
+    """Require both confirmations, valid digests, UTC timestamps, and independent identities.
+
+    Given: An operator receipt with a malformed or nonindependent witness observation.
+    When: The operator confirms and submits the receipt.
+    Then: The CLI issues a generic refusal and leaves the repository untouched.
+    """
     path = tmp_path / "receipt.json"
     receipt = _receipt()
     witnesses = receipt["witnesses"]
@@ -221,7 +236,12 @@ def test_refuses_invalid_or_nonindependent_witness(
 def test_refuses_invalid_receipt_without_echoing_file(
     repository: MagicMock, tmp_path: Path, raw: bytes
 ) -> None:
-    """Refuse image bytes, oversized receipts, invalid JSON, and wrong root shape."""
+    """Refuse image bytes, oversized receipts, invalid JSON, and wrong root shape.
+
+    Given: A file whose contents fail the typed receipt format.
+    When: The operator points the witness command at that file.
+    Then: The CLI refuses the receipt without echoing private file contents.
+    """
     path = tmp_path / "receipt.json"
     path.write_bytes(raw)
     result = _invoke(path, _CONFIRM)
@@ -242,7 +262,12 @@ def test_refuses_invalid_receipt_without_echoing_file(
 def test_refuses_repository_failure_without_echoing_private_details(
     repository: MagicMock, tmp_path: Path, error: Exception
 ) -> None:
-    """Report a generic refusal and dispose the connection pool on any expected write failure."""
+    """Report a generic refusal and dispose the connection pool on a write failure.
+
+    Given: A valid witness receipt and a repository that raises an expected error.
+    When: The confirmed command tries to record the receipt.
+    Then: The CLI redacts the error details and disposes the pool.
+    """
     path = tmp_path / "receipt.json"
     path.write_text(json.dumps(_receipt()), encoding="utf-8")
     repository.record_kraken_spot_loan_witnesses.side_effect = error
@@ -257,7 +282,12 @@ def test_refuses_repository_failure_without_echoing_private_details(
 
 
 def test_inspect_prints_only_digest_and_utc_receipt(repository: MagicMock) -> None:
-    """Verify the credential scope and canonical UTC output without performing any write."""
+    """Verify the credential scope and canonical UTC output without performing any write.
+
+    Given: An exact credential revision and a configured repository with a native receipt.
+    When: The operator inspects the loan account scope.
+    Then: The CLI prints the digest and UTC receipt time and writes no witness evidence.
+    """
     result = _inspect()
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout) == {
@@ -276,7 +306,12 @@ def test_inspect_prints_only_digest_and_utc_receipt(repository: MagicMock) -> No
 def test_inspect_refuses_naive_credential_timestamp_before_using_repository(
     repository: MagicMock,
 ) -> None:
-    """Require the exact expected credential timestamp to be an explicit UTC instant."""
+    """Require the exact expected credential timestamp to be an explicit UTC instant.
+
+    Given: An inspection request with a timezone-naive credential timestamp.
+    When: The operator invokes the read-only CLI.
+    Then: The CLI requests a UTC timestamp without calling the repository.
+    """
     result = _inspect("2026-12-29T12:00:00")
     assert result.exit_code == 1
     assert result.stdout == ""
@@ -297,7 +332,12 @@ def test_inspect_refuses_naive_credential_timestamp_before_using_repository(
     ],
 )
 def test_inspect_refuses_noncanonical_results(repository: MagicMock, answer: object) -> None:
-    """Ensure malformed repository results cannot print an account ID or unknown timestamp."""
+    """Keep malformed repository results out of inspection output.
+
+    Given: A repository result with an invalid account digest or receipt clock.
+    When: The operator inspects the loan account scope.
+    Then: The CLI reports a generic refusal and disposes the pool.
+    """
     repository.inspect_kraken_spot_loan_scope.return_value = answer
     result = _inspect()
     assert result.exit_code == 1
@@ -313,7 +353,12 @@ def test_inspect_refuses_noncanonical_results(repository: MagicMock, answer: obj
     "error", [RuntimeError("private account details"), SQLAlchemyError("private SQL details")]
 )
 def test_inspect_redacts_repository_failures(repository: MagicMock, error: Exception) -> None:
-    """Report one safe refusal and close the pool when the configured read fails."""
+    """Report one safe refusal and close the pool when the configured read fails.
+
+    Given: A configured repository that raises an inspection error with private details.
+    When: The operator attempts to inspect the loan account.
+    Then: The CLI suppresses the private detail and disposes the connection pool.
+    """
     repository.inspect_kraken_spot_loan_scope.side_effect = error
     result = _inspect()
     assert result.exit_code == 1

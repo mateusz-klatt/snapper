@@ -221,6 +221,10 @@ def test_a_capture_waits_for_matching_immutable_ledger_evidence(
 ) -> None:
     """Refuse an early, incomplete, untrusted or foreign receipt.
 
+    Given: The native receipt fails a scope, clock or coverage requirement.
+    When: The writer attempts to settle the retained capture.
+    Then: The receipt cannot become the cut's evidence.
+
     Args:
         proof: One invalid version of a later receipt.
         reason: Refusal code that keeps it out of the writer.
@@ -254,6 +258,10 @@ def test_unstable_or_encumbered_capture_cannot_be_promoted(
     capture: MarginCutCapture, reason: str
 ) -> None:
     """Refuse a capture whose credentials measured a moving or nonflat account.
+
+    Given: The account had a changing execution prefix, open position, order or credit exposure.
+    When: The writer considers the original capture for cash reconciliation.
+    Then: The capture receives the corresponding refusal reason.
 
     Args:
         capture: One invalid version of the account capture.
@@ -346,6 +354,10 @@ def test_equivalent_credential_time_offsets_preserve_exact_scope() -> None:
 def test_prepare_refuses_a_mismatched_capture_scope(scope: MarginCashPendingScope) -> None:
     """Keep a private read from crossing an account or credential boundary.
 
+    Given: The account read and its proposed persistence scope disagree.
+    When: The writer prepares the pending capture.
+    Then: The foreign scope is rejected before anything is stored.
+
     Args:
         scope: Stored scope whose expected identity differs from the read.
     """
@@ -365,6 +377,10 @@ def test_prepare_refuses_a_mismatched_capture_scope(scope: MarginCashPendingScop
 )
 def test_invalid_pending_payload_cannot_prove_absent_orders(replacement: JsonObject) -> None:
     """Reject missing or corrupted raw evidence instead of treating it as empty.
+
+    Given: A durable capture is missing a required reply or contains malformed evidence.
+    When: The writer restores it for settlement.
+    Then: The capture cannot establish absent working orders or credit.
 
     Args:
         replacement: One invalid field copied into the persisted capture payload.

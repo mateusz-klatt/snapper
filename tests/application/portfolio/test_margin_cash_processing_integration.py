@@ -1,5 +1,6 @@
 """Exercise two real Kraken Spot cash processing cycles through SQLite."""
 
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import replace
@@ -41,6 +42,7 @@ from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationState
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
@@ -49,14 +51,17 @@ from tests.data.test_margin_cash_verdict_store import _account_observation
 from tests.data.test_margin_cash_verdict_store import _account_state
 from tests.data.test_margin_cash_verdict_store import _seed_scope
 from tests.data.test_venue_ledger_repository import _cursor
+from tests.data.test_venue_ledger_repository import _entry
 
 _CATALOG = MarginCashAssetCatalog(
     native_assets={
         "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4, "status": "enabled"},
     },
     native_pairs={},
+    normalized_currency_codes={"ZEUR": "EUR"},
 )
-_BALANCES = '{"ZEUR":{"balance":"10.0000","hold_trade":"0.0000"}}'
+_BALANCE_TOTAL = "10.0000"
+_AUTHORITY = timedelta(minutes=5)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +76,16 @@ class _Run:
 
 
 @dataclass(frozen=True, slots=True)
+class _Posting:
+    """One native posting and its final per-asset balance within a cycle."""
+
+    second: int
+    balance: str
+    ledger_type: str = "trade"
+    subtype: str = "tradespot"
+
+
+@dataclass(frozen=True, slots=True)
 class _Cycle:
     """Relative times and exact attempt identity for a complete native pass."""
 
@@ -78,6 +93,9 @@ class _Cycle:
     account_read: int
     logical_start: int
     end: int
+    native_total: str = _BALANCE_TOTAL
+    observed_total: str = _BALANCE_TOTAL
+    posting: _Posting | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,16 +166,12 @@ async def _retain(
     """Append the actual observation, temporal account state, and raw capture."""
     scope = run.scope
     read_at = run.origin + timedelta(seconds=cycle.account_read, microseconds=125_000)
-    authority = read_at + timedelta(minutes=5)
+    authority = read_at + _AUTHORITY
     async with run.repository.session() as session, session.begin():
-        if prior is not None:
-            old = await session.get(VenueAccountState, prior.pending.venue_account_state_id)
-            assert old is not None
-            old.known_to = read_at
-            await session.flush()
-        account = _account_state(cycle.attempt, read_at, authority, known_to=KNOWN_TO_MAX)
-        session.add_all([_account_observation(account), account])
-        await session.flush()
+        account = await _store_ordinary_account(
+            session, cycle.attempt, read_at, cycle.observed_total, prior
+        )
+        total = cycle.native_total
         capture = MarginCutCapture(
             wallet_public_id=scope.wallet_public_id,
             scope=NativeLedgerScope(
@@ -169,8 +183,8 @@ async def _retain(
             watermark_after=0,
             started_at=read_at + timedelta(seconds=1),
             completed_at=read_at + timedelta(seconds=5),
-            balances_json=_BALANCES,
-            trade_balance=KrakenTradeBalance("10.00", "10.00", "0", "0", "0", "0", None, "0.00"),
+            balances_json=json.dumps({"ZEUR": {"balance": total, "hold_trade": "0.0000"}}),
+            trade_balance=KrakenTradeBalance(total, total, "0", "0", "0", "0", None, "0.00"),
             position_ids=(),
             order_ids=(),
         )
@@ -189,6 +203,37 @@ async def _retain(
     return pending
 
 
+async def _store_ordinary_account(
+    session: AsyncSession,
+    attempt: int,
+    read_at: datetime,
+    observed_total: str,
+    prior: _RecordedCycle | None,
+) -> VenueAccountState:
+    """Persist the normalized account snapshot and its immutable observation together."""
+    if prior is not None:
+        old = await session.get(VenueAccountState, prior.pending.venue_account_state_id)
+        assert old is not None
+        old.known_to = read_at
+        await session.flush()
+    account = _account_state(attempt, read_at, read_at + _AUTHORITY, known_to=KNOWN_TO_MAX)
+    total = float(observed_total)
+    account.balances_json = json.dumps(
+        [
+            {
+                "currency": "EUR",
+                "total": total,
+                "free": total,
+                "used": 0.0,
+                "total_decimal": observed_total,
+            }
+        ]
+    )
+    session.add_all([_account_observation(account), account])
+    await session.flush()
+    return account
+
+
 async def _ledger_receipt(
     run: _Run, cycle: _Cycle, prior: _RecordedCycle | None
 ) -> MarginLedgerPass:
@@ -203,6 +248,7 @@ async def _ledger_receipt(
     terminal_id = str(uuid7())
     logical_start = int(run.origin.timestamp()) + cycle.logical_start
     wire_end = int(run.origin.timestamp()) + cycle.end
+    entries = _native_entries(run, cycle.posting, terminal_id, completed_at)
     writer_window = VenueLedgerNativeWindowRead(
         start_second=logical_start - 1,
         end_second=wire_end,
@@ -211,7 +257,7 @@ async def _ledger_receipt(
         scope=native,
         resume_token=None,
         next_token=None,
-        pages=(VenueLedgerNativePageRead(None, None, (), requested_at, completed_at),),
+        pages=(VenueLedgerNativePageRead(None, None, entries, requested_at, completed_at),),
         expected_previous_observation_id=(
             prior.receipt.observation_id if prior is not None else None
         ),
@@ -221,7 +267,7 @@ async def _ledger_receipt(
         wallet_public_id=scope.wallet_public_id,
         boundary_watermark=0,
         reported_count=None,
-        ingested_count=0,
+        ingested_count=len(entries),
         pass_started_at=started_at,
         observed_at=completed_at,
         observation_id=terminal_id,
@@ -229,8 +275,24 @@ async def _ledger_receipt(
         trade_balance_observed_at=None,
         window_read=writer_window,
     )
-    assert await run.repository.commit_venue_ledger_pass((), cursor) == 0
+    assert await run.repository.commit_venue_ledger_pass(entries, cursor) == len(entries)
     return MarginLedgerPass(terminal_id, native, wire_end, None, started_at, completed_at)
+
+
+def _native_entries(
+    run: _Run, posting: _Posting | None, terminal_id: str, completed_at: datetime
+) -> tuple[VenueLedgerInsertRow, ...]:
+    """Build native page rows using the same scope and clock as the terminal receipt."""
+    if posting is None:
+        return ()
+    entry = _entry(str(uuid7()), "1.0000", terminal_id)
+    entry["wallet_public_id"] = run.scope.wallet_public_id
+    entry["ledger_time_text"] = str(int(run.origin.timestamp()) + posting.second)
+    entry["observed_at"] = completed_at
+    entry["ledger_type"] = posting.ledger_type
+    entry["subtype"] = posting.subtype
+    entry["balance_text"] = posting.balance
+    return (entry,)
 
 
 async def _record_cycle(
@@ -368,3 +430,49 @@ async def test_two_cycles_publish_an_authoritative_match_for_the_exact_pending_i
     assert view.venue_account_observation_id == last.pending.venue_account_observation_id
     assert view.expected == {"assets": {"ZEUR": {"total": "10.0000"}}}
     assert view.actual == {"assets": {"ZEUR": {"total": "10.0000", "ledger_total": "10.0000"}}}
+
+
+@pytest.mark.parametrize(
+    ("observed_total", "agrees"),
+    [(_BALANCE_TOTAL, True), ("12.5000", False)],
+)
+async def test_later_ordinary_observation_preserves_or_demotes_cash_authority(
+    run: _Run, observed_total: str, agrees: bool
+) -> None:
+    """Keep the matched verdict's original authority conditional on later account evidence.
+
+    Given: A stored authoritative match with its original closing observation and deadline.
+    When: A later ordinary account observation reports an equal or contradictory EUR total.
+    Then: An equal observation preserves the earlier deadline and a contradiction demotes authority.
+    """
+    wallet = run.scope.wallet_public_id
+    first = await _record_cycle(run, _Cycle(1, 90, 0, 105))
+    assert await _process(
+        run, first.receipt, first.pending.public_id, 1
+    ) == MarginCashProcessingResult("opening_recorded")
+    last = await _record_cycle(run, _Cycle(2, 180, 105, 195), first)
+    matched = await _process(run, last.receipt, last.pending.public_id, 2)
+    assert matched.status == "matched", matched.reason
+    (before,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+    original_view = build_portfolio_reconciliation_view(before, datetime.now(UTC))
+    assert original_view.is_authoritative
+    assert original_view.authoritative_until == last.pending.authoritative_until
+
+    read_at = run.origin + timedelta(seconds=262)
+    newer_deadline = read_at + _AUTHORITY
+    assert read_at > last.receipt.observed_at and newer_deadline > last.pending.authoritative_until
+    async with run.repository.session() as session, session.begin():
+        await _store_ordinary_account(session, 3, read_at, observed_total, last)
+
+    (after,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+    view = build_portfolio_reconciliation_view(after, datetime.now(UTC))
+    assert view.is_authoritative is agrees
+    assert after["state"] is not None
+    assert after["state"]["current_evaluation_status"] == "matched"
+    if agrees:
+        assert view.effective_status == "matched"
+        assert view.venue_account_observation_id == last.pending.venue_account_observation_id
+        assert view.authoritative_until == last.pending.authoritative_until
+    else:
+        assert view.evaluation_status == view.effective_status == "incomplete"
+        assert view.error == "margin_cash_authority_unavailable"

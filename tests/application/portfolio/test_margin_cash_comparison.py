@@ -154,7 +154,12 @@ def _assert_incomplete(request: MarginCashComparisonRequest, reason: str) -> Non
 
 
 def test_plain_spot_trade_matches_and_retains_native_order() -> None:
-    """Use the verified interval only and preserve the supplied order of same-time asset legs."""
+    """Use the verified interval and preserve the supplied order of asset legs.
+
+    Given: Two Spot trade legs at the same time and a posting at the opening cutoff.
+    When: The supplied native postings are compared with the local execution.
+    Then: The trade balances match and the manifest preserves the supplied leg order.
+    """
     leading_deposit = replace(
         _EUR, venue_ledger_id="leading", ledger_time_text="100", ledger_type="deposit"
     )
@@ -172,7 +177,12 @@ def test_plain_spot_trade_matches_and_retains_native_order() -> None:
 
 
 def test_independent_closing_balance_mismatch_is_retained() -> None:
-    """Report exact cash figures when the certified moves and closing inventory disagree."""
+    """Report exact cash figures when the certified moves and closing inventory disagree.
+
+    Given: Exact local and native trade legs, and a different closing account total.
+    When: The account snapshot is compared with the verified trade interval.
+    Then: The mismatch retains both replay totals and the exact venue balance.
+    """
     capture = replace(_CLOSING.capture, balances_json=_balances("95.0991", "5.00000000"))
     certificate = compare_margin_cash(replace(_REQUEST, closing=replace(_CLOSING, capture=capture)))
     assert (certificate.status, certificate.reason) == ("mismatched", "closing_balance_mismatch")
@@ -183,7 +193,12 @@ def test_independent_closing_balance_mismatch_is_retained() -> None:
 
 
 def test_unchanged_execution_prefix_matches_with_no_movements() -> None:
-    """Certify a covered empty interval with equal explicit snapshots."""
+    """Certify a covered empty interval with equal explicit snapshots.
+
+    Given: Equal account snapshots and complete coverage with no executions or postings.
+    When: The closing snapshot is compared with the opening snapshot.
+    Then: The unchanged watermark and empty native movement set accompany a match.
+    """
     closing = _cut(120, 4, _CLOSING_RECEIPT, _OPENING.capture.balances_json)
     certificate = compare_margin_cash(
         replace(
@@ -233,7 +248,12 @@ def test_unchanged_execution_prefix_matches_with_no_movements() -> None:
     ],
 )
 def test_unproven_native_coverage_is_incomplete(native: NativeWindowProof, reason: str) -> None:
-    """Refuse missing coverage, foreign evidence, corrupt receipts and non-Spot movements."""
+    """Refuse missing coverage, foreign evidence, corrupt receipts and non-Spot movements.
+
+    Given: A native window with a missing or invalid coverage requirement.
+    When: The two cuts are compared with that window.
+    Then: Comparison returns the specific refusal without exact cash totals.
+    """
     _assert_incomplete(replace(_REQUEST, native_window=native), reason)
 
 
@@ -294,7 +314,12 @@ def test_unproven_native_coverage_is_incomplete(native: NativeWindowProof, reaso
 def test_closing_cut_requires_local_spot_evidence(
     closing: MarginCashComparisonCut, reason: str
 ) -> None:
-    """Validate the cut's own evidence independent of the window's certification flag."""
+    """Require local Spot evidence even when the window is certified.
+
+    Given: A certified window and a closing cut with a missing or inconsistent fact.
+    When: The processor compares the closing cut with a verified opening.
+    Then: The closing evidence produces a specific incomplete result.
+    """
     _assert_incomplete(replace(_REQUEST, closing=closing), reason)
 
 
@@ -313,11 +338,21 @@ def test_closing_cut_requires_local_spot_evidence(
 def test_execution_prefix_and_decimal_evidence_are_required(
     executions: tuple[LocalCashExecutionRow, ...], reason: str
 ) -> None:
-    """Keep local gaps, leverage, missing raw decimals and absent reference IDs incomplete."""
+    """Keep incomplete or margined local executions from certifying cash.
+
+    Given: Local execution evidence with a gap, unsupported leverage, or missing raw data.
+    When: The execution prefix is compared with the trusted ledger interval.
+    Then: The result names the unsupported execution evidence and carries no comparisons.
+    """
     _assert_incomplete(replace(_REQUEST, executions=executions), reason)
 
 
 def test_unresolved_native_market_metadata_refuses_comparison() -> None:
-    """Require the catalog provenance data consumed by the existing asset mapper."""
+    """Require the catalog provenance data consumed by the existing asset mapper.
+
+    Given: A cash interval with an execution and exact native amount evidence.
+    When: The asset catalog or pair map is missing.
+    Then: The result identifies the missing native metadata and withholds comparison.
+    """
     _assert_incomplete(replace(_REQUEST, native_assets={}), "unknown_asset")
     _assert_incomplete(replace(_REQUEST, native_pairs={}), "unknown_pair")
