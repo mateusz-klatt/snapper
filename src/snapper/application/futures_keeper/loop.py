@@ -43,6 +43,8 @@ from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import choose_wish
+from snapper.application.futures_keeper.settings import is_strategy_window_active
+from snapper.application.futures_keeper.settings import next_strategy_reservation_start
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
@@ -573,6 +575,16 @@ class FuturesTargetKeeper:
             book.stored.extend(book.unsaved)
             book.unsaved.clear()
 
+    def _opening_deadline(self, is_opening: bool, ctx: _StepContext) -> datetime | None:
+        """Return the effective venue deadline for an opening order, clamped to strategy start."""
+        if not is_opening or ctx.manual.expires_at is None:
+            return None
+        assert ctx.brief.target is not None
+        return min(
+            ctx.manual.expires_at,
+            next_strategy_reservation_start(ctx.brief.target, self._clock()),
+        )
+
     async def _carry_out(
         self, desk: _Desk, book: _Book, step: KeeperRecord, ctx: _StepContext
     ) -> None:
@@ -588,7 +600,7 @@ class FuturesTargetKeeper:
             return
         if not is_opening:
             await self._mark_manual_closing(step, manual)
-        expires_at = manual.expires_at if is_opening else None
+        expires_at = self._opening_deadline(is_opening, ctx)
         send_call = (
             desk.venue.send(step, expires_at=expires_at)
             if expires_at is not None
@@ -729,7 +741,17 @@ class FuturesTargetKeeper:
             or manual_open.expires_at is None
             or now.astimezone(UTC) < manual_open.expires_at
         )
-        if is_alone and is_wanted and within_expiry and now - step.happened_at <= SEND_WINDOW:
+        strategy_clear = True
+        if manual_open is not None:
+            assert ctx.brief.target is not None
+            strategy_clear = not is_strategy_window_active(ctx.brief.target, now)
+        if (
+            is_alone
+            and is_wanted
+            and within_expiry
+            and strategy_clear
+            and now - step.happened_at <= SEND_WINDOW
+        ):
             return True
         dropped = KeeperRecord(
             step.order, EXPIRED, step.side, _NOTHING, now, reason="the order did not leave"
@@ -742,7 +764,11 @@ class FuturesTargetKeeper:
             drop_reason = (
                 "live_halt_latched"
                 if newest is not None and newest.obstacle == "the stop is set"
-                else ("strategy_conflict" if not is_alone else "order_dropped_before_send")
+                else (
+                    STRATEGY_CONFLICT_REASON
+                    if (not is_alone or not strategy_clear)
+                    else "order_dropped_before_send"
+                )
             )
             await _ask(
                 "settling dropped manual open",

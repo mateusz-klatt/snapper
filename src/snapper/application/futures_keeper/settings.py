@@ -359,6 +359,29 @@ def is_strategy_window_active(target: KeeperTarget, now: datetime) -> bool:
     return False
 
 
+def next_strategy_reservation_start(target: KeeperTarget, now: datetime) -> datetime:
+    """Return the earliest UTC strategy reservation start strictly after ``now``.
+
+    Used to clamp an admissible live manual open's venue deadline so an in-flight
+    request cannot execute at Kraken after the strategy reservation begins.
+
+    Args:
+        target: Validated contract target with plan timezone and opening schedule.
+        now: Current aware timestamp.
+
+    Returns:
+        Earliest UTC ``open_from - LONGEST_MANUAL_TEST`` strictly greater than ``now``.
+    """
+    plan = target.plan
+    now_utc = now.astimezone(UTC)
+    day = now_utc.astimezone(plan.zone).date()
+    boundary = plan.moment(day, plan.open_from).astimezone(UTC) - LONGEST_MANUAL_TEST
+    while boundary <= now_utc:
+        day += timedelta(days=1)
+        boundary = plan.moment(day, plan.open_from).astimezone(UTC) - LONGEST_MANUAL_TEST
+    return boundary
+
+
 def choose_wish(
     rounds: Sequence[KeeperRound],
     request: KeeperRequest | None,

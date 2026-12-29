@@ -33,6 +33,9 @@ from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.application.futures_keeper.settings import LONGEST_MANUAL_TEST
+from snapper.application.futures_keeper.settings import next_strategy_reservation_start
+from snapper.application.futures_keeper.settings import read_target
 from snapper.application.notify import live_halt_paging
 from snapper.application.notify.live_halt_paging import LiveHaltPagingScanner
 from snapper.application.trade.live_halt import LiveHaltRequestError
@@ -62,6 +65,8 @@ from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.futures_target_keeper_venue import ID_IN_USE
+from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
 from snapper.core.types import TradeSideEnum
@@ -966,3 +971,173 @@ async def test_race_stop_after_final_read_with_in_flight_kraken_submission(
     assert kraken.sizes[ETH] == Decimal(0)
     final_open = await tables.get_live_request(stored.public_id)
     assert final_open is not None and final_open.status == "closed"
+
+
+async def test_final_fence_refuses_manual_open_crossing_strategy_reservation_boundary(
+    sqlite_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a bound-but-unsent manual open when the clock crosses strategy reservation start.
+
+    Given: A manual open admitted 100 ms before ``open_from - LONGEST_MANUAL_TEST`` whose
+        fake clock advances +100 ms into the strategy reservation before the final DB reread.
+    When: ``FuturesTargetKeeper.make_pass`` reaches ``_may_open``'s final pre-send fence.
+    Then: No order is sent to Kraken, an ``EXPIRED`` record is written, and the manual open
+        settles terminally as ``refused`` with ``strategy_conflict``.
+    """
+    settings = _live_settings()
+    tables = KeeperTables(sqlite_repo, settings)
+    target = read_target({ETH: TARGET}, scope_of())
+    assert target is not None
+    boundary = (
+        target.plan.moment(at("12:00").date(), target.plan.open_from).astimezone(UTC)
+        - LONGEST_MANUAL_TEST
+    )
+    clock = FakeClock(boundary - timedelta(milliseconds=100))
+    kraken = FakeKraken(FakeTables(), clock)
+    stored = await tables.enqueue_live_open(
+        _open_request(now=clock(), valid_for=timedelta(minutes=2)), now=clock()
+    )
+    real_read = tables.read_instructions
+    reads = 0
+
+    async def cross_boundary_on_reread() -> object:
+        """Advance fake clock +200 ms past strategy reservation start at final reread."""
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            clock.now = boundary + timedelta(milliseconds=100)
+        return await real_read()
+
+    monkeypatch.setattr(tables, "read_instructions", cross_boundary_on_reread)
+    await FuturesTargetKeeper(tables, kraken, WALLET, clock).make_pass()
+
+    assert kraken.sent == []
+    final_req = await tables.get_live_request(stored.public_id)
+    assert final_req is not None
+    assert final_req.status == "refused"
+    assert final_req.refusal_code == STRATEGY_CONFLICT_REASON
+    records = (await tables.load("live")).get(scope_of(), [])
+    assert [rec.event for rec in records] == [SENT, EXPIRED]
+
+
+async def test_venue_deadline_clamped_to_next_strategy_reservation_boundary(
+    sqlite_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clamp an admissible manual open's venue deadline to the upcoming strategy reservation.
+
+    Given: A manual open admissible 5 seconds before ``open_from - LONGEST_MANUAL_TEST`` with
+        a 2-minute request expiry extending past that reservation boundary.
+    When: ``FuturesTargetKeeper.make_pass`` sends the opening order.
+    Then: ``venue.send`` receives ``expires_at`` clamped to the exact strategy reservation start,
+        and ``next_strategy_reservation_start`` rolls to tomorrow after today's boundary passes.
+    """
+    settings = _live_settings()
+    tables = KeeperTables(sqlite_repo, settings)
+    target = read_target({ETH: TARGET}, scope_of())
+    assert target is not None
+    boundary = (
+        target.plan.moment(at("12:00").date(), target.plan.open_from).astimezone(UTC)
+        - LONGEST_MANUAL_TEST
+    )
+    clock = FakeClock(boundary - timedelta(seconds=5))
+    kraken = FakeKraken(FakeTables(), clock)
+
+    async def send_with_db(record: KeeperRecord, *, expires_at: datetime | None = None) -> object:
+        """Sync SQLite records before FakeKraken execution."""
+        kraken.tables.records = (await tables.load("live")).get(scope_of(), [])
+        return await FakeKraken.send(kraken, record, expires_at=expires_at)
+
+    monkeypatch.setattr(kraken, "send", send_with_db)
+    await tables.enqueue_live_open(
+        _open_request(now=clock(), valid_for=timedelta(minutes=2)), now=clock()
+    )
+    await FuturesTargetKeeper(tables, kraken, WALLET, clock).make_pass()
+
+    assert len(kraken.sent) == 1
+    assert kraken.sent_deadlines == [boundary]
+    tomorrow_boundary = next_strategy_reservation_start(target, boundary)
+    assert tomorrow_boundary > boundary
+    assert tomorrow_boundary.date() == boundary.date() + timedelta(days=1)
+
+
+async def test_close_journal_save_failure_and_restart_recovers_exact_close_identity_under_halt(
+    sqlite_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Recover exact deterministic close identity and fill after failed journal save and restart.
+
+    Given: An open live manual round under an active live halt with a scoped child close request
+        whose initial ``SENT`` journal save times out while Kraken executes the reduce-only close
+        and drops the acknowledgement, followed immediately by an executor restart.
+    When: The database recovers and the restarted keeper runs subsequent passes under halt.
+    Then: The restarted keeper re-derives the exact same close ``client_order_id``, receives
+        ``ID_IN_USE`` without double execution, recovers the exact fill from Kraken, and marks
+        both parent and child requests terminally ``closed``.
+    """
+    settings = _live_settings()
+    tables = KeeperTables(sqlite_repo, settings)
+    clock = FakeClock(at("12:00"))
+    kraken = FakeKraken(FakeTables(), clock)
+    seen_cids: set[str] = set()
+
+    async def idempotent_send(
+        record: KeeperRecord, *, expires_at: datetime | None = None
+    ) -> KeeperAnswer:
+        """Return ID_IN_USE on duplicate client_order_id just like Kraken Futures."""
+        cid = record.order.client_order_id
+        if cid in seen_cids:
+            kraken.sent.append(record)
+            return KeeperAnswer(None, ID_IN_USE)
+        seen_cids.add(cid)
+        kraken.tables.records = (await tables.load("live")).get(scope_of(), [])
+        return await FakeKraken.send(kraken, record, expires_at=expires_at)
+
+    monkeypatch.setattr(kraken, "send", idempotent_send)
+    stored = await tables.enqueue_live_open(_open_request(now=clock()), now=clock())
+    keeper = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    await keeper.make_pass()
+    assert kraken.sizes[ETH] == Decimal("0.005")
+
+    await stop_live_trading(sqlite_repo, "halt before close", SYSTEM_ACTOR)
+    close_req = await tables.enqueue_live_close(
+        NewKeeperCloseRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            parent_open_public_id=stored.public_id,
+            idempotency_key=f"close-fail-save-{uuid7()}",
+            allow_operator_override=True,
+        ),
+        now=clock(),
+    )
+
+    real_save = tables.save
+    monkeypatch.setattr(tables, "save", AsyncMock(side_effect=TimeoutError("db down")))
+    kraken.problem = "no_reply"
+    clock.move_to("12:01")
+    await keeper.make_pass()
+    assert kraken.sizes[ETH] == Decimal(0)
+    assert len(kraken.sent) == 2
+    first_close_cid = kraken.sent[1].order.client_order_id
+    db_records_before_restart = (await tables.load("live")).get(scope_of(), [])
+    assert all(rec.order.purpose == "open" for rec in db_records_before_restart)
+
+    monkeypatch.setattr(tables, "save", real_save)
+    kraken.problem = None
+    restarted = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+    for moment in ("12:02", "12:02:20", "12:03:30", "12:03:50"):
+        clock.move_to(moment)
+        await restarted.make_pass()
+
+    assert kraken.sizes[ETH] == Decimal(0)
+    close_sends = [rec for rec in kraken.sent if rec.order.purpose == "close"]
+    assert len(close_sends) == 2
+    assert close_sends[0].order.client_order_id == close_sends[1].order.client_order_id
+    recovered = (await tables.load("live")).get(scope_of(), [])
+    assert any(
+        rec.order.client_order_id == first_close_cid and rec.event.startswith("fill:")
+        for rec in recovered
+    )
+    final_open = await tables.get_live_request(stored.public_id)
+    final_close = await tables.get_live_request(close_req.public_id)
+    assert final_open is not None and final_open.status == "closed"
+    assert final_close is not None and final_close.status == "closed"
