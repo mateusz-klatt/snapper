@@ -45,9 +45,9 @@ LIVE_HALT_ALERT_TYPE: Final[str] = "live_halt_latched"
 LIVE_HALT_SCAN_INTERVAL_SECONDS: Final[float] = 5.0
 _FOLLOW_UP_DEADLINE: Final = timedelta(minutes=5)
 _PROTECTION_DETAIL_TIMEOUT_SECONDS: Final[float] = 5.0
-"""Total monotonic time budget for all protection-detail reads in one scan pass."""
+"""Time budget for the active stop, and separately for all released stops in one scan."""
 _MAX_STOPS_PER_BUDGET_SLICE: Final[int] = 5
-"""Maximum stops dividing a pass budget before rotation takes over on the next scan."""
+"""Maximum released stops dividing the released budget before rotation carries to the next scan."""
 _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -556,6 +556,12 @@ def _scoped_protection(protection: HaltProtection, wallets: set[str]) -> HaltPro
     )
 
 
+def _is_task_cancelling() -> bool:
+    """Return True only when the running asyncio task itself is being cancelled."""
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 async def _bounded_read[T](
     coro: Awaitable[T],
     *,
@@ -564,21 +570,34 @@ async def _bounded_read[T](
     episode_id: str,
     label: str,
 ) -> T:
-    """Run one detail read within ``timeout_seconds``, falling back on error.
+    """Run one read within ``timeout_seconds``, treating read-only failures as missing.
+
+    Re-raises ``CancelledError`` only when the scanner's own task is being
+    cancelled; a read cancelled on its own counts as missing for that stop.
 
     Args:
-        coro: Detail-read coroutine to await.
-        timeout_seconds: Per-stop timeout slice in seconds.
-        fallback: Incomplete sentinel returned on timeout or unexpected error.
-        episode_id: Halt episode identifier for warning logs.
-        label: Short description of the read for warning logs.
+        coro: Read coroutine to await.
+        timeout_seconds: Timeout limit in seconds.
+        fallback: Missing sentinel returned on timeout, isolated cancel, or error.
+        episode_id: Halt episode identifier for error logs.
+        label: Short description of the read for error logs.
 
     Returns:
-        The read result, or ``fallback`` when the read times out or fails.
+        The read result, or ``fallback`` when the read times out, cancels on
+        its own, or fails.
     """
     try:
         async with asyncio.timeout(timeout_seconds):
             return await coro
+    except asyncio.CancelledError:
+        if _is_task_cancelling():
+            raise
+        logger.error(
+            "live_halt_paging: {} read for {} cancelled, continuing pass",
+            label,
+            episode_id,
+        )
+        return fallback
     except Exception as exc:
         logger.error(
             "live_halt_paging: {} read for {} failed ({}), continuing pass",
@@ -663,44 +682,77 @@ class LiveHaltPagingScanner:
     async def _follow_up(
         self, episodes: list[LatchedEpisode], recipients: dict[str, str | None], now: datetime
     ) -> None:
-        """Report what each stop has left, with one time budget for all detail reads.
+        """Report what each stop has left: active stop first in full, then released stops.
 
-        The active stop always runs first so a released stop cannot delay its alert.
-        Released stops rotate least-recently-read first; that turn order lives in
-        memory and starts again after every process restart. The pass budget is
-        divided across stops that need details so a hanging read on one stop cannot
-        starve the others, and any failure at one stop is contained so remaining
-        stops still run in the same pass. Only the reads count. A slow look at the
-        pages of one recipient must not keep the details from the others.
+        The active stop always runs first and completely with its full five-second
+        detail budget (details, protection alerts, and revoked-kept alerts), never
+        waiting behind released-stop lookups or reads. Released stops then share a
+        separate budget of their own, least-recently-read first, with a per-stop
+        limit covering both sent-page lookups and detail reads. The released-stop
+        turn order lives in memory and starts again after every process restart.
+        Only the reads count for the active stop: a slow look at sent pages must
+        not keep details from recipients.
         """
-        ordered = sorted(
-            episodes,
-            key=lambda ep: (
-                not ep.active,
-                self._last_detail_read_at.get(ep.episode_id, _NEVER_READ),
-            ),
+        active_episodes = [ep for ep in episodes if ep.active]
+        released_episodes = sorted(
+            (ep for ep in episodes if not ep.active),
+            key=lambda ep: self._last_detail_read_at.get(ep.episode_id, _NEVER_READ),
         )
-        needing_details: list[LatchedEpisode] = []
-        for episode in ordered:
-            if await self._protection_page_needed(episode, recipients):
-                needing_details.append(episode)
-        remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
-        min_slice = _PROTECTION_DETAIL_TIMEOUT_SECONDS / _MAX_STOPS_PER_BUDGET_SLICE
-        for idx, episode in enumerate(needing_details):
-            if remaining <= 0.0:
-                break
-            left = len(needing_details) - idx
-            budget = min(remaining, max(remaining / left, min_slice))
-            self._last_detail_read_at[episode.episode_id] = now
-            started = time.monotonic()
-            details = await self._read_details(episode, budget)
-            remaining -= time.monotonic() - started
+        for episode in active_episodes:
+            await self._follow_up_active(episode, recipients, now)
+        await self._follow_up_released(released_episodes, recipients, now)
+
+    async def _follow_up_active(
+        self, episode: LatchedEpisode, recipients: dict[str, str | None], now: datetime
+    ) -> None:
+        """Handle one active stop completely with its full detail budget."""
+        if await self._protection_page_needed(episode, recipients):
+            details = await self._read_details(episode, _PROTECTION_DETAIL_TIMEOUT_SECONDS)
             await self._run_stop_step(
                 episode.episode_id,
                 "protection paging",
                 self._page_protection(episode, recipients, now, details),
             )
-        for episode in ordered:
+        await self._run_stop_step(
+            episode.episode_id,
+            "revoked kept orders",
+            self._page_revoked_kept_orders(episode, now),
+        )
+
+    async def _follow_up_released(
+        self,
+        released_episodes: list[LatchedEpisode],
+        recipients: dict[str, str | None],
+        now: datetime,
+    ) -> None:
+        """Handle released stops under their own rotating budget after the active stop."""
+        remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
+        min_slice = _PROTECTION_DETAIL_TIMEOUT_SECONDS / _MAX_STOPS_PER_BUDGET_SLICE
+        for idx, episode in enumerate(released_episodes):
+            if remaining > 0.0:
+                left = len(released_episodes) - idx
+                budget = min(remaining, max(remaining / left, min_slice))
+                self._last_detail_read_at[episode.episode_id] = now
+                started = time.monotonic()
+                needed = await _bounded_read(
+                    self._protection_page_needed(episode, recipients),
+                    timeout_seconds=budget,
+                    fallback=False,
+                    episode_id=episode.episode_id,
+                    label="sent-page lookup",
+                )
+                elapsed_lookup = time.monotonic() - started
+                remaining -= elapsed_lookup
+                read_budget = budget - elapsed_lookup
+                if needed and read_budget > 0.0:
+                    read_started = time.monotonic()
+                    details = await self._read_details(episode, read_budget)
+                    remaining -= time.monotonic() - read_started
+                    await self._run_stop_step(
+                        episode.episode_id,
+                        "protection paging",
+                        self._page_protection(episode, recipients, now, details),
+                    )
             await self._run_stop_step(
                 episode.episode_id,
                 "revoked kept orders",
