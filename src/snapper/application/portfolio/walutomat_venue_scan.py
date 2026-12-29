@@ -23,6 +23,7 @@ from collections import Counter
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from decimal import Context
@@ -122,6 +123,10 @@ _EXACT_ARITHMETIC_CONTEXT: Final = Context(
 )
 _EXTERNAL_NON_ORDER_OPERATIONS: Final[frozenset[str]] = frozenset(
     {"PAYIN", "PAYOUT", "TRANSFER", "DIRECT_FX"}
+)
+_ATTRIBUTION_OPERATIONS: Final = _EXTERNAL_NON_ORDER_OPERATIONS | {_MARKET_FX, _COMMISSION}
+_ATTRIBUTION_REFUSALS: Final[frozenset[WalutomatScanRefusal]] = frozenset(
+    {"api_attributed_unknown_order_id", "foreign_or_unknown_submit_id_on_venue"}
 )
 _SETTLED_COMMAND_STATUSES: Final[frozenset[str]] = frozenset(
     {
@@ -284,6 +289,92 @@ class _CommandClassification:
     refusals: frozenset[WalutomatScanRefusal]
 
 
+@dataclass(frozen=True, order=True)
+class _HistoryAttributionKey:
+    """Group the refusal pair without retaining private row identifiers or values."""
+
+    scope: str
+    operation_type: str
+    utc_day: str
+    refusals: tuple[WalutomatScanRefusal, ...]
+
+
+type _HistoryAttributionCounts = tuple[tuple[_HistoryAttributionKey, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryAttributionIdentifierCounts:
+    """Retain counts, with no raw identifiers in the returned report."""
+
+    distinct_transaction_ids: int = 0
+    distinct_order_ids: int = 0
+    distinct_submit_ids: int = 0
+    missing_transaction_ids: int = 0
+    missing_order_ids: int = 0
+    missing_submit_ids: int = 0
+
+    def to_public_log_summary(self) -> JsonObject:
+        """Render integer counts of present distinct IDs and rows missing each ID."""
+        return {
+            "distinct_transaction_ids": self.distinct_transaction_ids,
+            "distinct_order_ids": self.distinct_order_ids,
+            "distinct_submit_ids": self.distinct_submit_ids,
+            "missing_transaction_ids": self.missing_transaction_ids,
+            "missing_order_ids": self.missing_order_ids,
+            "missing_submit_ids": self.missing_submit_ids,
+        }
+
+
+@dataclass(slots=True)
+class _AttributionIdentifierTally:
+    """Remember distinct identifiers only during the pure evaluation."""
+
+    distinct: set[str] = field(default_factory=set)
+    missing: int = 0
+
+    def record(self, value: str | None) -> None:
+        """Count an absent or invalid identifier as missing."""
+        if is_venue_order_id(value):
+            self.distinct.add(value)
+        else:
+            self.missing += 1
+
+
+@dataclass(slots=True)
+class _HistoryAttributionTally:
+    """Accumulate grouped refusals and transient identifier sets together."""
+
+    groups: Counter[_HistoryAttributionKey] = field(default_factory=Counter)
+    transactions: _AttributionIdentifierTally = field(default_factory=_AttributionIdentifierTally)
+    orders: _AttributionIdentifierTally = field(default_factory=_AttributionIdentifierTally)
+    submissions: _AttributionIdentifierTally = field(default_factory=_AttributionIdentifierTally)
+
+    def identifier_counts(self) -> _HistoryAttributionIdentifierCounts:
+        """Drop the raw ID sets from the resulting report."""
+        return _HistoryAttributionIdentifierCounts(
+            distinct_transaction_ids=len(self.transactions.distinct),
+            distinct_order_ids=len(self.orders.distinct),
+            distinct_submit_ids=len(self.submissions.distinct),
+            missing_transaction_ids=self.transactions.missing,
+            missing_order_ids=self.orders.missing,
+            missing_submit_ids=self.submissions.missing,
+        )
+
+
+def _public_history_attribution_counts(counts: _HistoryAttributionCounts) -> list[JsonValue]:
+    """Render grouped evidence using only known operation names and UTC days."""
+    return [
+        {
+            "scope": key.scope,
+            "operation_type": key.operation_type,
+            "utc_day": key.utc_day or None,
+            "refusals": list[JsonValue](key.refusals),
+            "row_count": count,
+        }
+        for key, count in counts
+    ]
+
+
 @dataclass(frozen=True)
 class _RowInspection:
     """Aggregated findings across scanned history rows and active orders."""
@@ -292,6 +383,8 @@ class _RowInspection:
     external_market_fx_row_count: int
     external_market_fx_timestamps_utc: tuple[str, ...]
     external_rows_with_submit_id_count: int
+    history_attribution_counts: _HistoryAttributionCounts
+    history_attribution_identifier_counts: _HistoryAttributionIdentifierCounts
     refusals: frozenset[WalutomatScanRefusal]
 
 
@@ -334,6 +427,10 @@ class WalutomatVenueScanReport:
     external_rows_with_submit_id_count: int
     website_or_external_trades_carry_submit_id: bool
     statement_sources: Mapping[str, str]
+    history_attribution_counts: _HistoryAttributionCounts = ()
+    history_attribution_identifier_counts: _HistoryAttributionIdentifierCounts = (
+        _HistoryAttributionIdentifierCounts()
+    )
 
     def to_public_log_summary(self) -> JsonObject:
         """Render non-secret scan counts, bounds, sources, verdict, and digest.
@@ -366,6 +463,12 @@ class WalutomatVenueScanReport:
                 self.external_market_fx_timestamps_utc
             ),
             "external_rows_with_submit_id_count": self.external_rows_with_submit_id_count,
+            "history_attribution_refusal_counts": _public_history_attribution_counts(
+                self.history_attribution_counts
+            ),
+            "history_attribution_identifier_counts": (
+                self.history_attribution_identifier_counts.to_public_log_summary()
+            ),
             "website_or_external_trades_carry_submit_id": (
                 self.website_or_external_trades_carry_submit_id
             ),
@@ -397,6 +500,12 @@ class WalutomatVerifiedVenueScanReport:
             "second_scan_digest": self.second.scan_digest,
             "first_scan": self.first.to_public_log_summary(),
             "second_refusals": list[JsonValue](self.second.refusals),
+            "second_history_attribution_refusal_counts": _public_history_attribution_counts(
+                self.second.history_attribution_counts
+            ),
+            "second_history_attribution_identifier_counts": (
+                self.second.history_attribution_identifier_counts.to_public_log_summary()
+            ),
         }
 
 
@@ -1326,6 +1435,36 @@ def _inspect_market_fx_transactions(
     return set()
 
 
+def _count_history_attribution(
+    counts: _HistoryAttributionTally,
+    item: VenueAccountHistoryItem,
+    refusals: set[WalutomatScanRefusal],
+    *,
+    occurred_at: datetime | None,
+    window: tuple[datetime, int | None],
+) -> None:
+    """Group the attribution refusals of one distinct row without affecting its verdict."""
+    attribution = tuple(sorted(refusals & _ATTRIBUTION_REFUSALS))
+    if not attribution:
+        return
+    utc_day = ""
+    scope = "tip_only"
+    if occurred_at is not None:
+        since_utc, end_item_id = window
+        scope = "unknown_time"
+        if occurred_at.utcoffset() is not None:
+            instant = occurred_at.astimezone(UTC)
+            utc_day = instant.date().isoformat()
+            scope = "before_window" if instant < since_utc else "in_window"
+        if end_item_id is not None and item.item_id > end_item_id:
+            scope = "newer_than_tip"
+    operation = item.operation_type if item.operation_type in _ATTRIBUTION_OPERATIONS else "UNKNOWN"
+    counts.groups[_HistoryAttributionKey(scope, operation, utc_day, attribution)] += 1
+    counts.transactions.record(item.transaction_id)
+    counts.orders.record(item.order_id)
+    counts.submissions.record(item.submit_id)
+
+
 def _inspect_rows_and_active_orders(
     scan_input: WalutomatVenueScanInput,
     since_utc: datetime,
@@ -1363,6 +1502,8 @@ def _inspect_rows_and_active_orders(
         if entry.item.operation_type == _MARKET_FX and entry.item.order_id not in owned_order_ids
     )
     external_with_submit_id = 0
+    attribution_counts = _HistoryAttributionTally()
+    window = (since_utc, None if history is None else history.end_item_id)
     for entry in inspected_rows:
         in_or_above_since = (
             entry.occurred_at.tzinfo is not None and entry.occurred_at.astimezone(UTC) >= since_utc
@@ -1375,6 +1516,13 @@ def _inspect_rows_and_active_orders(
             (classification, reached_genesis or in_or_above_since),
         )
         refusals |= row_refusals
+        _count_history_attribution(
+            attribution_counts,
+            entry.item,
+            row_refusals,
+            occurred_at=entry.occurred_at,
+            window=window,
+        )
         if ext_submit:
             external_with_submit_id += 1
     for tip_item in extra_tip_items:
@@ -1386,6 +1534,13 @@ def _inspect_rows_and_active_orders(
             (classification, True),
         )
         refusals |= tip_refusals
+        _count_history_attribution(
+            attribution_counts,
+            tip_item,
+            tip_refusals,
+            occurred_at=None,
+            window=window,
+        )
         if tip_ext_submit:
             external_with_submit_id += 1
     single_leg_allowed = _single_leg_allowed_item_ids(scan_input, since_utc, extra_tip_items)
@@ -1400,6 +1555,8 @@ def _inspect_rows_and_active_orders(
         external_market_fx_row_count=len(external_market_fx_timestamps_utc),
         external_market_fx_timestamps_utc=external_market_fx_timestamps_utc,
         external_rows_with_submit_id_count=external_with_submit_id,
+        history_attribution_counts=tuple(sorted(attribution_counts.groups.items())),
+        history_attribution_identifier_counts=attribution_counts.identifier_counts(),
         refusals=frozenset(refusals),
     )
 
@@ -1798,6 +1955,8 @@ def evaluate_walutomat_venue_scan(
             inspection.external_rows_with_submit_id_count > 0
         ),
         statement_sources=dict(WALUTOMAT_STATEMENT_SOURCES),
+        history_attribution_counts=inspection.history_attribution_counts,
+        history_attribution_identifier_counts=inspection.history_attribution_identifier_counts,
     )
 
 
