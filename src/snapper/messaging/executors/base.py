@@ -229,6 +229,7 @@ from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedEr
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -1754,6 +1755,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     def _initialize_account_reconciliation_state(self) -> None:
         """Initialize owned account observation, precision and reconciliation task state."""
+        self._order_generation = 0
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
         ] = {}
@@ -3834,6 +3836,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
                 continue
             self._order_inflight_started = time.monotonic()
             try:
+                if topic_str.startswith(commands_prefix):
+                    self._order_generation += 1
                 try:
                     parsed_msg = parse_message(payload_str)
                     parsed_wallet = getattr(parsed_msg, "wallet_public_id", "") or ""
@@ -8907,35 +8911,56 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if mode != "live" or not isinstance(client, KrakenExchangeClient):
             return
         exchange = self._get_exchange_name()
+        order_changed = self._margin_order_guard()
         try:
+            request = MarginLedgerObservationRequest(
+                repository=repository,
+                client=client,
+                wallet_public_id=self.wallet_public_id,
+                exchange=exchange,
+                mode=mode,
+                boundary=_ledger_boundary_mark(boundary),
+                pass_started_at=pass_started_at,
+                paused=order_changed(),
+                pause_check=order_changed,
+                credential_revision=self.loaded_credential_revision(),
+            )
             async with asyncio.timeout(_MARGIN_LEDGER_OBSERVE_TIMEOUT_S):
-                await run_kraken_margin_ledger_observation(
-                    MarginLedgerObservationRequest(
-                        repository=repository,
-                        client=client,
-                        wallet_public_id=self.wallet_public_id,
-                        exchange=exchange,
-                        mode=mode,
-                        boundary=_ledger_boundary_mark(boundary),
-                        pass_started_at=pass_started_at,
-                        paused=self._margin_ledger_reads_paused(client),
-                        pause_check=lambda: self._margin_ledger_reads_paused(client),
-                        credential_revision=self.loaded_credential_revision(),
-                    )
+                with background_ledger_reads(order_changed):
+                    receipt = await run_kraken_margin_ledger_observation(request)
+            if order_changed():
+                logger.info("[{}] kraken margin ledger interrupted by order or shutdown", exchange)
+            elif receipt is None:
+                logger.info(
+                    "[{}] kraken margin ledger skipped: no eligible window or data", exchange
                 )
+        except TimeoutError:
+            logger.warning("[{}] kraken margin ledger observation timed out", exchange)
         except Exception as exc:
-            logger.warning("[{}] kraken margin ledger observation failed: {}", exchange, exc)
+            logger.warning(
+                "[{}] kraken margin ledger observation failed: {}", exchange, type(exc).__name__
+            )
 
-    def _margin_ledger_reads_paused(self, client: KrakenExchangeClient) -> bool:
-        """Return whether an order submit or private REST call needs the shared key.
-
-        Args:
-            client: The executor's Kraken client and private REST lock owner.
+    def _margin_order_guard(self) -> Callable[[], bool]:
+        """Remember any order overlapping this pass, even between private reads.
 
         Returns:
-            True only for an order submit or a private REST call in flight now.
+            A stop signal for shutdown, an in-flight command or a later command.
+            Transient private REST contention is handled by the shared client.
         """
-        return self._order_inflight_started is not None or client.private_rest_busy()
+        generation = self._order_generation
+        already_busy = self._order_inflight_started is not None
+
+        def order_changed() -> bool:
+            """Keep the original pass interrupted after an order finishes."""
+            return (
+                not self.running
+                or already_busy
+                or self._order_inflight_started is not None
+                or generation != self._order_generation
+            )
+
+        return order_changed
 
     async def _capture_actual_balance_route(
         self,

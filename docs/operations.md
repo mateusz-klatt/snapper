@@ -663,6 +663,28 @@ refuse:
     room in the meantime, it gives the lock back and waits again. So it holds the
     lock for about a second. Only if Kraken refuses one of its reads does it wait
     under the lock, for at most 25 seconds.
+- **A cash reconciliation capture** yields to orders between reads. Each query
+    has 1.75 seconds from taking the key's lock to receiving the whole answer.
+    If a query times out, the client closes it before releasing the lock and
+    discards the incomplete capture. It leaves an extra point for an order
+    while the account ID is unknown. The two-second target covers the wait
+    behind this query. The exchange's rate limit and the order's own reads
+    can still take longer. The capture alone cannot certify a match.
+- **The account observer's ledger pass** uses the same deadline for each
+    identity, trade balance and ledger request. It can wait for an idle key
+    within the 30-second pass budget. An intervening order ends the attempt,
+    even if it already finished while the observer waited. The observer never
+    repeats a request sent to Kraken. The loss sampler retains its own policy.
+    Compare `Kraken Ledgers HTTP duration_ms` in the executor log with the
+    full page duration in the receipt. The latter includes pacing before
+    lock acquisition. A missing page cannot prove an empty interval.
+
+For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
+opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
+An omitted field stays unknown. A reported zero alone cannot establish
+an opening. The observer can check an individual closing window or the
+continuous ledger history since a dated loan observation, up to 24 hours.
+Only a separate verified writer may publish the comparison.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
