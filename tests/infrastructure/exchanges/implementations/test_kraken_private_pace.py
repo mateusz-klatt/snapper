@@ -14,6 +14,7 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Final
 
 import ccxt
@@ -23,7 +24,11 @@ import pytest
 from snapper.application.portfolio import margin_cut_capture
 from snapper.application.portfolio.margin_cut_capture import MarginCutRequest
 from snapper.application.portfolio.margin_cut_capture import capture_margin_cut
+from snapper.application.trade.live_loss_account import LedgerWalker
+from snapper.application.trade.live_loss_account import PatientReader
+from snapper.application.trade.live_loss_account import read_account
 from snapper.config.credentials import CredentialVersion
+from snapper.infrastructure.exchanges import kraken_call_counter
 from snapper.infrastructure.exchanges.implementations import kraken as kr
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import PrivateRestBusyError
@@ -67,6 +72,7 @@ _CANCELED: Final[dict[str, object]] = {
 }
 _ANSWERS: Final[dict[str, dict[str, object]]] = {
     "OpenOrders": {"open": {}},
+    "ClosedOrders": {"closed": {}, "count": 0},
     "OpenPositions": {},
     "Balance": {},
     "BalanceEx": {"ZEUR": {"balance": "41.9475", "hold_trade": "0.0000"}},
@@ -135,7 +141,7 @@ class _Venue:
         """Let the real signer send a cut query to the same fake exchange."""
         assert kwargs["stream"] and request.headers["API-Sign"] and request.content
         endpoint = request.url.path.rsplit("/", 1)[1]
-        answer = self._answer(str(request.url))
+        answer = self._answer(str(request.url), "POST", {}, request.content.decode())
         await self.sleep(self.delays.get(endpoint, _ROUND_TRIP_S))
         return httpx.Response(200, request=request, json=answer)
 
@@ -143,13 +149,17 @@ class _Venue:
         """Remember a request."""
         self.sent.append((self.now, endpoint))
 
-    def _answer(self, url: str, *_: object) -> dict[str, object]:
+    def _answer(self, url: str, *args: object) -> dict[str, object]:
         """Answer one signed request, or refuse it."""
         endpoint = url.rsplit("/", 1)[1]
         self._note(endpoint)
         if endpoint in self.refused:
             self.refused.remove(endpoint)
             raise ccxt.DDoSProtection(_REFUSAL)
+        if endpoint == "Ledgers" and any(
+            isinstance(arg, str) and "with_cursor=true" in arg for arg in args
+        ):
+            return {"error": [], "result": {"ledger": {}, "count": None}}
         return {"error": [], "result": _ANSWERS[endpoint]}
 
     def _cancel(self, *_: object) -> dict[str, object]:
@@ -271,6 +281,13 @@ async def test_reads_of_an_order_wait_when_the_counter_is_nearly_full(rested: _V
     assert first == pytest.approx(600 + _POINT_S)
     assert [second - first, third - second] == pytest.approx([_POINT_S, _POINT_S])
 
+    rested.sent.clear()
+    rested.now += 600
+    rested.client._call_counter.add(round(_LOWEST.order_ceiling) - 2)
+    concurrent = [asyncio.create_task(rested.read_for_order()) for _ in range(3)]
+    await rested.finish(asyncio.gather(*concurrent))
+    assert len(rested.times(*_ORDER_READS)) == 9
+
 
 async def test_background_reads_leave_an_order_its_room(rested: _Venue) -> None:
     """Whatever the background does, the next order can read the account at once.
@@ -296,13 +313,13 @@ async def test_order_after_a_restart_reads_at_once(venue: _Venue) -> None:
     Given: A client that has just started and doesn't know what the last one has used.
     When: An order and a background read come at the same moment.
     Then: The three requests of the order go out at once. The background read waits until the
-        counter has room below the points that are kept for an order.
+        counter has room below the points kept for the loss guard and an order.
     """
     background = asyncio.create_task(venue.read_unpaced())
     await venue.finish(venue.read_for_order())
     assert venue.times(*_ORDER_READS) == pytest.approx([0, _ROUND_TRIP_S, 2 * _ROUND_TRIP_S])
     await venue.finish(background)
-    assert venue.times("native") == [pytest.approx((1 + ACCOUNT_READING) * _POINT_S)]
+    assert venue.times("native") == [pytest.approx((1 + 2 * ACCOUNT_READING) * _POINT_S)]
 
 
 async def test_room_for_one_read_lets_only_one_out(rested: _Venue) -> None:
@@ -312,7 +329,7 @@ async def test_room_for_one_read_lets_only_one_out(rested: _Venue) -> None:
     When: Two reads queue behind it, and each has seen the free point.
     Then: One goes out as soon as the connection is free. The other one waits for a new point.
     """
-    limit = _LOWEST.read_ceiling
+    limit = _LOWEST.read_ceiling - ACCOUNT_READING
     rested.client._call_counter.add(round(limit) - 2)
     reads = [asyncio.create_task(rested.read_unpaced()) for _ in range(3)]
     await rested.pass_time(_ROUND_TRIP_S / 2)
@@ -383,7 +400,7 @@ async def test_cancel_waits_for_neither_the_counter_nor_a_pause(venue: _Venue) -
     canceled = await venue.finish(venue.client.cancel_order("O1"))
     assert canceled.id == "O1"
     assert venue.times("CancelOrder") == [pytest.approx(1)]
-    assert venue.times("QueryOrders")[0] == pytest.approx(7 * _POINT_S)
+    assert venue.times("QueryOrders")[0] == pytest.approx(10 * _POINT_S)
     await venue.finish(asyncio.gather(*reads))
 
 
@@ -439,25 +456,24 @@ async def test_pause_is_checked_again_when_the_connection_is_free(rested: _Venue
 
 
 async def test_background_account_reading_leaves_room_for_the_next_order(venue: _Venue) -> None:
-    """The regular account reading waits first, so that nobody waits for it afterwards.
+    """The regular account reading waits for room without holding back the loss guard.
 
     Given: A client that has just started, with little room in the counter.
     When: The regular reading waits for its turn, and an order comes right behind it.
-    Then: The loss guard stands back during the wait. After it, the regular reading and the
-        one of the order go out without a single pause.
+    Then: ``private_rest_busy()`` stays False during the wait, and after it the regular
+        reading, a loss reading, and an order reading all fit without waiting for points.
     """
     waiting = asyncio.create_task(venue.client.wait_for_account_reading())
     await venue.pass_time(1)
-    assert venue.client.private_rest_busy()
-    with pytest.raises(PrivateRestBusyError):
-        await venue.client.read_account_balances()
+    assert not venue.client.private_rest_busy()
     await venue.finish(waiting)
-    assert venue.now == pytest.approx(3 * _POINT_S)
+    assert venue.now == pytest.approx(6 * _POINT_S)
     assert not venue.client.private_rest_busy()
     started = venue.now
     await venue.finish(venue.read_for_order())
+    await venue.finish(_sample_loss(venue))
     await venue.finish(venue.read_for_order())
-    assert venue.now - started == pytest.approx(6 * _ROUND_TRIP_S)
+    assert venue.now - started == pytest.approx(9 * _ROUND_TRIP_S)
 
 
 async def test_first_account_reading_also_finds_room_for_the_account(venue: _Venue) -> None:
@@ -465,20 +481,28 @@ async def test_first_account_reading_also_finds_room_for_the_account(venue: _Ven
 
     Given: A client that has just started and doesn't know its account.
     When: The regular reading waits for its turn, and an order comes right behind it.
-    Then: The reading waits for one point more, and all seven requests go out without a pause.
+    Then: The reading waits for one point more, and all ten requests go out without a pause.
     """
     venue.client._wallet_account_id = None
     assert not venue.client.has_room_for_account_reading()
     await venue.finish(venue.client.wait_for_account_reading())
-    assert venue.now == pytest.approx(4 * _POINT_S)
+    assert venue.now == pytest.approx(7 * _POINT_S)
     assert venue.client.has_room_for_account_reading()
     started = venue.now
     with venue.client.account_reading():
         assert await venue.finish(venue.client.read_wallet_account_id()) == "AA11 N84G WOW6 WQ7Z"
     await venue.finish(venue.read_for_order())
+    await venue.finish(_sample_loss(venue))
     await venue.finish(venue.read_for_order())
-    assert venue.endpoints() == ["GetApiKeyInfo", *_ORDER_READS, *_ORDER_READS]
-    assert venue.now - started == pytest.approx(7 * _ROUND_TRIP_S)
+    assert venue.endpoints() == [
+        "GetApiKeyInfo",
+        *_ORDER_READS,
+        "Balance",
+        "TradeBalance",
+        "Balance",
+        *_ORDER_READS,
+    ]
+    assert venue.now - started == pytest.approx(10 * _ROUND_TRIP_S)
 
 
 async def test_regular_reading_leaves_the_last_room_to_a_second_order(venue: _Venue) -> None:
@@ -668,7 +692,7 @@ async def test_cancelled_cut_keeps_nonce_until_request_ends(
     Then: The in-flight request ends first and the order starts within its allowance.
     """
     monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: rested.now)
-    rested.client._call_counter.add(round(_LOWEST.read_ceiling) - 2)
+    rested.client._call_counter.add(round(_LOWEST.read_ceiling - ACCOUNT_READING) - 2)
     rested.delays["GetApiKeyInfo"] = 10
     work = asyncio.create_task(capture_margin_cut(capture))
     await rested.pass_time(0.1)
@@ -710,3 +734,445 @@ async def test_cut_refusal_fills_counter_before_next_order(
     await rested.finish(rested.read_for_order())
     assert rested.times("GetApiKeyInfo") == pytest.approx([started + 4 * _POINT_S])
     assert rested.client._circuit_failures == 0
+
+
+async def _sample_loss(venue: _Venue, *, with_ledger: bool = False) -> None:
+    """Run one real loss-guard equity sample and optional ledger cursor page."""
+    deadline = asyncio.get_running_loop().time() + 120.0
+    reader = PatientReader(venue.client.private_rest_busy, deadline)
+    await reader.read(venue.client.read_wallet_account_id)
+    await read_account(venue.client, reader)
+    if with_ledger:
+        walker = LedgerWalker(venue.client)
+        await walker.advance(reader, datetime(2026, 12, 29, tzinfo=UTC))
+
+
+async def _reconcile_cut(
+    capture: MarginCutRequest,
+    order_changed: Callable[[], bool] = lambda: False,
+) -> margin_cut_capture.MarginCutResult:
+    """Run capture_margin_cut under the account observer's background guard."""
+    with kr.background_ledger_reads(order_changed):
+        return await capture_margin_cut(capture)
+
+
+async def test_loss_reading_goes_in_one_go_as_soon_as_there_is_room_while_others_wait(
+    rested: _Venue, capture: MarginCutRequest
+) -> None:
+    """While all other readers wait, the three loss reads go out back-to-back once room exists.
+
+    Given: A call counter at ``order_ceiling`` with regular account reading, CCXT
+        readers, an unpaced reader, and background reconciliation all waiting.
+    When: The loss guard asks for an equity sample and then a ledger page.
+    Then: As soon as three points fall below ``read_ceiling``, ``Balance``,
+        ``TradeBalance``, and ``Balance`` go out one after another without a
+        pause while every other reader still waits, and the ledger page goes out
+        without a six-second CCXT pause once its own room arrives.
+    """
+    rested.client._wallet_account_id = "account"
+    rested.client._call_counter.add(round(_LOWEST.order_ceiling))
+    started = rested.now
+    other_readers = [
+        asyncio.create_task(rested.client.wait_for_account_reading()),
+        asyncio.create_task(rested.client.read_wallet_working_orders()),
+        asyncio.create_task(rested.read_unpaced()),
+        asyncio.create_task(_reconcile_cut(capture)),
+    ]
+    await rested.pass_time(0.1)
+    assert not rested.sent
+    assert not rested.client.private_rest_busy()
+
+    await rested.finish(_sample_loss(rested))
+    first_room = started + 2 * ACCOUNT_READING * _POINT_S
+    assert rested.endpoints()[:3] == ["Balance", "TradeBalance", "Balance"]
+    assert rested.times("Balance", "TradeBalance") == pytest.approx(
+        [
+            first_room,
+            first_room + _ROUND_TRIP_S,
+            first_room + 2 * _ROUND_TRIP_S,
+        ]
+    )
+    assert all(not task.done() for task in other_readers)
+
+    walker = LedgerWalker(rested.client)
+    reader = PatientReader(
+        rested.client.private_rest_busy, asyncio.get_running_loop().time() + 120.0
+    )
+    ledger_pass = await rested.finish(walker.advance(reader, datetime(2026, 12, 29, tzinfo=UTC)))
+    assert ledger_pass.complete
+    ledger_time = rested.times("Ledgers")[0]
+    assert ledger_time == pytest.approx(first_room + 3 * _POINT_S)
+
+    await rested.finish(asyncio.gather(*other_readers))
+    rested.now += 600
+    immediate_started = rested.now
+    await rested.finish(_sample_loss(rested, with_ledger=True))
+    assert rested.times("Ledgers")[-1] == pytest.approx(immediate_started + 3 * _ROUND_TRIP_S)
+
+
+async def test_order_between_two_loss_reads_goes_first_then_reading_carries_on(
+    rested: _Venue,
+) -> None:
+    """An order arriving between two reads of the loss guard goes next, then the sample resumes.
+
+    Given: A loss-guard sample whose opening ``Balance`` request is in flight.
+    When: An order arrives before the second loss read starts.
+    Then: The order's three reads go out immediately after the opening ``Balance``,
+        and ``TradeBalance`` and the closing ``Balance`` follow back-to-back.
+    """
+    loss_task = asyncio.create_task(_sample_loss(rested))
+    await rested.pass_time(_ROUND_TRIP_S / 2)
+    assert rested.endpoints() == ["Balance"]
+
+    order = asyncio.create_task(rested.read_for_order())
+    await rested.finish(order)
+    assert rested.endpoints() == ["Balance", *_ORDER_READS]
+
+    await rested.finish(loss_task)
+    assert rested.endpoints() == ["Balance", *_ORDER_READS, "TradeBalance", "Balance"]
+    trade_at, closing_at = rested.times("TradeBalance")[0], rested.times("Balance")[-1]
+    assert closing_at - trade_at == pytest.approx(_ROUND_TRIP_S)
+
+
+async def test_lookup_of_inflight_order_finishes_at_once_while_loss_guard_waits(
+    rested: _Venue,
+) -> None:
+    """An ambiguous-submit lookup of an order in flight never waits on the loss guard.
+
+    Given: A loss-guard bracket whose opening ``Balance`` finished and which now
+        stands back because ``order_inflight`` is set on the executor.
+    When: The order handler looks up the order via ``find_order_by_client_id``.
+    Then: The lookup's ``OpenOrders`` and ``ClosedOrders`` requests finish without
+        waiting on the loss guard, and once ``order_inflight`` clears the loss
+        reading finishes its remaining ``TradeBalance`` and ``Balance`` reads.
+    """
+    rested.client._ccxt_client.set_markets([])
+    order_inflight = False
+    deadline = asyncio.get_running_loop().time() + 120.0
+    reader = PatientReader(
+        lambda: order_inflight or rested.client.private_rest_busy(),
+        deadline,
+    )
+    loss_task = asyncio.create_task(read_account(rested.client, reader))
+    await rested.pass_time(_ROUND_TRIP_S / 2)
+    assert rested.endpoints() == ["Balance"]
+    order_inflight = True
+    await rested.pass_time(_ROUND_TRIP_S)
+    assert not loss_task.done()
+
+    lookup_started = rested.now
+    found = await rested.finish(rested.client.find_order_by_client_id("cid-1"))
+    assert found is None
+    assert rested.endpoints() == ["Balance", "OpenOrders", "ClosedOrders"]
+    assert rested.now - lookup_started <= 3.0 + 2 * _ROUND_TRIP_S
+    assert not loss_task.done()
+
+    order_inflight = False
+    await rested.finish(loss_task)
+    assert rested.endpoints() == [
+        "Balance",
+        "OpenOrders",
+        "ClosedOrders",
+        "TradeBalance",
+        "Balance",
+    ]
+
+
+async def test_cancelling_any_waiting_reader_leaves_the_lock_free(
+    rested: _Venue, capture: MarginCutRequest
+) -> None:
+    """Cancelling waiting readers across every wait path leaves the lock and counters clean.
+
+    Given: Readers waiting for counter room (order, loss guard, regular reader,
+        ``wait_for_account_reading``, and observer reconciliation) and readers
+        queued directly on the held private REST lock.
+    When: Every waiting reader task is cancelled and any in-flight request ends.
+    Then: The nonce lock is free, all waiter counters stand at zero, and a
+        subsequent order and loss reading run immediately.
+    """
+    rested.client._call_counter.fill()
+    room_waiters = [
+        asyncio.create_task(rested.read_for_order()),
+        asyncio.create_task(_sample_loss(rested)),
+        asyncio.create_task(rested.read_unpaced()),
+        asyncio.create_task(rested.client.wait_for_account_reading()),
+        asyncio.create_task(_reconcile_cut(capture)),
+    ]
+    await rested.pass_time(0.1)
+    assert not rested.sent
+    for waiter in room_waiters:
+        waiter.cancel()
+    await asyncio.gather(*room_waiters, return_exceptions=True)
+    assert not rested.client._private_rest_lock.locked()
+    assert rested.client._private_rest_waiters == 0
+    assert rested.client._order_turn_waiters == 0
+    assert rested.client._room_rest_waiters == 0
+    assert not rested.client.private_rest_busy()
+
+    rested.now += 600
+    in_flight = asyncio.create_task(rested.read_unpaced())
+    await rested.pass_time(_ROUND_TRIP_S / 2)
+    assert rested.client._private_rest_lock.locked()
+    lock_waiters = [
+        asyncio.create_task(rested.read_for_order()),
+        asyncio.create_task(rested.read_unpaced()),
+        asyncio.create_task(_reconcile_cut(capture)),
+    ]
+    await rested.pass_time(_ROUND_TRIP_S / 4)
+    for waiter in lock_waiters:
+        waiter.cancel()
+    await asyncio.gather(*lock_waiters, return_exceptions=True)
+    await rested.finish(in_flight)
+
+    assert not rested.client._private_rest_lock.locked()
+    assert rested.client._private_rest_waiters == 0
+    assert rested.client._order_turn_waiters == 0
+    assert rested.client._room_rest_waiters == 0
+    assert not rested.client.private_rest_busy()
+
+    rested.client._wallet_account_id = "account"
+    started = rested.now
+    await rested.finish(rested.read_for_order())
+    await rested.finish(_sample_loss(rested))
+    assert rested.now - started == pytest.approx(6 * _ROUND_TRIP_S)
+
+
+class _TenMinuteSimulation:
+    """Run all periodic Kraken Spot readers and four live orders for ten simulated minutes."""
+
+    def __init__(self, venue: _Venue) -> None:
+        """Prepare metric recorders for one simulated executor session."""
+        self.venue = venue
+        self.client = venue.client
+        self.client._wallet_account_id = None
+        self.client.bind_execution_identity(_CREDENTIAL.wallet_public_id, _CREDENTIAL)
+        self.loss_durations: list[float] = []
+        self.loss_bracket_durations: list[float] = []
+        self.recon_waits: list[float] = []
+        self.observer_waits: list[float] = []
+        self.reconciliation_waits: list[float] = []
+        self.order_waits: list[float] = []
+
+    async def run(self, horizon_s: float = 600.0) -> None:
+        """Advance virtual time for ``horizon_s`` seconds across all reader loops."""
+        tasks = [
+            asyncio.create_task(self._loss_guard_loop()),
+            asyncio.create_task(self._order_recon_loop()),
+            asyncio.create_task(self._observer_and_cash_loop()),
+            asyncio.create_task(self._periodic_orders_loop()),
+        ]
+        await self.venue.pass_time(horizon_s)
+        for task in tasks:
+            task.cancel()
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException) and not isinstance(
+                outcome, asyncio.CancelledError
+            ):
+                raise outcome
+
+    async def _loss_guard_loop(self) -> None:
+        """Sample equity every 20 s and walk ledgers every 35 s."""
+        last_ledger_at = -35.0
+        while True:
+            started = self.venue.now
+            deadline = asyncio.get_running_loop().time() + 120.0
+            reader = PatientReader(self.client.private_rest_busy, deadline)
+            await reader.read(self.client.read_wallet_account_id)
+            bracket_started = self.venue.now
+            await read_account(self.client, reader)
+            self.loss_bracket_durations.append(self.venue.now - bracket_started)
+            if self.venue.now - last_ledger_at >= 35.0:
+                last_ledger_at = self.venue.now
+                await LedgerWalker(self.client).advance(reader, datetime(2026, 12, 29, tzinfo=UTC))
+            elapsed = self.venue.now - started
+            self.loss_durations.append(elapsed)
+            await self.venue.sleep(max(0.0, 20.0 - elapsed))
+
+    async def _order_recon_loop(self) -> None:
+        """Run the 60-second order reconciliation and wallet exposure snapshot."""
+        while True:
+            await self.venue.sleep(60.0)
+            started = self.venue.now
+            await self.client.read_wallet_working_orders()
+            while not self.client.has_room_for_account_reading():
+                await self.client.wait_for_account_reading()
+            await self.venue.read_for_order()
+            self.recon_waits.append(self.venue.now - started)
+
+    async def _observer_read(self, call: Callable[[], Awaitable[object]]) -> None:
+        """Run one observer-guarded ledger read once the connection is free."""
+        while True:
+            if not self.client.private_rest_busy():
+                with contextlib.suppress(PrivateRestBusyError):
+                    await call()
+                    return
+            await self.venue.sleep(0.25)
+
+    async def _observer_and_cash_loop(self) -> None:
+        """Run the 200-second account observer, margin-cash capture, and margin ledger pass."""
+        while True:
+            cycle_started = self.venue.now
+            await self.client.read_wallet_spot_totals()
+            await self.client.read_wallet_margin_sizes()
+            self.observer_waits.append(self.venue.now - cycle_started)
+
+            cut_started = self.venue.now
+            cut_req = MarginCutRequest(
+                self.client,
+                _Executions(),
+                _CREDENTIAL,
+                self.client.private_rest_busy,
+                time_limit=timedelta(seconds=90),
+            )
+            cut_res = await _reconcile_cut(cut_req)
+            assert cut_res.capture is not None
+            cut_wait = self.venue.now - cut_started
+
+            await self.venue.sleep(65.0)
+            ledger_started = self.venue.now
+            with kr.background_ledger_reads(lambda: False):
+                await self._observer_read(self.client.read_trade_balance)
+                await self._observer_read(
+                    lambda: self.client.read_venue_ledger_cursor_page(1, 2, None)
+                )
+            self.reconciliation_waits.append(max(cut_wait, self.venue.now - ledger_started))
+            elapsed = self.venue.now - cycle_started
+            await self.venue.sleep(max(5.0, 200.0 - elapsed))
+
+    async def _periodic_orders_loop(self) -> None:
+        """Place four live orders spaced 150 seconds apart."""
+        for delay in (75.0, 150.0, 150.0, 150.0):
+            await self.venue.sleep(delay)
+            started = self.venue.now
+            await self.venue.read_for_order()
+            self.order_waits.append(self.venue.now - started)
+
+
+@pytest.mark.parametrize("level", ["starter", "pro"])
+async def test_ten_simulated_minutes_with_all_readers_starves_nobody(
+    monkeypatch: pytest.MonkeyPatch, level: str
+) -> None:
+    """Ten simulated minutes with all readers at their real intervals starve nobody.
+
+    Over 600 simulated seconds with a cold counter start, 20 s loss samples,
+    35 s loss-ledger walks, 60 s order reconciliation, 200 s account observer
+    and margin-cash reconciliation (with 65 s settlement and margin ledger),
+    and four live orders every 150 s:
+
+    - ``pro`` completes 30 loss samples (longest three-read bracket 3.40 s cold,
+      0.60 s steady-state; longest full sample with ledger 8.20 s cold, 1.60 s
+      steady-state), 4 orders (longest 0.60 s), 9 order reconciliations
+      (longest 3.60 s), 3 observer snapshots (longest 15.20 s), and 3 cash
+      reconciliations (longest 14.40 s).
+    - ``starter`` completes 30 loss samples (longest three-read bracket 9.49 s,
+      with 24+ samples at 0.60 s; longest full sample with ledger 21.41 s cold,
+      9.49 s thereafter), 4 orders (longest 0.60 s), 5 order reconciliations
+      (longest 73.93 s), 3 observer snapshots (longest 54.75 s), and 2 full
+      cash reconciliations plus a third cut capture (longest 106.06 s).
+
+    Given: A client at ``starter`` or ``pro`` running all periodic readers and
+        four live orders at their production intervals.
+    When: Ten simulated minutes pass against the real lock and call counter.
+    Then: Every reader completes its expected passes without starvation and
+        every three-read loss bracket goes out contiguously without CCXT pauses.
+    """
+    monkeypatch.setattr(kraken_call_counter, "STARTER", _LOWEST)
+    venue = _Venue(monkeypatch, call_limit(level))
+    monkeypatch.setattr(margin_cut_capture, "_wait", venue.sleep)
+    sim = _TenMinuteSimulation(venue)
+    await sim.run()
+
+    assert len(sim.loss_durations) == 30
+    assert len(sim.order_waits) == 4
+    assert max(sim.order_waits) <= 1.0
+    assert len(sim.recon_waits) >= 5
+    assert len(sim.observer_waits) >= 3
+    assert len(sim.reconciliation_waits) >= 2
+    instant_brackets = sum(
+        duration == pytest.approx(3 * _ROUND_TRIP_S) for duration in sim.loss_bracket_durations
+    )
+    if level == "pro":
+        assert instant_brackets >= 29
+        assert max(sim.loss_bracket_durations) <= 4.0
+        assert max(sim.loss_bracket_durations[1:]) <= 1.0
+        assert max(sim.loss_durations) <= 9.0
+        assert max(sim.loss_durations[1:]) <= 2.0
+        assert len(sim.recon_waits) == 9
+        assert max(sim.recon_waits) <= 5.0
+        assert max(sim.observer_waits) <= 16.0
+        assert len(sim.reconciliation_waits) == 3
+        assert max(sim.reconciliation_waits) <= 16.0
+    else:
+        assert instant_brackets >= 24
+        assert max(sim.loss_bracket_durations) <= 10.0
+        assert max(sim.loss_durations) <= 22.0
+        assert max(sim.loss_durations[1:]) <= 10.0
+        assert max(sim.recon_waits) <= 75.0
+        assert max(sim.observer_waits) <= 60.0
+        assert max(sim.reconciliation_waits) <= 110.0
+
+
+async def test_new_order_ends_observer_waiting_within_quarter_second(
+    rested: _Venue,
+) -> None:
+    """A new order stops observer counter-room, pause, and yield waits within 0.25 seconds.
+
+    Given: Observer-guarded reads waiting first on a full call counter, second in
+        the three-second CCXT pause after ``GetApiKeyInfo``, and third while a
+        higher-priority reader holds the connection.
+    When: An order flips the sticky ``order_changed`` guard during each wait.
+    Then: Each waiting read raises ``PrivateRestBusyError`` within 0.25 seconds
+        without sending the request.
+    """
+    order_arrived = False
+    rested.client._wallet_account_id = None
+    rested.client._call_counter.fill()
+
+    async def read_when_counter_full() -> str:
+        with kr.background_ledger_reads(lambda: order_arrived):
+            return await rested.client.read_cut_account_id()
+
+    waiting_for_room = asyncio.create_task(read_when_counter_full())
+    await rested.pass_time(0.1)
+    assert not rested.sent
+    order_at = rested.now
+    order_arrived = True
+    with pytest.raises(PrivateRestBusyError, match="Order interrupted"):
+        await rested.finish(waiting_for_room)
+    assert rested.now - order_at <= 0.25
+    assert not rested.sent
+
+    rested.now += 600
+    order_arrived = False
+    with kr.background_ledger_reads(lambda: order_arrived):
+        assert (
+            await rested.finish(rested.client.read_cut_account_id())
+            == _ANSWERS["GetApiKeyInfo"]["iban"]
+        )
+
+    async def read_in_ccxt_pause() -> dict[str, object]:
+        with kr.background_ledger_reads(lambda: order_arrived):
+            return await rested.client.read_account_reply("BalanceEx")
+
+    waiting_in_pause = asyncio.create_task(read_in_ccxt_pause())
+    await rested.pass_time(0.1)
+    assert rested.endpoints() == ["GetApiKeyInfo"]
+    order_at = rested.now
+    order_arrived = True
+    with pytest.raises(PrivateRestBusyError, match="Order interrupted"):
+        await rested.finish(waiting_in_pause)
+    assert rested.now - order_at <= 0.25
+    assert rested.endpoints() == ["GetApiKeyInfo"]
+
+    rested.now += 600
+    order_arrived = False
+    async with rested.client._private_rest_lock:
+        waiting_on_lock = asyncio.create_task(read_in_ccxt_pause())
+        await rested.pass_time(0.1)
+        order_at = rested.now
+        order_arrived = True
+        with pytest.raises(PrivateRestBusyError, match="Order interrupted"):
+            await rested.finish(waiting_on_lock)
+    assert rested.now - order_at <= 0.25
+    assert rested.endpoints() == ["GetApiKeyInfo"]
