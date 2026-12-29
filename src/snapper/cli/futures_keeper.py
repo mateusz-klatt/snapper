@@ -35,6 +35,8 @@ from snapper.cli.operator_support import failure_text
 from snapper.cli.operator_support import refuse
 from snapper.cli.operator_support import resolve_active_user
 from snapper.config.settings import get_bootstrap_settings
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.json_types import JsonObject
 from snapper.data.repository import Repository
 from snapper.data.repository import dispose_repositories
@@ -148,6 +150,16 @@ def status() -> None:
     _run(read)
 
 
+def _parse_idempotency_key(raw: str | None) -> str | None:
+    """Validate an optional caller idempotency key before touching the database."""
+    if raw is None:
+        return None
+    try:
+        return normalize_idempotency_key(raw)
+    except KeeperRequestValidationError as error:
+        refuse(f"refused: {error}")
+
+
 def _parse_reference_price(raw: str | None) -> Decimal | None:
     """Parse an optional positive finite USD reference price before touching the database."""
     if raw is None:
@@ -178,14 +190,15 @@ def flat(
         operator: Public id or username of an admin.
         idempotency_key: Optional stable key for durable live close retries.
     """
+    parsed_key = _parse_idempotency_key(idempotency_key)
     document: JsonObject = {"instrument": instrument, "mode": mode, "side": None, "size": None}
-    if idempotency_key is None:
+    if parsed_key is None:
         _ask(operator, document, KeeperDesk.close)
         return
     _ask(
         operator,
         document,
-        lambda desk, request: desk.close(request, idempotency_key=idempotency_key),
+        lambda desk, request: desk.close(request, idempotency_key=parsed_key),
     )
 
 
@@ -220,6 +233,7 @@ def test_target(ctx: typer.Context) -> None:
         args = parser.parse_args(ctx.args)
     except UsageError as error:
         refuse(f"refused: {error}")
+    parsed_key = _parse_idempotency_key(args.idempotency_key)
     parsed_price = _parse_reference_price(args.reference_price)
     mode = "live" if args.confirm_real_money else "dry_run"
     document: JsonObject = {
@@ -228,13 +242,13 @@ def test_target(ctx: typer.Context) -> None:
         "side": args.side,
         "size": args.size,
     }
-    if args.idempotency_key is None and parsed_price is None:
+    if parsed_key is None and parsed_price is None:
         _ask(args.operator, document, KeeperDesk.start_test)
         return
     _ask(
         args.operator,
         document,
         lambda desk, request: desk.start_test(
-            request, idempotency_key=args.idempotency_key, reference_price=parsed_price
+            request, idempotency_key=parsed_key, reference_price=parsed_price
         ),
     )

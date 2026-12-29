@@ -284,8 +284,117 @@ def test_live_cli_forwards_idempotency_key_and_reference_price(
             "greater than 0",
         ),
         (["futures-keeper", "test-target", "--unknown-flag"], "refused: "),
+        (
+            [
+                *_TEST,
+                "--size",
+                "0.005",
+                "--operator",
+                "admin",
+                "--confirm-real-money",
+                "--idempotency-key",
+                "",
+            ],
+            "non-blank",
+        ),
+        (
+            [
+                *_TEST,
+                "--size",
+                "0.005",
+                "--operator",
+                "admin",
+                "--confirm-real-money",
+                "--idempotency-key",
+                "   ",
+            ],
+            "non-blank",
+        ),
+        (
+            [
+                "futures-keeper",
+                "flat",
+                "--instrument",
+                "ETH-USD-PERP",
+                "--mode",
+                "live",
+                "--operator",
+                "admin",
+                "--idempotency-key",
+                "",
+            ],
+            "non-blank",
+        ),
+        (
+            [
+                "futures-keeper",
+                "flat",
+                "--instrument",
+                "ETH-USD-PERP",
+                "--mode",
+                "live",
+                "--operator",
+                "admin",
+                "--idempotency-key",
+                "   ",
+            ],
+            "non-blank",
+        ),
     ):
         bad = CliRunner().invoke(app, bad_args)
         assert bad.exit_code == 1
         assert expected in bad.stderr
         assert "Target database" not in bad.stderr
+
+
+def test_live_cli_omitted_idempotency_key_calls_desk_without_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Allow omitting ``--idempotency-key`` on live open and flat commands.
+
+    Given:
+        Live ``test-target`` and ``flat`` CLI commands with ``--idempotency-key`` omitted.
+    When:
+        The Typer CLI parses and dispatches both commands.
+    Then:
+        Both commands succeed and forward ``None`` as the optional idempotency key.
+    """
+    seen_open: list[str | None] = []
+    seen_close: list[str | None] = []
+
+    async def start_test(self: KeeperDesk, request: KeeperRequest) -> str:
+        """Record an unkeyed live test-target call."""
+        assert request.mode == "live"
+        seen_open.append(None)
+        return "The test holds"
+
+    async def close(self: KeeperDesk, request: KeeperRequest) -> str:
+        """Record an unkeyed live flat call."""
+        assert request.mode == "live"
+        seen_close.append(None)
+        return "The position is closed."
+
+    monkeypatch.setattr(KeeperDesk, "start_test", start_test)
+    monkeypatch.setattr(KeeperDesk, "close", close)
+
+    open_res = CliRunner().invoke(
+        app, [*_TEST, "--size", "0.005", "--operator", "admin", "--confirm-real-money"]
+    )
+    assert (open_res.exit_code, open_res.stdout) == (0, "The test holds\n")
+    assert seen_open == [None]
+
+    close_res = CliRunner().invoke(
+        app,
+        [
+            "futures-keeper",
+            "flat",
+            "--instrument",
+            "ETH-USD-PERP",
+            "--mode",
+            "live",
+            "--operator",
+            "admin",
+        ],
+    )
+    assert (close_res.exit_code, close_res.stdout) == (0, "The position is closed.\n")
+    assert seen_close == [None]

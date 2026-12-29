@@ -27,6 +27,7 @@ from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.futures_target_keeper import ALARM_AFTER
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import TEST_DURATION
@@ -405,12 +406,15 @@ class KeeperDesk:
         reference_price: Decimal | None,
     ) -> str:
         """Store or replay a durable live test in ``futures_keeper_requests`` and wait."""
-        key = idempotency_key or str(uuid7())
-        existing = (
-            await self.tables.find_manual_request(request.asked_by, key)
-            if idempotency_key is not None
-            else None
-        )
+        if idempotency_key is None:
+            key = str(uuid7())
+            existing = None
+        else:
+            try:
+                key = normalize_idempotency_key(idempotency_key)
+            except KeeperRequestStoreError as error:
+                raise KeeperRequestError(f"Nothing was asked for: {error}") from error
+            existing = await self.tables.find_manual_request(request.asked_by, key)
         if existing is None:
             state = await self.read()
             obstacle = self._find_obstacle(state, request)

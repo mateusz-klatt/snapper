@@ -52,6 +52,7 @@ from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import SEND_WINDOW
@@ -571,11 +572,10 @@ class KeeperTables:
             raise KeeperRequestValidationError(
                 REQUEST_INVALID_PAYLOAD, "manual open request requires side and size"
             )
+        key = normalize_idempotency_key(idempotency_key)
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
-            existing = await find_request_by_idempotency_key(
-                session, request.asked_by, idempotency_key
-            )
+            existing = await find_request_by_idempotency_key(session, request.asked_by, key)
             binding = await self._resolve_live_binding(
                 session, None if existing is None else existing.wallet_public_id
             )
@@ -601,7 +601,7 @@ class KeeperTables:
                 size=request.size,
                 reference_price=price,
                 reference_price_at=price_at,
-                idempotency_key=idempotency_key,
+                idempotency_key=key,
             )
             row = await enqueue_open_request(session, open_spec, now=now)
             await session.commit()
@@ -630,10 +630,11 @@ class KeeperTables:
         Returns:
             The created or replayed close row, a cancelled/closing open row, or None.
         """
+        key = None if idempotency_key is None else normalize_idempotency_key(idempotency_key)
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             await begin_scd2_write(session)
-            if idempotency_key is not None:
-                existing = await find_request_by_idempotency_key(session, asked_by, idempotency_key)
+            if key is not None:
+                existing = await find_request_by_idempotency_key(session, asked_by, key)
                 if existing is not None:
                     if existing.action != "close" or existing.instrument != instrument:
                         raise KeeperRequestConflictError(
@@ -643,14 +644,14 @@ class KeeperTables:
                     return _manual_view(existing)
             open_row = await self._active_manual_open_row(session, instrument)
             if open_row is None:
-                if idempotency_key is not None:
+                if key is not None:
                     raise KeeperRequestConflictError(
                         REQUEST_CLOSE_TARGET_NOT_FOUND,
                         "idempotent close requires an active open manual request",
                     )
                 return None
             return await self._handle_active_open_close(
-                session, open_row, asked_by, idempotency_key=idempotency_key, now=now
+                session, open_row, asked_by, idempotency_key=key, now=now
             )
 
     @staticmethod
@@ -712,7 +713,7 @@ class KeeperTables:
             requested_by_user_public_id=asked_by,
             mode="live",
             parent_open_public_id=open_row.public_id,
-            idempotency_key=idempotency_key or str(uuid7()),
+            idempotency_key=str(uuid7()) if idempotency_key is None else idempotency_key,
             allow_operator_override=True,
         )
         row = await enqueue_close_request(session, close_spec, now=now)

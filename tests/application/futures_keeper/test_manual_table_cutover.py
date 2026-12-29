@@ -334,6 +334,76 @@ async def test_real_sqlite_manual_open_idempotency_and_child_close_lifecycle(
     kraken.send = original_send
 
 
+async def test_real_sqlite_rejects_empty_keys_and_allows_omitted_keys(
+    live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
+) -> None:
+    """Reject empty or blank idempotency keys while permitting omitted keys on live commands.
+
+    Given:
+        A real SQLite keeper loop and ``FakeKraken`` ready for live manual commands.
+    When:
+        Empty/whitespace keys are passed to open and flat, and omitted (``None``) keys open
+        and close a live manual test.
+    Then:
+        Every empty or blank key fails before any DB mutation or venue send, while omitted
+        keys generate fresh server-side keys and execute exactly one open and one close.
+    """
+    repo, _, tables = live_db
+    await _seed_identity_proof(repo, WALLET, str(uuid7()))
+    await _seed_candle(repo, ETH, float(PRICE))
+    clock = FakeClock(at("09:30"))
+    fake_store = FakeTables()
+    kraken = FakeKraken(fake_store, clock)
+    loop = FuturesTargetKeeper(tables, kraken, WALLET, clock)
+
+    original_send = kraken.send
+
+    async def send_with_record_check(record: KeeperRecord) -> object:
+        """Let ``FakeKraken`` verify against records already committed in SQLite."""
+        loaded = await tables.load("live")
+        fake_store.records = [r for items in loaded.values() for r in items]
+        return await original_send(record)
+
+    kraken.send = send_with_record_check
+
+    async def wait(seconds: float) -> None:
+        """Advance clock and run one real keeper pass."""
+        assert seconds == 5
+        clock.now += timedelta(seconds=16)
+        await loop.make_pass()
+
+    desk = KeeperDesk(tables, clock, wait, lambda _: None)
+
+    for bad_key in ("", "   ", "x" * 129):
+        with pytest.raises(KeeperRequestError, match="non-blank"):
+            await desk.start_test(_live_request(), idempotency_key=bad_key)
+        with pytest.raises(KeeperRequestValidationError):
+            await tables.enqueue_manual_open(
+                _live_request(), idempotency_key=bad_key, reference_price=PRICE, now=clock()
+            )
+    assert kraken.sent == []
+    assert (await tables.read_instructions()).manual_requests == ()
+
+    answer = await desk.start_test(_live_request(), idempotency_key=None)
+    assert answer.startswith("The test holds 0.005 ETH-USD-PERP (buy).")
+    assert len(kraken.sent) == 1
+
+    for bad_key in ("", "   ", "x" * 129):
+        with pytest.raises(KeeperRequestError, match="non-blank"):
+            await desk.close(_live_request(None), idempotency_key=bad_key)
+        with pytest.raises(KeeperRequestValidationError):
+            await tables.enqueue_manual_close(ETH, ACTOR, idempotency_key=bad_key, now=clock())
+    assert len(kraken.sent) == 1
+    active = (await tables.read_instructions()).manual_requests
+    assert len(active) == 1 and active[0].status == "open"
+
+    clock.now += timedelta(minutes=2)
+    assert await desk.close(_live_request(None), idempotency_key=None) == "The position is closed."
+    assert len(kraken.sent) == 2
+    assert (await tables.read_instructions()).manual_requests == ()
+    kraken.send = original_send
+
+
 async def test_real_sqlite_binding_price_and_claim_guards(
     live_db: tuple[SQLAlchemyRepository, FakeSettings, KeeperTables],
 ) -> None:

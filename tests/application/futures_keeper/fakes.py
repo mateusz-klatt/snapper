@@ -28,6 +28,7 @@ from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
@@ -338,6 +339,7 @@ class FakeTables(KeeperTables):
         """Store one in-memory live manual open request or return its idempotent replay."""
         self.answer("save_request")
         self.answer("enqueue_manual_open")
+        key = normalize_idempotency_key(idempotency_key)
         for row in list(self.manual_requests.values()):
             if (
                 row.action == "open"
@@ -346,7 +348,7 @@ class FakeTables(KeeperTables):
                 and now >= row.expires_at
             ):
                 self.manual_requests[row.public_id] = replace(row, status="expired")
-        existing_id = self.manual_keys.get((request.asked_by, idempotency_key))
+        existing_id = self.manual_keys.get((request.asked_by, key))
         if existing_id is not None:
             existing = self.manual_requests[existing_id]
             if (
@@ -375,7 +377,7 @@ class FakeTables(KeeperTables):
             first_sent_client_order_id=None,
         )
         self.manual_requests[row.public_id] = row
-        self.manual_keys[(request.asked_by, idempotency_key)] = row.public_id
+        self.manual_keys[(request.asked_by, key)] = row.public_id
         return row
 
     def _handle_fake_open_close(
@@ -399,7 +401,7 @@ class FakeTables(KeeperTables):
             return open_row
         if open_row.status != "open":
             raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
-        key = idempotency_key or str(uuid7())
+        key = str(uuid7()) if idempotency_key is None else idempotency_key
         row = ManualKeeperRequest(
             public_id=str(uuid7()),
             parent_open_public_id=open_row.public_id,
@@ -431,8 +433,9 @@ class FakeTables(KeeperTables):
         """Store one in-memory live manual close child for an active manual open."""
         self.answer("save_request")
         self.answer("enqueue_manual_close")
-        if idempotency_key is not None:
-            existing_id = self.manual_keys.get((asked_by, idempotency_key))
+        key = None if idempotency_key is None else normalize_idempotency_key(idempotency_key)
+        if key is not None:
+            existing_id = self.manual_keys.get((asked_by, key))
             if existing_id is not None:
                 existing = self.manual_requests[existing_id]
                 if existing.action == "close" and existing.instrument == instrument:
@@ -447,12 +450,10 @@ class FakeTables(KeeperTables):
             None,
         )
         if open_row is None:
-            if idempotency_key is not None:
+            if key is not None:
                 raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_FOUND)
             return None
-        return self._handle_fake_open_close(
-            open_row, asked_by, idempotency_key=idempotency_key, now=now
-        )
+        return self._handle_fake_open_close(open_row, asked_by, idempotency_key=key, now=now)
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""
