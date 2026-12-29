@@ -558,3 +558,75 @@ def test_opening_migration_refuses_offline_downgrade(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(migration, "op", Operations(ctx))
     with pytest.raises(RuntimeError, match="must inspect the database"):
         migration.downgrade()
+
+
+@pytest.mark.asyncio
+async def test_opening_refuses_missing_predecessor_and_unsupported_dialect(
+    tmp_path: Path,
+) -> None:
+    """Fail closed when the stored head lacks its parent cut or runs on an unsupported dialect.
+
+    Given: A SQLite opening transition whose predecessor cut row is absent, and an unsupported dialect.
+    When: Advancing the opening chain is attempted in each case.
+    Then: Missing predecessor raises RuntimeError and unsupported dialect raises NotImplementedError.
+
+    Args:
+        tmp_path: Scratch directory for the un-enforced SQLite corruption check.
+    """
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'corrupt-opening.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(lambda sync: Base.metadata.create_all(sync, tables=_TABLES))
+        async with AsyncSession(engine) as active, active.begin():
+            scope = await _method(active)
+            missing_head_id = str(uuid7())
+            next_cut = await _cut(active, scope, 2, "1001")
+            await active.execute(
+                sa.insert(PortfolioMarginCashOpeningTransition).values(
+                    opening_cut_public_id=missing_head_id,
+                    wallet_public_id=scope.wallet_public_id,
+                    exchange=scope.exchange,
+                    mode=scope.mode,
+                    method_config_public_id=scope.method_config_public_id,
+                    method_config_revision_id=scope.method_config_revision_id,
+                    previous_opening_cut_public_id=None,
+                )
+            )
+            with pytest.raises(RuntimeError, match="predecessor is missing"):
+                await advance_margin_cash_opening(
+                    active,
+                    scope,
+                    opening_cut_public_id=next_cut.public_id,
+                    expected_previous_opening_cut_public_id=missing_head_id,
+                )
+    finally:
+        await engine.dispose()
+
+    scope = MarginCashOpeningScope(str(uuid7()), str(uuid7()), 10)
+    public_id = str(uuid7())
+    statement = Mock()
+    statement.one_or_none.return_value = None
+    connection = AsyncMock(spec=AsyncSession)
+    connection.in_transaction.return_value = True
+    connection.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="unsupported"))
+    connection.scalars.return_value = statement
+    connection.get.side_effect = [
+        None,
+        SimpleNamespace(
+            is_opening=True,
+            wallet_public_id=scope.wallet_public_id,
+            exchange=scope.exchange,
+            mode=scope.mode,
+            method_config_public_id=scope.method_config_public_id,
+            method_config_revision_id=scope.method_config_revision_id,
+            cutoff_text="1000",
+        ),
+    ]
+    connection.scalar.return_value = scope.method_config_revision_id
+    with pytest.raises(NotImplementedError, match="unsupported"):
+        await advance_margin_cash_opening(
+            connection,
+            scope,
+            opening_cut_public_id=public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
