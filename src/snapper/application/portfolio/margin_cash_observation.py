@@ -33,6 +33,8 @@ from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 
+_SETTLE_SLEEP_MARGIN_S = 0.05
+
 
 def _now() -> datetime:
     """Read the actual UTC clock at each boundary."""
@@ -164,7 +166,7 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
     due = earliest_margin_ledger_pass(pending.capture.completed_at)
     delay = (due - request.clock()).total_seconds()
     if delay > 0:
-        await request.sleep(delay)
+        await request.sleep(delay + _SETTLE_SLEEP_MARGIN_S)
     if request.order_changed() or not due <= request.clock() < pending.binding.authoritative_until:
         raise _RefusedError("settlement_interrupted")
     if await _binding(request) != pending.binding:

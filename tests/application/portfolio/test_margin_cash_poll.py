@@ -175,7 +175,7 @@ async def test_failed_first_capture_can_still_start_a_settled_window(
     assert result.evaluation["error"] == "order_interrupted_capture"
     assert item.passes == [item.at]
     assert bool(item.sleeps) is cold
-    assert not cold or item.at == NOW + timedelta(seconds=61)
+    assert not cold or item.at == NOW + timedelta(seconds=61, milliseconds=50)
 
 
 async def test_rotated_credential_cannot_run_a_new_ledger_pass(item: _Cycle) -> None:
@@ -289,3 +289,62 @@ async def test_late_order_cannot_hide_a_contradictory_capture(item: _Cycle, conf
     )
     assert result.status == "incomplete"
     assert result.reason == (reason or "order_interrupted_capture")
+
+
+@pytest.mark.parametrize(
+    ("early_seconds", "settled"),
+    [
+        (0.0012, True),
+        (1.0, False),
+    ],
+)
+async def test_poll_sleep_cushion_tolerates_uvloop_truncation_but_rejects_one_second_early(
+    item: _Cycle, early_seconds: float, settled: bool
+) -> None:
+    """Keep both cold-cursor and capture settlement sleeps past due on 1.2 ms timer truncation.
+
+    Given: A Kraken Spot cash poll whose event-loop sleep wakes earlier than requested.
+    When: A cold-cursor fallback and a full capture poll each wake 1.2 ms or 1.0 s early.
+    Then: Cold-cursor wakes past due on 1.2 ms truncation, and capture settles only on 1.2 ms.
+
+    Args:
+        item: Simulated Kraken Spot cash poll harness with real SQLite persistence.
+        early_seconds: Amount of time subtracted from each requested sleep duration.
+        settled: Whether the capture must pass the post-sleep settlement check.
+    """
+
+    async def truncated_sleep(seconds: float) -> None:
+        item.sleeps.append(seconds)
+        item.at += timedelta(seconds=seconds - early_seconds)
+
+    due = NOW + timedelta(seconds=61)
+    item.at = NOW
+    item.interrupted = True
+    with (
+        patch.object(poll.asyncio, "sleep", side_effect=truncated_sleep),
+        patch.object(item.repo, "get_venue_ledger_cursor", return_value=None),
+    ):
+        await _run(item)
+    assert item.sleeps == [pytest.approx(61.05)]
+    assert (item.at >= due) is settled
+
+    item.sleeps.clear()
+    item.passes.clear()
+    item.at = NOW + timedelta(seconds=2, microseconds=125_000)
+    capture_due = item.at + timedelta(seconds=61)
+    assert item.receipt is not None
+    item.receipt = replace(
+        item.receipt,
+        pass_started_at=capture_due,
+        observed_at=capture_due,
+        window_end_second=int(capture_due.timestamp()) - 60,
+    )
+    item.interrupted = False
+    with (
+        patch.object(poll.asyncio, "sleep", side_effect=truncated_sleep),
+        patch.object(poll, "margin_cash_asset_catalog", return_value=None),
+    ):
+        await _run(item)
+    decision = await _decision(item)
+    expected_reason = "native_cash_asset_catalog_missing" if settled else "settlement_interrupted"
+    assert (decision.status, decision.reason) == ("refused", expected_reason)

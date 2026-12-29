@@ -796,3 +796,42 @@ def test_certificate_settles_a_trade_with_leverage() -> None:
     _assert_incomplete(
         replace(request, execution_leverage_proven=False), "interval_margin_not_excluded"
     )
+
+
+def test_certificate_ignores_futures_results_inside_the_selected_window() -> None:
+    """Filter futures-wallet result rows out of direct cash certificate verification.
+
+    Given: A matching Spot trade interval accompanied by all three futures result posting types.
+    When: certify_cash_cut evaluates the combined ledger rows.
+    Then: The certificate matches with the identical Spot manifest and comparisons.
+    """
+    futures_rows = (
+        replace(
+            _posting("fut-conv", "fut-1", "105.000", _QUOTE, ("0.50", "0", "250.50")),
+            ledger_type="derivativesflexconversion",
+            subtype="",
+        ),
+        replace(
+            _posting("fut-trade", "fut-2", "110.001", _QUOTE, ("-0.20", "0.01", "250.29")),
+            ledger_type="derivativesfuturestrade",
+            subtype="",
+        ),
+        replace(
+            _posting("fut-fund", "fut-3", "120.125", _QUOTE, ("-0.01", "0", "250.28")),
+            ledger_type="derivativesfundingratechange",
+            subtype="",
+        ),
+    )
+    result = certify_cash_cut(
+        replace(
+            _REQUEST,
+            ledger_rows=(
+                futures_rows[0],
+                *_LEDGER[:2],
+                futures_rows[1],
+                *_LEDGER[2:],
+                futures_rows[2],
+            ),
+        )
+    )
+    assert result == certify_cash_cut(_REQUEST)

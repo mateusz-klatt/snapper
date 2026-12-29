@@ -14,6 +14,7 @@ from snapper.application.portfolio.margin_cash_anchor_consistency import (
 from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
 from snapper.application.portfolio.margin_native_window import NativeLedgerScope
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.core.json_types import JsonObject
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 
@@ -257,4 +258,154 @@ def test_malformed_raw_balance_cannot_satisfy_a_known_final_total(balances: str)
     assert (
         check_margin_cash_opening_ledger_balances(capture, replace(_HISTORY, postings=(_POSTING,)))
         == "cash_opening_ledger_balance_invalid"
+    )
+
+
+_PUBLIC_ASSETS: JsonObject = {
+    "ZEUR": {"aclass": "currency", "altname": "EUR", "decimals": 4, "status": "enabled"},
+    "ZUSD": {"aclass": "currency", "altname": "USD", "decimals": 4, "status": "enabled"},
+    "TSLAx": {
+        "aclass": "tokenized_asset",
+        "altname": "TSLAx",
+        "decimals": 10,
+        "status": "enabled",
+    },
+}
+
+
+def test_futures_results_do_not_displace_spot_opening_ledger_balances() -> None:
+    """Exclude futures-wallet results before, after, and tied with Spot postings.
+
+    Given: Witnessed futures-wallet postings in ZUSD carrying the futures-wallet balance
+        before, at the exact same instant as, and after a Spot ZUSD trade.
+    When: Opening ledger agreement is checked against Spot BalanceEx with and without Spot rows.
+    Then: Futures-only ledgers pass, Spot ZUSD totals still govern agreement, and transfers refuse.
+    """
+    capture = replace(
+        _CAPTURE,
+        balances_json=(
+            '{"XOLD":{"balance":"0.0000000000","hold_trade":"0.0000000000"},'
+            '"ZEUR":{"balance":"10.0000","hold_trade":"0"},'
+            '"ZUSD":{"balance":"5.0000","hold_trade":"0"}}'
+        ),
+    )
+    spot_usd = replace(
+        _POSTING,
+        venue_ledger_id="spot-usd",
+        asset="ZUSD",
+        ledger_time_text="20.0000000000",
+        balance_text="5.0000",
+    )
+    futures_before = replace(
+        spot_usd,
+        venue_ledger_id="fut-before",
+        ledger_time_text="15.0000000000",
+        ledger_type="derivativesflexconversion",
+        subtype="",
+        balance_text="42.1500",
+    )
+    futures_tied = replace(
+        futures_before,
+        venue_ledger_id="fut-tied",
+        ledger_time_text="20.0000000000",
+        ledger_type="derivativesfuturestrade",
+        balance_text="41.9000",
+    )
+    futures_after = replace(
+        futures_before,
+        venue_ledger_id="fut-after",
+        ledger_time_text="25.0000000000",
+        ledger_type="derivativesfundingratechange",
+        balance_text="41.8800",
+    )
+    futures_only = replace(_HISTORY, postings=(futures_before, futures_tied, futures_after))
+    assert (
+        check_margin_cash_opening_ledger_balances(
+            capture, futures_only, native_assets=_PUBLIC_ASSETS
+        )
+        is None
+    )
+    combined = replace(_HISTORY, postings=(futures_before, spot_usd, futures_tied, futures_after))
+    assert (
+        check_margin_cash_opening_ledger_balances(capture, combined, native_assets=_PUBLIC_ASSETS)
+        is None
+    )
+    mismatch_capture = replace(
+        _CAPTURE,
+        balances_json='{"ZEUR":{"balance":"10.0000","hold_trade":"0"},"ZUSD":{"balance":"4.9999","hold_trade":"0"}}',
+    )
+    assert (
+        check_margin_cash_opening_ledger_balances(
+            mismatch_capture, combined, native_assets=_PUBLIC_ASSETS
+        )
+        == "cash_opening_ledger_balance_mismatch"
+    )
+    for bad_row in (
+        replace(
+            futures_after,
+            venue_ledger_id="derivativescrossexchangetransfer",
+            ledger_type="derivativescrossexchangetransfer",
+        ),
+        replace(futures_after, venue_ledger_id="transfer", ledger_type="transfer"),
+        replace(
+            futures_after,
+            venue_ledger_id="bad-sub",
+            ledger_type="derivativesfuturestrade",
+            subtype="spotfromfutures",
+        ),
+        replace(
+            futures_after,
+            venue_ledger_id="bad-class",
+            ledger_type="derivativesfuturestrade",
+            aclass="tokenized_asset",
+        ),
+    ):
+        assert (
+            check_margin_cash_opening_ledger_balances(
+                capture,
+                replace(_HISTORY, postings=(spot_usd, bad_row)),
+                native_assets=_PUBLIC_ASSETS,
+            )
+            == "cash_opening_ledger_posting_unsupported"
+        )
+
+
+@pytest.mark.parametrize(
+    ("asset", "balance_text", "reason"),
+    [
+        ("XOLD", "0.0000000000", "unknown_asset"),
+        ("TSLAx", "0.0000000000", "unsupported_asset_class"),
+    ],
+)
+def test_witnessed_spot_posting_in_unlisted_or_noncurrency_asset_is_refused(
+    asset: str, balance_text: str, reason: str
+) -> None:
+    """Refuse witnessed Spot postings in unlisted or non-currency assets even at zero balance.
+
+    Given: A witnessed Spot trade posting ending at zero in an unlisted or tokenized asset.
+    When: Opening ledger agreement is checked against Kraken's public asset catalog.
+    Then: The opening is refused with the catalog's exact asset classification reason.
+
+    Args:
+        asset: Raw asset code on the witnessed Spot posting.
+        balance_text: Final balance reported by that posting.
+        reason: Expected refusal reason from the public asset list check.
+    """
+    capture = replace(
+        _CAPTURE,
+        balances_json=(
+            '{"XOLD":{"balance":"0.0000000000","hold_trade":"0.0000000000"},'
+            '"ZEUR":{"balance":"10.0000","hold_trade":"0"}}'
+        ),
+    )
+    unlisted_posting = replace(
+        _POSTING, venue_ledger_id=f"spot-{asset}", asset=asset, balance_text=balance_text
+    )
+    assert (
+        check_margin_cash_opening_ledger_balances(
+            capture,
+            replace(_HISTORY, postings=(_POSTING, unlisted_posting)),
+            native_assets=_PUBLIC_ASSETS,
+        )
+        == reason
     )

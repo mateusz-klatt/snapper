@@ -496,6 +496,21 @@ def _newest_balances(ledger: Iterable[LedgerBalance]) -> dict[str, tuple[Decimal
     return {asset: tuple(entry.balance for entry in held) for asset, held in newest.items()}
 
 
+def is_derivatives_ledger_result(ledger_type: str, subtype: str, aclass: str) -> bool:
+    """Tell whether a ledger entry is a currency futures-wallet result outside Spot cash.
+
+    Args:
+        ledger_type: Kraken's entry type.
+        subtype: Kraken's entry subtype.
+        aclass: Kraken's asset class.
+
+    Returns:
+        True when the entry has one of the three futures result types, empty subtype,
+        and currency asset class.
+    """
+    return ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES and subtype == "" and aclass == "currency"
+
+
 def is_earn_move(ledger_type: str, subtype: str) -> bool:
     """Identify candidate Earn and staking transfers by posting type.
 
