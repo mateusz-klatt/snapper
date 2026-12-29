@@ -19,6 +19,9 @@ from sqlalchemy.exc import IntegrityError
 from snapper.application.portfolio.reconciliation_invariants import (
     validate_portfolio_reconciliation_evaluation_config,
 )
+from snapper.application.portfolio.reconciliation_invariants import (
+    validate_portfolio_reconciliation_observation_lineage,
+)
 from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_CERTIFICATE_TABLE
 from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CERTIFICATE_FK
 from snapper.data.margin_cash_verdict_schema import downgrade_margin_cash_verdict_schema
@@ -28,7 +31,9 @@ from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import PortfolioReconciliationState
 from snapper.data.models import UUIDColumn
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
+from snapper.data.repository_types import PortfolioReconciliationLineageObservationRow
 from snapper.data.repository_types import PortfolioReconciliationMethodConfigRow
+from snapper.data.repository_types import PortfolioReconciliationStateRow
 
 _WALLET = str(UUID(int=1))
 _SESSION = str(UUID(int=2))
@@ -419,3 +424,120 @@ def test_full_margin_evaluation_requires_closed_certificate_shape_before_lineage
     evaluation["method"] = "spot_execution_replay"
     with pytest.raises(RuntimeError, match="cannot carry a margin cash certificate"):
         validate_portfolio_reconciliation_evaluation_config(evaluation, _CONFIG)
+
+
+def test_margin_evaluation_and_lineage_reject_invalid_status_and_certificate_mismatch() -> None:
+    """Reject unknown margin statuses and retained observations with broken certificate linkage.
+
+    Given: A live ``margin_ledger_replay`` configuration and a retained state
+        referencing one prior ``matched`` observation and one current ``error``
+        observation,
+    When: An evaluation carries an unknown status, or the retained observations
+        either match certificate shape, omit the full observation's certificate,
+        or attach a certificate to the weak observation,
+    Then: Unknown status raises ``status is incompatible with method``, valid
+        retained margin lineage passes, and either certificate mismatch raises
+        ``margin reconciliation state references an invalid certificate``.
+    """
+    invalid_status = _evaluation("pending")
+    invalid_status["error"] = "unexpected status"
+    with pytest.raises(RuntimeError, match="status is incompatible with method"):
+        validate_portfolio_reconciliation_evaluation_config(invalid_status, _CONFIG)
+
+    state: PortfolioReconciliationStateRow = {
+        "wallet_public_id": _WALLET,
+        "exchange": "kraken",
+        "mode": "live",
+        "method": "margin_ledger_replay",
+        "current_evaluation_status": "error",
+        "current_observation_id": 2,
+        "last_full_observation_id": 1,
+        "last_full_outcome": "matched",
+        "detail_source_observation_id": 1,
+        "consecutive_full_mismatches": 0,
+        "open_drift_episode_public_id": None,
+        "venue_account_state_public_id": _ACCOUNT_STATE,
+        "venue_account_observation_id": 88,
+        "source_watermark_kind": "scope_sequence",
+        "source_watermark": 0,
+        "source_chain_tip": "a" * 64,
+        "anchor_public_id": _ANCHOR,
+        "expected_json": "{}",
+        "actual_json": "{}",
+        "difference_json": "{}",
+        "tolerance_json": "{}",
+        "reconciled_at": _NOW,
+        "authoritative_until": _UNTIL,
+        "error": "terminal cash cut unavailable",
+        "public_id": str(UUID(int=9)),
+        "timestamp": _NOW,
+        "session_id": _SESSION,
+        "sequence_id": 2,
+    }
+    full_obs: PortfolioReconciliationLineageObservationRow = {
+        "id": 1,
+        "wallet_public_id": _WALLET,
+        "exchange": "kraken",
+        "mode": "live",
+        "method": "margin_ledger_replay",
+        "evaluation_status": "matched",
+        "resulting_full_mismatch_count": 0,
+        "drift_episode_public_id": None,
+        "venue_account_state_public_id": _ACCOUNT_STATE,
+        "venue_account_observation_id": 88,
+        "account_authoritative_until": _UNTIL,
+        "source_watermark_kind": "scope_sequence",
+        "source_watermark": 0,
+        "source_chain_tip": "a" * 64,
+        "anchor_public_id": _ANCHOR,
+        "margin_certificate_public_id": _CERTIFICATE,
+        "expected_json": "{}",
+        "actual_json": "{}",
+        "difference_json": "{}",
+        "tolerance_json": "{}",
+        "error": None,
+        "timestamp": _NOW,
+        "session_id": _SESSION,
+        "sequence_id": 1,
+    }
+    weak_obs: PortfolioReconciliationLineageObservationRow = {
+        "id": 2,
+        "wallet_public_id": _WALLET,
+        "exchange": "kraken",
+        "mode": "live",
+        "method": "margin_ledger_replay",
+        "evaluation_status": "error",
+        "resulting_full_mismatch_count": 0,
+        "drift_episode_public_id": None,
+        "venue_account_state_public_id": None,
+        "venue_account_observation_id": None,
+        "account_authoritative_until": None,
+        "source_watermark_kind": None,
+        "source_watermark": None,
+        "source_chain_tip": None,
+        "anchor_public_id": None,
+        "margin_certificate_public_id": None,
+        "expected_json": None,
+        "actual_json": None,
+        "difference_json": None,
+        "tolerance_json": None,
+        "error": "terminal cash cut unavailable",
+        "timestamp": _NOW,
+        "session_id": _SESSION,
+        "sequence_id": 2,
+    }
+    validate_portfolio_reconciliation_observation_lineage(state, [full_obs, weak_obs])
+
+    missing_cert_full: PortfolioReconciliationLineageObservationRow = {
+        **full_obs,
+        "margin_certificate_public_id": None,
+    }
+    with pytest.raises(RuntimeError, match="references an invalid certificate"):
+        validate_portfolio_reconciliation_observation_lineage(state, [missing_cert_full, weak_obs])
+
+    forged_cert_weak: PortfolioReconciliationLineageObservationRow = {
+        **weak_obs,
+        "margin_certificate_public_id": _CERTIFICATE,
+    }
+    with pytest.raises(RuntimeError, match="references an invalid certificate"):
+        validate_portfolio_reconciliation_observation_lineage(state, [full_obs, forged_cert_weak])

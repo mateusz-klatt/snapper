@@ -390,3 +390,30 @@ def test_invalid_pending_payload_cannot_prove_absent_orders(replacement: JsonObj
     assert settle_pending_margin_cash_capture(
         pending, _PROOF, now=_NOW, settle_margin_seconds=Decimal(60)
     ) == MarginCashCaptureSettlement(settled=None, reason="invalid_stored_account_evidence")
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        ({"position_ids": ("POS-OPEN-1",)}, "account_capture_position_not_flat"),
+        ({"order_ids": ("ORD-OPEN-1",)}, "account_capture_open_orders_not_excluded"),
+    ],
+)
+def test_persisted_open_position_and_order_identifiers_survive_restore(
+    overrides: dict[str, tuple[str, ...]], reason: str
+) -> None:
+    """Preserve observed open position and order IDs across pending-capture persistence.
+
+    Given: A pending capture persisted while an open position or working order existed.
+    When: The stored capture is restored and evaluated for settlement after restart.
+    Then: The restored identifiers block promotion with the matching encumbrance refusal.
+
+    Args:
+        overrides: Non-empty open position or order identifier fields on the capture.
+        reason: Expected settlement refusal code after restoring the pending capture.
+    """
+    encumbered = replace(_CAPTURE, **overrides)
+    pending = prepare_pending_margin_cash_capture(encumbered, _PENDING_SCOPE, _ATTEMPT)
+    assert settle_pending_margin_cash_capture(
+        pending, _PROOF, now=_NOW, settle_margin_seconds=Decimal(60)
+    ) == MarginCashCaptureSettlement(settled=None, reason=reason)

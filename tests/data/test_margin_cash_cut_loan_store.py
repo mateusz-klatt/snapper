@@ -2,6 +2,8 @@
 
 from collections.abc import AsyncIterator
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from uuid import uuid7
 
@@ -275,3 +277,63 @@ def test_cut_link_revision_schema_ignores_evolving_model(monkeypatch: pytest.Mon
             assert not inspect(conn).has_table(table_name)
     finally:
         engine.dispose()
+
+
+async def test_guards_and_storage_reject_unsupported_dialects() -> None:
+    """Refuse to install guards or persist cut loan links on unsupported dialects.
+
+    Given: A connection and an open transaction targeting an unsupported SQL dialect.
+    When: Guard installation and link append are attempted.
+    Then: Both fail closed with NotImplementedError before mutating the database.
+    """
+    connection = Mock(spec=Connection, dialect=SimpleNamespace(name="unsupported"))
+    with pytest.raises(NotImplementedError, match="guards unsupported"):
+        _install_guards(None, connection)
+    connection.execute.assert_not_called()
+
+    evidence = MarginCashCutLoanEvidence(str(uuid7()), str(uuid7()), "a" * 64, "zero")
+    mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.in_transaction.return_value = True
+    mock_session.get.return_value = None
+    mock_session.get_bind.return_value = SimpleNamespace(
+        dialect=SimpleNamespace(name="unsupported")
+    )
+    with pytest.raises(NotImplementedError, match="storage unsupported"):
+        await append_margin_cash_cut_loan_evidence(mock_session, evidence)
+
+
+@pytest.mark.parametrize("same_winner", [True, False])
+async def test_postgresql_concurrent_winner_replays_or_conflicts(same_winner: bool) -> None:
+    """Re-read the winning row when PostgreSQL ON CONFLICT DO NOTHING loses a race.
+
+    Given: A PostgreSQL transaction whose initial lookup saw no row and whose insert lost a race.
+    When: Re-reading finds either the identical evidence or conflicting evidence.
+    Then: Identical evidence replays cleanly while conflicting evidence raises ValueError.
+
+    Args:
+        same_winner: Whether the winning row matches the attempted evidence.
+    """
+    evidence = MarginCashCutLoanEvidence(str(uuid7()), str(uuid7()), "a" * 64, "zero")
+    winning_ref = evidence.native_history_ref if same_winner else "b" * 64
+    winning_row = SimpleNamespace(
+        cut_public_id=evidence.cut_public_id,
+        baseline_public_id=evidence.baseline_public_id,
+        native_history_ref=winning_ref,
+        trade_balance_credit_line=evidence.trade_balance_credit_line,
+    )
+    mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.in_transaction.return_value = True
+    mock_session.get_bind.return_value = SimpleNamespace(dialect=postgresql.dialect())
+    mock_session.get.side_effect = [None, winning_row]
+    mock_session.scalar.return_value = None
+
+    if same_winner:
+        assert await append_margin_cash_cut_loan_evidence(mock_session, evidence) == evidence
+    else:
+        with pytest.raises(ValueError, match="different loan evidence"):
+            await append_margin_cash_cut_loan_evidence(mock_session, evidence)
+
+    statement = mock_session.scalar.await_args.args[0]
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (cut_public_id) DO NOTHING" in compiled
+    mock_session.commit.assert_not_awaited()

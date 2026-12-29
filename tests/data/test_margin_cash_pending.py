@@ -662,3 +662,91 @@ async def test_disposition_sqlite_trigger_preserves_first_decision(session: Asyn
                 await session.execute(operation)
         recorded = await session.get(model, candidate.public_id)
         assert recorded is not None and recorded.reason == "quiet_band"
+
+
+@pytest.mark.asyncio
+async def test_disposition_refuses_unknown_database_dialect() -> None:
+    """Require SQLite or PostgreSQL atomic conflict support for terminal dispositions.
+
+    Given: A valid candidate and no recorded disposition on an unsupported SQL dialect.
+    When: Recording the terminal disposition is attempted.
+    Then: The operation fails closed with NotImplementedError before issuing an insert.
+    """
+    scope = _scope()
+    candidate = _capture(scope)
+    outcome = MarginCashPendingDisposition(
+        candidate.public_id, "settled", "cut_settled", _NEXT_PASS
+    )
+    mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.in_transaction.return_value = True
+    mock_session.get_bind.return_value = SimpleNamespace(
+        dialect=SimpleNamespace(name="unsupported")
+    )
+    mock_session.get.side_effect = [
+        SimpleNamespace(
+            wallet_public_id=scope.wallet_public_id,
+            completed_at=candidate.completed_at,
+            authoritative_until=candidate.authoritative_until,
+        ),
+        None,
+    ]
+    with pytest.raises(NotImplementedError, match="unsupported"):
+        await record_margin_cash_pending_disposition(mock_session, scope.wallet_public_id, outcome)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_winner", [True, False])
+async def test_postgresql_disposition_competing_winner_replays_or_conflicts(
+    same_winner: bool,
+) -> None:
+    """Load and compare the winning disposition after a concurrent PostgreSQL insert race.
+
+    Given: A PostgreSQL transaction whose disposition insert conflicts with a concurrent writer.
+    When: Loading the winning disposition returns an identical or different decision.
+    Then: Identical decisions return False and conflicting decisions raise ConflictError.
+
+    Args:
+        same_winner: Whether the winning disposition matches the attempted outcome.
+    """
+    scope = _scope()
+    candidate = _capture(scope)
+    outcome = MarginCashPendingDisposition(
+        candidate.public_id, "settled", "cut_settled", _NEXT_PASS
+    )
+    winner = SimpleNamespace(
+        status=outcome.status,
+        reason=outcome.reason if same_winner else "different_reason",
+        processed_at=outcome.processed_at,
+    )
+    winner_result = MagicMock()
+    winner_result.one.return_value = winner
+    mock_session = AsyncMock(spec=AsyncSession)
+    mock_session.in_transaction.return_value = True
+    mock_session.get_bind.return_value = SimpleNamespace(dialect=postgresql.dialect())
+    mock_session.get.side_effect = [
+        SimpleNamespace(
+            wallet_public_id=scope.wallet_public_id,
+            completed_at=candidate.completed_at,
+            authoritative_until=candidate.authoritative_until,
+        ),
+        None,
+    ]
+    mock_session.scalar.return_value = None
+    mock_session.scalars.return_value = winner_result
+
+    if same_winner:
+        assert not await record_margin_cash_pending_disposition(
+            mock_session, scope.wallet_public_id, outcome
+        )
+    else:
+        with pytest.raises(
+            MarginCashPendingDispositionConflictError, match="different disposition"
+        ):
+            await record_margin_cash_pending_disposition(
+                mock_session, scope.wallet_public_id, outcome
+            )
+
+    statement = mock_session.scalar.await_args.args[0]
+    compiled = str(statement.compile(dialect=postgresql.dialect()))
+    assert "ON CONFLICT (pending_capture_public_id) DO NOTHING" in compiled
+    mock_session.commit.assert_not_awaited()
