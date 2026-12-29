@@ -11,6 +11,7 @@ from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
 from snapper.application.portfolio.margin_cash_lineage import MarginCashCertificateLineage
 from snapper.application.portfolio.margin_cash_lineage import MarginCashTerminalReceipt
 from snapper.application.portfolio.margin_cash_lineage import margin_cash_certificate_lineage
@@ -30,6 +31,7 @@ from snapper.data.models import ExecutionAnnulment
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import WalletCredential
@@ -135,7 +137,7 @@ def _pending_scope_matches_cut(pending: MarginCashPendingCapture, cut: MarginCas
 
 async def _require_bound_account_state(
     session: AsyncSession, pending: MarginCashPendingCapture
-) -> None:
+) -> datetime:
     """Load the historical attempt by physical ID, preserving its original authority."""
     state = await session.get(VenueAccountState, pending.venue_account_state_id)
     if state is None or (
@@ -160,10 +162,36 @@ async def _require_bound_account_state(
         or state.position_payload_source_observation_id != pending.venue_account_observation_id
         or state.balance_observed_at is None
         or state.position_observed_at is None
-        or not pending.started_at <= state.balance_observed_at <= pending.completed_at
-        or not pending.started_at <= state.position_observed_at <= pending.completed_at
     ):
         raise RuntimeError("Stored margin cash capture does not cover its account attempt")
+    first = min(state.balance_observed_at, state.position_observed_at)
+    last = max(state.balance_observed_at, state.position_observed_at)
+    if not pending.started_at - timedelta(seconds=60) <= first <= last <= pending.started_at:
+        raise RuntimeError("Stored margin cash capture did not follow its account attempt")
+    if pending.authoritative_until > first + timedelta(seconds=ACCOUNT_FRESHNESS_CEILING_S):
+        raise RuntimeError("Margin cash capture extends its ordinary account authority")
+    observation = await session.get(VenueAccountObservation, pending.venue_account_observation_id)
+    if observation is None or (
+        observation.wallet_public_id,
+        observation.exchange,
+        observation.mode,
+        observation.attempt_status,
+        observation.balance_status,
+        observation.position_status,
+        observation.balance_observed_at,
+        observation.position_observed_at,
+    ) != (
+        pending.scope.wallet_public_id,
+        pending.scope.exchange,
+        pending.scope.mode,
+        "observed",
+        "observed",
+        "observed",
+        state.balance_observed_at,
+        state.position_observed_at,
+    ):
+        raise RuntimeError("Margin cash state has no matching immutable account observation")
+    return first
 
 
 async def append_margin_cash_verdict_evidence(

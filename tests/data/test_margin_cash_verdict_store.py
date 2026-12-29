@@ -32,6 +32,7 @@ from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
 from snapper.data.models import PortfolioReconciliationObservation
 from snapper.data.models import PortfolioReconciliationState
+from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import Wallet
@@ -129,6 +130,28 @@ def _account_state(
         sequence_id=attempt,
         timestamp=read_at,
         known_to=known_to,
+    )
+
+
+def _account_observation(state: VenueAccountState) -> VenueAccountObservation:
+    """Store the original account attempt from which the SCD2 row was projected."""
+    return VenueAccountObservation(
+        id=state.current_attempt_observation_id,
+        public_id=str(uuid7()),
+        wallet_public_id=state.wallet_public_id,
+        exchange=state.exchange,
+        mode=state.mode,
+        attempt_status="observed",
+        balance_status="observed",
+        position_status="observed",
+        balances_json=state.balances_json,
+        open_positions_json=state.open_positions_json,
+        balance_observed_at=state.balance_observed_at,
+        position_observed_at=state.position_observed_at,
+        session_id=state.session_id,
+        sequence_id=state.sequence_id,
+        timestamp=state.timestamp,
+        known_to=KNOWN_TO_MAX,
     )
 
 
@@ -252,25 +275,26 @@ async def _seed_candidates(
     opened_at = now - timedelta(minutes=2)
     closed_at = now - timedelta(seconds=30)
     later_at = now - timedelta(seconds=3)
+    opening_read_at = opened_at - timedelta(seconds=5)
+    closing_read_at = closed_at - timedelta(seconds=5)
     opening_state = _account_state(
         40,
-        opened_at - timedelta(seconds=2),
-        opened_at + timedelta(seconds=300),
-        known_to=closed_at - timedelta(seconds=2),
+        opening_read_at,
+        opening_read_at + timedelta(seconds=300),
+        known_to=closing_read_at,
     )
     closing_state = _account_state(
         41,
-        closed_at - timedelta(seconds=2),
-        closed_at + timedelta(seconds=300),
+        closing_read_at,
+        closing_read_at + timedelta(seconds=300),
         known_to=later_at,
     )
-    session.add_all(
-        [
-            opening_state,
-            closing_state,
-            _account_state(42, later_at, later_at + timedelta(seconds=300), known_to=KNOWN_TO_MAX),
-        ]
+    later_state = _account_state(
+        42, later_at, later_at + timedelta(seconds=300), known_to=KNOWN_TO_MAX
     )
+    snapshots = (opening_state, closing_state, later_state)
+    session.add_all(_account_observation(state) for state in snapshots)
+    session.add_all(snapshots)
     opening_receipt, closing_receipt = _receipt(scope, opened_at), _receipt(scope, closed_at)
     session.add_all([opening_receipt, closing_receipt])
     await session.flush()
@@ -390,7 +414,10 @@ async def test_certified_margin_writer_commits_linked_evidence_and_replays(
         certificate = (await session.scalars(select(PortfolioMarginCashCertificate))).one()
         assert certificate.public_id == evidence.certificate["public_id"]
         assert certificate.authoritative_until == verdict.pending.authoritative_until
-        assert certificate.authoritative_until - verdict.pending.completed_at == timedelta(
+        account = await session.get(VenueAccountState, verdict.pending.venue_account_state_id)
+        assert account is not None and account.balance_observed_at is not None
+        assert account.balance_observed_at < verdict.pending.started_at
+        assert certificate.authoritative_until - account.balance_observed_at == timedelta(
             seconds=300
         )
         disposition = (await session.scalars(select(PortfolioMarginCashPendingDisposition))).one()

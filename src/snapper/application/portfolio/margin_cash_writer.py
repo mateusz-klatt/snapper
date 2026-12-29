@@ -48,6 +48,16 @@ class MarginCashCaptureSettlement:
     reason: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class _MarginCashCutClock:
+    """Keep the original capture clocks distinct from the beginning of the quiet band."""
+
+    authoritative_until: datetime
+    now: datetime
+    settle_margin_seconds: Decimal
+    quiet_since: datetime
+
+
 def _native_scope(scope: MarginCashPendingScope) -> NativeLedgerScope:
     """Recover the credential identity that the native ledger must prove."""
     return NativeLedgerScope(
@@ -156,6 +166,7 @@ def settle_pending_margin_cash_capture(
     *,
     now: datetime,
     settle_margin_seconds: Decimal,
+    account_quiet_since: datetime | None = None,
 ) -> MarginCashCaptureSettlement:
     """Apply a later ledger window to the saved evidence, including after a restart.
 
@@ -164,6 +175,7 @@ def settle_pending_margin_cash_capture(
         proof: Settled native ledger evidence of the capture's quiet band.
         now: Clock of the proposed writer transaction.
         settle_margin_seconds: Required margin for the native window.
+        account_quiet_since: Earliest authentic observation bound to this capture, when present.
 
     Returns:
         Exact cut boundary or a refusal that withholds authority.
@@ -172,12 +184,13 @@ def settle_pending_margin_cash_capture(
         capture = _restore_capture(pending)
     except ValueError:
         return _refused_capture("invalid_stored_account_evidence")
-    return settle_margin_cash_capture(
+    quiet_since = account_quiet_since or capture.started_at
+    if quiet_since.utcoffset() is None or quiet_since > capture.started_at:
+        return _refused_capture("cut_invalid_bound_account_clock")
+    return _settle_margin_cash_capture(
         capture,
         proof,
-        authoritative_until=pending.authoritative_until,
-        now=now,
-        settle_margin_seconds=settle_margin_seconds,
+        _MarginCashCutClock(pending.authoritative_until, now, settle_margin_seconds, quiet_since),
     )
 
 
@@ -243,7 +256,20 @@ def settle_margin_cash_capture(
     Returns:
         Exact terminal receipt and local prefix boundary, or a refusal reason.
     """
-    refusal = _check_capture_authority(capture, authoritative_until=authoritative_until, now=now)
+    return _settle_margin_cash_capture(
+        capture,
+        proof,
+        _MarginCashCutClock(authoritative_until, now, settle_margin_seconds, capture.started_at),
+    )
+
+
+def _settle_margin_cash_capture(
+    capture: MarginCutCapture, proof: NativeWindowProof, clock: _MarginCashCutClock
+) -> MarginCashCaptureSettlement:
+    """Check one complete account read and every posting in its native quiet band."""
+    refusal = _check_capture_authority(
+        capture, authoritative_until=clock.authoritative_until, now=clock.now
+    )
     if refusal is not None:
         return _refused_capture(refusal)
     if not proof.certified:
@@ -270,7 +296,7 @@ def settle_margin_cash_capture(
         return _refused_capture("native_window_boundary_missing")
     if proof.chain_terminal_ids != (proof.terminal_observation_id,):
         return _refused_capture("cut_primary_window_required")
-    if terminal.utcoffset() is None or terminal > now:
+    if terminal.utcoffset() is None or terminal > clock.now:
         return _refused_capture("invalid_cut_clock")
     if capture.watermark_before < 0 or capture.watermark_after < 0:
         return _refused_capture("invalid_local_execution_watermark")
@@ -279,10 +305,10 @@ def settle_margin_cash_capture(
             wire_start_second=start,
             wire_end_second=end,
             last_account_read_completed_at=capture.completed_at,
-            balance_started_at=capture.started_at,
+            balance_started_at=clock.quiet_since,
             first_requested_at=initial,
             terminal_requested_at=terminal,
-            settle_margin_seconds=settle_margin_seconds,
+            settle_margin_seconds=clock.settle_margin_seconds,
             watermark_before=capture.watermark_before,
             watermark_after=capture.watermark_after,
             posting_times_text=[
@@ -297,7 +323,7 @@ def settle_margin_cash_capture(
             terminal_receipt_id=proof.terminal_observation_id,
             cutoff_text=str(end),
             source_watermark=capture.watermark_after,
-            authoritative_until=authoritative_until,
+            authoritative_until=clock.authoritative_until,
         ),
         reason=None,
     )

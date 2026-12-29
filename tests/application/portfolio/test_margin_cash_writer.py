@@ -114,6 +114,16 @@ def test_later_receipt_retains_the_original_capture_deadline() -> None:
         ),
         reason=None,
     )
+    assert _settle(now=_AUTHORITY).settled is not None
+    assert _settle(now=_AUTHORITY + timedelta(microseconds=1)).reason == (
+        "cut_account_evidence_expired"
+    )
+    assert (
+        _settle(authoritative_until=_AUTHORITY + timedelta(seconds=1)).reason == "invalid_cut_clock"
+    )
+    assert (
+        _settle(authoritative_until=_END - timedelta(microseconds=1)).reason == "invalid_cut_clock"
+    )
 
 
 def test_stitched_history_cannot_supply_the_closing_chain_quiet_band() -> None:
@@ -130,16 +140,46 @@ def test_stitched_history_cannot_supply_the_closing_chain_quiet_band() -> None:
     assert _settle(proof=stitched) == MarginCashCaptureSettlement(
         settled=None, reason="cut_primary_window_required"
     )
-    assert _settle(now=_AUTHORITY).settled is not None
-    assert _settle(now=_AUTHORITY + timedelta(microseconds=1)).reason == (
-        "cut_account_evidence_expired"
+
+
+def _settle_with_bound_account_clock(earlier: datetime) -> MarginCashCaptureSettlement:
+    """Verify a stored capture with the clock loaded from its account observation."""
+    pending = prepare_pending_margin_cash_capture(_CAPTURE, _PENDING_SCOPE, _ATTEMPT)
+    return settle_pending_margin_cash_capture(
+        pending, _PROOF, now=_NOW, settle_margin_seconds=Decimal(60), account_quiet_since=earlier
     )
-    assert (
-        _settle(authoritative_until=_AUTHORITY + timedelta(seconds=1)).reason == "invalid_cut_clock"
-    )
-    assert (
-        _settle(authoritative_until=_END - timedelta(microseconds=1)).reason == "invalid_cut_clock"
-    )
+
+
+def test_quiet_band_covers_an_earlier_bound_account_observation() -> None:
+    """Retain the real order and freshness of both reads.
+
+    Given: The authoritative account components preceded the raw Kraken capture.
+    When: The primary native chain covers both the earlier observation and later read.
+    Then: The later receipt can settle while preserving the original deadline.
+    """
+    expected = _settle()
+
+    assert _settle_with_bound_account_clock(_START - timedelta(seconds=5)) == expected
+    assert expected.settled is not None
+    assert expected.settled.authoritative_until == _AUTHORITY
+
+
+@pytest.mark.parametrize(
+    "earlier, reason",
+    [
+        (_START - timedelta(seconds=31), "cut_band_outside_window"),
+        (_START.replace(tzinfo=None), "cut_invalid_bound_account_clock"),
+        (_START + timedelta(microseconds=1), "cut_invalid_bound_account_clock"),
+    ],
+)
+def test_bound_account_clock_cannot_invent_quiet_coverage(earlier: datetime, reason: str) -> None:
+    """Reject a wrong or unproven account observation time.
+
+    Given: A bound account clock outside the confirmed native capture interval.
+    When: The writer tries to settle the later raw read.
+    Then: It preserves the exact time order and withholds the cut.
+    """
+    assert _settle_with_bound_account_clock(earlier) == MarginCashCaptureSettlement(None, reason)
 
 
 @pytest.mark.parametrize(
