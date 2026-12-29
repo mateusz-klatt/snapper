@@ -509,3 +509,120 @@ async def test_the_page_waits_for_the_orders_that_the_stop_keeps(
     assert len(scans.details()) == 2
     assert all("BTC-USD long 1.5" in page and "(exit-1)" in page for page in scans.details())
     assert scans.gaps() == []
+
+
+async def test_a_hanging_active_detail_read_does_not_starve_a_released_stop(
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Put the least recently read stop first so a hanging active read cannot starve an older one.
+
+    Given: A released stop with a cancelled protective order and a newer active stop whose
+        detail read consumes the entire scan budget on every attempt.
+    When: Two consecutive scans run.
+    Then: The active stop runs first on scan 1 and exhausts the budget; on scan 2 the unread
+        released stop runs first and delivers its protection report to both recipients.
+    """
+    order = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
+    )
+    released = await _latch(halt_repo)
+    await _release(halt_repo, released)
+    active = await _latch(halt_repo)
+
+    clock = SimpleNamespace(now=0.0)
+    read_order: list[str] = []
+
+    async def read_protection(
+        _session: object, episode_id: str, _latched_at: datetime, **_options: object
+    ) -> HaltProtection:
+        """Exhaust the pass budget on the active stop and answer immediately for the released one."""
+        read_order.append(episode_id)
+        if episode_id == active:
+            clock.now += live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS + 1.0
+            return IncompleteHaltProtection()
+        return HaltProtection("known", (order,))
+
+    async def read_kept(
+        _session: object, episode_id: str, **_options: object
+    ) -> tuple[HaltKeptOrder, ...] | None:
+        """Return no kept orders for the released stop and unavailable for the hanging active one."""
+        return None if episode_id == active else ()
+
+    monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    await scans.run(0, read_protection, read_kept)
+    assert read_order == [active]
+    assert scans.details() == []
+
+    await scans.run(1, read_protection, read_kept)
+    assert read_order == [active, released, active]
+    assert len(scans.details()) == 2
+    assert all("BTC-USD stop reduce-only (stop-1)" in page for page in scans.details())
+
+
+async def test_two_hanging_stops_rotate_so_both_report_their_gap_after_five_minutes(
+    halt_repo: SQLAlchemyRepository,
+    scans: _Scans,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rotate reads by last-read time so two hanging stops both report their gap after 5 min.
+
+    Given: A released stop with a cancelled protective order whose kept-orders read exhausts
+        the pass budget, and a newer active stop whose detail read also exhausts the budget.
+    When: Scans run at minutes 0, 1, 5, and 6.
+    Then: The active and released stops strictly alternate across scans, and both emit their
+        ``.protection_gap`` alerts once five minutes of unreadable scans elapse for each stop.
+    """
+    order = HaltProtectiveCancel(
+        HALT_WALLET, "kraken", "BTC-USD", "stop-1", "venue-1", "stop", True
+    )
+    released = await _latch(halt_repo)
+    await _release(halt_repo, released)
+    active = await _latch(halt_repo)
+
+    clock = SimpleNamespace(now=0.0)
+    read_order: list[str] = []
+
+    async def read_protection(
+        _session: object, episode_id: str, _latched_at: datetime, **_options: object
+    ) -> HaltProtection:
+        """Record read order and exhaust the pass budget for the active stop."""
+        read_order.append(episode_id)
+        if episode_id == active:
+            clock.now += live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS + 1.0
+            return IncompleteHaltProtection()
+        return HaltProtection("known", (order,))
+
+    async def read_kept(
+        _session: object, episode_id: str, **_options: object
+    ) -> tuple[HaltKeptOrder, ...] | None:
+        """Exhaust the pass budget on the released stop's kept-orders read as well."""
+        if episode_id == released:
+            clock.now += live_halt_paging._PROTECTION_DETAIL_TIMEOUT_SECONDS + 1.0
+        return None
+
+    monkeypatch.setattr(live_halt_paging, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    await scans.run(0, read_protection, read_kept)
+    await scans.run(1, read_protection, read_kept)
+    assert scans.gaps() == []
+
+    await scans.run(5, read_protection, read_kept)
+    gap_keys_after_five = {
+        str(call.args[0]["dedup_key"])
+        for call in scans.emit.await_args_list
+        if str(call.args[0]["dedup_key"]).endswith(".protection_gap")
+    }
+    assert gap_keys_after_five == {f"live_halt.{active}.protection_gap"}
+
+    await scans.run(6, read_protection, read_kept)
+    gap_keys_after_six = {
+        str(call.args[0]["dedup_key"])
+        for call in scans.emit.await_args_list
+        if str(call.args[0]["dedup_key"]).endswith(".protection_gap")
+    }
+    assert read_order == [active, released, active, released]
+    assert gap_keys_after_six == {
+        f"live_halt.{active}.protection_gap",
+        f"live_halt.{released}.protection_gap",
+    }

@@ -50,6 +50,8 @@ _PAGING_HORIZON: Final[timedelta] = timedelta(days=7)
 """Age after which a released episode or settled reservation is history."""
 _ORDER_DEDUP_SINCE: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
 """Use the order's lifetime for evidence that can reappear after any latch."""
+_NEVER_READ: Final[datetime] = datetime.min.replace(tzinfo=UTC)
+"""Sort sentinel placing stops whose details have never been read ahead of read ones."""
 _ALERT_BODY_MAX_CHARS: Final[int] = 500
 """Match ``alert_events.body`` (``String(500)``), stricter than ``AlertEventData`` (512)."""
 
@@ -574,6 +576,7 @@ class LiveHaltPagingScanner:
         self._interval_seconds = interval_seconds
         self._loop_task: asyncio.Task[None] | None = None
         self._unreadable_since: dict[str, datetime] = {}
+        self._last_detail_read_at: dict[str, datetime] = {}
 
     async def start(self) -> None:
         """Start the scan loop, which scans once right away."""
@@ -627,12 +630,22 @@ class LiveHaltPagingScanner:
     ) -> None:
         """Report what each stop has left, with one time budget for all detail reads.
 
-        Only the reads count. A slow look at the pages of one recipient must not keep the
-        details from the others.
+        Stops whose details were read the longest time ago run first, with the active stop
+        breaking ties, so a persistently hanging read on the active stop cannot starve an
+        older stop across scans. Only the reads count. A slow look at the pages of one
+        recipient must not keep the details from the others.
         """
         remaining = _PROTECTION_DETAIL_TIMEOUT_SECONDS
-        for episode in sorted(episodes, key=lambda ep: not ep.active):
+        ordered = sorted(
+            episodes,
+            key=lambda ep: (
+                self._last_detail_read_at.get(ep.episode_id, _NEVER_READ),
+                not ep.active,
+            ),
+        )
+        for episode in ordered:
             if remaining > 0.0 and await self._protection_page_needed(episode, recipients):
+                self._last_detail_read_at[episode.episode_id] = now
                 started = time.monotonic()
                 details = await self._read_details(episode, remaining)
                 remaining -= time.monotonic() - started
