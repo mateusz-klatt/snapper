@@ -23,6 +23,7 @@ from snapper.core.futures_target_keeper import KeeperRound
 from snapper.core.json_types import JsonObject
 from snapper.core.types import AllExchange
 from snapper.core.types import OrderExchange
+from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
 
 TradeIntegrityMonitor = Literal["m1", "m2"]
 FxConversionScopeKind = Literal["shared_pair", "instrument_owned"]
@@ -2183,6 +2184,8 @@ class PortfolioReconciliationLineageObservationRow(TypedDict):
     account_authoritative_until: datetime | None
     source_watermark_kind: str | None
     source_watermark: int | None
+    source_chain_tip: NotRequired[str | None]
+    margin_certificate_public_id: NotRequired[str | None]
     anchor_public_id: str | None
     expected_json: str | None
     actual_json: str | None
@@ -2229,6 +2232,7 @@ class PortfolioReconciliationStateRow(TypedDict):
     venue_account_observation_id: int | None
     source_watermark_kind: str | None
     source_watermark: int | None
+    source_chain_tip: NotRequired[str | None]
     expected_json: str | None
     actual_json: str | None
     difference_json: str | None
@@ -2293,6 +2297,7 @@ class PortfolioReconciliationReadContextRow(TypedDict):
     latest_appended_observation_id: int | None
     open_drift_episode: PortfolioDriftEpisodeRow | None
     spot_anchor: SpotReconciliationAnchorRow | None
+    margin_authority: NotRequired[MarginCashReadAuthority | None]
 
 
 class SettingRow(TypedDict):

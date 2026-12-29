@@ -1,9 +1,11 @@
-"""Verify Kraken's authenticated evidence for one-shot spot cash orders."""
+"""Verify Kraken's authenticated evidence for one-shot spot orders and fill recovery."""
 
 import errno
+import json
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 from unittest.mock import call
@@ -463,7 +465,7 @@ def _posting(
 
 def _currency_code(code: str) -> str:
     """Normalize Kraken legacy currency codes for the tests."""
-    return {"ZEUR": "EUR", "XXBT": "BTC"}.get(code, code)
+    return {"ZEUR": "EUR", "XXBT": "BTC", "XETH": "ETH"}.get(code, code)
 
 
 def test_private_result_requires_a_native_answer() -> None:
@@ -764,6 +766,315 @@ async def test_get_native_order_fills_returns_sorted_fills_with_ledger_fees() ->
     assert len(fills[1].fees) == 1
     assert fills[1].fees[0].asset == "EUR"
     assert fills[1].fees[0].quantity_decimal == "0.0100"
+
+
+def _margin_fill_lookup(
+    ledgers: dict[str, object],
+    descr: object,
+    *,
+    pair: object = "XXBTZEUR",
+    nominal_fee: object = "0.0390245",
+) -> AsyncMock:
+    """Return one native fill with the supplied order description and linked ledger rows."""
+    order: dict[str, object] = {"status": "closed", "vol_exec": "0.00002000", "trades": ["T1"]}
+    if descr is not None:
+        order["descr"] = descr
+    trades = {
+        "T1": {
+            "ordertxid": "O1",
+            "pair": pair,
+            "vol": "0.00002000",
+            "price": "50000.0",
+            "cost": "1.0000",
+            "time": "1700000001.0",
+            "trade_id": 42,
+            "fee": nominal_fee,
+            "ledgers": list(ledgers),
+        }
+    }
+    return AsyncMock(side_effect=[{"O1": order}, trades, ledgers])
+
+
+@pytest.mark.parametrize(
+    ("amount", "asset", "posted_fee", "conversion_credit", "nominal_fee"),
+    [
+        pytest.param("0.0000", "ZEUR", "0.0399", None, "0.0398500", id="opening"),
+        pytest.param("0.0012", "ZEUR", "0.0390", None, "0.039049", id="profitable-close"),
+        pytest.param(
+            "0.000000", "EURC", "0.039025", "0.039025", "0.0390245", id="opening-with-conversion"
+        ),
+        pytest.param(
+            "-0.000300",
+            "EURC",
+            "0.039025",
+            "0.039325",
+            "0.0390245",
+            id="loss-close-with-conversion",
+        ),
+        pytest.param("0.0000", "ZEUR", "0.0000", None, "0.000000", id="known-zero-fee"),
+    ],
+)
+async def test_read_kraken_order_fills_recovers_margin_fee_from_linked_postings(
+    amount: str, asset: str, posted_fee: str, conversion_credit: str | None, nominal_fee: str
+) -> None:
+    """Recover a leveraged fill with exact native identity, quantities and fee currency.
+
+    Given: A leveraged order with one margin posting, and two fee-free conversion
+        legs when collateral covers the fee and any settlement loss.
+    When: read_kraken_order_fills reads the linked evidence.
+    Then: The ledger verifies the charge and the fill carries the exact reported fee in EUR.
+    """
+    ledgers: dict[str, object] = {}
+    ledgers["L1"] = _posting("T1", asset, amount, posted_fee, ledger_type="margin")
+    if conversion_credit is not None:
+        ledgers["L2"] = _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        )
+        ledgers["L3"] = _posting(
+            "T1", "EURC", conversion_credit, "0.000000", ledger_type="collateralconversion"
+        )
+    read = _margin_fill_lookup(ledgers, {"leverage": "3:1"}, nominal_fee=nominal_fee)
+
+    fills = await read_kraken_order_fills(read, "O1", _currency_code)
+
+    assert fills is not None
+    (fill,) = fills
+    assert (fill.exec_id, fill.order_id, fill.trade_id) == ("T1", "O1", 42)
+    assert (fill.size_decimal, fill.price_decimal, fill.counter_amount_decimal) == (
+        "0.00002000",
+        "50000.0",
+        "1.0000",
+    )
+    expected_fees = [] if not Decimal(nominal_fee) else [("EUR", nominal_fee)]
+    assert [(part.asset, part.quantity_decimal) for part in fill.fees] == expected_fees
+    assert read.await_args_list == [
+        call("QueryOrders", {"txid": "O1", "trades": True, "consolidate_taker": False}),
+        call("QueryTrades", {"txid": "T1", "ledgers": True}),
+        call("QueryLedgers", {"id": ",".join(ledgers)}),
+    ]
+
+
+@pytest.mark.parametrize("duplicate_debit", [False, True])
+async def test_read_kraken_order_fills_handles_multiple_collateral_assets(
+    duplicate_debit: bool,
+) -> None:
+    """Recover the recorded T7 shape where Kraken sold two collateral assets.
+
+    Given: The published T7 sample has one margin posting, one EURC credit and two debits.
+    When: Kraken returns their linked ledger shape, with or without a duplicate debit asset.
+    Then: The complete conversion proves the nominal quote fee and the duplicate defers it.
+    """
+    fixture_path = Path(__file__).parents[3] / "fixtures" / "margin_ledger_slice1.json"
+    sample = json.loads(fixture_path.read_text(encoding="utf-8"))
+    trade = next(row for row in sample["trades"] if row["alias"] == "T7")
+    ledgers: dict[str, object] = {
+        row["alias"]: {
+            **row,
+            "refid": "T1",
+            "time": "1700000001.0",
+            "asset": "ZEUR" if duplicate_debit and row["alias"] == "L16" else row["asset"],
+        }
+        for row in sample["ledgers"]
+        if row["refid"] == "T7"
+    }
+    nominal_fee = trade["fee_value"]
+    read = _margin_fill_lookup(
+        ledgers, {"leverage": "3:1"}, pair=trade["pair"], nominal_fee=nominal_fee
+    )
+    aliases = {"XXRPZEUR": "XRP-EUR"}
+    fills = await read_kraken_order_fills(read, "O1", _currency_code, resolve_pair=aliases.get)
+    if duplicate_debit:
+        assert fills is None
+        return
+    assert fills is not None
+    (fill,) = fills
+    assert [(fee.asset, fee.quantity_decimal) for fee in fill.fees] == [("EUR", nominal_fee)]
+
+
+@pytest.mark.parametrize(
+    "descr",
+    [
+        pytest.param(None, id="no-description"),
+        pytest.param("margin", id="malformed-description"),
+        pytest.param({}, id="no-leverage"),
+        pytest.param({"leverage": "none"}, id="cash"),
+        pytest.param({"leverage": 3}, id="malformed-leverage"),
+        pytest.param({"leverage": "1:1"}, id="unit-leverage"),
+        pytest.param({"leverage": "3:2"}, id="unsupported-ratio"),
+    ],
+)
+async def test_read_kraken_order_fills_requires_explicit_margin_leverage(descr: object) -> None:
+    """Require explicit leverage before recovering a margin fill.
+
+    Given: The order description does not prove a leveraged trade.
+    When: The lookup encounters linked margin entries for that order.
+    Then: The recovery does not accept it as a margin fill.
+    """
+    ledgers: dict[str, object] = {
+        "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
+        "L2": _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        ),
+        "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
+    }
+    read = _margin_fill_lookup(ledgers, descr)
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+@pytest.mark.parametrize(
+    ("confirmed_margin_close", "instrument", "lookup_succeeds"),
+    [
+        pytest.param(True, "BTC-EUR", True, id="tracked-close"),
+        pytest.param(False, "BTC-EUR", False, id="close-without-local-proof"),
+        pytest.param(True, "BTC-USD", False, id="wrong-instrument"),
+    ],
+)
+async def test_native_fills_can_use_a_tracked_margin_close(
+    confirmed_margin_close: bool, instrument: str, lookup_succeeds: bool
+) -> None:
+    """Use the locally tracked intent when Kraken omits leverage on a close.
+
+    Given: The exchange order does not report leverage and its linked margin row proves
+        an exact fee in the trade's quote asset.
+    When: The client reads native fills with or without a confirmed leveraged close.
+    Then: The client recovers the fill only for a tracked close on the trade's instrument.
+    """
+    client = KrakenExchangeClient(api_key="key", api_secret="secret")
+    read = _margin_fill_lookup(
+        {"L1": _posting("T1", "ZEUR", "0.0000", "0.0390", ledger_type="margin")},
+        {"leverage": "none"},
+        nominal_fee="0.0390",
+    )
+    with (
+        patch.object(client, "_read_oneshot_private_result", read),
+        patch.object(client, "_oneshot_currency_code", side_effect=_currency_code),
+    ):
+        fills = await client.get_native_order_fills(
+            "O1", instrument, confirmed_margin_close=confirmed_margin_close
+        )
+    if not lookup_succeeds:
+        assert fills is None
+        return
+    assert fills is not None
+    (fill,) = fills
+    assert [(fee.asset, fee.quantity_decimal) for fee in fill.fees] == [("EUR", "0.0390")]
+
+
+@pytest.mark.parametrize(
+    ("ledger_id", "change"),
+    [
+        pytest.param("L1", {"type": "trade"}, id="no-margin-posting"),
+        pytest.param("L1", {"fee": "-0.039025"}, id="negative-margin-fee"),
+        pytest.param("L1", {"subtype": "unknown"}, id="unknown-margin-subtype"),
+        pytest.param(
+            "L1", {"amount": "-3.000000000000000001e-300"}, id="inexact-margin-settlement"
+        ),
+        pytest.param("L2", None, id="incomplete-conversion"),
+        pytest.param("L2", {"type": "margin"}, id="second-margin-posting"),
+        pytest.param("L2", {"type": "rollover"}, id="unknown-type"),
+        pytest.param("L2", {"refid": "T2"}, id="unrelated-conversion"),
+        pytest.param("L2", {"fee": "0.01"}, id="conversion-charges-fee"),
+        pytest.param("L2", {"amount": "0.0393"}, id="same-direction"),
+        pytest.param("L2", {"asset": "EURC"}, id="same-asset"),
+        pytest.param("L3", {"asset": "USD"}, id="does-not-fund-margin-asset"),
+        pytest.param("L3", {"amount": "0.039025"}, id="credit-fails-to-cover-settlement"),
+        pytest.param("L3", {"subtype": "unknown"}, id="unknown-conversion-subtype"),
+    ],
+)
+async def test_read_kraken_order_fills_rejects_unproven_margin_fee(
+    ledger_id: str, change: dict[str, object] | None
+) -> None:
+    """Require complete evidence before recovering the margin fee.
+
+    Given: The linked ledger entries of a confirmed leveraged order contradict the fill proof.
+    When: The recovery reads those entries.
+    Then: It defers rather than booking an uncertain fee.
+    """
+    postings = {
+        "L1": _posting("T1", "EURC", "-0.000300", "0.039025", ledger_type="margin"),
+        "L2": _posting(
+            "T1", "XETH", "-0.0000184466", "0.0000000000", ledger_type="collateralconversion"
+        ),
+        "L3": _posting("T1", "EURC", "0.039325", "0.000000", ledger_type="collateralconversion"),
+    }
+    if change is None:
+        del postings[ledger_id]
+    else:
+        postings[ledger_id].update(change)
+    ledgers: dict[str, object] = dict(postings)
+    read = _margin_fill_lookup(ledgers, {"leverage": "3:1"})
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+async def test_read_kraken_order_fills_defers_null_linked_margin_posting() -> None:
+    """Require the actual margin row behind the linked ledger ID.
+
+    Given: The ledger response echoes a linked ID but supplies no row.
+    When: Recovery looks for the fee in the ledger.
+    Then: It cannot recover the fill from that ID alone.
+    """
+    read = _margin_fill_lookup({"L1": None}, {"leverage": "3:1"})
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+    assert read.await_count == 3
+
+
+@pytest.mark.parametrize(
+    ("pair", "nominal_fee", "asset", "posted_fee"),
+    [
+        pytest.param("UNKNOWN", "0.0390", "ZEUR", "0.0390", id="unknown-trade-pair"),
+        pytest.param(None, "0.0390", "ZEUR", "0.0390", id="missing-trade-pair"),
+        pytest.param("XXBTZUSD", "0.0390", "ZEUR", "0.0390", id="unrelated-trade-pair"),
+        pytest.param("XXBTZEUR", None, "ZEUR", "0.0390", id="missing-nominal-fee"),
+        pytest.param("XXBTZEUR", "-0.0390", "ZEUR", "0.0390", id="negative-nominal"),
+        pytest.param("XXBTZEUR", "1e400", "ZEUR", "0.0390", id="unrepresentable-nominal"),
+        pytest.param("XXBTZEUR", "1e-400", "ZEUR", "0.0000", id="underflowing-nominal"),
+        pytest.param("XXBTZEUR", "1e200", "ZEUR", "0.0390", id="out-of-range-rounding"),
+        pytest.param("XXBTZEUR", "0.0391500", "ZEUR", "0.0391", id="wrong-round-up-amount"),
+        pytest.param("XXBTZEUR", "0.0390", "EURC", "0.039000", id="missing-conversion-for-eurc"),
+        pytest.param("XXBTZEUR", "0.0390", "USD", "0.0390", id="unwitnessed-asset"),
+    ],
+)
+async def test_read_kraken_order_fills_defers_unproven_nominal_fee(
+    pair: object, nominal_fee: object, asset: str, posted_fee: str
+) -> None:
+    """Require both a known quote currency and a proved match to the ledger fee.
+
+    Given: A leveraged order whose reported fee or pair conflicts with linked evidence.
+    When: Recovery tries to prove the nominal fee from the margin posting.
+    Then: It leaves the fill unresolved to retry the evidence lookup later.
+    """
+    read = _margin_fill_lookup(
+        {"L1": _posting("T1", asset, "0.0000", posted_fee, ledger_type="margin")},
+        {"leverage": "3:1"},
+        pair=pair,
+        nominal_fee=nominal_fee,
+    )
+    assert await read_kraken_order_fills(read, "O1", _currency_code) is None
+
+
+@pytest.mark.parametrize("posted_fee", ["0.039000", "0.0391"])
+async def test_read_kraken_order_fills_matches_exact_same_asset_outside_eur(
+    posted_fee: str,
+) -> None:
+    """Require exact agreement on pairs without a witnessed posting rule.
+
+    Given: A leveraged BTC-USD trade where the ledger also charges USD.
+    When: Recovery verifies the reported quote fee against the ledger.
+    Then: An exact numeric match recovers the nominal fee and a difference defers the fill.
+    """
+    read = _margin_fill_lookup(
+        {"L1": _posting("T1", "USD", "0.0000", posted_fee, ledger_type="margin")},
+        {"leverage": "3:1"},
+        pair="XXBTZUSD",
+        nominal_fee="0.0390",
+    )
+    fills = await read_kraken_order_fills(read, "O1", _currency_code)
+    if posted_fee == "0.0391":
+        assert fills is None
+        return
+    assert fills is not None
+    (fill,) = fills
+    assert [(fee.asset, fee.quantity_decimal) for fee in fill.fees] == [("USD", "0.0390")]
 
 
 @pytest.mark.parametrize(

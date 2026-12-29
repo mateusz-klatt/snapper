@@ -28,6 +28,7 @@ from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import insert_wallet_admitted_command
 from snapper.application.trade.live_wallet_reconciliation import KrakenWalletAdmission
 from snapper.application.trade.live_wallet_reconciliation import WalletReleaseRefusedError
+from snapper.application.trade.live_wallet_reconciliation import _SubmitTiming
 from snapper.core.live_halt_risk import LIVE_HALT_REDUCTION_UNPROVEN
 from snapper.core.live_order_risk import LIVE_MAX_ORDER_NOTIONAL_EUR
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_CAP_EXCEEDED
@@ -297,10 +298,10 @@ async def _assert_close_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
     entered = _fence_entry(case.rival, monkeypatch, proceed)
 
     async def pause_before_commit(
-        gate: KrakenWalletAdmission, store: LiveWalletStore
+        gate: KrakenWalletAdmission, store: LiveWalletStore, *, timing: _SubmitTiming | None = None
     ) -> WalletSnapshot:
         """Keep the real terminal-local closure uncommitted at the fence."""
-        snapshot = await observed(gate, store)
+        snapshot = await observed(gate, store, timing=timing)
         if gate is not closer:
             return snapshot
         fact = await store.session.get(
@@ -390,14 +391,14 @@ async def _assert_claim_wins(case: WalletCase, monkeypatch: pytest.MonkeyPatch) 
         return deadline
 
     async def observe_terminal_proof(
-        gate: KrakenWalletAdmission, store: LiveWalletStore
+        gate: KrakenWalletAdmission, store: LiveWalletStore, *, timing: _SubmitTiming | None = None
     ) -> WalletSnapshot:
         """Check the rival sees both facts before real settlement runs."""
         if gate is rival:
             assert await store.command_failed_before_send(request.client_order_id)
             assert await store.has_send_claim(request.client_order_id)
             rival_observed.set()
-        return await observe(gate, store)
+        return await observe(gate, store, timing=timing)
 
     monkeypatch.setattr(KrakenWalletAdmission, "_claim_observed", pause_before_commit)
     monkeypatch.setattr(KrakenWalletAdmission, "_observe", observe_terminal_proof)

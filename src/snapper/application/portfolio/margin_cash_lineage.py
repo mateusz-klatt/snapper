@@ -1,82 +1,37 @@
 """Bind a Kraken cash reconciliation verdict to immutable cut certificates."""
 
 import re
-from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
-from typing import Literal
 
 from snapper.application.portfolio.execution_chain import ExecutionChainError
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
 from snapper.application.portfolio.reconciliation_invariants import (
     portfolio_reconciliation_evaluation_has_no_nonfull_evidence,
 )
+from snapper.data.margin_cash_lineage_types import MarginCashCertificateLineage
+from snapper.data.margin_cash_lineage_types import MarginCashCredentialRevision
+from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
+from snapper.data.margin_cash_lineage_types import MarginCashTerminalReceipt
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
 from snapper.data.repository_types import PortfolioReconciliationEvaluationRow
+
+__all__ = [
+    "MarginCashCertificateLineage",
+    "MarginCashCredentialRevision",
+    "MarginCashCutLineage",
+    "MarginCashTerminalReceipt",
+    "margin_cash_certificate_lineage",
+    "validate_margin_cash_lineage",
+]
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _MICROSECOND = timedelta(microseconds=1)
 _CHAIN_TIP = re.compile(r"[0-9a-f]{64}")
 _CUTOFF_TEXT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
-
-
-@dataclass(frozen=True, slots=True)
-class MarginCashCredentialRevision:
-    """Public, immutable lineage copied from the credential used by the client."""
-
-    public_id: str
-    wallet_public_id: str
-    exchange: str
-    credential_type: str
-    timestamp: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class MarginCashTerminalReceipt:
-    """Immutable receipt scope and window loaded from the terminal ledger row."""
-
-    observation_id: str
-    wallet_public_id: str
-    exchange: str
-    mode: str
-    window_start: int
-    window_end: int
-    evidence_status: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class MarginCashCutLineage:
-    """One proven cash cut and the exact native, account and local sources behind it."""
-
-    public_id: str
-    wallet_public_id: str
-    account_scope: str
-    opening_generation_public_id: str
-    method_config_revision_id: int
-    credential: MarginCashCredentialRevision
-    venue_account_state_public_id: str
-    venue_account_observation_id: int
-    terminal_receipt_id: str
-    terminal_receipt: MarginCashTerminalReceipt
-    cutoff: Decimal
-    source_watermark: int
-    source_chain_tip: str
-
-
-@dataclass(frozen=True, slots=True)
-class MarginCashCertificateLineage:
-    """Identity and authority of one cash comparison between certified cuts."""
-
-    public_id: str
-    method_config_public_id: str
-    opening: MarginCashCutLineage
-    closing: MarginCashCutLineage
-    native_manifest_ref: str
-    evaluation_status: Literal["matched", "mismatched"]
-    authoritative_until: datetime
 
 
 def _cut_lineage(row: MarginCashCutRow, receipt: MarginCashTerminalReceipt) -> MarginCashCutLineage:

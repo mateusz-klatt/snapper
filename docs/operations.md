@@ -670,6 +670,32 @@ refuse:
     while the account ID is unknown. The two-second target covers the wait
     behind this query. The exchange's rate limit and the order's own reads
     can still take longer. The capture alone cannot certify a match.
+- **The account observer's ledger pass** uses the same deadline for each
+    identity, trade balance and ledger request. It can wait for an idle key
+    within the 30-second pass budget. An intervening order ends the attempt,
+    even if it already finished while the observer waited. The observer never
+    repeats a request sent to Kraken. The loss sampler retains its own policy.
+    Compare `Kraken Ledgers HTTP duration_ms` in the executor log with the
+    full page duration in the receipt. The latter includes pacing before
+    lock acquisition. A missing page cannot prove an empty interval.
+
+For Spot cash evidence, a positive `TradeBalance.cl` rules out a debt-free
+opening. [Kraken reports the field only for unified accounts](https://docs.kraken.com/api-reference/account-data/get-trade-balance).
+An omitted field stays unknown. A reported zero alone cannot establish
+an opening. The observer can check an individual closing window or the
+continuous ledger history since a dated loan observation, up to 24 hours.
+Only a separate verified writer may publish the comparison.
+
+A trade with leverage is part of the comparison if one fill opened the position
+and one fill closed all of it between the two readings. Everything else about
+leverage gives `incomplete` and needs a new opening:
+
+- `margin_split_opening_unproven`: several fills opened one position.
+- `margin_partial_close_unproven`: a fill closed only a part of it, or more.
+- `margin_rollover_unproven`: Kraken charged for a position that was open for
+    hours.
+- `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of
+    the pair to pay for the fee or a loss.
 
 `kraken_spot_api_levels` says how much Kraken allows a wallet's account:
 
@@ -1166,9 +1192,10 @@ reservation and records the rejection that releases the guard, also while
 Kraken doesn't answer. The log line reads `Rejected Kraken order ...: command
 was never sent to Kraken`. If the executor held a closing order before, the line
 also says what held it last, for example `an earlier order for this quantity is
-not settled yet. Check whether it was filled before you try again`. The alert
-carries the same text. A restart forgets the cause, and then only the first
-sentence is left.
+not settled yet. Check whether it was filled before you try again`. Other
+unsent closing orders ask the owner to check whether the position is still open
+before submitting another close. The alert carries the same text. A restart
+forgets the held cause and keeps the unsent notice and position check.
 
 The share of the wallet that such an order had reserved is free before that. As soon
 as its command is `failed`, `rejected`, `cancelled` or `expired`, the next order of the

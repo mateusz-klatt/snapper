@@ -1,4 +1,4 @@
-"""Add durable manual request queue for the futures target keeper. Revises 0093.
+"""Add durable manual request queue for the futures target keeper. Revises 0094.
 
 The table is new and unused by existing code paths. Downgrade refuses while any
 row exists, because stored requests record who asked for a live or rehearsal
@@ -20,7 +20,7 @@ from snapper.data.futures_keeper_request_schema import OPEN_FIRST_SENT_WHERE_SQL
 from snapper.data.futures_keeper_request_schema import futures_keeper_request_checks
 
 revision: str = "0095"
-down_revision: str | None = "0093"
+down_revision: str | None = "0094"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
