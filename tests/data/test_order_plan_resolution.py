@@ -1273,3 +1273,107 @@ async def test_plan_resolution_uses_indexes_and_inlined_active_literals(tmp_path
         assert not any("SCAN " in d for d in ep_plan_details)
     finally:
         await repo.engine.dispose()
+
+
+async def test_submit_commands_resolve_when_sole_and_block_ambiguous_create(
+    tmp_path: Path,
+) -> None:
+    """Count SUBMIT alongside CREATE so sole submits resolve and collisions fail closed.
+
+    Given: Three orders with ``plan_public_id=None`` in the same live wallet and market:
+        (1) one backed solely by a ``submit`` command carrying ``plan_sole``,
+        (2) one backed by a ``submit`` command without a plan colliding with a waiting
+            ``create`` command for ``plan_other`` with ``exchange_order_id=None``, and
+        (3) one backed by both a ``submit`` command for ``plan_sole`` and a ``create``
+            command for ``plan_other``.
+    When: Orders are read via ``get_orders``.
+    Then: The sole ``submit`` order resolves ``plan_sole`` while both ``submit``+``create``
+        collisions return ``plan_public_id=None``.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'submit_ambiguity.db'}")
+    await repo.create_all()
+    t0 = datetime.now(UTC) - timedelta(hours=2)
+    await _seed_catalog(repo, t0)
+    try:
+        scope = _Scope(_WALLET_A, "kraken", "live", _INST_KRAKEN_BTC, t0 + timedelta(minutes=1))
+        plan_sole = "0194f000-0000-7000-8000-000000009001"
+        plan_other = "0194f000-0000-7000-8000-000000009002"
+        async with repo.session() as session:
+            p_sole = _plan_orm(plan_sole, scope)
+            p_sole.idempotency_key = "idem-submit-sole"
+            p_other = _plan_orm(plan_other, scope)
+            p_other.idempotency_key = "idem-submit-other"
+
+            cmd_sole_submit = _command_orm(
+                "0194f000-0000-7000-8000-000000009101",
+                "cid-submit-sole",
+                scope,
+                plan_sole,
+                command_type="submit",
+            )
+            cmd_submit_no_plan = _command_orm(
+                "0194f000-0000-7000-8000-000000009102",
+                "cid-submit-vs-waiting-create",
+                scope,
+                None,
+                command_type="submit",
+            )
+            cmd_waiting_create = _command_orm(
+                "0194f000-0000-7000-8000-000000009103",
+                "cid-submit-vs-waiting-create",
+                scope,
+                plan_other,
+                command_type="create",
+            )
+            cmd_waiting_create.exchange_order_id = None
+
+            cmd_submit_with_plan = _command_orm(
+                "0194f000-0000-7000-8000-000000009104",
+                "cid-submit-vs-create-both-plans",
+                scope,
+                plan_sole,
+                command_type="submit",
+            )
+            cmd_create_with_plan = _command_orm(
+                "0194f000-0000-7000-8000-000000009105",
+                "cid-submit-vs-create-both-plans",
+                scope,
+                plan_other,
+                command_type="create",
+            )
+
+            ord_sole = _historical_order_orm(
+                "0194f000-0000-7000-8000-000000009201", "cid-submit-sole", scope
+            )
+            ord_collision_no_plan = _historical_order_orm(
+                "0194f000-0000-7000-8000-000000009202", "cid-submit-vs-waiting-create", scope
+            )
+            ord_collision_both = _historical_order_orm(
+                "0194f000-0000-7000-8000-000000009203", "cid-submit-vs-create-both-plans", scope
+            )
+
+            session.add_all(
+                [
+                    p_sole,
+                    p_other,
+                    cmd_sole_submit,
+                    cmd_submit_no_plan,
+                    cmd_waiting_create,
+                    cmd_submit_with_plan,
+                    cmd_create_with_plan,
+                    ord_sole,
+                    ord_collision_no_plan,
+                    ord_collision_both,
+                ]
+            )
+            await session.commit()
+
+        rows = {
+            row["client_order_id"]: row["plan_public_id"]
+            for row in await repo.get_orders(limit=20, offset=0, as_of=datetime.now(UTC))
+        }
+        assert rows["cid-submit-sole"] == plan_sole
+        assert rows["cid-submit-vs-waiting-create"] is None
+        assert rows["cid-submit-vs-create-both-plans"] is None
+    finally:
+        await repo.engine.dispose()

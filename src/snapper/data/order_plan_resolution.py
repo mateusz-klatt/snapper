@@ -1,17 +1,19 @@
-"""Resolve absent ``orders.plan_public_id`` links from durable CREATE trade commands.
+"""Resolve absent ``orders.plan_public_id`` links from durable CREATE/SUBMIT trade commands.
 
 Shared executor order inserts and historical order rows can leave
-``orders.plan_public_id`` null even though the originating ``create``
-``TradeCommand`` carries ``plan_public_id``. This module resolves that link on
-order reads strictly from durable current-revision command and execution-plan
-evidence without touching order writes or the mutable plan JSON child pointer:
+``orders.plan_public_id`` null even though the originating ``create`` or
+``submit`` ``TradeCommand`` carries ``plan_public_id``. This module resolves
+that link on order reads strictly from durable current-revision command and
+execution-plan evidence without touching order writes or the mutable plan JSON
+child pointer:
 
-- Matches current ``TradeCommand`` rows with ``command_type == 'create'`` on
-  ``(client_order_id, wallet_public_id, exchange, mode)``.
-- Counts every matching ``create`` command toward ambiguity, including rows
-  whose ``plan_public_id`` is null; zero or multiple matches return ``None``.
-- Refuses to link when both the order and the matching ``create`` command carry
-  non-blank ``exchange_order_id`` values that disagree.
+- Matches current ``TradeCommand`` rows with ``command_type`` in
+  ``('create', 'submit')`` on ``(client_order_id, wallet_public_id, exchange, mode)``.
+- Counts every matching ``create`` and ``submit`` command toward ambiguity,
+  including rows whose ``plan_public_id`` is null; zero or multiple matches
+  return ``None``.
+- Refuses to link when both the order and the matching ``create``/``submit``
+  command carry non-blank ``exchange_order_id`` values that disagree.
 - Verifies that the referenced current ``ExecutionPlan`` agrees on wallet,
   exchange, mode, and stable instrument identity (exact ``instrument_public_id``
   for live venues; stable ``symbol_public_id`` when routed to ``paper``).
@@ -47,6 +49,7 @@ from snapper.data.models import TZDateTime
 type _CommandScope = tuple[str, str, str, str]
 
 _QUERY_BATCH_SIZE = 200
+_CREATE_OR_SUBMIT_COMMAND_TYPES: tuple[str, ...] = ("create", "submit")
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +223,7 @@ def build_create_command_lookup_query(
     exchanges: Sequence[str],
     modes: Sequence[str],
 ) -> Select[str, str, str, str, str | None, str | None]:
-    """Build the indexed current-revision CREATE command lookup query.
+    """Build the indexed current-revision CREATE/SUBMIT command lookup query.
 
     Args:
         cid_chunk: Batch of client order IDs.
@@ -239,7 +242,7 @@ def build_create_command_lookup_query(
         TradeCommand.plan_public_id,
         TradeCommand.exchange_order_id,
     ).where(
-        TradeCommand.command_type == "create",
+        TradeCommand.command_type.in_(_CREATE_OR_SUBMIT_COMMAND_TYPES),
         TradeCommand.client_order_id.in_(cid_chunk),
         TradeCommand.wallet_public_id.in_(wallets),
         TradeCommand.exchange.in_(exchanges),
@@ -287,7 +290,7 @@ async def _load_matching_create_commands(
     session: AsyncSession,
     keys: Sequence[OrderPlanLookupKey],
 ) -> dict[_CommandScope, list[_CreateCommandEvidence]]:
-    """Fetch every current matching CREATE command so null plans count toward ambiguity.
+    """Fetch every current matching CREATE/SUBMIT command so all count toward ambiguity.
 
     Args:
         session: Open caller-owned SQLAlchemy async session.
@@ -295,7 +298,7 @@ async def _load_matching_create_commands(
 
     Returns:
         Mapping from ``(client_order_id, wallet_public_id, exchange, mode)``
-        to every current CREATE command's plan and venue order ID evidence.
+        to every current CREATE/SUBMIT command's plan and venue order ID evidence.
     """
     cids = sorted({key.client_order_id for key in keys})
     wallets = sorted({key.wallet_public_id for key in keys})
