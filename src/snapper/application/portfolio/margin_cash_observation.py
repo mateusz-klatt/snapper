@@ -31,6 +31,7 @@ from snapper.data.margin_capture_binding import margin_execution_tip
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
 
 
 def _now() -> datetime:
@@ -133,15 +134,15 @@ async def _capture(request: MarginCashObservation) -> PendingMarginRead:
     binding = await _binding(request)
     if binding is None:
         raise _RefusedError("capture_unavailable")
-    outcome = await capture_margin_cut(
-        MarginCutRequest(
-            request.client,
-            request.repository,
-            identity.credential,
-            busy=lambda: _busy(request),
-            clock=request.clock,
-        )
+    cut = MarginCutRequest(
+        request.client,
+        request.repository,
+        identity.credential,
+        busy=lambda: _busy(request),
+        clock=request.clock,
     )
+    with background_ledger_reads(request.order_changed):
+        outcome = await capture_margin_cut(cut)
     if outcome.capture is None:
         raise _RefusedError(outcome.reason)
     pending = PendingMarginRead(str(uuid7()), binding, outcome.capture)
@@ -166,21 +167,21 @@ async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
     """Use the ordinary ledger pass exactly once, with its actual start time."""
     if request.order_changed():
         return None
-    async with asyncio.timeout(30):
-        return await run_kraken_margin_ledger_observation(
-            MarginLedgerObservationRequest(
-                repository=request.repository,
-                client=request.client,
-                wallet_public_id=request.identity.wallet_public_id,
-                exchange="kraken",
-                mode="live",
-                boundary=request.boundary,
-                pass_started_at=request.clock(),
-                paused=request.client.private_rest_busy(),
-                pause_check=lambda: request.order_changed() or request.client.private_rest_busy(),
-                credential_revision=request.identity.credential,
-            )
-        )
+    ledger = MarginLedgerObservationRequest(
+        repository=request.repository,
+        client=request.client,
+        wallet_public_id=request.identity.wallet_public_id,
+        exchange="kraken",
+        mode="live",
+        boundary=request.boundary,
+        pass_started_at=request.clock(),
+        paused=False,
+        pause_check=request.order_changed,
+        credential_revision=request.identity.credential,
+    )
+    with background_ledger_reads(request.order_changed):
+        async with asyncio.timeout(30):
+            return await run_kraken_margin_ledger_observation(ledger)
 
 
 def _refusal(

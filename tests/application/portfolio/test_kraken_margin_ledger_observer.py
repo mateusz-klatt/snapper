@@ -438,13 +438,19 @@ async def test_observe_once_keeps_the_snapshot_when_ledger_observation_fails() -
     """
     executor = _executor()
     executor.exchange_client = _bare_kraken()
-    with patch.object(
-        base_module,
-        "run_kraken_margin_ledger_observation",
-        new=AsyncMock(side_effect=RuntimeError("ledger boom")),
+    with (
+        patch.object(
+            base_module,
+            "run_kraken_margin_ledger_observation",
+            new=AsyncMock(side_effect=RuntimeError("private response")),
+        ),
+        patch.object(base_module.logger, "warning") as warning,
     ):
         await executor._observe_account_once()
     cast(MagicMock, executor.repository).record_venue_account_snapshot.assert_awaited_once()
+    warning.assert_called_once_with(
+        "[{}] kraken margin ledger observation failed: {}", "kraken", "RuntimeError"
+    )
 
 
 @pytest.mark.asyncio
@@ -474,33 +480,158 @@ async def test_margin_ledger_observer_skips_paper_and_non_kraken_clients() -> No
 
 
 @pytest.mark.asyncio
-async def test_margin_ledger_reads_ignore_resting_orders_and_pause_for_private_rest() -> None:
-    """Only an order submit or a currently busy private REST lock pauses reads.
+async def test_margin_ledger_yields_to_commands_and_waits_for_transient_rest_contention() -> None:
+    """Only orders and shutdown interrupt the observer's use of the shared key.
 
     Given a resting pending order, an in-flight submit, an idle client, and a busy client,
     When the ledger hook builds each request,
-    Then only the in-flight submit and busy private REST states pause observation.
+    Then the submit veto survives its completion while the busy key can recover.
     """
     executor = _executor()
     client = _bare_kraken()
-    with patch.object(base_module, "run_kraken_margin_ledger_observation", new=AsyncMock()) as run:
+    with (
+        patch.object(base_module, "run_kraken_margin_ledger_observation", return_value=None) as run,
+        patch.object(base_module.logger, "info") as info,
+    ):
         executor.pending_orders["cid"] = cast(PendingOrderState, object())
-        executor._order_inflight_started = None
         await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
+        info.assert_called_with(
+            "[{}] kraken margin ledger skipped: no eligible window or data", "kraken"
+        )
         executor.pending_orders.clear()
         executor._order_inflight_started = 1.0
         await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
+        info.assert_called_with(
+            "[{}] kraken margin ledger interrupted by order or shutdown", "kraken"
+        )
         executor._order_inflight_started = None
         await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
-        await client._private_rest_lock.acquire()
-        try:
+        async with client._private_rest_lock:
             await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
-        finally:
-            client._private_rest_lock.release()
+            assert run.await_args is not None
+            check = cast(MarginLedgerObservationRequest, run.await_args.args[0]).pause_check
+            assert check is not None and not check()
     requests = [cast(MarginLedgerObservationRequest, call.args[0]) for call in run.await_args_list]
-    assert [request.paused for request in requests] == [False, True, False, True]
-    assert requests[3].pause_check is not None
-    assert not requests[3].pause_check()
+    assert [request.paused for request in requests] == [False, True, False, False]
+    assert requests[1].pause_check is not None and requests[1].pause_check()
+    assert not check()
+    executor.running = False
+    assert check()
+
+
+@pytest.mark.asyncio
+async def test_margin_guard_remembers_orders_completed_between_reads() -> None:
+    """Preserve the order veto across a completed command.
+
+    Given a settings message followed by an order command on the same socket,
+    When the executor dispatches both before the observer resumes,
+    Then only the order invalidates the pass and the next pass starts clear.
+    """
+    executor = _executor()
+    before = executor._margin_order_guard()
+    inside: list[Callable[[], bool]] = []
+    after: list[bool] = []
+
+    async def receive() -> tuple[str, bytes]:
+        """Check the previous message after the listener has returned to the socket."""
+        after.append(before())
+        if len(after) == 1:
+            return "system.settings", b"{}"
+        if len(after) == 2:
+            return "orders.commands.kraken.BTC-USD.submit", b"{}"
+        raise asyncio.CancelledError
+
+    async def dispatch(*_: str) -> None:
+        """Sample a new guard while the listener's watchdog is active."""
+        inside.append(executor._margin_order_guard())
+
+    subscriber = MagicMock()
+    subscriber.recv_multipart = AsyncMock(side_effect=receive)
+    executor.subscriber = subscriber
+    with (
+        patch.object(executor, "_route_message", side_effect=dispatch),
+        patch.object(
+            base_module, "parse_message", return_value=MagicMock(session_id=_SESSION, sequence_id=1)
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await executor._order_handler()
+    assert after == [False, False, True]
+    assert executor._order_generation == 1
+    assert executor._order_inflight_started is None
+    assert before() and inside[1]()
+    assert not executor._margin_order_guard()()
+
+
+@pytest.mark.asyncio
+async def test_margin_hook_selects_bounded_reads_for_one_ledger_pass() -> None:
+    """Keep the deadline policy local to the account observer.
+
+    Given a stored replay floor and an existing Kraken client,
+    When the observer drains a terminal page,
+    Then it uses the bounded account route and restores the ordinary route afterwards.
+    """
+    executor = _executor()
+    executor.wallet_public_id = _WALLET
+    executor._credential_version = _CREDENTIAL
+    repo = cast(MagicMock, executor.repository)
+    repo.get_active_portfolio_reconciliation_method_config.return_value = _config(
+        "margin_ledger_replay"
+    )
+    repo.get_venue_ledger_cursor.return_value = _preset()
+    client = _bare_kraken()
+    client._wallet_account_id = _ACCOUNT
+    with (
+        patch.object(client, "read_cut_account_id", return_value=_ACCOUNT) as identity,
+        patch.object(
+            client, "read_cut_trade_balance", side_effect=_Reader().read_trade_balance
+        ) as trade,
+        patch.object(client, "read_venue_ledger_cursor_page", return_value=_page()) as page,
+    ):
+        await executor._observe_kraken_margin_ledger(repo, client, None, _PASS)
+        assert await client.read_wallet_account_id(queue=False) == _ACCOUNT
+    identity.assert_awaited_once()
+    trade.assert_awaited_once()
+    page.assert_awaited_once_with(_START - 1, _END, None)
+    repo.commit_venue_ledger_pass.assert_awaited_once()
+    cursor = cast(VenueLedgerCursorWrite, repo.commit_venue_ledger_pass.await_args.args[1])
+    assert cursor.pass_started_at == _PASS
+    assert _receipt(cursor).scope == _SCOPE
+
+
+@pytest.mark.asyncio
+async def test_margin_hook_bounds_waits_and_propagates_cancellation() -> None:
+    """Distinguish a local time budget from an external shutdown.
+
+    Given a blocked observer and a separate caller cancellation,
+    When the pass deadline expires or the caller cancels,
+    Then only the deadline becomes a warning and neither pass retries.
+    """
+
+    async def wait_for_key(_: MarginLedgerObservationRequest) -> None:
+        """Block during contention until the deadline cancels this invocation."""
+        await asyncio.Event().wait()
+
+    executor = _executor()
+    client = _bare_kraken()
+    client._wallet_account_id = _ACCOUNT
+    with (
+        patch.object(base_module, "_MARGIN_LEDGER_OBSERVE_TIMEOUT_S", 0),
+        patch.object(
+            base_module, "run_kraken_margin_ledger_observation", side_effect=wait_for_key
+        ) as run,
+        patch.object(base_module.logger, "warning") as warning,
+        patch.object(client, "read_cut_account_id") as bounded,
+    ):
+        await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
+        assert await client.read_wallet_account_id(queue=False) == _ACCOUNT
+        run.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await executor._observe_kraken_margin_ledger(executor.repository, client, None, _PASS)
+        assert await client.read_wallet_account_id(queue=False) == _ACCOUNT
+    assert run.await_count == 2
+    warning.assert_called_once_with("[{}] kraken margin ledger observation timed out", "kraken")
+    bounded.assert_not_awaited()
 
 
 @pytest.mark.asyncio
