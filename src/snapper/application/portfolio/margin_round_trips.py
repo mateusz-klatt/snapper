@@ -321,19 +321,47 @@ def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
     return [(value, mult) for _, _, value, mult in ranked]
 
 
-def _reachable_mod(groups: Sequence[tuple[int, int]], target: int, mod: int) -> bool:
-    """Return True if ``target`` may be reachable modulo ``mod`` (bounded residue set)."""
-    goal = target % mod
-    if goal == 0:
+def _count_bounds(groups: Sequence[tuple[int, int]], target: int) -> tuple[int, int]:
+    """Return ``(min_count, max_count)`` of elements that could possibly sum to ``target``."""
+    descending = sorted(groups, reverse=True)
+    min_count, remaining = 0, target
+    for value, mult in descending:
+        if remaining > 0:
+            take = min(mult, (remaining + value - 1) // value)
+            min_count += take
+            remaining -= take * value
+    max_count, remaining = 0, target
+    for value, mult in reversed(descending):
+        take = min(mult, remaining // value)
+        max_count += take
+        remaining -= take * value
+    return min_count, max_count
+
+
+def _reachable_mod(
+    groups: Sequence[tuple[int, int]],
+    target: int,
+    mod: int,
+    count_bounds: tuple[int, int] | None = None,
+) -> bool:
+    """Return True if ``target`` may be reachable modulo ``mod`` (affine-shifted residues)."""
+    counts: dict[int, int] = {}
+    for value, mult in groups:
+        rem = value % mod
+        counts[rem] = counts.get(rem, 0) + mult
+    base = max(counts, key=counts.__getitem__)
+    low, high = (0, sum(mult for _, mult in groups)) if count_bounds is None else count_bounds
+    goals = {(target - count * base) % mod for count in range(low, high + 1)}
+    if 0 in goals:
         return True
     residues = {0}
     for value, mult in groups:
-        shift = value % mod
+        shift = (value - base) % mod
         if shift == 0:
             continue
         for _ in range(min(mult, mod - 1)):
             updated = residues | {(item + shift) % mod for item in residues}
-            if goal in updated:
+            if updated & goals:
                 return True
             if len(updated) == len(residues):
                 break
@@ -356,11 +384,17 @@ def _subset_suffixes(groups: Sequence[tuple[int, int]]) -> tuple[list[int], list
 
 
 def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
-    """Collect fixed prime-power moduli plus adjacent-group GCD moduli of any size."""
+    """Collect fixed prime-power moduli plus adjacent value and difference GCD moduli."""
     moduli: list[int] = list(_MODULAR_PRECHECKS)
     seen = set(moduli)
-    for idx in range(len(groups) - 1):
-        divisor = math.gcd(groups[idx][0], groups[idx + 1][0])
+    ordered = sorted((value for value, _ in groups), reverse=True)
+    diffs = [ordered[idx] - ordered[idx + 1] for idx in range(len(ordered) - 1)]
+    candidates = [
+        *[math.gcd(ordered[idx], ordered[idx + 1]) for idx in range(len(ordered) - 1)],
+        *diffs,
+        *[math.gcd(diffs[idx], diffs[idx + 1]) for idx in range(len(diffs) - 1)],
+    ]
+    for divisor in candidates:
         if divisor > 1 and divisor not in seen:
             seen.add(divisor)
             moduli.append(divisor)
@@ -368,8 +402,14 @@ def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
 
 
 def _passes_modular_checks(groups: Sequence[tuple[int, int]], target: int) -> bool:
-    """Return True iff ``target`` is reachable modulo every fixed and dynamic modulus."""
-    return all(_reachable_mod(groups, target, mod) for mod in _dynamic_moduli(groups))
+    """Return True iff ``target`` passes cardinality and fixed/dynamic modular checks."""
+    min_count, max_count = _count_bounds(groups, target)
+    if min_count > max_count:
+        return False
+    return all(
+        _reachable_mod(groups, target, mod, (min_count, max_count))
+        for mod in _dynamic_moduli(groups)
+    )
 
 
 def _next_subset_frame(

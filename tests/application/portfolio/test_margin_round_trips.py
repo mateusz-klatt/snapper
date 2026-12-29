@@ -1271,7 +1271,11 @@ def test_subset_search_handles_deep_multiplicity_and_modular_obstruction_without
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
     assert (
-        _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, memo_limit=1)
+        _subset_search(
+            [100001, 100003, 100007, 100019, 100043, 100069, 100109, 100153, 100207, 100267],
+            300101,
+            memo_limit=1,
+        )
         == "absent"
     )
 
@@ -1399,7 +1403,11 @@ def test_dynamic_mod7_step_cap_nonzero_opening_and_same_time_batch_membership() 
         RoundTripRequest(trades=mod7_trades, postings=mod7_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
     assert (
-        _subset_search([100001, 100002, 100003, 100004, 100005, 100006], 250000, step_limit=1)
+        _subset_search(
+            [100001, 100003, 100007, 100019, 100043, 100069, 100109, 100153, 100207, 100267],
+            300101,
+            step_limit=1,
+        )
         == "exhausted"
     )
 
@@ -1555,12 +1563,54 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
     assert _reachable_mod([(32, 2)], 1, 64) is False
-    assert _reachable_mod([(1 << i, 1) for i in range(13)], 100_000, 100_003) is True
+    assert _reachable_mod([(1 << i, 1) for i in range(14)], 100_000, 100_003) is True
+    assert _subset_search([100_000, 100_001, 100_002], 250_000) == "absent"
+    assert (
+        _subset_search(
+            [100001, 100002, 100004, 100009, 100021, 100049, 100101, 100103, 100105, 100107],
+            400202,
+        )
+        == "absent"
+    )
+
+    m_diff = 14_400
+    k_aff = 2**20
+    aff_open = Decimal(20 * m_diff * k_aff + 100) * unit8
+    aff_closes = [
+        *[Decimal(m_diff * (k_aff - 1) + 1) * unit8 for _ in range(21)],
+        *[Decimal(m_diff * k_aff + 1) * unit8 for _ in range(21)],
+        *[Decimal(m_diff * (k_aff + 2**i) + 1) * unit8 for i in range(18)],
+    ]
+    aff_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", aff_open, Decimal(100), Decimal("0.01"))
+    ]
+    aff_postings = [_posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))]
+    for idx, size in enumerate(aff_closes):
+        refid = f"a-{idx}"
+        aff_trades.append(
+            LeveragedTrade(refid, "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+        )
+        aff_postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=aff_trades, postings=aff_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
     monkeypatch.setattr(margin_round_trips, "_SUBSET_STEP_LIMIT", 1)
+    cap_sizes = (
+        "1.00001",
+        "1.00003",
+        "1.00007",
+        "1.00019",
+        "1.00043",
+        "1.00069",
+        "1.00109",
+        "1.00153",
+        "1.00207",
+        "1.00267",
+    )
     cap_trades = (
         LeveragedTrade(
-            "open", "XXRP", "ZEUR", "buy", Decimal("2.50000"), Decimal(100), Decimal("0.01")
+            "open", "XXRP", "ZEUR", "buy", Decimal("3.00101"), Decimal(100), Decimal("0.01")
         ),
         *[
             LeveragedTrade(
@@ -1568,16 +1618,19 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
                 "XXRP",
                 "ZEUR",
                 "sell",
-                Decimal(f"1.0000{i + 1}"),
+                Decimal(size),
                 Decimal(10),
                 Decimal("0.01"),
             )
-            for i in range(6)
+            for i, size in enumerate(cap_sizes)
         ],
     )
     cap_postings = (
         _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
-        *[_posting(f"c-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100")) for i in range(6)],
+        *[
+            _posting(f"c-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+            for i in range(len(cap_sizes))
+        ],
     )
     assert evaluate_round_trips(
         RoundTripRequest(trades=cap_trades, postings=cap_postings, decimals=_DECIMALS)
