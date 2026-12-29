@@ -148,15 +148,26 @@ def _close_row(parent_id: str, **values: object) -> dict[str, object]:
     } | values
 
 
-def _assert_constraint_name(exc: IntegrityError, dialect: str, expected: str) -> None:
-    """Assert the exact named CHECK or UNIQUE constraint failed on PostgreSQL and SQLite."""
+def _assert_check_constraint(exc: IntegrityError, dialect: str, expected: str) -> None:
+    """Assert the exact named CHECK constraint failed on both PostgreSQL and SQLite."""
     orig = exc.orig
     if dialect == "postgresql":
         diag = getattr(orig, "diag", None)
         assert diag is not None
         assert diag.constraint_name == expected
     else:
-        assert expected in str(orig) or "UNIQUE constraint failed" in str(orig)
+        assert f"CHECK constraint failed: {expected}" in str(orig)
+
+
+def _assert_unique_constraint(exc: IntegrityError, dialect: str, expected: str) -> None:
+    """Assert the expected UNIQUE index failed on PostgreSQL and SQLite."""
+    orig = exc.orig
+    if dialect == "postgresql":
+        diag = getattr(orig, "diag", None)
+        assert diag is not None
+        assert diag.constraint_name == expected
+    else:
+        assert "UNIQUE constraint failed" in str(orig)
 
 
 def test_fresh_process_registers_model_in_base_and_alembic_metadata() -> None:
@@ -267,11 +278,11 @@ def test_each_check_constraint_fails_by_name_on_fresh_slots(dialect: str, source
         ),
         (
             "ck_futures_keeper_requests_round_tuple",
-            _open_row(trading_day=_DAY, round_number=None, first_sent_client_order_id=_SENT_CID),
+            _open_row(trading_day=_DAY, round_number=None, first_sent_client_order_id=str(uuid7())),
         ),
         (
             "ck_futures_keeper_requests_round_tuple",
-            _open_row(trading_day=_DAY, round_number=0, first_sent_client_order_id=_SENT_CID),
+            _open_row(trading_day=_DAY, round_number=0, first_sent_client_order_id=str(uuid7())),
         ),
         (
             "ck_futures_keeper_requests_round_required",
@@ -329,7 +340,7 @@ def test_each_check_constraint_fails_by_name_on_fresh_slots(dialect: str, source
         for expected_name, bad_row in check_cases:
             with pytest.raises(IntegrityError) as exc_info, connection.begin_nested():
                 connection.execute(insert(FuturesKeeperRequest), [bad_row])
-            _assert_constraint_name(exc_info.value, dialect, expected_name)
+            _assert_check_constraint(exc_info.value, dialect, expected_name)
         assert connection.scalar(text(f"SELECT count(*) FROM {_table().name}")) == 1
 
 
@@ -394,7 +405,7 @@ def test_partial_unique_indexes_reject_competing_rows(dialect: str, source: str)
         for expected_name, colliding_row in collisions:
             with pytest.raises(IntegrityError) as exc_info, connection.begin_nested():
                 connection.execute(insert(FuturesKeeperRequest), [colliding_row])
-            _assert_constraint_name(exc_info.value, dialect, expected_name)
+            _assert_unique_constraint(exc_info.value, dialect, expected_name)
         assert connection.scalar(text(f"SELECT count(*) FROM {_table().name}")) == 3
 
 

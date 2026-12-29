@@ -916,22 +916,32 @@ async def settle_sent_request_no_execution(
     *,
     now: datetime | None = None,
 ) -> FuturesKeeperRequest:
-    """Settle a bound ``SENT`` or ``venue_unknown`` request using conclusive negative evidence.
+    """Settle a bound ``SENT`` or ``venue_unknown`` open using conclusive negative evidence.
 
-    Accepts only fenced proof that either the send was never invoked or Kraken
-    authoritatively reported expiry/refusal with zero execution. Transport timeouts
-    and missing answers are never accepted here and keep the slot occupied.
+    Accepts only fenced proof for an un-opened ``open`` request matching its bound
+    ``first_sent_client_order_id`` and observed at or after claim time. Close
+    requests carry their parent's opening ID for round identity only and cannot be
+    settled through this function.
 
     Args:
         session: Caller-owned transaction session.
-        public_id: UUID of the bound ``claimed``, ``closing``, or ``venue_unknown`` request.
-        evidence: Verified :class:`ConclusiveNoExecutionEvidence` matching the bound order.
+        public_id: UUID of the bound ``claimed`` or ``venue_unknown`` open request.
+        evidence: Verified :class:`ConclusiveNoExecutionEvidence` matching the bound open order.
         now: Optional explicit aware UTC resolution timestamp.
 
     Returns:
-        Terminally ``expired`` or ``refused`` request row.
+        Terminally ``expired`` or ``refused`` open request row.
     """
     row = await _load_locked_request(session, public_id)
+    if (
+        row.action != "open"
+        or row.status not in ("claimed", "venue_unknown")
+        or row.opened_at is not None
+    ):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "only un-opened claimed or venue_unknown opens accept no-execution settlement",
+        )
     if (
         row.first_sent_client_order_id is None
         or row.first_sent_client_order_id != evidence.client_order_id
@@ -940,35 +950,20 @@ async def settle_sent_request_no_execution(
             REQUEST_INVALID_STATE_TRANSITION,
             "conclusive no-execution evidence must match the request's bound SENT client order ID",
         )
-    current = await _clock(session, now)
-    if row.action == "open":
-        if row.status not in ("claimed", "venue_unknown") or row.opened_at is not None:
-            raise KeeperRequestConflictError(
-                REQUEST_INVALID_STATE_TRANSITION,
-                "only un-opened claimed or venue_unknown opens accept no-execution settlement",
-            )
-        if evidence.kind == "venue_expired":
-            row.status = "expired"
-            row.refusal_code = None
-        else:
-            row.status = "refused"
-            row.refusal_code = evidence.reason
-        row.resolved_at = current
-        await session.flush()
-        return row
-
-    if row.status not in ("claimed", "closing", "venue_unknown"):
+    claimed_floor = (row.claimed_at or row.created_at).astimezone(UTC)
+    if evidence.observed_at.astimezone(UTC) < claimed_floor:
         raise KeeperRequestConflictError(
             REQUEST_INVALID_STATE_TRANSITION,
-            "only claimed, closing, or venue_unknown closes accept no-execution settlement",
+            "conclusive no-execution evidence predates the claimed request",
         )
-    owned_parent_closing = row.status in ("closing", "venue_unknown")
-    row.status = "refused"
-    row.refusal_code = evidence.reason
+    current = await _clock(session, now)
+    if evidence.kind == "venue_expired":
+        row.status = "expired"
+        row.refusal_code = None
+    else:
+        row.status = "refused"
+        row.refusal_code = evidence.reason
     row.resolved_at = current
-    parent = await _require_closable_parent(session, row.parent_open_public_id)
-    if owned_parent_closing and parent.status == "closing":
-        parent.status = "open"
     await session.flush()
     return row
 

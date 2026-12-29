@@ -431,13 +431,24 @@ async def test_bound_sent_uncertainty_retains_slot_and_requires_conclusive_settl
             await settle_sent_request_no_execution(
                 session,
                 bound.public_id,
-                ConclusiveNoExecutionEvidence("venue_refused", str(uuid7()), "mismatch", _NOW),
+                ConclusiveNoExecutionEvidence(
+                    "venue_refused", str(uuid7()), "mismatch", _NOW + timedelta(minutes=8)
+                ),
+                now=_NOW + timedelta(hours=2),
+            )
+        with pytest.raises(KeeperRequestConflictError):
+            await settle_sent_request_no_execution(
+                session,
+                bound.public_id,
+                ConclusiveNoExecutionEvidence("venue_expired", sent_cid, "stale", _NOW),
                 now=_NOW + timedelta(hours=2),
             )
         settled = await settle_sent_request_no_execution(
             session,
             bound.public_id,
-            ConclusiveNoExecutionEvidence("venue_expired", sent_cid, "venue_expired", _NOW),
+            ConclusiveNoExecutionEvidence(
+                "venue_expired", sent_cid, "venue_expired", _NOW + timedelta(minutes=8)
+            ),
             now=_NOW + timedelta(hours=2),
         )
         await session.commit()
@@ -447,15 +458,14 @@ async def test_bound_sent_uncertainty_retains_slot_and_requires_conclusive_settl
 async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
     sqlite_cluster: _Cluster,
 ) -> None:
-    """Prevent an opened position from ending refused/expired or reverting during auto-close.
+    """Prevent opened rounds from ending refused and reject close settlement by parent open CID.
 
-    Given: An opened round that enters ``closing -> venue_unknown``, and a second opened round
-        with both keeper auto-close and a waiting close child.
-    When: No-execution settlement runs on the opened round, and the waiting close child is
-        refused while the parent is auto-closing.
-    Then: An opened position rejects no-execution settlement and terminates only via
-        ``mark_request_closed``; refusing a waiting close child never reverts auto-close,
-        while settling a child-owned ``closing -> venue_unknown`` restores ``open``.
+    Given: Opened rounds entering auto-close, child-owned close, and superseded waiting close.
+    When: No-execution settlement runs on an opened round or a child close using the parent
+        opening client order ID, and a waiting child close is refused during auto-close.
+    Then: Opened rounds and close children reject no-execution settlement, child-owned
+        ``venue_unknown`` stays closing until ``mark_request_closed``, and refusing a waiting
+        close child never reverts an independent auto-close.
     """
     binding = _binding()
     actor = str(uuid7())
@@ -470,7 +480,10 @@ async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
                 session,
                 open_id,
                 ConclusiveNoExecutionEvidence(
-                    "send_never_invoked", rb.first_sent_client_order_id, "bad", _NOW
+                    "send_never_invoked",
+                    rb.first_sent_client_order_id,
+                    "bad",
+                    _NOW + timedelta(minutes=4),
                 ),
                 now=_NOW + timedelta(minutes=5),
             )
@@ -490,36 +503,42 @@ async def test_opened_position_cannot_end_refused_and_auto_close_is_protected(
         with pytest.raises(KeeperRequestConflictError):
             await mark_request_closing(session, open2_id)
         await mark_request_venue_unknown(session, child.public_id)
-        await settle_sent_request_no_execution(
-            session,
-            child.public_id,
-            ConclusiveNoExecutionEvidence(
-                "venue_refused", rb2.first_sent_client_order_id, "venue_refused", _NOW
-            ),
-            now=_NOW + timedelta(minutes=8),
-        )
+        with pytest.raises(KeeperRequestConflictError):
+            await settle_sent_request_no_execution(
+                session,
+                child.public_id,
+                ConclusiveNoExecutionEvidence(
+                    "venue_refused",
+                    rb2.first_sent_client_order_id,
+                    "parent_open_id_rejected",
+                    _NOW + timedelta(minutes=8),
+                ),
+                now=_NOW + timedelta(minutes=8),
+            )
+        still_closing = await get_request_by_id(session, open2_id)
+        still_unknown = await get_request_by_id(session, child.public_id)
+        assert still_closing is not None and still_closing.status == "closing"
+        assert still_unknown is not None and still_unknown.status == "venue_unknown"
+        await mark_request_closed(session, child.public_id, now=_NOW + timedelta(minutes=8))
         await session.commit()
 
-    async with sqlite_cluster.first.session() as session:
-        reopened = await get_request_by_id(session, open2_id)
-        assert reopened is not None and reopened.status == "open"
-
+    open3_id, _ = await _open_round_in_db(sqlite_cluster.first, binding, actor, "k-opened-3", 3)
     async with sqlite_cluster.second.session() as session:
         waiting_child = await enqueue_close_request(
             session,
-            _close_req(binding, actor, open2_id, "k-child-wait"),
+            _close_req(binding, actor, open3_id, "k-child-wait"),
             now=_NOW + timedelta(minutes=9),
         )
-        await mark_request_closing(session, open2_id)
+        await mark_request_closing(session, open3_id)
         await mark_request_refused(
             session,
             waiting_child.public_id,
             "superseded_by_auto_close",
             now=_NOW + timedelta(minutes=9),
         )
-        parent_still_closing = await get_request_by_id(session, open2_id)
+        parent_still_closing = await get_request_by_id(session, open3_id)
         assert parent_still_closing is not None and parent_still_closing.status == "closing"
-        await mark_request_closed(session, open2_id, now=_NOW + timedelta(minutes=10))
+        await mark_request_closed(session, open3_id, now=_NOW + timedelta(minutes=10))
         await session.commit()
 
 
@@ -587,7 +606,7 @@ async def test_invalid_transitions_and_close_target_errors(sqlite_cluster: _Clus
             session,
             queued.public_id,
             ConclusiveNoExecutionEvidence(
-                "send_never_invoked", sent_cid, "live_halt_latched", _NOW
+                "send_never_invoked", sent_cid, "live_halt_latched", _NOW + timedelta(seconds=2)
             ),
             now=_NOW + timedelta(seconds=3),
         )
@@ -637,13 +656,20 @@ async def test_invalid_close_transitions_and_superseded_child_close(
         await mark_request_closing(session, open_id)
         with pytest.raises(KeeperRequestConflictError):
             await mark_request_closing(session, child.public_id)
-        await settle_sent_request_no_execution(
-            session,
-            child.public_id,
-            ConclusiveNoExecutionEvidence(
-                "send_never_invoked", rb.first_sent_client_order_id, "superseded", _NOW
-            ),
-            now=_NOW + timedelta(seconds=4),
+        with pytest.raises(KeeperRequestConflictError):
+            await settle_sent_request_no_execution(
+                session,
+                child.public_id,
+                ConclusiveNoExecutionEvidence(
+                    "send_never_invoked",
+                    rb.first_sent_client_order_id,
+                    "superseded",
+                    _NOW + timedelta(seconds=4),
+                ),
+                now=_NOW + timedelta(seconds=4),
+            )
+        await mark_request_refused(
+            session, child.public_id, "superseded", now=_NOW + timedelta(seconds=4)
         )
         parent_row = await get_request_by_id(session, open_id)
         assert parent_row is not None and parent_row.status == "closing"
