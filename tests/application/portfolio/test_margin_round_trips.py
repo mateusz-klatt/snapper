@@ -1483,6 +1483,37 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
     assert evaluate_round_trips(
         RoundTripRequest(trades=(_OPEN, smaller), postings=(_EURC_ENTRY, _EXIT), decimals=_DECIMALS)
     ) == RoundTripResult("margin_conversion_unproven", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, smaller),
+            postings=(_ENTRY, replace(_EXIT, asset="XETH")),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_result_asset", False, {})
+    larger = replace(_CLOSE, size=Decimal("3.1"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, larger),
+            postings=(_ENTRY, replace(_EXIT, asset="XETH")),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("unsupported_result_asset", False, {})
+
+    mixed_b = LeveragedTrade("mb", "XETH", "ZEUR", "buy", Decimal(1), Decimal(100), Decimal("0.01"))
+    mixed_s = LeveragedTrade(
+        "ms", "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal("0.01")
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(_OPEN, mixed_b, mixed_s),
+            postings=(
+                _EURC_ENTRY,
+                _posting("mb", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+                _posting("ms", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
 
     open3 = LeveragedTrade("o3", "XETH", "ZEUR", "buy", Decimal(3), Decimal(300), Decimal("0.01"))
     part1 = LeveragedTrade("p1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(100), Decimal("0.01"))

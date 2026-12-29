@@ -490,20 +490,29 @@ def _apply_closing_batch(
     return position
 
 
-def _record_singleton_opening(position: _Position | None, steps: list[_TimelineStep]) -> None:
+def _record_singleton_opening(position: _Position, steps: list[_TimelineStep]) -> None:
     """Enqueue an unclosed singleton opening so #1290 checks precede a later refusal."""
-    if position is not None and len(position.openings) == 1 and len(position.closings) <= 1:
+    if len(position.openings) == 1 and len(position.closings) <= 1:
         opening = position.openings[0]
         steps.append(_TimelineStep((0, opening.time, opening.input_index), opening))
 
 
 def _record_batch_refusal(
-    result: _Collection, position: _Position | None, batch: Sequence[_Event], reason: str
+    result: _Collection, position: _Position, batch: Sequence[_Event], reason: str
 ) -> None:
     """Record a chronological batch refusal after any single opening preceding it."""
     _record_singleton_opening(position, result.steps)
+    singleton_close = (
+        batch[0]
+        if len(position.openings) == 1 and not position.closing_batches and len(batch) == 1
+        else None
+    )
     result.steps.append(
-        _TimelineStep((0, batch[0].time, min(event.input_index for event in batch)), refusal=reason)
+        _TimelineStep(
+            (0, batch[0].time, min(event.input_index for event in batch)),
+            singleton_close,
+            refusal=reason,
+        )
     )
 
 
@@ -514,18 +523,15 @@ def _collect_market_positions(
     position: _Position | None = None
     for _, raw_batch in sorted(timed_batches.items()):
         batch = sorted(raw_batch, key=lambda event: event.trade.refid)
-        sides = {event.trade.side for event in batch}
-        if len(sides) != 1:
-            _record_batch_refusal(result, position, batch, "margin_fill_order_unproven")
-            return
-        side = sides.pop()
+        side = batch[0].trade.side
         if position is None or side == position.side:
             position = _apply_opening_batch(position, side, batch)
             continue
+        active = position
         try:
-            position = _apply_closing_batch(position, batch, result.closed)
+            position = _apply_closing_batch(active, batch, result.closed)
         except _RefusedError as exc:
-            _record_batch_refusal(result, position, batch, str(exc))
+            _record_batch_refusal(result, active, batch, str(exc))
             return
     if position is not None:
         _record_singleton_opening(position, result.steps)
@@ -534,6 +540,7 @@ def _collect_market_positions(
             result.steps.append(
                 _TimelineStep(
                     (0, closing.time, closing.input_index),
+                    closing,
                     refusal="margin_partial_close_unproven",
                 )
             )
@@ -547,6 +554,12 @@ def _collect_positions(events: Sequence[_Event]) -> _Collection:
     for event in events:
         market = (event.trade.base, event.trade.quote)
         by_market.setdefault(market, {}).setdefault(event.time, []).append(event)
+    for _, timed_batches in sorted(by_market.items()):
+        for _, raw_batch in sorted(timed_batches.items()):
+            _require(
+                len({event.trade.side for event in raw_batch}) == 1,
+                "margin_fill_order_unproven",
+            )
     result = _Collection()
     for _, timed_batches in sorted(by_market.items()):
         _collect_market_positions(timed_batches, result)
@@ -736,6 +749,8 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
             multi_positions.append(position)
     for step in sorted(timeline, key=lambda item: item.sort_key):
         if step.refusal is not None:
+            if step.event is not None:
+                _require_result_asset(step.event)
             raise _RefusedError(step.refusal)
         assert step.event is not None
         _settle_single_event(step.event, step.reported, step.doubt, request, comparison)
