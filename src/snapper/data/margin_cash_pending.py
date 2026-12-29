@@ -16,23 +16,31 @@ from uuid import UUID
 
 from sqlalchemy import BigInteger
 from sqlalchemy import CheckConstraint
+from sqlalchemy import ColumnElement
+from sqlalchemy import ForeignKey
 from sqlalchemy import Index
 from sqlalchemy import Integer
 from sqlalchemy import String
 from sqlalchemy import Text
+from sqlalchemy import event
+from sqlalchemy import exists
 from sqlalchemy import select
+from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 
 from snapper.core.json_types import JsonObject
+from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
 from snapper.data.models import Base
 from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
 _TABLE: Final[str] = "portfolio_margin_cash_pending_captures"
+_DISPOSITIONS: Final[str] = "portfolio_margin_cash_pending_dispositions"
 type _Value = str | int | datetime
 
 
@@ -134,6 +142,12 @@ class PortfolioMarginCashPendingCapture(Base):
             name="ck_margin_cash_pending_watermarks",
         ),
         Index(
+            "ix_margin_cash_pending_wallet_expiry",
+            "wallet_public_id",
+            "authoritative_until",
+            "public_id",
+        ),
+        Index(
             "ix_margin_cash_pending_scope_completed",
             "wallet_public_id",
             "method_config_revision_id",
@@ -161,6 +175,105 @@ class PortfolioMarginCashPendingCapture(Base):
     watermark_before: Mapped[int] = mapped_column(BigInteger(), nullable=False)
     watermark_after: Mapped[int] = mapped_column(BigInteger(), nullable=False)
     raw_evidence_json: Mapped[str] = mapped_column(Text(), nullable=False)
+
+
+class MarginCashPendingDispositionConflictError(RuntimeError):
+    """The candidate already has a different immutable disposition."""
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashPendingDisposition:
+    """One durable terminal outcome for a candidate, without changing its evidence."""
+
+    pending_capture_public_id: str
+    status: Literal["settled", "refused", "expired"]
+    reason: str
+    processed_at: datetime
+
+    def __post_init__(self) -> None:
+        """Canonicalize identity and clock and require an auditable reason."""
+        object.__setattr__(
+            self, "pending_capture_public_id", str(UUID(self.pending_capture_public_id))
+        )
+        object.__setattr__(self, "processed_at", _utc(self.processed_at))
+        if self.status not in ("settled", "refused", "expired"):
+            raise ValueError("Invalid margin cash pending disposition status")
+        if not (0 < len(self.reason) <= 128 and self.reason == self.reason.strip()):
+            raise ValueError("Margin cash pending disposition requires a reason")
+
+
+class PortfolioMarginCashPendingDisposition(Base):
+    """Immutable disposition of a candidate and the actual time it was processed."""
+
+    __tablename__ = _DISPOSITIONS
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('settled', 'refused', 'expired')",
+            name="ck_margin_cash_pending_disposition_status",
+        ),
+        CheckConstraint(
+            "length(trim(reason)) > 0 AND reason = trim(reason)",
+            name="ck_margin_cash_pending_disposition_reason",
+        ),
+    )
+    pending_capture_public_id: Mapped[str] = mapped_column(
+        UUIDColumn(),
+        ForeignKey(f"{_TABLE}.public_id", name="fk_margin_cash_pending_disposition_capture"),
+        primary_key=True,
+    )
+    status: Mapped[Literal["settled", "refused", "expired"]] = mapped_column(
+        String(8), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(String(128), nullable=False)
+    processed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+
+
+def install_margin_cash_pending_disposition_guards(connection: Connection) -> None:
+    """Prevent destructive rewriting of terminal decisions.
+
+    Args:
+        connection: Active SQLite or PostgreSQL DDL connection.
+
+    Raises:
+        NotImplementedError: When the current database cannot enforce append-only dispositions.
+    """
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
+        for operation, action in (("UPDATE OR DELETE", "ROW"), ("TRUNCATE", "STATEMENT")):
+            name = f"margin_pending_disposition_{action.lower()}_guard"
+            connection.execute(
+                text(
+                    f"CREATE TRIGGER {name} BEFORE {operation} ON {_DISPOSITIONS} "
+                    f"FOR EACH {action} EXECUTE FUNCTION {function}()"
+                )
+            )
+            connection.execute(text(f"ALTER TABLE {_DISPOSITIONS} ENABLE ALWAYS TRIGGER {name}"))
+    elif dialect == "sqlite":
+        for operation in ("UPDATE", "DELETE", "INSERT"):
+            when = (
+                f"WHEN EXISTS (SELECT 1 FROM {_DISPOSITIONS} "
+                "WHERE pending_capture_public_id = NEW.pending_capture_public_id) "
+                if operation == "INSERT"
+                else ""
+            )
+            connection.execute(
+                text(
+                    f"CREATE TRIGGER margin_pending_disposition_{operation.lower()}_guard "
+                    f"BEFORE {operation} ON {_DISPOSITIONS} {when}BEGIN "
+                    "SELECT RAISE(ABORT, 'Margin cash pending dispositions are append-only'); END"
+                )
+            )
+    else:
+        raise NotImplementedError(
+            f"Margin cash pending disposition guards are unsupported on {dialect}"
+        )
+
+
+@event.listens_for(PortfolioMarginCashPendingDisposition.__table__, "after_create")
+def _install_disposition_guards(target: object, connection: Connection, **_: object) -> None:
+    """Install physical immutability on model-created scratch databases."""
+    install_margin_cash_pending_disposition_guards(connection)
 
 
 def _scope_values(scope: MarginCashPendingScope) -> dict[str, _Value]:
@@ -233,6 +346,15 @@ def _require_transaction(session: AsyncSession) -> None:
         raise RuntimeError("Margin cash pending evidence requires a caller-owned transaction")
 
 
+async def load_margin_cash_pending(
+    session: AsyncSession, public_id: str
+) -> MarginCashPendingCapture | None:
+    """Resolve the immutable capture by its stable identifier under the caller's fence."""
+    _require_transaction(session)
+    row = await session.get(PortfolioMarginCashPendingCapture, str(UUID(public_id)))
+    return None if row is None else _decode(row)
+
+
 async def append_margin_cash_pending(
     session: AsyncSession, capture: MarginCashPendingCapture
 ) -> bool:
@@ -280,7 +402,7 @@ async def list_eligible_margin_cash_pending(
     now: datetime,
     limit: int,
 ) -> list[MarginCashPendingCapture]:
-    """Read the oldest bounded captures the later ledger pass could cover.
+    """Read the newest bounded, undisposed captures the later ledger pass could cover.
 
     The query selects candidates only. It does not certify coverage or give a
     stale result a fresh deadline.
@@ -293,7 +415,7 @@ async def list_eligible_margin_cash_pending(
         limit: Maximum number of candidates to read.
 
     Returns:
-        Possibly eligible captures ordered by completion time and stable ID.
+        Possibly eligible captures ordered newest first by completion time and stable ID.
     """
     _require_transaction(session)
     if limit <= 0:
@@ -302,8 +424,125 @@ async def list_eligible_margin_cash_pending(
     statement = (
         select(model)
         .filter_by(**_scope_values(scope))
-        .where(model.completed_at <= _utc(wire_end_at), model.authoritative_until >= _utc(now))
-        .order_by(model.completed_at, model.public_id)
+        .where(
+            model.completed_at <= _utc(wire_end_at),
+            model.authoritative_until >= _utc(now),
+            _no_disposition(),
+        )
+        .order_by(model.completed_at.desc(), model.public_id.desc())
         .limit(limit)
     )
     return [_decode(row) for row in (await session.scalars(statement)).all()]
+
+
+def _no_disposition() -> ColumnElement[bool]:
+    """Filter out a candidate once the caller durably records its terminal outcome."""
+    return ~exists().where(
+        PortfolioMarginCashPendingDisposition.pending_capture_public_id
+        == PortfolioMarginCashPendingCapture.public_id
+    )
+
+
+async def list_expired_margin_cash_pending(
+    session: AsyncSession, wallet_public_id: str, *, now: datetime, limit: int
+) -> list[MarginCashPendingCapture]:
+    """Find expired undisposed captures for an audit write under the same wallet lock.
+
+    Older method or credential revisions are included to preserve their final
+    disposition after reconfiguration.
+
+    Args:
+        session: Open transaction in the caller's reconciliation wallet scope.
+        wallet_public_id: Wallet whose expired captures may be recorded.
+        now: Current time, strictly after the original authority deadline.
+        limit: Maximum number of oldest expired candidates to return.
+
+    Returns:
+        Expired candidates without a terminal disposition.
+    """
+    _require_transaction(session)
+    if limit <= 0:
+        return []
+    candidate = PortfolioMarginCashPendingCapture
+    statement = (
+        select(candidate)
+        .where(
+            candidate.wallet_public_id == str(UUID(wallet_public_id)),
+            candidate.authoritative_until < _utc(now),
+            _no_disposition(),
+        )
+        .order_by(candidate.authoritative_until, candidate.public_id)
+        .limit(limit)
+    )
+    return [_decode(row) for row in (await session.scalars(statement)).all()]
+
+
+def _verify_disposition_replay(
+    existing: PortfolioMarginCashPendingDisposition, proposed: MarginCashPendingDisposition
+) -> bool:
+    """Treat only the exact persisted terminal decision as an idempotent retry."""
+    if (existing.status, existing.reason, existing.processed_at) != (
+        proposed.status,
+        proposed.reason,
+        proposed.processed_at,
+    ):
+        raise MarginCashPendingDispositionConflictError(
+            "Margin cash pending capture already has a different disposition"
+        )
+    return False
+
+
+async def record_margin_cash_pending_disposition(
+    session: AsyncSession, wallet_public_id: str, disposition: MarginCashPendingDisposition
+) -> bool:
+    """Append the exact terminal decision for one caller-owned candidate.
+
+    Args:
+        session: Open transaction holding the wallet's reconciliation fence.
+        wallet_public_id: Wallet whose candidate is being disposed.
+        disposition: Terminal status, audit reason, and actual processing time.
+
+    Returns:
+        True for a new terminal record, False for a replay of the exact decision.
+
+    Raises:
+        ValueError: When the candidate or proposed processing time is out of scope.
+        MarginCashPendingDispositionConflictError: When the existing decision differs.
+        NotImplementedError: When the database cannot provide the atomic insert.
+    """
+    _require_transaction(session)
+    public_id = disposition.pending_capture_public_id
+    candidate = await session.get(PortfolioMarginCashPendingCapture, public_id)
+    if candidate is None or candidate.wallet_public_id != str(UUID(wallet_public_id)):
+        raise ValueError("Margin cash pending disposition has no candidate in this wallet")
+    if disposition.processed_at < candidate.completed_at or (
+        (disposition.status == "expired")
+        != (disposition.processed_at > candidate.authoritative_until)
+    ):
+        raise ValueError("Margin cash pending disposition does not match the candidate time bounds")
+
+    model = PortfolioMarginCashPendingDisposition
+    existing = await session.get(model, public_id)
+    if existing is not None:
+        return _verify_disposition_replay(existing, disposition)
+    dialect = session.get_bind().dialect.name
+    if dialect not in ("sqlite", "postgresql"):
+        raise NotImplementedError(f"Margin cash pending disposition is unsupported on {dialect}")
+    insert = pg_insert if dialect == "postgresql" else sqlite_insert
+    statement = (
+        insert(model)
+        .values(
+            pending_capture_public_id=public_id,
+            status=disposition.status,
+            reason=disposition.reason,
+            processed_at=disposition.processed_at,
+        )
+        .on_conflict_do_nothing(index_elements=["pending_capture_public_id"])
+        .returning(model.pending_capture_public_id)
+    )
+    if await session.scalar(statement) is not None:
+        return True
+    winner = (
+        await session.scalars(select(model).where(model.pending_capture_public_id == public_id))
+    ).one()
+    return _verify_disposition_replay(winner, disposition)

@@ -187,6 +187,7 @@ from snapper.application.portfolio.execution_chain import execution_row_digest
 from snapper.application.portfolio.execution_chain import extend_execution_chain
 from snapper.application.portfolio.fill_booking import UnusableFillAmountError
 from snapper.application.portfolio.fill_booking import cumulative_fill_size_is_usable
+from snapper.application.portfolio.margin_cash_lineage import validate_margin_cash_lineage
 from snapper.application.portfolio.never_submitted_commands import NEVER_SUBMITTED_COMMAND_DIGESTS
 from snapper.application.portfolio.pnl_anchor_identity import normalize_portfolio_pnl_valuation_ccy
 from snapper.application.portfolio.pnl_anchor_identity import (
@@ -306,6 +307,10 @@ from snapper.data.instrument_spec_observation_spans import (
 from snapper.data.live_halt_store import OAUTH_LIVE_HALT_FENCE_PARAM
 from snapper.data.live_halt_store import LiveHaltCancelBlockedError
 from snapper.data.live_halt_store import read_fenced_live_halt
+from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
+from snapper.data.margin_cash_verdict_store import append_margin_cash_verdict_evidence
+from snapper.data.margin_cash_verdict_store import load_margin_cash_read_authority
+from snapper.data.margin_cash_verdict_store import require_exact_margin_cash_verdict_replay
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AccrualLedger
 from snapper.data.models import AiDelegate
@@ -8588,6 +8593,13 @@ class Repository(ABC):
         Returns:
             The new active reconciliation-state row id.
         """
+        ...
+
+    @abstractmethod
+    async def record_certified_margin_cash_verdict(
+        self, evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+    ) -> int:
+        """Publish the certified Kraken cash verdict and its cut in one fenced transaction."""
         ...
 
     @abstractmethod
@@ -38017,6 +38029,12 @@ class SQLAlchemyRepository(Repository):
             and observation.account_authoritative_until == evaluation["account_authoritative_until"]
             and observation.source_watermark_kind == evaluation["source_watermark_kind"]
             and observation.source_watermark == evaluation["source_watermark"]
+            and observation.margin_certificate_public_id
+            == evaluation.get("margin_certificate_public_id")
+            and (
+                evaluation["method"] != "margin_ledger_replay"
+                or observation.source_chain_tip == evaluation.get("source_chain_tip")
+            )
             and observation.anchor_public_id == evaluation["anchor_public_id"]
             and observation.expected_json == evaluation["expected_json"]
             and observation.actual_json == evaluation["actual_json"]
@@ -38050,6 +38068,8 @@ class SQLAlchemyRepository(Repository):
             "account_authoritative_until": observation.account_authoritative_until,
             "source_watermark_kind": observation.source_watermark_kind,
             "source_watermark": observation.source_watermark,
+            "source_chain_tip": observation.source_chain_tip,
+            "margin_certificate_public_id": observation.margin_certificate_public_id,
             "anchor_public_id": observation.anchor_public_id,
             "expected_json": observation.expected_json,
             "actual_json": observation.actual_json,
@@ -38330,6 +38350,8 @@ class SQLAlchemyRepository(Repository):
     ) -> _PortfolioReconciliationWriteContext:
         """Open, lock, and validate every predecessor needed by one write."""
         await self._begin_portfolio_reconciliation_write(s)
+        if evaluation.get("margin_certificate_public_id") is not None:
+            await lock_wallet_fence(s, self.dialect_name, evaluation["wallet_public_id"])
         await self._acquire_wallet_advisory_lock(s, evaluation["wallet_public_id"])
         await self._require_active_portfolio_wallet(s, evaluation["wallet_public_id"])
         config = await self._load_active_portfolio_reconciliation_method_config(
@@ -38417,6 +38439,39 @@ class SQLAlchemyRepository(Repository):
         )
 
     @staticmethod
+    async def _validate_portfolio_reconciliation_margin_lineage(
+        s: AsyncSession,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        config: PortfolioReconciliationMethodConfig | None,
+    ) -> None:
+        """Check the current, locked proof before accepting a full margin cash verdict."""
+        full = evaluation["method"] == "margin_ledger_replay" and evaluation[
+            "evaluation_status"
+        ] in ("matched", "mismatched")
+        if not full:
+            validate_margin_cash_lineage(
+                evaluation, None, active_config_public_id=None, active_config_revision_id=None
+            )
+            return
+        authority = await load_margin_cash_read_authority(
+            s, evaluation.get("margin_certificate_public_id"), config, lock_credential=True
+        )
+        validate_margin_cash_lineage(
+            evaluation,
+            authority.lineage,
+            active_config_public_id=authority.active_config_public_id,
+            active_config_revision_id=authority.active_config_revision_id,
+        )
+        assert authority.lineage is not None
+        if not (
+            authority.opening_is_current
+            and authority.credential_is_current
+            and authority.source_is_current
+            and datetime.now(UTC) <= authority.lineage.authoritative_until
+        ):
+            raise RuntimeError("Margin cash verdict no longer has current certificate authority")
+
+    @staticmethod
     def _derive_portfolio_reconciliation_outcome(
         existing: PortfolioReconciliationState | None,
         evaluation: PortfolioReconciliationEvaluationRow,
@@ -38473,6 +38528,7 @@ class SQLAlchemyRepository(Repository):
             source_watermark_kind=evaluation["source_watermark_kind"],
             source_watermark=evaluation["source_watermark"],
             source_chain_tip=evaluation.get("source_chain_tip"),
+            margin_certificate_public_id=evaluation.get("margin_certificate_public_id"),
             anchor_public_id=evaluation["anchor_public_id"],
             expected_json=evaluation["expected_json"],
             actual_json=evaluation["actual_json"],
@@ -38654,7 +38710,10 @@ class SQLAlchemyRepository(Repository):
         return int(state.id)
 
     async def _write_portfolio_reconciliation(
-        self, s: AsyncSession, evaluation: PortfolioReconciliationEvaluationRow
+        self,
+        s: AsyncSession,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        margin_evidence: MarginCashVerdictWrite | None = None,
     ) -> int:
         """Append an evaluation and derive state plus episode lifecycle atomically.
 
@@ -38673,6 +38732,7 @@ class SQLAlchemyRepository(Repository):
         Args:
             s: Open transaction session owned by the caller.
             evaluation: Raw comparison evidence and outcome.
+            margin_evidence: Closing cut and certificate prepared by the cash writer.
 
         Returns:
             The new active reconciliation-state row id.
@@ -38688,8 +38748,12 @@ class SQLAlchemyRepository(Repository):
             context.existing,
         )
         if replayed_state_id is not None:
+            if margin_evidence is not None:
+                await require_exact_margin_cash_verdict_replay(s, margin_evidence)
             return replayed_state_id
         if self._portfolio_reconciliation_evaluation_is_stale(context.existing, evaluation):
+            if margin_evidence is not None:
+                raise RuntimeError("A newer observation superseded this margin cash verdict")
             return int(cast(PortfolioReconciliationState, context.existing).id)
         self._validate_portfolio_reconciliation_evaluation_config(evaluation, context.config)
         self._validate_portfolio_reconciliation_method_transition(
@@ -38698,6 +38762,9 @@ class SQLAlchemyRepository(Repository):
             context.config,
         )
         await self._validate_portfolio_reconciliation_spot_lineage(s, evaluation)
+        if margin_evidence is not None:
+            await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
+        await self._validate_portfolio_reconciliation_margin_lineage(s, evaluation, context.config)
         outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
         observation_id = await self._append_portfolio_reconciliation_observation(
             s,
@@ -38722,6 +38789,7 @@ class SQLAlchemyRepository(Repository):
     async def _try_record_portfolio_reconciliation(
         self,
         evaluation: PortfolioReconciliationEvaluationRow,
+        margin_evidence: MarginCashVerdictWrite | None = None,
     ) -> int | IntegrityError | OperationalError:
         """Run one write attempt in an independently owned session.
 
@@ -38731,7 +38799,11 @@ class SQLAlchemyRepository(Repository):
         """
         async with self.session() as s:
             try:
-                state_id = await self._write_portfolio_reconciliation(s, evaluation)
+                state_id = (
+                    await self._write_portfolio_reconciliation(s, evaluation)
+                    if margin_evidence is None
+                    else await self._write_portfolio_reconciliation(s, evaluation, margin_evidence)
+                )
                 await s.commit()
             except OperationalError as exc:
                 await s.invalidate()
@@ -38782,6 +38854,8 @@ class SQLAlchemyRepository(Repository):
         Returns:
             The new active reconciliation-state row id.
         """
+        if evaluation.get("margin_certificate_public_id") is not None:
+            raise RuntimeError("A full margin verdict requires the certified cash writer")
         canonical_evaluation = evaluation.copy()
         canonical_evaluation["wallet_public_id"] = _canonicalize_reconciliation_wallet_public_id(
             evaluation["wallet_public_id"]
@@ -38797,6 +38871,43 @@ class SQLAlchemyRepository(Repository):
             if isinstance(result, int):
                 return result
             retry_result = await self._try_record_portfolio_reconciliation(canonical_evaluation)
+            if isinstance(retry_result, int):
+                return retry_result
+            raise retry_result
+
+    async def record_certified_margin_cash_verdict(
+        self, evaluation: PortfolioReconciliationEvaluationRow, evidence: MarginCashVerdictWrite
+    ) -> int:
+        """Append a closing cut, its certificate, and the linked verdict atomically.
+
+        Args:
+            evaluation: Full margin reconciliation derived from the cash replay.
+            evidence: Prepared closing capture and its exact certificate.
+
+        Returns:
+            ID of the new or exactly replayed reconciliation state.
+
+        Raises:
+            RuntimeError: When the caller's evaluation names different certified evidence.
+        """
+        canonical = evaluation.copy()
+        wallet = _canonicalize_reconciliation_wallet_public_id(evaluation["wallet_public_id"])
+        canonical["wallet_public_id"] = wallet
+        if (
+            (evaluation["exchange"], evaluation["mode"], evaluation["method"])
+            != ("kraken", "live", "margin_ledger_replay")
+            or evaluation["evaluation_status"] != evidence.certificate["evaluation_status"]
+            or evaluation.get("margin_certificate_public_id") != evidence.certificate["public_id"]
+            or evidence.closing["wallet_public_id"] != wallet
+        ):
+            raise RuntimeError("Margin cash verdict does not match the prepared writer evidence")
+        key = (wallet, "kraken", "live")
+        lock = self._portfolio_reconciliation_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            result = await self._try_record_portfolio_reconciliation(canonical, evidence)
+            if isinstance(result, int):
+                return result
+            retry_result = await self._try_record_portfolio_reconciliation(canonical, evidence)
             if isinstance(retry_result, int):
                 return retry_result
             raise retry_result
@@ -38929,6 +39040,7 @@ class SQLAlchemyRepository(Repository):
             "venue_account_observation_id": state.venue_account_observation_id,
             "source_watermark_kind": state.source_watermark_kind,
             "source_watermark": state.source_watermark,
+            "source_chain_tip": state.source_chain_tip,
             "expected_json": state.expected_json,
             "actual_json": state.actual_json,
             "difference_json": state.difference_json,
@@ -39088,6 +39200,27 @@ class SQLAlchemyRepository(Repository):
         """Merge active-version identity sets from a multiplicative join row."""
         for existing_ids, incoming_ids in zip(existing, incoming, strict=True):
             existing_ids.update(incoming_ids)
+
+    @staticmethod
+    async def _attach_margin_cash_read_authority(
+        s: AsyncSession,
+        row: _PortfolioReconciliationReadResultRow,
+        context: PortfolioReconciliationReadContextRow,
+    ) -> None:
+        """Resolve only current full margin results before the shared view grants authority."""
+        current, config = row[2], row[5]
+        if (
+            current is None
+            or current.method != "margin_ledger_replay"
+            or current.evaluation_status not in ("matched", "mismatched")
+        ):
+            return
+        try:
+            context["margin_authority"] = await load_margin_cash_read_authority(
+                s, current.margin_certificate_public_id, config
+            )
+        except RuntimeError:
+            context["margin_authority"] = None
 
     async def get_portfolio_reconciliation_read_contexts(
         self, wallet_public_ids: list[str] | None = None
@@ -39253,6 +39386,7 @@ class SQLAlchemyRepository(Repository):
                     continue
                 active_row_ids[identity] = row_ids
                 contexts_by_identity[identity] = context
+                await self._attach_margin_cash_read_authority(s, result_row, context)
                 contexts.append(context)
             for identity, context in contexts_by_identity.items():
                 context["duplicate_active_rows"] = any(

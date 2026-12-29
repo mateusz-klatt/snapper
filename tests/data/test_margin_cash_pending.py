@@ -1,6 +1,8 @@
 """Tests for deferred promotion evidence from a live Kraken cash observation."""
 
 from collections.abc import AsyncIterator
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -19,15 +21,32 @@ import sqlalchemy as sa
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from snapper.core.json_types import JsonObject
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
+from snapper.data.margin_cash_pending import MarginCashPendingDisposition
+from snapper.data.margin_cash_pending import MarginCashPendingDispositionConflictError
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingCapture
+from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.margin_cash_pending import append_margin_cash_pending
 from snapper.data.margin_cash_pending import list_eligible_margin_cash_pending
+from snapper.data.margin_cash_pending import list_expired_margin_cash_pending
+from snapper.data.margin_cash_pending import record_margin_cash_pending_disposition
+from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CERTIFICATE_FK
+from snapper.data.margin_cash_verdict_schema import downgrade_margin_cash_verdict_schema
+from snapper.data.models import Base
+from snapper.data.models import PortfolioMarginCashCertificate
+from snapper.data.models import PortfolioMarginCashCut
+from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import PortfolioReconciliationObservation
+from snapper.data.models import PortfolioReconciliationState
+from snapper.data.models import VenueLedgerWindowObservation
+from tests.data.test_margin_cash_verdict_schema import _observation
+from tests.data.test_margin_cash_verdict_schema import _state
 
 _START = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
 _COMPLETE = _START + timedelta(seconds=20)
@@ -78,6 +97,7 @@ async def session(tmp_path: Path) -> AsyncIterator[AsyncSession]:
     try:
         async with engine.begin() as conn:
             await conn.run_sync(PortfolioMarginCashPendingCapture.__table__.create)
+            await conn.run_sync(PortfolioMarginCashPendingDisposition.__table__.create)
         async with AsyncSession(engine) as active:
             yield active
     finally:
@@ -142,7 +162,7 @@ async def test_exact_capture_retry_does_not_replace_original(session: AsyncSessi
 
 
 @pytest.mark.asyncio
-async def test_eligible_selection_pins_every_scope_and_limits_oldest_first(
+async def test_eligible_selection_pins_every_scope_and_limits_newest_first(
     session: AsyncSession,
 ) -> None:
     """Apply the query limit after full evidence scope matching.
@@ -167,10 +187,10 @@ async def test_eligible_selection_pins_every_scope_and_limits_oldest_first(
             assert await append_margin_cash_pending(session, capture)
         assert await list_eligible_margin_cash_pending(
             session, scope, wire_end_at=_NEXT_PASS, now=_NEXT_PASS, limit=1
-        ) == [oldest]
+        ) == [newer]
         assert await list_eligible_margin_cash_pending(
             session, scope, wire_end_at=_NEXT_PASS, now=_NEXT_PASS, limit=50
-        ) == [oldest, newer]
+        ) == [newer, oldest]
         assert not await list_eligible_margin_cash_pending(
             session, scope, wire_end_at=_NEXT_PASS, now=_NEXT_PASS, limit=0
         )
@@ -302,33 +322,239 @@ async def test_pending_capture_rejects_non_object_and_nonfinite_evidence(
             )
 
 
-def test_pending_migration_roundtrip_matches_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify the independent pending-table migration and model agree.
+@contextmanager
+def sqlite_legacy_cash_writer_layout() -> Iterator[Connection]:
+    """Build the real predecessor tables and install one legacy margin verdict.
 
-    Given: A disposable database and the 0096 Alembic operations.
-    When: The migration upgrades and then downgrades that database.
-    Then: Its columns and constraints match the model and the table is removed.
+    Yields:
+        SQLite connection with the revision immediately before writer migration 0094.
     """
-    migration = import_module("snapper.data.migrations.versions.0096_margin_cash_writer_evidence")
+    predecessor_tables = (
+        PortfolioReconciliationMethodConfig.__table__,
+        VenueLedgerWindowObservation.__table__,
+        PortfolioMarginCashCut.__table__,
+        PortfolioMarginCashCertificate.__table__,
+        PortfolioReconciliationObservation.__table__,
+        PortfolioReconciliationState.__table__,
+    )
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as conn:
-            monkeypatch.setattr(migration, "op", Operations(MigrationContext.configure(conn)))
-            migration.upgrade()
-            table = PortfolioMarginCashPendingCapture.__table__
-            inspector = sa.inspect(conn)
-            assert {column["name"] for column in inspector.get_columns(table.name)} == set(
-                table.columns.keys()
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
+            Base.metadata.create_all(conn, tables=predecessor_tables)
+            with Operations.context(MigrationContext.configure(conn)):
+                downgrade_margin_cash_verdict_schema()
+            observation = sa.Table(
+                PortfolioReconciliationObservation.__tablename__, sa.MetaData(), autoload_with=conn
             )
-            assert {index["name"] for index in inspector.get_indexes(table.name)} == {
-                index.name for index in table.indexes
-            }
-            assert {check["name"] for check in inspector.get_check_constraints(table.name)} == {
-                constraint.name
-                for constraint in table.constraints
-                if isinstance(constraint, sa.CheckConstraint)
-            }
-            migration.downgrade()
-            assert not sa.inspect(conn).has_table(table.name)
+            state = sa.Table(
+                PortfolioReconciliationState.__tablename__, sa.MetaData(), autoload_with=conn
+            )
+            conn.execute(observation.insert(), _observation("error"))
+            conn.execute(state.insert(), _state("error"))
+            yield conn
     finally:
         engine.dispose()
+
+
+def test_pending_migration_roundtrip_matches_model() -> None:
+    """Verify that the integrated writer migration preserves the legacy placeholder.
+
+    Given: The real legacy margin verdict, receipts, and cut evidence tables.
+    When: Migration 0094 upgrades and then downgrades that database.
+    Then: The pending table matches its model and the historical verdict survives both steps.
+    """
+    migration = import_module("snapper.data.migrations.versions.0094_margin_cash_writer_evidence")
+    with sqlite_legacy_cash_writer_layout() as conn, Operations.context(
+        MigrationContext.configure(conn)
+    ):
+        observation_name = PortfolioReconciliationObservation.__tablename__
+        migration.upgrade()
+        table = PortfolioMarginCashPendingCapture.__table__
+        inspector = sa.inspect(conn)
+        assert {column["name"] for column in inspector.get_columns(table.name)} == set(
+            table.columns.keys()
+        )
+        assert {index["name"] for index in inspector.get_indexes(table.name)} == {
+            index.name for index in table.indexes
+        }
+        assert {check["name"] for check in inspector.get_check_constraints(table.name)} == {
+            constraint.name
+            for constraint in table.constraints
+            if isinstance(constraint, sa.CheckConstraint)
+        }
+        assert MARGIN_CASH_OBSERVATION_CERTIFICATE_FK in {
+            key["name"] for key in inspector.get_foreign_keys(observation_name)
+        }
+        migration.downgrade()
+        assert not sa.inspect(conn).has_table(table.name)
+        assert not sa.inspect(conn).get_foreign_keys(observation_name)
+        restored = sa.Table(observation_name, sa.MetaData(), autoload_with=conn)
+        assert conn.scalar(sa.select(restored.c.evaluation_status)) == "error"
+
+
+@pytest.mark.asyncio
+async def test_terminal_disposition_is_idempotent_and_excludes_settled_candidate(
+    session: AsyncSession,
+) -> None:
+    """Keep terminal decisions durable whilst leaving the original candidate intact.
+
+    Given: Two fresh candidates of different ages in one wallet.
+    When: The newest is settled and then retried with both exact and different evidence.
+    Then: The exact retry succeeds idempotently and the oldest candidate can proceed.
+    """
+    scope = _scope()
+    older = _capture(scope)
+    newest = replace(_capture(scope), completed_at=_COMPLETE + timedelta(seconds=1))
+    outcome = MarginCashPendingDisposition(newest.public_id, "settled", "cut_settled", _NEXT_PASS)
+    async with session.begin():
+        assert await append_margin_cash_pending(session, older)
+        assert await append_margin_cash_pending(session, newest)
+        assert await record_margin_cash_pending_disposition(
+            session, scope.wallet_public_id, outcome
+        )
+        assert not await record_margin_cash_pending_disposition(
+            session, scope.wallet_public_id, outcome
+        )
+        with pytest.raises(
+            MarginCashPendingDispositionConflictError, match="different disposition"
+        ):
+            await record_margin_cash_pending_disposition(
+                session, scope.wallet_public_id, replace(outcome, reason="different")
+            )
+        assert await list_eligible_margin_cash_pending(
+            session, scope, wire_end_at=_NEXT_PASS, now=_NEXT_PASS, limit=1
+        ) == [older]
+        assert await session.get(PortfolioMarginCashPendingCapture, newest.public_id) is not None
+
+
+@pytest.mark.asyncio
+async def test_expired_dispositions_include_old_revisions_and_keep_audit_evidence(
+    session: AsyncSession,
+) -> None:
+    """Audit expired candidates across revisions under the same wallet lock.
+
+    Given: An expired candidate from an old credential and a still-fresh candidate.
+    When: The wallet records the expired candidate's first terminal outcome.
+    Then: The original candidate and its reason remain and the expired queue excludes it.
+    """
+    current = _scope()
+    old = replace(current, credential_public_id=str(uuid7()))
+    expired = _capture(old)
+    fresh = replace(_capture(current), authoritative_until=_DEADLINE + timedelta(minutes=1))
+    different_wallet = _capture(_scope())
+    now = _DEADLINE + timedelta(seconds=1)
+    async with session.begin():
+        for item in (expired, fresh, different_wallet):
+            assert await append_margin_cash_pending(session, item)
+        assert not await list_expired_margin_cash_pending(
+            session, current.wallet_public_id, now=_DEADLINE, limit=10
+        )
+        assert not await list_expired_margin_cash_pending(
+            session, current.wallet_public_id, now=now, limit=0
+        )
+        assert await list_expired_margin_cash_pending(
+            session, current.wallet_public_id, now=now, limit=10
+        ) == [expired]
+        outcome = MarginCashPendingDisposition(
+            expired.public_id, "expired", "cut_account_evidence_expired", now
+        )
+        assert await record_margin_cash_pending_disposition(
+            session, current.wallet_public_id, outcome
+        )
+        assert not await list_expired_margin_cash_pending(
+            session, current.wallet_public_id, now=now, limit=10
+        )
+        recorded = await session.get(PortfolioMarginCashPendingDisposition, expired.public_id)
+        assert recorded is not None
+        assert (recorded.status, recorded.reason, recorded.processed_at) == (
+            "expired",
+            "cut_account_evidence_expired",
+            now,
+        )
+
+
+@pytest.mark.asyncio
+async def test_disposition_refuses_wrong_wallet_and_temporal_status(session: AsyncSession) -> None:
+    """Ensure disposition scope and timing cannot rewrite the capture's original authority.
+
+    Given: One persisted candidate and a valid refusal for it.
+    When: A foreign wallet or inconsistent terminal clock is supplied.
+    Then: Neither invalid decision becomes audit evidence.
+    """
+    scope = _scope()
+    candidate = _capture(scope)
+    outcome = MarginCashPendingDisposition(candidate.public_id, "refused", "quiet_band", _NEXT_PASS)
+    with pytest.raises(RuntimeError, match="caller-owned transaction"):
+        await record_margin_cash_pending_disposition(session, scope.wallet_public_id, outcome)
+    async with session.begin():
+        assert await append_margin_cash_pending(session, candidate)
+        with pytest.raises(ValueError, match="no candidate in this wallet"):
+            await record_margin_cash_pending_disposition(session, str(uuid7()), outcome)
+        with pytest.raises(ValueError, match="candidate time bounds"):
+            await record_margin_cash_pending_disposition(
+                session, scope.wallet_public_id, replace(outcome, processed_at=_START)
+            )
+        with pytest.raises(ValueError, match="candidate time bounds"):
+            await record_margin_cash_pending_disposition(
+                session, scope.wallet_public_id, replace(outcome, status="expired")
+            )
+        with pytest.raises(ValueError, match="candidate time bounds"):
+            await record_margin_cash_pending_disposition(
+                session,
+                scope.wallet_public_id,
+                replace(outcome, processed_at=_DEADLINE + timedelta(seconds=1)),
+            )
+        assert await record_margin_cash_pending_disposition(
+            session, scope.wallet_public_id, outcome
+        )
+
+
+def test_disposition_requires_a_terminal_status_and_nonempty_reason() -> None:
+    """Require a recognizable auditable terminal decision.
+
+    Given: A candidate identifier and a processing clock.
+    When: A disposition omits its rationale or supplies a non-terminal state.
+    Then: It cannot be recorded by the append-only disposition store.
+    """
+    public_id = str(uuid7())
+    with pytest.raises(ValueError, match="requires a reason"):
+        MarginCashPendingDisposition(public_id, "expired", "   ", _DEADLINE)
+    with pytest.raises(ValueError, match="Invalid margin cash pending disposition status"):
+        MarginCashPendingDisposition(public_id, "pending", "no evidence", _DEADLINE)
+
+
+@pytest.mark.asyncio
+async def test_disposition_sqlite_trigger_preserves_first_decision(session: AsyncSession) -> None:
+    """Block direct UPDATE, DELETE and SQLite REPLACE of a recorded disposition.
+
+    Given: A candidate with a stored terminal refusal.
+    When: Direct writes try to overwrite or delete the disposition.
+    Then: The SQLite guards preserve the original terminal evidence.
+    """
+    scope = _scope()
+    candidate = _capture(scope)
+    outcome = MarginCashPendingDisposition(candidate.public_id, "refused", "quiet_band", _NEXT_PASS)
+    async with session.begin():
+        assert await append_margin_cash_pending(session, candidate)
+        assert await record_margin_cash_pending_disposition(
+            session, scope.wallet_public_id, outcome
+        )
+        model = PortfolioMarginCashPendingDisposition
+        mutations = (
+            sa.update(model).values(reason="new"),
+            sa.delete(model),
+            sa.insert(model)
+            .prefix_with("OR REPLACE")
+            .values(
+                pending_capture_public_id=candidate.public_id,
+                status="refused",
+                reason="new",
+                processed_at=_NEXT_PASS,
+            ),
+        )
+        for operation in mutations:
+            with pytest.raises(sa.exc.IntegrityError, match="append-only"):
+                await session.execute(operation)
+        recorded = await session.get(model, candidate.public_id)
+        assert recorded is not None and recorded.reason == "quiet_band"

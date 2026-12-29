@@ -114,12 +114,31 @@ def test_later_receipt_retains_the_original_capture_deadline() -> None:
         ),
         reason=None,
     )
+
+
+def test_stitched_history_cannot_supply_the_closing_chain_quiet_band() -> None:
+    """Use the closing chain's own physical start when settling a capture.
+
+    Given: The stitched wire start includes rows older than the closing chain.
+    When: The writer is asked to settle the capture from the stitched history.
+    Then: The capture still requires a proof from the closing chain alone.
+    """
+    stitched = replace(
+        _PROOF, chain_terminal_ids=("99999999-9999-4999-8999-999999999999", _RECEIPT_ID)
+    )
+
+    assert _settle(proof=stitched) == MarginCashCaptureSettlement(
+        settled=None, reason="cut_primary_window_required"
+    )
     assert _settle(now=_AUTHORITY).settled is not None
     assert _settle(now=_AUTHORITY + timedelta(microseconds=1)).reason == (
         "cut_account_evidence_expired"
     )
     assert (
         _settle(authoritative_until=_AUTHORITY + timedelta(seconds=1)).reason == "invalid_cut_clock"
+    )
+    assert (
+        _settle(authoritative_until=_END - timedelta(microseconds=1)).reason == "invalid_cut_clock"
     )
 
 
@@ -130,6 +149,19 @@ def test_later_receipt_retains_the_original_capture_deadline() -> None:
         (replace(_PROOF, certified=False), "native_window_unproven"),
         (
             replace(_PROOF, scope=replace(_SCOPE, account_id="another")),
+            "native_window_scope_mismatch",
+        ),
+        (replace(_PROOF, scope=None), "native_window_scope_mismatch"),
+        (
+            replace(_PROOF, scope=replace(_SCOPE, credential_timestamp="2026-12-01T08:30:00")),
+            "native_window_scope_mismatch",
+        ),
+        (
+            replace(_PROOF, scope=replace(_SCOPE, credential_public_id="not-a-uuid")),
+            "native_window_scope_mismatch",
+        ),
+        (
+            replace(_PROOF, scope=replace(_SCOPE, credential_timestamp="2026-12-01T08:30:01Z")),
             "native_window_scope_mismatch",
         ),
         (replace(_PROOF, mode="paper"), "native_window_scope_mismatch"),
@@ -167,14 +199,14 @@ def test_a_capture_waits_for_matching_immutable_ledger_evidence(
         (replace(_CAPTURE, started_at=_START.replace(tzinfo=None)), "invalid_cut_clock"),
         (replace(_CAPTURE, started_at=_END + timedelta(microseconds=1)), "invalid_cut_clock"),
         (replace(_CAPTURE, completed_at=_NOW + timedelta(microseconds=1)), "invalid_cut_clock"),
-        (replace(_CAPTURE, position_ids=("position",)), "account_capture_checks_failed"),
-        (replace(_CAPTURE, order_ids=("order",)), "account_capture_checks_failed"),
+        (replace(_CAPTURE, position_ids=("position",)), "account_capture_position_not_flat"),
+        (replace(_CAPTURE, order_ids=("order",)), "account_capture_open_orders_not_excluded"),
         (
             replace(
                 _CAPTURE,
                 balances_json='{"ZEUR":{"balance":"41.9475","hold_trade":"0","credit_used":"1"}}',
             ),
-            "account_capture_checks_failed",
+            "account_capture_credit_not_excluded",
         ),
     ],
 )
@@ -239,6 +271,26 @@ def test_persistable_capture_roundtrip_preserves_scope_clock_and_observation() -
     assert (
         settle_pending_margin_cash_capture(
             pending, _PROOF, now=_NOW, settle_margin_seconds=Decimal(60)
+        )
+        == _settle()
+    )
+
+
+def test_equivalent_credential_time_offsets_preserve_exact_scope() -> None:
+    """Match one credential instant across equivalent aware timestamp spellings.
+
+    Given: The captured credential uses a UTC offset and the native proof uses Z.
+    When: Stored canonical metadata and the native receipt are compared.
+    Then: The captured wallet, credential identity, and receipt still agree.
+    """
+    offset_scope = replace(_SCOPE, credential_timestamp="2026-12-01T09:30:00+01:00")
+    pending = prepare_pending_margin_cash_capture(
+        replace(_CAPTURE, scope=offset_scope), _PENDING_SCOPE, _ATTEMPT
+    )
+    proof = replace(_PROOF, scope=replace(_SCOPE, credential_timestamp="2026-12-01T08:30:00Z"))
+    assert (
+        settle_pending_margin_cash_capture(
+            pending, proof, now=_NOW, settle_margin_seconds=Decimal(60)
         )
         == _settle()
     )
