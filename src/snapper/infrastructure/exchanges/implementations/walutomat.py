@@ -56,6 +56,9 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from loguru import logger
 
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import is_positive_finite
@@ -823,6 +826,61 @@ def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryIte
         submit_id=submit_id if isinstance(submit_id, str) else None,
         correcting_entry=row.get("correctingEntry") is True,
     )
+
+
+def _parse_timestamped_walutomat_history_item(
+    row: object,
+) -> WalutomatTimestampedHistoryItem:
+    """Parse one ``account/history`` row with a mandatory timezone-aware ``ts``."""
+    if not isinstance(row, dict):
+        raise ValueError("Walutomat account history row is not a dict")
+    raw_ts = row.get("ts")
+    if not isinstance(raw_ts, str):
+        raise ValueError("Walutomat account history row is missing ts")
+    occurred_at = datetime.fromisoformat(raw_ts)
+    if occurred_at.tzinfo is None:
+        raise ValueError("Walutomat account history ts must be timezone-aware")
+    item = _parse_walutomat_history_item(row)
+    if item.item_id <= 0:
+        raise ValueError("Walutomat account history item id must be positive")
+    return WalutomatTimestampedHistoryItem(
+        item=item,
+        occurred_at=occurred_at.astimezone(UTC),
+    )
+
+
+def _classify_descending_history_page(
+    page: list[WalutomatTimestampedHistoryItem],
+    previous_item_id: int | None,
+    target_end_item_id: int | None,
+    since_utc: datetime,
+) -> tuple[
+    list[WalutomatTimestampedHistoryItem],
+    list[WalutomatTimestampedHistoryItem],
+    list[WalutomatTimestampedHistoryItem],
+    int | None,
+    bool,
+]:
+    """Validate strictly descending ids and split a page around ``end_item_id`` and ``since``."""
+    newer: list[WalutomatTimestampedHistoryItem] = []
+    in_window: list[WalutomatTimestampedHistoryItem] = []
+    pre_since: list[WalutomatTimestampedHistoryItem] = []
+    last_id = previous_item_id
+    saw_end = False
+    for entry in page:
+        if last_id is not None and entry.item.item_id >= last_id:
+            raise ValueError("Walutomat account history ordering regressed")
+        last_id = entry.item.item_id
+        if target_end_item_id is not None and entry.item.item_id > target_end_item_id:
+            newer.append(entry)
+            continue
+        if target_end_item_id is None or entry.item.item_id == target_end_item_id:
+            saw_end = True
+        if entry.occurred_at >= since_utc:
+            in_window.append(entry)
+        else:
+            pre_since.append(entry)
+    return newer, in_window, pre_since, last_id, saw_end
 
 
 def _filled_order_from_history(
@@ -3322,6 +3380,134 @@ class WalutomatExchangeClient(ExchangeClientBase):
             if crossed_upper_bound or len(page) < item_limit or cursor >= upto_item_id:
                 return tuple(rows)
         return tuple(rows)
+
+    async def read_active_orders_for_scan(self) -> tuple[WalutomatActiveOrderEntry, ...]:
+        """Read all confirmed active orders with ``orderId``, ``submitId``, and ``submitTs``.
+
+        Returns:
+            Validated active-order entries from the venue's confirmed prefix pages.
+        """
+        entries: list[WalutomatActiveOrderEntry] = []
+        async with contextlib.aclosing(self._confirmed_active_orders()) as rows:
+            async for row in rows:
+                order_id = _active_order_id(row)
+                raw_submit_id = row.get("submitId")
+                if raw_submit_id is not None and not isinstance(raw_submit_id, str):
+                    raise ValueError("Walutomat active order has a non-string submitId")
+                submit_ts = _active_order_cursor(row.get("submitTs")).instant
+                entries.append(
+                    WalutomatActiveOrderEntry(
+                        order_id=order_id,
+                        submit_id=raw_submit_id,
+                        submit_ts=submit_ts,
+                    )
+                )
+        return tuple(entries)
+
+    async def _read_descending_history_page(
+        self,
+        client: httpx.AsyncClient,
+        cursor: int | None,
+        item_limit: int,
+    ) -> list[WalutomatTimestampedHistoryItem]:
+        """Fetch and parse one signed descending ``account/history`` page."""
+        query = f"itemLimit={item_limit}&sortOrder=DESC"
+        if cursor is not None:
+            query = f"continueFrom={cursor}&{query}"
+        endpoint = f"/api/v2.0.0/account/history?{query}"
+        url = f"{self.api_base_url}/account/history?{query}"
+        await self._acquire_rest_slot()
+        headers = self._get_auth_headers(endpoint, "")
+        response = await client.get(url, headers=headers)
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict) or result.get("success") is not True:
+            raise RuntimeError("Walutomat account history envelope did not report success")
+        payload = result.get("result")
+        if not isinstance(payload, list) or len(payload) > item_limit:
+            raise ValueError("Walutomat account history result is invalid")
+        return [_parse_timestamped_walutomat_history_item(row) for row in payload]
+
+    async def read_account_history_back_to(
+        self,
+        since: datetime,
+        *,
+        end_item_id: int | None = None,
+        item_limit: int = 200,
+        max_pages: int = 250,
+    ) -> WalutomatHistoryWindowRead:
+        """Page descending ``account/history`` from tip back past ``since`` without gaps.
+
+        Args:
+            since: Inclusive UTC lower timestamp bound.
+            end_item_id: Optional inclusive upper ``historyItemId`` bound.
+            item_limit: Per-page ``itemLimit`` (1..200).
+            max_pages: Hard page cap bounding the descending walk.
+
+        Returns:
+            Segmented descending history window read with boundary metadata.
+        """
+        if since.tzinfo is None:
+            raise ValueError("Walutomat history scan requires a timezone-aware since bound")
+        if not 1 <= item_limit <= 200 or not 1 <= max_pages <= 1_000:
+            raise ValueError("Walutomat history scan page bounds are out of range")
+        if end_item_id is not None and end_item_id <= 0:
+            raise ValueError("Walutomat history scan end_item_id must be positive")
+        client = self._require_authenticated()
+        since_utc = since.astimezone(UTC)
+        newer_rows: list[WalutomatTimestampedHistoryItem] = []
+        in_window_rows: list[WalutomatTimestampedHistoryItem] = []
+        pre_since_rows: list[WalutomatTimestampedHistoryItem] = []
+        effective_end = end_item_id
+        end_found = False
+        cursor: int | None = None
+        pages_read = 0
+        for _page in range(max_pages):
+            page = await self._read_descending_history_page(client, cursor, item_limit)
+            pages_read += 1
+            if not page:
+                return WalutomatHistoryWindowRead(
+                    rows=tuple(in_window_rows),
+                    newer_rows=tuple(newer_rows),
+                    pre_since_rows=tuple(pre_since_rows),
+                    end_item_id=effective_end,
+                    end_item_found=end_found or effective_end is None,
+                    reached_before_since=bool(pre_since_rows),
+                    reached_genesis=True,
+                    pages_read=pages_read,
+                )
+            if effective_end is None:
+                effective_end = page[0].item.item_id
+            newer, window, older, cursor, saw_end = _classify_descending_history_page(
+                page, cursor, effective_end, since_utc
+            )
+            newer_rows.extend(newer)
+            in_window_rows.extend(window)
+            pre_since_rows.extend(older)
+            end_found = end_found or saw_end
+            reached_before_since = bool(pre_since_rows)
+            reached_genesis = len(page) < item_limit and not reached_before_since
+            if reached_before_since or len(page) < item_limit:
+                return WalutomatHistoryWindowRead(
+                    rows=tuple(in_window_rows),
+                    newer_rows=tuple(newer_rows),
+                    pre_since_rows=tuple(pre_since_rows),
+                    end_item_id=effective_end,
+                    end_item_found=end_found,
+                    reached_before_since=reached_before_since,
+                    reached_genesis=reached_genesis,
+                    pages_read=pages_read,
+                )
+        return WalutomatHistoryWindowRead(
+            rows=tuple(in_window_rows),
+            newer_rows=tuple(newer_rows),
+            pre_since_rows=tuple(pre_since_rows),
+            end_item_id=effective_end,
+            end_item_found=end_found,
+            reached_before_since=False,
+            reached_genesis=False,
+            pages_read=pages_read,
+        )
 
     def get_supported_pairs(self) -> list[str]:
         """Get list of available trading pairs.

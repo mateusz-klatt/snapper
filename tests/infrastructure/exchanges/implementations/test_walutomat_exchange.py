@@ -8632,3 +8632,258 @@ async def test_walutomat_polls_again_after_waiting_for_public_vpn(
     pool.earliest_release_in_seconds.assert_called_once_with(
         exchange="walutomat", traffic_class="public"
     )
+
+
+async def test_walutomat_read_active_orders_for_scan_parses_and_rejects_bad_submit_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active-order scan reader extracts orderId, submitId, and UTC submitTs.
+
+    Given: A WalutomatExchangeClient yielding confirmed active-order dicts with
+        string and null ``submitId`` values, and then a non-string ``submitId``,
+    When: ``read_active_orders_for_scan`` runs on both streams,
+    Then: Valid entries return typed ``WalutomatActiveOrderEntry`` tuples and a
+        non-string ``submitId`` raises ``ValueError``.
+    """
+    client = WalutomatExchangeClient()
+
+    async def valid_rows() -> Any:
+        yield {
+            "orderId": "ord-active-1",
+            "submitId": "sub-1",
+            "submitTs": "2026-11-09T09:15:00Z",
+        }
+        yield {
+            "orderId": "ord-active-2",
+            "submitId": None,
+            "submitTs": "2026-11-09T08:00:00+01:00",
+        }
+
+    monkeypatch.setattr(client, "_confirmed_active_orders", valid_rows)
+    entries = await client.read_active_orders_for_scan()
+    assert len(entries) == 2
+    assert entries[0].order_id == "ord-active-1"
+    assert entries[0].submit_id == "sub-1"
+    assert entries[1].submit_id is None
+    assert entries[1].submit_ts == datetime(2026, 11, 9, 7, 0, tzinfo=UTC)
+
+    async def invalid_rows() -> Any:
+        yield {
+            "orderId": "ord-active-bad",
+            "submitId": 12345,
+            "submitTs": "2026-11-09T09:15:00Z",
+        }
+
+    monkeypatch.setattr(client, "_confirmed_active_orders", invalid_rows)
+    with pytest.raises(ValueError, match="non-string submitId"):
+        await client.read_active_orders_for_scan()
+
+
+async def test_walutomat_read_account_history_back_to_pages_and_splits_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descending history scan pages back to ``since`` and separates newer/window/pre-since rows.
+
+    Given: An authenticated WalutomatExchangeClient with two descending pages
+        containing a row newer than ``end_item_id=500``, two in-window rows, and
+        one row older than ``2026-07-19T00:00:00Z``,
+    When: ``read_account_history_back_to`` runs with ``end_item_id=500`` and ``item_limit=2``,
+    Then: Newer, in-window, and pre-since tuples are populated in descending
+        order with ``end_item_found=True`` and ``reached_before_since=True``.
+    """
+    client = WalutomatExchangeClient()
+    pages: list[dict[str, Any]] = [
+        {
+            "success": True,
+            "result": [
+                {
+                    "historyItemId": 510,
+                    "ts": "2026-11-10T10:00:00Z",
+                    "operationType": "PAYIN",
+                    "operationAmount": "5.00",
+                    "balanceAfter": "105.00",
+                    "currency": "EUR",
+                },
+                {
+                    "historyItemId": 500,
+                    "ts": "2026-11-09T10:00:00Z",
+                    "operationType": "MARKET_FX",
+                    "operationAmount": "10.00",
+                    "balanceAfter": "100.00",
+                    "currency": "EUR",
+                    "submitId": "sub-1",
+                    "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+                },
+            ],
+        },
+        {
+            "success": True,
+            "result": [
+                {
+                    "historyItemId": 450,
+                    "ts": "2026-07-20T00:00:00Z",
+                    "operationType": "PAYIN",
+                    "operationAmount": "40.00",
+                    "balanceAfter": "90.00",
+                    "currency": "EUR",
+                },
+                {
+                    "historyItemId": 420,
+                    "ts": "2026-07-18T23:59:59Z",
+                    "operationType": "PAYIN",
+                    "operationAmount": "50.00",
+                    "balanceAfter": "50.00",
+                    "currency": "EUR",
+                },
+            ],
+        },
+    ]
+    seen_urls: list[str] = []
+
+    async def fake_get(url: str, headers: dict[str, str]) -> Any:
+        seen_urls.append(url)
+        assert headers["X-API-Key"] == "key"
+        payload = pages.pop(0)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(
+        client,
+        "_get_auth_headers",
+        lambda endpoint, body: {"X-API-Key": "key", "endpoint": endpoint},
+    )
+
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    window = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=2, max_pages=5
+    )
+
+    assert len(seen_urls) == 2
+    assert "continueFrom=500" in seen_urls[1]
+    assert [row.item.item_id for row in window.newer_rows] == [510]
+    assert [row.item.item_id for row in window.rows] == [500, 450]
+    assert [row.item.item_id for row in window.pre_since_rows] == [420]
+    assert window.end_item_id == 500
+    assert window.end_item_found is True
+    assert window.reached_before_since is True
+    assert window.reached_genesis is False
+    assert window.pages_read == 2
+
+
+async def test_walutomat_read_account_history_back_to_handles_genesis_and_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descending history scan covers empty genesis, short-page genesis, and page exhaustion.
+
+    Given: Empty, short, and single-page capped responses on ``read_account_history_back_to``,
+    When: Each response sequence is read,
+    Then: Empty and short pages report ``reached_genesis=True`` while reaching
+        ``max_pages`` on a full page reports both boundary flags ``False``.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    def set_payloads(items: list[Any]) -> None:
+        queue = list(items)
+
+        async def get_next(url: str, headers: dict[str, str]) -> Any:
+            current = queue.pop(0)
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: current)
+
+        monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=get_next))
+
+    set_payloads([{"success": True, "result": []}])
+    empty_window = await client.read_account_history_back_to(since)
+    assert empty_window.reached_genesis is True
+    assert empty_window.end_item_found is True
+    assert empty_window.end_item_id is None
+
+    row_100 = {
+        "historyItemId": 100,
+        "ts": "2026-09-01T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "10.00",
+        "currency": "EUR",
+    }
+    set_payloads([{"success": True, "result": [row_100]}])
+    short_window = await client.read_account_history_back_to(since, item_limit=2)
+    assert short_window.reached_genesis is True
+    assert short_window.end_item_id == 100
+    assert short_window.end_item_found is True
+
+    set_payloads([{"success": True, "result": [row_100]}])
+    exhausted = await client.read_account_history_back_to(since, item_limit=1, max_pages=1)
+    assert exhausted.reached_before_since is False
+    assert exhausted.reached_genesis is False
+
+
+async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descending history scan validates bounds and rejects malformed venue payloads.
+
+    Given: Invalid arguments and malformed JSON envelopes on ``read_account_history_back_to``,
+    When: Each invalid call executes,
+    Then: ``ValueError`` or ``RuntimeError`` is raised immediately.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await client.read_account_history_back_to(datetime(2026, 7, 19, 0, 0))
+    with pytest.raises(ValueError, match="page bounds"):
+        await client.read_account_history_back_to(since, item_limit=201)
+    with pytest.raises(ValueError, match="end_item_id must be positive"):
+        await client.read_account_history_back_to(since, end_item_id=0)
+
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    def set_payloads(items: list[Any]) -> None:
+        queue = list(items)
+
+        async def get_next(url: str, headers: dict[str, str]) -> Any:
+            current = queue.pop(0)
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: current)
+
+        monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=get_next))
+
+    row_100 = {
+        "historyItemId": 100,
+        "ts": "2026-09-01T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "10.00",
+        "currency": "EUR",
+    }
+    set_payloads([{"success": False}])
+    with pytest.raises(RuntimeError, match="did not report success"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": "bad"}])
+    with pytest.raises(ValueError, match="result is invalid"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": ["not-a-dict"]}])
+    with pytest.raises(ValueError, match="not a dict"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": [{"historyItemId": 1}]}])
+    with pytest.raises(ValueError, match="missing ts"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": [{**row_100, "ts": "2026-09-01T10:00:00"}]}])
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": [{**row_100, "historyItemId": 0}]}])
+    with pytest.raises(ValueError, match="must be positive"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": [row_100, row_100]}])
+    with pytest.raises(ValueError, match="ordering regressed"):
+        await client.read_account_history_back_to(since, item_limit=2)
