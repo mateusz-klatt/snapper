@@ -1,0 +1,277 @@
+"""Prepare and settle Kraken Spot cash captures before they can support a verdict.
+
+The same-pass ledger stops before the private account capture. A capture must
+therefore survive until a later receipt covers the complete quiet band. This
+stage deliberately grants no cash verdict or loan-free proof.
+"""
+
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from typing import Final
+
+from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILING_S
+from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
+from snapper.application.portfolio.margin_native_window import CutTimingInput
+from snapper.application.portfolio.margin_native_window import NativeLedgerScope
+from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.application.portfolio.margin_native_window import check_cut_timing
+from snapper.core.json_types import JsonValue
+from snapper.data.margin_cash_pending import MarginCashPendingCapture
+from snapper.data.margin_cash_pending import MarginCashPendingScope
+from snapper.infrastructure.exchanges.kraken_ledger import parse_trade_balance_payload
+from snapper.infrastructure.exchanges.kraken_ledger import trade_balance_text
+
+_LIVE_SPOT: Final = ("kraken", "live")
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashCaptureAttempt:
+    """The persisted account observation that owns the pending private read."""
+
+    capture_public_id: str
+    venue_account_state_id: int
+    venue_account_state_public_id: str
+    venue_account_observation_id: int
+    authoritative_until: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class SettledMarginCashCapture:
+    """The exact native receipt boundary for one still-fresh account capture."""
+
+    terminal_receipt_id: str
+    cutoff_text: str
+    source_watermark: int
+    authoritative_until: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashCaptureSettlement:
+    """A permissible cut boundary or the reason the capture was not promoted."""
+
+    settled: SettledMarginCashCapture | None
+    reason: str | None
+
+
+def _native_scope(scope: MarginCashPendingScope) -> NativeLedgerScope:
+    """Recover the credential identity that the native ledger must prove."""
+    return NativeLedgerScope(
+        scope.account_scope, scope.credential_public_id, scope.credential_timestamp.isoformat()
+    )
+
+
+def prepare_pending_margin_cash_capture(
+    capture: MarginCutCapture,
+    scope: MarginCashPendingScope,
+    attempt: MarginCashCaptureAttempt,
+) -> MarginCashPendingCapture:
+    """Bind the raw private replies to an exact account observation for durable storage.
+
+    Args:
+        capture: Result of one private account-read attempt.
+        scope: Exact current method and credential scope loaded for the attempt.
+        attempt: Immutable account observation identity and original deadline.
+
+    Returns:
+        Pending evidence ready for insertion in the caller's transaction.
+
+    Raises:
+        ValueError: When the capture does not match the stored account scope.
+    """
+    if capture.wallet_public_id != scope.wallet_public_id or capture.scope != _native_scope(scope):
+        raise ValueError("Margin cash capture does not match the stored account scope")
+    return MarginCashPendingCapture(
+        public_id=attempt.capture_public_id,
+        scope=scope,
+        venue_account_state_id=attempt.venue_account_state_id,
+        venue_account_state_public_id=attempt.venue_account_state_public_id,
+        venue_account_observation_id=attempt.venue_account_observation_id,
+        started_at=capture.started_at,
+        completed_at=capture.completed_at,
+        authoritative_until=attempt.authoritative_until,
+        watermark_before=capture.watermark_before,
+        watermark_after=capture.watermark_after,
+        raw_evidence={
+            "balances_json": capture.balances_json,
+            "trade_balance_json": trade_balance_text(capture.trade_balance),
+            "position_ids": list(capture.position_ids),
+            "order_ids": list(capture.order_ids),
+        },
+    )
+
+
+def _stored_identifiers(value: JsonValue) -> tuple[str, ...]:
+    """Validate the persisted list of already observed venue identifiers."""
+    if not isinstance(value, list):
+        raise ValueError("Invalid stored account identifiers")
+    identifiers: list[str] = []
+    for identifier in value:
+        if not isinstance(identifier, str) or not identifier:
+            raise ValueError("Invalid stored account identifier")
+        identifiers.append(identifier)
+    return tuple(identifiers)
+
+
+def _restore_capture(pending: MarginCashPendingCapture) -> MarginCutCapture:
+    """Decode stored evidence without defaulting missing replies to absent orders or credit."""
+    raw = pending.raw_evidence
+    balances = raw.get("balances_json")
+    trade_balance = raw.get("trade_balance_json")
+    if not isinstance(balances, str) or not isinstance(trade_balance, str):
+        raise ValueError("Missing stored Kraken account evidence")
+    if not isinstance(json.loads(balances), dict):
+        raise ValueError("Invalid stored balance envelope")
+    return MarginCutCapture(
+        wallet_public_id=pending.scope.wallet_public_id,
+        scope=_native_scope(pending.scope),
+        watermark_before=pending.watermark_before,
+        watermark_after=pending.watermark_after,
+        started_at=pending.started_at,
+        completed_at=pending.completed_at,
+        balances_json=balances,
+        trade_balance=parse_trade_balance_payload(
+            {"error": [], "result": json.loads(trade_balance)}
+        ),
+        position_ids=_stored_identifiers(raw.get("position_ids")),
+        order_ids=_stored_identifiers(raw.get("order_ids")),
+    )
+
+
+def settle_pending_margin_cash_capture(
+    pending: MarginCashPendingCapture,
+    proof: NativeWindowProof,
+    *,
+    now: datetime,
+    settle_margin_seconds: Decimal,
+) -> MarginCashCaptureSettlement:
+    """Apply a later ledger window to the saved evidence, including after a restart.
+
+    Args:
+        pending: Durable account capture bound to an immutable observation.
+        proof: Settled native ledger evidence of the capture's quiet band.
+        now: Clock of the proposed writer transaction.
+        settle_margin_seconds: Required margin for the native window.
+
+    Returns:
+        Exact cut boundary or a refusal that withholds authority.
+    """
+    try:
+        capture = _restore_capture(pending)
+    except ValueError:
+        return _refused_capture("invalid_stored_account_evidence")
+    return settle_margin_cash_capture(
+        capture,
+        proof,
+        authoritative_until=pending.authoritative_until,
+        now=now,
+        settle_margin_seconds=settle_margin_seconds,
+    )
+
+
+def _check_capture_authority(
+    capture: MarginCutCapture, *, authoritative_until: datetime, now: datetime
+) -> str | None:
+    """Keep the original, bounded account authority when a later receipt arrives."""
+    if any(
+        clock.utcoffset() is None
+        for clock in (capture.started_at, capture.completed_at, authoritative_until, now)
+    ):
+        return "invalid_cut_clock"
+    maximum_age = timedelta(seconds=ACCOUNT_FRESHNESS_CEILING_S)
+    if (
+        capture.started_at > capture.completed_at
+        or capture.completed_at > now
+        or authoritative_until - capture.completed_at > maximum_age
+    ):
+        return "invalid_cut_clock"
+    if authoritative_until < now:
+        return "cut_account_evidence_expired"
+    return None
+
+
+def _refused_capture(reason: str) -> MarginCashCaptureSettlement:
+    """Keep an unsafe capture from becoming a cut."""
+    return MarginCashCaptureSettlement(settled=None, reason=reason)
+
+
+def settle_margin_cash_capture(
+    capture: MarginCutCapture,
+    proof: NativeWindowProof,
+    *,
+    authoritative_until: datetime,
+    now: datetime,
+    settle_margin_seconds: Decimal,
+) -> MarginCashCaptureSettlement:
+    """Verify one retained Spot capture against a later settled native ledger window.
+
+    The native proof must have been certified from stored receipts for the
+    exact credential revision. Establishing the quiet band here does not
+    establish whether a loan existed before the band.
+
+    Args:
+        capture: Original account read with both local execution watermarks.
+        proof: Later native receipt proof, including legal lower overfetch.
+        authoritative_until: Original authority deadline of the stored capture.
+        now: Clock of the proposed writer transaction.
+        settle_margin_seconds: Required margin around the account read and receipt request.
+
+    Returns:
+        Exact terminal receipt and local prefix boundary, or a refusal reason.
+    """
+    refusal = _check_capture_authority(capture, authoritative_until=authoritative_until, now=now)
+    if refusal is not None:
+        return _refused_capture(refusal)
+    if not proof.certified:
+        return _refused_capture(proof.reason or "native_window_unproven")
+    if (
+        (proof.exchange, proof.mode) != _LIVE_SPOT
+        or proof.wallet_public_id != capture.wallet_public_id
+        or proof.scope != capture.scope
+    ):
+        return _refused_capture("native_window_scope_mismatch")
+    if not capture.flat_confirmed or not capture.open_orders_absent or not capture.credit_absent:
+        return _refused_capture("account_capture_checks_failed")
+    start, end = proof.wire_start_second, proof.wire_end_second
+    initial, terminal = proof.first_requested_at, proof.terminal_requested_at
+    if (
+        start is None
+        or end is None
+        or initial is None
+        or terminal is None
+        or not proof.terminal_observation_id
+    ):
+        return _refused_capture("native_window_boundary_missing")
+    if terminal.utcoffset() is None or terminal > now:
+        return _refused_capture("invalid_cut_clock")
+    if capture.watermark_before < 0 or capture.watermark_after < 0:
+        return _refused_capture("invalid_local_execution_watermark")
+    refusal = check_cut_timing(
+        CutTimingInput(
+            wire_start_second=start,
+            wire_end_second=end,
+            last_account_read_completed_at=capture.completed_at,
+            balance_started_at=capture.started_at,
+            first_requested_at=initial,
+            terminal_requested_at=terminal,
+            settle_margin_seconds=settle_margin_seconds,
+            watermark_before=capture.watermark_before,
+            watermark_after=capture.watermark_after,
+            posting_times_text=[
+                row.ledger_time_text for row in (*proof.overfetch_postings, *proof.postings)
+            ],
+        )
+    )
+    if refusal is not None:
+        return _refused_capture(refusal)
+    return MarginCashCaptureSettlement(
+        settled=SettledMarginCashCapture(
+            terminal_receipt_id=proof.terminal_observation_id,
+            cutoff_text=str(end),
+            source_watermark=capture.watermark_after,
+            authoritative_until=authoritative_until,
+        ),
+        reason=None,
+    )
