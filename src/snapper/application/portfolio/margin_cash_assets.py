@@ -51,6 +51,7 @@ from typing import Protocol
 from snapper.application.portfolio.margin_cash_replay import CashAsset
 from snapper.application.portfolio.margin_cash_replay import CashBalance
 from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
+from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
@@ -379,7 +380,8 @@ def _legs(
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
     """Read what every posting moved and the balances before the first and after the last."""
     ledger = _Ledger({}, {}, {})
-    for row in request.postings:
+    totals = {balance.asset.asset: balance.total_text for balance in request.opening_balances}
+    for row in order_postings(request.postings, totals):
         _require(row.aclass == _CURRENCY, "unsupported_asset_class")
         listed = _listed(row.asset, request.native_assets)
         texts = tuple(

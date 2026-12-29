@@ -602,7 +602,10 @@ def test_explicit_fee_and_stream_mappings_remain_economically_distinct() -> None
         (_LEDGER[:-1], "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, refid="foreign-trade")), "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, balance_text="100.97")), "native_balance_chain_break"),
-        ((*_LEDGER[:3], replace(_SELL_QUOTE, ledger_time_text="110")), "native_ordering_unproven"),
+        (
+            (replace(_SELL_QUOTE, ledger_time_text="110"), *_LEDGER[:3]),
+            "native_balance_chain_break",
+        ),
         ((replace(_BUY_BASE, mode="paper"), *_LEDGER[1:]), "foreign_posting"),
     ],
 )
@@ -620,6 +623,19 @@ def test_replay_checks_native_order_balance_chains_and_two_way_attribution(
     assert result.reason == reason
     assert result.comparisons == ()
     assert result.venue_ledger_ids == tuple(row.venue_ledger_id for row in ledger_rows)
+
+
+def test_postings_from_newest_to_oldest_lead_to_the_same_certificate() -> None:
+    """Kraken lists the newest posting first.
+
+    Given: The ledger of a matching interval as Kraken sends it.
+    When: certify_cash_cut evaluates the request.
+    Then: It matches, and the manifest names the postings from oldest to newest.
+    """
+    result = certify_cash_cut(replace(_REQUEST, ledger_rows=tuple(reversed(_LEDGER))))
+    assert result.status == "matched"
+    assert result.venue_ledger_ids == ("a-buy", "z-buy", "a-sell", "z-sell")
+    assert result.comparisons == certify_cash_cut(_REQUEST).comparisons
 
 
 def test_replay_requires_independently_proven_rounding_rules() -> None:

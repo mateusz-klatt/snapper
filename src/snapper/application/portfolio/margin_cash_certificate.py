@@ -19,6 +19,7 @@ from snapper.application.portfolio.margin_cash_replay import CashRange
 from snapper.application.portfolio.margin_cash_replay import CashReplay
 from snapper.application.portfolio.margin_cash_replay import CashResult
 from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
+from snapper.application.portfolio.margin_ledger_order import order_postings
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
@@ -205,16 +206,20 @@ def _unique_ledger_rows(
 
 
 def _postings(
-    request: CashCertificateRequest, start: Decimal, end: Decimal
+    request: CashCertificateRequest, anchor: CashCutInput, start: Decimal, end: Decimal
 ) -> tuple[CashPosting, ...]:
-    """Select the half-open ledger window, preserving the proven posting order."""
+    """Select the half-open ledger window and put its postings in the order they happened."""
+    selected = [
+        row
+        for row in _unique_ledger_rows(request.ledger_rows)
+        if start < _time(row.ledger_time_text) <= end
+    ]
+    totals = {balance.asset.asset: balance.total_text for balance in anchor.balances}
     postings: list[CashPosting] = []
-    for row in _unique_ledger_rows(request.ledger_rows):
-        stamp = _time(row.ledger_time_text)
-        if start < stamp <= end:
-            _require(row.ledger_type not in _FLEXLINE_TYPES, "flexline_posting_unsupported")
-            stream = request.posting_streams.get((row.aclass, row.asset))
-            postings.append(CashPosting(_required_text(stream, "unmapped_posting_stream"), row))
+    for row in order_postings(selected, totals):
+        _require(row.ledger_type not in _FLEXLINE_TYPES, "flexline_posting_unsupported")
+        stream = request.posting_streams.get((row.aclass, row.asset))
+        postings.append(CashPosting(_required_text(stream, "unmapped_posting_stream"), row))
     return tuple(postings)
 
 
@@ -277,7 +282,7 @@ def _build_replay(request: CashCertificateRequest) -> CashReplay:
         "cut_time_mismatch",
     )
     opening, closing = _cut(anchor), _cut(request.current)
-    postings = _postings(request, start, end)
+    postings = _postings(request, anchor, start, end)
     interval = CashRange(
         anchor_certificate_id=opening.certificate_id,
         current_certificate_id=closing.certificate_id,

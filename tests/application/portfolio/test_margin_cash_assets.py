@@ -348,6 +348,18 @@ def test_evidence_covers_exactly_the_traded_pairs() -> None:
     assert evidence.closing_balances[0] == untouched
 
 
+def test_postings_from_newest_to_oldest_lead_to_the_same_evidence() -> None:
+    """Kraken lists the newest posting first.
+
+    Given: The recorded postings as Kraken sends them.
+    When: The assets are prepared.
+    Then: The result is the same as for postings from oldest to newest.
+    """
+    turned = replace(_REQUEST, postings=tuple(reversed(_POSTINGS)))
+    assert prepare_cash_assets(turned) == prepare_cash_assets(_REQUEST)
+    assert prepare_cash_assets(turned).reason is None
+
+
 def test_balance_reply_keeps_every_digit() -> None:
     """Read totals from the raw reply, not from converted numbers.
 

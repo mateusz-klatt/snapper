@@ -483,16 +483,21 @@ def test_posting_identity_timing_and_continuity_are_required(entry: VenueLedgerE
     _assert_incomplete(replace(_ROUND_TRIP, postings=(first, *_LEGS[1:])))
 
 
-def test_uncertain_order_of_events_in_the_same_balance_stream() -> None:
-    """Two competing trades must not be ordered by lexical ledger ID.
+def test_running_balance_orders_trades_of_the_same_moment() -> None:
+    """Two trades can have the same time, for example two fills of one order.
 
     Given two distinct trades at the same exact time in the same asset streams,
-    When the candidate order happens to balance,
-    Then ambiguity still prevents a match.
+    When they come in the order of their balances, or the other way round,
+    Then only the order of the balances leads to a result.
     """
     purchases = tuple(replace(p, entry=replace(p.entry, ledger_time_text="120")) for p in _LEGS[:2])
+    fitting = (*purchases, *_LEGS[2:])
+    assert evaluate_cash_replay(replace(_ROUND_TRIP, postings=fitting)).status == "matched"
+    turned = (*_LEGS[2:], *purchases)
+    ids = tuple(posting.entry.venue_ledger_id for posting in turned)
+    interval = replace(_INTERVAL, venue_ledger_ids=ids)
     _assert_incomplete(
-        replace(_ROUND_TRIP, postings=(*purchases, *_LEGS[2:])), "native_ordering_unproven"
+        replace(_ROUND_TRIP, postings=turned, interval=interval), "native_balance_chain_break"
     )
 
 
