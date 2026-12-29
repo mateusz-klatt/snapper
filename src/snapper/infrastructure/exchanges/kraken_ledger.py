@@ -99,6 +99,10 @@ class KrakenLedgerReadPausedError(RuntimeError):
     """In-flight private REST activity suspended a budgeted observation window."""
 
 
+class KrakenLedgerRequestTimeoutError(TimeoutError):
+    """A native ledger read did not return before its request deadline."""
+
+
 @dataclass(frozen=True)
 class KrakenLedgerEntry:
     """One Kraken ledger posting retained with the venue's decimal text."""
@@ -248,6 +252,7 @@ class NativeLedgerCollectRequest:
     call_cost: int
     cursor: str | None = None
     seen_cursors: frozenset[str] = frozenset()
+    retry_timeout: Callable[[], Awaitable[bool]] | None = None
 
 
 @dataclass(frozen=True)
@@ -1166,6 +1171,8 @@ async def collect_native_ledger_window(
     A gap clears the continuation so the caller can restart the same window.
     A budget stop, timeout or pause preserves the last accepted continuation.
     Permission failures are reported separately and a pause does not spend budget.
+    The caller may allow one extra attempt at the same timed-out page within
+    the existing call budget.
 
     Args:
         request: Fixed wire bounds and remaining API budget, with earlier tokens.
@@ -1185,13 +1192,23 @@ async def collect_native_ledger_window(
         cursor = parse_ledger_cursor_token(request.cursor)
     except ValueError:
         return NativeLedgerWindowOutcome("ledger_cursor_gap", (), 0, 0, None, ())
+    return await _walk_native_ledger_pages(request, fetch_page, cursor)
 
+
+async def _walk_native_ledger_pages(
+    request: NativeLedgerCollectRequest,
+    fetch_page: Callable[[NativeLedgerPageQuery], Awaitable[KrakenLedgerCursorPage]],
+    cursor: str | None,
+) -> NativeLedgerWindowOutcome:
+    """Spend the window's remaining points and keep only accepted page progress."""
     seen = set(request.seen_cursors)
     entries: dict[str, KrakenLedgerEntry] = {}
     pages: list[NativeLedgerPageRead] = []
     status: LedgerPassStatus = "ledger_backlog"
     calls = 0
-    for _ in range(request.budget_points // request.call_cost):
+    max_calls = request.budget_points // request.call_cost
+    retried = False
+    for _ in range(max_calls):
         query = NativeLedgerPageQuery(request.start, request.end, cursor)
         calls += 1
         try:
@@ -1204,6 +1221,16 @@ async def collect_native_ledger_window(
             break
         except KrakenLedgerPermissionMissingError:
             status = "ledger_permission_missing"
+            break
+        except KrakenLedgerRequestTimeoutError:
+            if (
+                not retried
+                and calls < max_calls
+                and request.retry_timeout is not None
+                and await request.retry_timeout()
+            ):
+                retried = True
+                continue
             break
         except TimeoutError:
             break
