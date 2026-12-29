@@ -87,12 +87,15 @@ _SUBSET_MEMO_LIMIT: Final = 65_536
 """Maximum failed ``(group_index, remaining)`` states retained during subset search."""
 _SUBSET_STEP_LIMIT: Final = 200_000
 """Maximum iterative subset-search steps before failing closed with ambiguity."""
+_MITM_HALF_LIMIT: Final = 65_536
+"""Maximum distinct subset sums per meet-in-the-middle half before bounded DFS fallback."""
 _MODULAR_PRECHECKS: Final = (64, 9, 25)
 """Prime-power moduli checked before exact search to prune modular obstructions."""
 _MAX_MOD_RESIDUES: Final = 4_096
 """Maximum distinct residues tracked per modulus during modular subset-sum prechecks."""
 
 type _SubsetStatus = Literal["found", "absent", "exhausted"]
+type _StepKey = tuple[int, Decimal, int, int, str, str, str]
 
 
 @dataclass(frozen=True)
@@ -178,7 +181,7 @@ class _Position:
 class _TimelineStep:
     """One chronological singleton event settlement or deferred collection refusal."""
 
-    sort_key: tuple[int, Decimal, int]
+    sort_key: _StepKey
     event: _Event | None = None
     reported: Decimal = Decimal(0)
     doubt: Decimal = Decimal(0)
@@ -303,9 +306,9 @@ def _decimal_scale(value: Decimal) -> int:
     return max(0, -exponent)
 
 
-def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
-    """Group equal integer sizes and place GCD-breaking values first, then largest first."""
-    base = sorted(Counter(values).items(), reverse=True)
+def _order_group_pairs(pairs: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Place GCD-breaking ``(value, multiplicity)`` groups first, then largest first."""
+    base = sorted(pairs, reverse=True)
     count = len(base)
     prefix = [0] * (count + 1)
     for idx, (value, _) in enumerate(base):
@@ -319,6 +322,11 @@ def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
     ]
     ranked.sort()
     return [(value, mult) for _, _, value, mult in ranked]
+
+
+def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
+    """Group equal integer sizes and place GCD-breaking values first, then largest first."""
+    return _order_group_pairs(list(Counter(values).items()))
 
 
 def _count_bounds(groups: Sequence[tuple[int, int]], target: int) -> tuple[int, int]:
@@ -401,15 +409,89 @@ def _dynamic_moduli(groups: Sequence[tuple[int, int]]) -> tuple[int, ...]:
     return tuple(moduli)
 
 
-def _passes_modular_checks(groups: Sequence[tuple[int, int]], target: int) -> bool:
+def _passes_modular_checks(
+    groups: Sequence[tuple[int, int]], target: int, bounds: tuple[int, int]
+) -> bool:
     """Return True iff ``target`` passes cardinality and fixed/dynamic modular checks."""
-    min_count, max_count = _count_bounds(groups, target)
-    if min_count > max_count:
+    if bounds[0] > bounds[1]:
         return False
-    return all(
-        _reachable_mod(groups, target, mod, (min_count, max_count))
-        for mod in _dynamic_moduli(groups)
-    )
+    return all(_reachable_mod(groups, target, mod, bounds) for mod in _dynamic_moduli(groups))
+
+
+def _affine_reduce(
+    groups: Sequence[tuple[int, int]], target: int, bounds: tuple[int, int]
+) -> _SubsetStatus | tuple[list[tuple[int, int]], int] | None:
+    """Reduce fixed-cardinality affine-shifted groups by subtracting the minimum value."""
+    if bounds[0] != bounds[1]:
+        return None
+    count = bounds[0]
+    base, base_mult = min(groups)
+    shifted_target = target - count * base
+    if shifted_target == 0:
+        return "found"
+    positive = [
+        (value - base, mult) for value, mult in groups if 0 < value - base <= shifted_target
+    ]
+    if not positive or sum(value * mult for value, mult in positive) < shifted_target:
+        return "absent"
+    if base_mult >= count and _count_bounds(positive, shifted_target)[1] <= count:
+        divisor = math.gcd(*(value for value, _ in positive))
+        if shifted_target % divisor != 0:
+            return "absent"
+        return [(value // divisor, mult) for value, mult in positive], shifted_target // divisor
+    return None
+
+
+def _split_mitm_groups(
+    groups: Sequence[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Partition grouped sizes into two balanced halves by state-space multiplicity."""
+    left: list[tuple[int, int]] = []
+    right: list[tuple[int, int]] = []
+    left_cost, right_cost = 1, 1
+    for value, mult in sorted(groups, key=lambda item: (-item[1], -item[0])):
+        if left_cost <= right_cost:
+            left.append((value, mult))
+            left_cost *= mult + 1
+        else:
+            right.append((value, mult))
+            right_cost *= mult + 1
+    return left, right
+
+
+def _expand_half_sums(
+    groups: Sequence[tuple[int, int]], target: int, limit: int
+) -> set[int] | None:
+    """Enumerate reachable subset sums ``<= target`` for one half, aborting past ``limit``."""
+    sums = {0}
+    for value, mult in groups:
+        next_sums = set(sums)
+        for take in range(1, mult + 1):
+            delta = value * take
+            if delta > target:
+                break
+            for base in sums:
+                total = base + delta
+                if total <= target:
+                    next_sums.add(total)
+                    if len(next_sums) > limit:
+                        return None
+        sums = next_sums
+    return sums
+
+
+def _meet_in_the_middle(
+    groups: Sequence[tuple[int, int]], target: int, half_limit: int
+) -> _SubsetStatus | None:
+    """Decide grouped subset sum exactly via meet-in-the-middle within ``half_limit``."""
+    left, right = _split_mitm_groups(groups)
+    left_sums = _expand_half_sums(left, target, half_limit)
+    if left_sums is None:
+        return None
+    right_sums = _expand_half_sums(right, target, half_limit)
+    if right_sums is None:
+        return None
+    return "found" if any((target - item) in left_sums for item in right_sums) else "absent"
 
 
 def _next_subset_frame(
@@ -428,17 +510,14 @@ def _next_subset_frame(
     return (idx, remaining, high, low)
 
 
-def _subset_search(
-    values: Sequence[int],
+def _dfs_subset_search(
+    groups: Sequence[tuple[int, int]],
     target: int,
     *,
-    memo_limit: int = _SUBSET_MEMO_LIMIT,
-    step_limit: int = _SUBSET_STEP_LIMIT,
+    memo_limit: int,
+    step_limit: int,
 ) -> _SubsetStatus:
-    """Classify whether a subset sums to ``target`` (distinguishing step-cap exhaustion)."""
-    groups = _order_subset_groups(values)
-    if not _passes_modular_checks(groups, target):
-        return "absent"
+    """Run bounded iterative pruned DFS after modular, affine, and MITM checks."""
     suffixes = _subset_suffixes(groups)
     dead: set[tuple[int, int]] = set()
     initial = _next_subset_frame(0, target, groups, suffixes)
@@ -467,6 +546,30 @@ def _subset_search(
     return "absent"
 
 
+def _subset_search(
+    values: Sequence[int],
+    target: int,
+    *,
+    memo_limit: int = _SUBSET_MEMO_LIMIT,
+    step_limit: int = _SUBSET_STEP_LIMIT,
+    mitm_limit: int = _MITM_HALF_LIMIT,
+) -> _SubsetStatus:
+    """Classify whether a subset sums to ``target`` (distinguishing step-cap exhaustion)."""
+    groups = _order_subset_groups(values)
+    bounds = _count_bounds(groups, target)
+    if not _passes_modular_checks(groups, target, bounds):
+        return "absent"
+    reduced = _affine_reduce(groups, target, bounds)
+    if isinstance(reduced, str):
+        return reduced
+    if reduced is not None:
+        groups, target = _order_group_pairs(reduced[0]), reduced[1]
+    mitm = _meet_in_the_middle(groups, target, mitm_limit)
+    if mitm is not None:
+        return mitm
+    return _dfs_subset_search(groups, target, memo_limit=memo_limit, step_limit=step_limit)
+
+
 def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> _SubsetStatus:
     """Classify whether some non-empty subset of ``sizes`` sums exactly to ``target``."""
     relevant = [size for size in sizes if size <= target]
@@ -486,7 +589,12 @@ def _subset_reaches_target(sizes: Sequence[Decimal], target: Decimal) -> _Subset
         for value in reduced:
             bits |= (bits << value) & mask
         return "found" if (bits >> reduced_target) & 1 else "absent"
-    return _subset_search(reduced, reduced_target, step_limit=_SUBSET_STEP_LIMIT)
+    return _subset_search(
+        reduced,
+        reduced_target,
+        step_limit=_SUBSET_STEP_LIMIT,
+        mitm_limit=_MITM_HALF_LIMIT,
+    )
 
 
 def _apply_opening_batch(
@@ -530,11 +638,22 @@ def _apply_closing_batch(
     return position
 
 
+def _singleton_key(event: _Event) -> _StepKey:
+    """Return the legacy chronological sort key for one singleton event."""
+    return (0, event.time, 0, event.input_index, "", "", "")
+
+
+def _batch_refusal_key(batch: Sequence[_Event]) -> _StepKey:
+    """Return a storage-order-independent sort key for a multi-fill batch refusal."""
+    lead = batch[0]
+    return (0, lead.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
+
+
 def _record_singleton_opening(position: _Position, steps: list[_TimelineStep]) -> None:
     """Enqueue an unclosed singleton opening so #1290 checks precede a later refusal."""
     if len(position.openings) == 1 and len(position.closings) <= 1:
         opening = position.openings[0]
-        steps.append(_TimelineStep((0, opening.time, opening.input_index), opening))
+        steps.append(_TimelineStep(_singleton_key(opening), opening))
 
 
 def _record_batch_refusal(
@@ -547,13 +666,12 @@ def _record_batch_refusal(
         if len(position.openings) == 1 and not position.closing_batches and len(batch) == 1
         else None
     )
-    result.steps.append(
-        _TimelineStep(
-            (0, batch[0].time, min(event.input_index for event in batch)),
-            singleton_close,
-            refusal=reason,
-        )
+    sort_key = (
+        _singleton_key(singleton_close)
+        if singleton_close is not None
+        else _batch_refusal_key(batch)
     )
+    result.steps.append(_TimelineStep(sort_key, singleton_close, refusal=reason))
 
 
 def _collect_market_positions(
@@ -571,6 +689,8 @@ def _collect_market_positions(
         try:
             position = _apply_closing_batch(active, batch, result.closed)
         except _RefusedError as exc:
+            if str(exc) == "margin_fill_order_unproven":
+                raise
             _record_batch_refusal(result, active, batch, str(exc))
             return
     if position is not None:
@@ -579,13 +699,15 @@ def _collect_market_positions(
             closing = position.closings[0]
             result.steps.append(
                 _TimelineStep(
-                    (0, closing.time, closing.input_index),
+                    _singleton_key(closing),
                     closing,
                     refusal="margin_partial_close_unproven",
                 )
             )
         else:
-            result.steps.append(_TimelineStep((1, Decimal(0), 0), refusal="margin_position_open"))
+            result.steps.append(
+                _TimelineStep((1, Decimal(0), 0, 0, "", "", ""), refusal="margin_position_open")
+            )
 
 
 def _collect_positions(events: Sequence[_Event]) -> _Collection:
@@ -776,10 +898,10 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
         if len(position.openings) == 1 and len(position.closings) == 1:
             opening = position.openings[0]
             closing = position.closings[0]
-            timeline.append(_TimelineStep((0, opening.time, opening.input_index), opening))
+            timeline.append(_TimelineStep(_singleton_key(opening), opening))
             timeline.append(
                 _TimelineStep(
-                    (0, closing.time, closing.input_index),
+                    _singleton_key(closing),
                     closing,
                     _single_result(opening.trade, closing.trade),
                     2 * _REPORT_UNIT,

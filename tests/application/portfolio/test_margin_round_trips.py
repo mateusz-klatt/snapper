@@ -1407,6 +1407,7 @@ def test_dynamic_mod7_step_cap_nonzero_opening_and_same_time_batch_membership() 
             [100001, 100003, 100007, 100019, 100043, 100069, 100109, 100153, 100207, 100267],
             300101,
             step_limit=1,
+            mitm_limit=1,
         )
         == "exhausted"
     )
@@ -1562,17 +1563,6 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
         RoundTripRequest(trades=q_trades, postings=q_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
-    assert _reachable_mod([(32, 2)], 1, 64) is False
-    assert _reachable_mod([(1 << i, 1) for i in range(14)], 100_000, 100_003) is True
-    assert _subset_search([100_000, 100_001, 100_002], 250_000) == "absent"
-    assert (
-        _subset_search(
-            [100001, 100002, 100004, 100009, 100021, 100049, 100101, 100103, 100105, 100107],
-            400202,
-        )
-        == "absent"
-    )
-
     m_diff = 14_400
     k_aff = 2**20
     aff_open = Decimal(20 * m_diff * k_aff + 100) * unit8
@@ -1595,6 +1585,7 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
         RoundTripRequest(trades=aff_trades, postings=aff_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_partial_close_unproven", False, {})
 
+    monkeypatch.setattr(margin_round_trips, "_MITM_HALF_LIMIT", 1)
     monkeypatch.setattr(margin_round_trips, "_SUBSET_STEP_LIMIT", 1)
     cap_sizes = (
         "1.00001",
@@ -1635,3 +1626,133 @@ def test_margin_time_batch_key_singleton_precedence_and_unbounded_modulus(
     assert evaluate_round_trips(
         RoundTripRequest(trades=cap_trades, postings=cap_postings, decimals=_DECIMALS)
     ) == RoundTripResult("margin_fill_order_unproven", False, {})
+
+
+def test_proven_position_end_precedence_and_storage_independent_batch_tie_break() -> None:
+    """Proven same-time ends precede earlier settlement and multi-fill tie-breaks ignore order.
+
+    Given: An opening with a missing EURC conversion followed by a same-time sell pair that
+        contains an exact close, and a same-time competing multi-fill over-close alongside a
+        singleton invalid-asset close in both storage orders.
+    When: ``evaluate_round_trips`` checks each request.
+    Then: The proven position end returns ``margin_fill_order_unproven`` ahead of the earlier
+        opening conversion failure, and the competing same-time refusal stays invariant across
+        storage permutations.
+    """
+    open2 = LeveragedTrade("open", "XETH", "ZEUR", "buy", Decimal(2), Decimal(100), Decimal("0.02"))
+    end_s2 = LeveragedTrade("s2", "XETH", "ZEUR", "sell", Decimal(2), Decimal(100), Decimal("0.01"))
+    end_s1 = LeveragedTrade("s1", "XETH", "ZEUR", "sell", Decimal(1), Decimal(50), Decimal("0.01"))
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=(open2, end_s2, end_s1),
+            postings=(
+                _EURC_ENTRY,
+                _posting("s2", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+                _posting("s1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+            ),
+            decimals=_DECIMALS,
+        )
+    ) == RoundTripResult("margin_fill_order_unproven", False, {})
+
+    xrp_open = LeveragedTrade("xo", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01"))
+    xrp_close = LeveragedTrade(
+        "xc", "XXRP", "ZEUR", "sell", Decimal(1), Decimal(11), Decimal("0.01")
+    )
+    eth_e1 = LeveragedTrade("e1", "XETH", "ZEUR", "sell", Decimal(2), Decimal(70), Decimal("0.01"))
+    eth_e2 = LeveragedTrade("e2", "XETH", "ZEUR", "sell", Decimal(2), Decimal(70), Decimal("0.01"))
+    t2_postings = (
+        _ENTRY,
+        _posting("xo", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("e2", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("xc", "2", "margin", "ZUSD", ("1.0000", "0.0100")),
+    )
+    for t2_order in ((eth_e1, xrp_close, eth_e2), (xrp_close, eth_e2, eth_e1)):
+        assert evaluate_round_trips(
+            RoundTripRequest(
+                trades=(_OPEN, xrp_open, *t2_order),
+                postings=t2_postings,
+                decimals=_DECIMALS,
+            )
+        ) == RoundTripResult("unsupported_result_asset", False, {})
+
+
+def test_affine_and_meet_in_the_middle_exact_subset_sum_at_default_budget() -> None:
+    """Affine reduction and grouped meet-in-the-middle prove hard over-closes at default limits.
+
+    Given: The ``B + 14400 * 3^i`` batch shape that defeats raw DFS at 200,000 steps, a
+        meet-in-the-middle family with distinct counts, and direct helper edge cases.
+    When: ``evaluate_round_trips`` and ``_subset_search`` run at the default budget.
+    Then: Provable over-closes return ``margin_partial_close_unproven`` and every helper branch
+        classifies found, absent, and fallback cases accurately.
+    """
+    unit8 = Decimal("0.00000001")
+    m_pow3 = 14_400
+    base_pow3 = m_pow3 * (3**19) + 1
+    pow3_open = Decimal(20 * base_pow3 + 2 * m_pow3 * (3**17)) * unit8
+    pow3_closes = [
+        *[Decimal(base_pow3) * unit8 for _ in range(21)],
+        *[Decimal(base_pow3 + m_pow3 * (3**i)) * unit8 for i in range(19)],
+    ]
+    pow3_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", pow3_open, Decimal(100), Decimal("0.01")),
+        *[
+            LeveragedTrade(f"p3-{i}", "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+            for i, size in enumerate(pow3_closes)
+        ],
+    ]
+    pow3_postings = [
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        *[
+            _posting(f"p3-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+            for i in range(len(pow3_closes))
+        ],
+    ]
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=pow3_trades, postings=pow3_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    mitm_base = 200_000
+    mitm_closes = [
+        *[Decimal(mitm_base) * unit8 for _ in range(2)],
+        *[Decimal(mitm_base + 14_400 * (3**i)) * unit8 for i in range(19)],
+    ]
+    mitm_open = Decimal(2 * mitm_base + 2 * 14_400 * (3**17)) * unit8
+    mitm_trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", mitm_open, Decimal(100), Decimal("0.01")),
+        *[
+            LeveragedTrade(f"m-{i}", "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+            for i, size in enumerate(mitm_closes)
+        ],
+    ]
+    mitm_postings = [
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        *[
+            _posting(f"m-{i}", "2", "margin", "ZEUR", ("0.0000", "0.0100"))
+            for i in range(len(mitm_closes))
+        ],
+    ]
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=mitm_trades, postings=mitm_postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    assert _reachable_mod([(32, 2)], 1, 64) is False
+    assert _reachable_mod([(1 << i, 1) for i in range(14)], 100_000, 100_003) is True
+    assert _subset_search([100_000, 100_001, 100_002], 250_000) == "absent"
+    assert _subset_search([100_001, 100_001, 100_007], 200_002) == "found"
+    assert _subset_search([100_000, 100_000, 100_000, 200_001, 200_003], 200_003) == "found"
+    assert (
+        _subset_search(
+            [100_000, 100_000, 100_000, 100_004, 100_008, 100_012, 114_414, 114_416],
+            300_014,
+        )
+        == "absent"
+    )
+    assert (
+        _subset_search([100_000, 100_000, 100_000, 100_004, 100_008, 100_016], 300_012) == "found"
+    )
+    colliding = [100001, 100002, 100004, 100009, 100021, 100049, 100101, 100103, 100105, 100107]
+    assert _subset_search(colliding, 400202, mitm_limit=1) == "absent"
+    assert _subset_search(colliding, 400202, memo_limit=1, mitm_limit=1) == "absent"
+    assert _subset_search([100_001, 100_002, 100_005, 100_011], 200_013, mitm_limit=1) == "found"
+    assert _subset_search([100_001, 100_001, 200_003, 200_007], 400_010, mitm_limit=3) == "found"
