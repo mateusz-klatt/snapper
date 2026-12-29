@@ -602,7 +602,10 @@ def test_explicit_fee_and_stream_mappings_remain_economically_distinct() -> None
         (_LEDGER[:-1], "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, refid="foreign-trade")), "unattributed_trade_legs"),
         ((*_LEDGER[:3], replace(_SELL_QUOTE, balance_text="100.97")), "native_balance_chain_break"),
-        ((*_LEDGER[:3], replace(_SELL_QUOTE, ledger_time_text="110")), "native_ordering_unproven"),
+        (
+            (replace(_SELL_QUOTE, ledger_time_text="110"), *_LEDGER[:3]),
+            "native_balance_chain_break",
+        ),
         ((replace(_BUY_BASE, mode="paper"), *_LEDGER[1:]), "foreign_posting"),
     ],
 )
@@ -620,6 +623,53 @@ def test_replay_checks_native_order_balance_chains_and_two_way_attribution(
     assert result.reason == reason
     assert result.comparisons == ()
     assert result.venue_ledger_ids == tuple(row.venue_ledger_id for row in ledger_rows)
+
+
+def test_postings_from_newest_to_oldest_lead_to_the_same_certificate() -> None:
+    """Kraken lists the newest posting first.
+
+    Given: The ledger of a matching interval as Kraken sends it.
+    When: certify_cash_cut evaluates the request.
+    Then: The result is the same as for postings from oldest to newest, with the same
+        manifest.
+    """
+    result = certify_cash_cut(replace(_REQUEST, ledger_rows=tuple(reversed(_LEDGER))))
+    assert result.status == "matched"
+    assert result.venue_ledger_ids == _MANIFEST
+    assert result == certify_cash_cut(_REQUEST)
+
+
+def test_the_first_moment_starts_from_the_opening_balance() -> None:
+    """A purchase and a sale of one moment can lead back to the same quantity.
+
+    Given: An account with 3 coins, 4 more of them in another wallet, and one moment that
+        goes up to 4 and back to 3.
+    When: certify_cash_cut gets the ledger from oldest to newest and the other way round,
+        with the other wallet as the first or the last balance.
+    Then: All of them match, because the opening balance of the same wallet tells where to
+        start.
+    """
+    when = "110.001"
+    rows = (
+        _posting("a-sold", "sell-ref", when, _BASE, ("-1", "0", "3")),
+        _posting("b-bought", "buy-ref", when, _BASE, ("1.01", "0.01", "4")),
+        _posting("d-paid", "buy-ref", when, _QUOTE, ("-10.31", "0", "89.69")),
+        _posting("c-earned", "sell-ref", when, _QUOTE, ("11.31", "0.02", "100.98")),
+    )
+    coins = CashBalance(_BASE, "3")
+    elsewhere = CashBalance(replace(_BASE, stream="reserve"), "4")
+    opening = (elsewhere, coins, *_ANCHOR.balances[1:])
+    closing = (elsewhere, coins, *_CURRENT.balances[1:])
+    for given, step in ((rows, 1), (rows, -1), (rows[::-1], 1), (rows[::-1], -1)):
+        request = replace(
+            _REQUEST,
+            anchor=replace(_ANCHOR, balances=opening[::step]),
+            current=replace(_CURRENT, balances=closing[::step]),
+            ledger_rows=given,
+        )
+        result = certify_cash_cut(request)
+        assert result.status == "matched"
+        assert result.venue_ledger_ids == ("b-bought", "a-sold", "d-paid", "c-earned")
 
 
 def test_replay_requires_independently_proven_rounding_rules() -> None:
@@ -679,3 +729,70 @@ def test_certificate_rejects_inconsistent_verdict_payloads() -> None:
         replace(matched, reason="unexpected")
     with pytest.raises(ValueError, match="incomplete cash certificate"):
         replace(matched, status="incomplete", reason="unexpected")
+
+
+def test_certificate_settles_a_trade_with_leverage() -> None:
+    """Pass the leverage of every execution and its proof on to the comparison.
+
+    Given a trade with leverage whose opening fee was booked in EURC and paid with its coin,
+    When the leverage of every execution is proven, or when it isn't,
+    Then the certificate matches with the coin that Kraken took, or it is refused.
+    """
+    rows = (
+        ("close", "sell-ref", "120.125", _QUOTE, ("1", "0.03", "100.97")),
+        ("open", "buy-ref", "110", _EURC, ("0", "0.02", "500")),
+        ("debit", "buy-ref", "110.00", _BASE, ("-0.002", "0", "0.998")),
+        ("credit", "buy-ref", "110.0", _EURC, ("0.02", "0", "500.02")),
+    )
+    postings = tuple(
+        replace(
+            _posting(*row),
+            ledger_type="margin" if row[0] in ("open", "close") else "collateralconversion",
+            subtype="",
+        )
+        for row in rows
+    )
+    euros, coins, stable = Decimal("100.97"), Decimal("0.998"), Decimal(500)
+    request = replace(
+        _REQUEST,
+        anchor=replace(_ANCHOR, balances=(CashBalance(_BASE, "1"), *_ANCHOR.balances[1:])),
+        current=replace(
+            _CURRENT,
+            balances=(
+                CashBalance(_BASE, "0.998"),
+                CashBalance(_QUOTE, "100.97"),
+                _CURRENT.balances[2],
+            ),
+        ),
+        ledger_rows=postings,
+        execution_rows=(
+            replace(
+                _BUY,
+                leverage=2,
+                size_decimal="1",
+                counter_amount_decimal="10",
+                fee_decimal="0.02",
+                fee_asset="ZEUR",
+            ),
+            replace(_SELL, leverage=2, counter_amount_decimal="11", fee_decimal="0.03"),
+        ),
+        interval_margin_free_proven=False,
+        execution_leverage_proven=True,
+        posting_streams={**_REQUEST.posting_streams, ("currency", "EURC"): "spot"},
+        posting_rules=(
+            CashHalfUpPolicy(_BASE, 8, 8),
+            CashHalfUpPolicy(_QUOTE, 4, 4),
+            CashHalfUpPolicy(_EURC, 6, 6),
+        ),
+    )
+    result = certify_cash_cut(request)
+    assert (result.status, result.reason) == ("matched", None)
+    assert set(result.venue_ledger_ids) == {"debit", "credit", "open", "close"}
+    assert result.comparisons == (
+        CashComparison(_BASE, coins, coins, coins),
+        CashComparison(_QUOTE, euros, euros, euros),
+        CashComparison(_EURC, stable, stable, stable),
+    )
+    _assert_incomplete(
+        replace(request, execution_leverage_proven=False), "interval_margin_not_excluded"
+    )
