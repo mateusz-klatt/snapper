@@ -184,13 +184,29 @@ def _identity(*parts: str) -> None:
         _require(isinstance(part, str) and bool(part) and part == part.strip(), "invalid_identity")
 
 
-def _number(text: str) -> Decimal:
+def _number_with_reason(text: str, reason: str) -> Decimal:
     """Read plain decimal lexemes bounded by the stored ledger field width."""
     _require(
         isinstance(text, str)
         and len(text) <= 64
         and re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?", text) is not None,
-        "invalid_decimal",
+        reason,
+    )
+    return Decimal(text)
+
+
+def _number(text: str) -> Decimal:
+    """Read plain decimal lexemes bounded by the stored ledger field width."""
+    return _number_with_reason(text, "invalid_decimal")
+
+
+def _nonnegative_time(text: str, reason: str) -> Decimal:
+    """Read an exact nonnegative ledger timestamp string matching comparison."""
+    _require(
+        isinstance(text, str)
+        and len(text) <= 64
+        and re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.[0-9]+)?", text) is not None,
+        reason,
     )
     return Decimal(text)
 
@@ -345,25 +361,13 @@ def _native_key(
     return CashAsset(posting.stream, row.aclass, row.asset)
 
 
-def _try_number(value: str) -> Decimal | None:
-    """Parse a valid plain decimal timestamp without interrupting earlier row validation."""
-    try:
-        return _number(value)
-    except _IncompleteError:
-        return None
-
-
 def _posting_stamp(row: VenueLedgerEntryRecord, rollover_refs: frozenset[str]) -> Decimal:
-    """Read a posting timestamp, classifying malformed rollover-related timestamps safely."""
+    """Read a nonnegative posting timestamp, classifying rollover rows safely."""
     is_rollover_related = row.ledger_type == "rollover" or (
         row.ledger_type == "collateralconversion" and row.refid in rollover_refs
     )
-    if is_rollover_related:
-        parsed = _try_number(row.ledger_time_text)
-        _require(parsed is not None, "margin_rollover_unproven")
-        assert parsed is not None
-        return parsed
-    return _number(row.ledger_time_text)
+    reason = "margin_rollover_unproven" if is_rollover_related else "invalid_decimal"
+    return _nonnegative_time(row.ledger_time_text, reason)
 
 
 def _apply_posting(
@@ -372,10 +376,14 @@ def _apply_posting(
     ledger: _Balances,
     *,
     defer_negative_fee: bool = False,
+    malformed_reason: str = "invalid_decimal",
 ) -> _Leg:
     """Verify running venue balances before comparing against local fills."""
     _require(asset in ledger, "unknown_balance_stream")
-    leg = _Leg(_number(row.amount_text), _number(row.fee_text))
+    leg = _Leg(
+        _number_with_reason(row.amount_text, malformed_reason),
+        _number_with_reason(row.fee_text, malformed_reason),
+    )
     if not defer_negative_fee:
         _require(leg.fee >= 0, "unsupported_fee")
     after = ledger[asset] + leg.amount - leg.fee
@@ -390,6 +398,7 @@ def _native_legs(
     anchor: CashCut,
     ledger: _Balances,
     leveraged_refs: frozenset[str],
+    local_keys: frozenset[tuple[str, CashAsset]],
 ) -> tuple[_Legs, list[CashPosting]]:
     """Replay the certified ordered manifest without sorting or silently deduplicating.
 
@@ -428,10 +437,23 @@ def _native_legs(
         _require(start < stamp <= end and last <= stamp, "native_ordering_unproven")
         last = stamp
         if row.ledger_type in LEVERAGE_TYPES or leveraged_non_margin:
-            _apply_posting(row, asset, ledger, defer_negative_fee=has_rollover)
+            malformed = (
+                "margin_rollover_unproven" if row.ledger_type == "rollover" else "invalid_decimal"
+            )
+            _apply_posting(
+                row,
+                asset,
+                ledger,
+                defer_negative_fee=has_rollover,
+                malformed_reason=malformed,
+            )
             leveraged.append(posting)
             continue
         key = row.refid, asset
+        if has_rollover and replay.interval.margin_free is not True and key not in local_keys:
+            _apply_posting(row, asset, ledger)
+            leveraged.append(posting)
+            continue
         _require(key not in legs, "ambiguous_trade_legs")
         _require(trade_times.setdefault(row.refid, stamp) == stamp, "split_trade_time")
         legs[key] = _apply_posting(row, asset, ledger)
@@ -496,7 +518,11 @@ def _compare(replay: CashReplay) -> CashResult:
     rules = _posting_rules(replay.interval)
     local, trades = _local_legs(anchor, replay, rules)
     native, leveraged = _native_legs(
-        replay, anchor, ledger, frozenset(trade.refid for trade in trades)
+        replay,
+        anchor,
+        ledger,
+        frozenset(trade.refid for trade in trades),
+        frozenset(local.keys()),
     )
     _require(local.keys() == native.keys(), "unattributed_trade_legs")
     for (_, asset), leg in local.items():

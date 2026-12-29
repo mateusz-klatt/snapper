@@ -791,7 +791,7 @@ def test_malformed_rollover_and_conversion_timestamps_report_margin_rollover_unp
     Then: Both rollover-related cases refuse with ``margin_rollover_unproven`` while the
         non-rollover margin row preserves ``invalid_decimal``.
     """
-    for bad_time in ("", "not-a-decimal"):
+    for bad_time in ("", "-1", "not-a-decimal"):
         base = _posting("r-bad", "ref-1", bad_time, _EUR, ("0.0000", "0.0200", "99.9800"))
         bad_roll = replace(base, entry=replace(base.entry, ledger_type="rollover", subtype=""))
         replay = replace(
@@ -800,6 +800,18 @@ def test_malformed_rollover_and_conversion_timestamps_report_margin_rollover_unp
             postings=(bad_roll,),
         )
         assert evaluate_cash_replay(replay).reason == "margin_rollover_unproven"
+
+    for bad_amount, bad_fee in (("", "0.0200"), ("0.0000", "")):
+        base_af = _posting("r-af", "ref-1", "115", _EUR, (bad_amount, bad_fee, "99.9800"))
+        bad_af_roll = replace(
+            base_af, entry=replace(base_af.entry, ledger_type="rollover", subtype="")
+        )
+        af_replay = replace(
+            _MARGIN_TRIP,
+            interval=replace(_MARGIN_TRIP.interval, venue_ledger_ids=("r-af",)),
+            postings=(bad_af_roll,),
+        )
+        assert evaluate_cash_replay(af_replay).reason == "margin_rollover_unproven"
 
     good_roll = replace(
         _posting("r-ok", "ref-1", "115", _EUR, ("0.0000", "0.0200", "99.9800")),
@@ -836,3 +848,48 @@ def test_malformed_rollover_and_conversion_timestamps_report_margin_rollover_unp
         postings=(bad_margin,),
     )
     assert evaluate_cash_replay(margin_replay).reason == "invalid_decimal"
+
+
+def test_unmatched_tradespot_respects_earlier_rollover_timeline_in_cash_replay() -> None:
+    """Queue unmatched ``trade/tradespot`` postings on the rollover timeline after balance checks.
+
+    Given: ``_MARGIN_TRIP`` with a rollover at ``14510.125`` (over-cap ``0.0402`` vs valid
+        ``0.0200``), close at ``14511``, and an unmatched ``trade/tradespot`` posting on an
+        unknown refid at ``14512`` with valid running balances through a closing cut at ``15000``.
+    When: Evaluated by ``evaluate_cash_replay``.
+    Then: The earlier over-cap rollover refuses with ``margin_rollover_unproven`` ahead of the
+        later unmatched cash row, while the valid-rollover control refuses with
+        ``unattributed_trade_legs`` at ``14512``.
+    """
+    m1 = _MARGIN_TRIP.postings[0]
+    for fee_text, roll_bal, close_bal, extra_bal, expected in (
+        ("0.0402", "99.9398", "100.9098", "101.9098", "margin_rollover_unproven"),
+        ("0.0200", "99.9600", "100.9300", "101.9300", "unattributed_trade_legs"),
+    ):
+        roll_base = _posting("r1", "buy", "14510.125", _EUR, ("0.0000", fee_text, roll_bal))
+        roll = replace(
+            roll_base, entry=replace(roll_base.entry, ledger_type="rollover", subtype="")
+        )
+        m2 = replace(
+            _MARGIN_TRIP.postings[1],
+            entry=replace(
+                _MARGIN_TRIP.postings[1].entry,
+                ledger_time_text="14511",
+                balance_text=close_bal,
+            ),
+        )
+        extra_spot = _posting("t-extra", "unknown", "14512", _EUR, ("1.0000", "0.0000", extra_bal))
+        replay = replace(
+            _MARGIN_TRIP,
+            current=replace(
+                _MARGIN_TRIP.current,
+                time_text="15000",
+                balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, extra_bal)),
+            ),
+            interval=replace(
+                _MARGIN_TRIP.interval,
+                venue_ledger_ids=("m1", "r1", "m2", "t-extra"),
+            ),
+            postings=(m1, roll, m2, extra_spot),
+        )
+        assert evaluate_cash_replay(replay).reason == expected

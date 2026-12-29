@@ -233,8 +233,18 @@ class _Position:
 
 
 @dataclass(frozen=True)
+class _ScheduledRollover:
+    """One chronologically queued rollover check capturing position openness at its timestamp."""
+
+    owner: _Event
+    index: int
+    rollover: _Rollover
+    is_open: bool
+
+
+@dataclass(frozen=True)
 class _TimelineStep:
-    """One chronological settlement step, multi-fill position, or deferred refusal."""
+    """One chronological settlement step, rollover charge, multi-fill position, or refusal."""
 
     sort_key: _StepKey
     event: _Event | None = None
@@ -243,6 +253,7 @@ class _TimelineStep:
     refusal: str | None = None
     check_event: _Event | None = None
     position: _Position | None = None
+    rollover: _ScheduledRollover | None = None
 
 
 @dataclass
@@ -334,7 +345,7 @@ def _fill_group_error(
         and (defer_fill_group or not has_other_times)
     ):
         return "unsupported_posting"
-    if any(Decimal(row.fee_text) < 0 for row in fill_group):
+    if defer_fill_group and any(Decimal(row.fee_text) < 0 for row in fill_group):
         return "unsupported_fee"
     return None
 
@@ -348,6 +359,13 @@ def _stray_non_fill_reason(group: Sequence[VenueLedgerEntryRecord]) -> str:
     return "unsupported_posting"
 
 
+def _classify_non_margin_group(group: Sequence[VenueLedgerEntryRecord]) -> str:
+    """Classify one non-margin timestamp group independently of other timestamps."""
+    if all((row.ledger_type, row.subtype) == ("trade", "tradespot") for row in group):
+        return "unattributed_trade_legs"
+    return _stray_non_fill_reason(group)
+
+
 def _rows_by_time(
     rows: Sequence[VenueLedgerEntryRecord],
 ) -> dict[Decimal, list[VenueLedgerEntryRecord]]:
@@ -358,26 +376,14 @@ def _rows_by_time(
     return by_time
 
 
-def _malformed_rollovers(
-    trade: LeveragedTrade, by_time: Mapping[Decimal, Sequence[VenueLedgerEntryRecord]]
-) -> tuple[_Rollover, ...]:
-    """Build deferred ``margin_rollover_unproven`` markers for timestamp groups with rollovers."""
-    return tuple(
-        _Rollover(time, trade, group[0], (), "margin_rollover_unproven")
-        for time, group in sorted(by_time.items())
-        if any(row.ledger_type == "rollover" for row in group)
-    )
-
-
 def _missing_margin_event(
     trade: LeveragedTrade,
     rows: list[VenueLedgerEntryRecord],
     input_index: int,
     *,
-    has_rollover: bool,
     defer_fill_group: bool,
 ) -> _Event:
-    """Refuse a trade without a ``margin`` row, deferring timeline errors when rollovers exist."""
+    """Refuse a trade without a ``margin`` row, queuing each timestamp group separately."""
     if not defer_fill_group:
         reason = (
             "unattributed_trade_legs"
@@ -386,23 +392,77 @@ def _missing_margin_event(
         )
         raise _RefusedError(reason)
     by_time = _rows_by_time(rows)
-    rollovers = _malformed_rollovers(trade, by_time) if has_rollover else ()
-    non_roll_times = [
-        time
-        for time, group in by_time.items()
-        if all(row.ledger_type != "rollover" for row in group)
-    ]
-    if not non_roll_times:
+    rollovers: list[_Rollover] = []
+    non_roll: list[tuple[Decimal, list[VenueLedgerEntryRecord], str]] = []
+    for time, group in sorted(by_time.items()):
+        if any(row.ledger_type == "rollover" for row in group):
+            rollovers.append(_Rollover(time, trade, group[0], (), "margin_rollover_unproven"))
+        else:
+            non_roll.append((time, group, _classify_non_margin_group(group)))
+    if not non_roll:
         return _Event(
-            min(by_time), trade, rows[0], (), input_index, rollovers, "margin_rollover_unproven"
+            min(by_time),
+            trade,
+            rows[0],
+            (),
+            input_index,
+            tuple(rollovers),
+            "margin_rollover_unproven",
         )
-    non_roll_rows = [row for time in non_roll_times for row in by_time[time]]
-    reason = (
-        "unattributed_trade_legs"
-        if all((row.ledger_type, row.subtype) == ("trade", "tradespot") for row in non_roll_rows)
-        else "unsupported_posting"
+    first_time, first_group, first_reason = non_roll[0]
+    strays = tuple(
+        _TimedRefusal(time, "fill", (trade.base, trade.quote, trade.refid), reason)
+        for time, _, reason in non_roll[1:]
     )
-    return _Event(min(non_roll_times), trade, non_roll_rows[0], (), input_index, rollovers, reason)
+    return _Event(
+        first_time,
+        trade,
+        first_group[0],
+        (),
+        input_index,
+        tuple(rollovers),
+        first_reason,
+        strays,
+    )
+
+
+def _duplicate_margin_event(
+    trade: LeveragedTrade,
+    rows: list[VenueLedgerEntryRecord],
+    charges: Sequence[VenueLedgerEntryRecord],
+    input_index: int,
+    *,
+    defer_fill_group: bool,
+) -> _Event:
+    """Refuse duplicate ``margin`` rows while preserving earlier non-fill refusals."""
+    if not defer_fill_group:
+        raise _RefusedError("ambiguous_trade_legs")
+    by_time = _rows_by_time(rows)
+    margin_times = {Decimal(row.ledger_time_text) for row in charges}
+    rollovers: list[_Rollover] = []
+    strays: list[_TimedRefusal] = []
+    for time, group in sorted(by_time.items()):
+        if any(row.ledger_type == "rollover" for row in group):
+            rollovers.append(_Rollover(time, trade, group[0], (), "margin_rollover_unproven"))
+        elif time not in margin_times:
+            strays.append(
+                _TimedRefusal(
+                    time,
+                    "fill",
+                    (trade.base, trade.quote, trade.refid),
+                    _classify_non_margin_group(group),
+                )
+            )
+    return _Event(
+        min(margin_times),
+        trade,
+        charges[0],
+        (),
+        input_index,
+        tuple(rollovers),
+        "ambiguous_trade_legs",
+        tuple(strays),
+    )
 
 
 def _event(
@@ -416,18 +476,11 @@ def _event(
     charges = [row for row in rows if row.ledger_type == "margin"]
     has_rollover = any(row.ledger_type == "rollover" for row in rows)
     if len(charges) > 1:
-        if not defer_fill_group:
-            raise _RefusedError("ambiguous_trade_legs")
-        by_time = _rows_by_time(rows)
-        rollovers = _malformed_rollovers(trade, by_time) if has_rollover else ()
-        fill_time = min(Decimal(row.ledger_time_text) for row in charges)
-        return _Event(
-            fill_time, trade, charges[0], (), input_index, rollovers, "ambiguous_trade_legs"
+        return _duplicate_margin_event(
+            trade, rows, charges, input_index, defer_fill_group=defer_fill_group
         )
     if not charges:
-        return _missing_margin_event(
-            trade, rows, input_index, has_rollover=has_rollover, defer_fill_group=defer_fill_group
-        )
+        return _missing_margin_event(trade, rows, input_index, defer_fill_group=defer_fill_group)
     charge = charges[0]
     by_time = _rows_by_time(rows)
     fill_time = Decimal(charge.ledger_time_text)
@@ -1018,36 +1071,66 @@ def _collect_market_positions(
         _record_open_position(position, result)
 
 
-def _settle_timed_rollovers(
-    rollovers: Sequence[tuple[_Event, int, _Rollover]],
-    open_positions: Mapping[tuple[str, str], _Position],
+def _settle_rollover_step(
+    scheduled: _ScheduledRollover,
     request: RoundTripRequest,
     comparison: _Comparison,
 ) -> None:
-    """Validate and book every rollover arriving at one timestamp before same-time fills."""
+    """Validate and book one chronologically scheduled rollover charge."""
+    owner, index, rollover = scheduled.owner, scheduled.index, scheduled.rollover
+    if rollover.error is not None:
+        raise _RefusedError(rollover.error)
+    _require(scheduled.is_open, "margin_rollover_unproven")
+    _require(
+        rollover.charge.asset in _CHARGED_IN.get(owner.trade.quote, ()),
+        "margin_rollover_unproven",
+    )
+    earliest = owner.time + index * _ROLLOVER_INTERVAL
+    _require(rollover.time >= earliest, "margin_rollover_unproven")
+    unit = _unit(rollover.charge.asset, request)
+    fee = Decimal(rollover.charge.fee_text)
+    max_fee = owner.trade.cost * _ROLLOVER_RATE_LIMIT + unit
+    _require(fee % unit == 0 and fee <= max_fee, "margin_rollover_unproven")
+    comparison.move(rollover.charge.asset, -fee)
+    _convert_rollover(rollover, request, comparison)
+
+
+def _queue_timed_rollovers(
+    moment: Decimal,
+    rollovers: Sequence[tuple[_Event, int, _Rollover]],
+    open_positions: Mapping[tuple[str, str], _Position],
+    request: RoundTripRequest,
+    steps: list[_TimelineStep],
+) -> bool:
+    """Queue rollover charges for ``moment`` ahead of same-time fills; return True if any refuses."""
     ordered = sorted(
         rollovers,
         key=lambda item: (item[0].trade.base, item[0].trade.quote, item[0].trade.refid, item[1]),
     )
+    failed = False
     for owner, index, rollover in ordered:
-        if rollover.error is not None:
-            raise _RefusedError(rollover.error)
-        market = (owner.trade.base, owner.trade.quote)
-        position = open_positions.get(market)
-        _require(position is not None and owner in position.openings, "margin_rollover_unproven")
-        assert position is not None
-        _require(
-            rollover.charge.asset in _CHARGED_IN.get(owner.trade.quote, ()),
-            "margin_rollover_unproven",
+        position = open_positions.get((owner.trade.base, owner.trade.quote))
+        scheduled = _ScheduledRollover(
+            owner,
+            index,
+            rollover,
+            position is not None and owner in position.openings,
         )
-        earliest = owner.time + index * _ROLLOVER_INTERVAL
-        _require(rollover.time >= earliest, "margin_rollover_unproven")
-        unit = _unit(rollover.charge.asset, request)
-        fee = Decimal(rollover.charge.fee_text)
-        max_fee = owner.trade.cost * _ROLLOVER_RATE_LIMIT + unit
-        _require(fee % unit == 0 and fee <= max_fee, "margin_rollover_unproven")
-        comparison.move(rollover.charge.asset, -fee)
-        _convert_rollover(rollover, request, comparison)
+        sort_key: _StepKey = (
+            0,
+            moment,
+            -1,
+            index,
+            owner.trade.base,
+            owner.trade.quote,
+            owner.trade.refid,
+        )
+        steps.append(_TimelineStep(sort_key, rollover=scheduled))
+        try:
+            _settle_rollover_step(scheduled, request, _Comparison())
+        except _RefusedError:
+            failed = True
+    return failed
 
 
 def _apply_market_batch(
@@ -1132,41 +1215,54 @@ def _index_rollover_timeline(
     return fills_by_time, rollovers_by_time, rollover_refusals, fill_refusals
 
 
-def _collect_with_rollovers(
-    prepared: _PreparedEvents, request: RoundTripRequest, comparison: _Comparison
-) -> _Collection:
-    """Walk requests with rollovers on one global timeline, settling charges before fills."""
+def _queue_rollover_refusals(refusals: Sequence[_TimedRefusal], steps: list[_TimelineStep]) -> None:
+    """Queue unmatched-refid rollover refusals ahead of same-time fill events."""
+    for extra in sorted(refusals, key=lambda item: item.sort_key):
+        steps.append(_TimelineStep((0, extra.time, -1, 0, *extra.sort_key), refusal=extra.reason))
+
+
+def _collect_with_rollovers(prepared: _PreparedEvents, request: RoundTripRequest) -> _Collection:
+    """Walk requests with rollovers on one global timeline, queuing charges ahead of fills."""
     fills_by_time, rollovers_by_time, rollover_refusals, fill_refusals = _index_rollover_timeline(
         prepared
     )
     open_positions: dict[tuple[str, str], _Position] = {}
     result = _Collection()
+    stopped_early = False
     moments = sorted({*fills_by_time, *rollovers_by_time, *rollover_refusals, *fill_refusals})
     for moment in moments:
+        charge_failed = False
         if moment in rollovers_by_time:
-            _settle_timed_rollovers(rollovers_by_time[moment], open_positions, request, comparison)
+            charge_failed = _queue_timed_rollovers(
+                moment, rollovers_by_time[moment], open_positions, request, result.steps
+            )
         if moment in rollover_refusals:
-            first = min(rollover_refusals[moment], key=lambda item: item.sort_key)
-            raise _RefusedError(first.reason)
+            _queue_rollover_refusals(rollover_refusals[moment], result.steps)
+            charge_failed = True
+        if charge_failed:
+            stopped_early = True
+            break
         for market, raw_batch in sorted(fills_by_time.get(moment, {}).items()):
             _apply_market_batch(market, raw_batch, open_positions, result)
         for stray in sorted(fill_refusals.get(moment, ()), key=lambda item: item.sort_key):
             result.steps.append(
-                _TimelineStep((0, stray.time, 1, 0, *stray.sort_key), refusal=stray.reason)
+                _TimelineStep((0, stray.time, 2, 0, *stray.sort_key), refusal=stray.reason)
             )
         if any(step.refusal is not None for step in result.steps):
+            stopped_early = True
             break
     for _, position in sorted(open_positions.items()):
-        _record_open_position(position, result, canonical=True)
+        if stopped_early:
+            _record_prior_events(position, result.steps, include_closings=True, canonical=True)
+        else:
+            _record_open_position(position, result, canonical=True)
     return result
 
 
-def _collect_positions(
-    prepared: _PreparedEvents, request: RoundTripRequest, comparison: _Comparison
-) -> _Collection:
+def _collect_positions(prepared: _PreparedEvents, request: RoundTripRequest) -> _Collection:
     """Collect closed positions, preserving #1306 behavior when no rollovers exist."""
     if prepared.has_rollovers:
-        result = _collect_with_rollovers(prepared, request, comparison)
+        result = _collect_with_rollovers(prepared, request)
     else:
         result = _collect_fill_only(prepared.events)
     result.closed.sort(
@@ -1372,7 +1468,7 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
     comparison = _Comparison()
     prepared = _events(request)
     canonical = prepared.has_rollovers
-    collected = _collect_positions(prepared, request, comparison)
+    collected = _collect_positions(prepared, request)
     timeline = list(collected.steps)
     for position in collected.closed:
         if len(position.openings) == 1 and position.closing_count == 1:
@@ -1390,11 +1486,13 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
         else:
             timeline.append(_TimelineStep(_multi_position_key(position), position=position))
     for step in sorted(timeline, key=lambda item: item.sort_key):
-        if step.refusal is not None:
+        if step.rollover is not None:
+            _settle_rollover_step(step.rollover, request, comparison)
+        elif step.refusal is not None:
             if step.event is not None:
                 _require_result_asset(step.event)
             raise _RefusedError(step.refusal)
-        if step.position is not None:
+        elif step.position is not None:
             _settle_multi_position(step.position, request, comparison)
         elif step.check_event is not None:
             _require_result_asset(step.check_event)
