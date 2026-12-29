@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Literal
 from unittest.mock import AsyncMock
+from unittest.mock import patch
 from uuid import uuid7
 
 import pytest
@@ -27,6 +28,8 @@ from snapper.data.models import VenueLedgerWindowObservation
 from tests.data.test_margin_cash_verdict_store import _assert_verdict_rolled_back
 from tests.data.test_margin_cash_verdict_store import _PreparedVerdict
 from tests.data.test_margin_cash_verdict_store import _receipt
+from tests.data.test_margin_cash_verdict_store import _replacement_opening_write
+from tests.data.test_margin_cash_verdict_store import _seed_loan_baseline
 from tests.data.test_margin_cash_verdict_store import verdict as _verdict_fixture
 
 verdict = _verdict_fixture
@@ -202,7 +205,7 @@ async def test_opening_replay_refuses_a_different_previous_generation(
     When: A retry claims that the same opening had no predecessor.
     Then: The store rejects the contradictory replay and still accepts the exact replay.
     """
-    write = _opening_write(verdict)
+    write = await _replacement_opening_write(verdict)
     assert (
         await verdict.repository.record_certified_margin_cash_opening(write)
         == write.opening["public_id"]
@@ -214,6 +217,65 @@ async def test_opening_replay_refuses_a_different_previous_generation(
         await verdict.repository.record_certified_margin_cash_opening(write)
         == write.opening["public_id"]
     )
+
+
+@pytest.mark.parametrize(
+    ("defect", "reason"),
+    [
+        ("same-id", "cash_reopen_requires_newer_loan_baseline"),
+        ("same-time", "cash_reopen_requires_newer_loan_baseline"),
+        ("missing-baseline", "cash_loan_baseline_missing"),
+    ],
+)
+async def test_replacement_writer_requires_a_distinct_later_baseline(
+    verdict: _PreparedVerdict, defect: str, reason: str
+) -> None:
+    """Recheck the original and proposed witnesses in the writer transaction.
+
+    Given:
+        A replacement proposed with a reused, contemporaneous or missing baseline.
+    When:
+        The wallet-fenced writer reads the supplied loan evidence.
+    Then:
+        The exact predecessor remains and no part of the replacement commits.
+    """
+    write = _opening_write(verdict)
+    if defect == "same-time":
+        async with verdict.repository.session() as session, session.begin():
+            baseline_id = await _seed_loan_baseline(
+                session, verdict.pending.scope, verdict.evaluation["bus_time"]
+            )
+        write = replace(
+            write, loan_evidence=replace(write.loan_evidence, baseline_public_id=baseline_id)
+        )
+    elif defect == "missing-baseline":
+        write = replace(
+            write, loan_evidence=replace(write.loan_evidence, baseline_public_id=str(uuid7()))
+        )
+    with pytest.raises(RuntimeError, match=reason):
+        await verdict.repository.record_certified_margin_cash_opening(write)
+    await _assert_verdict_rolled_back(verdict)
+
+
+async def test_replacement_writer_requires_earlier_opening_loan_evidence(
+    verdict: _PreparedVerdict,
+) -> None:
+    """Fail closed if the writer cannot read the predecessor's loan link.
+
+    Given:
+        A prepared replacement and a predecessor missing its earlier loan evidence.
+    When:
+        The wallet-fenced writer compares the dates of the two baselines.
+    Then:
+        It refuses the replacement and leaves the candidate unconsumed.
+    """
+    write = await _replacement_opening_write(verdict)
+    with (
+        patch("snapper.data.repository.get_margin_cash_cut_loan_evidence", return_value=None),
+        pytest.raises(RuntimeError, match="^cash_opening_evidence_missing$"),
+    ):
+        await verdict.repository.record_certified_margin_cash_opening(write)
+    await _assert_verdict_rolled_back(verdict)
 
 
 def test_certificate_projection_refuses_an_invalid_outcome(verdict: _PreparedVerdict) -> None:
