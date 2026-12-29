@@ -91,6 +91,7 @@ async def _every_hold_ended(run: _RoundTrip) -> None:
     """Wait until the executor holds no exit, because one hold can start the next."""
     while holds := tuple(run.executor._live_halt_retry_tasks):
         await asyncio.gather(*holds)
+        await asyncio.sleep(0)
 
 
 async def test_contested_exit_is_sold_once_after_the_claim_ends(
