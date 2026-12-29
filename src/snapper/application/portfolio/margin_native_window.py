@@ -73,6 +73,7 @@ class NativeWindowReceipt:
     started_at: datetime
     completed_at: datetime
     pages_json: str
+    received_count: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,6 +176,7 @@ class _NativePayload:
     resume_token: str | None
     next_token: str | None
     pages: JsonArray
+    has_seen_tokens: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +294,49 @@ def _read_payload(pages_json: str) -> _NativePayload:
         resume_token=_read_cursor(value["resume_token"]),
         next_token=_read_cursor(value["next_token"]),
         pages=pages,
+        has_seen_tokens=bool(value.get("seen_tokens")),
+    )
+
+
+def superseded_empty_ledger_attempt(
+    attempt: NativeWindowReceipt, restart: NativeWindowReceipt
+) -> bool:
+    """Recognize a pass with no usable response before a restart of the same window.
+
+    A pause before dispatch and a read timeout can leave identical receipts.
+    Neither proves anything about the account. Only a later independent root
+    for the same scope and interval can replace the empty attempt. The caller
+    must still verify that entire chain.
+
+    Args:
+        attempt: Earlier stored pass, with its actual received count.
+        restart: Immediately following pass in the same wallet and venue.
+
+    Returns:
+        True only if the earlier pass contributes no page or progress.
+    """
+    if (
+        attempt.evidence_status != "ledger_backlog"
+        or attempt.received_count != 0
+        or attempt.previous_observation_id is not None
+        or restart.previous_observation_id is not None
+        or not attempt.started_at <= attempt.completed_at <= restart.started_at
+        or (attempt.window_start, attempt.window_end) != (restart.window_start, restart.window_end)
+    ):
+        return False
+    try:
+        first = _read_payload(attempt.pages_json)
+        following = _read_payload(restart.pages_json)
+    except _InvalidEvidenceError:
+        return False
+    return (
+        not first.pages
+        and not first.has_seen_tokens
+        and first.resume_token is None
+        and first.next_token is None
+        and following.resume_token is None
+        and first.scope == following.scope
+        and first.logical_start_second == following.logical_start_second
     )
 
 
