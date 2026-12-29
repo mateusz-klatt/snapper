@@ -775,6 +775,28 @@ def test_same_time_same_side_fills_are_order_independent() -> None:
             (*([Decimal(3)] * 21), Decimal(2)),
             "margin_partial_close_unproven",
         ),
+        (
+            Decimal(1000),
+            (*([Decimal(50)] * 20), Decimal("50.00000001")),
+            "margin_fill_order_unproven",
+        ),
+        (
+            Decimal(1000),
+            (*([Decimal(50)] * 19), Decimal("50.00000001"), Decimal("50.00000001")),
+            "margin_partial_close_unproven",
+        ),
+        (
+            Decimal("250000"),
+            (
+                Decimal("100001"),
+                Decimal("100002"),
+                Decimal("100003"),
+                Decimal("100004"),
+                Decimal("100005"),
+                Decimal("100006"),
+            ),
+            "margin_partial_close_unproven",
+        ),
     ],
     ids=[
         "exact-plus-extra",
@@ -786,6 +808,9 @@ def test_same_time_same_side_fills_are_order_independent() -> None:
         "powers-of-two-exact-subset",
         "large-batch-bitset-reachable",
         "large-batch-bitset-unreachable",
+        "large-target-21-fill-dfs-reachable",
+        "large-target-21-fill-dfs-unreachable",
+        "large-target-dfs-memoized-dead-state",
     ],
 )
 def test_same_time_closing_overclose_and_position_end_ambiguity(
@@ -1120,4 +1145,64 @@ def test_multi_fill_eurc_closing_result_and_mixed_eur_eurc_sum() -> None:
         None,
         True,
         {"ZEUR": Decimal("15.0000") - Decimal("0.0300") - Decimal("10.0200"), "EURC": Decimal(0)},
+    )
+
+
+def test_same_time_closing_batch_enforces_successive_fill_count_bounds() -> None:
+    """Require an ordering of same-time closings that satisfies per-fill allowances.
+
+    Given: A long of 2 ETH for 4000 EUR followed by two same-time sells of 1 ETH each.
+    When: Both sells need 0.00008 allowance (only one slot can be the 3rd fill; the 2nd
+        fill only allows 0.00007), versus one needing 0.00007 and the other 0.00008.
+    Then: The infeasible pair refuses with ``margin_partial_close_unproven``, while the
+        feasible pair agrees in both storage orders.
+    """
+    infeasible_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(2), Decimal(4000), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal(1), Decimal("2000.00008"), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal(1), Decimal("1999.99992"), Decimal("0.01"), "ZEUR"),
+    ]
+    infeasible = _build_multi_request(
+        infeasible_steps, {"f-1": Decimal("0.0000"), "f-2": Decimal("0.0000")}
+    )
+    assert evaluate_round_trips(infeasible) == RoundTripResult(
+        "margin_partial_close_unproven", False, {}
+    )
+
+    feasible_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(2), Decimal(4000), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal(1), Decimal("2000.00008"), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal(1), Decimal("1999.99993"), Decimal("0.01"), "ZEUR"),
+    ]
+    feasible = _build_multi_request(
+        feasible_steps, {"f-1": Decimal("0.0000"), "f-2": Decimal("0.0000")}
+    )
+    reversed_feasible = RoundTripRequest(
+        trades=tuple(reversed(feasible.trades)),
+        postings=tuple(reversed(feasible.postings)),
+        decimals=_DECIMALS,
+    )
+    expected = RoundTripResult(None, True, {"ZEUR": Decimal("-0.0300")})
+    assert evaluate_round_trips(feasible) == expected
+    assert evaluate_round_trips(reversed_feasible) == expected
+
+
+def test_single_fill_conversion_row_validation_order_matches_1290() -> None:
+    """Preserve #1290 conversion-row evaluation order on flat single-open/single-close trips.
+
+    Given: A flat 1-open/1-close trip whose EURC opening conversion lists a third-asset
+        debit (ZUSD) before a ZEUR debit, while ZEUR decimals are omitted.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: The earlier ZUSD debit fails with ``margin_third_asset_conversion_unproven``
+        before ZEUR's missing posting rule is checked, matching #1290.
+    """
+    zusd_debit = _posting("open", "1", "collateralconversion", "ZUSD", ("-0.01", "0"))
+    zeur_debit = _posting("open", "1", "collateralconversion", "ZEUR", ("-0.0100", "0"))
+    req = RoundTripRequest(
+        trades=(_OPEN, _CLOSE),
+        postings=(_EURC_ENTRY, _CREDIT, zusd_debit, zeur_debit, _EXIT),
+        decimals={"EURC": 6, "XETH": 10},
+    )
+    assert evaluate_round_trips(req) == RoundTripResult(
+        "margin_third_asset_conversion_unproven", False, {}
     )
