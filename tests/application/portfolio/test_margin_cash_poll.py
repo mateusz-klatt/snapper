@@ -1,0 +1,248 @@
+"""Check Kraken cash poll routing, cancellation and credential rotation on SQLite."""
+
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import replace
+from datetime import UTC
+from datetime import timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from unittest.mock import patch
+
+import pytest
+from sqlalchemy import select
+
+from snapper.application.portfolio import margin_cash_observation as observer
+from snapper.application.portfolio import margin_cash_poll as poll
+from snapper.application.portfolio.margin_cash_cycle import MarginCashCycle
+from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
+from snapper.application.portfolio.margin_cash_cycle import current_margin_cash_method
+from snapper.application.portfolio.margin_cash_observation import MarginCashObservationResult
+from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
+from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
+from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
+from snapper.data.repository_types import VenueAccountAttemptRow
+from tests.application.portfolio.test_margin_cash_observation import _Cycle
+from tests.data.test_margin_capture_binding import _attempt
+from tests.data.test_margin_capture_binding import _observe
+from tests.data.test_margin_capture_binding import capture_database
+from tests.helpers.order_resolution import NOW
+from tests.helpers.order_resolution import SESSION
+from tests.helpers.order_resolution import WALLET
+
+_BOUNDARY = SpotReplayBoundaryCapture(
+    wallet_public_id=WALLET,
+    exchange="kraken",
+    mode="live",
+    session_id=SESSION,
+    sequence_id=5,
+    source_watermark=0,
+    as_of=NOW,
+    watermark_captured_at=NOW,
+    request_started_at=NOW,
+    request_completed_at=NOW,
+    watermark_after=0,
+    watermark_after_captured_at=NOW,
+    watermark_unchanged=True,
+)
+
+
+def _watch(item: _Cycle) -> MarginCashWatch:
+    """Issue a separate event on the same account sequence as the ordinary attempt."""
+    return MarginCashWatch(
+        item.client,
+        item.request.identity.credential,
+        item.request.order_changed,
+        item.new_ledger_guard,
+        lambda: (SESSION, 6),
+    )
+
+
+async def _run(
+    item: _Cycle,
+    *,
+    watch: MarginCashWatch | None = None,
+    attempt: VenueAccountAttemptRow | None = None,
+    boundary: SpotReplayBoundaryCapture | None = _BOUNDARY,
+) -> poll.MarginCashPublication | None:
+    """Drive the production poll through its normal publication boundary."""
+    return await run_margin_cash_poll(
+        item.repo,
+        watch or _watch(item),
+        attempt or _attempt(),
+        item.request.identity.state_id,
+        boundary,
+    )
+
+
+@pytest.fixture
+async def item(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_Cycle]:
+    """Prepare a fresh account and simulated venue without patching database operations."""
+    async with capture_database(tmp_path) as repo:
+        current = _Cycle(repo, await _observe(repo))
+
+        async def advance(seconds: float) -> None:
+            current.sleeps.append(seconds)
+            current.at += timedelta(seconds=seconds)
+
+        assert poll._now().tzinfo == UTC
+        monkeypatch.setattr(poll, "_now", lambda: current.at)
+        monkeypatch.setattr(observer, "run_kraken_margin_ledger_observation", current.ledger)
+        monkeypatch.setattr(
+            poll,
+            "asyncio",
+            SimpleNamespace(sleep=advance, to_thread=asyncio.to_thread, timeout=asyncio.timeout),
+        )
+        yield current
+
+
+async def _decision(item: _Cycle) -> PortfolioMarginCashPendingDisposition:
+    """Read the unique durable terminal decision from a new transaction."""
+    async with item.repo.session() as session:
+        return (await session.scalars(select(PortfolioMarginCashPendingDisposition))).one()
+
+
+async def test_poll_routes_only_active_margin_spot(item: _Cycle) -> None:
+    """Return control to the generic dispatcher for all other account methods.
+
+    Given: A poll with a different exchange, mode or classification.
+    When: The Kraken cash observer considers it.
+    Then: No cash read or ledger ingestion is attempted.
+    """
+    foreign = _attempt()
+    foreign["exchange"] = "kraken_futures"
+    paper = _attempt()
+    paper["mode"] = "paper"
+    assert await _run(item, attempt=foreign) is None
+    assert await _run(item, attempt=paper) is None
+    with patch.object(poll, "current_margin_cash_method", return_value=None):
+        assert await _run(item) is None
+    assert not item.passes
+    item.client.read_cut_account_id.assert_not_awaited()
+
+
+async def test_missing_credential_does_not_read_a_private_account(item: _Cycle) -> None:
+    """Avoid using any unbound credential.
+
+    Given: A live account poll with no loaded key.
+    When: Its active method is margin replay.
+    Then: The stored weak result describes missing capture and no private read runs.
+    """
+    result = await _run(item, watch=replace(_watch(item), credential=None))
+    assert result is not None and result.changed and result.evaluation is not None
+    assert result.evaluation["error"] == "capture_unavailable"
+    assert not item.passes
+    item.client.read_cut_account_id.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event", ["missing", "foreign", "changed"])
+async def test_bad_boundary_only_allows_ordinary_ingestion(item: _Cycle, event: str) -> None:
+    """Never use a stale or moving prefix for a capture.
+
+    Given: The boundary is absent, belongs to another account, or saw a fill.
+    When: The key is still current.
+    Then: Only one ordinary ledger pass is offered, without an invented floor.
+    """
+    boundary = None
+    if event == "foreign":
+        boundary = replace(_BOUNDARY, wallet_public_id="another")
+    elif event == "changed":
+        boundary = replace(_BOUNDARY, watermark_after=2, watermark_unchanged=False)
+    result = await _run(item, boundary=boundary)
+    assert result is not None and result.evaluation is not None
+    assert result.evaluation["error"] == "capture_unavailable"
+    item.client.read_cut_account_id.assert_not_awaited()
+    assert item.passes == [item.at] and not item.sleeps
+
+
+@pytest.mark.parametrize("cold", [False, True])
+async def test_failed_first_capture_can_still_start_a_settled_window(
+    item: _Cycle, cold: bool
+) -> None:
+    """Preserve ledger progress on a persistently non-flat live account.
+
+    Given: An order interrupted the account reading before the first private capture.
+    When: A normal ledger pass can use a fresh guard.
+    Then: Only a missing initial cursor needs to wait for its own settlement floor.
+    """
+    item.interrupted = True
+    with patch.object(
+        item.repo, "get_venue_ledger_cursor", return_value=None if cold else object()
+    ):
+        result = await _run(item)
+    assert result is not None and result.evaluation is not None
+    assert result.evaluation["error"] == "order_interrupted_capture"
+    assert item.passes == [item.at]
+    assert bool(item.sleeps) is cold
+    assert not cold or item.at == NOW + timedelta(seconds=61)
+
+
+async def test_rotated_credential_cannot_run_a_new_ledger_pass(item: _Cycle) -> None:
+    """Revalidate the database key after waiting for settlement.
+
+    Given: A complete capture and a key that is no longer active at ledger time.
+    When: The ledger requests permission to use the original client.
+    Then: No pass starts and the candidate gets a durable refusal.
+    """
+    with patch.object(poll, "margin_cash_key_current", return_value=False):
+        result = await _run(item)
+    assert result is not None and result.changed and not item.passes
+    decision = await _decision(item)
+    assert (decision.status, decision.reason) == ("refused", "missing_ledger_receipt")
+
+
+async def test_poll_cancellation_cannot_leave_a_promotable_candidate(item: _Cycle) -> None:
+    """Propagate cancellation after cleaning up the committed candidate.
+
+    Given: The raw capture is already stored.
+    When: The observer is cancelled in its wait.
+    Then: The original candidate is refused and no weak or full verdict is invented.
+    """
+    with (
+        patch.object(poll.asyncio, "sleep", side_effect=asyncio.CancelledError),
+        patch.object(poll, "record_margin_cash_fallback") as weak,
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await _run(item)
+    weak.assert_not_called()
+    assert not item.passes
+    decision = await _decision(item)
+    assert (decision.status, decision.reason) == ("refused", "capture_superseded")
+
+
+async def test_order_during_catalog_load_stops_promotion(item: _Cycle) -> None:
+    """Use the original sticky guard all the way to the writer.
+
+    Given: A captured account with a matching settled receipt.
+    When: An order arrives while the native catalog is read.
+    Then: No processor runs and the candidate is refused.
+    """
+
+    def interrupt(_: object) -> None:
+        item.interrupted = True
+
+    with (
+        patch.object(poll, "margin_cash_asset_catalog", side_effect=interrupt),
+        patch.object(poll, "process_margin_cash_receipt", new_callable=AsyncMock) as process,
+    ):
+        result = await _run(item)
+    assert result is not None and result.changed
+    process.assert_not_awaited()
+    assert (await _decision(item)).reason == "order_interrupted_capture"
+
+
+async def test_an_unbound_receipt_has_no_settlement_authority(item: _Cycle) -> None:
+    """Require the very same poll and capture even for a successful receipt.
+
+    Given: A receipt but no matching pending ID.
+    When: The settlement function receives this incomplete combination.
+    Then: It rejects the receipt before reading metadata or invoking the writer.
+    """
+    method = await current_margin_cash_method(item.repo, WALLET)
+    assert method is not None
+    cycle = MarginCashCycle(item.repo, item.request.identity, method, NOW, lambda: item.at)
+    result = await poll._settle(
+        cycle, _watch(item), MarginCashObservationResult(None, item.receipt, None)
+    )
+    assert result.status == "incomplete" and result.reason == "capture_superseded"

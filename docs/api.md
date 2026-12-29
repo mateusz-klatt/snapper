@@ -1776,10 +1776,17 @@ authoritative, and carries no evidence. For a persisted state, the read surface
 revalidates its method config, referenced observations, latest-observation
 lineage, and open drift episode before returning it. Any inconsistency yields
 `effective_status="corrupt"`, `is_authoritative=false`, and clears all evidence.
-An account with the method `margin_ledger_replay` has
-`effective_status="unsupported"`, because that check doesn't exist yet. Its raw
-`evaluation_status` stays `error` with the reason
-`margin_ledger_replay_not_implemented`.
+Kraken Spot accounts using `margin_ledger_replay` can report a certified
+cash comparison for an unleveraged interval. The first accepted reading
+establishes the opening and reports `incomplete` with
+`awaiting_closing_capture` until a later reading can be compared.
+The observer keeps an existing authoritative verdict during a skipped check.
+Without that authority, missing evidence or an unsupported posting produces
+`incomplete`. A standalone snapshot without the corresponding private
+capture reports `capture_unavailable`. Historical rows with the error
+`margin_ledger_replay_not_implemented` still display as `unsupported`.
+The original balance deadline and the current account, credential and
+ledger evidence can invalidate a cash comparison before the normal timeout.
 A valid verdict becomes `clock_error` when its evaluation stamp is more than
 five seconds in the future and `stale` after 900 seconds. Only a fresh, fully
 revalidated current `matched` or `mismatched` verdict is authoritative. Stale
