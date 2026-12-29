@@ -518,7 +518,15 @@ class FuturesTargetKeeper:
         The settings are read again as well. Somebody may have set the stop, turned the switch
         off or asked for something in this mode since the pass began.
         """
-        if await _ask("storing an opening order", self._tables.save([step])) != 1:
+        if desk.mode == "live":
+            claimed = await _ask(
+                "claiming a live opening order", self._tables.claim_live_opening(step)
+            )
+        else:
+            claimed = (
+                await _ask("storing a rehearsal opening order", self._tables.save([step])) == 1
+            )
+        if not claimed:
             return False
         book.stored.append(step)
         own = (step.order.trading_day, step.order.round_number)

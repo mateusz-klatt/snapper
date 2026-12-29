@@ -637,6 +637,7 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "futures_inventory_read_attempts",
         "futures_inventory_read_outcomes",
         "futures_keeper_records",
+        "futures_keeper_requests",
         "futures_product_read_attempts",
         "futures_product_read_outcomes",
         "native_account_read_attempts",
@@ -708,6 +709,9 @@ must not invent a buy or an exit.
 
 ``futures_keeper_records`` (migration 0088) stays out for the same reason. Only the
 futures target keeper writes it, and a seeded order would look like an open position.
+
+``futures_keeper_requests`` (migration 0095) stays out as well. Seeded demo data must
+never fabricate an owner manual open or close request for the futures target keeper.
 
 ``order_proposals`` (migration 0089) stays out as well. A seeded one would ask the owner to
 decide about an order that no assistant has proposed.

@@ -400,20 +400,18 @@ def test_full_margin_evaluation_requires_closed_certificate_shape_before_lineage
     Then: Only the complete margin evaluation passes shape validation.
     """
     evaluation = _evaluation("matched")
-    evaluation.update(
-        venue_account_state_public_id=_ACCOUNT_STATE,
-        venue_account_observation_id=88,
-        account_authoritative_until=_UNTIL,
-        source_watermark_kind="scope_sequence",
-        source_watermark=0,
-        source_chain_tip="a" * 64,
-        margin_certificate_public_id=_CERTIFICATE,
-        anchor_public_id=_ANCHOR,
-        expected_json="{}",
-        actual_json="{}",
-        difference_json="{}",
-        tolerance_json="{}",
-    )
+    evaluation["venue_account_state_public_id"] = _ACCOUNT_STATE
+    evaluation["venue_account_observation_id"] = 88
+    evaluation["account_authoritative_until"] = _UNTIL
+    evaluation["source_watermark_kind"] = "scope_sequence"
+    evaluation["source_watermark"] = 0
+    evaluation["source_chain_tip"] = "a" * 64
+    evaluation["margin_certificate_public_id"] = _CERTIFICATE
+    evaluation["anchor_public_id"] = _ANCHOR
+    evaluation["expected_json"] = "{}"
+    evaluation["actual_json"] = "{}"
+    evaluation["difference_json"] = "{}"
+    evaluation["tolerance_json"] = "{}"
     validate_portfolio_reconciliation_evaluation_config(evaluation, _CONFIG)
     evaluation["actual_json"] = None
     with pytest.raises(RuntimeError, match="requires its certificate and evidence"):
