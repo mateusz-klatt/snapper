@@ -43735,11 +43735,12 @@ class SQLAlchemyRepository(Repository):
             )
             if existing is None:
                 raise CredentialNotFoundError(missing)
+            committed_at = max(timestamp, datetime.now(UTC), existing.timestamp)
             if existing.exchange == "kraken" and existing.credential_type == "api_key_secret":
                 s.add(
                     LiveWalletObservation(
                         wallet_id=wallet,
-                        observed_at=timestamp,
+                        observed_at=committed_at,
                         account_id=None,
                         evidence=None,
                         spent=False,
@@ -43748,7 +43749,7 @@ class SQLAlchemyRepository(Repository):
             await s.execute(
                 update(WalletCredential)
                 .where(WalletCredential.id == existing.id)
-                .values(known_to=timestamp)
+                .values(known_to=committed_at)
             )
             new_cred = WalletCredential(
                 wallet_public_id=existing.wallet_public_id,
@@ -43758,7 +43759,7 @@ class SQLAlchemyRepository(Repository):
                 label=label if label is not None else existing.label,
                 session_id=session_id,
                 sequence_id=sequence_id,
-                timestamp=timestamp,
+                timestamp=committed_at,
                 known_to=KNOWN_TO_MAX,
             )
             s.add(new_cred)
