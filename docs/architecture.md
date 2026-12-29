@@ -1316,12 +1316,16 @@ require native ledger postings. The coordinator skips schedule-based rollover
 both when scanning an engine and before applying an individual boundary, so a
 closed margin lot, a fill-derived residual or a concurrent close cannot create
 another authoritative internal charge. No quantity threshold applies. Actual
-financing cost remains unavailable until native posting evidence is supported;
-`margin_ledger_replay` retains its error-only dispatch.
+financing cost remains unavailable until native posting evidence is supported.
+The first live `margin_ledger_replay` comparison refuses an interval in which
+Kraken charged for an open position (`margin_rollover_unproven`).
 
 Kraken spot accounts whose active method is `margin_ledger_replay` persist
-private `Ledgers` and `TradeBalance` evidence on the same 240-second
-account-observer cycle. Reads use the executor's Kraken client, private REST
+private `Ledgers` and `TradeBalance` evidence on the account observer's own
+cycle. The observer targets 200 seconds between starts for these accounts,
+including settlement time, with at least five seconds between attempts.
+Other methods retain the usual 240-second delay after each poll.
+Reads use the executor's Kraken client, private REST
 lock, nonce and call counter. Each pass reserves one point for `GetApiKeyInfo`
 even when the Kraken account ID is cached, one point for `TradeBalance`, and
 budget for at most two `Ledgers` pages. The shared per-key limiter charges
@@ -1363,13 +1367,44 @@ It preserves conflicting and repeated IDs for independent checks. The stored
 `TradeBalance` time comes from the response. The mutable checkpoint and these
 ledger receipts are inputs to a separate cut and completeness proof. They cannot
 establish account reconciliation on their own. Retained receipts have no
-automatic expiration.
+automatic expiration. A pass that stopped with `ledger_backlog` before
+accepting any page may have timed out or paused. A fresh root for the exact
+same bounds, account and credential can prove that interval independently
+when the stopped attempt recorded no progress or links. Both attempts
+remain visible. A gap or a competing terminal still prevents certification.
 
 Open-position snapshots retain `vol_closed`, `fee`, and `rollovertm` beside
 the existing price fields. A partially closed row keeps the existing position
-refusal. Dispatch of `margin_ledger_replay` stays `error` /
-`margin_ledger_replay_not_implemented`. The account view shows exactly this
-reason as `unsupported`, because nothing failed: the check doesn't exist yet.
+refusal.
+
+The executor publishes the ordinary snapshot before it attempts the cash
+comparison. It watches for order activity from before the first account read.
+A stable execution watermark, current method and key, and a fresh account
+observation allow it to retain a private capture. This includes raw
+`BalanceEx`, `TradeBalance`, open orders and open positions. A capture requires
+a flat account without credit or open orders. The executor waits 61 seconds
+after capture, outside the wallet transaction, before requesting the settled
+ledger window. If an order interrupts the capture, a new order watch can still
+allow the ordinary ledger pass. A restarted executor cannot promote the old
+pending reading. It can expire abandoned candidates for audit.
+
+Only the executor that captured the reading can present its pending ID with
+the corresponding terminal receipt. The writer verifies the dated loan
+observations and continuous ledger history. A first accepted capture establishes
+the opening. A later one can compare balances, local fills and postings with
+the native Kraken asset and pair metadata already loaded by the client.
+Skipped attempts preserve an earlier verdict while it remains authoritative.
+Conflicting private totals, a failed no-credit or flat-account check, and
+unsupported postings instead replace it with an incomplete evaluation.
+This write uses the same one-second wallet lock budget as a certified result.
+Replaying a committed observation generates no new publication or drift event.
+The current implementation bounds history and loan observations to 24 hours.
+Transfers and borrowing require evidence outside this comparison. A trade with
+leverage is compared if one fill opened the position and one fill closed all of
+it in the interval. Its fee and result have to agree with Kraken's rows, and
+what Kraken took to pay for them has to agree with the price of the trade.
+`margin_round_trips.py` names every other shape, and each of them is refused.
+A standalone snapshot cannot replace a settled capture.
 
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as

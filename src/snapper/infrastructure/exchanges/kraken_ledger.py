@@ -19,6 +19,7 @@ continuation proves that the requested window was drained.
 
 import json
 import math
+import re
 from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Mapping
@@ -159,10 +160,11 @@ class _KrakenOrderTradeDetail:
 
 @dataclass(frozen=True)
 class KrakenTradeBalance:
-    """TradeBalance evidence fields. They are not a reconciliation input.
+    """Keep the original amounts reported by TradeBalance.
 
-    ``ml`` (margin level) is ``None`` when Kraken omits it, which the venue does
-    whenever the account holds no open margin position.
+    The margin level (ml) can be absent. Unified accounts can also report
+    credit line and Flexline borrowing (cl) in the requested valuation asset.
+    None means the venue supplied no liability amount.
     """
 
     eb: str
@@ -172,6 +174,7 @@ class KrakenTradeBalance:
     c: str
     v: str
     ml: str | None
+    cl: str | None = None
 
 
 @dataclass(frozen=True)
@@ -966,6 +969,13 @@ async def read_kraken_order_fills(
     return [entry[2] for entry in indexed_fills]
 
 
+def _credit_liability(value: object) -> str:
+    """Require the exact unsigned decimal string supplied by the unified account."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value) is None:
+        raise ValueError("Kraken ledger field cl is invalid")
+    return value
+
+
 def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:
     """Parse one raw Kraken TradeBalance envelope.
 
@@ -973,13 +983,12 @@ def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:
         payload: JSON object returned by the private TradeBalance call.
 
     Returns:
-        The evidence fields ``eb``, ``tb``, ``m``, ``n``, ``c``, ``v``, and ``ml``.
-        ``ml`` is ``None`` when absent: Kraken reports the margin level only while
-        a margin position is open. A present ``ml`` must still be valid decimal text.
+        The balances and position amounts with optional margin level and
+        credit liability. An explicit null is valid only for the margin level.
 
     Raises:
         KrakenLedgerPermissionMissingError: When the envelope denies the read.
-        ValueError: When the envelope, a required field, or a present ``ml`` is malformed.
+        ValueError: When the envelope or any supplied evidence field is malformed.
     """
     body = _as_mapping(payload, _MALFORMED_TRADE_BALANCE)
     _raise_for_kraken_errors(body, _MALFORMED_TRADE_BALANCE)
@@ -1002,6 +1011,7 @@ def parse_trade_balance_payload(payload: object) -> KrakenTradeBalance:
         c=values["c"],
         v=values["v"],
         ml=margin_level,
+        cl=_credit_liability(result["cl"]) if "cl" in result else None,
     )
 
 
@@ -1012,7 +1022,7 @@ def trade_balance_text(balance: KrakenTradeBalance) -> str:
         balance: Parsed TradeBalance fields.
 
     Returns:
-        Canonical JSON object of the seven evidence fields; an absent ``ml`` is ``null``.
+        Sorted JSON with the original seven fields plus cl only when reported.
     """
     payload = {
         "c": balance.c,
@@ -1023,6 +1033,8 @@ def trade_balance_text(balance: KrakenTradeBalance) -> str:
         "tb": balance.tb,
         "v": balance.v,
     }
+    if balance.cl is not None:
+        payload["cl"] = _credit_liability(balance.cl)
     return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 

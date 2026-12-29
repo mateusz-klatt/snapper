@@ -175,6 +175,8 @@ from snapper.cli.dev_pat import dev_mint_pat
 from snapper.cli.execution_annulment import annulment_app
 from snapper.cli.futures_keeper import futures_keeper_app
 from snapper.cli.fx_proofs import fx_proofs_app
+from snapper.cli.kraken_spot_loan_witness import inspect_kraken_spot_loan_account
+from snapper.cli.kraken_spot_loan_witness import record_kraken_spot_loan_witness
 from snapper.cli.kraken_spot_trade_import import IMPORT_KRAKEN_SPOT_TRADES_CONTEXT
 from snapper.cli.kraken_spot_trade_import import import_kraken_spot_trades
 from snapper.cli.kraken_spot_trade_recovery import PLAN_KRAKEN_SPOT_TRADE_RECOVERY_CONTEXT
@@ -3422,6 +3424,8 @@ app.command(name="retire-accruals")(retire_accruals)
 app.command(name="retire-trade-projection-checkpoints")(retire_trade_projection_checkpoints)
 app.command(name="repair-cancel-targets")(repair_cancel_targets)
 app.command(name="oneshot-attest-cash")(oneshot_attest_cash)
+app.command(name="inspect-kraken-spot-loan-account")(inspect_kraken_spot_loan_account)
+app.command(name="record-kraken-spot-loan-witness")(record_kraken_spot_loan_witness)
 app.add_typer(annulment_app, name="annulment")
 app.add_typer(daily_partitions_app, name="daily-partitions")
 app.add_typer(futures_keeper_app, name="futures-keeper")

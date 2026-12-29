@@ -1,0 +1,261 @@
+"""Pair one persisted Kraken account reading with the ordinary settled ledger pass.
+
+The executor owns the client, the lifetime of the cycle and the order generation.
+A pending reading confers no authority. The writer must still prove the window,
+the opening liability basis and the execution prefix before publishing a verdict.
+"""
+
+import asyncio
+from collections.abc import Awaitable
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC
+from datetime import datetime
+from uuid import uuid7
+
+from loguru import logger
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.kraken_margin_ledger import earliest_margin_ledger_pass
+from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
+from snapper.application.portfolio.margin_cut_capture import MarginCutCapture
+from snapper.application.portfolio.margin_cut_capture import MarginCutRequest
+from snapper.application.portfolio.margin_cut_capture import capture_margin_cut
+from snapper.data.margin_capture_binding import MarginCaptureBinding
+from snapper.data.margin_capture_binding import MarginCaptureIdentity
+from snapper.data.margin_capture_binding import load_margin_capture_binding
+from snapper.data.margin_capture_binding import margin_execution_tip
+from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
+from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
+
+
+def _now() -> datetime:
+    """Read the actual UTC clock at each boundary."""
+    return datetime.now(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class PendingMarginRead:
+    """Original, bound evidence for the append operation and subsequent proof."""
+
+    public_id: str
+    binding: MarginCaptureBinding
+    capture: MarginCutCapture
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashObservation:
+    """One cycle using the executor's own key, order guard and database.
+
+    The capture guard stays true after any order starts, even after it finishes.
+    A fresh ledger guard allows ingestion after a finished order while still
+    vetoing an active order, a credential change or executor shutdown.
+    The append operation must use only the supplied session and leave commit
+    to this observer. It returns false for duplicate or superseded evidence.
+    """
+
+    repository: SQLAlchemyRepository
+    client: KrakenExchangeClient
+    identity: MarginCaptureIdentity
+    boundary: LedgerBoundaryMark | None
+    order_changed: Callable[[], bool]
+    append: Callable[[AsyncSession, PendingMarginRead], Awaitable[bool]]
+    new_ledger_guard: Callable[[], Callable[[], bool]]
+    clock: Callable[[], datetime] = _now
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    prepare_ledger: Callable[[], Awaitable[bool]] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashObservationResult:
+    """Keep the original pending ID even when the pass cannot support a proof."""
+
+    pending: PendingMarginRead | None
+    receipt: MarginLedgerPass | None
+    reason: str | None
+
+
+class _RefusedError(Exception):
+    """Stop only the optional cash capture."""
+
+
+def _busy(request: MarginCashObservation) -> bool:
+    """Yield to private calls but abandon a reading interrupted by an order."""
+    if request.order_changed():
+        raise _RefusedError("order_interrupted_capture")
+    return request.client.private_rest_busy()
+
+
+async def _binding(request: MarginCashObservation) -> MarginCaptureBinding | None:
+    """Release the session before any network call or settlement wait."""
+    async with request.repository.session() as session:
+        return await load_margin_capture_binding(session, request.identity, request.clock())
+
+
+def _check_capture(
+    request: MarginCashObservation, pending: PendingMarginRead, mark: LedgerBoundaryMark
+) -> None:
+    """Reject an unstable account or a read that cannot settle before expiry."""
+    capture = pending.capture
+    if not capture.watermark_before == capture.watermark_after == mark.source_watermark:
+        raise _RefusedError("cut_local_prefix_moved")
+    if not capture.flat_confirmed or not capture.open_orders_absent or not capture.credit_absent:
+        raise _RefusedError("account_capture_checks_failed")
+    if (
+        not mark.as_of <= capture.started_at <= capture.completed_at <= request.clock()
+        or earliest_margin_ledger_pass(capture.completed_at) >= pending.binding.authoritative_until
+    ):
+        raise _RefusedError("invalid_cut_clock")
+
+
+async def _retain(request: MarginCashObservation, pending: PendingMarginRead) -> None:
+    """Pin current authority for a short database-only write."""
+    async with asyncio.timeout(1):
+        async with request.repository.live_wallet_writer(
+            request.identity.wallet_public_id
+        ) as session:
+            current = await load_margin_capture_binding(
+                session, request.identity, request.clock(), pin=True
+            )
+            if current != pending.binding or request.order_changed():
+                raise _RefusedError("capture_superseded")
+            tip = await margin_execution_tip(session, request.identity.wallet_public_id)
+            if tip != pending.capture.watermark_after:
+                raise _RefusedError("cut_local_prefix_moved")
+            if not await request.append(session, pending):
+                raise _RefusedError("capture_not_inserted")
+            if request.order_changed() or request.clock() >= pending.binding.authoritative_until:
+                raise _RefusedError("capture_superseded")
+            await session.commit()
+
+
+async def _capture(request: MarginCashObservation) -> PendingMarginRead:
+    """Make at most one attempt against the original snapshot."""
+    if request.boundary is None:
+        raise _RefusedError("capture_unavailable")
+    identity = request.identity
+    binding = await _binding(request)
+    if binding is None:
+        raise _RefusedError("capture_unavailable")
+    cut = MarginCutRequest(
+        request.client,
+        request.repository,
+        identity.credential,
+        busy=lambda: _busy(request),
+        clock=request.clock,
+    )
+    with background_ledger_reads(request.order_changed):
+        outcome = await capture_margin_cut(cut)
+    if outcome.capture is None:
+        raise _RefusedError(outcome.reason)
+    pending = PendingMarginRead(str(uuid7()), binding, outcome.capture)
+    _check_capture(request, pending, request.boundary)
+    await _retain(request, pending)
+    return pending
+
+
+async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> None:
+    """Wait outside all fences and recheck actual time and authority on wake."""
+    due = earliest_margin_ledger_pass(pending.capture.completed_at)
+    delay = (due - request.clock()).total_seconds()
+    if delay > 0:
+        await request.sleep(delay)
+    if request.order_changed() or not due <= request.clock() < pending.binding.authoritative_until:
+        raise _RefusedError("settlement_interrupted")
+    if await _binding(request) != pending.binding:
+        raise _RefusedError("capture_superseded")
+
+
+async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
+    """Start a separate order watch for the one ordinary ingestion attempt."""
+    if request.prepare_ledger is not None and not await request.prepare_ledger():
+        return None
+    interrupted = request.new_ledger_guard()
+    if interrupted():
+        return None
+    ledger = MarginLedgerObservationRequest(
+        repository=request.repository,
+        client=request.client,
+        wallet_public_id=request.identity.wallet_public_id,
+        exchange="kraken",
+        mode="live",
+        boundary=request.boundary,
+        pass_started_at=request.clock(),
+        paused=False,
+        pause_check=interrupted,
+        credential_revision=request.identity.credential,
+    )
+    with background_ledger_reads(interrupted):
+        async with asyncio.timeout(30):
+            receipt = await run_kraken_margin_ledger_observation(ledger)
+    return None if interrupted() else receipt
+
+
+def _refusal(
+    request: MarginCashObservation, pending: PendingMarginRead, receipt: MarginLedgerPass | None
+) -> str | None:
+    """Reject stale, foreign and incomplete receipts before rebuilding their pages."""
+    if receipt is None:
+        return "missing_ledger_receipt"
+    if receipt.evidence_status is not None:
+        return receipt.evidence_status
+    key = request.identity.credential
+    capture = pending.capture
+    if receipt.scope != VenueLedgerNativeScope(
+        capture.scope.account_id, key.public_id, key.timestamp
+    ):
+        return "credential_scope_mismatch"
+    if request.order_changed() or not (
+        earliest_margin_ledger_pass(capture.completed_at)
+        <= receipt.pass_started_at
+        <= receipt.observed_at
+        <= request.clock()
+        < pending.binding.authoritative_until
+    ):
+        return "settlement_interrupted"
+    if datetime.fromtimestamp(receipt.window_end_second, UTC) < capture.completed_at:
+        return "cut_window_before_balance"
+    return None
+
+
+async def run_margin_cash_observation(
+    request: MarginCashObservation,
+) -> MarginCashObservationResult:
+    """Retain one optional capture and reuse this cycle's one ledger pass.
+
+    Args:
+        request: Original account attempt, execution boundary and shared client.
+
+    Returns:
+        Evidence for the writer to verify, or the reason this attempt cannot
+        support a verdict. Cancellation propagates and never causes a retry.
+    """
+    pending = None
+    identity, mark = request.identity, request.boundary
+    if mark is not None and (identity.session_id, identity.sequence_id) != (
+        mark.session_id,
+        mark.sequence_id,
+    ):
+        return MarginCashObservationResult(None, None, "boundary_mismatch")
+    reason = None
+    try:
+        pending = await _capture(request)
+        await _wait(request, pending)
+    except _RefusedError as exc:
+        reason = str(exc)
+    except Exception as exc:
+        logger.warning("Kraken cash capture failed ({})", type(exc).__name__)
+        reason = "observation_failed"
+    try:
+        receipt = await _ledger(request)
+        if pending is not None and reason is None:
+            reason = _refusal(request, pending, receipt)
+        return MarginCashObservationResult(pending, receipt, reason)
+    except Exception as exc:
+        logger.warning("Kraken ledger observation failed ({})", type(exc).__name__)
+        return MarginCashObservationResult(pending, None, reason or "observation_failed")

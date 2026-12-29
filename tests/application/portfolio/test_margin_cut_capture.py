@@ -372,6 +372,26 @@ async def test_margin_in_the_summary_is_not_flat(summary: KrakenTradeBalance) ->
 
 
 @pytest.mark.parametrize(
+    ("liability", "passes"),
+    [(None, True), ("0.0000", True), ("0.0001", False), ("-0", False), ("0e1", False)],
+)
+async def test_credit_liability_can_veto_clean_balances(
+    liability: str | None, passes: bool
+) -> None:
+    """Keep the balance check separate from proof of the absence of all loans.
+
+    Given ordinary balances with no sign of credit,
+    When the trade summary reports borrowing or carries malformed evidence,
+    Then the capture fails the credit check even with no open positions.
+    """
+    account = _Account()
+    account.trade_balance = replace(_FLAT, cl=liability)
+    capture = await _captured(account)
+    assert capture.credit_absent is passes
+    assert capture.flat_confirmed
+
+
+@pytest.mark.parametrize(
     ("row", "orders_absent", "credit_absent"),
     [
         ({"balance": "1.0", "hold_trade": "0", "credit": "0.0", "credit_used": "0"}, True, True),

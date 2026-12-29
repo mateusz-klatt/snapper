@@ -10,6 +10,7 @@ on a second route. A later observation can start the whole comparison again.
 import asyncio
 import json
 from collections.abc import Iterator
+from contextlib import AsyncExitStack
 from contextlib import contextmanager
 from contextlib import nullcontext
 from typing import Final
@@ -17,7 +18,9 @@ from typing import Literal
 
 import ccxt
 import httpx
+from loguru import logger
 
+from snapper.infrastructure.exchanges.kraken_ledger import parse_ledger_cursor_token
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.network.egress_pool import get_egress_pool
@@ -26,7 +29,7 @@ from snapper.infrastructure.network.egress_reservation import EgressReservation
 from snapper.infrastructure.network.egress_reservation import QuarantineReason
 
 type CutEndpoint = Literal[
-    "GetApiKeyInfo", "BalanceEx", "TradeBalance", "OpenPositions", "OpenOrders"
+    "GetApiKeyInfo", "BalanceEx", "TradeBalance", "OpenPositions", "OpenOrders", "Ledgers"
 ]
 
 _CUT_READ_SECONDS: Final = 1.75
@@ -34,9 +37,24 @@ _CUT_READ_SECONDS: Final = 1.75
 _HOST: Final = "api.kraken.com"
 _MAX_BODY_BYTES: Final = 512 * 1024
 """Larger account replies are inconclusive. Keep local parsing off the order path."""
-_READS: Final = frozenset(
+_WHOLE_ACCOUNT_READS: Final = frozenset(
     {"GetApiKeyInfo", "BalanceEx", "TradeBalance", "OpenPositions", "OpenOrders"}
 )
+
+
+def _valid_read(endpoint: CutEndpoint, params: dict[str, object]) -> bool:
+    """Allow only whole-account reads and unfiltered, fixed ledger windows."""
+    if endpoint != "Ledgers":
+        return endpoint in _WHOLE_ACCOUNT_READS and not params
+    start, end = params.get("start"), params.get("end")
+    return (
+        params.keys() <= {"start", "end", "with_cursor", "cursor"}
+        and type(start) is int
+        and type(end) is int
+        and 0 <= start <= end
+        and params.get("with_cursor") == "true"
+        and ("cursor" not in params or parse_ledger_cursor_token(params["cursor"]) is not None)
+    )
 
 
 def _reserve() -> EgressReservation | None:
@@ -88,14 +106,23 @@ def _check_deadline(deadline: float) -> None:
 
 
 async def _body(response: httpx.Response) -> bytearray:
-    """Bound the amount of data held and parsed while a trading call may be waiting."""
+    """Bound the identity-encoded body and leave stream cleanup outside the timer.
+
+    HTTPX closes a live response at the end of aiter_bytes. Read its stream
+    directly so the stream context closes it after we have timed the body.
+    """
     if response.status_code == 429:
         raise ccxt.RateLimitExceeded("EAPI:Rate limit exceeded")
     response.raise_for_status()
     if response.headers.get("content-encoding", "identity") != "identity":
         raise ValueError("Unexpected encoding in Kraken cash comparison")
     body = bytearray()
-    async for chunk in response.aiter_bytes():
+    chunks = (
+        response.stream
+        if isinstance(response.stream, httpx.AsyncByteStream) and not response.is_stream_consumed
+        else response.aiter_bytes()
+    )
+    async for chunk in chunks:
         if len(body) + len(chunk) > _MAX_BODY_BYTES:
             raise ValueError("Oversized Kraken cash comparison reply")
         body.extend(chunk)
@@ -103,20 +130,42 @@ async def _body(response: httpx.Response) -> bytearray:
 
 
 async def _post(
-    client: ccxt.kraken, endpoint: CutEndpoint, proxy: str | None, deadline: float
+    client: ccxt.kraken,
+    endpoint: CutEndpoint,
+    params: dict[str, object],
+    proxy: str | None,
+    deadline: float,
 ) -> bytearray:
     """Send exactly one read to the production API without redirects or ambient proxies."""
-    async with httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False) as http:
+    async with (
+        httpx.AsyncClient(proxy=proxy, trust_env=False, follow_redirects=False) as http,
+        AsyncExitStack() as responses,
+    ):
         _check_deadline(deadline)
         client.lastRestRequestTimestamp = client.milliseconds()
-        request = client.sign(endpoint, ["private"], "POST", {})
+        request = client.sign(endpoint, ["private"], "POST", params)
         url = f"https://{_HOST}/0/private/{endpoint}"
         if request["url"] != url:
             raise ValueError("Unexpected Kraken cash comparison destination")
         headers = {**request["headers"], "Accept-Encoding": "identity"}
+        loop = asyncio.get_running_loop()
+        received = False
         _check_deadline(deadline)
-        async with http.stream("POST", url, headers=headers, content=request["body"]) as response:
-            return await _body(response)
+        started = loop.time()
+        try:
+            response = await responses.enter_async_context(
+                http.stream("POST", url, headers=headers, content=request["body"])
+            )
+            body = await _body(response)
+            received = True
+            return body
+        finally:
+            if endpoint == "Ledgers":
+                logger.info(
+                    "Kraken Ledgers HTTP duration_ms={duration_ms:.3f} body_received={body_received}",
+                    duration_ms=(loop.time() - started) * 1000,
+                    body_received=received,
+                )
 
 
 def _decode(body: bytearray) -> object:
@@ -136,8 +185,8 @@ async def read_cut_payload(
 
     Args:
         client: The same signer used by the order's account reads.
-        endpoint: One of the five permitted account queries.
-        params: Always empty. A cash comparison requests the entire account.
+        endpoint: An account query or a native ledger page.
+        params: Fixed ledger bounds with cursor paging, empty for all other reads.
         started_at: Event loop time when the client acquired the private lock.
 
     Returns:
@@ -148,13 +197,14 @@ async def read_cut_payload(
         ccxt.RequestTimeout: When the exchange does not answer in time.
         ccxt.NetworkError: When the exchange is unreachable.
     """
-    if endpoint not in _READS or params:
+    query = params.copy()
+    if not _valid_read(endpoint, query):
         raise ValueError("Unexpected Kraken cash comparison request")
     deadline = started_at + _CUT_READ_SECONDS
     try:
         async with asyncio.timeout_at(deadline):
             with _route(endpoint) as proxy:
-                body = await _post(client, endpoint, proxy, deadline)
+                body = await _post(client, endpoint, query, proxy, deadline)
             payload = _decode(body)
             _check_deadline(deadline)
             return payload

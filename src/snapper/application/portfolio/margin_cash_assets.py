@@ -214,11 +214,12 @@ type _Ends = dict[str, Decimal]
 
 @dataclass(frozen=True)
 class _Ledger:
-    """Each asset's balance around its postings, and each posting by trade and asset."""
+    """Each asset's balance around its postings, each trade posting and all assets."""
 
     opening: _Ends
     closing: _Ends
     moved: dict[tuple[str, str], _Moved]
+    posted: dict[str, _Listed]
 
 
 class _RefusedError(Exception):
@@ -352,7 +353,7 @@ def _legs(
 
     Amounts count in the direction in which the trade moves them, so a posting in the
     other direction is negative. A trade without its postings has no legs. The
-    comparison refuses it.
+    comparison refuses it, unless it is a trade with leverage, which never has them.
     """
     _require(row.side in ("buy", "sell"), "invalid_side")
     if row.refid is None:
@@ -379,11 +380,12 @@ def _legs(
 
 def _read_ledger(request: CashAssetRequest) -> _Ledger:
     """Read what every posting moved and the balances before the first and after the last."""
-    ledger = _Ledger({}, {}, {})
+    ledger = _Ledger({}, {}, {}, {})
     totals = {balance.asset.asset: balance.total_text for balance in request.opening_balances}
     for row in order_postings(request.postings, totals):
         _require(row.aclass == _CURRENCY, "unsupported_asset_class")
         listed = _listed(row.asset, request.native_assets)
+        ledger.posted[row.asset] = listed
         texts = tuple(
             _amount(text, "invalid_posting", _SIGNED_AMOUNT)
             for text in (row.amount_text, row.fee_text, row.balance_text)
@@ -392,7 +394,8 @@ def _read_ledger(request: CashAssetRequest) -> _Ledger:
         amount, fee, balance = map(Decimal, texts)
         ledger.opening.setdefault(row.asset, balance - amount + fee)
         ledger.closing[row.asset] = balance
-        ledger.moved[row.refid, row.asset] = _Moved(amount, fee)
+        if row.ledger_type == "trade":
+            ledger.moved[row.refid, row.asset] = _Moved(amount, fee)
     return ledger
 
 
@@ -440,7 +443,7 @@ def _prepare(request: CashAssetRequest) -> CashAssetEvidence:
     opening = _totals(request.opening_balances, request.native_assets)
     closing = _totals(request.closing_balances, request.native_assets)
     completed = _completed(opening, closing, ledger.opening)
-    traded = sorted({listed for pair in pairs.values() for listed in pair}, key=_code)
+    traded = {listed.asset.asset: listed for pair in pairs.values() for listed in pair}
     return CashAssetEvidence(
         instrument_assets={name: (pair[0].asset, pair[1].asset) for name, pair in pairs.items()},
         fee_assets={name: listed.asset for name, listed in names.items()},
@@ -449,23 +452,20 @@ def _prepare(request: CashAssetRequest) -> CashAssetEvidence:
             for balance in completed
         },
         posting_rules=tuple(
-            CashHalfUpPolicy(listed.asset, listed.decimals, listed.decimals) for listed in traded
+            CashHalfUpPolicy(listed.asset, listed.decimals, listed.decimals)
+            for _, listed in sorted((traded | ledger.posted).items())
         ),
         opening_balances=completed,
         closing_balances=_completed(closing, opening, ledger.closing),
     )
 
 
-def _code(listed: _Listed) -> str:
-    """Sort currencies by their raw code."""
-    return listed.asset.asset
-
-
 def prepare_cash_assets(request: CashAssetRequest) -> CashAssetResult:
     """Name the assets of an interval and check how their amounts were rounded.
 
-    The rules say half up. They hold for the given executions only, because only
-    these were checked against their postings.
+    The rules say half up. For trades without leverage they hold for the given executions
+    only, because only these were checked against their postings. A trade with leverage has
+    no postings of its quantity and its cost. ``margin_round_trips`` checks what it has.
 
     Args:
         request: Both inventories, all movements between them and Kraken's lists.

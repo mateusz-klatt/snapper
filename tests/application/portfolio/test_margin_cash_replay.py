@@ -558,3 +558,224 @@ def test_invalid_or_unattributed_fill_is_incomplete(sell: CashFill) -> None:
     Then its ledger entries alone cannot establish a match.
     """
     _assert_incomplete(replace(_ROUND_TRIP, fills=(_BUY, sell)))
+
+
+_MARGIN_LEGS = (
+    _posting("m1", "buy", "110.125", _EUR, ("0.0000", "0.0200", "99.9800")),
+    _posting("m2", "sell", "120", _EUR, ("1.0000", "0.0300", "100.9500")),
+)
+_MARGIN_TRIP = replace(
+    _ROUND_TRIP,
+    current=replace(_CURRENT, balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "100.95"))),
+    interval=replace(
+        _INTERVAL, venue_ledger_ids=("m1", "m2"), margin_free=False, leverage_proven=True
+    ),
+    postings=tuple(
+        replace(posting, entry=replace(posting.entry, ledger_type="margin", subtype=""))
+        for posting in _MARGIN_LEGS
+    ),
+    fills=(
+        replace(
+            _BUY,
+            size_text="1",
+            counter_amount_text="100",
+            fee_text="0.02",
+            fee_asset=_EUR,
+            leverage=2,
+        ),
+        replace(_SELL, counter_amount_text="101", fee_text="0.03", leverage=2),
+    ),
+)
+
+
+@pytest.mark.parametrize("cash_fills", [False, True])
+def test_margin_free_flag_still_refuses_leveraged_activity(cash_fills: bool) -> None:
+    """Keep the original restrictions when the interval is declared margin-free.
+
+    Given the existing margin-free replay mode with affirmative leverage proof as well,
+    When the fills or only the postings indicate leveraged activity,
+    Then the original margin execution or unsupported posting refusal wins.
+    """
+    fills = (_BUY, _SELL) if cash_fills else _MARGIN_TRIP.fills
+    replay = replace(
+        _MARGIN_TRIP, interval=replace(_MARGIN_TRIP.interval, margin_free=True), fills=fills
+    )
+    _assert_incomplete(replay, "unsupported_posting" if cash_fills else "margin_execution")
+
+
+@pytest.mark.parametrize("leverage", [0, 1, -2, True, 2.0, "2"])
+def test_only_proven_integer_leverage_of_at_least_two_is_supported(leverage: object) -> None:
+    """A raw leverage field must distinctly describe cash or a leveraged fill.
+
+    Given an otherwise complete leveraged round trip with affirmative provenance,
+    When a fill's leverage is malformed or below two,
+    Then replay refuses it before comparing the postings.
+    """
+    buy, sell = _MARGIN_TRIP.fills
+    _assert_incomplete(
+        replace(_MARGIN_TRIP, fills=(replace(buy, leverage=leverage), sell)), "margin_execution"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"side": "short"}, "invalid_side"),
+        ({"fee_asset": _BTC}, "unsupported_fee_asset"),
+        ({"fee_asset": replace(_EUR, stream="other")}, "unsupported_fee_asset"),
+        ({"fee_asset": replace(_EUR, asset="EURC")}, "unsupported_fee_asset"),
+        ({"size_text": "0"}, "invalid_fill"),
+        ({"scope_sequence": 7}, "execution_gap"),
+    ],
+)
+def test_leveraged_fills_need_the_same_local_execution_evidence(
+    changes: dict[str, str | int | CashAsset], reason: str
+) -> None:
+    """A fill with leverage has to be as clear as any other one.
+
+    Given a complete leveraged round trip,
+    When a local execution contains an invalid side, sequence or amount, or names its fee in
+        another asset than the euros of the pair, even in the one that Kraken charged,
+    Then replay reports the corresponding failure independent of its valid postings.
+    """
+    buy, sell = _MARGIN_TRIP.fills
+    _assert_incomplete(replace(_MARGIN_TRIP, fills=(replace(buy, **changes), sell)), reason)
+
+
+@pytest.mark.parametrize(
+    ("postings", "reason"),
+    [
+        ((), "unattributed_trade_legs"),
+        (_MARGIN_TRIP.postings[:1], "unattributed_trade_legs"),
+        (
+            (
+                replace(
+                    _MARGIN_TRIP.postings[0],
+                    entry=replace(_MARGIN_TRIP.postings[0].entry, balance_text="100"),
+                ),
+                _MARGIN_TRIP.postings[1],
+            ),
+            "native_balance_chain_break",
+        ),
+    ],
+)
+def test_leveraged_postings_need_a_native_chain_and_complete_attribution(
+    postings: tuple[CashPosting, ...], reason: str
+) -> None:
+    """Proving leverage alone is insufficient to settle a position.
+
+    Given a local opening and closing fill between two flat cuts,
+    When the selected ledger is missing a charge or breaks a running balance,
+    Then replay withholds the comparison using its stable reason.
+    """
+    interval = replace(
+        _MARGIN_TRIP.interval, venue_ledger_ids=tuple(p.entry.venue_ledger_id for p in postings)
+    )
+    _assert_incomplete(replace(_MARGIN_TRIP, interval=interval, postings=postings), reason)
+
+
+def test_leverage_needs_a_unique_balance_stream_per_raw_code() -> None:
+    """A raw margin asset must identify exactly one balance stream.
+
+    Given valid postings in one euro stream and the same raw code in a second stream,
+    When the leveraged event amounts are applied to the expected inventory,
+    Then replay refuses the ambiguity.
+    """
+    reserve = CashBalance(replace(_EUR, stream="reserve"), "7")
+    anchor = replace(_ANCHOR, balances=(*_ANCHOR.balances, reserve))
+    current = replace(_MARGIN_TRIP.current, balances=(*_MARGIN_TRIP.current.balances, reserve))
+    _assert_incomplete(
+        replace(_MARGIN_TRIP, anchor=anchor, current=current), "ambiguous_asset_name"
+    )
+
+
+def test_leveraged_pair_cannot_select_another_inventory_stream() -> None:
+    """Keep local asset identities bound to the proven stream during raw-code replay.
+
+    Given a valid margin balance chain in the spot wallet,
+    When the local execution mapping puts its quote in a separate reserve stream,
+    Then equal monetary amounts cannot make those two streams agree.
+    """
+    buy, sell = _MARGIN_TRIP.fills
+    reserve = replace(_EUR, stream="reserve")
+    changed = replace(buy, quote=reserve, fee_asset=reserve)
+    _assert_incomplete(replace(_MARGIN_TRIP, fills=(changed, sell)), "ambiguous_asset_name")
+
+
+@pytest.mark.parametrize(
+    ("rules", "reason"),
+    [
+        (_INTERVAL.posting_rules[:1], "missing_posting_rule"),
+        ((_INTERVAL.posting_rules[0], CashHalfUpPolicy(_EUR, 4, 2)), "invalid_posting_precision"),
+    ],
+)
+def test_leveraged_charges_need_one_shared_posting_scale(
+    rules: tuple[CashHalfUpPolicy, ...], reason: str
+) -> None:
+    """Check that the leveraged charge has an applicable asset rule.
+
+    Given a complete leveraged round trip in euros,
+    When the rounding scale for the charge is missing or disagrees between amount and fee,
+    Then the comparison cannot apply a single scale to the event.
+    """
+    interval = replace(_MARGIN_TRIP.interval, posting_rules=rules)
+    _assert_incomplete(replace(_MARGIN_TRIP, interval=interval), reason)
+
+
+def test_leveraged_fee_difference_reaches_the_closing_comparison() -> None:
+    """Local rounded fees determine the expected totals for leveraged trades.
+
+    Given a margin round trip with a continuous native ledger,
+    When the local closing fee is one euro posting unit higher,
+    Then the expected balance shows that extra charge and replay reports a difference.
+    """
+    buy, sell = _MARGIN_TRIP.fills
+    result = evaluate_cash_replay(
+        replace(_MARGIN_TRIP, fills=(buy, replace(sell, fee_text="0.0301")))
+    )
+    assert (result.status, result.reason) == ("mismatched", "execution_ledger_mismatch")
+    assert result.comparisons[1] == CashComparison(
+        _EUR, Decimal("100.9499"), Decimal("100.95"), Decimal("100.95")
+    )
+
+
+def test_leveraged_and_cash_round_trips_can_share_a_ledger() -> None:
+    """Add the expected movements of both types of fill to a single inventory.
+
+    Given a cash round trip followed by a separate leveraged round trip on the same pair,
+    When fees and results agree and the ledger contains the complete chain,
+    Then the expected closing total includes both movements.
+    """
+    leveraged = tuple(
+        replace(
+            posting,
+            entry=replace(
+                posting.entry,
+                refid=f"leveraged-{posting.entry.refid}",
+                ledger_time_text=when,
+                balance_text=balance,
+            ),
+        )
+        for posting, when, balance in zip(
+            _MARGIN_TRIP.postings, ("121", "122"), ("100.96", "101.93"), strict=True
+        )
+    )
+    fills = tuple(
+        replace(fill, refid=f"leveraged-{fill.refid}", scope_sequence=fill.scope_sequence + 2)
+        for fill in _MARGIN_TRIP.fills
+    )
+    current = replace(
+        _CURRENT,
+        source_watermark=11,
+        time_text="122",
+        balances=(CashBalance(_BTC, "0"), CashBalance(_EUR, "101.93")),
+    )
+    interval = replace(
+        _MARGIN_TRIP.interval, venue_ledger_ids=(*_INTERVAL.venue_ledger_ids, "m1", "m2")
+    )
+    result = evaluate_cash_replay(
+        CashReplay(_ANCHOR, current, interval, (*_LEGS, *leveraged), (_BUY, _SELL, *fills))
+    )
+    assert (result.status, result.reason) == ("matched", None)
+    total = Decimal("101.93")
+    assert result.comparisons[1] == CashComparison(_EUR, total, total, total)

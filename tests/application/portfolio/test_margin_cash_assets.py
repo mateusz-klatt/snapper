@@ -25,6 +25,7 @@ from snapper.application.portfolio.margin_cash_replay import CashHalfUpPolicy
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
+from tests.application.portfolio.test_margin_round_trips import _recorded_trips
 from tests.helpers.margin_ledger_contract import margin_ledger_contract
 
 _EUR = CashAsset("spot", "currency", "ZEUR")
@@ -49,6 +50,8 @@ _ASSETS: JsonObject = {
     "XXBT": _listed(10, "XBT"),
     "XXDG": _listed(8, "XDG"),
     "EURO": _listed(4, "EUR"),
+    "EURC": _listed(6, "EURC"),
+    "XETH": _listed(10, "ETH"),
     "TSLAx": _listed(10, "TSLAx", "tokenized_asset"),
     "BAD": _listed(None),
     "FINE": _listed(63),
@@ -74,6 +77,7 @@ class _Execution:
     fee_decimal: str | None = "0.01952580"
     fee_asset: str = "EUR"
     refid: str | None = "trade"
+    leverage: int | None = None
 
 
 def _posting(asset: str, amount: str, fee: str, balance: str) -> VenueLedgerEntryRecord:
@@ -126,7 +130,11 @@ def _assert_refused(request: CashAssetRequest, reason: str) -> None:
 
 
 def _certify(
-    request: CashAssetRequest, executions: tuple[LocalCashExecutionRow, ...]
+    request: CashAssetRequest,
+    executions: tuple[LocalCashExecutionRow, ...],
+    window: tuple[str, str] = ("100", "120"),
+    *,
+    leverage_proven: bool = False,
 ) -> CashCutCertificate:
     """Hand the evidence of an interval to the certificate, like the dispatch will."""
     evidence = _evidence(replace(request, executions=executions))
@@ -134,7 +142,7 @@ def _certify(
         wallet_public_id="wallet",
         account_scope="account",
         certificate_id="opening",
-        time_text="100",
+        time_text=window[0],
         source_watermark=0,
         balances=evidence.opening_balances,
         attempt_id="1",
@@ -146,7 +154,7 @@ def _certify(
     closing = replace(
         opening,
         certificate_id="closing",
-        time_text="120",
+        time_text=window[1],
         source_watermark=len(executions),
         balances=evidence.closing_balances,
         attempt_id="2",
@@ -155,8 +163,8 @@ def _certify(
         CashCertificateRequest(
             anchor=opening,
             current=closing,
-            anchor_time_text="100",
-            current_time_text="120",
+            anchor_time_text=window[0],
+            current_time_text=window[1],
             ledger_rows=tuple(request.postings),
             execution_rows=executions,
             instrument_assets=evidence.instrument_assets,
@@ -166,7 +174,8 @@ def _certify(
             anchor_bucket_complete=True,
             anchor_flat_proven=True,
             current_flat_proven=True,
-            interval_margin_free_proven=True,
+            interval_margin_free_proven=not leverage_proven,
+            execution_leverage_proven=leverage_proven,
             open_orders_absent=True,
             liabilities_absent=True,
             account_scope_proven=True,
@@ -230,6 +239,116 @@ def test_recorded_trades_pass_the_certificate() -> None:
     )
     result = _certify(request, executions)
     assert (result.status, result.reason) == ("matched", None)
+
+
+@pytest.mark.parametrize(
+    ("aliases", "instrument", "leverage", "euros"),
+    [
+        (("T7", "T8", "T9", "T10", "T11", "T12"), "XRP-EUR", 3, ("90.0146", "89.8129")),
+        (("T13", "T14"), "BTC-EUR", 2, ("315.9778", "315.9318")),
+    ],
+)
+def test_published_leveraged_intervals_pass_from_newest_first(
+    aliases: tuple[str, ...], instrument: str, leverage: int, euros: tuple[str, str]
+) -> None:
+    """Prepare assets and certify the two separate intervals of the public excerpt.
+
+    Given the published rows for T7 through T14 with synthetic sizes and cut inventories,
+    When the ledger is supplied newest first and every local fee is in euros,
+    Then both flat intervals match their native chains and independent closing balances.
+    """
+    trip = _recorded_trips(aliases)
+    executions = tuple(
+        replace(
+            _LOCAL,
+            scope_sequence=index,
+            instrument=instrument,
+            refid=trade.refid,
+            side=trade.side,
+            size_decimal=str(trade.size),
+            counter_amount_decimal=str(trade.cost),
+            fee_decimal=str(trade.fee),
+            leverage=leverage,
+        )
+        for index, trade in enumerate(trip.trades, 1)
+    )
+    opening = (CashBalance(_EUR, euros[0]),)
+    if instrument == "XRP-EUR":
+        opening = (*opening, CashBalance(_XRP, "0.00000001"))
+    request = replace(
+        _REQUEST,
+        opening_balances=opening,
+        closing_balances=(CashBalance(_EUR, euros[1]),),
+        postings=tuple(reversed(trip.postings)),
+    )
+    window = (
+        str(Decimal(trip.postings[0].ledger_time_text) - 1),
+        trip.postings[-1].ledger_time_text,
+    )
+    result = _certify(request, executions, window, leverage_proven=True)
+    assert (result.status, result.reason) == ("matched", None)
+    assert set(result.venue_ledger_ids) == {row.venue_ledger_id for row in trip.postings}
+    balances = {"ZEUR": Decimal(euros[1])}
+    if instrument == "XRP-EUR":
+        balances.update({"XXRP": Decimal(0), "EURC": Decimal(0)})
+    assert {row.asset.asset: row.actual for row in result.comparisons} == balances
+
+
+def test_every_posted_asset_gets_a_posting_rule() -> None:
+    """Assets can move without being a part of any traded pair.
+
+    Given an XRP fill with leverage, a charge in EURC for the open position, and ETH that
+        Kraken took to pay for it,
+    When the assets are prepared,
+    Then EURC and ETH have rules, and the names of the pair stay the only ones for a fee.
+    """
+    rollover = replace(
+        _posting("EURC", "0.000000", "0.020000", "0.000000"), ledger_type="rollover", subtype=""
+    )
+    debit = replace(
+        _posting("XETH", "-0.0100000000", "0.0000000000", "0.0000000000"),
+        ledger_type="collateralconversion",
+        subtype="",
+    )
+    credit = replace(
+        rollover,
+        amount_text="0.020000",
+        fee_text="0.000000",
+        balance_text="0.020000",
+        venue_ledger_id="credit",
+        ledger_type="collateralconversion",
+    )
+    request = replace(
+        _REQUEST,
+        opening_balances=(
+            *_REQUEST.opening_balances,
+            CashBalance(CashAsset("spot", "currency", "XETH"), "0.01"),
+        ),
+        executions=(_Execution(leverage=2),),
+        postings=(rollover, debit, credit),
+    )
+    evidence = _evidence(request)
+    assert {rule.asset.asset: rule.amount_decimals for rule in evidence.posting_rules} == {
+        "ZEUR": 4,
+        "XXRP": 8,
+        "EURC": 6,
+        "XETH": 10,
+    }
+    assert evidence.fee_assets == {"EUR": _EUR, "XRP": _XRP}
+
+
+def test_collateral_cannot_replace_a_cash_trade_leg_in_rounding_evidence() -> None:
+    """Use only the native trade posting to check cash rounding.
+
+    Given an uncertain cash posting and a later collateral debit with the same trade ID,
+    When the collateral happens to have the expected half-up cash amount,
+    Then it cannot settle the cash trade's rounding.
+    """
+    cash = _euros("-4.8814")
+    collateral = replace(
+        _euros("-4.8815"), ledger_type="collateralconversion", ledger_time_text="111"
+    )
+    _assert_refused(replace(_REQUEST, postings=(cash, collateral)), "rounding_unproven")
 
 
 def test_a_posting_one_unit_off_is_reported_as_a_difference() -> None:

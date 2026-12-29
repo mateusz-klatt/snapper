@@ -2,9 +2,11 @@
 
 import asyncio
 import base64
+from collections.abc import AsyncIterator
 from typing import cast
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs
 
 import ccxt
 import httpx
@@ -17,6 +19,8 @@ from snapper.infrastructure.network.egress_context import current_egress_identit
 from snapper.infrastructure.network.egress_context import executor_egress_scope
 
 _URL = "https://api.kraken.com/0/private/BalanceEx"
+_LEDGERS_URL = "https://api.kraken.com/0/private/Ledgers"
+_WINDOW: dict[str, object] = {"start": 0, "end": 7, "with_cursor": "true"}
 _REPLY = {"error": [], "result": {"ZEUR": {"balance": "1.230000"}}}
 
 
@@ -39,7 +43,7 @@ def post(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 
 async def test_cut_signs_and_preserves_a_private_reply(
-    signer: ccxt.kraken, post: AsyncMock
+    signer: ccxt.kraken, post: AsyncMock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Send only a signed read with the same clock used for pacing.
 
@@ -47,6 +51,8 @@ async def test_cut_signs_and_preserves_a_private_reply(
     When: A cut reads the balance.
     Then: The signer records the start, the decimal text survives and no proxy is inherited.
     """
+    log = MagicMock()
+    monkeypatch.setattr(transport, "logger", log)
     assert signer.lastRestRequestTimestamp == 0
     assert (
         await read_cut_payload(
@@ -66,6 +72,7 @@ async def test_cut_signs_and_preserves_a_private_reply(
     assert sent.headers["Accept-Encoding"] == "identity"
     assert sent.content.startswith(b"nonce=")
     assert current_egress_identity() is None
+    log.info.assert_not_called()
 
 
 @pytest.mark.parametrize("vpn", [True, False])
@@ -124,11 +131,147 @@ async def test_empty_pool_keeps_a_private_read_direct(
     post.assert_awaited_once()
 
 
+@pytest.mark.parametrize("cursor", [None, "opaque+/= token"])
+async def test_cut_signs_only_the_requested_ledger_page(
+    signer: ccxt.kraken, post: AsyncMock, monkeypatch: pytest.MonkeyPatch, cursor: str | None
+) -> None:
+    """Preserve the exact wire bounds and optional opaque token.
+
+    Given: A first page or a continuation for the same ledger window.
+    When: The caller's dictionary changes during route selection.
+    Then: The signed form contains just the nonce and those exact parameters.
+    """
+    params = _WINDOW.copy()
+    if cursor is not None:
+        params["cursor"] = cursor
+    expected = {key: [str(value)] for key, value in params.items()}
+
+    def mutate(*args: object) -> None:
+        """Simulate a late change to the caller's parameters after validation."""
+        del args
+        params["type"] = "trade"
+
+    monkeypatch.setattr(transport, "reserve_executor_vpn", mutate)
+    await read_cut_payload(signer, "Ledgers", params, started_at=asyncio.get_running_loop().time())
+    post.assert_awaited_once()
+    sent = post.await_args
+    assert sent is not None
+    request = sent.kwargs["request"]
+    assert str(request.url) == _LEDGERS_URL
+    assert request.headers["API-Sign"]
+    fields = parse_qs(request.content.decode(), strict_parsing=True)
+    assert fields.pop("nonce")[0].isdigit()
+    assert params["type"] == "trade"
+    assert fields == expected
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {},
+        {"start": 0, "end": 7},
+        {"start": 0, "with_cursor": "true"},
+        {"end": 7, "with_cursor": "true"},
+        {**_WINDOW, "start": -1},
+        {**_WINDOW, "start": 8},
+        {**_WINDOW, "start": False},
+        {**_WINDOW, "end": True},
+        {**_WINDOW, "end": 7.0},
+        {**_WINDOW, "start": "0"},
+        {**_WINDOW, "with_cursor": True},
+        {**_WINDOW, "with_cursor": "True"},
+        {**_WINDOW, "cursor": None},
+        {**_WINDOW, "cursor": "  "},
+        {**_WINDOW, "cursor": 2},
+        {**_WINDOW, "ofs": 1},
+        {**_WINDOW, "type": "trade"},
+        {**_WINDOW, "cursor": "x", "nonce": "0"},
+    ],
+)
+async def test_cut_rejects_an_ambiguous_ledger_query(
+    signer: ccxt.kraken, post: AsyncMock, params: dict[str, object]
+) -> None:
+    """Reject malformed or filtered ledger windows before dispatch.
+
+    Given: A ledger request that cannot establish an exact cursor window.
+    When: The observer tries to read it.
+    Then: No nonce is spent and no HTTP call leaves the client.
+    """
+    with pytest.raises(ValueError):
+        await read_cut_payload(
+            signer, "Ledgers", params, started_at=asyncio.get_running_loop().time()
+        )
+    assert signer.lastRestRequestTimestamp == 0
+    post.assert_not_awaited()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_ledger_timing_excludes_signing_and_cleanup(
+    signer: ccxt.kraken, post: AsyncMock, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    """Record only the interval between dispatch and the last body read.
+
+    Given: A quarter second for signing and another for closing the stream.
+    When: Headers arrive after half a second and the body takes an eighth of a second.
+    Then: Only the HTTP duration and receipt flag are logged, even on failure.
+    """
+    loop = asyncio.get_running_loop()
+    started = clock = loop.time()
+    log = MagicMock()
+    monkeypatch.setattr(transport, "logger", log)
+    monkeypatch.setattr(loop, "time", lambda: clock)
+
+    def sign(*args: object) -> dict[str, object]:
+        """Advance the clock during signing."""
+        nonlocal clock
+        del args
+        clock += 0.25
+        return {"headers": {}, "url": _LEDGERS_URL, "body": "nonce=1"}
+
+    class TimedStream(httpx.AsyncByteStream):
+        """Model both body latency and the separate response teardown."""
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal clock
+            clock += 0.125
+            if failed:
+                raise httpx.ReadError("private data")
+            yield b'{"error":[],"result":{"private":"data"}}'
+
+        async def aclose(self) -> None:
+            nonlocal clock
+            clock += 0.25
+
+    async def delayed_headers(**kwargs: object) -> httpx.Response:
+        """Advance the clock while waiting for the response headers."""
+        nonlocal clock
+        del kwargs
+        clock += 0.5
+        return httpx.Response(
+            200, request=httpx.Request("POST", _LEDGERS_URL), stream=TimedStream()
+        )
+
+    monkeypatch.setattr(signer, "sign", sign)
+    post.side_effect = delayed_headers
+    read = read_cut_payload(signer, "Ledgers", {**_WINDOW, "end": 0}, started_at=started)
+    if failed:
+        with pytest.raises(ccxt.NetworkError):
+            await read
+    else:
+        await read
+    assert clock - started == 1.125
+    log.info.assert_called_once_with(
+        "Kraken Ledgers HTTP duration_ms={duration_ms:.3f} body_received={body_received}",
+        duration_ms=625.0,
+        body_received=not failed,
+    )
+
+
 @pytest.mark.parametrize(("endpoint", "params"), [("AddOrder", {}), ("OpenOrders", {"id": 1})])
 async def test_accept_only_whole_account_reads(
     signer: ccxt.kraken, post: AsyncMock, endpoint: str, params: dict[str, object]
 ) -> None:
-    """Constrain the helper to the five read calls.
+    """Keep the other five reads limited to the whole account.
 
     Given: A mutation or a request for a subset of the account.
     When: The cut is attempted.
