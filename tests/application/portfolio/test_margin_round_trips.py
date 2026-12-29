@@ -1880,6 +1880,24 @@ def test_exhausted_search_validation_order_and_chronological_scaling(
         )
     ) == RoundTripResult("margin_conversion_unproven", False, {})
 
+    prior_close_trades = (
+        LeveragedTrade(
+            "open", "XXRP", "ZEUR", "buy", Decimal("4.00101"), Decimal(130), Decimal("0.01")
+        ),
+        LeveragedTrade("pc", "XXRP", "ZEUR", "sell", Decimal(1), Decimal(30), Decimal("0.01")),
+        *cap_trades[1:],
+    )
+    prior_close_postings = (
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("pc", "1.5", "margin", "EURC", ("0.000000", "0.010000")),
+        *cap_postings[1:],
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(
+            trades=prior_close_trades, postings=prior_close_postings, decimals=_DECIMALS
+        )
+    ) == RoundTripResult("margin_conversion_unproven", False, {})
+
     eth_e1 = LeveragedTrade("e1", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
     eth_e2 = LeveragedTrade("e2", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
     xrp_x = LeveragedTrade("x1", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01"))

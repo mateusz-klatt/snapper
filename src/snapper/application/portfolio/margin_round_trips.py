@@ -702,11 +702,16 @@ def _multi_position_key(position: _Position) -> _StepKey:
     return (0, last_close.time, 1, 0, lead.trade.base, lead.trade.quote, lead.trade.refid)
 
 
-def _record_prior_events(position: _Position, steps: list[_TimelineStep]) -> None:
+def _record_prior_events(
+    position: _Position, steps: list[_TimelineStep], *, include_closings: bool
+) -> None:
     """Enqueue prior opening/closing checks so earlier settlement precedes a later refusal."""
-    if len(position.openings) == 1 and position.closing_count <= 1:
+    if len(position.openings) == 1:
         opening = position.openings[0]
         steps.append(_TimelineStep(_singleton_key(opening), opening))
+        if include_closings:
+            for closing in position.closings:
+                steps.append(_TimelineStep(_event_canonical_key(closing), check_event=closing))
         return
     for event in (*position.openings, *position.closings):
         steps.append(_TimelineStep(_event_canonical_key(event), check_event=event))
@@ -716,7 +721,7 @@ def _record_batch_refusal(
     result: _Collection, position: _Position, batch: Sequence[_Event], reason: str
 ) -> None:
     """Record a chronological batch refusal after any prior events preceding it."""
-    _record_prior_events(position, result.steps)
+    _record_prior_events(position, result.steps, include_closings=True)
     singleton_close = (
         batch[0]
         if len(position.openings) == 1 and not position.closing_batches and len(batch) == 1
@@ -750,8 +755,8 @@ def _collect_market_positions(
             _record_batch_refusal(result, active, batch, str(exc))
             return
     if position is not None:
-        _record_prior_events(position, result.steps)
         if len(position.openings) == 1 and position.closing_count == 1:
+            _record_prior_events(position, result.steps, include_closings=False)
             closing = position.closing_batches[0].events[0]
             result.steps.append(
                 _TimelineStep(
@@ -761,6 +766,7 @@ def _collect_market_positions(
                 )
             )
         else:
+            _record_prior_events(position, result.steps, include_closings=True)
             result.steps.append(
                 _TimelineStep((1, Decimal(0), 0, 0, "", "", ""), refusal="margin_position_open")
             )
