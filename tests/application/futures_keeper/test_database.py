@@ -285,7 +285,12 @@ async def test_records_are_stored_once(tables: KeeperTables) -> None:
 
 
 async def test_live_opening_claim_is_committed_once(tables: KeeperTables) -> None:
-    """Only a new live opening record may claim the right to send."""
+    """Commit each live opening claim once.
+
+    Given: A released stop and a new live opening record.
+    When: Two successive claims submit the same record.
+    Then: The first claim succeeds, the duplicate is refused, and one record is stored.
+    """
     record = _opening()
     assert await tables.claim_live_opening(record)
     assert not await tables.claim_live_opening(record)
@@ -293,7 +298,12 @@ async def test_live_opening_claim_is_committed_once(tables: KeeperTables) -> Non
 
 
 async def test_live_opening_claim_refuses_another_event(tables: KeeperTables) -> None:
-    """Keep later events out of the send-claim interface."""
+    """Reject journal events that cannot claim an opening.
+
+    Given: A live opening record marked expired.
+    When: The keeper submits it as a live opening claim.
+    Then: The claim raises a validation error.
+    """
     with pytest.raises(ValueError, match="needs its sent record"):
         await tables.claim_live_opening(replace(_opening(), event=EXPIRED))
 
@@ -301,7 +311,12 @@ async def test_live_opening_claim_refuses_another_event(tables: KeeperTables) ->
 async def test_live_opening_claim_refuses_a_latched_stop(
     tables: KeeperTables, repository: SQLAlchemyRepository
 ) -> None:
-    """Leave the journal untouched if a stop already committed."""
+    """Keep the journal unchanged when the live stop is latched.
+
+    Given: A committed live stop and an empty journal.
+    When: The keeper attempts to claim a live opening.
+    Then: The claim is refused and the live journal stays empty.
+    """
     async with repository.session() as session:
         await latch_live_halt(session, "stop", LiveHaltActor("system", "test", "system"))
         await session.commit()
