@@ -20,6 +20,7 @@ from snapper.core.types import TradeCommandStatusEnum
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import TradeCommand
 from snapper.data.models import Wallet
+from snapper.data.repository import FillAlertScope
 from snapper.data.repository import SQLAlchemyRepository
 from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import OrderRow
@@ -561,5 +562,89 @@ async def test_command_lookup_failure_preserves_executor_fill_and_cancel_recover
             if isinstance(msg, OrderEventData) and msg.event == "cancelled"
         ]
         assert len(cancelled) == 1
+    finally:
+        await repo.engine.dispose()
+
+
+async def test_userless_fill_alert_mode_resolution_early_returns(tmp_path: Path) -> None:
+    """Cover every early return in ``_with_resolved_fill_alert_mode``.
+
+    Given: A SQLite repository containing a live Kraken command and a paper-exchange
+        command, with no rows in ``wallets``.
+    When: (1) ``OrderFillFullRule`` evaluates a user-less recovered fill on the ``paper``
+        exchange, (2) the repository lookup is called with an already-known ``mode``, and
+        (3) the repository lookup is called with an empty ``wallet_public_id``.
+    Then: The ``paper`` exchange resolves ``mode='paper'`` and emits the alert, the
+        pre-populated ``mode`` returns the matching command without a wallet lookup, and
+        the empty wallet ID fails closed with ``None``.
+    """
+    repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'mode_early_returns.db'}")
+    await repo.create_all()
+    try:
+        async with repo.session() as session:
+            session.add_all(
+                [
+                    _create_command(),
+                    _create_command(
+                        {
+                            "public_id": _CMD_ID_2,
+                            "exchange": "paper",
+                            "mode": "paper",
+                            "client_order_id": "cid-paper-1",
+                            "exchange_order_id": "ex-paper-1",
+                        }
+                    ),
+                ]
+            )
+            await session.commit()
+
+        paper_topic = "orders.events.paper.BTC-EUR.executed"
+        paper_fill = _recovered_fill_event(
+            {
+                "exchange": "paper",
+                "client_order_id": "cid-paper-1",
+                "exchange_order_id": "ex-paper-1",
+            }
+        )
+        rows = await OrderFillFullRule().evaluate(
+            paper_topic, paper_fill.publish_to(paper_topic), repo, _NOW
+        )
+        assert len(rows) == 1
+        assert rows[0]["user_public_id"] == _AUTHOR
+        assert rows[0]["dedup_key"] == f"order_fill_full.command.{_CMD_ID_2}"
+
+        explicit_mode_scope = FillAlertScope(
+            wallet_public_id=_WALLET,
+            operator_public_id=_OPERATOR,
+            user_public_id=None,
+            instrument="BTC-EUR",
+            side="buy",
+            exchange_order_id=_EX_ID,
+            mode="live",
+        )
+        matched = await repo.get_active_create_command_by_client_order_id(
+            "cid-restart-1",
+            "kraken",
+            fill_alert_scope=explicit_mode_scope,
+        )
+        assert matched is not None
+        assert matched["public_id"] == _CMD_ID
+
+        empty_wallet_scope = FillAlertScope(
+            wallet_public_id="",
+            operator_public_id=_OPERATOR,
+            user_public_id=None,
+            instrument="BTC-EUR",
+            side="buy",
+            exchange_order_id=_EX_ID,
+        )
+        assert (
+            await repo.get_active_create_command_by_client_order_id(
+                "cid-restart-1",
+                "kraken",
+                fill_alert_scope=empty_wallet_scope,
+            )
+            is None
+        )
     finally:
         await repo.engine.dispose()
