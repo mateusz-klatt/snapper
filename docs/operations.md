@@ -1842,7 +1842,7 @@ from memory. All other reasons name the contract, the mode and one of these code
 | `loss_limit_reached` | The loop has lost `loss_limit_usd`, so it opens nothing any more. |
 | `clocks_differ` | Our clock and Kraken's clock are too far apart. |
 | `kraken_unreadable` | Kraken's position couldn't be read several times in a row. |
-| `account_unproven` | A test by hand is open, and nobody has proven that the loaded key belongs to its account. The loop reads and sends nothing for this contract. Usually the wallet has got a key of another account: see [One Kraken account per wallet](configuration.md#futures-target-keeper). The same code comes after a restart as long as the requests can't be read. |
+| `account_unproven` | A test by hand is open, and nobody has proven that the loaded key belongs to its account. The loop reads and sends nothing for this contract. Usually the wallet has got a key of another account: see [One Kraken account per wallet](configuration.md#futures-target-keeper). |
 | `round_unknown` | A request names a round that isn't in the records. Nobody knows how it ended, so the request stays and nothing is sent for this contract. Look at the account at Kraken and at `futures_keeper_records`. |
 | `bad_settings` | The target or the last request isn't valid, so nothing is opened. |
 | `records_unsaved` | The database doesn't have all records yet. The loop tries again in every pass. |

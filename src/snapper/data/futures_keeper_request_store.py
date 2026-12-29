@@ -86,7 +86,7 @@ def _is_uuid(value: str) -> bool:
     """Return True when ``value`` parses as a valid UUID."""
     try:
         UUID(value)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return False
     return True
 
@@ -377,7 +377,7 @@ def _validate_close_parent(
             "close target does not match the caller actor, wallet, native account, or mode",
         )
     if (
-        parent.status != "open"
+        parent.status not in ("open", "venue_unknown")
         or parent.trading_day is None
         or parent.round_number is None
         or parent.first_sent_client_order_id is None
@@ -706,12 +706,13 @@ async def mark_request_closing(session: AsyncSession, public_id: str) -> Futures
                 "close request must be claimed or venue_unknown before closing",
             )
         parent = await _require_closable_parent(session, row.parent_open_public_id)
-        if parent.status != "open":
+        if parent.status not in ("open", "venue_unknown"):
             raise KeeperRequestConflictError(
                 REQUEST_INVALID_STATE_TRANSITION,
                 "originating open request is already closing or not in open state",
             )
-        parent.status = "closing"
+        if parent.opened_at is not None:
+            parent.status = "closing"
         row.status = "closing"
     else:
         if (
@@ -803,6 +804,26 @@ async def _require_stored_end(session: AsyncSession, row: FuturesKeeperRequest) 
         )
 
 
+async def _close_active_children(
+    session: AsyncSession, parent_open_public_id: str, current: datetime
+) -> None:
+    """Resolve any active child close rows once their parent open round settles."""
+    await session.execute(
+        update(FuturesKeeperRequest)
+        .where(
+            FuturesKeeperRequest.parent_open_public_id == parent_open_public_id,
+            FuturesKeeperRequest.action == "close",
+            FuturesKeeperRequest.status.in_(ACTIVE_CLOSE_STATUSES),
+        )
+        .values(
+            status="closed",
+            claimed_at=func.coalesce(FuturesKeeperRequest.claimed_at, current),
+            resolved_at=current,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
 async def mark_request_closed(
     session: AsyncSession,
     public_id: str,
@@ -811,7 +832,10 @@ async def mark_request_closed(
 ) -> FuturesKeeperRequest:
     """Mark a close child (and its parent open) or an open parent terminally ``closed``.
 
-    The same transaction has to find the stored end of exactly this round.
+    The same transaction has to find the stored end of exactly this round. When closing
+    a ``venue_unknown`` parent whose opening execution was never confirmed
+    (``opened_at is None``), the parent settles as ``refused`` with
+    ``opening_unknown_account_flat`` while the child close ends ``closed``.
 
     Args:
         session: Caller-owned transaction session.
@@ -837,8 +861,13 @@ async def mark_request_closed(
         await _require_stored_end(session, row)
         row.status = "closed"
         row.resolved_at = current
-        parent.status = "closed"
-        parent.resolved_at = current
+        if parent.opened_at is not None:
+            parent.status = "closed"
+            parent.resolved_at = current
+        else:
+            parent.status = "refused"
+            parent.refusal_code = OPENING_UNKNOWN_REASON
+            parent.resolved_at = current
     else:
         if (
             row.status not in ("open", "closing", "venue_unknown")
@@ -852,20 +881,7 @@ async def mark_request_closed(
         await _require_stored_end(session, row)
         row.status = "closed"
         row.resolved_at = current
-        await session.execute(
-            update(FuturesKeeperRequest)
-            .where(
-                FuturesKeeperRequest.parent_open_public_id == row.public_id,
-                FuturesKeeperRequest.action == "close",
-                FuturesKeeperRequest.status.in_(ACTIVE_CLOSE_STATUSES),
-            )
-            .values(
-                status="closed",
-                claimed_at=func.coalesce(FuturesKeeperRequest.claimed_at, current),
-                resolved_at=current,
-            )
-            .execution_options(synchronize_session=False)
-        )
+        await _close_active_children(session, row.public_id, current)
     await session.flush()
     return row
 
@@ -1015,6 +1031,7 @@ async def settle_sent_request_no_execution(
         row.status = "refused"
         row.refusal_code = evidence.reason
     row.resolved_at = current
+    await _close_active_children(session, row.public_id, current)
     await session.flush()
     return row
 
@@ -1054,9 +1071,11 @@ async def settle_unknown_opening(
             "only an un-opened claimed or venue_unknown open can end as unknown",
         )
     await _require_stored_end(session, row)
+    current = await _clock(session, now)
     row.status = "refused"
     row.refusal_code = OPENING_UNKNOWN_REASON
-    row.resolved_at = await _clock(session, now)
+    row.resolved_at = current
+    await _close_active_children(session, row.public_id, current)
     await session.flush()
     return row
 
@@ -1168,6 +1187,42 @@ async def list_active_wallet_requests(
         .execution_options(populate_existing=True)
     )
     return (await session.scalars(statement)).all()
+
+
+async def latest_wallet_close_times(
+    session: AsyncSession,
+    wallet_public_id: str,
+    mode: KeeperMode,
+) -> dict[str, datetime]:
+    """Return the latest non-refused close request timestamp per contract for a wallet.
+
+    Used so a manual ``flat`` continues ignoring strategy signals decided at or before
+    the click even after the close request reaches ``closed`` or the keeper restarts.
+
+    Args:
+        session: Caller-owned database session.
+        wallet_public_id: Local wallet UUID owned by the consuming keeper.
+        mode: ``live`` or ``dry_run``.
+
+    Returns:
+        Mapping from contract symbol to the newest aware UTC ``created_at`` timestamp.
+    """
+    canonical = canonical_uuid(wallet_public_id, "wallet_public_id")
+    statement = (
+        select(
+            FuturesKeeperRequest.instrument,
+            func.max(FuturesKeeperRequest.created_at),
+        )
+        .where(
+            FuturesKeeperRequest.wallet_public_id == canonical,
+            FuturesKeeperRequest.mode == mode,
+            FuturesKeeperRequest.action == "close",
+            FuturesKeeperRequest.status.notin_(("refused", "expired")),
+        )
+        .group_by(FuturesKeeperRequest.instrument)
+    )
+    rows = (await session.execute(statement)).all()
+    return {instrument: created_at.astimezone(UTC) for instrument, created_at in rows if created_at}
 
 
 async def latest_request_for_mode(

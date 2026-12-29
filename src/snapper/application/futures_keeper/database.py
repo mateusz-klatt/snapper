@@ -56,6 +56,7 @@ from snapper.data.futures_keeper_request_store import enqueue_open_request
 from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.futures_keeper_request_store import latest_request_for_mode
+from snapper.data.futures_keeper_request_store import latest_wallet_close_times
 from snapper.data.futures_keeper_request_store import list_active_wallet_requests
 from snapper.data.futures_keeper_request_store import mark_request_closed
 from snapper.data.futures_keeper_request_store import mark_request_closing
@@ -565,6 +566,18 @@ class KeeperTables:
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             rows = await list_active_wallet_requests(session, wallet_public_id, environment, "live")
             return tuple(_snapshot(row) for row in rows)
+
+    async def latest_live_close_times(self, wallet_public_id: str) -> dict[str, datetime]:
+        """Return the latest non-refused live close timestamp per contract for a wallet.
+
+        Args:
+            wallet_public_id: Local wallet UUID owned by the keeper.
+
+        Returns:
+            Mapping from contract symbol to the newest aware UTC close click time.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await latest_wallet_close_times(session, wallet_public_id, "live")
 
     async def claim_live_request(
         self,

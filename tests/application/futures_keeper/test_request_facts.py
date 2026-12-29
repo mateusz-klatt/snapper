@@ -24,8 +24,10 @@ from snapper.application.futures_keeper.loop import ACCOUNT_UNPROVEN
 from snapper.application.futures_keeper.loop import ROUND_UNKNOWN
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.loop import KeeperStatus
+from snapper.application.futures_keeper.requests import KeeperDesk
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
+from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.execution_route_authority import ExecutionEvidenceIdentity
 from snapper.core.futures_keeper_requests import KEY_CHANGED_REASON
@@ -47,6 +49,7 @@ from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper_venue import NO_REPLY
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.native_account_identity import NativeAccountPublicIdentity
@@ -265,28 +268,151 @@ async def test_unsent_request_expires_without_a_known_key(floor: _Floor) -> None
     assert floor.kraken.sent == []
 
 
-async def test_open_test_waits_until_its_request_was_read_once(floor: _Floor) -> None:
-    """Don't guess the account of an open test after a restart.
+async def test_open_test_closes_after_restart_even_when_requests_cannot_be_read(
+    floor: _Floor,
+) -> None:
+    """Never delay closing an open test after a restart when request reads fail.
 
-    Given: An open test, and a loop that was started again and can't read the requests.
-    When: The time of the test is over, and later the requests can be read again.
-    Then: The loop leaves the position alone until then. After that it closes it, even if
-        the requests can't be read once more.
+    Given: An open test and a restarted loop whose ``list_active_live_requests`` and
+        ``latest_live_close_times`` calls both fail.
+    When: The test reaches its end time while the request table is unreadable, and the
+        table recovers afterwards.
+    Then: The loop still asks Kraken and closes the position immediately without
+        reporting ``account_unproven``, finishes the round, and marks the durable request
+        closed once reads recover.
     """
     await floor.ask()
     await floor.pass_at("12:00:05")
     floor.start(LOADED)
-    floor.tables.failures.add("list_active_live_requests")
+    floor.tables.failures.update({"list_active_live_requests", "latest_live_close_times"})
     status = await floor.pass_at("13:01")
-    assert status.troubles == (ACCOUNT_UNPROVEN,)
-    assert len(floor.kraken.sent) == 1
-    floor.tables.failures.clear()
-    await floor.pass_at("13:01:20")
+    assert ACCOUNT_UNPROVEN not in status.troubles
     assert floor.kraken.sizes[ETH] == 0
-    floor.tables.failures.add("list_active_live_requests")
-    status = await floor.pass_at("13:02:30", "13:02:50")
+    assert len(floor.kraken.sent) == 2
+    await floor.pass_at("13:02:10", "13:02:30")
+    floor.tables.failures.clear()
+    status = await floor.pass_at("13:02:50")
     assert status.troubles == ()
     assert floor.end == ("closed", None)
+
+
+async def test_flat_ignores_older_strategy_signals_after_close_and_restart(
+    floor: _Floor,
+) -> None:
+    """Ignore strategy signals older than ``flat`` even after a hanging close and restart.
+
+    Given: A contract whose strategy opening window starts at 13:01, an existing strategy
+        signal decided at 12:58, and an open manual test closed via ``flat`` at 12:59 whose
+        first closing order hangs before a second closing order ends the test.
+    When: The round finishes inside the strategy window, the loop runs again, restarts, and
+        later receives a newer strategy signal decided at 13:05.
+    Then: The older 12:58 signal never opens a strategy position before or after restart,
+        while the newer 13:05 signal opens normally (and an unreadable close-time table
+        after restart withholds new strategy opens until readable).
+    """
+    window_target = {**TARGET, "open_from": "13:45", "open_until": "14:30", "close_at": "15:00"}
+    floor.tables.instructions = replace(floor.tables.instructions, targets={ETH: window_target})
+    await floor.ask()
+    await floor.pass_at("12:00:05")
+    assert floor.end == ("open", None)
+
+    floor.tables.signal = KeeperWish(BUY, at("12:58"), "earlier strategy signal")
+    floor.clock.move_to("12:59")
+    close_id = await floor.ask_to_close()
+    floor.kraken.problem = NO_REPLY
+    await floor.pass_at("12:59:10")
+    assert floor.tables.manual_requests[close_id].status == "venue_unknown"
+
+    floor.kraken.problem = None
+    await floor.pass_at("13:46:00")
+    assert floor.kraken.sizes[ETH] == 0
+    await floor.pass_at("13:47:10", "13:47:30")
+    assert floor.end == ("closed", None)
+    assert floor.tables.manual_requests[close_id].status == "closed"
+
+    sent_after_close = len(floor.kraken.sent)
+    await floor.pass_at("13:47:50")
+    assert len(floor.kraken.sent) == sent_after_close
+    assert floor.kraken.sizes[ETH] == 0
+
+    floor.start(LOADED)
+    await floor.pass_at("13:48:10")
+    assert len(floor.kraken.sent) == sent_after_close
+    assert floor.kraken.sizes[ETH] == 0
+
+    floor.tables.signal = KeeperWish(BUY, at("13:50"), "newer strategy signal")
+    floor.start(LOADED)
+    floor.tables.failures.add("latest_live_close_times")
+    await floor.pass_at("13:50:10")
+    assert len(floor.kraken.sent) == sent_after_close
+    assert floor.kraken.sizes[ETH] == 0
+
+    floor.tables.failures.clear()
+    await floor.pass_at("13:50:30")
+    assert len(floor.kraken.sent) == sent_after_close + 1
+    assert floor.kraken.sizes[ETH] == LOT
+
+    floor.start(LOADED)
+    floor.tables.failures.add("latest_live_close_times")
+    floor.tables.signal = KeeperWish(None, at("13:51"), "strategy asks flat")
+    await floor.pass_at("13:51:10")
+    assert floor.kraken.sizes[ETH] == 0
+
+
+@pytest.mark.parametrize("use_request_id", [False, True], ids=["by-contract", "by-request-id"])
+async def test_flat_closes_visible_position_whose_opening_got_no_answer(
+    floor: _Floor, use_request_id: bool
+) -> None:
+    """Allow ``flat`` to close a visible position early when the opening is ``venue_unknown``.
+
+    Given: A live manual test whose opening order got no answer (``venue_unknown``,
+        ``opened_at=None``) while Kraken filled and shows a visible position.
+    When: An operator calls ``KeeperDesk.close`` (with or without ``request_id``) well before
+        the test's automatic close time, and the loop makes passes.
+    Then: The close request is accepted, the loop closes the visible Kraken position at
+        once, the close request ends ``closed``, and the opening request settles as
+        ``opening_unknown_account_flat`` without claiming the opening was confirmed.
+    """
+    floor.kraken.problem = NO_REPLY
+    await floor.ask()
+    await floor.pass_at("12:00:05")
+    assert floor.end == ("venue_unknown", None)
+    assert floor.request.opened_at is None
+    assert floor.kraken.sizes[ETH] == SIZE
+
+    floor.kraken.problem = None
+    floor.kraken.fills.clear()
+    floor.clock.move_to("12:01")
+    close_request = KeeperRequest(
+        mode="live",
+        instrument=ETH,
+        side=None,
+        size=None,
+        asked_at=at("12:01"),
+        asked_by=OWNER_ACTOR,
+    )
+
+    async def _step_loop(_seconds: float) -> None:
+        floor.clock.now += timedelta(seconds=20)
+        await floor.loop.make_pass()
+
+    desk = KeeperDesk(floor.tables, floor.clock, _step_loop, lambda _msg: None)
+    answer = await desk.close(
+        close_request,
+        request_id=floor.request_id if use_request_id else None,
+    )
+
+    assert answer == "The position is closed."
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.clock() < at("13:00")
+    assert floor.end == ("refused", OPENING_UNKNOWN_REASON)
+    close_rows = [
+        row
+        for row in floor.tables.manual_requests.values()
+        if row.parent_open_public_id == floor.request_id
+    ]
+    assert len(close_rows) == 1
+    assert close_rows[0].status == "closed"
 
 
 async def test_position_of_the_strategy_does_not_wait_for_the_requests(floor: _Floor) -> None:
@@ -464,9 +590,9 @@ def _event(order: KeeperOrder, event: str, clock: str = "12:00") -> KeeperRecord
     )
 
 
-async def _claim(tables: KeeperTables) -> LiveManualRequest:
+async def _claim(tables: KeeperTables, clock: str = "12:00") -> LiveManualRequest:
     """Ask for a test and claim the request, as the loop does it before it sends."""
-    now = at("12:00")
+    now = at(clock)
     stored = await tables.enqueue_live_open(_asked_at(now), now=now)
     claimed = await tables.claim_live_request(stored.slot, WALLET, now=now)
     assert claimed is not None
@@ -812,3 +938,92 @@ async def test_request_is_found_again_by_its_key(
     assert await find(OWNER_ACTOR, asked.idempotency_key) == stored
     assert await find(str(uuid7()), asked.idempotency_key) is None
     assert await find(OWNER_ACTOR, "another key") is None
+
+
+async def test_real_store_closes_venue_unknown_parent_and_tracks_latest_close_times(
+    repository: SQLAlchemyRepository, settings: FakeSettings
+) -> None:
+    """Exercise ``venue_unknown`` child closes and ``latest_live_close_times`` on SQLite.
+
+    Given: A bound ``venue_unknown`` live open request in SQLite (``opened_at=None``).
+    When: A child close request is enqueued, claimed, moved to ``closing``, and closed
+        after ``FINISHED`` is stored; and a second ``venue_unknown`` open with a queued
+        child close settles via ``settle_live_open_no_execution``.
+    Then: All database CHECK constraints hold, the first child ends ``closed`` while its
+        parent settles as ``opening_unknown_account_flat``, the second child also closes
+        when its parent settles as refused, and ``latest_live_close_times`` returns the
+        newest close timestamp for the contract.
+    """
+    tables = KeeperTables(repository, settings)
+    order1 = _order(21)
+    open1 = await _claim(tables)
+    assert await tables.claim_live_opening(
+        _event(order1, SENT),
+        manual_request_id=open1.public_id,
+        key=default_live_binding(),
+        now=at("12:00"),
+    )
+    await tables.mark_live_venue_unknown(open1.public_id)
+    close1 = await tables.enqueue_live_close(
+        NewKeeperCloseRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            parent_open_public_id=open1.public_id,
+            idempotency_key=f"close1-{uuid7()}",
+        ),
+        now=at("12:01"),
+    )
+    claimed_close1 = await tables.claim_live_request(close1.slot, WALLET, now=at("12:01:05"))
+    assert claimed_close1 is not None and claimed_close1.public_id == close1.public_id
+    closing1 = await tables.mark_live_closing(close1.public_id)
+    assert closing1.status == "closing"
+    parent_while_closing = await tables.get_live_request(open1.public_id)
+    assert parent_while_closing is not None
+    assert parent_while_closing.status == "venue_unknown"
+    assert parent_while_closing.opened_at is None
+
+    await tables.save([_event(order1, FINISHED, "12:02")])
+    closed1 = await tables.mark_live_closed(close1.public_id, now=at("12:02:05"))
+    assert closed1.status == "closed"
+    settled_parent1 = await tables.get_live_request(open1.public_id)
+    assert settled_parent1 is not None
+    assert (settled_parent1.status, settled_parent1.refusal_code) == (
+        "refused",
+        OPENING_UNKNOWN_REASON,
+    )
+
+    order2 = _order(22)
+    open2 = await _claim(tables, "12:05")
+    assert await tables.claim_live_opening(
+        _event(order2, SENT, "12:05"),
+        manual_request_id=open2.public_id,
+        key=default_live_binding(),
+        now=at("12:05"),
+    )
+    await tables.mark_live_venue_unknown(open2.public_id)
+    close2 = await tables.enqueue_live_close(
+        NewKeeperCloseRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            parent_open_public_id=open2.public_id,
+            idempotency_key=f"close2-{uuid7()}",
+        ),
+        now=at("12:06"),
+    )
+    await tables.settle_live_open_no_execution(
+        open2.public_id,
+        ConclusiveNoExecutionEvidence(
+            kind="venue_refused",
+            client_order_id=order2.client_order_id,
+            reason="post_only_rejected",
+            observed_at=at("12:06:10"),
+        ),
+        now=at("12:06:10"),
+    )
+    settled_close2 = await tables.get_live_request(close2.public_id)
+    assert settled_close2 is not None and settled_close2.status == "closed"
+
+    close_times = await tables.latest_live_close_times(WALLET)
+    assert close_times == {ETH: at("12:06")}

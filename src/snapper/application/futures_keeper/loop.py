@@ -32,6 +32,7 @@ import asyncio
 import contextlib
 from collections.abc import Awaitable
 from collections.abc import Callable
+from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
@@ -250,20 +251,21 @@ class _Tests:
     Attributes:
         requests: Active requests of the wallet, or None if nobody could read them yet.
         key: Proven account of the loaded key, or None while nobody knows it.
+        flat_times: Latest live close click time per contract, or None if never read yet.
     """
 
     requests: tuple[LiveManualRequest, ...] | None = ()
     key: KeeperAccountBinding | None = None
+    flat_times: Mapping[str, datetime] | None = field(default_factory=dict)
 
     def find_obstacle(self, book: _Book) -> str | None:
         """Say why the open test of a contract must not be touched, or return None.
 
-        A test from before the requests had a table of their own has none. It is closed as
-        before.
+        If the request table could not be read yet after a restart, closing an open round
+        still proceeds from the stored records and Kraken as on master.
         """
-        if self.requests is None:
-            is_open = any(not item.is_over and item.first.round_number for item in book.rounds)
-            return "the account of the open test can't be read" if is_open else None
+        if not self.requests:
+            return None
         is_here = all(
             item.is_on(self.key)
             for item in self.requests
@@ -271,6 +273,43 @@ class _Tests:
             and item.first_sent_client_order_id is not None
         )
         return None if is_here else "the open test is not proven to be in this account"
+
+
+def _merge_flat_times(
+    current: dict[str, datetime] | None, updates: Mapping[str, datetime]
+) -> dict[str, datetime]:
+    """Merge newer live close timestamps per contract without forgetting earlier ones."""
+    merged = dict(current or {})
+    for instrument, asked_at in updates.items():
+        prev = merged.get(instrument)
+        if prev is None or asked_at > prev:
+            merged[instrument] = asked_at
+    return merged
+
+
+def _signal_after_live_flat(
+    scope: KeeperScope,
+    rounds: Sequence[KeeperRound],
+    signal: KeeperWish | None,
+    tests: _Tests,
+) -> KeeperWish | None:
+    """Ignore live strategy signals decided at or before the latest durable ``flat`` click.
+
+    Matches master's ``settings.choose_wish`` protection so a hanging manual close cannot
+    arrive late and reduce a strategy position opened on a pre-``flat`` signal. When
+    ``flat_times`` has never been read since startup, withhold opening signals until the
+    table responds while never delaying any exit.
+    """
+    if scope.mode != "live" or signal is None:
+        return signal
+    if tests.flat_times is None:
+        if signal.side is not None and all(item.is_over for item in rounds):
+            return None
+        return signal
+    flat_at = tests.flat_times.get(scope.instrument)
+    if flat_at is not None and signal.decided_at <= flat_at:
+        return KeeperWish(None, flat_at, "an operator asked for no position")
+    return signal
 
 
 @dataclass(slots=True)
@@ -386,6 +425,7 @@ class FuturesTargetKeeper:
         self._credential = credential
         self._key: KeeperAccountBinding | None = None
         self._requests: tuple[LiveManualRequest, ...] | None = None
+        self._flat_times: dict[str, datetime] | None = None
         venues: dict[KeeperMode, KeeperVenue] = {
             "live": kraken,
             "dry_run": RehearsalVenue(kraken, self._played_position),
@@ -482,10 +522,11 @@ class FuturesTargetKeeper:
         return [await self._handle(desk, book, instructions, tests) for book in desk.books.values()]
 
     async def _read_tests(self) -> _Tests:
-        """Read the requests of all tests by hand, and which account the loaded key has.
+        """Read active manual requests, latest close timestamps, and the loaded key's account.
 
-        The loop remembers both. The key never changes while it runs, so one proof is enough.
-        And if the database is away later, the loop still knows which test it may close.
+        The loop remembers all three. The key never changes while it runs, so one proof is
+        enough. And if the database is away later, the loop still knows which test it may
+        close and which strategy signals were superseded by ``flat``.
         """
         found = await _ask(
             "reading manual requests",
@@ -493,12 +534,25 @@ class FuturesTargetKeeper:
         )
         if found is not None:
             self._requests = found
+        closes = await _ask(
+            "reading latest manual closes",
+            self._tables.latest_live_close_times(self._wallet_public_id),
+        )
+        if closes is not None:
+            self._flat_times = _merge_flat_times(self._flat_times, closes)
+        active_closes = {
+            item.instrument: item.created_at
+            for item in self._requests or ()
+            if item.action == "close"
+        }
+        if active_closes:
+            self._flat_times = _merge_flat_times(self._flat_times, active_closes)
         if self._requests and self._key is None and self._credential is not None:
             self._key = await _ask(
                 "reading the account of the loaded key",
                 self._tables.resolve_loaded_binding(self._wallet_public_id, self._credential),
             )
-        return _Tests(self._requests, self._key)
+        return _Tests(self._requests, self._key, self._flat_times)
 
     async def _load(self, desk: _Desk) -> bool:
         """Read the records of a mode, so that the loop also knows what another one did.
@@ -625,11 +679,11 @@ class FuturesTargetKeeper:
             )
             if synced is not None:
                 manual = synced
-        wish = (
-            manual.wish
-            if manual.override_strategy
-            else choose_wish(rounds, brief.request, signal, now)
-        )
+        if manual.override_strategy:
+            wish = manual.wish
+        else:
+            effective_signal = _signal_after_live_flat(book.scope, rounds, signal, tests)
+            wish = choose_wish(rounds, brief.request, effective_signal, now)
         look = KeeperLook(
             now=now,
             wish=wish,
@@ -714,7 +768,7 @@ class FuturesTargetKeeper:
         if (
             close_req is not None
             and close_req.status == "claimed"
-            and (open_req is None or open_req.status == "open")
+            and (open_req is None or open_req.status in ("open", "venue_unknown"))
         ):
             await _ask(
                 "marking manual close closing", self._tables.mark_live_closing(close_req.public_id)

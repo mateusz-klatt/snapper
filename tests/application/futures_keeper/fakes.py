@@ -364,7 +364,10 @@ class FakeTables(KeeperTables):
         parent = self.manual_requests.get(request.parent_open_public_id)
         if parent is None or parent.action != "open":
             raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_FOUND)
-        if parent.status != "open":
+        if (
+            parent.status not in ("open", "venue_unknown")
+            or parent.first_sent_client_order_id is None
+        ):
             raise KeeperRequestConflictError(REQUEST_CLOSE_TARGET_NOT_OPEN)
         if any(
             row.parent_open_public_id == parent.public_id
@@ -453,6 +456,23 @@ class FakeTables(KeeperTables):
         return tuple(sorted(active, key=lambda row: (row.created_at, row.public_id)))
 
     @override
+    async def latest_live_close_times(self, wallet_public_id: str) -> dict[str, datetime]:
+        """Return latest non-refused in-memory live close timestamp per contract."""
+        self.answer("latest_live_close_times")
+        latest: dict[str, datetime] = {}
+        for row in self.manual_requests.values():
+            if (
+                row.wallet_public_id == wallet_public_id
+                and row.mode == "live"
+                and row.action == "close"
+                and row.status not in ("refused", "expired")
+            ):
+                prev = latest.get(row.instrument)
+                if prev is None or row.created_at > prev:
+                    latest[row.instrument] = row.created_at
+        return latest
+
+    @override
     async def claim_live_request(
         self,
         slot: KeeperAccountSlot,
@@ -500,7 +520,8 @@ class FakeTables(KeeperTables):
         self.manual_requests[public_id] = updated
         if row.action == "close" and row.parent_open_public_id is not None:
             parent = self.manual_requests[row.parent_open_public_id]
-            self.manual_requests[parent.public_id] = replace(parent, status="closing")
+            if parent.opened_at is not None:
+                self.manual_requests[parent.public_id] = replace(parent, status="closing")
         return updated
 
     @override
@@ -524,9 +545,17 @@ class FakeTables(KeeperTables):
         self.manual_requests[public_id] = updated
         if row.action == "close" and row.parent_open_public_id is not None:
             parent = self.manual_requests[row.parent_open_public_id]
-            self.manual_requests[parent.public_id] = replace(
-                parent, status="closed", resolved_at=current
-            )
+            if parent.opened_at is not None:
+                self.manual_requests[parent.public_id] = replace(
+                    parent, status="closed", resolved_at=current
+                )
+            else:
+                self.manual_requests[parent.public_id] = replace(
+                    parent,
+                    status="refused",
+                    refusal_code=OPENING_UNKNOWN_REASON,
+                    resolved_at=current,
+                )
         elif row.action == "open":
             for child in list(self.manual_requests.values()):
                 if (
@@ -599,6 +628,7 @@ class FakeTables(KeeperTables):
             resolved_at=current,
         )
         self.manual_requests[public_id] = updated
+        self._close_active_children(row.public_id, current)
         return updated
 
     @override
@@ -611,14 +641,31 @@ class FakeTables(KeeperTables):
         self.require_stored_end(row)
         if row.status not in ("claimed", "venue_unknown") or row.opened_at is not None:
             raise KeeperRequestConflictError(REQUEST_INVALID_STATE_TRANSITION)
+        current = (now or datetime.now(UTC)).astimezone(UTC)
         updated = replace(
             row,
             status="refused",
             refusal_code=OPENING_UNKNOWN_REASON,
-            resolved_at=(now or datetime.now(UTC)).astimezone(UTC),
+            resolved_at=current,
         )
         self.manual_requests[public_id] = updated
+        self._close_active_children(row.public_id, current)
         return updated
+
+    def _close_active_children(self, parent_id: str, current: datetime) -> None:
+        """Close active child close requests once their parent open settles."""
+        for child in list(self.manual_requests.values()):
+            if (
+                child.parent_open_public_id == parent_id
+                and child.action == "close"
+                and child.status in ACTIVE_CLOSE_STATUSES
+            ):
+                self.manual_requests[child.public_id] = replace(
+                    child,
+                    status="closed",
+                    claimed_at=child.claimed_at or current,
+                    resolved_at=current,
+                )
 
 
 class ProvenTables(KeeperTables):

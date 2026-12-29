@@ -640,7 +640,8 @@ class KeeperDesk:
                 for item in active
                 if item.action == "open"
                 and item.instrument == request.instrument
-                and item.status in ("open", "closing")
+                and item.status in ("open", "closing", "venue_unknown")
+                and item.first_sent_client_order_id is not None
             ),
             None,
         )
