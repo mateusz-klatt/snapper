@@ -73,6 +73,7 @@ from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_halt_store import LIVE_HALT_KEEPER_REFUSAL_CODE
 from snapper.data.futures_keeper_halt_store import refuse_live_pre_send_manual_opens
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
+from snapper.data.futures_keeper_halt_store import resolve_live_keeper_exit_binding
 from snapper.data.futures_keeper_halt_store import unknown_live_keeper_openings_to_page
 from snapper.data.futures_keeper_halt_store import unsettled_live_keeper_openings
 from snapper.data.futures_target_keeper_store import insert_keeper_records
@@ -860,6 +861,12 @@ async def test_resolve_live_keeper_account_binding_verifies_and_fails_closed(
     async with sqlite_repo.session() as session:
         with pytest.raises(KeeperRequestValidationError, match="rotated"):
             await resolve_live_keeper_account_binding(session, wallet_public_id=wallet_1)
+        exit_resolved = await resolve_live_keeper_exit_binding(session, wallet_public_id=wallet_1)
+    assert exit_resolved == resolved
+    exit_via_tables = await KeeperTables(sqlite_repo, _live_settings()).resolve_live_exit_binding(
+        wallet_public_id=wallet_1
+    )
+    assert exit_via_tables == resolved
 
 
 async def test_refuse_pre_send_skips_raced_conflict_and_paging_respects_settle_time(

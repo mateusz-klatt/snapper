@@ -93,6 +93,30 @@ class KeeperVenue(Protocol):
             is no proof that nothing was executed, because the list may be late.
         """
 
+    async def reconcile_closings(
+        self, closings: Collection[KeeperRecord]
+    ) -> tuple[KeeperRecord, ...]:
+        """Seek exact terminal venue evidence for unanswered closing orders.
+
+        Returns fill records when executions are found, or ``EMPTY`` records only when
+        Kraken reports explicit terminal zero-fill status or authoritative absence after
+        the order's venue-enforced deadline with complete fill-history coverage. Never
+        invents absence on error, ambiguity, or truncated fill history.
+
+        Args:
+            closings: Unanswered closing ``SENT`` records to reconcile.
+
+        Returns:
+            Terminal fill or ``EMPTY`` records proven by Kraken.
+        """
+
+    async def read_account_uid(self) -> str:
+        """Verify the loaded API key directly with Kraken and return its native account UID.
+
+        Returns:
+            Canonical Kraken Futures native account UUID belonging to the signing key.
+        """
+
     async def send(
         self, record: KeeperRecord, *, expires_at: datetime | None = None
     ) -> KeeperAnswer:

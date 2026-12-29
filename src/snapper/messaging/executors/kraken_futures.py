@@ -44,6 +44,7 @@ from typing import cast
 
 from loguru import logger
 
+from snapper.application.futures_keeper.database import DATABASE_PATIENCE
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.process_manager.registry import register_process
@@ -62,6 +63,7 @@ from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
 from snapper.infrastructure.exchanges.kraken_futures_keeper_venue import KrakenFuturesKeeperVenue
+from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyProofReference
 from snapper.messaging.executors.base import ExchangeExecutorService
 from snapper.messaging.schemas.data import OrderRequestData
 
@@ -83,6 +85,26 @@ def _credential_environment(credentials: Mapping[str, object]) -> Literal["produ
     if type(environment) is not str or environment not in {"production", "demo"}:
         raise ValueError("Kraken Futures credential environment must be production or demo")
     return cast(Literal["production", "demo"], environment)
+
+
+def _binding_from_proof_reference(ref: PreparedKeyProofReference) -> KeeperAccountBinding | None:
+    """Project a startup-prepared key proof reference into a :class:`KeeperAccountBinding`."""
+    selected = ref.client_selection
+    if (
+        selected.environment not in ("production", "demo")
+        or selected.credential_public_id is None
+        or selected.credential_timestamp is None
+    ):
+        return None
+    return KeeperAccountBinding(
+        wallet_public_id=selected.wallet_public_id,
+        native_account_id=ref.account_uid,
+        environment=selected.environment,
+        credential_public_id=selected.credential_public_id,
+        credential_timestamp=selected.credential_timestamp,
+        identity_proof_public_id=ref.public_id,
+        identity_proof_digest=ref.content_digest,
+    )
 
 
 @register_process(
@@ -157,7 +179,7 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
         environment = _credential_environment(self._credentials)
         credential = KeeperCredential(environment, loaded.public_id, loaded.timestamp)
         try:
-            async with self.repository.session() as session:
+            async with asyncio.timeout(DATABASE_PATIENCE), self.repository.session() as session:
                 self._keeper_binding = await resolve_credential_binding(
                     session, self.wallet_public_id, credential
                 )
@@ -166,6 +188,31 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
                 "Futures keeper: loaded key binding unavailable at startup: {}",
                 type(exc).__name__,
             )
+
+    def _prepared_keeper_binding(
+        self, wallet: str, credential: KeeperCredential | None
+    ) -> KeeperAccountBinding | None:
+        """Return the exact startup-verified binding for the loaded credential revision."""
+        if credential is None:
+            return None
+        client = self.exchange_client
+        if isinstance(client, KrakenFuturesExchangeClient):
+            proof_ref = client.prepared_private_owner_proof()
+            if proof_ref is not None:
+                prepared = _binding_from_proof_reference(proof_ref)
+                if (
+                    prepared is not None
+                    and prepared.wallet_public_id == wallet
+                    and prepared.credential == credential
+                ):
+                    return prepared
+        if (
+            self._keeper_binding is not None
+            and self._keeper_binding.wallet_public_id == wallet
+            and self._keeper_binding.credential == credential
+        ):
+            return self._keeper_binding
+        return None
 
     def _create_supervised_tasks(self, supports_ws: bool) -> list[asyncio.Task[None]]:
         """Also supervise the futures loop, with a connection of its own to the same account.
@@ -185,17 +232,15 @@ class KrakenFuturesOrderExecutor(ExchangeExecutorService[KrakenFuturesExchangeCl
             )
             tables = KeeperTables(repository, settings)
             loaded = self.loaded_credential_revision()
-            credential: KeeperCredential | KeeperAccountBinding | None = (
+            loaded_credential = (
                 None
                 if loaded is None
                 else KeeperCredential(environment, loaded.public_id, loaded.timestamp)
             )
-            if (
-                self._keeper_binding is not None
-                and credential is not None
-                and self._keeper_binding.credential == credential
-            ):
-                credential = self._keeper_binding
+            handover = self._prepared_keeper_binding(wallet, loaded_credential)
+            credential: KeeperCredential | KeeperAccountBinding | None = (
+                handover if handover is not None else loaded_credential
+            )
             self._futures_keeper = FuturesTargetKeeper(
                 tables,
                 venue,

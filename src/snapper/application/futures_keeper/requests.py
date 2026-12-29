@@ -29,6 +29,7 @@ from snapper.application.futures_keeper.settings import is_ending
 from snapper.application.futures_keeper.settings import is_strategy_window_active
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.core.futures_keeper_requests import ACTIVE_CLOSE_STATUSES
 from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import KeeperRequestStoreError
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
@@ -680,15 +681,47 @@ class KeeperDesk:
             idempotency_key=idempotency_key,
         )
         if first is not None:
+            if (
+                first.action == "close"
+                and first.status in ACTIVE_CLOSE_STATUSES
+                and first.trading_day is not None
+                and first.round_number is not None
+                and first.first_sent_client_order_id is not None
+            ):
+                await self.tables.save_live_exit(
+                    LiveExitIntent(
+                        wallet_public_id=first.wallet_public_id,
+                        native_account_id=first.native_account_id,
+                        environment=first.environment,
+                        instrument=first.instrument,
+                        trading_day=first.trading_day,
+                        round_number=first.round_number,
+                        first_sent_client_order_id=first.first_sent_client_order_id,
+                        asked_at=first.created_at,
+                        asked_by=first.requested_by_user_public_id,
+                    )
+                )
             return await self._wait_live_close(first.public_id)
         try:
-            binding = await self.tables.resolve_live_binding(wallet_public_id=wallet_public_id)
+            binding = await self.tables.resolve_live_exit_binding(wallet_public_id=wallet_public_id)
             target = await self._resolve_live_close_target(
                 request, binding.wallet_public_id, binding.environment, request_id
             )
         except KeeperRequestStoreError as error:
             raise KeeperRequestError(f"Nothing was asked for: {error}") from error
         if target is None:
+            cutoff = LiveExitIntent(
+                wallet_public_id=binding.wallet_public_id,
+                native_account_id=binding.native_account_id,
+                environment=binding.environment,
+                instrument=request.instrument,
+                asked_at=self.clock(),
+                asked_by=request.asked_by,
+            )
+            try:
+                await self.tables.save_live_exit(cutoff)
+            except Exception as error:
+                raise _unknown(error) from error
             return "Nothing was open."
         if isinstance(target, KeeperRound):
             intent = LiveExitIntent(

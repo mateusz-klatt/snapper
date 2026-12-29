@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 from unittest.mock import AsyncMock
 from uuid import uuid7
 
@@ -25,17 +26,23 @@ from snapper.application.futures_keeper.requests import KeeperRequestError
 from snapper.application.futures_keeper.requests import KeeperRequestUnknownError
 from snapper.application.futures_keeper.requests import KeeperState
 from snapper.application.futures_keeper.requests import describe
+from snapper.application.futures_keeper.requests import describe_rehearsals
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
+from snapper.application.futures_keeper.settings import LiveExitIntent
+from snapper.application.futures_keeper.settings import read_live_exit
 from snapper.application.futures_keeper.settings import read_target
 from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
 from snapper.core.futures_keeper_requests import REQUEST_ACCOUNT_ACTIVE
 from snapper.core.futures_keeper_requests import STRATEGY_CONFLICT_REASON
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
+from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
+from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -47,6 +54,7 @@ from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
 from snapper.core.futures_target_keeper import KeeperRound
+from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.futures_target_keeper import read_rounds
 from snapper.core.futures_target_keeper_venue import KeeperAnswer
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
@@ -711,7 +719,9 @@ async def test_requests_live_close_errors_demo_binding_and_refused_poll(
 
     desk = KeeperDesk(tables, clock, advance, lambda _line: None)
     monkeypatch.setattr(
-        tables, "resolve_live_binding", AsyncMock(side_effect=KeeperRequestConflictError("bad_id"))
+        tables,
+        "resolve_live_exit_binding",
+        AsyncMock(side_effect=KeeperRequestConflictError("bad_id")),
     )
     with pytest.raises(KeeperRequestError, match="Nothing was asked for"):
         await desk.close(_keeper_request(None))
@@ -871,3 +881,155 @@ async def test_dry_run_rehearsal_write_read_no_fill_and_replace_edges() -> None:
     )
     with pytest.raises(KeeperRequestError, match="Nobody knows whether the position is closed"):
         await desk.close(dry_close)
+
+
+async def test_live_flat_send_fence_checks_durable_close_unproven_and_foreign_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify send-fence cutoff checks for durable closes, unproven keys, and foreign exits.
+
+    Given: Live strategy BUY signals inside the opening window facing (1) a durable close
+        appearing between pass start and send fence, (2) a ``LiveExitIntent`` appearing at the
+        send fence while the loop's account identity is unproven, and (3) a ``LiveExitIntent``
+        belonging to a different Kraken account.
+    When: ``FuturesTargetKeeper.make_pass`` runs for each case.
+    Then: Cases (1) and (2) withhold the send at the fence while case (3) opens normally.
+    """
+    clock = FakeClock(at("09:05"))
+    t_close = FakeTables()
+    t_close.signal = KeeperWish(BUY, at("09:03"), "strategy buy")
+    close_calls = 0
+
+    async def late_close_times(_wallet: str) -> dict[str, object]:
+        """Return empty at pass start and a superseding close at the send fence."""
+        nonlocal close_calls
+        close_calls += 1
+        return {} if close_calls == 1 else {ETH: at("09:04")}
+
+    monkeypatch.setattr(t_close, "latest_live_close_times", late_close_times)
+    k_close = FakeKraken(t_close, clock)
+    await FuturesTargetKeeper(t_close, k_close, WALLET, clock, credential=LOADED).make_pass()
+    assert k_close.sent == []
+
+    t_unproven = FakeTables()
+    t_unproven.signal = KeeperWish(BUY, at("09:03"), "strategy buy")
+    real_read_instr = t_unproven.read_instructions
+    instr_calls = 0
+    fence_exit = LiveExitIntent(
+        wallet_public_id=WALLET,
+        native_account_id=default_live_binding().native_account_id,
+        environment="production",
+        instrument=ETH,
+        asked_at=at("09:04"),
+        asked_by=OWNER_ACTOR,
+    )
+
+    async def exit_at_fence() -> KeeperInstructions:
+        """Return clean instructions at pass start and a live exit intent at the send fence."""
+        nonlocal instr_calls
+        instr_calls += 1
+        base = await real_read_instr()
+        return base if instr_calls == 1 else replace(base, live_exits={ETH: fence_exit.document})
+
+    monkeypatch.setattr(t_unproven, "read_instructions", exit_at_fence)
+    k_unproven = FakeKraken(t_unproven, clock)
+    k_unproven.failures.add("read_account_uid")
+    await FuturesTargetKeeper(t_unproven, k_unproven, WALLET, clock, credential=None).make_pass()
+    assert k_unproven.sent == []
+
+    t_foreign = FakeTables()
+    t_foreign.signal = KeeperWish(BUY, at("09:03"), "strategy buy")
+    foreign_exit = LiveExitIntent(
+        wallet_public_id=WALLET,
+        native_account_id=str(uuid7()),
+        environment="production",
+        instrument=ETH,
+        asked_at=at("09:04"),
+        asked_by=OWNER_ACTOR,
+    )
+    t_foreign.instructions = replace(
+        t_foreign.instructions, live_exits={ETH: foreign_exit.document}
+    )
+    k_foreign = FakeKraken(t_foreign, clock)
+    await FuturesTargetKeeper(t_foreign, k_foreign, WALLET, clock, credential=LOADED).make_pass()
+    assert len(k_foreign.sent) == 1
+
+
+async def test_requests_rehearsal_describe_waiting_obstacle_and_live_close_replay_edges() -> None:
+    """Cover ``describe_rehearsals``, waiting rehearsal obstacle, cutoff save failure, and replay.
+
+    Given: A keeper state with rehearsal and live rounds, a waiting rehearsal request, a live
+        desk whose ``save_live_exit`` fails on cutoff, an active durable close replayed by
+        idempotency key, and an invalid ``KeeperVerifiedAccount`` environment.
+    When: Each request helper and desk method runs.
+    Then: Rehearsal description filters to ``dry_run``, waiting tests block new tests, cutoff
+        persistence failures raise ``KeeperRequestUnknownError``, close replay refreshes
+        ``LiveExitIntent``, and invalid environments fail validation.
+    """
+    now = at("12:00")
+    clock = FakeClock(now)
+    tables = FakeTables()
+    tables.instructions = replace(tables.instructions, switch="dry_run")
+    dry_open = KeeperRequest(
+        instrument=ETH, mode="dry_run", side=BUY, size=SIZE, asked_at=now, asked_by=OWNER_ACTOR
+    )
+    await tables.save_request(dry_open)
+    state = KeeperState(
+        tables.instructions,
+        {
+            scope_of(mode="dry_run"): (_make_round(1),),
+            scope_of(mode="live"): (_make_round(2),),
+        },
+        None,
+    )
+    rehearsal_view = describe_rehearsals(state, now)
+    assert rehearsal_view["is_rehearsing"] is True
+    contracts = rehearsal_view["contracts"]
+    assert isinstance(contracts, list) and len(contracts) == 1
+
+    async def no_sleep(_seconds: float) -> None:
+        """Advance clock without sleeping."""
+        clock.now += timedelta(seconds=1)
+
+    desk = KeeperDesk(tables, clock, no_sleep, lambda _line: None)
+    with pytest.raises(KeeperRequestError, match="the loop still has the"):
+        await desk.hand_in_test(dry_open)
+
+    tables.instructions = replace(tables.instructions, switch="on")
+    tables.failures.add("save_live_exit")
+    with pytest.raises(KeeperRequestUnknownError, match="Nobody knows whether"):
+        await desk.close(_keeper_request(None))
+    tables.failures.clear()
+
+    snap, _ = await _bind_open(tables, 70)
+    await tables.mark_live_open(snap.public_id, now=now)
+    close_key = f"replay-close-{uuid7()}"
+    child = await tables.enqueue_live_close(
+        NewKeeperCloseRequest(
+            binding=default_live_binding(),
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            parent_open_public_id=snap.public_id,
+            idempotency_key=close_key,
+        ),
+        now=now,
+    )
+    tables.instructions = replace(tables.instructions, live_exits=None)
+
+    async def settle_on_wait(_seconds: float) -> None:
+        """Close the replayed child request on the first poll wait."""
+        tables.manual_requests[child.public_id] = replace(
+            tables.manual_requests[child.public_id], status="closed", resolved_at=clock()
+        )
+
+    replay_desk = KeeperDesk(tables, clock, settle_on_wait, lambda _line: None)
+    result = await replay_desk.close(_keeper_request(None), idempotency_key=close_key)
+    assert "closed" in result.lower()
+    persisted = read_live_exit(tables.instructions.live_exits, scope_of())
+    assert (
+        persisted is not None
+        and persisted.first_sent_client_order_id == snap.first_sent_client_order_id
+    )
+
+    with pytest.raises(KeeperRequestValidationError, match="production or demo"):
+        KeeperVerifiedAccount(WALLET, str(uuid7()), cast(KeeperRequestEnvironment, "staging"))

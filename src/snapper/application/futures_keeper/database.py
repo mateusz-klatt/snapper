@@ -24,6 +24,7 @@ from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import is_legacy_live_close
+from snapper.application.futures_keeper.settings import is_legacy_rehearsal_request
 from snapper.application.futures_keeper.settings import read_switch
 from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import read_fenced_live_halt
@@ -38,6 +39,7 @@ from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_keeper_requests import KeeperRequestStatus
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import SENT
@@ -52,6 +54,7 @@ from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
 from snapper.data.futures_keeper_halt_store import resolve_credential_binding
 from snapper.data.futures_keeper_halt_store import resolve_live_keeper_account_binding
+from snapper.data.futures_keeper_halt_store import resolve_live_keeper_exit_binding
 from snapper.data.futures_keeper_request_store import KeeperNow
 from snapper.data.futures_keeper_request_store import bind_open_round
 from snapper.data.futures_keeper_request_store import claim_next_request
@@ -154,7 +157,7 @@ class LiveManualRequest:
         """
         return KeeperAccountSlot(self.native_account_id, self.environment, self.mode)
 
-    def is_on(self, key: KeeperAccountBinding | None) -> bool:
+    def is_on(self, key: KeeperAccountBinding | KeeperVerifiedAccount | None) -> bool:
         """Report whether a key belongs to the account of this request.
 
         A rotated key of the same account does, so it can still close what is open there.
@@ -272,10 +275,15 @@ class KeeperTables:
             fresh = self._settings.get_setting_fresh
             legacy = await fresh(FUTURES_KEEPER_REQUEST)
             live_exits = await fresh(FUTURES_KEEPER_LIVE_EXIT)
+            carried = (
+                legacy
+                if is_legacy_live_close(legacy) or is_legacy_rehearsal_request(legacy)
+                else None
+            )
             return KeeperInstructions(
                 switch=read_switch(await fresh(FUTURES_KEEPER_SWITCH)),
                 targets=await fresh(FUTURES_KEEPER_TARGETS),
-                request=legacy if is_legacy_live_close(legacy) else None,
+                request=carried,
                 obstacle=await self._read_obstacle(),
                 rehearsal=await fresh(FUTURES_KEEPER_REHEARSAL),
                 live_exits=live_exits,
@@ -485,6 +493,26 @@ class KeeperTables:
                 session, wallet_public_id=wallet_public_id, environment=environment
             )
 
+    async def resolve_live_exit_binding(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperAccountBinding:
+        """Resolve the wallet's latest verified account binding for reduce-only ``flat`` exits.
+
+        Args:
+            wallet_public_id: Optional target wallet UUID.
+            environment: Optional explicit environment filter.
+
+        Returns:
+            Latest verified :class:`KeeperAccountBinding` for the wallet.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            return await resolve_live_keeper_exit_binding(
+                session, wallet_public_id=wallet_public_id, environment=environment
+            )
+
     async def resolve_loaded_binding(
         self, wallet_public_id: str, credential: KeeperCredential
     ) -> KeeperAccountBinding:
@@ -520,7 +548,7 @@ class KeeperTables:
     async def enqueue_live_close(
         self, request: NewKeeperCloseRequest, *, now: datetime | None = None
     ) -> LiveManualRequest:
-        """Store one durable live child close request, commit, and mirror its exit intent.
+        """Atomically store one durable live child close request and its live exit intent.
 
         Args:
             request: Validated manual close request bound to an open handle.
@@ -531,15 +559,13 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await enqueue_close_request(session, request, now=now)
-            await session.commit()
             snapshot = _snapshot(row)
-        assert (
-            snapshot.trading_day is not None
-            and snapshot.round_number is not None
-            and snapshot.first_sent_client_order_id is not None
-        )
-        await self.save_live_exit(
-            LiveExitIntent(
+            assert (
+                snapshot.trading_day is not None
+                and snapshot.round_number is not None
+                and snapshot.first_sent_client_order_id is not None
+            )
+            intent = LiveExitIntent(
                 wallet_public_id=snapshot.wallet_public_id,
                 native_account_id=snapshot.native_account_id,
                 environment=snapshot.environment,
@@ -550,6 +576,21 @@ class KeeperTables:
                 asked_at=snapshot.created_at,
                 asked_by=snapshot.requested_by_user_public_id,
             )
+            commit_now = (now or datetime.now(UTC)).astimezone(UTC)
+            staged_mapping, staged_text = await self._settings.stage_futures_keeper_live_exit(
+                session,
+                intent.instrument,
+                intent.document,
+                intent.asked_by,
+                now=commit_now,
+            )
+            await session.commit()
+        await self._settings.publish_staged_setting(
+            FUTURES_KEEPER_LIVE_EXIT,
+            staged_mapping,
+            staged_text,
+            intent.asked_by,
+            now=commit_now,
         )
         return snapshot
 

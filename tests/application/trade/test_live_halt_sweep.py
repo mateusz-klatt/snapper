@@ -671,8 +671,62 @@ async def test_keeper_lookup_failure_never_rolls_back_ordinary_stop_cancels(
         raise TimeoutError("keeper table unavailable")
 
     monkeypatch.setattr(live_halt_sweep, "unsettled_live_keeper_openings", fail_keeper)
+    monkeypatch.setattr(live_halt_sweep, "has_live_pre_send_manual_opens", fail_keeper)
     report = await stop(halt_repo, "Stop despite keeper timeout")
     assert report.state.latched is True
     assert report.sweep_error == "TimeoutError"
+    assert [row.client_order_id for row in report.results] == ["resting-keep-committed"]
+    assert report.protection.protective_cancels_state is not None
     cancels = await _cancels(halt_repo)
     assert [row.client_order_id for row in cancels] == ["resting-keep-committed"]
+
+    held_target = halt_order("held-during-keeper-outage", status="created")
+    await add_rows(halt_repo, held_target)
+    sweeper = LiveHaltSweeper(halt_repo)
+    await sweeper.run_once()
+    held_cancel = next(
+        row
+        for row in await _cancels(halt_repo)
+        if row.client_order_id == "held-during-keeper-outage"
+    )
+    assert held_cancel.status == "awaiting_target"
+
+    own = halt_event("held-during-keeper-outage", event_type="order_accepted")
+    own.command_public_id = held_target.public_id
+    own.exchange_order_id = "venue-oid-isolated"
+    await add_rows(halt_repo, own)
+    await sweeper.run_once()
+    advanced = next(
+        row
+        for row in await _cancels(halt_repo)
+        if row.client_order_id == "held-during-keeper-outage"
+    )
+    assert advanced.exchange_order_id == "venue-oid-isolated"
+
+    failed_target = halt_order("retry-during-keeper-outage", status="accepted")
+    failed_target.exchange_order_id = "venue-oid-retry"
+    await add_rows(halt_repo, failed_target)
+    await sweeper.run_once()
+    first_cancel = next(
+        row
+        for row in await _cancels(halt_repo)
+        if row.client_order_id == "retry-during-keeper-outage"
+    )
+    async with halt_repo.session() as session:
+        await session.execute(
+            update(TradeCommand)
+            .where(TradeCommand.public_id == first_cancel.public_id)
+            .values(
+                status="rejected",
+                terminal_at=first_cancel.timestamp,
+                timestamp=first_cancel.timestamp - timedelta(seconds=60),
+            )
+        )
+        await session.commit()
+    await sweeper.run_once()
+    retries = [
+        row
+        for row in await _cancels(halt_repo)
+        if row.client_order_id == "retry-during-keeper-outage"
+    ]
+    assert len(retries) == 2

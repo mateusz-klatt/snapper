@@ -173,20 +173,22 @@ class KeeperRequest(BaseModel):
 
 
 class LiveExitIntent(BaseModel):
-    """Account- and round-scoped reduce-only early exit intent persisted alongside settings.
+    """Account-scoped reduce-only early exit intent or flat cutoff persisted in settings.
 
     Allows ``flat`` to close live strategy rounds, pre-cutover manual rounds without a
     durable request handle, and durable manual rounds after a restart even while
-    ``list_active_live_requests`` is unavailable.
+    ``list_active_live_requests`` is unavailable, as well as persisting an account- and
+    environment-scoped flat cutoff when nothing is open yet so older strategy signals
+    cannot open immediately afterward.
 
     Attributes:
         wallet_public_id: Local wallet UUID owning the keeper account.
         native_account_id: Verified Kraken Futures native account UID.
         environment: Explicit venue environment (``production`` or ``demo``).
         instrument: Canonical keeper perpetual contract.
-        trading_day: Trading day of the exact target round.
-        round_number: Exact round number (``0`` for strategy, positive for manual).
-        first_sent_client_order_id: Exact opening ``SENT`` client order ID of the round.
+        trading_day: Trading day of the exact target round, or None for cutoff-only flat.
+        round_number: Exact round number (``0`` for strategy, positive for manual), or None.
+        first_sent_client_order_id: Exact opening ``SENT`` client order ID, or None.
         asked_at: Aware UTC timestamp when the operator asked to flatten.
         asked_by: Operator identifier for the records.
     """
@@ -197,17 +199,24 @@ class LiveExitIntent(BaseModel):
     native_account_id: str = Field(min_length=1, max_length=128)
     environment: Literal["production", "demo"]
     instrument: str
-    trading_day: date
-    round_number: int = Field(ge=0)
-    first_sent_client_order_id: str = Field(min_length=1, max_length=64)
+    trading_day: date | None = None
+    round_number: int | None = Field(default=None, ge=0)
+    first_sent_client_order_id: str | None = Field(default=None, min_length=1, max_length=64)
     asked_at: AwareDatetime
     asked_by: str = Field(min_length=1, max_length=64)
 
     @model_validator(mode="after")
     def _is_valid_contract(self) -> Self:
-        """Refuse an unknown contract."""
+        """Refuse an unknown contract or partially specified round target."""
         if self.instrument not in KEEPER_CONTRACTS:
             raise ValueError(f"{self.instrument} is not a contract of the target keeper")
+        round_fields = (self.trading_day, self.round_number, self.first_sent_client_order_id)
+        if any(value is None for value in round_fields) and any(
+            value is not None for value in round_fields
+        ):
+            raise ValueError(
+                "a live exit intent must specify all round fields or omit all three for a cutoff"
+            )
         return self
 
     @property
@@ -229,21 +238,30 @@ class LiveExitIntent(BaseModel):
         return f"{self.asked_by} asked for no position"
 
     def matches_round(self, scope: KeeperScope, current: KeeperRound) -> bool:
-        """Return True iff this intent names ``current`` for ``scope`` while still open.
+        """Return True iff this intent applies to open round ``current`` for ``scope``.
+
+        Round-scoped intents match only the exact day, round number, and opening CID.
+        Cutoff-only intents (written when ``flat`` ran before an opening ``SENT`` became
+        visible) match any open round whose opening ``SENT`` arrived at or before ``asked_at``.
 
         Args:
             scope: Wallet, mode, and contract of the keeper book.
             current: Candidate round from the keeper's records.
 
         Returns:
-            True only when wallet, contract, day, round number, and opening CID all match.
+            True when wallet, contract, and round target (or cutoff time) match.
         """
+        if (
+            current.is_over
+            or scope.mode != "live"
+            or self.wallet_public_id != scope.wallet_public_id
+            or self.instrument != scope.instrument
+        ):
+            return False
+        if self.trading_day is None:
+            return current.openings[0].sent_at <= self.asked_at
         return (
-            not current.is_over
-            and scope.mode == "live"
-            and self.wallet_public_id == scope.wallet_public_id
-            and self.instrument == scope.instrument
-            and current.first.trading_day == self.trading_day
+            current.first.trading_day == self.trading_day
             and current.first.round_number == self.round_number
             and current.first.client_order_id == self.first_sent_client_order_id
         )
@@ -256,9 +274,26 @@ def is_legacy_live_close(raw: JsonValue) -> bool:
         raw: Unvalidated JSON value read from ``futures_keeper_request``.
 
     Returns:
-        True only for a live close-only object (``side`` omitted or None).
+        True only for a live close-only object with explicit ``side: null``.
     """
-    return isinstance(raw, dict) and raw.get("mode") == "live" and raw.get("side") is None
+    return (
+        isinstance(raw, dict)
+        and raw.get("mode") == "live"
+        and "side" in raw
+        and raw["side"] is None
+    )
+
+
+def is_legacy_rehearsal_request(raw: JsonValue) -> bool:
+    """Return True when ``raw`` is a pre-cutover ``dry_run`` ``futures_keeper_request``.
+
+    Args:
+        raw: Unvalidated JSON value read from ``futures_keeper_request``.
+
+    Returns:
+        True only for a ``dry_run`` object carried over for ``request_for("dry_run")``.
+    """
+    return isinstance(raw, dict) and raw.get("mode") == "dry_run"
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,8 +334,7 @@ class KeeperInstructions:
             return self.request if is_legacy_live_close(self.request) else None
         if self.rehearsal is not None:
             return self.rehearsal
-        is_old = isinstance(self.request, dict) and self.request.get("mode") == "dry_run"
-        return self.request if is_old else None
+        return self.request if is_legacy_rehearsal_request(self.request) else None
 
     def seen_by(self, mode: KeeperMode) -> Self:
         """Leave out the request settings that a mode doesn't look at.

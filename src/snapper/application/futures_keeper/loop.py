@@ -68,12 +68,15 @@ from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperCredential
+from snapper.core.futures_keeper_requests import KeeperVerifiedAccount
 from snapper.core.futures_target_keeper import BLIND_LOOKS
+from snapper.core.futures_target_keeper import CLOSE_DEADLINE
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import KEEPER_CONTRACTS
 from snapper.core.futures_target_keeper import NEWS_TIME
 from snapper.core.futures_target_keeper import SEND_WINDOW
+from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import UNREAD
 from snapper.core.futures_target_keeper import KeeperLook
 from snapper.core.futures_target_keeper import KeeperMode
@@ -253,13 +256,16 @@ class _Tests:
 
     Attributes:
         requests: Active requests of the wallet, or None if nobody could read them yet.
-        key: Proven account of the loaded key, or None while nobody knows it.
+        key: Proven full DB binding of the loaded key, or None while unavailable.
         flat_times: Latest live close click time per contract, or None if never read yet.
+        account: Proven account identity of the loaded key (from DB proof or direct venue
+            key check), sufficient for reduce-only closing and scoped exit checks.
     """
 
     requests: tuple[LiveManualRequest, ...] | None = ()
     key: KeeperAccountBinding | None = None
     flat_times: Mapping[str, datetime] | None = field(default_factory=dict)
+    account: KeeperAccountBinding | KeeperVerifiedAccount | None = None
 
     def find_obstacle(self, book: _Book) -> str | None:
         """Say why the open test of a contract must not be touched, or return None.
@@ -269,8 +275,9 @@ class _Tests:
         """
         if not self.requests:
             return None
+        proven = self.account if self.account is not None else self.key
         is_here = all(
-            item.is_on(self.key)
+            item.is_on(proven)
             for item in self.requests
             if item.instrument == book.scope.instrument
             and item.first_sent_client_order_id is not None
@@ -384,24 +391,35 @@ def _read_brief(instructions: KeeperInstructions, scope: KeeperScope) -> _Brief:
     return _Brief(target, request, is_wrong, live_exit)
 
 
+def _live_exit_matches_account(
+    live_exit: LiveExitIntent,
+    account: KeeperAccountBinding | KeeperVerifiedAccount | None,
+) -> bool:
+    """Return True only when ``account`` positively proves ``live_exit``'s account and env."""
+    return account is not None and (
+        account.wallet_public_id,
+        account.native_account_id,
+        account.environment,
+    ) == (
+        live_exit.wallet_public_id,
+        live_exit.native_account_id,
+        live_exit.environment,
+    )
+
+
 def _live_exit_wish(
     scope: KeeperScope,
     rounds: Sequence[KeeperRound],
     live_exit: LiveExitIntent | None,
-    key: KeeperAccountBinding | None,
+    account: KeeperAccountBinding | KeeperVerifiedAccount | None,
 ) -> KeeperWish | None:
-    """Return a round-scoped close wish when a live exit intent matches an open round."""
-    if live_exit is None:
-        return None
-    if key is not None and (key.native_account_id, key.environment) != (
-        live_exit.native_account_id,
-        live_exit.environment,
-    ):
+    """Return a round-scoped close wish only when ``account`` proves the exit's account."""
+    if live_exit is None or not _live_exit_matches_account(live_exit, account):
         return None
     matched = next((item for item in rounds if live_exit.matches_round(scope, item)), None)
     if matched is None:
         return None
-    return KeeperWish(None, live_exit.asked_at, live_exit.reason, live_exit.round_number)
+    return KeeperWish(None, live_exit.asked_at, live_exit.reason, matched.first.round_number)
 
 
 def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tuple[str, ...]:
@@ -415,13 +433,27 @@ def _name_problems(statuses: Sequence[KeeperStatus], has_database: bool) -> tupl
 
 
 def _unanswered(rounds: Sequence[KeeperRound], now: datetime) -> list[KeeperOrder]:
-    """Return the orders of open and recent rounds that Kraken gave no answer to."""
+    """Return orders without an answer in open/recent rounds plus any unknown closing order."""
     return [
         state.order
         for item in rounds
-        if item.finished_at is None or now - item.finished_at < NEWS_TIME
         for state in (*item.openings, *item.closings)
         if state.outcome is None
+        and (
+            item.finished_at is None
+            or now - item.finished_at < NEWS_TIME
+            or (state.order.purpose == "close" and state.fate == "unknown")
+        )
+    ]
+
+
+def _unanswered_closings(rounds: Sequence[KeeperRound]) -> list[KeeperRecord]:
+    """Return closing ``SENT`` records across all rounds whose fate is still unknown."""
+    return [
+        KeeperRecord(state.order, SENT, state.side, state.size, state.sent_at)
+        for item in rounds
+        for state in item.closings
+        if state.fate == "unknown"
     ]
 
 
@@ -455,9 +487,11 @@ class FuturesTargetKeeper:
         if isinstance(credential, KeeperAccountBinding):
             self._credential: KeeperCredential | None = credential.credential
             self._key: KeeperAccountBinding | None = credential
+            self._account: KeeperAccountBinding | KeeperVerifiedAccount | None = credential
         else:
             self._credential = credential
             self._key = None
+            self._account = None
         self._requests: tuple[LiveManualRequest, ...] | None = None
         self._flat_times: dict[str, datetime] | None = None
         venues: dict[KeeperMode, KeeperVenue] = {
@@ -586,7 +620,18 @@ class FuturesTargetKeeper:
                 "reading the account of the loaded key",
                 self._tables.resolve_loaded_binding(self._wallet_public_id, self._credential),
             )
-        return _Tests(self._requests, self._key, self._flat_times)
+            if self._key is not None:
+                self._account = self._key
+        if self._account is None and self._credential is not None:
+            uid = await _ask(
+                "verifying the loaded key account at Kraken",
+                self._desks["live"].venue.read_account_uid(),
+            )
+            if uid is not None:
+                self._account = KeeperVerifiedAccount(
+                    self._wallet_public_id, uid, self._credential.environment
+                )
+        return _Tests(self._requests, self._key, self._flat_times, self._account)
 
     async def _load(self, desk: _Desk) -> bool:
         """Read the records of a mode, so that the loop also knows what another one did.
@@ -713,20 +758,13 @@ class FuturesTargetKeeper:
             )
             if synced is not None:
                 manual = synced
-        if brief.live_exit is not None:
-            self._flat_times = _merge_flat_times(
-                self._flat_times, {book.scope.instrument: brief.live_exit.asked_at}
-            )
-            tests = replace(tests, flat_times=self._flat_times)
-        if manual.override_strategy:
-            wish = manual.wish
-        else:
-            exit_wish = _live_exit_wish(book.scope, rounds, brief.live_exit, tests.key)
-            if exit_wish is not None:
-                wish = exit_wish
-            else:
-                effective_signal = _signal_after_live_flat(book.scope, rounds, signal, tests)
-                wish = choose_wish(rounds, brief.request, effective_signal, now)
+        wish = self._select_wish(
+            book.scope,
+            rounds,
+            _StepContext(instructions, brief, signal, manual),
+            tests,
+            now,
+        )
         look = KeeperLook(
             now=now,
             wish=wish,
@@ -739,13 +777,60 @@ class FuturesTargetKeeper:
         )
         return rounds, look, signal, manual
 
+    def _select_wish(
+        self,
+        scope: KeeperScope,
+        rounds: tuple[KeeperRound, ...],
+        ctx: _StepContext,
+        tests: _Tests,
+        now: datetime,
+    ) -> KeeperWish | None:
+        """Choose the effective wish, prioritizing verified matching exits over stale holds."""
+        proven = tests.account if tests.account is not None else tests.key
+        effective_tests = self._apply_live_exit_cutoff(scope, ctx.brief.live_exit, proven, tests)
+        exit_wish = _live_exit_wish(scope, rounds, ctx.brief.live_exit, proven)
+        if ctx.manual.override_strategy:
+            if ctx.manual.wish is not None:
+                return ctx.manual.wish
+            return exit_wish if exit_wish is not None and not ctx.manual.is_lost else None
+        if exit_wish is not None:
+            return exit_wish
+        effective_signal = _signal_after_live_flat(scope, rounds, ctx.signal, effective_tests)
+        return choose_wish(rounds, ctx.brief.request, effective_signal, now)
+
+    def _apply_live_exit_cutoff(
+        self,
+        scope: KeeperScope,
+        live_exit: LiveExitIntent | None,
+        proven: KeeperAccountBinding | KeeperVerifiedAccount | None,
+        tests: _Tests,
+    ) -> _Tests:
+        """Merge account-verified exit cutoffs or withhold opens while account is unproven."""
+        if live_exit is None:
+            return tests
+        if _live_exit_matches_account(live_exit, proven):
+            self._flat_times = _merge_flat_times(
+                self._flat_times, {scope.instrument: live_exit.asked_at}
+            )
+            return replace(tests, flat_times=self._flat_times)
+        return replace(tests, flat_times=None) if proven is None else tests
+
     async def _collect_fills(self, desk: _Desk, book: _Book) -> None:
-        """Look for the executions of orders without an answer, and store what is missing."""
+        """Look for executions and terminal closing evidence for orders without an answer."""
         wanted = _unanswered(book.rounds, self._clock())
         fills = await _ask("reading the fills", desk.venue.read_fills(wanted)) if wanted else None
         known = {(record.order, record.event) for record in (*book.stored, *book.unsaved)}
         news = [fill for fill in fills or () if (fill.order, fill.event) not in known]
         await self._store(book, news)
+        closings = _unanswered_closings(book.rounds)
+        if not closings:
+            return
+        reconciled = await _ask(
+            "reconciling unanswered closing orders", desk.venue.reconcile_closings(closings)
+        )
+        known = {(record.order, record.event) for record in (*book.stored, *book.unsaved)}
+        extra = [rec for rec in reconciled or () if (rec.order, rec.event) not in known]
+        await self._store(book, extra)
 
     async def _store(self, book: _Book, news: Sequence[KeeperRecord]) -> None:
         """Remember records, and write down everything that the database doesn't have yet."""
@@ -756,9 +841,13 @@ class FuturesTargetKeeper:
             book.stored.extend(book.unsaved)
             book.unsaved.clear()
 
-    def _opening_deadline(self, is_opening: bool, ctx: _StepContext) -> datetime | None:
-        """Return the effective venue deadline for an opening order, clamped to strategy start."""
-        if not is_opening or ctx.manual.expires_at is None:
+    def _send_deadline(
+        self, desk: _Desk, is_opening: bool, step: KeeperRecord, ctx: _StepContext
+    ) -> datetime | None:
+        """Return the effective venue deadline for a live opening or closing order."""
+        if not is_opening:
+            return step.happened_at + CLOSE_DEADLINE if desk.mode == "live" else None
+        if ctx.manual.expires_at is None:
             return None
         assert ctx.brief.target is not None
         return min(
@@ -781,7 +870,7 @@ class FuturesTargetKeeper:
             return
         if not is_opening:
             await self._mark_manual_closing(step, manual)
-        expires_at = self._opening_deadline(is_opening, ctx)
+        expires_at = self._send_deadline(desk, is_opening, step, ctx)
         send_call = (
             desk.venue.send(step, expires_at=expires_at)
             if expires_at is not None
@@ -911,11 +1000,12 @@ class FuturesTargetKeeper:
             for item in book.rounds
         )
         newest = await _ask("reading the settings again", self._tables.read_instructions())
+        flat_clear = await self._live_flat_clear_at_fence(desk, book, newest, ctx)
         now = self._clock()
         is_same = newest is not None and (
             newest.seen_by(desk.mode) == ctx.instructions.seen_by(desk.mode)
         )
-        is_wanted = is_same and not self._end.is_set()
+        is_wanted = is_same and flat_clear and not self._end.is_set()
         within_expiry = (
             manual_open is None
             or manual_open.expires_at is None
@@ -964,3 +1054,46 @@ class FuturesTargetKeeper:
                 ),
             )
         return False
+
+    async def _live_flat_clear_at_fence(
+        self,
+        desk: _Desk,
+        book: _Book,
+        newest: KeeperInstructions | None,
+        ctx: _StepContext,
+    ) -> bool:
+        """Re-check live flat cutoffs at the final send fence before releasing an opening."""
+        if (
+            desk.mode != "live"
+            or newest is None
+            or ctx.manual.pending_open is not None
+            or ctx.signal is None
+        ):
+            return True
+        closes = await _ask(
+            "rechecking manual closes",
+            self._tables.latest_live_close_times(self._wallet_public_id),
+        )
+        if closes is None:
+            return False
+        flat_at = closes.get(book.scope.instrument)
+        if flat_at is not None and ctx.signal.decided_at <= flat_at:
+            return False
+        return self._exit_intent_allows_signal(book.scope, newest, ctx.signal)
+
+    def _exit_intent_allows_signal(
+        self,
+        scope: KeeperScope,
+        newest: KeeperInstructions,
+        signal: KeeperWish,
+    ) -> bool:
+        """Verify no matching or unproven ``LiveExitIntent`` supersedes ``signal``."""
+        newest_exit = _read_brief(newest, scope).live_exit
+        if newest_exit is None:
+            return True
+        proven = self._account if self._account is not None else self._key
+        if proven is None:
+            return False
+        if _live_exit_matches_account(newest_exit, proven):
+            return signal.decided_at > newest_exit.asked_at
+        return True

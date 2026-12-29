@@ -77,6 +77,17 @@ class _Venue:
         """Return the fills that Kraken has listed."""
         return tuple(fill for fill in self.kraken.fills if fill.order in orders)
 
+    async def reconcile_closings(
+        self, closings: Collection[KeeperRecord]
+    ) -> tuple[KeeperRecord, ...]:
+        """Return no extra outcomes in the fault simulation."""
+        _ = closings
+        return ()
+
+    async def read_account_uid(self) -> str:
+        """Simulate an unavailable direct venue key check."""
+        raise KeeperVenueError("api-keys/check: unavailable in simulation")
+
     async def send(
         self, record: KeeperRecord, *, expires_at: datetime | None = None
     ) -> KeeperAnswer:

@@ -27,6 +27,7 @@ import re
 from collections.abc import Callable
 from collections.abc import Collection
 from collections.abc import Mapping
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from dataclasses import dataclass
@@ -34,16 +35,19 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
+from hmac import compare_digest
 from http import HTTPStatus
 from threading import Lock
 from typing import Final
 from typing import cast
+from uuid import UUID
 
 from kraken.base_api import FuturesClient
 from loguru import logger
 from requests import Response
 
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import CLOSE_DEADLINE
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FILL_PREFIX
@@ -53,6 +57,7 @@ from snapper.core.futures_target_keeper import ORDER_DEADLINE
 from snapper.core.futures_target_keeper import REFUSED
 from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import SENT
+from snapper.core.futures_target_keeper import SETTLE_TIME
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperPosition
@@ -75,6 +80,12 @@ from snapper.infrastructure.network.egress_context import current_egress_identit
 type _Json = dict[str, _Json] | list[_Json] | str | Decimal | bool | None
 
 _API: Final[str] = "/derivatives/api/v3/"
+_KEY_CHECK_PATH: Final[str] = "/api/auth/v1/api-keys/v3/check"
+_FILLS_PAGE_SIZE: Final[int] = 100
+_NOT_LISTED_STATUSES: Final[frozenset[str]] = frozenset({"notfound", "invalidorderid"})
+_TERMINAL_UNFILLED_STATUSES: Final[frozenset[str]] = frozenset(
+    {"cancelled", "canceled", "rejected", "expired", "wouldnotreduceposition"}
+)
 
 _TIME_LIMIT: Final[timedelta] = timedelta(seconds=40)
 """Longest wait for one request, from the call to the reply, with the wait for its turn.
@@ -364,7 +375,9 @@ def _order_form(
     """Return the texts that Kraken gets with an order.
 
     Everything is written here, because the library would send ``True`` with a capital letter
-    and small sizes with an exponent. An order without a deadline is always reduce-only.
+    and small sizes with an exponent. An order without a deadline is always reduce-only; a
+    closing order with an explicit ``expires_at`` sends both ``reduceOnly`` and
+    ``processBefore`` so post-deadline reconciliation can prove absence.
     """
     form = {
         "orderType": "mkt",
@@ -379,7 +392,11 @@ def _order_form(
             deadline = min(deadline, expires_at.astimezone(UTC))
         deadline = deadline.astimezone(UTC)
         return form | {"processBefore": f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"}
-    return form | {"reduceOnly": "true"}
+    closing_form = form | {"reduceOnly": "true"}
+    if expires_at is not None:
+        deadline = expires_at.astimezone(UTC)
+        return closing_form | {"processBefore": f"{deadline:%Y-%m-%dT%H:%M:%S.%fZ}"}
+    return closing_form
 
 
 def _is_harmless(event: _Part) -> bool:
@@ -485,13 +502,95 @@ def _request(
     client: FuturesClient,
     method: str,
     path: str,
-    form: dict[str, str] | None = None,
+    form: dict[str, str] | dict[str, list[str]] | None = None,
     *,
     is_private: bool = True,
 ) -> Response:
     """Make one request with the library, which returns every reply as it is."""
-    reply = client.request(method, f"{_API}{path}", post_params=form, auth=is_private)
+    uri = path if path.startswith("/") else f"{_API}{path}"
+    reply = client.request(method, uri, post_params=form, auth=is_private)
     return cast(Response, reply)
+
+
+def _fills_reach_back(fill_rows: Sequence[_Part], sent_at: datetime) -> bool:
+    """Report whether Kraken's newest fills cover back past ``sent_at``."""
+    if len(fill_rows) < _FILLS_PAGE_SIZE:
+        return True
+    times = [
+        _read_time(text)
+        for row in fill_rows
+        if isinstance((text := row.fields.get("fillTime")), str)
+    ]
+    parsed = [moment for moment in times if moment is not None]
+    if len(parsed) != len(fill_rows):
+        return False
+    return min(parsed) + SETTLE_TIME <= sent_at.astimezone(UTC)
+
+
+def _is_not_listed_entry(entry: _Part, client_id: str, symbol: str) -> bool:
+    """Report whether an ``orders/status`` entry validly states Kraken does not list the order."""
+    status = entry.fields.get("status")
+    if not isinstance(status, str) or status.strip().lower() not in _NOT_LISTED_STATUSES:
+        return False
+    nested = entry.fields.get("order")
+    if nested is not None and (not isinstance(nested, dict) or bool(nested)):
+        return False
+    echoed_cid = entry.fields.get("cliOrdId")
+    if echoed_cid is not None and echoed_cid != client_id:
+        return False
+    echoed_symbol = entry.fields.get("symbol")
+    return echoed_symbol is None or (
+        isinstance(echoed_symbol, str) and echoed_symbol.upper() == symbol
+    )
+
+
+def _terminal_unfilled_reason(entry: _Part, client_id: str, symbol: str) -> str | None:
+    """Return a safe reason word if ``entry`` proves terminal zero-fill status for ``client_id``."""
+    status = entry.fields.get("status")
+    if not isinstance(status, str) or status.strip().lower() not in _TERMINAL_UNFILLED_STATUSES:
+        return None
+    raw_order = entry.fields.get("order")
+    if not isinstance(raw_order, dict) or not raw_order:
+        return None
+    if raw_order.get("cliOrdId") != client_id:
+        return None
+    raw_symbol = raw_order.get("symbol")
+    if not isinstance(raw_symbol, str) or raw_symbol.upper() != symbol:
+        return None
+    filled = raw_order.get("filled")
+    if isinstance(filled, bool) or not isinstance(filled, Decimal) or filled != 0:
+        return None
+    return status.strip()
+
+
+def _reconcile_closing_reply(
+    sent: KeeperRecord,
+    reply: _Part,
+    fill_rows: Sequence[_Part],
+) -> KeeperRecord | None:
+    """Interpret ``orders/status`` and ``fills`` for one unanswered closing order, failing closed."""
+    symbol = _SYMBOLS[sent.order.scope.instrument]
+    client_id = sent.order.client_order_id
+    server_time = reply.time("serverTime")
+    orders = reply.rows("orders")
+    if len(orders) == 1:
+        reason = _terminal_unfilled_reason(orders[0], client_id, symbol)
+        if reason is not None:
+            return KeeperRecord(sent.order, EMPTY, sent.side, _NOTHING, server_time, reason=reason)
+    is_absent = not orders or (
+        len(orders) == 1 and _is_not_listed_entry(orders[0], client_id, symbol)
+    )
+    deadline = sent.happened_at.astimezone(UTC) + CLOSE_DEADLINE
+    if is_absent and server_time > deadline and _fills_reach_back(fill_rows, sent.happened_at):
+        return KeeperRecord(
+            sent.order,
+            EMPTY,
+            sent.side,
+            _NOTHING,
+            server_time,
+            reason="not_found_after_deadline",
+        )
+    return None
 
 
 class KrakenFuturesKeeperVenue(KeeperVenue):
@@ -527,8 +626,13 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             """Make a client. Unlike a partial, this function doesn't show the key in a log."""
             return FuturesClient(api_key, api_secret, sandbox=sandbox, use_custom_exceptions=False)
 
+        def matches_key(returned: str) -> bool:
+            """Compare an echoed key against this venue's signing key without storing secrets."""
+            return compare_digest(returned.encode("utf-8"), api_key.encode("utf-8"))
+
         self._clock = clock
         self._make_client = make_client
+        self._matches_key = matches_key
         self._is_closed = False
         self._connect()
 
@@ -619,6 +723,100 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
             if isinstance(name, str) and name in wanted
         )
 
+    async def reconcile_closings(
+        self, closings: Collection[KeeperRecord]
+    ) -> tuple[KeeperRecord, ...]:
+        """Seek exact terminal venue evidence for unanswered closing orders.
+
+        Queries Kraken's fills first and then ``orders/status`` for each remaining closing
+        order. Emits ``EMPTY`` only when Kraken returns explicit terminal zero-fill status or
+        authoritative not-listed absence strictly after ``sent.happened_at + CLOSE_DEADLINE``
+        with complete fill-history coverage. Fails closed on any ambiguity or error.
+
+        Args:
+            closings: Unanswered closing ``SENT`` records to reconcile.
+
+        Returns:
+            Proven fill or ``EMPTY`` records for the reconciled closing orders.
+
+        Raises:
+            KeeperVenueError: When Kraken's fills reply cannot be read.
+        """
+        if not closings:
+            return ()
+        _, fills_reply = await self._read("fills")
+        fill_rows = fills_reply.rows("fills")
+        by_cid = {sent.order.client_order_id: sent for sent in closings}
+        found_fills = [
+            _read_fill(row, by_cid[name].order)
+            for row in fill_rows
+            if isinstance((name := row.fields.get("cliOrdId")), str) and name in by_cid
+        ]
+        filled_cids = {record.order.client_order_id for record in found_fills}
+        settled: list[KeeperRecord] = list(found_fills)
+        for sent in closings:
+            cid = sent.order.client_order_id
+            if cid in filled_cids or sent.order.scope.instrument not in _SYMBOLS:
+                continue
+            status_reply = await self._read_order_status(cid)
+            if status_reply is None:
+                continue
+            outcome = _reconcile_closing_reply(sent, status_reply, fill_rows)
+            if outcome is not None:
+                settled.append(outcome)
+        return tuple(settled)
+
+    async def _read_order_status(self, client_order_id: str) -> _Part | None:
+        """Query ``orders/status`` for one client order ID, returning None on any error."""
+
+        def post(client: FuturesClient) -> Response:
+            """Query Kraken Futures order status for one client order ID."""
+            return _request(client, "POST", "orders/status", {"cliOrdIds": [client_order_id]})
+
+        response = await self._call("orders/status", "private_idempotent_read", post)
+        if isinstance(response, _NoReply):
+            return None
+        try:
+            return _open_reply("orders/status", response)
+        except KeeperVenueError:
+            return None
+
+    async def read_account_uid(self) -> str:
+        """Verify the loaded API key directly with Kraken and return its native account UID.
+
+        Verifies the echoed ``apiKey`` in memory with constant-time comparison before
+        extracting ``accountUid`` and never logs or quotes the response body.
+
+        Returns:
+            Canonical Kraken Futures native account UUID belonging to the signing key.
+
+        Raises:
+            KeeperVenueError: If the key check fails, echoes another key, or lacks a valid UUID.
+        """
+
+        def ask(client: FuturesClient) -> Response:
+            """Request the signed key identity check from Kraken Futures."""
+            return _request(client, "GET", _KEY_CHECK_PATH, is_private=True)
+
+        response = await self._call("api-keys/check", "private_idempotent_read", ask)
+        if isinstance(response, _NoReply):
+            raise KeeperVenueError(f"api-keys/check: no reply, {response.error}")
+        if response.status_code != HTTPStatus.OK:
+            raise KeeperVenueError("api-keys/check: the HTTP status is not OK")
+        decoded = _decode(response.content)
+        if not isinstance(decoded, dict):
+            raise KeeperVenueError("api-keys/check: the reply is not a JSON object")
+        returned_key = decoded.get("apiKey")
+        if not isinstance(returned_key, str) or not self._matches_key(returned_key):
+            raise KeeperVenueError("api-keys/check: echoed key does not match the loaded key")
+        account_uid = decoded.get("accountUid")
+        if not isinstance(account_uid, str):
+            raise KeeperVenueError("api-keys/check: accountUid is missing")
+        try:
+            return str(UUID(account_uid))
+        except ValueError:
+            raise KeeperVenueError("api-keys/check: accountUid is not a UUID") from None
+
     async def send(
         self, record: KeeperRecord, *, expires_at: datetime | None = None
     ) -> KeeperAnswer:
@@ -688,6 +886,12 @@ class KrakenFuturesKeeperVenue(KeeperVenue):
         if record.order.purpose == "open" and (
             now - record.happened_at > SEND_WINDOW
             or (expires_at is not None and now.astimezone(UTC) >= expires_at.astimezone(UTC))
+        ):
+            return None
+        if (
+            record.order.purpose == "close"
+            and expires_at is not None
+            and now.astimezone(UTC) >= expires_at.astimezone(UTC)
         ):
             return None
         return _request(

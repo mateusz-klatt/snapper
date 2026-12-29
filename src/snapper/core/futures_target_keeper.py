@@ -94,7 +94,14 @@ A closing order has no such limit, because late is better than never.
 ORDER_DEADLINE: Final[timedelta] = timedelta(seconds=10)
 """Time that Kraken gets to process an opening order after it has left.
 
-A closing order has no deadline. A wrong clock must never keep a position open.
+A closing order has no short opening deadline. A wrong clock must never keep a position open.
+"""
+
+CLOSE_DEADLINE: Final[timedelta] = timedelta(minutes=2)
+"""Venue-enforced processing deadline attached to live closing orders sent by the loop.
+
+Long enough to survive route retries and normal clock skew while letting post-deadline
+reconciliation prove that an unanswered dropped close can never execute later.
 """
 
 ORDER_PAUSE: Final[timedelta] = timedelta(seconds=15)

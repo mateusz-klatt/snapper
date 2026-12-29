@@ -663,9 +663,15 @@ class LiveHaltPagingScanner:
                     episode.latched_at,
                 )
         await self._page_contradicted(reference)
-        await self._page_unknown_keeper_openings(
-            reference, halt_latched=any(ep.active for ep in episodes)
-        )
+        try:
+            await self._page_unknown_keeper_openings(
+                reference, halt_latched=any(ep.active for ep in episodes)
+            )
+        except Exception as exc:
+            logger.error(
+                "live_halt_paging: keeper opening scan failed, continuing ordinary follow-up: {}",
+                type(exc).__name__,
+            )
         if recipients:
             await self._follow_up(episodes, recipients, reference)
 

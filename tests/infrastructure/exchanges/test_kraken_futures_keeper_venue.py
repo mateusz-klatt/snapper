@@ -47,6 +47,7 @@ from urllib3.response import HTTPResponse
 import snapper.infrastructure.exchanges.kraken_futures_keeper_venue as module
 import snapper.infrastructure.exchanges.kraken_rest_egress as routing
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import CLOSE_DEADLINE
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import FINISHED
@@ -1933,3 +1934,237 @@ async def test_the_real_system_and_the_real_clock_are_the_default() -> None:
     assert venue._client.url == "https://futures.kraken.com"
     assert before <= venue._clock() <= datetime.now(UTC)
     venue.close()
+
+
+async def test_read_account_uid_verifies_echoed_key_and_fails_closed(
+    scene: _Scene, log: list[str]
+) -> None:
+    """Verify loaded signing key identity directly with Kraken without logging secrets.
+
+    Given: Kraken ``/api/auth/v1/api-keys/v3/check`` replies covering a matching key, a
+        mismatched echoed key, HTTP 500, non-object JSON, missing/invalid UUID, and timeout.
+    When: ``KrakenFuturesKeeperVenue.read_account_uid`` runs.
+    Then: Only the matching key returns the canonical account UUID, every other shape raises
+        ``KeeperVenueError``, and the signing key never appears in logs.
+    """
+    uid = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
+    path = "/api/auth/v1/api-keys/v3/check"
+    scene.reply(path, {"apiKey": _KEY, "accountUid": uid.upper()})
+    with _as_executor():
+        assert await scene.venue.read_account_uid() == uid
+
+    for bad_reply in (
+        {"apiKey": "other-key", "accountUid": uid},
+        (500, {"apiKey": _KEY, "accountUid": uid}),
+        b"[]",
+        {"apiKey": _KEY},
+        {"apiKey": _KEY, "accountUid": "not-a-uuid"},
+        ReadTimeout("timeout"),
+    ):
+        scene.reply(path, bad_reply)
+        with _as_executor(), pytest.raises(KeeperVenueError):
+            await scene.venue.read_account_uid()
+
+    assert _KEY not in "".join(log)
+
+
+async def test_closing_order_with_expires_at_and_reconcile_closings(scene: _Scene) -> None:
+    """Attach venue-enforced expiry to live closes and reconcile unanswered closings safely.
+
+    Given: A closing order sent with ``expires_at``, plus unanswered closing orders queried
+        against ``fills`` and ``orders/status`` across terminal zero-fill, pre-deadline
+        absence, post-deadline absence with complete vs truncated fill history, matching
+        fills, working status, and transport errors.
+    When: ``send(..., expires_at=...)`` and ``reconcile_closings(...)`` run.
+    Then: Live closes send both ``reduceOnly=true`` and ``processBefore`` (or expire before
+        send if already past ``expires_at``), and ``reconcile_closings`` produces ``EMPTY``
+        only on explicit terminal zero-fill evidence or post-deadline absence with complete
+        fill coverage.
+    """
+    scene.reply("sendorder", _status("filled", _execution(0.018, 3000.5, reduce_only=True)))
+    deadline = _NOW + CLOSE_DEADLINE
+    with _as_executor():
+        sent_ok = await scene.venue.send(_sent(_CLOSE), expires_at=deadline)
+    assert sent_ok.record is not None and sent_ok.record.event == ACCEPTED
+    body = str(scene.kraken.requests[-1].body)
+    assert "reduceOnly=true" in body and "processBefore=2026-01-05T08%3A32%3A15.250000Z" in body
+
+    scene.kraken.requests.clear()
+    with _as_executor():
+        expired = await scene.venue.send(_sent(_CLOSE), expires_at=_NOW)
+    assert expired.record is not None and expired.record.event == EXPIRED
+    assert not scene.kraken.requests
+
+    sent_close = _sent(_CLOSE)
+    cid = sent_close.order.client_order_id
+    with _as_executor():
+        assert await scene.venue.reconcile_closings(()) == ()
+
+    scene.reply("fills", _ok(fills=[]))
+    scene.reply(
+        "orders/status",
+        _ok(
+            orders=[
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0},
+                }
+            ]
+        ),
+    )
+    with _as_executor():
+        [term] = await scene.venue.reconcile_closings([sent_close])
+    assert (term.order, term.event, term.size, term.reason) == (
+        _CLOSE,
+        EMPTY,
+        Decimal(0),
+        "cancelled",
+    )
+
+    scene.reply("orders/status", _ok(orders=[]))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([sent_close]) == ()
+
+    after_deadline = (_NOW + CLOSE_DEADLINE + timedelta(seconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    scene.reply(
+        "orders/status",
+        {"result": "success", "serverTime": after_deadline, "orders": [{"status": "notFound"}]},
+    )
+    with _as_executor():
+        [absent] = await scene.venue.reconcile_closings([sent_close])
+    assert (absent.order, absent.event, absent.reason) == (
+        _CLOSE,
+        EMPTY,
+        "not_found_after_deadline",
+    )
+
+    newer_fills = [
+        _fill(
+            fill_id=f"other-{idx}",
+            cliOrdId=f"other-cid-{idx}",
+            fillTime="2026-01-05T08:31:00.000Z",
+        )
+        for idx in range(100)
+    ]
+    scene.reply("fills", _ok(fills=newer_fills))
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([sent_close]) == ()
+
+    older_fills = [
+        *newer_fills[:-1],
+        _fill(fill_id="older-99", cliOrdId="older-cid", fillTime="2026-01-05T08:20:00.000Z"),
+    ]
+    scene.reply("fills", _ok(fills=older_fills))
+    with _as_executor():
+        [covered] = await scene.venue.reconcile_closings([sent_close])
+    assert covered.event == EMPTY
+
+    scene.reply(
+        "fills",
+        _ok(fills=[_fill(fill_id="close-fill", cliOrdId=cid, side="sell", size=0.018)]),
+    )
+    with _as_executor():
+        [filled] = await scene.venue.reconcile_closings([sent_close])
+    assert filled.event == "fill:close-fill"
+
+
+async def test_reconcile_closings_fails_closed_on_ambiguous_replies(scene: _Scene) -> None:
+    """Keep unanswered closing orders unsettled on ambiguous, incomplete, or errored replies.
+
+    Given: An unanswered closing order facing malformed fill timestamps, non-terminal or
+        partially-filled order statuses, mismatched IDs or symbols, populated not-found
+        entries, and transport errors.
+    When: ``reconcile_closings`` inspects each reply.
+    Then: Every ambiguous reply returns no settled outcome.
+    """
+    sent_close = _sent(_CLOSE)
+    cid = sent_close.order.client_order_id
+    after_deadline = (_NOW + CLOSE_DEADLINE + timedelta(seconds=1)).strftime(
+        "%Y-%m-%dT%H:%M:%S.%fZ"
+    )
+    malformed_fills = [
+        *[
+            _fill(
+                fill_id=f"other-{idx}",
+                cliOrdId=f"other-cid-{idx}",
+                fillTime="2026-01-05T08:31:00.000Z",
+            )
+            for idx in range(99)
+        ],
+        _fill(fill_id="bad-99", cliOrdId="bad-cid", fillTime="not-a-timestamp"),
+    ]
+    scene.reply("fills", _ok(fills=malformed_fills))
+    scene.reply("orders/status", {"result": "success", "serverTime": after_deadline, "orders": []})
+    with _as_executor():
+        assert await scene.venue.reconcile_closings([sent_close]) == ()
+
+    scene.reply("fills", _ok(fills=[]))
+    for ambiguous in (
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "untouched",
+                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0},
+                }
+            ],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {},
+                }
+            ],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": "other", "symbol": "PF_ETHUSD", "filled": 0},
+                }
+            ],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": cid, "symbol": "PF_XBTUSD", "filled": 0},
+                }
+            ],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [
+                {
+                    "status": "cancelled",
+                    "order": {"cliOrdId": cid, "symbol": "PF_ETHUSD", "filled": 0.01},
+                }
+            ],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [{"status": "notFound", "order": {"cliOrdId": cid}}],
+        },
+        {
+            "result": "success",
+            "serverTime": after_deadline,
+            "orders": [{"status": "notFound", "cliOrdId": "other"}],
+        },
+        (500, {"error": "down"}),
+        ReadTimeout("timeout"),
+    ):
+        scene.reply("orders/status", ambiguous)
+        with _as_executor():
+            assert await scene.venue.reconcile_closings([sent_close]) == ()

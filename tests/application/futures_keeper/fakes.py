@@ -1,5 +1,6 @@
 """A database, a Kraken and a clock for the tests of the futures target keeper's loop."""
 
+import json
 from collections.abc import Collection
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -13,8 +14,11 @@ from typing import override
 from uuid import uuid7
 from zoneinfo import ZoneInfo
 
+from sqlalchemy.ext.asyncio import AsyncSession
+
 from snapper.application.futures_keeper.database import KeeperTables
 from snapper.application.futures_keeper.database import LiveManualRequest
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import KeeperInstructions
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.application.futures_keeper.settings import KeeperTarget
@@ -40,6 +44,7 @@ from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import ACCEPTED
+from snapper.core.futures_target_keeper import CLOSE_DEADLINE
 from snapper.core.futures_target_keeper import EMPTY
 from snapper.core.futures_target_keeper import FILL_PREFIX
 from snapper.core.futures_target_keeper import FINISHED
@@ -156,6 +161,38 @@ class FakeSettings(SettingsService):
         self.values[key] = value
         self.writers[key] = updated_by
 
+    @override
+    async def stage_futures_keeper_live_exit(
+        self,
+        session: AsyncSession,
+        instrument: str,
+        intent: JsonObject,
+        updated_by: str,
+        *,
+        now: datetime,
+    ) -> tuple[JsonObject, str]:
+        """Prepare the merged exit mapping in memory without publishing before commit."""
+        _ = (session, updated_by, now)
+        existing = self.values.get(FUTURES_KEEPER_LIVE_EXIT)
+        mapping: JsonObject = dict(existing) if isinstance(existing, dict) else {}
+        mapping[instrument] = intent
+        return mapping, json.dumps(mapping)
+
+    @override
+    async def publish_staged_setting(
+        self,
+        key: str,
+        value: JsonValue,
+        serialized: str,
+        updated_by: str,
+        *,
+        now: datetime,
+    ) -> None:
+        """Publish the staged setting after the caller's database commit succeeds."""
+        _ = (serialized, now)
+        self.values[key] = value
+        self.writers[key] = updated_by
+
 
 class FakeTables(KeeperTables):
     """The database side in memory.
@@ -178,6 +215,7 @@ class FakeTables(KeeperTables):
         self.records: list[KeeperRecord] = []
         self.manual_requests: dict[str, LiveManualRequest] = {}
         self.live_binding = default_live_binding()
+        self.exit_binding: KeeperAccountBinding | None = None
         self.proofs = [default_live_binding()]
         self.failures: set[str] = set()
         self.stop_latched = False
@@ -288,6 +326,17 @@ class FakeTables(KeeperTables):
         """Return the configured synthetic binding."""
         self.answer("resolve_live_binding")
         return self.live_binding
+
+    @override
+    async def resolve_live_exit_binding(
+        self,
+        *,
+        wallet_public_id: str | None = None,
+        environment: KeeperRequestEnvironment | None = None,
+    ) -> KeeperAccountBinding:
+        """Return the configured exit binding (falling back to ``live_binding``)."""
+        self.answer("resolve_live_exit_binding")
+        return self.exit_binding if self.exit_binding is not None else self.live_binding
 
     @override
     async def resolve_loaded_binding(
@@ -745,6 +794,7 @@ class FakeKraken:
         self.failures: set[str] = set()
         self.problem: str | None = None
         self.delay_no_reply: bool = False
+        self.account_uid: str | None = None
 
     def answer(self, method: str) -> None:
         """Fail if the test wants this method to fail."""
@@ -767,6 +817,36 @@ class FakeKraken:
         self.answer("read_fills")
         self.asked.append(list(orders))
         return tuple(fill for fill in self.fills if fill.order in orders)
+
+    async def reconcile_closings(
+        self, closings: Collection[KeeperRecord]
+    ) -> tuple[KeeperRecord, ...]:
+        """Reconcile unanswered closing orders once past ``CLOSE_DEADLINE``."""
+        self.answer("reconcile_closings")
+        settled: list[KeeperRecord] = []
+        for sent in closings:
+            matched = [fill for fill in self.fills if fill.order == sent.order]
+            if matched:
+                settled.extend(matched)
+            elif self.clock() > sent.happened_at + CLOSE_DEADLINE:
+                settled.append(
+                    KeeperRecord(
+                        sent.order,
+                        EMPTY,
+                        sent.side,
+                        NOTHING,
+                        self.clock(),
+                        reason="not_found_after_deadline",
+                    )
+                )
+        return tuple(settled)
+
+    async def read_account_uid(self) -> str:
+        """Return the simulated Kraken native account UID when configured for the test."""
+        self.answer("read_account_uid")
+        if self.account_uid is None:
+            raise KeeperVenueError("read_account_uid not configured")
+        return self.account_uid
 
     async def send(
         self, record: KeeperRecord, *, expires_at: datetime | None = None

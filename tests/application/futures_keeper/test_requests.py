@@ -23,6 +23,7 @@ from snapper.application.futures_keeper.requests import KeeperRequestUnknownErro
 from snapper.application.futures_keeper.requests import describe
 from snapper.application.futures_keeper.settings import KeeperRequest
 from snapper.core.futures_keeper_requests import OPENING_UNKNOWN_REASON
+from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_target_keeper import ACCEPTED
 from snapper.core.futures_target_keeper import FINISHED
 from snapper.core.futures_target_keeper import SENT
@@ -33,6 +34,7 @@ from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
 from snapper.core.json_types import JsonObject
 from snapper.core.types import TradeSideEnum
+from snapper.data.futures_keeper_request_store import KeeperNow
 from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOADED
@@ -427,6 +429,66 @@ async def test_closing_during_an_opening_order_is_final_in_rehearsal(
     for _ in range(10):
         await office.wait(5)
     assert all(item.is_over for item in (await office.desk.read()).of("dry_run", ETH))
+
+
+@pytest.mark.parametrize("during_fence", [False, True], ids=["before-open", "at-send-fence"])
+async def test_live_flat_persists_cutoff_and_suppresses_older_strategy_signal(
+    office: Office, monkeypatch: pytest.MonkeyPatch, during_fence: bool
+) -> None:
+    """Persist an account-scoped cutoff on live ``flat`` even when no round is open yet.
+
+    Given: A live strategy signal from 09:20 before its opening ``SENT`` is visible (either
+        before the pass starts or racing at the final ``_may_open`` send fence), and a
+        rotated-credential scenario where ``resolve_live_binding`` fails while
+        ``resolve_live_exit_binding`` succeeds.
+    When: An operator runs ``KeeperDesk.close`` in live mode, and subsequent passes run
+        with the 09:20 signal and later with a fresh 09:35 signal.
+    Then: ``close`` succeeds across credential rotation, returns ``Nothing was open.`` while
+        persisting a cutoff-only ``LiveExitIntent`` that blocks the 09:20 signal (even across
+        the send fence), and allows a newer 09:35 signal to open normally.
+    """
+    office.clock.move_to("09:30")
+    office.tables.signal = KeeperWish(BUY, at("09:20"), "older strategy")
+    office.tables.failures.add("resolve_live_binding")
+    if during_fence:
+        real_claim = office.tables.claim_live_opening
+        fired = False
+
+        async def click_flat_at_fence(
+            record: KeeperRecord,
+            *,
+            manual_request_id: str | None = None,
+            key: KeeperAccountBinding | None = None,
+            now: KeeperNow | None = None,
+        ) -> bool:
+            """Click live ``flat`` right before the opening ``SENT`` commits, then let fence run."""
+            nonlocal fired
+            if not fired:
+                fired = True
+                office.clock.move_to("09:30:01")
+                assert (
+                    await office.desk.close(office.request(None, mode="live"))
+                    == "Nothing was open."
+                )
+            return await real_claim(record, manual_request_id=manual_request_id, key=key, now=now)
+
+        monkeypatch.setattr(office.tables, "claim_live_opening", click_flat_at_fence)
+        await office.loop.make_pass()
+        assert not office.kraken.sent
+        assert office.kraken.sizes[ETH] == 0
+    else:
+        assert await office.desk.close(office.request(None, mode="live")) == "Nothing was open."
+        await office.loop.make_pass()
+        assert not office.kraken.sent
+
+    office.clock.move_to("09:31")
+    await office.loop.make_pass()
+    assert office.kraken.sizes[ETH] == 0
+
+    office.clock.move_to("09:36")
+    office.tables.signal = KeeperWish(BUY, at("09:35"), "newer strategy")
+    await office.loop.make_pass()
+    assert office.kraken.sizes[ETH] > 0
 
 
 async def test_closing_asks_again_for_a_newer_round_in_rehearsal(office: Office) -> None:

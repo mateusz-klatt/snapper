@@ -67,7 +67,10 @@ async def test_only_position_and_account_are_played(kraken: FakeKraken) -> None:
     assert await venue.read_position(BTC) == KeeperPosition(NOTHING, NOW, NOW, 1)
     account = KeeperAccount(NOW, 0, REHEARSAL_EQUITY_USD, PRICE, NOW)
     assert await venue.read_account(ETH) == account
+    kraken.account_uid = "01975a8b-3c7d-7000-8000-000000000099"
     assert await venue.read_fills([_order("open", TradeSideEnum.BUY).order]) == ()
+    assert await venue.reconcile_closings([_order("close", TradeSideEnum.SELL)]) == ()
+    assert await venue.read_account_uid() == kraken.account_uid
     assert kraken.asked == []
 
 

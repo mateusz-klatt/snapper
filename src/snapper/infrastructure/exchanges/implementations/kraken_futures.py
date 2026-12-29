@@ -151,6 +151,7 @@ from snapper.infrastructure.exchanges.kraken_sdk_patches import apply_kraken_ws_
 from snapper.infrastructure.exchanges.kraken_sdk_patches import force_close_ws_client
 from snapper.infrastructure.exchanges.kraken_sdk_patches import start_kraken_ws
 from snapper.infrastructure.exchanges.native_balance_source import NativeBalanceProfileObservation
+from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyProofReference
 from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyToken
 from snapper.infrastructure.exchanges.private_socket_authentication import PrivateRuntimeSelection
 from snapper.infrastructure.symbols.functions import is_market_data_channel_available
@@ -1265,6 +1266,7 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
     """
 
     _prepared_private_source_token: PreparedKeyToken | None = None
+    _prepared_private_owner_proof: PreparedKeyProofReference | None = None
     _private_frame_sink_factory: _PrivateFrameSinkFactory | None = None
     _candle_venue = "Kraken Futures"
     supports_websocket_executions: bool = False
@@ -2145,15 +2147,30 @@ class KrakenFuturesExchangeClient(QueuedCandleStream, ExchangeClientBase):
         selected = self.execution_client_selection()
         if self._private_ws_client is not None or user is None or selected is None:
             raise RuntimeError("Prepared private ownership requires the original fresh client")
-        token.assert_prepared_key(user, selected, self._api_key, datetime.now(UTC))
+        reference = token.assert_prepared_key(user, selected, self._api_key, datetime.now(UTC))
         if self._prepared_private_source_token is not token:
             self._clear_prepared_private_owner()
             self._prepared_private_source_token = token
+        self._prepared_private_owner_proof = reference
+
+    def prepared_private_owner_proof(self) -> PreparedKeyProofReference | None:
+        """Return the committed public identity proof reference prepared for this client.
+
+        Returns:
+            Immutable :class:`PreparedKeyProofReference` for the loaded key, or None if
+            private owner preparation has not completed or has been cleared.
+        """
+        return (
+            None
+            if self._prepared_private_owner_proof is None
+            else self._prepared_private_owner_proof.model_copy(deep=True)
+        )
 
     def _clear_prepared_private_owner(self) -> None:
         """Close only this instance's pending/active token after socket teardown, preserving old tickets."""
         token = self._prepared_private_source_token
         self._prepared_private_source_token = None
+        self._prepared_private_owner_proof = None
         if token is not None:
             token.close()
 

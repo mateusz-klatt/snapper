@@ -394,22 +394,20 @@ async def test_delayed_unexecuted_close_blocks_fresh_same_side_reentry_until_set
     assert floor.kraken.sizes[ETH] == 0
     assert floor.end == ("closed", None)
 
-    floor.tables.signal = KeeperWish(BUY, at("13:30"), "fresh buy after flat")
+    floor.tables.signal = KeeperWish(BUY, at("13:28:58"), "fresh buy after flat")
     sent_before_signal = len(floor.kraken.sent)
-    status = await floor.pass_at("13:30:10")
+    status = await floor.pass_at("13:29:00")
     assert status.note == "a closing order from an earlier round is still unsettled"
     assert len(floor.kraken.sent) == sent_before_signal
     assert floor.kraken.sizes[ETH] == 0
 
     floor.start(LOADED)
-    status = await floor.pass_at("13:30:30")
+    status = await floor.pass_at("13:29:05")
     assert status.note == "a closing order from an earlier round is still unsettled"
     assert len(floor.kraken.sent) == sent_before_signal
 
-    floor.tables.records.append(
-        KeeperRecord(delayed_close, EMPTY, SELL, Decimal(0), at("13:31"), PRICE)
-    )
-    await floor.pass_at("13:31:10")
+    await floor.pass_at("13:29:15")
+    assert any(rec.order == delayed_close and rec.event == EMPTY for rec in floor.tables.records)
     assert len(floor.kraken.sent) == sent_before_signal + 1
     assert floor.kraken.sizes[ETH] == LOT
 
@@ -417,48 +415,75 @@ async def test_delayed_unexecuted_close_blocks_fresh_same_side_reentry_until_set
 async def test_early_flat_closes_after_restart_when_active_requests_cannot_be_read(
     floor: _Floor,
 ) -> None:
-    """Close an open test early after restart even if ``list_active_live_requests`` fails.
+    """Close an open test early only when account is positively proven, even with cached parent.
 
-    Given: An open live manual test queued to close early via ``flat``, followed by a
-        restart before the loop sees the close and failures on active-request reads.
-    When: A restarted loop runs well before the test's scheduled close time (both with a
-        foreign binding and with the account's own key).
-    Then: A foreign key never acts on the exit intent, while the account's own key closes
-        immediately via the persisted account-bound ``LiveExitIntent`` and reconciles both
-        durable rows to ``closed`` once reads recover.
+    Given: An open live manual test queued to close early via ``flat``, tested across
+        (1) restart with active-request AND loaded-key proof reads failing (unproven),
+        (2) foreign binding handover, (3) cached open parent when active-request reads fail,
+        and (4) restarted matching account key.
+    When: Each loop runs well before the test's scheduled close time.
+    Then: Neither an unproven key nor a foreign key sends a close order, while a verified
+        matching key closes immediately—even over a stale cached open parent—and reconciles
+        both durable rows to ``closed`` once reads recover.
     """
     await floor.ask()
     await floor.pass_at("12:00:05")
     floor.clock.move_to("12:05")
     close_id = await floor.ask_to_close()
 
-    floor.start(FOREIGN)
     floor.tables.failures.update({"list_active_live_requests", "latest_live_close_times"})
-    await floor.pass_at("12:05:10")
-    assert floor.kraken.sizes[ETH] == SIZE
-
-    floor.start(LOADED)
-    await floor.pass_at("12:05:20", "12:06:30", "12:06:50")
+    await floor.pass_at("12:05:06")
     assert floor.kraken.sizes[ETH] == 0
     assert floor.clock() < at("13:00")
 
     floor.tables.failures.clear()
-    await floor.pass_at("12:07:10")
+    await floor.pass_at("12:06:15", "12:06:35")
     assert floor.end == ("closed", None)
     assert floor.tables.manual_requests[close_id].status == "closed"
+
+    floor.clock.move_to("12:10")
+    await floor.ask()
+    await floor.pass_at("12:10:05")
+    floor.clock.move_to("12:15")
+    close_id2 = await floor.ask_to_close()
+
+    floor.start(LOADED)
+    floor.tables.failures.update(
+        {"list_active_live_requests", "latest_live_close_times", "resolve_loaded_binding"}
+    )
+    sent_before_unproven = len(floor.kraken.sent)
+    await floor.pass_at("12:15:10")
+    assert len(floor.kraken.sent) == sent_before_unproven
+    assert floor.kraken.sizes[ETH] == SIZE
+
+    floor.start(FOREIGN)
+    await floor.pass_at("12:15:15")
+    assert len(floor.kraken.sent) == sent_before_unproven
+    assert floor.kraken.sizes[ETH] == SIZE
+
+    floor.start(LOADED)
+    floor.kraken.account_uid = default_live_binding().native_account_id
+    await floor.pass_at("12:15:20", "12:16:30", "12:16:50")
+    assert floor.kraken.sizes[ETH] == 0
+    assert floor.clock() < at("13:10")
+
+    floor.tables.failures.clear()
+    await floor.pass_at("12:17:10")
+    assert floor.end == ("closed", None)
+    assert floor.tables.manual_requests[close_id2].status == "closed"
 
 
 async def test_same_account_key_rotation_handover_closes_on_time_without_proof_lookup(
     floor: _Floor,
 ) -> None:
-    """Proceed with a due close after same-account key rotation when proof lookup is down.
+    """Proceed with a due close after same-account key rotation when DB proof lookup is down.
 
     Given: An open manual test followed by same-account key rotation (``ROTATED``) and
-        restart handing over the verified binding while proof lookup fails.
-    When: The test reaches its scheduled exit time (and also when a foreign binding is
-        handed over).
-    Then: A foreign handover still blocks with ``account_unproven``, whereas the rotated
-        same-account handover closes immediately on schedule without waiting for proof reads.
+        restart with DB proof lookup failing (both with startup handover and via direct
+        venue key-account verification).
+    When: The test reaches its scheduled exit time for foreign vs same-account keys.
+    Then: Foreign handovers and foreign direct venue checks block with ``account_unproven``,
+        whereas a rotated same-account key closes immediately on schedule without DB proofs.
     """
     await floor.ask()
     await floor.pass_at("12:00:05")
@@ -471,7 +496,14 @@ async def test_same_account_key_rotation_handover_closes_on_time_without_proof_l
     assert blocked.troubles == (ACCOUNT_UNPROVEN,)
     assert ETH not in floor.kraken.looks
 
-    floor.start(ROTATED)
+    floor.start(ROTATED.credential)
+    floor.kraken.account_uid = FOREIGN.native_account_id
+    blocked_direct = await floor.pass_at("13:01:30")
+    assert blocked_direct.troubles == (ACCOUNT_UNPROVEN,)
+    assert ETH not in floor.kraken.looks
+
+    floor.start(ROTATED.credential)
+    floor.kraken.account_uid = ROTATED.native_account_id
     status = await floor.pass_at("13:02", "13:03:10", "13:03:30")
     assert ACCOUNT_UNPROVEN not in status.troubles
     assert floor.kraken.sizes[ETH] == 0

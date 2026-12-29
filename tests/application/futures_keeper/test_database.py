@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
@@ -28,15 +29,20 @@ from snapper.application.futures_keeper.settings import LiveExitIntent
 from snapper.application.futures_keeper.settings import read_live_exit
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
+from snapper.application.services.settings import SettingsService
 from snapper.application.trade.live_halt import LiveHaltActor
 from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
 from snapper.application.trade.live_halt import read_fenced_live_halt
+from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
+from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
 from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
+from snapper.core.futures_target_keeper import KeeperScope
 from snapper.core.futures_target_keeper import KeeperWish
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
@@ -52,9 +58,11 @@ from tests.application.futures_keeper.fakes import BTC
 from tests.application.futures_keeper.fakes import ETH
 from tests.application.futures_keeper.fakes import LOT
 from tests.application.futures_keeper.fakes import MIDNIGHT
+from tests.application.futures_keeper.fakes import OWNER_ACTOR
 from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import at
+from tests.application.futures_keeper.fakes import default_live_binding
 from tests.application.futures_keeper.fakes import scope_of
 from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
 from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
@@ -505,6 +513,28 @@ async def test_legacy_live_close_carries_through_and_live_exit_persists(
     assert instructions.request == legacy_close
     assert instructions.request_for("live") == legacy_close
 
+    settings.values[FUTURES_KEEPER_REQUEST] = {
+        "instrument": ETH,
+        "mode": "live",
+        "asked_at": at("10:00").isoformat(),
+        "asked_by": "missing-side",
+    }
+    assert (await tables.read_instructions()).request is None
+
+    legacy_rehearsal_close = {
+        "instrument": ETH,
+        "mode": "dry_run",
+        "side": None,
+        "size": None,
+        "asked_at": at("10:00").isoformat(),
+        "asked_by": "pre-upgrade-rehearsal",
+    }
+    settings.values[FUTURES_KEEPER_REQUEST] = legacy_rehearsal_close
+    rehearsal_instructions = await tables.read_instructions()
+    assert rehearsal_instructions.request == legacy_rehearsal_close
+    assert rehearsal_instructions.request_for("dry_run") == legacy_rehearsal_close
+    assert rehearsal_instructions.request_for("live") is None
+
     intent = LiveExitIntent(
         wallet_public_id=scope_of().wallet_public_id,
         native_account_id="acc-live",
@@ -520,3 +550,82 @@ async def test_legacy_live_close_carries_through_and_live_exit_persists(
     after = await tables.read_instructions()
     assert FUTURES_KEEPER_LIVE_EXIT in settings.values
     assert read_live_exit(after.live_exits, scope_of()) == intent
+
+
+async def test_enqueue_live_close_persists_child_and_exit_intent_atomically(
+    repository: SQLAlchemyRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Commit child close request and ``futures_keeper_live_exit`` inside one transaction.
+
+    Given: A real ``SettingsService`` backed by ``repository`` and an open manual request
+        with a committed opening ``SENT`` record.
+    When: ``enqueue_live_close`` rolls back on commit failure, and then succeeds on retry.
+    Then: The failed commit persists neither the child close nor ``futures_keeper_live_exit``,
+        and the succeeding commit persists both atomically.
+    """
+    real_settings = SettingsService(repository.db_url, "")
+    real_tables = KeeperTables(repository, real_settings)
+    binding = default_live_binding()
+    now = at("10:00")
+    opened = await real_tables.enqueue_live_open(
+        NewKeeperOpenRequest(
+            binding=binding,
+            requested_by_user_public_id=OWNER_ACTOR,
+            mode="live",
+            instrument=ETH,
+            side=TradeSideEnum.BUY,
+            size=Decimal("0.005"),
+            reference_price=Decimal(1600),
+            reference_price_at=now,
+            idempotency_key="atomic-open-1",
+        ),
+        now=now,
+    )
+    claimed = await real_tables.claim_live_request(
+        binding.account_slot("live"), binding.wallet_public_id, now=now
+    )
+    assert claimed is not None and claimed.public_id == opened.public_id
+    order = KeeperOrder(
+        KeeperScope(binding.wallet_public_id, "live", ETH), now.date(), 1, "open", 1
+    )
+    sent = KeeperRecord(
+        order, SENT, TradeSideEnum.BUY, Decimal("0.005"), now, Decimal(1600), ends_at=at("11:00")
+    )
+    assert await real_tables.claim_live_opening(
+        sent, manual_request_id=opened.public_id, key=binding, now=now
+    )
+    await real_tables.mark_live_open(opened.public_id, now=now)
+
+    close_req = NewKeeperCloseRequest(
+        binding=binding,
+        requested_by_user_public_id=OWNER_ACTOR,
+        mode="live",
+        parent_open_public_id=opened.public_id,
+        idempotency_key="atomic-close-1",
+    )
+
+    async def fail_stage(*args: object, **kwargs: object) -> tuple[JsonObject, str]:
+        """Inject a failure after ``enqueue_close_request`` flushed, before commit."""
+        _ = (args, kwargs)
+        raise RuntimeError("stage failed before commit")
+
+    monkeypatch.setattr(real_settings, "stage_futures_keeper_live_exit", fail_stage)
+    with pytest.raises(RuntimeError, match="stage failed before commit"):
+        await real_tables.enqueue_live_close(close_req, now=at("10:05"))
+    assert (
+        await real_tables.find_live_request_by_idempotency_key(OWNER_ACTOR, "atomic-close-1")
+        is None
+    )
+    assert await real_settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT) is None
+
+    monkeypatch.undo()
+    stored = await real_tables.enqueue_live_close(close_req, now=at("10:05"))
+    assert stored.action == "close"
+    replayed = await real_tables.enqueue_live_close(close_req, now=at("10:05"))
+    assert replayed.public_id == stored.public_id
+    persisted = await real_settings.get_setting_fresh(FUTURES_KEEPER_LIVE_EXIT)
+    parsed = read_live_exit(persisted, KeeperScope(binding.wallet_public_id, "live", ETH))
+    assert parsed is not None
+    assert parsed.first_sent_client_order_id == order.client_order_id
+    assert await real_tables.replace_rehearsal(_request(), None) is True

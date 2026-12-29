@@ -2115,3 +2115,32 @@ async def test_released_halt_keeps_resurrected_rejected_command_filled_before_sc
     async with halt_repo.session() as session:
         protection = await read_halt_protection(session, episode, latched_at, active=False)
     assert protection.protective_cancels_state == "pending"
+
+
+async def test_keeper_opening_scan_failure_never_skips_ordinary_halt_follow_up(
+    halt_repo: SQLAlchemyRepository, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Isolate keeper opening scans so ordinary halt protection follow-ups still page.
+
+    Given: A latched live halt episode and a failing ``unknown_live_keeper_openings_to_page``.
+    When: ``LiveHaltPagingScanner.run_once`` runs.
+    Then: Both the initial halt pages and the ordinary protection follow-up pages are emitted.
+    """
+    await seed_position(halt_repo, 1.0)
+    episode = await _latch(halt_repo)
+    emit = AsyncMock()
+    scanner = _scanner(halt_repo, monkeypatch, emit)
+    monkeypatch.setattr(
+        live_halt_paging,
+        "resolve_portfolio_drift_recipient_operators",
+        AsyncMock(return_value={"user-a": "operator-a"}),
+    )
+    monkeypatch.setattr(halt_repo, "list_users_with_permission", AsyncMock(return_value=["user-b"]))
+    monkeypatch.setattr(
+        live_halt_paging,
+        "unknown_live_keeper_openings_to_page",
+        AsyncMock(side_effect=TimeoutError("keeper lookup failed")),
+    )
+    await scanner.run_once(datetime.now(UTC) + timedelta(minutes=5))
+    emitted_keys = [str(call.args[0]["dedup_key"]) for call in emit.await_args_list]
+    assert f"live_halt.{episode}.protection" in emitted_keys

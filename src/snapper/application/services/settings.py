@@ -24,7 +24,9 @@ import zmq
 import zmq.asyncio
 from loguru import logger
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_LIVE_EXIT
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REHEARSAL
 from snapper.application.services.ai_integration_flag import AI_INTEGRATION_FLAG_KEY
 from snapper.application.services.ai_integration_flag import AiIntegrationFlag
@@ -39,6 +41,7 @@ from snapper.core.financial_account_owner import FINANCIAL_OWNER_SETTING_KEY
 from snapper.core.financial_account_owner import FinancialAccountOwnerUnavailableError
 from snapper.core.financial_account_owner import canonical_financial_account_owner_policy
 from snapper.core.financial_account_owner import parse_financial_account_owner_policy
+from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_DESCRIPTION
 from snapper.core.live_loss_risk import LIVE_WALLET_LOSS_LIMIT_EUR
@@ -596,6 +599,88 @@ class SettingsService:
         self._cache[FUTURES_KEEPER_REHEARSAL] = value
         await self._broadcast_change(FUTURES_KEEPER_REHEARSAL, text, "system", updated_by, now=now)
         return True
+
+    async def stage_futures_keeper_live_exit(
+        self,
+        session: AsyncSession,
+        instrument: str,
+        intent: JsonObject,
+        updated_by: str,
+        *,
+        now: datetime,
+    ) -> tuple[JsonObject, str]:
+        """Stage a per-contract live exit intent inside an existing write transaction.
+
+        Callers commit the outer transaction (for example together with a durable child
+        close row) and then call :meth:`publish_staged_setting` so cache and broadcast
+        never lead persistence.
+
+        Args:
+            session: Caller-owned write session already under ``begin_scd2_write``.
+            instrument: Canonical keeper perpetual contract key.
+            intent: Serialized :class:`LiveExitIntent` document.
+            updated_by: Operator identifier stored on the SCD2 revision.
+            now: Aware UTC revision timestamp.
+
+        Returns:
+            Tuple of ``(merged_mapping, serialized_text)`` staged in ``session``.
+        """
+        merged_box: list[tuple[JsonObject, str]] = []
+
+        def revision(existing: Setting | None) -> dict[str, object] | None:
+            """Merge ``intent`` under ``instrument`` inside the current SCD2 lock."""
+            stored = None if existing is None else self._parse_value(existing.value)
+            mapping: JsonObject = dict(stored) if isinstance(stored, dict) else {}
+            mapping[instrument] = intent
+            text = self._serialize_value(mapping)
+            merged_box.clear()
+            merged_box.append((mapping, text))
+            if existing is not None and existing.value == text:
+                return None
+            return {
+                "key": FUTURES_KEEPER_LIVE_EXIT,
+                "value": text,
+                "category": "system",
+                "description": None,
+                "is_encrypted": False,
+                "updated_by": updated_by,
+                "session_id": self._tracker.session_id,
+                "sequence_id": self._tracker.next_sequence("settings"),
+            }
+
+        await upsert_scd2(
+            session,
+            Scd2UpsertSpec(
+                model=Setting,
+                match_filters=[Setting.key == FUTURES_KEEPER_LIVE_EXIT],
+                bus_time=now,
+                decide=revision,
+                active_only=True,
+            ),
+        )
+        assert merged_box
+        return merged_box[0]
+
+    async def publish_staged_setting(
+        self,
+        key: str,
+        value: JsonValue,
+        serialized: str,
+        updated_by: str,
+        *,
+        now: datetime,
+    ) -> None:
+        """Update local cache and broadcast after an atomic staged setting commit.
+
+        Args:
+            key: Setting key committed in the caller's transaction.
+            value: Parsed JSON value to cache locally.
+            serialized: Serialized text form for the ZMQ broadcast.
+            updated_by: Operator identifier recorded on the revision.
+            now: Aware UTC commit timestamp.
+        """
+        self._cache[key] = value
+        await self._broadcast_change(key, serialized, "system", updated_by, now=now)
 
     async def delete_setting(self, key: str, updated_by: str | None = None) -> bool:
         """Close the open version of a setting and make every process forget it.

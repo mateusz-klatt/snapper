@@ -75,6 +75,28 @@ class RehearsalVenue:
         """
         return ()
 
+    async def reconcile_closings(
+        self, closings: Collection[KeeperRecord]
+    ) -> tuple[KeeperRecord, ...]:
+        """Return no extra outcomes, because every played close is answered at once.
+
+        Args:
+            closings: Unanswered closing ``SENT`` records.
+
+        Returns:
+            Nothing.
+        """
+        _ = closings
+        return ()
+
+    async def read_account_uid(self) -> str:
+        """Delegate key-account verification to the real venue.
+
+        Returns:
+            Canonical Kraken Futures native account UUID belonging to the signing key.
+        """
+        return await self._kraken.read_account_uid()
+
     async def send(
         self, record: KeeperRecord, *, expires_at: datetime | None = None
     ) -> KeeperAnswer:

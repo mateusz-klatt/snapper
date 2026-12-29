@@ -332,6 +332,50 @@ class KeeperCredential:
 
 
 @dataclass(frozen=True, slots=True)
+class KeeperVerifiedAccount:
+    """Verified wallet, native Kraken Futures account, and environment without a DB proof row.
+
+    Used as a read-only venue fallback when the executor proves the loaded key's native
+    account directly against Kraken while database proof reads are unavailable. Sufficient
+    for reduce-only closing and account scoping; never sufficient for opening new manual
+    tests (which require a full :class:`KeeperAccountBinding`).
+
+    Attributes:
+        wallet_public_id: Canonical local wallet UUID.
+        native_account_id: Canonical Kraken Futures native account UUID.
+        environment: Explicit venue environment (``production`` or ``demo``).
+    """
+
+    wallet_public_id: str
+    native_account_id: str
+    environment: KeeperRequestEnvironment
+
+    def __post_init__(self) -> None:
+        """Canonicalize UUID fields and enforce explicit environment."""
+        object.__setattr__(
+            self, "wallet_public_id", canonical_uuid(self.wallet_public_id, "wallet_public_id")
+        )
+        object.__setattr__(
+            self, "native_account_id", canonical_uuid(self.native_account_id, "native_account_id")
+        )
+        if self.environment not in ("production", "demo"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_IDENTITY, "environment must be production or demo"
+            )
+
+    def account_slot(self, mode: KeeperMode) -> KeeperAccountSlot:
+        """Build the stable native-account concurrency slot for ``mode``.
+
+        Args:
+            mode: ``live`` or ``dry_run``.
+
+        Returns:
+            Canonical :class:`KeeperAccountSlot`.
+        """
+        return KeeperAccountSlot(self.native_account_id, self.environment, mode)
+
+
+@dataclass(frozen=True, slots=True)
 class KeeperAccountBinding:
     """Verified wallet, native Kraken Futures account, environment, and credential binding.
 

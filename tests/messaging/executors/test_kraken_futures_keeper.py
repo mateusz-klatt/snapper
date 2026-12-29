@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
+from uuid import uuid7
 
 import pytest
 
@@ -15,6 +16,7 @@ from snapper.application.futures_keeper.loop import FuturesTargetKeeper
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_SWITCH
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_TARGETS
 from snapper.config.credentials import CredentialVersion
+from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_requests import KeeperCredential
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
 from snapper.core.futures_target_keeper import ACCEPTED
@@ -28,6 +30,7 @@ from snapper.infrastructure.exchanges.contracts import ExchangeOrderStatusEnum
 from snapper.infrastructure.exchanges.contracts import ExchangeOrderTypeEnum
 from snapper.infrastructure.exchanges.contracts import ExecutionUpdate
 from snapper.infrastructure.exchanges.contracts import OrderSideEnum
+from snapper.infrastructure.exchanges.prepared_private_key import PreparedKeyProofReference
 from snapper.infrastructure.network.egress_context import EgressIdentity
 from snapper.infrastructure.network.egress_context import current_egress_identity
 from snapper.infrastructure.network.egress_context import executor_egress_scope
@@ -400,6 +403,18 @@ async def test_resolve_credentials_captures_and_hands_over_keeper_binding(
     await desk.executor._resolve_credentials("kraken_futures")
     assert desk.executor._keeper_binding is None
 
+    async def stall_binding(*_args: object, **_kwargs: object) -> object:
+        """Stall indefinitely to verify the startup lookup timeout."""
+        await asyncio.Event().wait()
+        return binding
+
+    monkeypatch.setattr(module, "DATABASE_PATIENCE", 0.05)
+    monkeypatch.setattr(module, "resolve_credential_binding", stall_binding)
+    async with asyncio.timeout(5) as patience:
+        await desk.executor._resolve_credentials("kraken_futures")
+    assert not patience.expired()
+    assert desk.executor._keeper_binding is None
+
     async def fake_empty_resolve(self: KrakenFuturesOrderExecutor, _exchange: object) -> None:
         """Simulate startup with no loaded credential version."""
         self._credentials = None
@@ -408,3 +423,89 @@ async def test_resolve_credentials_captures_and_hands_over_keeper_binding(
     monkeypatch.setattr(ExchangeExecutorService, "_resolve_credentials", fake_empty_resolve)
     await desk.executor._resolve_credentials("kraken_futures")
     assert desk.executor._keeper_binding is None
+
+
+async def test_prepared_private_owner_proof_handover_and_fallback_edges(
+    desk: _Desk, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hand over a startup-prepared key proof to the keeper and fail closed on incomplete proofs.
+
+    Given: A Kraken Futures executor whose exchange client exposes a complete, incomplete, or
+        absent ``prepared_private_owner_proof()``, plus an invalid credential environment.
+    When: ``_create_supervised_tasks``, ``_prepared_keeper_binding``, ``_binding_from_proof_reference``,
+        and ``KrakenFuturesExchangeClient.prepared_private_owner_proof`` run.
+    Then: A complete proof hands over a verified binding, incomplete or missing proofs return None,
+        invalid environments raise ``ValueError``, and clearing the prepared owner clears the proof.
+    """
+    binding = default_live_binding()
+    loaded = CredentialVersion(
+        CREDENTIAL, WALLET, "kraken_futures", "api_key_secret", binding.credential_timestamp
+    )
+    desk.executor._credential_version = loaded
+    desk.executor._credentials = {"api_key": KEY, "api_secret": SECRET, "environment": "production"}
+    selection = ExecutionClientSelection(
+        exchange="kraken_futures",
+        environment="production",
+        mode="live",
+        wallet_public_id=WALLET,
+        credential_public_id=CREDENTIAL,
+        credential_timestamp=binding.credential_timestamp,
+        public_api_origin="https://futures.kraken.com",
+    )
+    proof_ref = PreparedKeyProofReference(
+        public_id=binding.identity_proof_public_id,
+        content_digest=binding.identity_proof_digest,
+        read_attempt_public_id=str(uuid7()),
+        account_uid=binding.native_account_id,
+        client_selection=selection,
+        key_owner_root_public_id=binding.identity_proof_public_id,
+        key_owner_root_content_digest=binding.identity_proof_digest,
+        observed_at=binding.credential_timestamp,
+        recorded_at=binding.credential_timestamp,
+    )
+    fake_client = MagicMock(spec=module.KrakenFuturesExchangeClient)
+    fake_client.prepared_private_owner_proof.return_value = proof_ref
+    desk.executor.exchange_client = fake_client
+    keeper_prepared = MagicMock()
+    monkeypatch.setattr(module, "FuturesTargetKeeper", keeper_prepared)
+    monkeypatch.setattr(desk.executor, "_keep_futures", AsyncMock())
+    [task] = desk.executor._create_supervised_tasks(True)
+    await task
+    assert keeper_prepared.call_args.kwargs["credential"] == binding
+
+    with pytest.raises(ValueError, match="production or demo"):
+        module._credential_environment({"environment": "staging"})
+    incomplete_selection = ExecutionClientSelection.model_construct(
+        exchange="kraken_futures",
+        environment="production",
+        mode="live",
+        wallet_public_id=WALLET,
+        credential_public_id=None,
+        credential_timestamp=None,
+        public_api_origin="https://futures.kraken.com",
+    )
+    incomplete_ref = PreparedKeyProofReference.model_construct(
+        public_id=binding.identity_proof_public_id,
+        content_digest=binding.identity_proof_digest,
+        read_attempt_public_id=str(uuid7()),
+        account_uid=binding.native_account_id,
+        client_selection=incomplete_selection,
+        key_owner_root_public_id=binding.identity_proof_public_id,
+        key_owner_root_content_digest=binding.identity_proof_digest,
+        observed_at=binding.credential_timestamp,
+        recorded_at=binding.credential_timestamp,
+    )
+    assert module._binding_from_proof_reference(incomplete_ref) is None
+    fake_client.prepared_private_owner_proof.return_value = incomplete_ref
+    assert desk.executor._prepared_keeper_binding(WALLET, binding.credential) is None
+    fake_client.prepared_private_owner_proof.return_value = None
+    assert desk.executor._prepared_keeper_binding(WALLET, binding.credential) is None
+
+    real_client = module.KrakenFuturesExchangeClient(
+        api_key=KEY, api_secret=SECRET, repository=desk.repository, sandbox=True
+    )
+    assert real_client.prepared_private_owner_proof() is None
+    real_client._prepared_private_owner_proof = proof_ref
+    assert real_client.prepared_private_owner_proof() == proof_ref
+    real_client._clear_prepared_private_owner()
+    assert real_client.prepared_private_owner_proof() is None

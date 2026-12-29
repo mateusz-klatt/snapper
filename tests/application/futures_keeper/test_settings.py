@@ -543,5 +543,28 @@ def test_live_exit_intent_validation_and_legacy_live_close_carryover() -> None:
         )
     legacy_close = _asked(at("9:30")).document
     legacy_open = _asked(at("9:30"), BUY).document
+    legacy_missing_side = {k: v for k, v in legacy_close.items() if k != "side"}
     assert KeeperInstructions("on", None, legacy_close, None).request_for("live") == legacy_close
     assert KeeperInstructions("on", None, legacy_open, None).request_for("live") is None
+    assert KeeperInstructions("on", None, legacy_missing_side, None).request_for("live") is None
+
+    cutoff = LiveExitIntent(
+        wallet_public_id=scope.wallet_public_id,
+        native_account_id="acc-1",
+        environment="production",
+        instrument=ETH,
+        asked_at=at("9:40"),
+        asked_by="operator",
+    )
+    assert cutoff.matches_round(scope, _round(at("9:30"))) is True
+    assert cutoff.matches_round(scope, _round(at("9:45"))) is False
+    with pytest.raises(ValueError, match="specify all round fields"):
+        LiveExitIntent(
+            wallet_public_id=scope.wallet_public_id,
+            native_account_id="acc-1",
+            environment="production",
+            instrument=ETH,
+            trading_day=DAY,
+            asked_at=at("9:40"),
+            asked_by="operator",
+        )

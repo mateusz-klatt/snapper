@@ -390,6 +390,30 @@ async def resolve_credential_binding(
     return binding
 
 
+async def _resolve_single_live_credential(
+    session: AsyncSession, wallet_public_id: str | None
+) -> WalletCredential:
+    """Resolve the single active Kraken Futures credential for ``wallet_public_id``."""
+    cred_filters = [
+        WalletCredential.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
+        where_current_revision(WalletCredential.known_to),
+    ]
+    if wallet_public_id is not None:
+        cred_filters.append(
+            WalletCredential.wallet_public_id
+            == canonical_uuid(wallet_public_id, "wallet_public_id")
+        )
+    credentials = (await session.scalars(select(WalletCredential).where(*cred_filters))).all()
+    if len(credentials) != 1:
+        detail = (
+            "no active Kraken Futures credential found for the target wallet"
+            if not credentials
+            else "multiple active Kraken Futures wallets exist; pass --wallet explicitly"
+        )
+        raise KeeperRequestValidationError(REQUEST_INVALID_IDENTITY, detail)
+    return credentials[0]
+
+
 async def resolve_live_keeper_account_binding(
     session: AsyncSession,
     *,
@@ -416,24 +440,7 @@ async def resolve_live_keeper_account_binding(
         KeeperRequestValidationError: When the wallet, credential, or native account
             identity proof is absent, ambiguous, rotated, or conflicting.
     """
-    cred_filters = [
-        WalletCredential.exchange == ExchangeEnum.KRAKEN_FUTURES.value,
-        where_current_revision(WalletCredential.known_to),
-    ]
-    if wallet_public_id is not None:
-        cred_filters.append(
-            WalletCredential.wallet_public_id
-            == canonical_uuid(wallet_public_id, "wallet_public_id")
-        )
-    credentials = (await session.scalars(select(WalletCredential).where(*cred_filters))).all()
-    if len(credentials) != 1:
-        detail = (
-            "no active Kraken Futures credential found for the target wallet"
-            if not credentials
-            else "multiple active Kraken Futures wallets exist; pass --wallet explicitly"
-        )
-        raise KeeperRequestValidationError(REQUEST_INVALID_IDENTITY, detail)
-    credential = credentials[0]
+    credential = await _resolve_single_live_credential(session, wallet_public_id)
     binding = await _read_proven_binding(session, credential.wallet_public_id, environment)
     if (
         binding.credential_public_id != credential.public_id
@@ -444,3 +451,33 @@ async def resolve_live_keeper_account_binding(
             "Kraken Futures credential rotated since the latest verified native identity proof",
         )
     return binding
+
+
+async def resolve_live_keeper_exit_binding(
+    session: AsyncSession,
+    *,
+    wallet_public_id: str | None = None,
+    environment: KeeperRequestEnvironment | None = None,
+) -> KeeperAccountBinding:
+    """Resolve the wallet's latest verified account binding for reduce-only ``flat`` exits.
+
+    Unlike opening a new live test, recording an account-scoped reduce-only exit or flat
+    cutoff remains allowed when the active credential rotated without a fresh proof row
+    yet: the keeper loop still requires the loaded key to prove the same
+    ``(wallet_public_id, native_account_id, environment)`` before sending any close order.
+
+    Args:
+        session: Caller-owned database session.
+        wallet_public_id: Optional local wallet UUID; when omitted, requires exactly
+            one active Kraken Futures wallet.
+        environment: Optional explicit ``production`` or ``demo`` filter.
+
+    Returns:
+        Latest verified :class:`KeeperAccountBinding` for the wallet.
+
+    Raises:
+        KeeperRequestValidationError: When no active wallet/credential or no verified
+            native account identity proof exists for the wallet.
+    """
+    credential = await _resolve_single_live_credential(session, wallet_public_id)
+    return await _read_proven_binding(session, credential.wallet_public_id, environment)
