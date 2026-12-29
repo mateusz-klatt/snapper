@@ -316,6 +316,7 @@ from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictErro
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
 from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
+from snapper.data.margin_cash_opening_store import verified_margin_cash_checkpoint_sources
 from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
 from snapper.data.margin_cash_verdict_store import append_margin_cash_opening_evidence
@@ -38977,32 +38978,43 @@ class SQLAlchemyRepository(Repository):
         await self._validate_portfolio_reconciliation_spot_lineage(s, evaluation)
         if margin_evidence is not None:
             await self._require_margin_cash_execution_prefix(
-                s, margin_evidence.closing, margin_evidence.certificate["opening_cut_public_id"]
+                s,
+                margin_evidence.closing,
+                margin_evidence.certificate["opening_cut_public_id"],
+                check_checkpoint_sources=False,
             )
-            await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
-        await self._validate_portfolio_reconciliation_margin_lineage(s, evaluation, context.config)
-        outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
-        observation_id = await self._append_portfolio_reconciliation_observation(
-            s,
-            evaluation,
-            outcome,
-        )
-        await self._apply_portfolio_reconciliation_episode_transition(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        state_id = await self._append_portfolio_reconciliation_state(
-            s,
-            evaluation,
-            context,
-            outcome,
-            observation_id,
-        )
-        if margin_evidence is not None and outcome.status == "matched":
-            await self._checkpoint_matched_cash(s, margin_evidence)
+        with (
+            verified_margin_cash_checkpoint_sources(s)
+            if margin_evidence is not None
+            else nullcontext()
+        ):
+            if margin_evidence is not None:
+                await append_margin_cash_verdict_evidence(s, margin_evidence, now=datetime.now(UTC))
+            await self._validate_portfolio_reconciliation_margin_lineage(
+                s, evaluation, context.config
+            )
+            outcome = self._derive_portfolio_reconciliation_outcome(context.existing, evaluation)
+            observation_id = await self._append_portfolio_reconciliation_observation(
+                s,
+                evaluation,
+                outcome,
+            )
+            await self._apply_portfolio_reconciliation_episode_transition(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            state_id = await self._append_portfolio_reconciliation_state(
+                s,
+                evaluation,
+                context,
+                outcome,
+                observation_id,
+            )
+            if margin_evidence is not None and outcome.status == "matched":
+                await self._checkpoint_matched_cash(s, margin_evidence)
         return state_id
 
     @staticmethod
@@ -39204,7 +39216,12 @@ class SQLAlchemyRepository(Repository):
             raise RuntimeError("The Kraken credential for this cash opening has changed")
 
     async def _require_margin_cash_execution_prefix(
-        self, s: AsyncSession, cut: MarginCashCutRow, previous_public_id: str | None
+        self,
+        s: AsyncSession,
+        cut: MarginCashCutRow,
+        previous_public_id: str | None,
+        *,
+        check_checkpoint_sources: bool = True,
     ) -> None:
         """Pin the execution prefix and its corrections before checking native history.
 
@@ -39229,7 +39246,7 @@ class SQLAlchemyRepository(Repository):
         )
         if previous_public_id is not None and (prior is None or prior.wallet_public_id != wallet):
             raise RuntimeError("The margin cash opening prefix is missing or foreign")
-        if prior is not None and not prior.is_opening:
+        if check_checkpoint_sources and prior is not None and not prior.is_opening:
             if not await margin_cash_checkpoint_sources_are_current(s, prior):
                 raise RuntimeError("cash_checkpoint_source_revoked")
         from_watermark = prior.source_watermark if prior is not None else 0
