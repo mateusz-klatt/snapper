@@ -235,11 +235,83 @@ _ACCOUNT_READING: Final[ContextVar[bool]] = ContextVar(
     default=False,
 )
 """Mark the reads that an order waits for at the wallet fence. They follow without a pause."""
+
+
+@dataclass(slots=True)
+class _LossReading:
+    """Remaining points that one loss-guard bracket still needs below ``read_ceiling``."""
+
+    remaining: int
+
+
+_LOSS_READING: Final[ContextVar[_LossReading | None]] = ContextVar(
+    "kraken_loss_reading",
+    default=None,
+)
+"""Mark the reads of the live loss guard. They skip CCXT pauses and yield only to orders."""
 _CCXT_READ_COST: Final[int] = 3
 _CCXT_LEDGERS_COST: Final[int] = 6
 _OBSERVER_GUARD: Final[ContextVar[Callable[[], bool] | None]] = ContextVar(
     "kraken_observer_order_guard", default=None
 )
+_BACKGROUND_READ: Final[ContextVar[bool]] = ContextVar(
+    "kraken_background_read",
+    default=False,
+)
+"""Mark periodic background reads that keep three counter points free for the loss guard."""
+
+
+@contextlib.contextmanager
+def background_private_reads() -> Iterator[None]:
+    """Reserve three counter points below ``read_ceiling`` for the live loss guard.
+
+    Periodic background readers opt in so their calls never consume the counter
+    headroom between ``read_ceiling - ACCOUNT_READING`` and ``read_ceiling``.
+    Unmarked callers keep ``read_ceiling``.
+
+    Yields:
+        Nothing.
+    """
+    token = _BACKGROUND_READ.set(True)
+    try:
+        yield
+    finally:
+        _BACKGROUND_READ.reset(token)
+
+
+def _is_background_read() -> bool:
+    """Return whether the active private read reserves counter room for the loss guard."""
+    return (
+        _BACKGROUND_READ.get()
+        or _OBSERVER_GUARD.get() is not None
+        or (_BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get())
+    )
+
+
+@contextlib.contextmanager
+def loss_guard_reads(*, bracket: bool = False) -> Iterator[None]:
+    """Run loss-guard reads without CCXT pauses and with a three-point opening reserve.
+
+    A bracketed equity sample reserves :data:`ACCOUNT_READING` points below
+    ``read_ceiling`` on its opening read so ``Balance``, ``TradeBalance`` and
+    ``Balance`` follow each other in one go. Single reads such as the loss
+    guard's ledger page or initial key lookup use ``read_ceiling`` without a
+    pause as well.
+
+    Args:
+        bracket: Reserve three points for a bracketed equity sample.
+
+    Yields:
+        Nothing.
+    """
+    if _LOSS_READING.get() is not None and not bracket:
+        yield
+        return
+    token = _LOSS_READING.set(_LossReading(ACCOUNT_READING if bracket else 1))
+    try:
+        yield
+    finally:
+        _LOSS_READING.reset(token)
 
 
 @contextlib.contextmanager
@@ -298,6 +370,8 @@ class _PrivateTurn:
     ceiling: float
     paced: CcxtExchange | None = None
     pause_ms: float = 0.0
+    is_order: bool = False
+    loss: _LossReading | None = None
 
     def pause_left(self) -> float:
         """Return how many seconds of the client's pause are left, at most the whole pause."""
@@ -360,6 +434,15 @@ _STOP_ORDER_TYPES = frozenset(
 )
 _retry_sleep = asyncio.sleep
 _turn_sleep = asyncio.sleep
+
+
+async def turn_sleep(seconds: float) -> None:
+    """Pause through the Kraken pacing clock so virtual-time tests control waits.
+
+    Args:
+        seconds: Duration to wait in seconds.
+    """
+    await _turn_sleep(seconds)
 
 
 def _wall_clock_ms() -> float:
@@ -1142,7 +1225,13 @@ class KrakenExchangeClient(ExchangeClientBase):
     """Event loop time when the current request took the nonce lock."""
 
     _private_rest_waiters: int = 0
-    """Private requests that wait for their turn. Background reads stand back meanwhile."""
+    """Private requests queued directly on the nonce lock."""
+
+    _order_turn_waiters: int = 0
+    """Orders and order account readings waiting for counter room."""
+
+    _room_rest_waiters: int = 0
+    """Non-order, non-reconciliation readers waiting for counter room or a CCXT pause."""
 
     def __init__(
         self,
@@ -1266,19 +1355,31 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._ledger_ccxt_client.session.close()
 
     def private_rest_busy(self) -> bool:
-        """Return whether a private REST invocation owns or waits for the nonce lock.
+        """Return whether a higher-priority private REST caller owns or needs the connection.
 
-        Background private readers use this as a preliminary skip signal. Their
-        actual invocation repeats the check atomically before lock acquisition.
+        For the live loss guard, only a held nonce lock, a caller queued on the
+        lock itself, or a waiting order or order account reading counts as busy.
+        Readers waiting for counter room or for their CCXT pause do not count
+        there, while for :data:`_OBSERVER_GUARD` reconciliation they do.
 
         Returns:
-            True while one private REST invocation is executing, finishing, or queued.
+            True while the caller must yield the private REST connection.
         """
-        return self._private_rest_contended()
+        if _OBSERVER_GUARD.get() is not None:
+            return self._observer_should_yield()
+        return self._order_rest_busy()
 
-    def _private_rest_contended(self) -> bool:
-        """Return whether the lock is held or any private caller is already queued."""
-        return self._private_rest_lock.locked() or self._private_rest_waiters > 0
+    def _order_rest_busy(self) -> bool:
+        """Return whether the lock is held, queued on, or awaited by an order."""
+        return (
+            self._private_rest_lock.locked()
+            or self._private_rest_waiters > 0
+            or self._order_turn_waiters > 0
+        )
+
+    def _observer_should_yield(self) -> bool:
+        """Return whether any order, lock waiter, or room/pause waiter is active."""
+        return self._order_rest_busy() or self._room_rest_waiters > 0
 
     @contextlib.contextmanager
     def account_reading(self) -> Iterator[None]:
@@ -1299,36 +1400,39 @@ class KrakenExchangeClient(ExchangeClientBase):
             _ACCOUNT_READING.reset(token)
 
     async def wait_for_account_reading(self) -> None:
-        """Wait until a background account reading leaves room for the one of an order.
+        """Wait until a background account reading leaves room for the loss guard and an order.
 
         Call it before taking the wallet fence. An order that arrives during
-        the reading waits for the fence, and then needs the same room itself.
-        Readers that yield to a busy connection stand back in the meantime.
+        the reading waits for the fence, and then needs its own room. The loss
+        guard does not stand back during this wait; background reconciliation
+        does.
         """
         while delay := self._seconds_until_background_reading():
-            await self._queue_as_private_caller(_turn_sleep(delay))
+            await self._wait_for_room(_turn_sleep(delay))
 
     def has_room_for_account_reading(self) -> bool:
         """Tell whether the room of :meth:`wait_for_account_reading` is still there.
 
         Ask this under the wallet fence. An order that was ahead in the queue
         for the fence, or another read, may have used some of the room. If the
-        background reading took the rest, the next order would have to wait.
+        background reading took the rest, the loss guard or the next order
+        would have to wait.
 
         Returns:
-            Whether a background account reading still leaves room for the one of an order.
+            Whether a background account reading still leaves room for the loss guard and an order.
         """
         return not self._seconds_until_background_reading()
 
     def _seconds_until_background_reading(self) -> float:
         """Return how long a background account reading has to wait for room.
 
-        It needs room for its own reads and for those of the next order. The
-        first one of a client also asks which account its key belongs to.
+        It needs room for its own reads below ``read_ceiling``, so that the
+        points above it stay free for the next order. The first one of a client
+        also asks which account its key belongs to.
         """
         own = ACCOUNT_READING if self._wallet_account_id else ACCOUNT_READING + 1
         counter = self._call_counter
-        return counter.seconds_until_room(own + ACCOUNT_READING, counter.limit.order_ceiling)
+        return counter.seconds_until_room(own, counter.limit.read_ceiling)
 
     def use_api_level(self, level: str | None) -> None:
         """Count private requests by the limits of the account's confirmed Kraken level.
@@ -1399,10 +1503,11 @@ class KrakenExchangeClient(ExchangeClientBase):
     ) -> _PrivateTurn:
         """Work out what one private request has to wait for.
 
-        Orders and cancels wait for nothing but the lock. Reads through CCXT
-        keep the pause that CCXT itself has always put between them, because
-        order lookups and retries count on that time. The reads of an
-        :meth:`account_reading` don't.
+        Orders and cancels wait for nothing but the lock. Reads for an order
+        under :meth:`account_reading` and reads for the live loss guard under
+        :func:`loss_guard_reads` skip CCXT pauses too. Reads explicitly marked
+        as background use ``read_ceiling - ACCOUNT_READING`` so three points
+        stay free for the loss guard; every unmarked read keeps ``read_ceiling``.
 
         Args:
             operation: Stable operation name.
@@ -1414,11 +1519,18 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         limit = self._call_counter.limit
         if kind == "private_mutation":
-            return _PrivateTurn(operation, 0, limit.order_ceiling)
+            return _PrivateTurn(operation, 0, limit.order_ceiling, is_order=True)
         points = limit.points(operation)
         if _ACCOUNT_READING.get():
-            return _PrivateTurn(operation, points, limit.order_ceiling)
-        ceiling = limit.read_ceiling - int(operation == "cut:GetApiKeyInfo")
+            return _PrivateTurn(operation, points, limit.order_ceiling, is_order=True)
+        loss = _LOSS_READING.get()
+        if loss is not None:
+            reserve = max(0, loss.remaining - 1)
+            return _PrivateTurn(operation, points, limit.read_ceiling - reserve, loss=loss)
+        if _is_background_read():
+            ceiling = limit.read_ceiling - ACCOUNT_READING - int(operation == "cut:GetApiKeyInfo")
+        else:
+            ceiling = limit.read_ceiling
         client = None if target is None else target.client
         if not isinstance(client, CcxtExchange) or not self._ccxt_kwargs["enableRateLimit"]:
             return _PrivateTurn(operation, points, ceiling)
@@ -3030,13 +3142,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_BALANCE_CREDENTIALS_MSG)
-        balance_data = await self._with_retry(
-            self._ccxt_client.fetch_balance,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_balance",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            balance_data = await self._with_retry(
+                self._ccxt_client.fetch_balance,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_balance",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         entries: list[NativeBalanceEntry] = []
         for currency, data in balance_data.items():
             if currency in _NATIVE_BALANCE_AGGREGATE_KEYS:
@@ -3088,13 +3201,14 @@ class KrakenExchangeClient(ExchangeClientBase):
         """
         if not self.api_key or not self.api_secret:
             raise RuntimeError(_NATIVE_POSITION_CREDENTIALS_MSG)
-        positions_data = await self._with_retry(
-            self._ccxt_client.fetch_positions,
-            retry_network_errors=False,
-            egress_kind="private_idempotent_read",
-            egress_operation="fetch_positions",
-            egress_target=ccxt_proxy_target(self._ccxt_client),
-        )
+        with background_private_reads():
+            positions_data = await self._with_retry(
+                self._ccxt_client.fetch_positions,
+                retry_network_errors=False,
+                egress_kind="private_idempotent_read",
+                egress_operation="fetch_positions",
+                egress_target=ccxt_proxy_target(self._ccxt_client),
+            )
         if not isinstance(positions_data, list):
             raise ValueError(_NATIVE_POSITION_MALFORMED_ENVELOPE_MSG)
         observed_at = datetime.now(UTC)
@@ -3397,7 +3511,8 @@ class KrakenExchangeClient(ExchangeClientBase):
             PrivateRestBusyError: When another private call holds the connection.
             ValueError: When two entries name one asset or an amount is no number.
         """
-        result = await self._read_oneshot_private_result("Balance", {}, queue=False)
+        with loss_guard_reads():
+            result = await self._read_oneshot_private_result("Balance", {}, queue=False)
         balances: dict[str, Decimal] = {}
         for raw_asset, raw_amount in result.items():
             asset = self._wallet_currency_code(raw_asset)
@@ -3677,12 +3792,13 @@ class KrakenExchangeClient(ExchangeClientBase):
             KrakenLedgerPermissionMissingError: When the key cannot query the endpoint.
             ValueError: When the envelope is malformed.
         """
-        return await self._read_private_ledger_payload(
-            self._get_ledger_ccxt_client().privatePostTradeBalance,
-            {"asset": "ZEUR"},
-            "privatePostTradeBalance",
-            _equity_balance,
-        )
+        with loss_guard_reads():
+            return await self._read_private_ledger_payload(
+                self._get_ledger_ccxt_client().privatePostTradeBalance,
+                {"asset": "ZEUR"},
+                "privatePostTradeBalance",
+                _equity_balance,
+            )
 
     async def _read_private_ledger_payload[PayloadT](
         self,
@@ -5670,13 +5786,47 @@ class KrakenExchangeClient(ExchangeClientBase):
         room = self._call_counter.seconds_until_room(turn.points, turn.ceiling)
         return max(room, turn.pause_left())
 
+    async def _wait_as_order(self, waiting: Awaitable[object]) -> None:
+        """Wait for counter room as an order so the loss guard and reconciliation stand back."""
+        self._order_turn_waiters += 1
+        try:
+            await waiting
+        finally:
+            self._order_turn_waiters -= 1
+
+    async def _wait_for_room(self, waiting: Awaitable[object]) -> None:
+        """Wait for counter room or a CCXT pause without blocking the loss guard."""
+        self._room_rest_waiters += 1
+        try:
+            await waiting
+        finally:
+            self._room_rest_waiters -= 1
+
     async def _queue_as_private_caller(self, waiting: Awaitable[object]) -> None:
-        """Wait for something while background readers see a busy connection."""
+        """Wait for the nonce lock while background readers see an occupied connection."""
         self._private_rest_waiters += 1
         try:
             await waiting
         finally:
             self._private_rest_waiters -= 1
+
+    async def _sleep_until_turn(self, turn: _PrivateTurn, delay: float, *, observer: bool) -> None:
+        """Sleep for counter room or a CCXT pause at the caller's priority."""
+        if observer:
+            await _turn_sleep(min(delay, 0.25))
+        elif turn.is_order:
+            await self._wait_as_order(_turn_sleep(delay))
+        else:
+            await self._wait_for_room(_turn_sleep(delay))
+
+    async def _acquire_turn_lock(self, *, observer: bool) -> float:
+        """Acquire the private REST lock, counting non-reconciliation lock waiters."""
+        queue_started = monotonic()
+        if observer:
+            await self._private_rest_lock.acquire()
+        else:
+            await self._queue_as_private_caller(self._private_rest_lock.acquire())
+        return monotonic() - queue_started
 
     async def _enter_private_rest(self, turn: _PrivateTurn) -> float:
         """Take the nonce lock at a moment when the request may go out.
@@ -5685,6 +5835,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         counter pass without the lock. So a request that has to wait never
         holds up an order, which waits for neither. Both are checked again
         under the lock, because another request may have gone out meanwhile.
+        Reconciliation under :data:`_OBSERVER_GUARD` yields to every waiting
+        reader and sleeps at most 0.25 seconds per step so orders interrupt it
+        promptly.
 
         Args:
             turn: What the request has to wait for.
@@ -5693,25 +5846,26 @@ class KrakenExchangeClient(ExchangeClientBase):
             Seconds spent queueing for the lock itself.
 
         Raises:
-            PrivateRestBusyError: If a background read would have to queue.
+            PrivateRestBusyError: If a non-queueing read encounters a busy lock.
         """
         skips = _BUDGETED_LEDGER_READ.get() and not _QUEUED_LEDGER_READ.get()
+        observer = _OBSERVER_GUARD.get() is not None
         queued_seconds = 0.0
         while True:
             _check_observer_order()
-            if skips and self._private_rest_contended():
-                if _OBSERVER_GUARD.get() is None:
-                    raise PrivateRestBusyError("Kraken private REST lock is busy")
-                await asyncio.sleep(0.25)
+            if observer and self._observer_should_yield():
+                await _turn_sleep(0.25)
                 continue
+            if skips and not observer and self._order_rest_busy():
+                raise PrivateRestBusyError("Kraken private REST lock is busy")
             if delay := self._seconds_until_turn(turn):
-                await self._queue_as_private_caller(_turn_sleep(delay))
+                await self._sleep_until_turn(turn, delay, observer=observer)
                 continue
-            queue_started = monotonic()
-            await self._queue_as_private_caller(self._private_rest_lock.acquire())
-            queued_seconds += monotonic() - queue_started
+            queued_seconds += await self._acquire_turn_lock(observer=observer)
             if not self._seconds_until_turn(turn):
                 self._call_counter.add(turn.points)
+                if turn.loss is not None:
+                    turn.loss.remaining = max(0, turn.loss.remaining - 1)
                 return queued_seconds
             self._private_rest_lock.release()
 

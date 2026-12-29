@@ -8,6 +8,8 @@ from datetime import timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypedDict
+from typing import Unpack
 from unittest.mock import AsyncMock
 from unittest.mock import Mock
 from uuid import uuid7
@@ -21,28 +23,67 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from snapper.data import margin_cash_opening_store
+from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
+from snapper.data.margin_cash_cut_loan_store import PortfolioMarginCashCutLoanEvidence
+from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
+from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
+from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
+from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
+from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 from snapper.data.margin_cash_opening_store import MarginCashOpeningConflictError
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
 from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import PortfolioMarginCashOpeningTransition
+from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import advance_margin_cash_opening
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_opening_store import install_margin_cash_opening_transition_guards
+from snapper.data.margin_cash_opening_store import load_margin_cash_opening_promotion
+from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingCapture
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
+from snapper.data.models import ExecutionAnnulment
+from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationMethodConfig
+from snapper.data.models import PortfolioReconciliationObservation
+from snapper.data.models import PortfolioReconciliationState
+from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
+from snapper.data.venue_ledger_store import ledger_entry_insert
+from tests.data.test_margin_cash_loan_baseline import _RAW_ACCOUNT
+from tests.data.test_margin_cash_loan_baseline import _baseline
+from tests.data.test_margin_cash_native_authority import _posting
+from tests.data.test_margin_cash_native_authority import _receipt
 from tests.data.test_margin_cash_pending import sqlite_legacy_cash_writer_layout
 
 _NOW = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
+_CHECKPOINT_START = _NOW - timedelta(hours=7)
+_CHECKPOINT_START_SECOND = int(_CHECKPOINT_START.timestamp())
 _TABLES = (
     PortfolioReconciliationMethodConfig.__table__,
     VenueLedgerWindowObservation.__table__,
     PortfolioMarginCashCut.__table__,
+    PortfolioMarginCashCertificate.__table__,
     PortfolioMarginCashOpeningTransition.__table__,
+    PortfolioReconciliationObservation.__table__,
+    PortfolioReconciliationState.__table__,
+    PortfolioMarginCashLoanBaseline.__table__,
+    PortfolioMarginCashCutLoanEvidence.__table__,
+    ExecutionAnnulment.__table__,
+    VenueLedgerEntry.__table__,
 )
+
+
+class _CutOptions(TypedDict, total=False):
+    """Fixture cut role and the expected recorded generation of a closing cut."""
+
+    is_opening: bool
+    predecessor: PortfolioMarginCashCut
+    wire_start: int
+    watermark: int
 
 
 @pytest.fixture
@@ -98,8 +139,7 @@ async def _cut(
     scope: MarginCashOpeningScope,
     observation: int,
     cutoff: str,
-    *,
-    is_opening: bool = True,
+    **options: Unpack[_CutOptions],
 ) -> PortfolioMarginCashCut:
     """Persist real receipt-linked immutable cash cut evidence for transition tests."""
     receipt = VenueLedgerWindowObservation(
@@ -107,7 +147,7 @@ async def _cut(
         wallet_public_id=scope.wallet_public_id,
         exchange=scope.exchange,
         mode=scope.mode,
-        window_start=0,
+        window_start=options.get("wire_start", 0),
         window_end=1_900_000_000,
         first_offset=0,
         next_offset=0,
@@ -118,29 +158,459 @@ async def _cut(
     )
     session.add(receipt)
     await session.flush()
+    predecessor = options.get("predecessor")
+    cut_id = str(uuid7())
+    credential_id = predecessor.credential_public_id if predecessor is not None else str(uuid7())
+    watermark = options.get("watermark", 0)
     cut = PortfolioMarginCashCut(
-        public_id=str(uuid7()),
+        public_id=cut_id,
         wallet_public_id=scope.wallet_public_id,
         exchange=scope.exchange,
         mode=scope.mode,
         method_config_public_id=scope.method_config_public_id,
         method_config_revision_id=scope.method_config_revision_id,
-        opening_generation_public_id=str(uuid7()),
-        account_scope="native-kraken-account",
-        credential_public_id=str(uuid7()),
+        opening_generation_public_id=predecessor.public_id if predecessor is not None else cut_id,
+        account_scope=_RAW_ACCOUNT,
+        credential_public_id=credential_id,
         credential_timestamp=_NOW - timedelta(days=1),
         venue_account_state_public_id=str(uuid7()),
         venue_account_observation_id=observation,
         terminal_receipt_id=receipt.observation_id,
         cutoff_text=cutoff,
-        source_watermark=0,
-        source_chain_tip="a" * 64,
+        source_watermark=watermark,
+        source_chain_tip=("b" if watermark else "a") * 64,
         balances_json='{"ZEUR":"10.0000"}',
-        is_opening=is_opening,
+        is_opening=options.get("is_opening", True),
     )
     session.add(cut)
     await session.flush()
     return cut
+
+
+async def _link_initial_witnesses(
+    session: AsyncSession, opening: PortfolioMarginCashCut
+) -> datetime:
+    """Record the original dated link with evidence beginning before the primary wire start."""
+    baseline = _baseline(
+        MarginCashLoanBaselineScope(
+            opening.wallet_public_id,
+            kraken_spot_loan_account_hash(opening.account_scope),
+            opening.credential_public_id,
+            opening.credential_timestamp,
+        ),
+        _CHECKPOINT_START - timedelta(seconds=70, microseconds=125_000),
+    )
+    assert await append_margin_cash_loan_baseline(session, baseline, now=_NOW)
+    await append_margin_cash_cut_loan_evidence(
+        session, MarginCashCutLoanEvidence(opening.public_id, baseline.public_id, "a" * 64, "zero")
+    )
+    return baseline.first_witness.observed_at
+
+
+async def _checkpoint_certificate(
+    session: AsyncSession,
+    opening: PortfolioMarginCashCut,
+    closing: PortfolioMarginCashCut,
+    *,
+    status: str = "matched",
+) -> PortfolioMarginCashCertificate:
+    """Write the scoped certificate supplied by the already validated writer transaction."""
+    certificate = PortfolioMarginCashCertificate(
+        public_id=str(uuid7()),
+        opening_cut_public_id=opening.public_id,
+        closing_cut_public_id=closing.public_id,
+        method_config_public_id=opening.method_config_public_id,
+        native_manifest_ref="exact-test-checkpoint-manifest",
+        evaluation_status=status,
+        authoritative_until=_NOW,
+    )
+    session.add(certificate)
+    await session.flush()
+    return certificate
+
+
+async def _activate_match(
+    session: AsyncSession,
+    certificate: PortfolioMarginCashCertificate,
+    closing: PortfolioMarginCashCut,
+) -> None:
+    """Project a matched observation as the just-written active reconciliation state."""
+    evidence = {
+        "wallet_public_id": closing.wallet_public_id,
+        "exchange": closing.exchange,
+        "mode": closing.mode,
+        "method": "margin_ledger_replay",
+        "anchor_public_id": certificate.opening_cut_public_id,
+        "venue_account_state_public_id": closing.venue_account_state_public_id,
+        "venue_account_observation_id": closing.venue_account_observation_id,
+        "source_watermark_kind": "scope_sequence",
+        "source_watermark": closing.source_watermark,
+        "source_chain_tip": closing.source_chain_tip,
+        "expected_json": "{}",
+        "actual_json": "{}",
+        "difference_json": "{}",
+        "tolerance_json": "{}",
+        "session_id": str(uuid7()),
+        "sequence_id": 1,
+        "timestamp": _NOW,
+        "known_to": KNOWN_TO_MAX,
+    }
+    observation = PortfolioReconciliationObservation(
+        **evidence,
+        evaluation_status="matched",
+        resulting_full_mismatch_count=0,
+        margin_certificate_public_id=certificate.public_id,
+        account_authoritative_until=certificate.authoritative_until,
+    )
+    session.add(observation)
+    await session.flush()
+    session.add(
+        PortfolioReconciliationState(
+            **evidence,
+            current_evaluation_status="matched",
+            current_observation_id=observation.id,
+            detail_source_observation_id=observation.id,
+            last_full_observation_id=observation.id,
+            last_full_outcome="matched",
+            consecutive_full_mismatches=0,
+            reconciled_at=_NOW,
+            authoritative_until=certificate.authoritative_until,
+        )
+    )
+    await session.flush()
+
+
+@pytest.mark.parametrize("span", [21_599, 21_600])
+async def test_checkpoint_promotes_the_exact_immutable_matched_cut(
+    session: AsyncSession, span: int
+) -> None:
+    """Advance only at the exact six-hour cut boundary.
+
+    Given: The active opening and a matched comparison with a known native cutoff.
+    When: The locked writer asks for a checkpoint immediately below or at six hours.
+    Then: The transition reuses the exact closing cut and leaves its evidence unchanged.
+    """
+    async with session.begin():
+        scope = await _method(session)
+        opening = await _cut(session, scope, 1, str(_CHECKPOINT_START_SECOND))
+        await _link_initial_witnesses(session, opening)
+        closing = await _cut(
+            session,
+            scope,
+            2,
+            str(_CHECKPOINT_START_SECOND + span),
+            is_opening=False,
+            predecessor=opening,
+        )
+        root = await advance_margin_cash_opening(
+            session,
+            scope,
+            opening_cut_public_id=opening.public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
+        certificate = await _checkpoint_certificate(session, opening, closing)
+        assert await load_margin_cash_opening_promotion(session, opening) is None
+        assert await load_margin_cash_opening_promotion(session, closing) is None
+        assert not await margin_cash_checkpoint_sources_are_current(session, closing)
+        if span == 21_600:
+            with pytest.raises(MarginCashOpeningConflictError, match="no longer current"):
+                await advance_margin_cash_matched_checkpoint(
+                    session, scope, certificate_public_id=certificate.public_id, now=_NOW
+                )
+        await _activate_match(session, certificate, closing)
+        rolled = await advance_margin_cash_matched_checkpoint(
+            session, scope, certificate_public_id=certificate.public_id, now=_NOW
+        )
+        if span < 21_600:
+            assert rolled is None
+            assert await get_margin_cash_opening_head(session, scope.wallet_public_id) == root
+            return
+        assert rolled == MarginCashOpeningTransition(scope, closing.public_id, opening.public_id)
+        promotion = await load_margin_cash_opening_promotion(session, closing)
+        assert (
+            promotion is not None
+            and promotion.source_certificate_public_id == certificate.public_id
+        )
+        assert await margin_cash_checkpoint_sources_are_current(session, closing)
+        assert (
+            closing.is_opening is False
+            and closing.opening_generation_public_id == opening.public_id
+        )
+        assert await get_margin_cash_opening_head(session, scope.wallet_public_id) == rolled
+        assert (
+            await session.scalar(sa.select(sa.func.count()).select_from(PortfolioMarginCashCut))
+        ) == 2
+        with pytest.raises(MarginCashOpeningConflictError, match="opening changed"):
+            await advance_margin_cash_matched_checkpoint(
+                session, scope, certificate_public_id=certificate.public_id, now=_NOW
+            )
+
+
+@pytest.mark.parametrize(
+    ("status", "elapsed", "reason"),
+    [("mismatched", 0, "exact matched closing"), ("matched", 1, "current matched certificate")],
+)
+async def test_checkpoint_rejects_mismatched_or_expired_certificate(
+    session: AsyncSession, status: str, elapsed: int, reason: str
+) -> None:
+    """Require both a match and an original authority deadline at the transition.
+
+    Given: A long cash interval and a mismatched or expired certificate.
+    When: The writer attempts to roll forward the anchor with that certificate.
+    Then: The current opening remains on its original cut.
+    """
+    async with session.begin():
+        scope = await _method(session)
+        opening = await _cut(session, scope, 1, "1000")
+        closing = await _cut(session, scope, 2, "22600", is_opening=False, predecessor=opening)
+        root = await advance_margin_cash_opening(
+            session,
+            scope,
+            opening_cut_public_id=opening.public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
+        certificate = await _checkpoint_certificate(session, opening, closing, status=status)
+        with pytest.raises(ValueError, match=reason):
+            await advance_margin_cash_matched_checkpoint(
+                session,
+                scope,
+                certificate_public_id=certificate.public_id,
+                now=_NOW + timedelta(seconds=elapsed),
+            )
+        assert await get_margin_cash_opening_head(session, scope.wallet_public_id) == root
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["witness_prefix", "post_cut", "late_gap", "annulled_fill"])
+async def test_checkpoint_remembers_retroactive_contradictions(
+    session: AsyncSession, revocation: str
+) -> None:
+    """Keep inherited source revocations attached to the promoted opening.
+
+    Given: A matching promoted closing and a real post-checkpoint ledger movement.
+    When: A later receipt or correction contradicts an inherited source interval.
+    Then: The checkpoint loses authority, including for evidence before the initial primary window.
+    """
+    async with session.begin():
+        scope = await _method(session)
+        opening = await _cut(
+            session,
+            scope,
+            1,
+            str(_CHECKPOINT_START_SECOND),
+            wire_start=_CHECKPOINT_START_SECOND - 30,
+        )
+        witness_at = await _link_initial_witnesses(session, opening)
+        closing = await _cut(
+            session,
+            scope,
+            2,
+            str(_CHECKPOINT_START_SECOND + 21_600),
+            is_opening=False,
+            predecessor=opening,
+            watermark=1,
+        )
+        await advance_margin_cash_opening(
+            session,
+            scope,
+            opening_cut_public_id=opening.public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
+        certificate = await _checkpoint_certificate(session, opening, closing)
+        await _activate_match(session, certificate, closing)
+        assert (
+            await advance_margin_cash_matched_checkpoint(
+                session, scope, certificate_public_id=certificate.public_id, now=_NOW
+            )
+            is not None
+        )
+        later = _receipt(later=True, wallet_public_id=scope.wallet_public_id)
+        session.add(later)
+        await session.execute(
+            ledger_entry_insert(
+                "sqlite",
+                [
+                    _posting(
+                        later, str(int(closing.cutoff_text) + 1), "normal-post-checkpoint-posting"
+                    )
+                ],
+            )
+        )
+        assert await margin_cash_checkpoint_sources_are_current(session, closing)
+        await _add_checkpoint_revocation(session, scope, later, witness_at, revocation)
+        assert not await margin_cash_checkpoint_sources_are_current(session, closing)
+
+
+async def _add_checkpoint_revocation(
+    session: AsyncSession,
+    scope: MarginCashOpeningScope,
+    later: VenueLedgerWindowObservation,
+    witness_at: datetime,
+    revocation: str,
+) -> None:
+    """Write the actual late receipt, posting, or correction used to invalidate ancestry."""
+    if revocation == "annulled_fill":
+        session.add(
+            ExecutionAnnulment(
+                target_execution_public_id=str(uuid7()),
+                target_execution_digest="a" * 64,
+                wallet_public_id=scope.wallet_public_id,
+                exchange=scope.exchange,
+                mode=scope.mode,
+                scope_sequence=1,
+                annulled_by_user_public_id=str(uuid7()),
+                correction_time=_NOW,
+                reason="unwitnessed_phantom",
+                evidence_json='{"diagnosis":"fixture"}',
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=_NOW,
+                known_to=KNOWN_TO_MAX,
+            )
+        )
+    elif revocation == "late_gap":
+        gap = _receipt(later=True, wallet_public_id=scope.wallet_public_id)
+        gap.window_start = _CHECKPOINT_START_SECOND + 1
+        gap.window_end = _CHECKPOINT_START_SECOND + 60
+        gap.evidence_status = "ledger_cursor_gap"
+        session.add(gap)
+    else:
+        stamp = (
+            f"{int(witness_at.timestamp())}.{witness_at.microsecond:06d}"
+            if revocation == "witness_prefix"
+            else str(_CHECKPOINT_START_SECOND + 60)
+        )
+        posting = _posting(later, stamp, "late-historical-posting")
+        posting["ledger_type"] = "consumerborrowwithdrawal"
+        await session.execute(ledger_entry_insert("sqlite", [posting]))
+    await session.flush()
+
+
+@pytest.mark.parametrize("corruption", ["foreign_scope", "missing_certificate", "early_checkpoint"])
+async def test_stored_checkpoint_requires_its_exact_matched_link(
+    session: AsyncSession, corruption: str
+) -> None:
+    """Reject damaged transition provenance before it can establish an opening.
+
+    Given: A stored transition with inconsistent scope, age, or certificate linkage.
+    When: An existing closing is resolved as a presumptive opening.
+    Then: The transition cannot produce valid promotion provenance.
+    """
+    async with session.begin():
+        scope = await _method(session)
+        opening = await _cut(session, scope, 1, "1000")
+        closing = await _cut(session, scope, 2, "22599", is_opening=False, predecessor=opening)
+        await advance_margin_cash_opening(
+            session,
+            scope,
+            opening_cut_public_id=opening.public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
+        session.add(
+            PortfolioMarginCashOpeningTransition(
+                opening_cut_public_id=closing.public_id,
+                wallet_public_id=scope.wallet_public_id,
+                exchange=scope.exchange,
+                mode=scope.mode,
+                method_config_public_id=scope.method_config_public_id,
+                method_config_revision_id=scope.method_config_revision_id
+                + int(corruption == "foreign_scope"),
+                previous_opening_cut_public_id=opening.public_id,
+            )
+        )
+        if corruption == "missing_certificate":
+            assert await load_margin_cash_opening_promotion(session, closing) is None
+        elif corruption == "foreign_scope":
+            with pytest.raises(ValueError, match="foreign scope"):
+                await load_margin_cash_opening_promotion(session, closing)
+        else:
+            await _checkpoint_certificate(session, opening, closing)
+            with pytest.raises(ValueError, match="precedes the roll-forward interval"):
+                await load_margin_cash_opening_promotion(session, closing)
+
+
+@pytest.mark.parametrize("corruption", ["missing_witnesses", "receipt_bounds", "opening_identity"])
+async def test_checkpoint_cannot_rely_on_an_invalid_initial_cut(
+    session: AsyncSession, corruption: str
+) -> None:
+    """Require the initial cut's identity, dated evidence link, and native boundary.
+
+    Given: An independently stored opening with missing or contradictory underlying evidence.
+    When: The exact current match is proposed as the next opening.
+    Then: The promotion is refused even though the new match itself is current.
+    """
+    async with session.begin():
+        scope = await _method(session)
+        opening = await _cut(
+            session,
+            scope,
+            1,
+            str(_CHECKPOINT_START_SECOND),
+            wire_start=_CHECKPOINT_START_SECOND + int(corruption == "receipt_bounds") - 1,
+        )
+        closing = await _cut(
+            session,
+            scope,
+            2,
+            str(_CHECKPOINT_START_SECOND + 21_600),
+            is_opening=False,
+            predecessor=opening,
+        )
+        await advance_margin_cash_opening(
+            session,
+            scope,
+            opening_cut_public_id=opening.public_id,
+            expected_previous_opening_cut_public_id=None,
+        )
+        if corruption != "missing_witnesses":
+            await _link_initial_witnesses(session, opening)
+        if corruption == "opening_identity":
+            session.expunge(opening)
+            opening.opening_generation_public_id = str(uuid7())
+            assert not await margin_cash_checkpoint_sources_are_current(session, opening)
+            return
+        if corruption == "receipt_bounds":
+            assert not await margin_cash_opening_store._checkpoint_interval_unchanged(
+                session, opening, closing
+            )
+        certificate = await _checkpoint_certificate(session, opening, closing)
+        await _activate_match(session, certificate, closing)
+        with pytest.raises(
+            MarginCashOpeningConflictError, match="source margin cash checkpoint was revoked"
+        ):
+            await advance_margin_cash_matched_checkpoint(
+                session, scope, certificate_public_id=certificate.public_id, now=_NOW
+            )
+
+
+async def test_opening_mutations_refuse_missing_predecessor_and_unsupported_dialect() -> None:
+    """Fail closed when required storage invariants cannot be met.
+
+    Given: A damaged predecessor lookup or an unsupported database dialect.
+    When: The opening store tries to validate or append a transition.
+    Then: No unchecked transition is returned.
+    """
+    scope = MarginCashOpeningScope(str(uuid7()), str(uuid7()), 10)
+    session = AsyncMock(spec=AsyncSession)
+    session.in_transaction.return_value = True
+    previous_id = str(uuid7())
+    certificate = PortfolioMarginCashCertificate(
+        opening_cut_public_id=previous_id, authoritative_until=_NOW
+    )
+    session.get.side_effect = [certificate, None, None]
+    with pytest.raises(ValueError, match="checkpoint predecessor is missing"):
+        await advance_margin_cash_matched_checkpoint(
+            session, scope, certificate_public_id=str(uuid7()), now=_NOW
+        )
+    with pytest.raises(RuntimeError, match="opening predecessor is missing"):
+        await margin_cash_opening_store._require_later_opening(
+            session, PortfolioMarginCashCut(cutoff_text="1000"), previous_id
+        )
+    session.get_bind.return_value = SimpleNamespace(dialect=SimpleNamespace(name="other"))
+    with pytest.raises(NotImplementedError, match="unsupported on other"):
+        await margin_cash_opening_store._append_opening_transition(
+            session, scope, str(uuid7()), previous_id
+        )
 
 
 @pytest.mark.asyncio
@@ -463,8 +933,9 @@ def test_opening_migration_refuses_downgrade_with_evidence() -> None:
     Then: Both writer tables remain and the downgrade fails explicitly.
     """
     migration = import_module("snapper.data.migrations.versions.0094_margin_cash_writer_evidence")
-    with sqlite_legacy_cash_writer_layout() as conn, Operations.context(
-        MigrationContext.configure(conn)
+    with (
+        sqlite_legacy_cash_writer_layout() as conn,
+        Operations.context(MigrationContext.configure(conn)),
     ):
         migration.upgrade()
         table = PortfolioMarginCashPendingCapture.__table__
