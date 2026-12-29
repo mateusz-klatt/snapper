@@ -10,9 +10,15 @@ Two postings of one asset at one time fit in a single order, unless both moved n
 For more of them several orders can fit, for example when a balance returns to the same
 value in between. All of these orders use the same postings, start from the same balance
 and end with the same one. The cash comparison looks at nothing else, so it doesn't
-depend on the choice.
+depend on the choice. The asset code and the ledger ID settle it, only so that the same
+postings always come back in the same order. They say nothing about time.
 
-This module only sorts. The comparison still checks every single balance.
+The order holds for each asset on its own. Two trades of one moment can come in one order
+for their euros and in the other one for their coins, so nobody may conclude from it which
+trade was first.
+
+This module only sorts. It can't tell whether a posting is missing. The comparison still
+checks every single balance.
 """
 
 import re
@@ -27,6 +33,7 @@ from decimal import localcontext
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _NUMBER = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+_MAX_TEXT = 64
 _PRECISION = 160
 
 
@@ -37,6 +44,16 @@ class _Step:
     row: VenueLedgerEntryRecord
     before: Decimal
     after: Decimal
+
+
+def _is_number(text: str) -> bool:
+    """Accept a plain decimal text that is no longer than a stored field."""
+    return isinstance(text, str) and len(text) <= _MAX_TEXT and _NUMBER.fullmatch(text) is not None
+
+
+def _ledger_id(row: VenueLedgerEntryRecord) -> str:
+    """Name a posting, to settle a choice that the balances leave open."""
+    return row.venue_ledger_id
 
 
 def _step(row: VenueLedgerEntryRecord) -> _Step:
@@ -96,26 +113,26 @@ def order_postings(
             without a total here had none.
 
     Returns:
-        The same postings in order. Where a number can't be read, they come back as they
-        were given. Where the balances of one time don't fit together, no order is right,
-        and the comparison refuses them.
+        The same postings in an order that doesn't depend on the given one. Where a number
+        can't be read, they come back as they were given. Where the balances of one time
+        don't fit together, no order is right, and the comparison refuses them.
     """
     texts = [
         text
         for row in rows
         for text in (row.ledger_time_text, row.amount_text, row.fee_text, row.balance_text)
     ]
-    if any(_NUMBER.fullmatch(text) is None for text in (*opening.values(), *texts)):
+    if not all(map(_is_number, (*opening.values(), *texts))):
         return tuple(rows)
     ordered: list[VenueLedgerEntryRecord] = []
     balances = {asset: Decimal(total) for asset, total in opening.items()}
     with localcontext(Context(prec=_PRECISION)):
         moments: dict[Decimal, dict[str, list[_Step]]] = {}
-        for row in rows:
+        for row in sorted(rows, key=_ledger_id):
             moment = moments.setdefault(Decimal(row.ledger_time_text), {})
             moment.setdefault(row.asset, []).append(_step(row))
         for _, moment in sorted(moments.items()):
-            for asset, steps in moment.items():
+            for asset, steps in sorted(moment.items()):
                 chain = _chained(steps, balances.get(asset, Decimal(0)))
                 balances[asset] = chain[-1].after
                 ordered.extend(step.row for step in chain)

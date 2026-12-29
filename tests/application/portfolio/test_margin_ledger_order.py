@@ -6,6 +6,7 @@ from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
 from itertools import permutations
+from typing import cast
 
 import pytest
 
@@ -107,12 +108,29 @@ def test_the_opening_balance_decides_when_the_balance_returns() -> None:
     assert not _fits(rows, "0")
 
 
+def test_a_later_moment_starts_from_the_balance_before_it() -> None:
+    """Postings that lead back to their start don't tell where that was.
+
+    Given: A first posting to 5, and then two of one moment that go down to 0 and back to 5.
+    When: They arrive from oldest to newest and the other way round.
+    Then: The later moment starts from 5, where the earlier one ended.
+    """
+    rows = (
+        _row("in", "110", "EURC", "5", "0", "5"),
+        _row("up", "120", "EURC", "5", "0", "5"),
+        _row("down", "120", "EURC", "-5", "0", "0"),
+    )
+    for given in (rows, rows[::-1]):
+        assert _ids(order_postings(given, {})) == ["in", "down", "up"]
+
+
 def test_a_balance_that_returns_on_the_way_loses_no_posting() -> None:
     """The first posting that fits can lead to the end too early.
 
     Given: Postings of one moment that leave 5 three times and return to it twice.
     When: They arrive in each possible order.
-    Then: Every posting is used once, and each balance follows from the one before.
+    Then: Every posting is used once, each balance follows from the one before, and the
+        result is always the same one of the orders that fit.
     """
     rows = (
         _row("out", "110", "EURC", "-5", "0", "0"),
@@ -121,18 +139,18 @@ def test_a_balance_that_returns_on_the_way_loses_no_posting() -> None:
         _row("further up", "110", "EURC", "4", "0", "9"),
         _row("further down", "110", "EURC", "-3", "1", "5"),
     )
-    for given in permutations(rows):
-        ordered = order_postings(given, {"EURC": "5"})
-        assert sorted(_ids(ordered)) == sorted(_ids(rows))
-        assert _fits(ordered, "5")
+    first = order_postings(rows, {"EURC": "5"})
+    assert sorted(_ids(first)) == sorted(_ids(rows))
+    assert _fits(first, "5")
+    assert {order_postings(given, {"EURC": "5"}) for given in permutations(rows)} == {first}
 
 
 def test_each_asset_has_its_own_balance() -> None:
     """Both sides of a trade have one time, but no common balance.
 
     Given: Two fills of one moment, each with a posting in euros and one in bitcoin.
-    When: They arrive from newest to oldest.
-    Then: Each asset is in the order of its own balances.
+    When: They arrive in each possible order.
+    Then: Each asset is in the order of its own balances, and the result is always the same.
     """
     rows = (
         _row("euro 2", "110", "ZEUR", "-10", "0", "80"),
@@ -140,8 +158,9 @@ def test_each_asset_has_its_own_balance() -> None:
         _row("euro 1", "110", "ZEUR", "-10", "0", "90"),
         _row("bitcoin 1", "110", "XXBT", "1", "0", "1"),
     )
-    ordered = order_postings(rows, {"ZEUR": "100"})
-    assert _ids(ordered) == ["euro 1", "euro 2", "bitcoin 1", "bitcoin 2"]
+    for given in permutations(rows):
+        ordered = order_postings(given, {"ZEUR": "100"})
+        assert _ids(ordered) == ["bitcoin 1", "bitcoin 2", "euro 1", "euro 2"]
 
 
 def test_the_postings_tell_the_start_when_the_opening_balance_is_wrong() -> None:
@@ -176,15 +195,18 @@ def test_postings_that_fit_in_no_order_are_all_kept(balances: tuple[str, ...]) -
     ordered = order_postings(rows, {"ZEUR": "100"})
     assert sorted(_ids(ordered)) == sorted(_ids(rows))
     assert not _fits(ordered, "100")
+    assert {order_postings(given, {"ZEUR": "100"}) for given in permutations(rows)} == {ordered}
 
 
+@pytest.mark.parametrize("text", ["NaN", "1e2", "1" * 65, cast(str, None)])
 @pytest.mark.parametrize(
     "field", ["ledger_time_text", "amount_text", "fee_text", "balance_text", None]
 )
-def test_numbers_that_cannot_be_read_change_nothing(field: str | None) -> None:
+def test_numbers_that_cannot_be_read_change_nothing(field: str | None, text: str) -> None:
     """Only the comparison refuses, with its own reason.
 
-    Given: Postings from newest to oldest, and a text that isn't a plain decimal number.
+    Given: Postings from newest to oldest, and a text that isn't a plain decimal number,
+        is too long or is missing.
     When: They are put in order.
     Then: They come back as they were.
     """
@@ -194,9 +216,9 @@ def test_numbers_that_cannot_be_read_change_nothing(field: str | None) -> None:
     ]
     opening = {"ZEUR": "100"}
     if field is None:
-        opening["ZEUR"] = "1e2"
+        opening["ZEUR"] = text
     else:
-        rows[1] = replace(rows[1], **{field: "NaN"})
+        rows[1] = replace(rows[1], **{field: text})
     assert order_postings(rows, opening) == tuple(rows)
 
 

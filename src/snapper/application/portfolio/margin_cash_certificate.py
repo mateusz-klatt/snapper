@@ -68,13 +68,14 @@ class CashCutInput:
 
 @dataclass(frozen=True, kw_only=True)
 class CashCertificateRequest:
-    """Sealed cuts, ordered evidence and explicit venue mappings for one interval.
+    """Sealed cuts, complete evidence and explicit venue mappings for one interval.
 
     The cutoff times belong to the window proof and must agree with the cuts.
     Window history requires a native cursor chain or equivalent sealed proof.
-    A legacy offset count alone cannot provide this proof. Ledger rows retain
-    their proven order. Execution rows can include adjacent sequences from
-    the same scope and must retain the order of the certified prefix.
+    A legacy offset count alone cannot provide this proof. Ledger rows can come
+    in any order, because their times and running balances prove it. Execution
+    rows can include adjacent sequences from the same scope and must retain the
+    order of the certified prefix.
     """
 
     anchor: CashCutInput | None
@@ -298,7 +299,7 @@ def certify_cash_cut(request: CashCertificateRequest) -> CashCutCertificate:
     """Compare the cash interval and return the evidence identities for dispatch.
 
     Args:
-        request: Sealed cuts, ordered ledger and execution evidence, explicit
+        request: Sealed cuts, ledger rows and ordered execution evidence, explicit
             asset/stream mappings, and affirmative proof flags for the interval.
 
     Returns:

@@ -11,6 +11,7 @@ import pytest
 
 from snapper.application.portfolio.margin_cash_assets import CashAssetEvidence
 from snapper.application.portfolio.margin_cash_assets import CashAssetRequest
+from snapper.application.portfolio.margin_cash_assets import CashAssetResult
 from snapper.application.portfolio.margin_cash_assets import prepare_cash_assets
 from snapper.application.portfolio.margin_cash_assets import read_cash_balances
 from snapper.application.portfolio.margin_cash_certificate import CashCertificateRequest
@@ -349,15 +350,51 @@ def test_evidence_covers_exactly_the_traded_pairs() -> None:
 
 
 def test_postings_from_newest_to_oldest_lead_to_the_same_evidence() -> None:
-    """Kraken lists the newest posting first.
+    """Only the first posting of an asset shows that the asset was empty before.
 
-    Given: The recorded postings as Kraken sends them.
-    When: The assets are prepared.
-    Then: The result is the same as for postings from oldest to newest.
+    Given: Two purchases of one moment, and an opening reply that doesn't name the coin.
+    When: The assets are prepared from the postings as Kraken sends them, newest first,
+        and from oldest to newest.
+    Then: Both show that the account had none of the coin at the start.
     """
-    turned = replace(_REQUEST, postings=tuple(reversed(_POSTINGS)))
-    assert prepare_cash_assets(turned) == prepare_cash_assets(_REQUEST)
-    assert prepare_cash_assets(turned).reason is None
+    second = replace(_posting("XXRP", "5.00000000", "0.00000000", "10.00000000"), refid="second")
+    paid = replace(_posting("ZEUR", "-4.8815", "0.0195", "90.1980"), refid="second")
+    oldest_first = (*_POSTINGS, second, paid)
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_EUR, "100.0000"),),
+        closing_balances=(CashBalance(_EUR, "90.1980"), CashBalance(_XRP, "10.00000000")),
+        executions=(_Execution(), _Execution(refid="second")),
+        postings=oldest_first[::-1],
+    )
+    result = prepare_cash_assets(request)
+    assert result.reason is None
+    assert result.evidence is not None
+    assert result.evidence.opening_balances[0] == CashBalance(_XRP, "0")
+    assert result == prepare_cash_assets(replace(request, postings=oldest_first))
+
+
+def test_a_coin_that_came_back_is_not_taken_for_an_empty_one() -> None:
+    """A sale and a purchase of one moment pass through zero, but don't end there.
+
+    Given: An account with 5 coins that sold and bought back all of them in one moment, and
+        a closing reply that doesn't name the coin.
+    When: The assets are prepared.
+    Then: They are refused, because the ledger shows 5 coins at the end.
+    """
+    request = replace(
+        _REQUEST,
+        opening_balances=(CashBalance(_EUR, "100.0000"), CashBalance(_XRP, "5.00000000")),
+        closing_balances=(CashBalance(_EUR, "99.9610"),),
+        executions=(_Execution(side="sell"), _Execution(refid="second")),
+        postings=(
+            _posting("XXRP", "-5.00000000", "0.00000000", "0.00000000"),
+            _posting("ZEUR", "4.8815", "0.0195", "104.8620"),
+            replace(_POSTINGS[0], refid="second"),
+            replace(_POSTINGS[1], refid="second", balance_text="99.9610"),
+        ),
+    )
+    assert prepare_cash_assets(request) == CashAssetResult(None, "inventory_coverage")
 
 
 def test_balance_reply_keeps_every_digit() -> None:

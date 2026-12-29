@@ -146,7 +146,7 @@ class CashAssetRequest:
     ``native_assets`` holds the rows of Kraken's asset list by raw code.
     ``native_pairs`` holds the rows of its pair list by Snapper's instrument.
     ``executions`` and ``postings`` cover exactly the time after the opening cut up to
-    the closing one. Postings keep their proven order.
+    the closing one. Postings can come in any order.
     """
 
     native_assets: Mapping[str, JsonValue]

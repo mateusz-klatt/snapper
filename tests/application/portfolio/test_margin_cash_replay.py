@@ -483,6 +483,21 @@ def test_posting_identity_timing_and_continuity_are_required(entry: VenueLedgerE
     _assert_incomplete(replace(_ROUND_TRIP, postings=(first, *_LEGS[1:])))
 
 
+@pytest.mark.parametrize("times", [("120", "110.125"), ("100", "120"), ("110.125", "120.5")])
+def test_times_that_go_back_or_leave_the_interval_are_refused(times: tuple[str, str]) -> None:
+    """Fitting balances don't make up for a wrong time.
+
+    Given a purchase and a sale whose balances fit,
+    When the sale is older than the purchase, or one of them lies outside the interval,
+    Then the comparison refuses the order.
+    """
+    legs = tuple(
+        replace(leg, entry=replace(leg.entry, ledger_time_text=times[index // 2]))
+        for index, leg in enumerate(_LEGS)
+    )
+    _assert_incomplete(replace(_ROUND_TRIP, postings=legs), "native_ordering_unproven")
+
+
 def test_running_balance_orders_trades_of_the_same_moment() -> None:
     """Two trades can have the same time, for example two fills of one order.
 

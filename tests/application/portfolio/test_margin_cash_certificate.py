@@ -630,12 +630,39 @@ def test_postings_from_newest_to_oldest_lead_to_the_same_certificate() -> None:
 
     Given: The ledger of a matching interval as Kraken sends it.
     When: certify_cash_cut evaluates the request.
-    Then: It matches, and the manifest names the postings from oldest to newest.
+    Then: The result is the same as for postings from oldest to newest, with the same
+        manifest.
     """
     result = certify_cash_cut(replace(_REQUEST, ledger_rows=tuple(reversed(_LEDGER))))
     assert result.status == "matched"
-    assert result.venue_ledger_ids == ("a-buy", "z-buy", "a-sell", "z-sell")
-    assert result.comparisons == certify_cash_cut(_REQUEST).comparisons
+    assert result.venue_ledger_ids == _MANIFEST
+    assert result == certify_cash_cut(_REQUEST)
+
+
+def test_the_first_moment_starts_from_the_opening_balance() -> None:
+    """A purchase and a sale of one moment can lead back to the same quantity.
+
+    Given: An account with 3 coins, and one moment that goes up to 4 and back to 3.
+    When: certify_cash_cut gets the ledger from oldest to newest and the other way round.
+    Then: Both match, because the balance of the opening cut tells where to start.
+    """
+    when = "110.001"
+    rows = (
+        _posting("a-sold", "sell-ref", when, _BASE, ("-1", "0", "3")),
+        _posting("b-bought", "buy-ref", when, _BASE, ("1.01", "0.01", "4")),
+        _posting("d-paid", "buy-ref", when, _QUOTE, ("-10.31", "0", "89.69")),
+        _posting("c-earned", "sell-ref", when, _QUOTE, ("11.31", "0.02", "100.98")),
+    )
+    coins = CashBalance(_BASE, "3")
+    request = replace(
+        _REQUEST,
+        anchor=replace(_ANCHOR, balances=(coins, *_ANCHOR.balances[1:])),
+        current=replace(_CURRENT, balances=(coins, *_CURRENT.balances[1:])),
+    )
+    for given in (rows, rows[::-1]):
+        result = certify_cash_cut(replace(request, ledger_rows=given))
+        assert result.status == "matched"
+        assert result.venue_ledger_ids == ("b-bought", "a-sold", "d-paid", "c-earned")
 
 
 def test_replay_requires_independently_proven_rounding_rules() -> None:
