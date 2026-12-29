@@ -20,6 +20,7 @@ from snapper.application.portfolio.margin_cash_replay import CashReplay
 from snapper.application.portfolio.margin_cash_replay import CashResult
 from snapper.application.portfolio.margin_cash_replay import evaluate_cash_replay
 from snapper.application.portfolio.margin_ledger_order import order_postings
+from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
 from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
@@ -226,6 +227,7 @@ def _postings(
         row
         for row in _unique_ledger_rows(request.ledger_rows)
         if start < _time(row.ledger_time_text) <= end
+        and row.ledger_type not in DERIVATIVES_LEDGER_RESULT_TYPES
     ]
     streams = request.posting_streams
     totals = {

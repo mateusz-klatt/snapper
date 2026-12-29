@@ -342,9 +342,13 @@ def _require_account_balance_agreement(
         raise _IncompleteProcessingError(reason)
 
 
-def _require_opening_ledger_agreement(verified: VerifiedMarginCashCut) -> None:
+def _require_opening_ledger_agreement(
+    catalog: MarginCashAssetCatalog, verified: VerifiedMarginCashCut
+) -> None:
     """Reject an opening contradicted by witnessed native account balances."""
-    reason = check_margin_cash_opening_ledger_balances(verified.capture, verified.loan_history)
+    reason = check_margin_cash_opening_ledger_balances(
+        verified.capture, verified.loan_history, native_assets=catalog.native_assets
+    )
     if reason is not None:
         raise _IncompleteProcessingError(reason)
 
@@ -380,7 +384,7 @@ def _verifier(
             )
         _require_account_balance_agreement(request.catalog, verified)
         if opening is None:
-            _require_opening_ledger_agreement(verified)
+            _require_opening_ledger_agreement(request.catalog, verified)
         history = (
             verified.loan_history
             if opening is None or continuation is not None
@@ -401,7 +405,7 @@ async def _prepare_opening(
     request: _Processing, pending: MarginCashPendingCapture, verified: VerifiedMarginCashCut
 ) -> MarginCashOpeningWrite:
     """Create the first generation only, with the exact captured Spot execution prefix."""
-    _require_opening_ledger_agreement(verified)
+    _require_opening_ledger_agreement(request.catalog, verified)
     tip = await request.repository.get_spot_execution_chain_tip(
         request.wallet,
         "kraken",

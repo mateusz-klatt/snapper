@@ -1487,6 +1487,12 @@ def test_prioritizes_flexline_over_other_unsupported_postings(kind: str) -> None
         ("collateralconversion", "", None),
         ("rollover", "", None),
         ("settled", "", None),
+        ("derivativesfuturestrade", "", None),
+        ("derivativesfundingratechange", "", None),
+        ("derivativesflexconversion", "", None),
+        ("derivativescrossexchangetransfer", "", "unsupported_posting"),
+        ("transfer", "", "unsupported_posting"),
+        ("transfer", "spotfromfutures", "unsupported_posting"),
         ("trade", "", "unsupported_posting"),
         ("margin", "tradespot", "unsupported_posting"),
         ("deposit", "", "unsupported_posting"),
@@ -1500,11 +1506,117 @@ def test_applies_the_posting_type_subtype_allowlist(
     Given: Postings covering supported and unsupported (ledger_type, subtype) pairs.
     When: certify_native_window checks the allowlist.
     Then: Only exact allowlisted pairs certify; all others return unsupported_posting.
+
+    Args:
+        ledger_type: Native Kraken ledger type string.
+        subtype: Native Kraken ledger subtype string.
+        reason: Expected refusal reason, or None when the posting certifies.
     """
     proof = _prove(_receipt(pages=[_page(_entry(ledger_type=ledger_type, subtype=subtype))]))
 
     assert proof.reason == reason
     assert proof.certified is (reason is None)
+
+
+def test_retains_futures_results_in_completeness_proofs() -> None:
+    """Keep futures-wallet result postings inside version, overlap, and stored-row proofs.
+
+    Given: Native chains containing futures-wallet result rows in overfetch and covered spans.
+    When: certify_native_window checks clean, mutated-version, missing-stored, and overlap cases.
+    Then: Clean chains certify while retaining the rows, and every completeness defect refuses.
+    """
+    overfetch_fut = _entry(
+        "fut-overfetch",
+        ledger_time_text="99.5000",
+        ledger_type="derivativesflexconversion",
+        subtype="",
+        asset="ZUSD",
+        balance_text="40.0000",
+    )
+    covered_fut = _entry(
+        "fut-trade",
+        ledger_time_text="170.0000",
+        ledger_type="derivativesfuturestrade",
+        subtype="",
+        asset="ZUSD",
+        balance_text="39.8500",
+    )
+    funding_fut = _entry(
+        "fut-funding",
+        ledger_time_text="180.0000",
+        ledger_type="derivativesfundingratechange",
+        subtype="",
+        asset="ZUSD",
+        balance_text="39.8400",
+    )
+    stored_fut = replace(
+        _stored(),
+        venue_ledger_id="fut-trade",
+        ledger_time_text="170.0000",
+        ledger_type="derivativesfuturestrade",
+        subtype="",
+        asset="ZUSD",
+        balance_text="39.8500",
+    )
+    chain = _chain(_receipt(pages=[_page(overfetch_fut, covered_fut, funding_fut)]))
+
+    clean = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(stored_fut,),
+    )
+    mutated = certify_native_window(
+        (chain,),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(replace(stored_fut, balance_text="39.9999"),),
+    )
+    missing = certify_native_window(
+        (_chain(_receipt(pages=[_page(funding_fut)])),),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+        stored_entries=(stored_fut,),
+    )
+    read_b = _EPOCH + timedelta(seconds=400)
+    overlapping_without_fut = _chain(
+        replace(
+            _receipt(
+                "second",
+                logical_start_second=150,
+                pages=[
+                    _page(
+                        funding_fut,
+                        requested_at=read_b.isoformat(),
+                        completed_at=(read_b + timedelta(seconds=1)).isoformat(),
+                    )
+                ],
+            ),
+            window_start=149,
+            window_end=260,
+            started_at=read_b,
+            completed_at=read_b + timedelta(seconds=1),
+        )
+    )
+    overlap_bad = certify_native_window(
+        (chain, overlapping_without_fut),
+        wallet_public_id=_WALLET,
+        settle_margin_seconds=Decimal("1"),
+    )
+
+    assert clean.certified is True
+    assert clean.unsupported_ids == ()
+    assert [row.venue_ledger_id for row in clean.overfetch_postings] == ["fut-overfetch"]
+    assert [row.venue_ledger_id for row in clean.postings] == ["fut-trade", "fut-funding"]
+    assert mutated.certified is False
+    assert mutated.reason == "source_version_conflict"
+    assert mutated.conflicting_ids == ("fut-trade",)
+    assert missing.certified is False
+    assert missing.reason == "stored_posting_missing"
+    assert missing.missing_stored_ids == ("fut-trade",)
+    assert overlap_bad.certified is False
+    assert overlap_bad.reason == "window_chain_overlap_mismatch"
+    assert overlap_bad.overlap_mismatch_ids == ("fut-trade",)
 
 
 @pytest.mark.parametrize(

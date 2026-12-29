@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy import type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from snapper.core.live_loss_risk import DERIVATIVES_LEDGER_RESULT_TYPES
 from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
@@ -19,7 +20,7 @@ _NATIVE_FORMAT = "kraken_native_cursor_v1"
 _TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
 
 
-def _later_posting_times(terminal: VenueLedgerWindowObservation, dialect: str) -> Select[str]:
+def _later_postings(terminal: VenueLedgerWindowObservation, dialect: str) -> Select[str, str]:
     """Select only first observations from later native passes of the same ledger."""
     entry = VenueLedgerEntry
     receipt = VenueLedgerWindowObservation
@@ -29,7 +30,7 @@ def _later_posting_times(terminal: VenueLedgerWindowObservation, dialect: str) -
         else type_coerce(receipt.pages_json, JSON)
     )
     return (
-        select(entry.ledger_time_text)
+        select(entry.ledger_time_text, entry.ledger_type)
         .join(
             receipt,
             and_(
@@ -83,7 +84,10 @@ async def margin_cash_interval_has_late_postings(
     end: Decimal,
     include_start: bool = False,
 ) -> bool:
-    """Detect late native ledger evidence within one already certified interval.
+    """Detect late native Spot ledger evidence within one already certified interval.
+
+    Futures-wallet result postings do not move Spot cash and cannot invalidate a
+    certified Spot interval when their timestamps are valid.
 
     Args:
         session: Caller-owned snapshot or fenced write transaction.
@@ -93,17 +97,19 @@ async def margin_cash_interval_has_late_postings(
         include_start: Include the exact witness instant in a dated loan interval.
 
     Returns:
-        True when a late posting or an invalid native timestamp contradicts the coverage.
+        True when a late Spot posting or an invalid native timestamp contradicts coverage.
     """
-    statement = _later_posting_times(terminal, session.get_bind().dialect.name)
-    timestamps = await session.stream_scalars(statement.execution_options(yield_per=128))
+    statement = _later_postings(terminal, session.get_bind().dialect.name)
+    rows = await session.stream(statement.execution_options(yield_per=128))
     try:
-        async for text in timestamps:
+        async for text, ledger_type in rows:
             if len(text) > 64 or _TIME_LEXEME.fullmatch(text) is None:
                 return True
+            if ledger_type in DERIVATIVES_LEDGER_RESULT_TYPES:
+                continue
             stamp = Decimal(text)
             if stamp <= end and (start < stamp or (include_start and start == stamp)):
                 return True
         return False
     finally:
-        await timestamps.close()
+        await rows.close()

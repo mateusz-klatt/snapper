@@ -1422,6 +1422,18 @@ what Kraken took to pay for them has to agree with the price of the trade.
 `margin_round_trips.py` names every other shape, and each of them is refused.
 A standalone snapshot cannot replace a settled capture.
 
+An asset in `BalanceEx` that `/0/public/Assets` no longer lists counts as absent
+only when its total, reserved `hold_trade`, and any reported `credit` or
+`credit_used` fields are plain unsigned decimal zeros; nonzero, incomplete, or
+malformed unlisted rows, as well as any posting or execution in an unlisted
+asset, refuse with `unknown_asset`. Futures-wallet result rows written to the
+shared Spot ledger (`derivativesfuturestrade`, `derivativesfundingratechange`,
+and `derivativesflexconversion`) do not move Spot cash and are excluded from
+Spot posting classification, quiet-band timing, opening balance cross-checks,
+interval cash replay, and late-posting invalidation, while remaining part of
+version, overlap, stored-row, and manifest completeness proofs. Cross-wallet
+transfers (`derivativescrossexchangetransfer` and `transfer`) remain refused.
+
 PR 1 retains all ledger postings; it introduces no deletion or retention job.
 Before deployment, estimate daily rows from DB-only account fill counts as
 approximately two postings per fill plus margin settlement/fee postings and six

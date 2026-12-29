@@ -304,6 +304,64 @@ def test_quiet_band_includes_lower_overfetch_postings() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("ledger_type", "quiescent"),
+    [
+        ("derivativesfuturestrade", True),
+        ("derivativesfundingratechange", True),
+        ("derivativesflexconversion", True),
+        ("derivativescrossexchangetransfer", False),
+        ("transfer", False),
+    ],
+)
+def test_quiet_band_ignores_futures_results_but_refuses_wallet_transfers(
+    ledger_type: str, quiescent: bool
+) -> None:
+    """Allow futures-wallet results during the Spot quiet band while refusing transfers.
+
+    Given: Postings of a derivatives or transfer type inside both lower overfetch and read bounds.
+    When: The writer settles the Spot balance capture against the native window proof.
+    Then: Futures-wallet results settle cleanly, while cross-wallet transfers fail quiescence.
+
+    Args:
+        ledger_type: Native Kraken ledger type placed inside the quiet band.
+        quiescent: Whether the Spot capture must still settle as quiescent.
+    """
+    overfetch_row = VenueLedgerEntryRecord(
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id="overfetch-row",
+        refid="deriv-ref",
+        ledger_time_text=str(int(_START.timestamp()) - 1),
+        ledger_type=ledger_type,
+        subtype="",
+        aclass="currency",
+        asset="ZUSD",
+        amount_text="-0.0400",
+        fee_text="0.0100",
+        balance_text="25.0000",
+        observed_at=_PAGE_REQUEST,
+        observation_id=_RECEIPT_ID,
+    )
+    covered_row = replace(
+        overfetch_row,
+        venue_ledger_id="covered-row",
+        ledger_time_text=str(int(_START.timestamp()) + 2),
+    )
+    proof = replace(
+        _PROOF,
+        logical_start_second=int(_START.timestamp()),
+        overfetch_postings=(overfetch_row,),
+        postings=(covered_row,),
+    )
+    result = _settle(proof=proof)
+    if quiescent:
+        assert result == _settle()
+    else:
+        assert result == MarginCashCaptureSettlement(settled=None, reason="cut_not_quiescent")
+
+
 def test_persistable_capture_roundtrip_preserves_scope_clock_and_observation() -> None:
     """Keep enough evidence in a pending record to settle after a restart.
 
