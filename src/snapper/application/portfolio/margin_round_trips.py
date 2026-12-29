@@ -19,15 +19,18 @@ the amounts fit together:
 - The posted result is the cost of the sale minus the cost of the purchase, rounded in the
   same way. A fill that opens a position has none.
 - A row in EURC comes with a conversion that brings exactly the fee minus the result. Kraken
-  takes euros, the traded coin or both for it. Euros count one to one, so only the rounding
-  of their last decimal is allowed. The coin counts at the price of the trade. It was within
-  0.03% of that. The limit is 1%, less than the smallest fee that Kraken names for a
-  conversion (1.5%).
+  takes euros, the traded coin or both for it.
+- Euros were taken one to one, rounded to their last decimal. So half a unit of the euro is
+  allowed, and one unit of EURC because the fee and the result are rounded as well.
+- The coin was taken at the price of the trade, give or take 0.03%. The limit is 1%, less
+  than the smallest fee that Kraken names for a conversion (1.5%).
 
 Other shapes are refused under their own name until there is a recorded example:
 
 - ``margin_split_opening_unproven``: several fills open one position.
 - ``margin_partial_close_unproven``: a fill closes more or less than the whole position.
+- ``margin_fill_order_unproven``: two fills of one market have the same time, so nobody can
+  tell which one came first.
 - ``margin_rollover_unproven``: there is a charge for an open position.
 - ``margin_conversion_unproven``: a row in EURC has no conversion or one with another amount,
   or there is a conversion for a row in euros.
@@ -83,8 +86,9 @@ class LeveragedTrade:
 class RoundTripRequest:
     """All fills with leverage between two flat cuts, and all rows that belong to them.
 
-    The fills keep the order in which they were stored. ``postings`` holds the rows of
-    ``LEVERAGE_TYPES`` only. ``decimals`` says how finely Kraken posts each asset.
+    The order doesn't matter, because the ledger has the time of every fill. ``postings``
+    holds the rows of ``LEVERAGE_TYPES`` only. ``decimals`` says how finely Kraken posts each
+    asset.
     """
 
     trades: Sequence[LeveragedTrade]
@@ -173,7 +177,7 @@ def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord]) -> _Event:
 
 
 def _events(request: RoundTripRequest) -> list[_Event]:
-    """Put every fill beside its rows. Fills of the same time keep the order of the fills."""
+    """Put every fill beside its rows, in the order of their times in the ledger."""
     _require(
         all(row.ledger_type != "rollover" for row in request.postings), "margin_rollover_unproven"
     )
@@ -184,6 +188,8 @@ def _events(request: RoundTripRequest) -> list[_Event]:
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
     events = [_event(trade, rows[refid]) for refid, trade in trades.items()]
+    moments = {(event.time, event.trade.base, event.trade.quote) for event in events}
+    _require(len(moments) == len(events), "margin_fill_order_unproven")
     return sorted(events, key=lambda event: event.time)
 
 
@@ -219,13 +225,13 @@ def _convert(event: _Event, request: RoundTripRequest, comparison: _Comparison) 
         return
     due = Decimal(charge.fee_text) - Decimal(charge.amount_text)
     price = trade.cost / trade.size
-    value, allowance = Decimal(0), _unit(charge.asset, request)
+    value, allowance = Decimal(0), Decimal(0)
     for row in _taken(event, due):
         _require(row.asset in (trade.quote, trade.base), "margin_third_asset_conversion_unproven")
         amount = -Decimal(row.amount_text)
         if row.asset == trade.quote:
             value += amount
-            allowance += _unit(row.asset, request) / 2
+            allowance += _unit(row.asset, request) / 2 + _unit(charge.asset, request)
         else:
             value += amount * price
             allowance += amount * price * _PRICE_LIMIT
@@ -243,11 +249,13 @@ def _evaluate(request: RoundTripRequest) -> RoundTripResult:
         _require(charge.asset in _CHARGED_IN.get(trade.quote, ()), "unsupported_result_asset")
         market = trade.base, trade.quote
         opening = opened.pop(market, None)
+        result, uncertain = Decimal(0), Decimal(0)
         if opening is None:
             opened[market] = trade
-        result = Decimal(0) if opening is None else _result(opening, trade)
+        else:
+            result, uncertain = _result(opening, trade), 2 * _REPORT_UNIT
         for sign, reported, text, doubt in (
-            (1, result, charge.amount_text, 2 * _REPORT_UNIT),
+            (1, result, charge.amount_text, uncertain),
             (-1, trade.fee, charge.fee_text, _REPORT_UNIT),
         ):
             posted = comparison.rounded(

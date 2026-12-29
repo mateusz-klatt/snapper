@@ -115,18 +115,18 @@ def test_published_round_trips(aliases: tuple[str, ...], movements: dict[str, st
     )
 
 
-def test_interleaved_long_and_short_positions_at_the_same_time() -> None:
-    """Each market has its own direction and sequence of fills.
+def test_two_markets_can_have_fills_at_the_same_time() -> None:
+    """Each market has its own position.
 
-    Given a long in ETH and a short in XRP, with both opens and closes at one time,
-    When the ledger rows arrive with closes before opens,
-    Then local source order establishes the two distinct positions and euro profit.
+    Given a long in ETH and a short in XRP that are opened at one time and closed at another,
+    When the ledger rows arrive with the closings first,
+    Then every closing belongs to the opening of its own market, and both results count.
     """
     short_entry = replace(_OPEN, refid="short-open", side="sell", base="XXRP", cost=Decimal(40))
     short_exit = replace(_CLOSE, refid="short-close", side="buy", base="XXRP", cost=Decimal(39))
     rows = (
-        replace(_EXIT, ledger_time_text="1.00"),
-        replace(_EXIT, ledger_time_text="1.0", refid="short-close"),
+        _EXIT,
+        replace(_EXIT, ledger_time_text="30000.0", refid="short-close"),
         _ENTRY,
         replace(_ENTRY, refid="short-open"),
     )
@@ -188,6 +188,49 @@ def test_shapes_without_a_recorded_example_are_refused(
     """
     request = replace(_TRIP, trades=trades, postings=rows)
     assert evaluate_round_trips(request) == RoundTripResult(reason, False, {})
+
+
+def test_fills_of_one_market_at_the_same_time_have_no_proven_order() -> None:
+    """The order of storing doesn't show what happened first at Kraken.
+
+    Given one or two purchases and as many sales of the same size, all at one time,
+    When they would make complete trades in the order in which they were stored,
+    Then they are refused, because a sale could have been first, or both purchases.
+    """
+    trades = (
+        _OPEN,
+        _CLOSE,
+        replace(_OPEN, refid="open again"),
+        replace(_CLOSE, refid="close again"),
+    )
+    rows = tuple(
+        replace(row, refid=trade.refid, ledger_time_text=time)
+        for trade, row, time in zip(
+            trades, (_ENTRY, _EXIT) * 2, ("1", "1.0", "1.00", "1.000"), strict=True
+        )
+    )
+    for count in (2, 4):
+        request = replace(_TRIP, trades=trades[:count], postings=rows[:count])
+        assert evaluate_round_trips(request) == RoundTripResult(
+            "margin_fill_order_unproven", False, {}
+        )
+
+
+def test_an_opening_has_no_result_at_all() -> None:
+    """Nothing is calculated for an opening, so no rounding can explain an amount.
+
+    Given an opening whose row in EURC shows a gain of 0.00001,
+    When the rest of its conversion fits,
+    Then this is a difference and not an open question.
+    """
+    rows = (
+        replace(_EURC_ENTRY, amount_text="0.000010"),
+        replace(_CREDIT, amount_text="0.019990"),
+        _DEBIT,
+        _EXIT,
+    )
+    result = evaluate_round_trips(replace(_TRIP, postings=rows))
+    assert (result.reason, result.agrees) == (None, False)
 
 
 def test_the_time_in_the_ledger_decides_which_fill_came_first() -> None:
@@ -458,12 +501,23 @@ def test_euros_are_exchanged_one_to_one(fee: str, taken: str, reason: str | None
 def test_the_traded_coin_has_the_price_of_its_trade(taken: str, reason: str | None) -> None:
     """The trade itself shows what its coin was worth at that moment.
 
+    The limit is a part of the value, so it also holds for the smallest amounts.
+
     Given a fee of 0.02 EURC and a trade in which 0.0006 ETH were worth that much,
     When Kraken takes up to one percent more or less than that, or even more or less,
     Then only up to one percent is accepted.
     """
     debit = replace(_DEBIT, asset="XETH", amount_text=f"-{taken}")
     result = evaluate_round_trips(replace(_TRIP, postings=(_CREDIT, debit, _EURC_ENTRY, _EXIT)))
+    assert (result.reason, result.agrees) == (reason, reason is None)
+    trades = (replace(_OPEN, fee=Decimal("0.000001")), _CLOSE)
+    rows = (
+        replace(_CREDIT, amount_text="0.000001"),
+        replace(_DEBIT, asset="XETH", amount_text=f"{-Decimal(taken) / 20000:f}"),
+        replace(_EURC_ENTRY, fee_text="0.000001"),
+        _EXIT,
+    )
+    result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
     assert (result.reason, result.agrees) == (reason, reason is None)
 
 
