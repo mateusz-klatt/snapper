@@ -219,7 +219,8 @@ DOCKER_BASE = docker run --env-file "$(CURDIR)/.env" -v "$(CURDIR)/data":/app/da
 DOCKER_RUN = $(DOCKER_BASE) --rm $(IMAGE_NAME):$(IMAGE_TAG)
 
 # The image contains no private files. If the checkout has private seed profiles, db-seed
-# gets them as a read-only mount at the path where the seed loader looks for them.
+# gets them as a read-only mount at the path where the seed loader looks for them. Its
+# --check runs before db-init, so a profile that can't be used stops the migration.
 SEED_DIR := proprietary/data/seed
 DOCKER_SEED_ARG = $(if $(wildcard $(SEED_DIR)/*.toml),-v "$(CURDIR)/$(SEED_DIR)":/app/$(SEED_DIR):ro)
 DOCKER_SEED = $(DOCKER_BASE) $(DOCKER_SEED_ARG) --rm $(IMAGE_NAME):$(IMAGE_TAG) db-seed
@@ -780,10 +781,12 @@ docker-build-prod:
 	docker image prune -f
 
 docker-migrate-dev:
+	$(DOCKER_SEED) --profile dev --check
 	$(DOCKER_RUN) db-init
 	$(DOCKER_SEED) --profile dev
 
 docker-migrate-prod:
+	$(DOCKER_SEED) --profile prod --check
 	$(DOCKER_RUN) db-init
 	$(DOCKER_SEED) --profile prod
 

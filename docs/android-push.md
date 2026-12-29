@@ -66,7 +66,8 @@ then the packaged profile. A host override must contain the entire intended
 profile. Docker mounts the deployment's `data` directory at `/app/data` during
 the migration. The image contains no private profile. If the checkout has any in
 `proprietary/data/seed`, `make docker-migrate-prod` mounts that folder read-only.
-The user of the container (UID 888) must be able to read the files.
+The user of the container (UID 888) must be able to read the files. The target
+checks that first and stops before `db-init` if the profile can't be used.
 
 Treat the seed as a secret. Database encryption only protects the stored row.
 Keep the source profile, its backups, build contexts and any images containing
