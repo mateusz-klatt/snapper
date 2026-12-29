@@ -38421,9 +38421,11 @@ class SQLAlchemyRepository(Repository):
         self,
         s: AsyncSession,
         evaluation: PortfolioReconciliationEvaluationRow,
+        *,
+        lock_execution: bool = False,
     ) -> _PortfolioReconciliationWriteContext:
         """Open, lock, and validate every predecessor needed by one write."""
-        if evaluation.get("margin_certificate_public_id") is not None:
+        if lock_execution or evaluation.get("margin_certificate_public_id") is not None:
             await self._begin_execution_insert_transaction(s)
             await lock_wallet_fence(s, self.dialect_name, evaluation["wallet_public_id"])
         else:
@@ -38818,6 +38820,28 @@ class SQLAlchemyRepository(Repository):
                 evidence is missing, foreign, or inconsistent.
         """
         context = await self._load_portfolio_reconciliation_write_context(s, evaluation)
+        return await self._write_locked_portfolio_reconciliation(
+            s, evaluation, context, margin_evidence
+        )
+
+    async def _write_locked_portfolio_reconciliation(
+        self,
+        s: AsyncSession,
+        evaluation: PortfolioReconciliationEvaluationRow,
+        context: _PortfolioReconciliationWriteContext,
+        margin_evidence: MarginCashVerdictWrite | None = None,
+    ) -> int:
+        """Append a reconciliation evaluation with its already locked predecessor.
+
+        Args:
+            s: Caller-owned write transaction holding the context's locks.
+            evaluation: Raw comparison evidence and its outcome.
+            context: Current locked method, state and drift episode.
+            margin_evidence: Independently revalidated evidence for a full cash verdict.
+
+        Returns:
+            The active reconciliation state ID.
+        """
         replayed_state_id = await self._portfolio_reconciliation_replay_state_id(
             s,
             evaluation,

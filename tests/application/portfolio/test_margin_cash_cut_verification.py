@@ -137,7 +137,11 @@ async def _store_pending(
 
 
 async def _seed(
-    session: AsyncSession, *, with_baseline: bool = True, credit: str | None = None
+    session: AsyncSession,
+    *,
+    with_baseline: bool = True,
+    credit: str | None = None,
+    logical_start: int = 0,
 ) -> _StoredCut:
     """Commit a flat retained account and real native page containing an earlier trade."""
     async with session.begin():
@@ -159,7 +163,7 @@ async def _seed(
     )
     receipt = await _append(
         session,
-        _Window(0, _CUTOFF, (_trade("before-quiet-band", 20),), scope=native_scope),
+        _Window(logical_start, _CUTOFF, (_trade("before-quiet-band", 20),), scope=native_scope),
         wallet=scope.wallet_public_id,
     )
     return _StoredCut(pending.public_id, receipt, baseline)
@@ -267,6 +271,22 @@ async def test_missing_witness_pair_withholds_cut_after_valid_quiet_band(
     async with session.begin():
         pending = await _load_pending(session, stored)
         with pytest.raises(RuntimeError, match="cash_loan_baseline_missing"):
+            await verify_persisted_margin_cash_cut(
+                session, pending, stored.receipt, now=_NOW, pin=False
+            )
+
+
+async def test_quiet_receipt_cannot_cover_an_earlier_witness_gap(session: AsyncSession) -> None:
+    """Require ledger coverage back to the first witness for a settled cash cut.
+
+    Given: A complete native page that starts after the first witness and covers the quiet band.
+    When: The verifier checks the retained account and both dated observations.
+    Then: The valid quiet band leaves the earlier gap unproven and the cut is withheld.
+    """
+    stored = await _seed(session, logical_start=15)
+    async with session.begin():
+        pending = await _load_pending(session, stored)
+        with pytest.raises(RuntimeError, match="witness_history_gap"):
             await verify_persisted_margin_cash_cut(
                 session, pending, stored.receipt, now=_NOW, pin=False
             )
