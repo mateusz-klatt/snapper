@@ -179,6 +179,7 @@ from snapper.data.order_resolution_store import guard_row_for_order
 from snapper.data.protective_plan_recovery import PROTECTIVE_DISPATCH_EXPIRED
 from snapper.data.protective_plan_recovery import PROTECTIVE_PLAN_TYPES
 from snapper.data.protective_plan_recovery import retire_expired_protective_child
+from snapper.data.recovered_order_recipient import RecoveredOrderRecipientScope
 from snapper.data.repository import OrderIdentityScope
 from snapper.data.repository import Repository
 from snapper.data.repository import SQLAlchemyRepository
@@ -2465,9 +2466,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             timestamp=datetime.now(UTC),
             cum_qty=cum_qty,
         )
+        user_public_id = await self._resolve_recovered_alert_recipient(
+            order, client_id, venue_id, exchange
+        )
         pending, fills = self._register_recovered_pending(
             order, venue_id, snapshot, seeds, exchange
         )
+        self._apply_recovered_alert_recipient(pending, order, exchange, user_public_id)
         replayed = {
             row["exec_id"]
             for row in fills
@@ -2705,6 +2710,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
         if client_order_id in self.pending_orders:
             return True
+        user_public_id = await self._resolve_recovered_alert_recipient(
+            db_order, client_order_id, exchange_order_id, exchange_name
+        )
         pending, fill_rows = self._register_recovered_pending(
             db_order,
             exchange_order_id,
@@ -2712,6 +2720,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             seeds,
             exchange_name,
         )
+        self._apply_recovered_alert_recipient(pending, db_order, exchange_name, user_public_id)
         replayed = {
             row["exec_id"]
             for row in fill_rows
@@ -3413,11 +3422,125 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return None
 
+    def _recovered_recipient_scope(
+        self,
+        db_order: OrderRow,
+        client_order_id: str,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> RecoveredOrderRecipientScope | None:
+        """Build a verified recovery lookup scope from the order row and executor.
+
+        Args:
+            db_order: Recovered order row from DB recovery query.
+            client_order_id: Client order ID of the recovered order.
+            exchange_order_id: Verified venue order ID for the recovered order.
+            exchange_name: Executor's venue identifier.
+
+        Returns:
+            Scope when the order row and executor agree across venue, mode, and
+            wallet, otherwise ``None``.
+        """
+        order_wallet = db_order.get("wallet_public_id") or ""
+        if not order_wallet:
+            return None
+        if self.wallet_public_id and canonical_wallet(order_wallet) != canonical_wallet(
+            self.wallet_public_id
+        ):
+            return None
+        expected_mode = (
+            ExecutionModeEnum.PAPER.value
+            if exchange_name == ExchangeEnum.PAPER
+            else ExecutionModeEnum.LIVE.value
+        )
+        order_exchange = db_order.get("exchange")
+        order_mode = db_order.get("mode")
+        if (order_exchange and order_exchange != exchange_name) or (
+            order_mode and order_mode != expected_mode
+        ):
+            return None
+        return RecoveredOrderRecipientScope(
+            client_order_id=client_order_id,
+            exchange=exchange_name,
+            mode=expected_mode,
+            instrument=db_order["instrument"],
+            side=db_order["side"],
+            wallet_public_id=order_wallet,
+            operator_public_id=db_order.get("operator_public_id"),
+            exchange_order_id=exchange_order_id,
+            plan_public_id=db_order.get("plan_public_id"),
+        )
+
+    async def _resolve_recovered_alert_recipient(
+        self,
+        db_order: OrderRow,
+        client_order_id: str,
+        exchange_order_id: str,
+        exchange_name: OrderExchange,
+    ) -> str | None:
+        """Restore the original alert recipient from a matching durable CREATE command.
+
+        Fails closed to ``None`` on missing, conflicting, ambiguous, or unreadable
+        command records without impeding execution or cancellation recovery.
+
+        Args:
+            db_order: Recovered order row from DB recovery query.
+            client_order_id: Client order ID of the recovered order.
+            exchange_order_id: Verified venue order ID for the recovered order.
+            exchange_name: Executor's venue identifier.
+
+        Returns:
+            Proven original author's ``user_public_id``, or ``None``.
+        """
+        if self.repository is None:
+            return None
+        scope = self._recovered_recipient_scope(
+            db_order, client_order_id, exchange_order_id, exchange_name
+        )
+        if scope is None:
+            return None
+        try:
+            resolved = await self.repository.get_recovered_order_alert_recipient(scope)
+        except Exception as exc:
+            logger.warning(
+                f"[{exchange_name}] Could not resolve alert recipient for recovered order "
+                f"{client_order_id}: {exc}"
+            )
+            return None
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved
+        return None
+
+    def _apply_recovered_alert_recipient(
+        self,
+        pending: PendingOrderState,
+        db_order: OrderRow,
+        exchange_name: OrderExchange,
+        user_public_id: str | None,
+    ) -> None:
+        """Attach a proven alert recipient to a newly registered recovered request.
+
+        Args:
+            pending: Newly registered pending order state.
+            db_order: Recovered order row from DB recovery query.
+            exchange_name: Executor's venue identifier.
+            user_public_id: Proven original author UUID, or ``None``.
+        """
+        if user_public_id is not None:
+            pending.request = self._build_recovered_request(
+                db_order,
+                pending.request.client_order_id,
+                exchange_name,
+                user_public_id=user_public_id,
+            )
+
     def _build_recovered_request(
         self,
         db_order: OrderRow,
         client_order_id: str,
         exchange_name: OrderExchange,
+        *,
+        user_public_id: str | None = None,
     ) -> OrderRequestData:
         """Reconstruct the order request facade for a recovered order.
 
@@ -3425,6 +3548,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             db_order: Order row from DB recovery query.
             client_order_id: Client order id of the recovering order.
             exchange_name: Exchange identifier.
+            user_public_id: Proven original author from a matching durable CREATE
+                command, or ``None`` when attribution could not be established.
 
         Returns:
             OrderRequestData carrying the recovered order's identity.
@@ -3452,6 +3577,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             exchange=exchange_name,
             wallet_public_id=db_order.get("wallet_public_id") or self.wallet_public_id,
             operator_public_id=db_order.get("operator_public_id"),
+            user_public_id=user_public_id,
         )
 
     @staticmethod

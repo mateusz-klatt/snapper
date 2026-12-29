@@ -429,6 +429,8 @@ from snapper.data.pnl_correction_state import correction_watermarks
 from snapper.data.pnl_correction_state import start_correction_frontier
 from snapper.data.pnl_correction_state import validate_correction_manifest_digest
 from snapper.data.pnl_correction_state import validate_correction_minute
+from snapper.data.recovered_order_recipient import RecoveredOrderRecipientScope
+from snapper.data.recovered_order_recipient import resolve_recovered_order_alert_recipient
 from snapper.data.repository_types import ORDER_FILL_REPORTED
 from snapper.data.repository_types import PNL_SAMPLE_CALC_VERSION
 from snapper.data.repository_types import PNL_SAMPLE_DIAGNOSTIC_REQUIRED_KEYS
@@ -9793,6 +9795,22 @@ class Repository(ABC):
             TradeCommandMaterialUnavailableError: If this repository lacks lineage proof.
         """
         raise TradeCommandMaterialUnavailableError(None, "repository_lineage_proof_unsupported")
+
+    async def get_recovered_order_alert_recipient(
+        self,
+        scope: RecoveredOrderRecipientScope,
+    ) -> str | None:
+        """Resolve an unambiguous alert recipient for a recovered order row.
+
+        Args:
+            scope: Exact venue, order, and account identity of the recovered order.
+
+        Returns:
+            Original author's ``user_public_id`` when one durable ``create``/``submit``
+            command provably matches ``scope``, otherwise ``None``.
+        """
+        del scope
+        return None
 
     async def require_consistent_trade_command_material(
         self, command_public_id: str
@@ -31475,6 +31493,14 @@ class SQLAlchemyRepository(Repository):
                     f"to adopt ambiguously"
                 )
             return self._trade_command_to_row(rows[0])
+
+    async def get_recovered_order_alert_recipient(
+        self,
+        scope: RecoveredOrderRecipientScope,
+    ) -> str | None:
+        """Resolve an unambiguous alert recipient for a recovered order row."""
+        async with self.session() as s:
+            return await resolve_recovered_order_alert_recipient(s, scope)
 
     _TRADE_COMMAND_LIFECYCLE_FIELDS: frozenset[str] = TRADE_COMMAND_LIFECYCLE_FIELDS
 
