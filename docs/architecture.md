@@ -422,6 +422,13 @@ digest.
 The executor logs the scan verdict and any refusal reasons in `opening
 history scan result`. The scan is read-only. Recording the opening balance
 remains a separate step that requires execution and balance witnesses.
+For history attribution refusals, both passes log counts grouped by window
+scope, recognised operation type, UTC day and the reasons that appeared
+together. Tip-only records have no operation day in this diagnostic. The
+summary also gives distinct and missing transaction, order and submission
+counts across those rows. The groups contain no row identifiers or amounts.
+Before-window groups describe individual timestamps. A per-currency opening
+cut also needs the complete transaction and balance history at that boundary.
 
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the
