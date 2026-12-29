@@ -1,0 +1,470 @@
+"""Test bounded historical proofs from committed Kraken ledger windows."""
+
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from dataclasses import replace
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
+from decimal import Decimal
+from uuid import uuid7
+
+import pytest
+from sqlalchemy import Select
+from sqlalchemy import func
+from sqlalchemy import select
+from sqlalchemy import update
+from sqlalchemy.engine import ScalarResult
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from snapper.application.portfolio import margin_receipt_proof
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
+from snapper.application.portfolio.margin_native_window import NativeWindowProof
+from snapper.application.portfolio.margin_receipt_proof import load_margin_receipt_proof
+from snapper.data.models import Base
+from snapper.data.models import VenueLedgerCursor
+from snapper.data.models import VenueLedgerEntry
+from snapper.data.models import VenueLedgerWindowObservation
+from snapper.data.venue_ledger_store import VenueLedgerInsertRow
+from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
+from snapper.data.venue_ledger_store import VenueLedgerNativeScope
+from snapper.data.venue_ledger_store import VenueLedgerNativeWindowRead
+from snapper.data.venue_ledger_store import write_ledger_pass
+from tests.data.test_venue_ledger_repository import _NATIVE_SCOPE
+from tests.data.test_venue_ledger_repository import _WALLET
+from tests.data.test_venue_ledger_repository import _cursor
+from tests.data.test_venue_ledger_repository import _entry
+
+_ORIGIN = datetime(2026, 12, 1, tzinfo=UTC)
+_SECOND = int(_ORIGIN.timestamp())
+_MARGIN = Decimal(60)
+
+
+@dataclass(frozen=True)
+class _Window:
+    """One pass with logical bounds expressed as seconds from the test origin."""
+
+    start: int
+    end: int
+    entries: tuple[VenueLedgerInsertRow, ...] = ()
+    scope: VenueLedgerNativeScope = _NATIVE_SCOPE
+    status: str | None = None
+    continuation: str | None = None
+    resume: str | None = None
+
+
+@pytest.fixture
+async def history() -> AsyncIterator[AsyncSession]:
+    """Give each test an isolated ledger with real SQLite constraints."""
+    engine = create_async_engine("sqlite+aiosqlite://")
+    tables = [
+        Base.metadata.tables[model.__tablename__]
+        for model in (VenueLedgerCursor, VenueLedgerEntry, VenueLedgerWindowObservation)
+    ]
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all, tables=tables)
+        async with AsyncSession(engine) as session:
+            yield session
+    finally:
+        await engine.dispose()
+
+
+def _trade(name: str, offset: int) -> VenueLedgerInsertRow:
+    """Make one exact Spot posting at an integer second."""
+    entry = _entry(name, "1.25")
+    entry["ledger_type"] = "trade"
+    entry["subtype"] = "tradespot"
+    entry["ledger_time_text"] = str(_SECOND + offset)
+    return entry
+
+
+async def _append(
+    session: AsyncSession,
+    window: _Window,
+    previous: MarginLedgerPass | None = None,
+    *,
+    wallet: str = _WALLET,
+) -> MarginLedgerPass:
+    """Append one scoped native page, preserving the distinction between links and cursors."""
+    identifier = str(uuid7())
+    prior_id = previous.observation_id if previous else None
+    end = _SECOND + window.end
+    started = _ORIGIN + timedelta(seconds=window.end + 61)
+    if previous:
+        started = max(started, previous.observed_at + timedelta(seconds=1))
+    requested = started + timedelta(milliseconds=1)
+    completed = requested + timedelta(milliseconds=100)
+    entries = []
+    for entry in window.entries:
+        row = entry.copy()
+        row["observation_id"] = identifier
+        row["observed_at"] = completed
+        row["wallet_public_id"] = wallet
+        entries.append(row)
+    page = VenueLedgerNativePageRead(
+        requested_cursor=window.resume,
+        next_cursor=window.continuation,
+        entries=entries,
+        requested_at=requested,
+        completed_at=completed,
+    )
+    native = VenueLedgerNativeWindowRead(
+        start_second=_SECOND + window.start - 1,
+        end_second=end,
+        logical_start_second=_SECOND + window.start,
+        completed_at=completed,
+        scope=window.scope,
+        resume_token=window.resume,
+        next_token=window.continuation,
+        previous_observation_id=prior_id if window.resume else None,
+        expected_previous_observation_id=prior_id,
+        pages=(page,),
+        seen_tokens=tuple(token for token in (window.resume, window.continuation) if token),
+    )
+    cursor = replace(
+        _cursor(second=end if window.status is None else None, as_of=_ORIGIN, status=window.status),
+        wallet_public_id=wallet,
+        cursor_ids=tuple(
+            row["venue_ledger_id"] for row in entries if row["ledger_time_text"] == str(end)
+        ),
+        reported_count=None,
+        ingested_count=len(entries) if window.status is None else 0,
+        pass_started_at=started,
+        observed_at=completed,
+        observation_id=identifier,
+        trade_balance_observed_at=started,
+        window_read=native,
+    )
+    await write_ledger_pass(session, "sqlite", entries, cursor)
+    await session.commit()
+    return MarginLedgerPass(identifier, window.scope, end, window.status, started, completed)
+
+
+async def _history(
+    session: AsyncSession, closing: MarginLedgerPass, since: datetime = _ORIGIN
+) -> NativeWindowProof:
+    """Request a proof back to the exact earlier witness."""
+    return await load_margin_receipt_proof(
+        session, _WALLET, closing, settle_margin_seconds=_MARGIN, since=since
+    )
+
+
+async def test_adjacent_windows_include_resumed_evidence(history: AsyncSession) -> None:
+    """Follow a resumed earlier window and deduplicate the shared wire second.
+
+    Given: Two passes to finish one window and a later terminal with a one-second overlap.
+    When: The witness is at the first logical second of the earlier window.
+    Then: The complete ordered proof includes the first page and each posting exactly once.
+    """
+    shared = _trade("edge", 60)
+    root = await _append(
+        history, _Window(0, 60, (_trade("early", 1),), status="ledger_backlog", continuation="more")
+    )
+    first = await _append(history, _Window(0, 60, (shared,), resume="more"), root)
+    last = await _append(history, _Window(60, 120, (shared, _trade("late", 119))), first)
+    proof = await _history(history, last)
+    assert proof.certified and proof.reason is None
+    assert proof.terminal_observation_id == last.observation_id
+    assert proof.chain_terminal_ids == (first.observation_id, last.observation_id)
+    assert (proof.wire_start_second, proof.logical_start_second) == (_SECOND - 1, _SECOND)
+    assert proof.wire_end_second == _SECOND + 120
+    assert [row.venue_ledger_id for row in proof.postings] == ["early", "edge", "late"]
+    assert proof.postings[0].observation_id == root.observation_id
+    assert proof.duplicate_ids == ("edge",)
+
+
+@pytest.mark.parametrize(
+    ("since", "allowed"),
+    [
+        (_ORIGIN, True),
+        (_ORIGIN + timedelta(seconds=60), True),
+        (_ORIGIN + timedelta(seconds=60, microseconds=1), False),
+        (_ORIGIN - timedelta(microseconds=1), False),
+        (_ORIGIN.replace(tzinfo=None), False),
+    ],
+)
+async def test_exact_witness_bounds(history: AsyncSession, since: datetime, allowed: bool) -> None:
+    """Compare the full instant against logical coverage without flooring it.
+
+    Given: A settled native window ending at an exact integer second.
+    When: The witness is on a boundary, outside by a microsecond, or naive.
+    Then: Only aware instants inside the inclusive logical bounds can certify.
+    """
+    last = await _append(history, _Window(0, 60))
+    proof = await _history(history, last, since)
+    assert proof.certified is allowed
+
+
+async def test_history_budget_uses_exact_elapsed_day(history: AsyncSession) -> None:
+    """Bound elapsed time even when the data fits in a single receipt.
+
+    Given: A window covering more than one day before the closing receipt.
+    When: The witness is exactly a day old and then one microsecond older.
+    Then: Only the first witness is within the allowed interval.
+    """
+    last = await _append(history, _Window(0, 86_460))
+    since = _ORIGIN + timedelta(seconds=60)
+    assert (await _history(history, last, since)).certified
+    assert not (await _history(history, last, since - timedelta(microseconds=1))).certified
+
+
+@pytest.mark.parametrize("with_failed_bridge", [False, True])
+async def test_gap_between_terminal_windows(
+    history: AsyncSession, with_failed_bridge: bool
+) -> None:
+    """A missing interval cannot acquire coverage from a failed pass.
+
+    Given: A gap between successful windows, optionally occupied by a failed pass.
+    When: The requested witness precedes the gap.
+    Then: The closing receipt cannot certify the interval.
+    """
+    prior = await _append(history, _Window(0, 45))
+    if with_failed_bridge:
+        prior = await _append(history, _Window(45, 60, status="ledger_cursor_gap"), prior)
+    last = await _append(history, _Window(60, 120), prior)
+    assert not (await _history(history, last)).certified
+
+
+async def test_duplicate_terminal_is_ambiguous(history: AsyncSession) -> None:
+    """Refuse two independently completed versions of the same interval.
+
+    Given: Two successful receipts for the same bounds with distinct identities and clocks.
+    When: A later receipt asks to extend back across both.
+    Then: The loader refuses to pick an arbitrary history.
+    """
+    one = await _append(history, _Window(0, 60))
+    two = await _append(history, _Window(0, 60), one)
+    last = await _append(history, _Window(60, 120), two)
+    assert not (await _history(history, last)).certified
+
+
+async def test_previous_terminal_is_stale(history: AsyncSession) -> None:
+    """Bind the final window to the supplied receipt and the current cursor.
+
+    Given: Another completed window follows the requested terminal.
+    When: Its predecessor is offered as the closing pass.
+    Then: The loader cannot replace that choice silently with the latest one.
+    """
+    first = await _append(history, _Window(0, 60))
+    previous = await _append(history, _Window(60, 120), first)
+    last = await _append(history, _Window(120, 180), previous)
+    assert not (await _history(history, previous)).certified
+    assert (await _history(history, last)).certified
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        replace(
+            _NATIVE_SCOPE,
+            credential_timestamp=_NATIVE_SCOPE.credential_timestamp + timedelta(seconds=1),
+        ),
+        replace(_NATIVE_SCOPE, account_id="another-account"),
+        replace(_NATIVE_SCOPE, credential_public_id=_WALLET),
+    ],
+)
+async def test_history_cannot_cross_key_or_account(
+    history: AsyncSession, scope: VenueLedgerNativeScope
+) -> None:
+    """Never infer historical identity from the final credential alone.
+
+    Given: An earlier receipt from another account, key or revision of the same key.
+    When: Its interval is required to cover the witness.
+    Then: The proof refuses credentials that disagree.
+    """
+    first = await _append(history, _Window(0, 60, scope=scope))
+    last = await _append(history, _Window(60, 120), first)
+    proof = await _history(history, last)
+    assert not proof.certified and proof.reason == "credential_scope_mismatch"
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+async def test_unlinked_failed_attempt_is_scoped(history: AsyncSession, foreign: bool) -> None:
+    """Keep stray failures local to the account that produced them.
+
+    Given: A failed independent attempt in the time range of two valid windows.
+    When: The failure belongs to this wallet or a different wallet.
+    Then: It invalidates only its own wallet's proof.
+    """
+    first = await _append(history, _Window(0, 60))
+    failure = _Window(60, 90, status="ledger_cursor_gap")
+    if foreign:
+        await _append(history, failure, wallet=str(uuid7()))
+    else:
+        first = await _append(history, failure, first)
+    last = await _append(history, _Window(60, 120), first)
+    assert (await _history(history, last)).certified is foreign
+
+
+@pytest.mark.parametrize("kind", ["flexlinetransfer", "flexlineinterest", "withdrawal"])
+async def test_earlier_liability_or_unsupported_posting(history: AsyncSession, kind: str) -> None:
+    """A clean final page cannot erase an unsupported historical posting.
+
+    Given: An unsupported posting in the first of two otherwise continuous windows.
+    When: The witness requires both intervals.
+    Then: The earlier evidence blocks certification.
+    """
+    posting = _trade("unsupported", 10)
+    posting["ledger_type"] = kind
+    posting["subtype"] = ""
+    first = await _append(history, _Window(0, 60, (posting,)))
+    last = await _append(history, _Window(60, 120), first)
+    assert not (await _history(history, last)).certified
+
+
+async def test_overlap_with_different_membership(history: AsyncSession) -> None:
+    """Verify the shared boundary even when the stored union is complete.
+
+    Given: A trade at the shared second appears in only the earlier interval.
+    When: The closing receipt supplies an empty page.
+    Then: A union containing the posting does not prove continuity.
+    """
+    first = await _append(history, _Window(0, 60, (_trade("edge", 60),)))
+    last = await _append(history, _Window(60, 120), first)
+    assert not (await _history(history, last)).certified
+
+
+async def test_fractional_witness_excludes_older_terminal(history: AsyncSession) -> None:
+    """Keep earlier unrelated history outside the requested interval.
+
+    Given: A prior account revision whose interval ends at the closing window's start.
+    When: The witness is one microsecond after the old terminal.
+    Then: The later window alone proves the interval under the current credential.
+    """
+    old = replace(_NATIVE_SCOPE, account_id="another-account")
+    first = await _append(history, _Window(0, 60, scope=old))
+    last = await _append(history, _Window(60, 120), first)
+    proof = await _history(history, last, _ORIGIN + timedelta(seconds=60, microseconds=1))
+    assert proof.certified
+    assert proof.chain_terminal_ids == (last.observation_id,)
+
+
+async def test_historical_chain_must_include_all_links(history: AsyncSession) -> None:
+    """Refuse a broken predecessor link in an earlier window.
+
+    Given: A complete closing interval and a native chain with a missing root.
+    When: The earlier interval is loaded.
+    Then: The final window cannot conceal the broken chain.
+    """
+    first = await _append(history, _Window(0, 60))
+    last = await _append(history, _Window(60, 120), first)
+    await history.execute(
+        update(VenueLedgerWindowObservation)
+        .where(VenueLedgerWindowObservation.observation_id == first.observation_id)
+        .values(previous_observation_id=str(uuid7()))
+    )
+    await history.commit()
+    assert not (await _history(history, last)).certified
+
+
+async def test_aggregate_read_budgets_are_hard_bounds(
+    history: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reject results that would require truncating the receipt set or payloads.
+
+    Given: Two complete and otherwise valid windows.
+    When: The aggregate receipt or character budget falls one unit below the necessary size.
+    Then: Neither partially loaded interval can certify.
+    """
+    first = await _append(history, _Window(0, 60))
+    last = await _append(history, _Window(60, 120), first)
+    size = await history.scalar(
+        select(func.sum(func.length(VenueLedgerWindowObservation.pages_json)))
+    )
+    assert isinstance(size, int)
+    monkeypatch.setattr(margin_receipt_proof, "_MAX_HISTORY_RECEIPTS", 2)
+    monkeypatch.setattr(margin_receipt_proof, "_MAX_HISTORY_CHARS", size)
+    assert (await _history(history, last)).certified
+    with monkeypatch.context() as cap:
+        cap.setattr(margin_receipt_proof, "_MAX_HISTORY_RECEIPTS", 1)
+        assert not (await _history(history, last)).certified
+    with monkeypatch.context() as cap:
+        cap.setattr(margin_receipt_proof, "_MAX_RECEIPT_CHARS", 1)
+        assert not (await _history(history, last)).certified
+    monkeypatch.setattr(margin_receipt_proof, "_MAX_HISTORY_CHARS", size - 1)
+    assert not (await _history(history, last)).certified
+
+
+async def test_history_missing_for_requested_wallet(history: AsyncSession) -> None:
+    """Keep the supplied terminal bound to its own wallet.
+
+    Given: The only terminal belongs to a different wallet.
+    When: The supplied ID is presented for the expected wallet.
+    Then: Empty scoped history cannot provide evidence.
+    """
+    foreign = await _append(history, _Window(0, 60), wallet=str(uuid7()))
+    assert not (await _history(history, foreign)).certified
+
+
+async def test_single_chain_depth_is_bounded_inside_history(
+    history: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A small overall history can still exceed the per-window budget.
+
+    Given: A complete two-pass window followed by a terminal.
+    When: The per-window budget allows only a single receipt.
+    Then: The entire proof is withheld.
+    """
+    root = await _append(history, _Window(0, 60, status="ledger_backlog", continuation="more"))
+    first = await _append(history, _Window(0, 60, resume="more"), root)
+    last = await _append(history, _Window(60, 120), first)
+    assert (await _history(history, last)).certified
+    monkeypatch.setattr(margin_receipt_proof, "_MAX_RECEIPTS", 1)
+    assert not (await _history(history, last)).certified
+
+
+@pytest.mark.parametrize("clock", ["started", "completed"])
+async def test_pass_clocks_cannot_regress_across_windows(history: AsyncSession, clock: str) -> None:
+    """Keep pass clocks monotonic independently of page clock checks.
+
+    Given: Two successful windows with coherent page clocks inside each receipt.
+    When: The second pass starts or finishes before the corresponding earlier clock.
+    Then: The combined timeline cannot certify.
+    """
+    first = await _append(history, _Window(0, 60))
+    last = await _append(history, _Window(60, 120), first)
+    if clock == "started":
+        started = first.pass_started_at - timedelta(microseconds=1)
+        await history.execute(
+            update(VenueLedgerWindowObservation)
+            .where(VenueLedgerWindowObservation.observation_id == last.observation_id)
+            .values(started_at=started)
+        )
+        await history.execute(update(VenueLedgerCursor).values(pass_started_at=started))
+        last = replace(last, pass_started_at=started)
+    else:
+        await history.execute(
+            update(VenueLedgerWindowObservation)
+            .where(VenueLedgerWindowObservation.observation_id == first.observation_id)
+            .values(completed_at=last.observed_at + timedelta(microseconds=1))
+        )
+    await history.commit()
+    assert not (await _history(history, last)).certified
+
+
+async def test_history_changed_between_size_and_payload_reads(
+    history: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Do not accept payloads that were absent from the budget check.
+
+    Given: Two real terminal receipts which together prove the requested history.
+    When: The first query sees one fewer row than the subsequent payload query.
+    Then: The proof is withheld even though the final set is individually valid.
+    """
+    first = await _append(history, _Window(0, 60))
+    last = await _append(history, _Window(60, 120), first)
+    assert (await _history(history, last)).certified
+    read = history.scalars
+    reads = 0
+
+    async def earlier_snapshot(statement: Select[tuple[object]]) -> ScalarResult[object]:
+        """Expose a smaller committed set only for the size read."""
+        nonlocal reads
+        reads += 1
+        return await read(statement.offset(1) if reads == 1 else statement)
+
+    monkeypatch.setattr(history, "scalars", earlier_snapshot)
+    assert not (await _history(history, last)).certified
+    assert reads == 2

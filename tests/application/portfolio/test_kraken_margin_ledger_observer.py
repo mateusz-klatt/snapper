@@ -21,7 +21,9 @@ from ccxt import NetworkError
 from snapper.application.portfolio import reconciliation_dispatch
 from snapper.application.portfolio.kraken_margin_ledger import LedgerBoundaryMark
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerObservationRequest
+from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerPass
 from snapper.application.portfolio.kraken_margin_ledger import MarginLedgerRepository
+from snapper.application.portfolio.kraken_margin_ledger import earliest_margin_ledger_pass
 from snapper.application.portfolio.kraken_margin_ledger import run_kraken_margin_ledger_observation
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.config.credentials import CredentialVersion
@@ -356,7 +358,7 @@ async def _observe(
 ) -> VenueLedgerCursorWrite | None:
     """Run one observation and return the cursor write when one was stored."""
     before = len(repo.commits)
-    await run_kraken_margin_ledger_observation(
+    result = await run_kraken_margin_ledger_observation(
         request
         or replace(
             _request(repo, reader),
@@ -365,7 +367,22 @@ async def _observe(
             pause_check=paused if callable(paused) else None,
         )
     )
-    return repo.commits[-1][1] if len(repo.commits) > before else None
+    if len(repo.commits) == before:
+        assert result is None
+        return None
+    stored = repo.commits[-1][1]
+    window = _receipt(stored)
+    assert result is not None
+    assert result == MarginLedgerPass(
+        observation_id=stored.observation_id,
+        scope=window.scope,
+        window_end_second=window.end_second,
+        evidence_status=stored.evidence_status,
+        pass_started_at=stored.pass_started_at,
+        observed_at=window.completed_at,
+    )
+    assert result.observed_at == stored.observed_at
+    return stored
 
 
 def _request(repo: MarginLedgerRepository, reader: _Reader) -> MarginLedgerObservationRequest:
@@ -575,6 +592,47 @@ def test_position_evidence_is_serialized_only_when_present() -> None:
     assert "vol_closed" not in parsed[1]
     assert "fee" not in parsed[1]
     assert "rollovertm" not in parsed[1]
+
+
+@pytest.mark.parametrize("microsecond", [0, 999999])
+async def test_next_settled_window_reaches_past_capture(microsecond: int) -> None:
+    """Keep the capture inside the ledger window after whole-second rounding.
+
+    Given: An account capture ending at either edge of a second.
+    When: A fresh ledger pass starts at the proposed time.
+    Then: The receipt covers the next whole second and names that exact pass.
+    """
+    completed = _PASS.replace(microsecond=microsecond)
+    started = earliest_margin_ledger_pass(completed)
+    assert started == completed + timedelta(seconds=61)
+    repo = _Repo("margin_ledger_replay")
+    reader = _Reader([_page()])
+    result = await run_kraken_margin_ledger_observation(
+        replace(_request(repo, reader), pass_started_at=started)
+    )
+    assert result is not None
+    assert result.pass_started_at == started
+    assert result.evidence_status is None
+    assert result.window_end_second == ledger_unix_second(completed) + 1
+    assert reader.calls == [(_START - 1, result.window_end_second, None)]
+
+
+async def test_failed_ledger_commit_never_returns_a_receipt() -> None:
+    """Propagate a failed commit without repeating the ledger read.
+
+    Given: A complete ledger page whose cursor has just become stale.
+    When: The store rejects the receipt.
+    Then: The caller receives the write error and the observer makes no second read.
+    """
+    repo = _Repo("margin_ledger_replay")
+    reader = _Reader([_page()])
+    with (
+        patch.object(repo, "commit_venue_ledger_pass", side_effect=ValueError("Stale cursor")),
+        pytest.raises(ValueError, match="Stale cursor"),
+    ):
+        await run_kraken_margin_ledger_observation(_request(repo, reader))
+    assert reader.calls == [(_START - 1, _END, None)]
+    assert repo.commits == []
 
 
 @pytest.mark.asyncio
@@ -954,6 +1012,7 @@ async def test_conflict_with_a_stored_posting_preserves_the_prior_coverage() -> 
     assert len(attempts) == 2
     assert reader.calls == [(_START - 1, _END, "next")]
     assert gap is not None
+    assert gap.observation_id == attempts[1].observation_id != attempts[0].observation_id
     assert gap.evidence_status == "ledger_cursor_gap"
     assert gap.cursor_second == _START
     assert gap.cursor_ids == ("KEEP",)
