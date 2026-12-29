@@ -765,24 +765,38 @@ async def test_real_method_cannot_replace_different_real_state(tmp_path: Path) -
     assert state.method == "futures_position"
 
 
-async def test_margin_method_accepts_only_error_and_retains_no_evidence(
+async def test_margin_method_weak_states_require_reason_and_retain_no_unbacked_evidence(
     tmp_path: Path,
 ) -> None:
-    """The DAL rejects incomplete margin rows and stores only bare error state."""
-    repository = await _make_repo(tmp_path, "margin-error-only.db")
+    """Weak margin states require a reason, reject uncertified evidence, and store no full fields.
+
+    Given: A live wallet configured for ``margin_ledger_replay`` without any
+        certified Kraken cash opening or comparison certificate,
+    When: Uncertified full evaluations, reason-less weak evaluations, and valid
+        reason-bearing weak evaluations (``incomplete``, ``unsupported``, ``error``)
+        are submitted to ``record_portfolio_reconciliation``,
+    Then: Uncertified full evidence and blank weak reasons fail closed with
+        ``RuntimeError``, while valid weak evaluations persist without retaining
+        any full observation pointer, drift episode, or comparison payload.
+    """
+    repository = await _make_repo(tmp_path, "margin-weak-evidence-free.db")
     await _seed_wallet(repository)
     await _configure(repository, "margin_ledger_replay")
-    s5778_value_1 = _evaluation("margin_ledger_replay", "error", sequence_id=2, full=True)
+    weak_with_full = _evaluation("margin_ledger_replay", "error", sequence_id=2, full=True)
     with pytest.raises(RuntimeError, match="cannot carry full evidence"):
-        await repository.record_portfolio_reconciliation(s5778_value_1)
-    s5778_value_1 = _evaluation("margin_ledger_replay", "incomplete", sequence_id=3)
-    with pytest.raises(RuntimeError, match="permits only error status"):
-        await repository.record_portfolio_reconciliation(s5778_value_1)
+        await repository.record_portfolio_reconciliation(weak_with_full)
+    unbacked_full = _evaluation("margin_ledger_replay", "matched", sequence_id=3, full=True)
+    with pytest.raises(RuntimeError, match="requires its certificate and evidence"):
+        await repository.record_portfolio_reconciliation(unbacked_full)
+    blank_reason_weak = _evaluation("margin_ledger_replay", "incomplete", sequence_id=4)
+    blank_reason_weak["error"] = "   "
+    with pytest.raises(RuntimeError, match="requires a non-empty reason"):
+        await repository.record_portfolio_reconciliation(blank_reason_weak)
     await repository.record_portfolio_reconciliation(
-        _evaluation("margin_ledger_replay", "error", sequence_id=4)
+        _evaluation("margin_ledger_replay", "incomplete", sequence_id=5)
     )
     await repository.record_portfolio_reconciliation(
-        _evaluation("margin_ledger_replay", "error", sequence_id=5)
+        _evaluation("margin_ledger_replay", "error", sequence_id=6)
     )
     state = await _active_state(repository)
     assert state.method == "margin_ledger_replay"

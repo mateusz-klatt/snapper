@@ -655,6 +655,9 @@ WALLET_SCOPED_SCHEMA_TABLES = frozenset(
         "paired_execution_legs",
         "portfolio_drift_episodes",
         "portfolio_margin_cash_cuts",
+        "portfolio_margin_cash_loan_baselines",
+        "portfolio_margin_cash_opening_transitions",
+        "portfolio_margin_cash_pending_captures",
         "portfolio_pnl_correction_frontiers",
         "portfolio_pnl_opening_checkpoints",
         "portfolio_pnl_points",
@@ -699,9 +702,13 @@ the alias fixture happens to leave empty.
 ``venue_ledger_window_observations`` (migration 0090) record live Kraken
 margin-ledger reads made by the executor. The demo seed never writes them.
 
-``portfolio_margin_cash_cuts`` (migration 0092) retains immutable reconciliation
-evidence. The demo seed excludes cuts and their source receipts from alias
-normalization so the stored wallet scope continues to agree.
+``portfolio_margin_cash_cuts`` (migration 0092) and
+``portfolio_margin_cash_loan_baselines``,
+``portfolio_margin_cash_opening_transitions`` and
+``portfolio_margin_cash_pending_captures`` (migration 0094) retain immutable
+Kraken cash reconciliation captures, loan witnesses and opening transitions.
+The demo seed excludes them and their source receipts so screenshot data never
+fabricates live margin-cash reconciliation evidence.
 
 ``oneshot_roundtrip_journal`` is deliberately out of the demo seed's scope. A
 row is the operator's one-shot claim for a named live run, and screenshot data
