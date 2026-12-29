@@ -182,6 +182,28 @@ async def test_adjacent_windows_include_resumed_evidence(history: AsyncSession) 
     assert proof.duplicate_ids == ("edge",)
 
 
+async def test_cash_history_has_no_witness_classification(history: AsyncSession) -> None:
+    """Keep the normal cash proof distinct from a dated witness proof.
+
+    Given: Two complete consecutive windows in the same live Kraken account.
+    When: Ordinary replay asks for the first logical second as its opening boundary.
+    Then: The entire interval is certified without a dated classification filter.
+    """
+    first = await _append(history, _Window(0, 60, (_trade("early", 1),)))
+    last = await _append(history, _Window(60, 120, (_trade("late", 119),)), first)
+
+    result = await load_margin_receipt_proof(
+        history, _WALLET, last, settle_margin_seconds=_MARGIN, cash_since=_ORIGIN
+    )
+    ambiguous = await load_margin_receipt_proof(
+        history, _WALLET, last, settle_margin_seconds=_MARGIN, cash_since=_ORIGIN, since=_ORIGIN
+    )
+
+    assert result.certified and result.witness_since is None
+    assert result.chain_terminal_ids == (first.observation_id, last.observation_id)
+    assert not ambiguous.certified and ambiguous.reason == "ambiguous_native_history_start"
+
+
 @pytest.mark.parametrize(
     ("since", "allowed"),
     [

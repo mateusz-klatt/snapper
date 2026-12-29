@@ -135,8 +135,18 @@ def _stored_identifiers(value: JsonValue) -> tuple[str, ...]:
     return tuple(identifiers)
 
 
-def _restore_capture(pending: MarginCashPendingCapture) -> MarginCutCapture:
-    """Decode stored evidence without defaulting missing replies to absent orders or credit."""
+def restore_pending_margin_cash_capture(pending: MarginCashPendingCapture) -> MarginCutCapture:
+    """Decode stored evidence without defaulting missing replies to absent orders or credit.
+
+    Args:
+        pending: Exact retained account read and its immutable wallet scope.
+
+    Returns:
+        The original private capture with both execution watermarks.
+
+    Raises:
+        ValueError: When the retained private replies cannot prove which account was read.
+    """
     raw = pending.raw_evidence
     balances = raw.get("balances_json")
     trade_balance = raw.get("trade_balance_json")
@@ -181,7 +191,7 @@ def settle_pending_margin_cash_capture(
         Exact cut boundary or a refusal that withholds authority.
     """
     try:
-        capture = _restore_capture(pending)
+        capture = restore_pending_margin_cash_capture(pending)
     except ValueError:
         return _refused_capture("invalid_stored_account_evidence")
     quiet_since = account_quiet_since or capture.started_at
@@ -294,7 +304,9 @@ def _settle_margin_cash_capture(
         or not proof.terminal_observation_id
     ):
         return _refused_capture("native_window_boundary_missing")
-    if proof.chain_terminal_ids != (proof.terminal_observation_id,):
+    if proof.witness_since is not None or proof.chain_terminal_ids != (
+        proof.terminal_observation_id,
+    ):
         return _refused_capture("cut_primary_window_required")
     if terminal.utcoffset() is None or terminal > clock.now:
         return _refused_capture("invalid_cut_clock")

@@ -74,12 +74,32 @@ def _invoke(path: Path, *flags: str, revision_stamp: str = _REVISION_STAMP) -> R
     )
 
 
+def _inspect(revision_stamp: str = _REVISION_STAMP) -> Result:
+    """Run the read-only CLI with no write authorization or evidence file."""
+    app = typer.Typer()
+    app.command()(kraken_spot_loan_witness.inspect_kraken_spot_loan_account)
+    return CliRunner().invoke(
+        app,
+        [
+            "--wallet",
+            _WALLET,
+            "--credential",
+            _CREDENTIAL.upper(),
+            "--credential-timestamp",
+            revision_stamp,
+        ],
+    )
+
+
 @pytest.fixture
 def repository(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     """Avoid database connections during CLI tests and verify pool disposal."""
     repo = MagicMock(
         engine=MagicMock(dispose=AsyncMock()),
         record_kraken_spot_loan_witnesses=AsyncMock(return_value=_BASELINE.upper()),
+        inspect_kraken_spot_loan_scope=AsyncMock(
+            return_value=(_ACCOUNT_HASH, datetime.fromisoformat("2026-12-29T14:01:00+01:00"))
+        ),
     )
     factory = MagicMock(return_value=repo)
     monkeypatch.setattr(kraken_spot_loan_witness, "configured_repository", factory)
@@ -232,5 +252,74 @@ def test_refuses_repository_failure_without_echoing_private_details(
     assert (
         result.stderr
         == "The Kraken Spot loan witness receipt could not be recorded for the configured account.\n"
+    )
+    repository.engine.dispose.assert_awaited_once()
+
+
+def test_inspect_prints_only_digest_and_utc_receipt(repository: MagicMock) -> None:
+    """Verify the credential scope and canonical UTC output without performing any write."""
+    result = _inspect()
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == {
+        "account_hash": _ACCOUNT_HASH,
+        "receipt_at": _SECOND_STAMP,
+    }
+    assert result.stderr == ""
+    call = repository.inspect_kraken_spot_loan_scope.await_args
+    assert call.args == (_WALLET, (_CREDENTIAL, datetime.fromisoformat(_REVISION_STAMP)))
+    assert call.kwargs["now"].tzinfo is UTC
+    repository.inspect_kraken_spot_loan_scope.assert_awaited_once()
+    repository.record_kraken_spot_loan_witnesses.assert_not_awaited()
+    repository.engine.dispose.assert_awaited_once()
+
+
+def test_inspect_refuses_naive_credential_timestamp_before_using_repository(
+    repository: MagicMock,
+) -> None:
+    """Require the exact expected credential timestamp to be an explicit UTC instant."""
+    result = _inspect("2026-12-29T12:00:00")
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert "timestamp in UTC" in result.stderr
+    repository.inspect_kraken_spot_loan_scope.assert_not_awaited()
+    repository.engine.dispose.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        ("AA00 0000 0000 0000", datetime.fromisoformat(_SECOND_STAMP)),
+        (_ACCOUNT_HASH.upper(), datetime.fromisoformat(_SECOND_STAMP)),
+        (None, datetime.fromisoformat(_SECOND_STAMP)),
+        (_ACCOUNT_HASH, "private text"),
+        (_ACCOUNT_HASH, datetime(2026, 12, 29, 13, 1)),
+        None,
+    ],
+)
+def test_inspect_refuses_noncanonical_results(repository: MagicMock, answer: object) -> None:
+    """Ensure malformed repository results cannot print an account ID or unknown timestamp."""
+    repository.inspect_kraken_spot_loan_scope.return_value = answer
+    result = _inspect()
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert (
+        result.stderr
+        == "The Kraken Spot loan account could not be inspected for the configured credential.\n"
+    )
+    repository.engine.dispose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "error", [RuntimeError("private account details"), SQLAlchemyError("private SQL details")]
+)
+def test_inspect_redacts_repository_failures(repository: MagicMock, error: Exception) -> None:
+    """Report one safe refusal and close the pool when the configured read fails."""
+    repository.inspect_kraken_spot_loan_scope.side_effect = error
+    result = _inspect()
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert (
+        result.stderr
+        == "The Kraken Spot loan account could not be inspected for the configured credential.\n"
     )
     repository.engine.dispose.assert_awaited_once()

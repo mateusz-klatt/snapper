@@ -8,6 +8,9 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
+from snapper.data.margin_cash_cut_loan_store import PortfolioMarginCashCutLoanEvidence
+from snapper.data.margin_cash_cut_loan_store import create_margin_cash_cut_loan_evidence_schema
+from snapper.data.margin_cash_cut_loan_store import drop_margin_cash_cut_loan_evidence_schema
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import create_margin_cash_loan_baseline_schema
 from snapper.data.margin_cash_loan_baseline import drop_margin_cash_loan_baseline_schema
@@ -28,6 +31,7 @@ _TABLE = "portfolio_margin_cash_pending_captures"
 _OPENINGS = "portfolio_margin_cash_opening_transitions"
 _DISPOSITIONS = "portfolio_margin_cash_pending_dispositions"
 _BASELINES = PortfolioMarginCashLoanBaseline.__tablename__
+_LOAN_LINKS = PortfolioMarginCashCutLoanEvidence.__tablename__
 
 
 def _begin_sqlite_evidence_transaction(bind: sa.Connection) -> None:
@@ -106,6 +110,7 @@ def upgrade() -> None:
     _create_pending_dispositions()
     _create_opening_transitions()
     create_margin_cash_loan_baseline_schema(bind)
+    create_margin_cash_cut_loan_evidence_schema(bind)
     upgrade_margin_cash_verdict_schema()
 
 
@@ -213,16 +218,17 @@ def downgrade() -> None:
     if bind.dialect.name == "postgresql":
         bind.execute(
             sa.text(
-                f"LOCK TABLE {_TABLE}, {_DISPOSITIONS}, {_OPENINGS}, {_BASELINES} "
+                f"LOCK TABLE {_TABLE}, {_DISPOSITIONS}, {_OPENINGS}, {_BASELINES}, {_LOAN_LINKS} "
                 "IN ACCESS EXCLUSIVE MODE"
             )
         )
     elif bind.dialect.name == "sqlite":
         _begin_sqlite_evidence_transaction(bind)
-    for table_name in (_TABLE, _DISPOSITIONS, _OPENINGS, _BASELINES):
+    for table_name in (_TABLE, _DISPOSITIONS, _OPENINGS, _BASELINES, _LOAN_LINKS):
         if bind.scalar(sa.text(f"SELECT 1 FROM {table_name} LIMIT 1")) is not None:
             raise RuntimeError("Cannot downgrade while recorded cash writer evidence exists")
     downgrade_margin_cash_verdict_schema()
+    drop_margin_cash_cut_loan_evidence_schema(bind)
     drop_margin_cash_loan_baseline_schema(bind)
     op.drop_table(_OPENINGS)
     op.drop_table(_DISPOSITIONS)

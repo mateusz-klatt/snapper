@@ -34,7 +34,7 @@ _CREDENTIAL = "22222222-2222-4222-8222-222222222222"
 _BASELINE_ID = "33333333-3333-4333-8333-333333333333"
 _FIRST = "44444444-4444-4444-8444-444444444444"
 _TERMINAL = "55555555-5555-4555-8555-555555555555"
-_SCOPE = NativeLedgerScope("example-scope", _CREDENTIAL, "2026-12-01T08:30:00+00:00")
+_SCOPE = NativeLedgerScope("AA01111122223333", _CREDENTIAL, "2026-12-01T08:30:00+00:00")
 _DIGEST = kraken_spot_loan_account_hash(_SCOPE.account_id)
 _CAPTURE = MarginCutCapture(
     wallet_public_id=_WALLET,
@@ -61,6 +61,7 @@ _HISTORY = NativeWindowProof(
     wire_end_second=_END_SECOND,
     terminal_observation_id=_TERMINAL,
     chain_terminal_ids=(_FIRST, _TERMINAL),
+    witness_since=_WITNESSED - timedelta(seconds=3),
 )
 _BASELINE = MarginCashLoanBaseline(
     public_id=_BASELINE_ID,
@@ -127,7 +128,7 @@ def test_credit_anomalies_veto_other_flexline_evidence(
     [
         (_CAPTURE, None, "cash_loan_baseline_missing"),
         (
-            replace(_CAPTURE, scope=replace(_SCOPE, account_id="another-scope")),
+            replace(_CAPTURE, scope=replace(_SCOPE, account_id="AA01111122224444")),
             _BASELINE,
             "cash_loan_baseline_scope_mismatch",
         ),

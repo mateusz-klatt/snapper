@@ -53,6 +53,7 @@ class _ProofOptions(TypedDict, total=False):
     """Optional history boundary and publication lock."""
 
     since: datetime | None
+    cash_since: datetime | None
     pin: bool
 
 
@@ -371,7 +372,7 @@ async def load_margin_receipt_proof(
     settle_margin_seconds: Decimal,
     **options: Unpack[_ProofOptions],
 ) -> NativeWindowProof:
-    """Check a closing window or the consecutive windows covering a loan observation.
+    """Check a closing window, dated loan history, or ordinary Spot cash history.
 
     A real terminal page with no entries can prove a quiet interval. Missing
     receipts, a stale cursor or an empty local result for a nonempty covered
@@ -383,9 +384,10 @@ async def load_margin_receipt_proof(
         wallet_public_id: Expected wallet UUID.
         receipt: Exact reference returned by the observer.
         settle_margin_seconds: Required delay between the end and the first read.
-        **options: Set since to the earlier verified witness time for a history
-            of at most 24 hours. Omit for a single quiet-band window. Set pin
-            to lock the exact PostgreSQL cursor through the caller's commit.
+        **options: Set since to the earlier verified witness time, or cash_since
+            to the opening cutoff for ordinary cash replay. Both histories are
+            bounded to 24 hours. Omit both for a single quiet-band window. Set
+            pin to lock the exact PostgreSQL cursor through the caller's commit.
 
     Returns:
         The validated native proof or a refusal with a stable reason.
@@ -409,11 +411,15 @@ async def load_margin_receipt_proof(
         receipt.scope.credential_timestamp.isoformat(),
     )
     since = options.get("since")
+    cash_since = options.get("cash_since")
+    if since is not None and cash_since is not None:
+        return NativeWindowProof(False, "ambiguous_native_history_start", wallet, "kraken", "live")
+    history_start = since or cash_since
     try:
         chains = (
             (await _load_chain(session, wallet, receipt),)
-            if since is None
-            else await _load_history(session, wallet, receipt, since)
+            if history_start is None
+            else await _load_history(session, wallet, receipt, history_start)
         )
         proof = certify_native_window(
             chains,
@@ -424,6 +430,11 @@ async def load_margin_receipt_proof(
         )
         if not proof.certified:
             return proof
+        if cash_since is not None and (
+            proof.logical_start_second is None
+            or proof.logical_start_second > ledger_unix_second(cash_since)
+        ):
+            raise _ReceiptError("cash_history_gap")
         checked = await _cross_check(session, chains, proof, settle_margin_seconds)
         if not await _current(session, checked, receipt, pin=options.get("pin", False)):
             raise _ReceiptError("stale_ledger_receipt")

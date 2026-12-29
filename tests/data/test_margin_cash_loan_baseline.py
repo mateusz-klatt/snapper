@@ -29,7 +29,8 @@ from snapper.data.margin_cash_loan_baseline import get_margin_cash_loan_baseline
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 
 _NOW = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
-_RAW_ACCOUNT = "Synthetic-Kraken-Native-Account"
+_RAW_ACCOUNT = "AA99SNAPTEST1234"
+_OTHER_ACCOUNT = "AA00DIFFTEST5678"
 
 
 def _scope() -> MarginCashLoanBaselineScope:
@@ -91,18 +92,26 @@ async def session(tmp_path: Path) -> AsyncIterator[AsyncSession]:
         await engine.dispose()
 
 
-def test_account_hash_is_stable_exact_and_domain_tagged() -> None:
+def test_account_hash_is_stable_across_display_spellings() -> None:
     """Keep the original Kraken account identifier outside the stored key.
 
-    Given: One native account with deliberately case-sensitive spelling.
-    When: Its exact account identity and malformed alternatives are hashed.
-    Then: The valid value has a stable domain-tagged digest and malformed ones fail.
+    Given: One supported public account ID and variations in display whitespace and case.
+    When: Independent witnesses normalize and hash each spelling.
+    Then: Equivalent spellings share a digest and malformed identifiers are rejected.
     """
     digest = kraken_spot_loan_account_hash(_RAW_ACCOUNT)
-    assert digest == "5e1ca5c8ff307406aaa6f6376558e74ccbc6c681d961aa176ff98e21203efd19"
-    assert digest != kraken_spot_loan_account_hash(_RAW_ACCOUNT.lower())
+    assert digest == "39ab771faa8719d6e4b1b087e86daf736e3e7af60c65bb07f5fcc9fb6d4bfd4e"
+    assert digest == kraken_spot_loan_account_hash(_RAW_ACCOUNT.lower())
+    assert digest == kraken_spot_loan_account_hash(" aa99 snap\tTEST\u00a01234 ")
+    assert digest != kraken_spot_loan_account_hash(_OTHER_ACCOUNT)
     assert _RAW_ACCOUNT not in digest
-    for invalid in ("", " " + _RAW_ACCOUNT, "x" * 161, "test\naccount"):
+    for invalid in (
+        "",
+        "BA99SNAPTEST1234",
+        "AA99-SNAP-TEST-1234",
+        "AA99SNAPTEST123",
+        "AA99SNAPTEſT1234",
+    ):
         with pytest.raises(ValueError, match="native Kraken account"):
             kraken_spot_loan_account_hash(invalid)
     with pytest.raises(ValueError, match="canonical account hash"):
@@ -125,7 +134,7 @@ def test_witnesses_require_independent_names_refs_and_matching_account() -> None
     ):
         with pytest.raises(ValueError, match="independent named witnesses"):
             replace(baseline, second_witness=repeated)
-    foreign = replace(second, account_hash=kraken_spot_loan_account_hash("foreign"))
+    foreign = replace(second, account_hash=kraken_spot_loan_account_hash(_OTHER_ACCOUNT))
     with pytest.raises(ValueError, match="different account"):
         replace(baseline, second_witness=foreign)
     with pytest.raises(ValueError, match="different account"):
@@ -159,8 +168,19 @@ def test_witness_clocks_bound_same_observation_and_loaded_credential() -> None:
         second_witness=first,
     )
     assert reversed_pair == baseline
+    older_scope = replace(baseline.scope, credential_timestamp=_NOW - timedelta(days=2))
+    final_eligible_pair = replace(
+        baseline,
+        scope=older_scope,
+        first_witness=replace(first, observed_at=_NOW - timedelta(hours=24)),
+    )
+    assert final_eligible_pair.second_witness.observed_at == _NOW
     with pytest.raises(ValueError, match="timestamps are stale"):
-        replace(baseline, first_witness=replace(first, observed_at=_NOW - timedelta(minutes=6)))
+        replace(
+            baseline,
+            scope=older_scope,
+            first_witness=replace(first, observed_at=_NOW - timedelta(hours=24, microseconds=1)),
+        )
     with pytest.raises(ValueError, match="timestamps are stale"):
         replace(baseline, observed_at=_NOW + timedelta(seconds=1))
     with pytest.raises(ValueError, match="timestamps are stale"):
@@ -220,7 +240,7 @@ async def test_scoped_latest_read_is_bounded_by_credential_and_evidence_window(
     second = _baseline(scope, second_at)
     foreign_scopes = (
         replace(scope, wallet_public_id=str(uuid7())),
-        replace(scope, account_hash=kraken_spot_loan_account_hash("foreign")),
+        replace(scope, account_hash=kraken_spot_loan_account_hash(_OTHER_ACCOUNT)),
         replace(scope, credential_public_id=str(uuid7())),
         replace(scope, credential_timestamp=scope.credential_timestamp + timedelta(seconds=1)),
     )
@@ -256,14 +276,13 @@ async def test_new_stale_and_future_observations_are_rejected(session: AsyncSess
     Then: Both writes fail without changing storage.
     """
     baseline = _baseline(_scope())
+    receipt_deadline = baseline.first_witness.observed_at + timedelta(hours=24)
     async with session.begin():
-        for now in (_NOW + timedelta(minutes=5, microseconds=1), _NOW - timedelta(seconds=1)):
+        for now in (receipt_deadline + timedelta(microseconds=1), _NOW - timedelta(seconds=1)):
             with pytest.raises(ValueError, match="stale or future"):
                 await append_margin_cash_loan_baseline(session, baseline, now=now)
         assert await get_margin_cash_loan_baseline(session, baseline.public_id) is None
-        assert await append_margin_cash_loan_baseline(
-            session, baseline, now=_NOW + timedelta(minutes=5)
-        )
+        assert await append_margin_cash_loan_baseline(session, baseline, now=receipt_deadline)
 
 
 @pytest.mark.asyncio
@@ -314,19 +333,27 @@ async def test_sqlite_guards_refuse_mutation_and_downgrade_with_evidence(
         assert await get_margin_cash_loan_baseline(session, baseline.public_id) == baseline
 
 
-def test_empty_baseline_schema_can_downgrade() -> None:
-    """Allow a reversible schema change before any evidence exists.
+def test_baseline_revision_schema_ignores_evolving_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Create and drop the durable 0094 schema independently of current model metadata.
 
-    Given: A scratch database with an empty baseline table.
-    When: The downgrade helper is called.
-    Then: It removes the empty table without requiring external evidence.
+    Given: A future model layout that differs from the original baseline table.
+    When: Migration helpers create and then drop the empty revision 0094 schema.
+    Then: Both operations use the original layout without requiring the future columns.
     """
+    table_name = PortfolioMarginCashLoanBaseline.__tablename__
+    original_columns = tuple(PortfolioMarginCashLoanBaseline.__table__.c.keys())
+    evolved_table = sa.Table(table_name, sa.MetaData(), sa.Column("future_only", sa.String))
+    monkeypatch.setattr(PortfolioMarginCashLoanBaseline, "__table__", evolved_table)
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as conn:
             create_margin_cash_loan_baseline_schema(conn)
+            migrated_columns = tuple(
+                column["name"] for column in sa.inspect(conn).get_columns(table_name)
+            )
+            assert migrated_columns == original_columns
             drop_margin_cash_loan_baseline_schema(conn)
-            assert not sa.inspect(conn).has_table(PortfolioMarginCashLoanBaseline.__tablename__)
+            assert not sa.inspect(conn).has_table(table_name)
     finally:
         engine.dispose()
 

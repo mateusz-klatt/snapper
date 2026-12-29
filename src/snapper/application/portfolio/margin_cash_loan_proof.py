@@ -77,6 +77,7 @@ def _check_native_history(
         (native.wallet_public_id, native.exchange, native.mode)
         != (capture.wallet_public_id, "kraken", "live")
         or native.scope != capture.scope
+        or native.witness_since != first_witness_at
         or native.terminal_observation_id != settled.terminal_receipt_id
         or native.wire_end_second is None
         or str(native.wire_end_second) != settled.cutoff_text
@@ -93,7 +94,11 @@ def _check_native_history(
         return "cash_loan_history_starts_after_baseline"
     if native.wire_end_second - witness_bucket > _OBSERVATION_AGE_S:
         return "cash_loan_observation_expired"
-    if any(row.ledger_type in _BORROW_POSTING_TYPES for row in native.postings):
+    witness_stamp = Decimal(witness_bucket) + Decimal(elapsed.microseconds).scaleb(-6)
+    if any(
+        row.ledger_type in _BORROW_POSTING_TYPES and Decimal(row.ledger_time_text) >= witness_stamp
+        for row in native.postings
+    ):
         return "cash_loan_posting_seen"
     return None
 

@@ -17,14 +17,26 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.portfolio.execution_chain import execution_chain_genesis
+from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
+from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
+from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
+from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
+from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
+from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
+from snapper.data.margin_cash_loan_baseline import append_margin_cash_loan_baseline
+from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
 from snapper.data.margin_cash_opening_store import advance_margin_cash_opening
+from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
 from snapper.data.margin_cash_pending import append_margin_cash_pending
+from snapper.data.margin_cash_verdict_store import MarginCashOpeningWrite
+from snapper.data.margin_cash_verdict_store import MarginCashVerdictVerification
 from snapper.data.margin_cash_verdict_store import MarginCashVerdictWrite
+from snapper.data.margin_cash_verdict_store import require_margin_cash_bound_account_clock
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Execution
 from snapper.data.models import PortfolioMarginCashCertificate
@@ -46,7 +58,7 @@ _WALLET = str(uuid7())
 _ACCOUNT_STATE = str(uuid7())
 _CREDENTIAL = str(uuid7())
 _SESSION = str(uuid7())
-_ACCOUNT = "synthetic-kraken-account"
+_ACCOUNT = "AA01 1111 2222 3333"
 _BALANCES = '{"ZEUR":"10.0000"}'
 _GENESIS = execution_chain_genesis(_WALLET, "kraken", "live")
 
@@ -337,6 +349,25 @@ def _evaluation(
     }
 
 
+async def _seed_loan_baseline(
+    session: AsyncSession, scope: MarginCashPendingScope, now: datetime
+) -> str:
+    """Store references for the separately verified loan observations in the fixture."""
+    observed_at = now - timedelta(minutes=4)
+    digest = kraken_spot_loan_account_hash(scope.account_scope)
+    baseline = MarginCashLoanBaseline(
+        str(uuid7()),
+        MarginCashLoanBaselineScope(
+            scope.wallet_public_id, digest, scope.credential_public_id, scope.credential_timestamp
+        ),
+        observed_at,
+        MarginCashLoanWitness("seat-a", "receipt-a", digest, observed_at, True, True, "a" * 64),
+        MarginCashLoanWitness("seat-b", "receipt-b", digest, observed_at, True, True, "b" * 64),
+    )
+    assert await append_margin_cash_loan_baseline(session, baseline, now=now)
+    return baseline.public_id
+
+
 @pytest.fixture
 async def verdict(
     tmp_path: Path, request: pytest.FixtureRequest
@@ -361,6 +392,11 @@ async def verdict(
             opening, closing, pending = await _seed_candidates(
                 session, scope, now, closing_watermark=closing_watermark
             )
+            baseline_id = await _seed_loan_baseline(session, scope, now)
+            await append_margin_cash_cut_loan_evidence(
+                session,
+                MarginCashCutLoanEvidence(opening["public_id"], baseline_id, "a" * 64, "zero"),
+            )
             await session.commit()
         certificate: MarginCashCertificateRow = {
             "public_id": str(uuid7()),
@@ -377,12 +413,22 @@ async def verdict(
             closing_watermark,
             pending.authoritative_until,
         )
+        loan = MarginCashCutLoanEvidence(closing["public_id"], baseline_id, "b" * 64, "zero")
+
+        async def reverify(
+            session: AsyncSession, candidate: MarginCashPendingCapture, checked_at: datetime
+        ) -> MarginCashVerdictVerification:
+            """Supply the isolated proof result while checking actual physical account binding."""
+            assert candidate == pending
+            assert await require_margin_cash_bound_account_clock(session, candidate) < checked_at
+            return MarginCashVerdictVerification(settled, loan, certificate["native_manifest_ref"])
+
         yield _PreparedVerdict(
             repo,
             pending,
             opening,
             _evaluation(now, closing, certificate),
-            MarginCashVerdictWrite(closing, certificate, settled),
+            MarginCashVerdictWrite(closing, certificate, settled, loan, reverify),
         )
     finally:
         await repo.engine.dispose()
@@ -411,6 +457,10 @@ async def test_certified_margin_writer_commits_linked_evidence_and_replays(
         closing = await session.get(PortfolioMarginCashCut, verdict.pending.public_id)
         assert closing is not None
         assert closing.venue_account_observation_id == 41
+        assert (
+            await get_margin_cash_cut_loan_evidence(session, closing.public_id)
+            == evidence.loan_evidence
+        )
         certificate = (await session.scalars(select(PortfolioMarginCashCertificate))).one()
         assert certificate.public_id == evidence.certificate["public_id"]
         assert certificate.authoritative_until == verdict.pending.authoritative_until
@@ -543,6 +593,7 @@ async def _assert_verdict_rolled_back(verdict: _PreparedVerdict) -> None:
     """Witness absence of all closing evidence after the rejected writer transaction."""
     async with verdict.repository.session() as session:
         assert await session.get(PortfolioMarginCashCut, verdict.pending.public_id) is None
+        assert await get_margin_cash_cut_loan_evidence(session, verdict.pending.public_id) is None
         assert (
             await session.get(
                 PortfolioMarginCashCertificate, verdict.evidence.certificate["public_id"]
@@ -552,6 +603,74 @@ async def _assert_verdict_rolled_back(verdict: _PreparedVerdict) -> None:
         assert await session.scalar(select(PortfolioMarginCashPendingDisposition)) is None
         assert await session.scalar(select(PortfolioReconciliationObservation)) is None
         assert await session.scalar(select(PortfolioReconciliationState)) is None
+
+
+async def test_margin_writer_refuses_changed_verification_under_the_fence(
+    verdict: _PreparedVerdict,
+) -> None:
+    """A different durable loan proof must stop both the cut and verdict from committing.
+
+    Given: The prepared cut and the reconstructed cut use different native history digests.
+    When: The fenced writer checks the durable source before publication.
+    Then: The entire publication transaction rolls back.
+    """
+
+    async def reverify_changed(
+        session: AsyncSession, pending: MarginCashPendingCapture, now: datetime
+    ) -> MarginCashVerdictVerification:
+        """Return the reconstructed proof with different native history."""
+        current = await verdict.evidence.reverify(session, pending, now)
+        return replace(
+            current, loan_evidence=replace(current.loan_evidence, native_history_ref="c" * 64)
+        )
+
+    evidence = replace(verdict.evidence, reverify=reverify_changed)
+    with pytest.raises(RuntimeError, match="evidence changed before publication"):
+        await verdict.repository.record_certified_margin_cash_verdict(verdict.evaluation, evidence)
+    await _assert_verdict_rolled_back(verdict)
+
+
+async def test_opening_writer_links_loan_evidence_and_advances_exact_predecessor(
+    verdict: _PreparedVerdict,
+) -> None:
+    """Persist one opening and its loan observation in the same wallet transaction.
+
+    Given: An earlier opening and a later independent captured cut in the same route.
+    When: The new opening becomes the active generation and is then retried.
+    Then: Only one transition and loan link exist, and the original candidate is consumed.
+    """
+    prepared = verdict.evidence
+    opening = prepared.closing.copy()
+    opening["is_opening"] = True
+    opening["opening_generation_public_id"] = opening["public_id"]
+    write = MarginCashOpeningWrite(
+        opening,
+        prepared.settled,
+        prepared.loan_evidence,
+        verdict.opening["public_id"],
+        prepared.reverify,
+    )
+
+    assert (
+        await verdict.repository.record_certified_margin_cash_opening(write) == opening["public_id"]
+    )
+    assert (
+        await verdict.repository.record_certified_margin_cash_opening(write) == opening["public_id"]
+    )
+
+    async with verdict.repository.session() as session, session.begin():
+        recorded = await get_margin_cash_opening_head(session, _WALLET)
+        assert recorded is not None
+        assert recorded.opening_cut_public_id == opening["public_id"]
+        assert recorded.previous_opening_cut_public_id == verdict.opening["public_id"]
+        assert (
+            await get_margin_cash_cut_loan_evidence(session, opening["public_id"])
+            == prepared.loan_evidence
+        )
+        disposition = await session.get(
+            PortfolioMarginCashPendingDisposition, verdict.pending.public_id
+        )
+        assert disposition is not None and disposition.reason == "margin_cash_opening_written"
 
 
 @pytest.mark.parametrize("verdict", [1], indirect=True)

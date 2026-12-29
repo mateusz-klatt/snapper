@@ -26,7 +26,7 @@ from snapper.data.repository import SQLAlchemyRepository
 _WALLET = str(uuid7())
 _CREDENTIAL = str(uuid7())
 _SESSION = str(uuid7())
-_ACCOUNT = "synthetic-kraken-account"
+_ACCOUNT = "AA01 1111 2222 3333"
 _NOW = datetime(2026, 12, 29, 13, tzinfo=UTC)
 _CREDENTIAL_AT = _NOW - timedelta(days=1)
 _REVISION = (_CREDENTIAL, _CREDENTIAL_AT)
@@ -190,8 +190,27 @@ async def test_witnesses_for_another_account_digest_write_nothing(
     await _seed_completed_receipt(repository, _NOW - timedelta(seconds=2))
     with pytest.raises(ValueError, match="different account"):
         await repository.record_kraken_spot_loan_witnesses(
-            _WALLET, _REVISION, _witnesses("synthetic-other-account"), now=_NOW
+            _WALLET, _REVISION, _witnesses("AA01 1111 2222 4444"), now=_NOW
         )
+    assert await _persisted_ids(repository) == []
+
+
+async def test_read_only_witness_inspection_returns_digest_and_receipt_time(
+    repository: SQLAlchemyRepository,
+) -> None:
+    """Use a native account receipt without storing any witness or returning the account ID.
+
+    Given: The configured wallet has one complete receipt for its current Kraken credential.
+    When: The operator inspects that credential's reconciliation scope.
+    Then: The receipt time and normalized account digest are returned without any write.
+    """
+    receipt_at = _NOW - timedelta(seconds=2)
+    await _seed_completed_receipt(repository, receipt_at)
+
+    assert await repository.inspect_kraken_spot_loan_scope(_WALLET, _REVISION, now=_NOW) == (
+        kraken_spot_loan_account_hash(_ACCOUNT),
+        receipt_at,
+    )
     assert await _persisted_ids(repository) == []
 
 

@@ -19,8 +19,11 @@ from uuid import UUID
 
 from sqlalchemy import Boolean
 from sqlalchemy import CheckConstraint
+from sqlalchemy import Column
 from sqlalchemy import Index
+from sqlalchemy import MetaData
 from sqlalchemy import String
+from sqlalchemy import Table
 from sqlalchemy import event
 from sqlalchemy import select
 from sqlalchemy import text
@@ -29,7 +32,6 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped
-from sqlalchemy.orm import mapped_column
 
 from snapper.data.margin_cash_evidence_triggers import MARGIN_CASH_REJECT_MUTATION_FUNCTION
 from snapper.data.models import Base
@@ -37,9 +39,9 @@ from snapper.data.models import TZDateTime
 from snapper.data.models import UUIDColumn
 
 _TABLE: Final[str] = "portfolio_margin_cash_loan_baselines"
-_ACCOUNT_TAG: Final[bytes] = b"snapper:kraken-spot-flexline-baseline:account-scope:v1\x00"
+_ACCOUNT_ID = re.compile(r"[Aa]{2}[A-Za-z0-9]{14}")
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
-_FRESHNESS = timedelta(minutes=5)
+_FRESHNESS = timedelta(hours=24)
 _SOURCE: Final[Literal["kraken_pro_loans"]] = "kraken_pro_loans"
 type MarginCashLoanBaselineSource = Literal["kraken_pro_loans"]
 type _Value = str | datetime | bool
@@ -65,27 +67,24 @@ def _require_text(value: str, *, length: int) -> None:
 
 
 def kraken_spot_loan_account_hash(account_scope: str) -> str:
-    """Hash the exact opaque Kraken account scope for local baseline storage.
+    """Hash the canonical Kraken public account identifier for baseline storage.
 
-    The domain prefix ends in a NUL byte before the UTF-8 bytes of the exact
-    native account identifier. Preserve its case and spelling.
+    Remove display whitespace and uppercase the ASCII identifier before hashing
+    its UTF-8 bytes. Independent witnesses can reproduce the same digest locally.
 
     Args:
-        account_scope: Nonempty, unpadded native account identity from a verified read.
+        account_scope: Kraken public account ID from a verified read.
 
     Returns:
-        Stable lowercase SHA-256 digest scoped to this baseline use.
+        Lowercase SHA-256 digest of the canonical account identifier.
 
     Raises:
         ValueError: When the native account identity is missing or malformed.
     """
-    if not (
-        0 < len(account_scope) <= 160
-        and account_scope == account_scope.strip()
-        and account_scope.isprintable()
-    ):
+    normalized = "".join(account_scope.split())
+    if _ACCOUNT_ID.fullmatch(normalized) is None:
         raise ValueError("Invalid native Kraken account identity")
-    return hashlib.sha256(_ACCOUNT_TAG + account_scope.encode("utf-8")).hexdigest()
+    return hashlib.sha256(normalized.upper().encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,76 +173,102 @@ class MarginCashLoanBaseline:
         object.__setattr__(self, "second_witness", second)
 
 
+_BASELINE_0094 = Table(
+    "portfolio_margin_cash_loan_baselines",
+    MetaData(),
+    Column("public_id", UUIDColumn(), primary_key=True),
+    Column("wallet_public_id", UUIDColumn(), nullable=False),
+    Column("account_hash", String(64), nullable=False),
+    Column("credential_public_id", UUIDColumn(), nullable=False),
+    Column("credential_timestamp", TZDateTime(), nullable=False),
+    Column("observed_at", TZDateTime(), nullable=False),
+    Column("source", String(32), nullable=False),
+    Column("first_witness_name", String(64), nullable=False),
+    Column("first_witness_ref", String(160), nullable=False),
+    Column("first_account_hash", String(64), nullable=False),
+    Column("first_observed_at", TZDateTime(), nullable=False),
+    Column("first_flexline_loans_absent", Boolean(), nullable=False),
+    Column("first_onchain_loans_absent", Boolean(), nullable=False),
+    Column("first_snapshot_digest", String(64), nullable=False),
+    Column("second_witness_name", String(64), nullable=False),
+    Column("second_witness_ref", String(160), nullable=False),
+    Column("second_account_hash", String(64), nullable=False),
+    Column("second_observed_at", TZDateTime(), nullable=False),
+    Column("second_flexline_loans_absent", Boolean(), nullable=False),
+    Column("second_onchain_loans_absent", Boolean(), nullable=False),
+    Column("second_snapshot_digest", String(64), nullable=False),
+    CheckConstraint("source = 'kraken_pro_loans'", name="ck_margin_cash_loan_baseline_source"),
+    CheckConstraint(
+        "length(account_hash) = 64 AND account_hash = lower(account_hash)",
+        name="ck_margin_cash_loan_baseline_account_hash",
+    ),
+    CheckConstraint(
+        "first_account_hash = account_hash AND second_account_hash = account_hash",
+        name="ck_margin_cash_loan_baseline_same_account",
+    ),
+    CheckConstraint(
+        "first_flexline_loans_absent = true AND second_flexline_loans_absent = true",
+        name="ck_margin_cash_loan_baseline_flexline_absent",
+    ),
+    CheckConstraint(
+        "first_onchain_loans_absent = true AND second_onchain_loans_absent = true",
+        name="ck_margin_cash_loan_baseline_onchain_absent",
+    ),
+    CheckConstraint(
+        "length(first_snapshot_digest) = 64 AND first_snapshot_digest = lower(first_snapshot_digest) "
+        "AND length(second_snapshot_digest) = 64 "
+        "AND second_snapshot_digest = lower(second_snapshot_digest)",
+        name="ck_margin_cash_loan_baseline_snapshot_digests",
+    ),
+    CheckConstraint(
+        "lower(first_witness_name) <> lower(second_witness_name) "
+        "AND lower(first_witness_ref) <> lower(second_witness_ref)",
+        name="ck_margin_cash_loan_baseline_independent",
+    ),
+    CheckConstraint(
+        "credential_timestamp <= first_observed_at AND first_observed_at <= second_observed_at "
+        "AND second_observed_at = observed_at",
+        name="ck_margin_cash_loan_baseline_clocks",
+    ),
+    Index(
+        "ix_margin_cash_loan_baseline_scope_observed",
+        "wallet_public_id",
+        "account_hash",
+        "credential_public_id",
+        "credential_timestamp",
+        "observed_at",
+        "public_id",
+    ),
+    sqlite_with_rowid=False,
+)
+
+
 class PortfolioMarginCashLoanBaseline(Base):
     """Named loan-page observations and protected digests for an exact account scope."""
 
     __tablename__ = _TABLE
-    __table_args__ = (
-        CheckConstraint("source = 'kraken_pro_loans'", name="ck_margin_cash_loan_baseline_source"),
-        CheckConstraint(
-            "length(account_hash) = 64 AND account_hash = lower(account_hash)",
-            name="ck_margin_cash_loan_baseline_account_hash",
-        ),
-        CheckConstraint(
-            "first_account_hash = account_hash AND second_account_hash = account_hash",
-            name="ck_margin_cash_loan_baseline_same_account",
-        ),
-        CheckConstraint(
-            "first_flexline_loans_absent = true AND second_flexline_loans_absent = true",
-            name="ck_margin_cash_loan_baseline_flexline_absent",
-        ),
-        CheckConstraint(
-            "first_onchain_loans_absent = true AND second_onchain_loans_absent = true",
-            name="ck_margin_cash_loan_baseline_onchain_absent",
-        ),
-        CheckConstraint(
-            "length(first_snapshot_digest) = 64 AND first_snapshot_digest = lower(first_snapshot_digest) "
-            "AND length(second_snapshot_digest) = 64 "
-            "AND second_snapshot_digest = lower(second_snapshot_digest)",
-            name="ck_margin_cash_loan_baseline_snapshot_digests",
-        ),
-        CheckConstraint(
-            "lower(first_witness_name) <> lower(second_witness_name) "
-            "AND lower(first_witness_ref) <> lower(second_witness_ref)",
-            name="ck_margin_cash_loan_baseline_independent",
-        ),
-        CheckConstraint(
-            "credential_timestamp <= first_observed_at AND first_observed_at <= second_observed_at "
-            "AND second_observed_at = observed_at",
-            name="ck_margin_cash_loan_baseline_clocks",
-        ),
-        Index(
-            "ix_margin_cash_loan_baseline_scope_observed",
-            "wallet_public_id",
-            "account_hash",
-            "credential_public_id",
-            "credential_timestamp",
-            "observed_at",
-            "public_id",
-        ),
-        {"sqlite_with_rowid": False},
-    )
-    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
-    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
-    account_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
-    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
-    observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
-    source: Mapped[MarginCashLoanBaselineSource] = mapped_column(String(32), nullable=False)
-    first_witness_name: Mapped[str] = mapped_column(String(64), nullable=False)
-    first_witness_ref: Mapped[str] = mapped_column(String(160), nullable=False)
-    first_account_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    first_observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
-    first_flexline_loans_absent: Mapped[bool] = mapped_column(Boolean(), nullable=False)
-    first_onchain_loans_absent: Mapped[bool] = mapped_column(Boolean(), nullable=False)
-    first_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
-    second_witness_name: Mapped[str] = mapped_column(String(64), nullable=False)
-    second_witness_ref: Mapped[str] = mapped_column(String(160), nullable=False)
-    second_account_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    second_observed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
-    second_flexline_loans_absent: Mapped[bool] = mapped_column(Boolean(), nullable=False)
-    second_onchain_loans_absent: Mapped[bool] = mapped_column(Boolean(), nullable=False)
-    second_snapshot_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    __table__ = _BASELINE_0094.to_metadata(Base.metadata)
+    public_id: Mapped[str]
+    wallet_public_id: Mapped[str]
+    account_hash: Mapped[str]
+    credential_public_id: Mapped[str]
+    credential_timestamp: Mapped[datetime]
+    observed_at: Mapped[datetime]
+    source: Mapped[MarginCashLoanBaselineSource]
+    first_witness_name: Mapped[str]
+    first_witness_ref: Mapped[str]
+    first_account_hash: Mapped[str]
+    first_observed_at: Mapped[datetime]
+    first_flexline_loans_absent: Mapped[bool]
+    first_onchain_loans_absent: Mapped[bool]
+    first_snapshot_digest: Mapped[str]
+    second_witness_name: Mapped[str]
+    second_witness_ref: Mapped[str]
+    second_account_hash: Mapped[str]
+    second_observed_at: Mapped[datetime]
+    second_flexline_loans_absent: Mapped[bool]
+    second_onchain_loans_absent: Mapped[bool]
+    second_snapshot_digest: Mapped[str]
 
 
 def _sqlite_guards() -> tuple[str, ...]:
@@ -280,6 +305,7 @@ def _postgresql_guards() -> tuple[str, ...]:
     )
 
 
+@event.listens_for(_BASELINE_0094, "after_create")
 @event.listens_for(PortfolioMarginCashLoanBaseline.__table__, "after_create")
 def _install_loan_baseline_guards(target: object, connection: Connection, **_: object) -> None:
     """Install physical immutability in model-created and migration-created databases."""
@@ -300,7 +326,7 @@ def create_margin_cash_loan_baseline_schema(connection: Connection) -> None:
     Args:
         connection: DDL connection carrying the existing immutable cash evidence function.
     """
-    PortfolioMarginCashLoanBaseline.__table__.create(connection)
+    _BASELINE_0094.create(connection)
 
 
 def drop_margin_cash_loan_baseline_schema(connection: Connection) -> None:
@@ -312,7 +338,7 @@ def drop_margin_cash_loan_baseline_schema(connection: Connection) -> None:
     Raises:
         RuntimeError: When the table contains immutable observation evidence.
     """
-    table = PortfolioMarginCashLoanBaseline.__table__
+    table = _BASELINE_0094
     if connection.scalar(select(table.c.public_id).limit(1)) is not None:
         raise RuntimeError("Cannot downgrade while Kraken loan-page baselines exist")
     table.drop(connection)
@@ -408,7 +434,7 @@ async def append_margin_cash_loan_baseline(
     Args:
         session: Open transaction holding the reconciliation wallet fence.
         baseline: Affirmative, independent observation from two known witnesses.
-        now: Trusted receipt clock for rejecting stale or future new evidence.
+        now: Trusted receipt clock for rejecting a future or over-24-hour-old pair.
 
     Returns:
         True for a new append, False for a replay of the exact existing baseline.
@@ -424,7 +450,7 @@ async def append_margin_cash_loan_baseline(
         return _verify_replay(existing, baseline)
 
     current = _utc(now)
-    if baseline.observed_at > current or current - baseline.observed_at > _FRESHNESS:
+    if baseline.observed_at > current or current - baseline.first_witness.observed_at > _FRESHNESS:
         raise ValueError("Margin cash loan baseline is stale or future dated")
     dialect = session.get_bind().dialect.name
     if dialect not in ("sqlite", "postgresql"):

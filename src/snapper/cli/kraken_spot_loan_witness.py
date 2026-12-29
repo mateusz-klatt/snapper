@@ -1,4 +1,4 @@
-"""Record two operator witnesses about Kraken Spot loans using a local receipt."""
+"""Inspect a Kraken Spot account digest and record independent operator witnesses."""
 
 import asyncio
 import json
@@ -40,7 +40,8 @@ _WITNESS_FIELDS = frozenset(
         "snapshot_digest",
     }
 )
-_COMMAND = "record-kraken-spot-loan-witness"
+_WRITE_COMMAND = "record-kraken-spot-loan-witness"
+_INSPECT_COMMAND = "inspect-kraken-spot-loan-account"
 
 type _WitnessPair = tuple[MarginCashLoanWitness, MarginCashLoanWitness]
 
@@ -50,6 +51,14 @@ def _utc_timestamp(value: object) -> datetime:
     if not isinstance(value, str) or _UTC_TIMESTAMP.fullmatch(value) is None:
         raise ValueError("Invalid UTC timestamp")
     return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def _expected_revision(credential: UUID, timestamp: str) -> tuple[str, datetime]:
+    """Parse operator-supplied credential coordinates without echoing malformed input."""
+    try:
+        return str(credential), _utc_timestamp(timestamp)
+    except ValueError:
+        refuse("--credential-timestamp must be an ISO 8601 timestamp in UTC.")
 
 
 def _unique_json_object(pairs: list[tuple[str, JsonValue]]) -> JsonObject:
@@ -125,7 +134,7 @@ async def _write_witnesses(
     witnesses: _WitnessPair,
 ) -> str:
     """Delegate the fenced current-wallet and ledger-scope checks to the configured repository."""
-    repository = configured_repository(db_url, application_name=_COMMAND)
+    repository = configured_repository(db_url, application_name=_WRITE_COMMAND)
     try:
         public_id = await repository.record_kraken_spot_loan_witnesses(
             wallet_public_id, expected_revision, witnesses, now=datetime.now(UTC)
@@ -133,6 +142,48 @@ async def _write_witnesses(
         return str(UUID(public_id))
     finally:
         await repository.engine.dispose()
+
+
+async def _inspect_account(
+    db_url: str, wallet_public_id: str, expected_revision: tuple[str, datetime]
+) -> dict[str, str]:
+    """Use only the repository's digest and stored receipt clock as the public output."""
+    repository = configured_repository(db_url, application_name=_INSPECT_COMMAND)
+    try:
+        account_hash, receipt_at = await repository.inspect_kraken_spot_loan_scope(
+            wallet_public_id, expected_revision, now=datetime.now(UTC)
+        )
+        if (
+            not isinstance(account_hash, str)
+            or _DIGEST.fullmatch(account_hash) is None
+            or not isinstance(receipt_at, datetime)
+            or receipt_at.utcoffset() is None
+        ):
+            raise ValueError("Invalid Kraken Spot loan account inspection result")
+        return {"account_hash": account_hash, "receipt_at": receipt_at.astimezone(UTC).isoformat()}
+    finally:
+        await repository.engine.dispose()
+
+
+def inspect_kraken_spot_loan_account(
+    wallet: Annotated[UUID, typer.Option(help="Full Kraken Spot wallet public ID.")],
+    credential: Annotated[UUID, typer.Option(help="Expected current credential public ID.")],
+    credential_timestamp: Annotated[
+        str, typer.Option(help="Expected current credential timestamp in UTC.")
+    ],
+) -> None:
+    """Print the account digest and UTC clock of the current credential's native receipt.
+
+    The command reads the configured database. This digest identifies the
+    witness scope and says nothing about current borrowing.
+    """
+    revision = _expected_revision(credential, credential_timestamp)
+    try:
+        db_url = get_bootstrap_settings().db_url
+        result = asyncio.run(_inspect_account(db_url, str(wallet), revision))
+    except ValueError, TypeError, RuntimeError, SQLAlchemyError:
+        refuse("The Kraken Spot loan account could not be inspected for the configured credential.")
+    typer.echo(json.dumps(result))
 
 
 def record_kraken_spot_loan_witness(
@@ -161,10 +212,7 @@ def record_kraken_spot_loan_witness(
     """
     if not confirm_record_observation:
         refuse("Pass --confirm-record-observation to write the Kraken Spot loan witness receipt.")
-    try:
-        revision = (str(credential), _utc_timestamp(credential_timestamp))
-    except ValueError:
-        refuse("--credential-timestamp must be an ISO 8601 timestamp in UTC.")
+    revision = _expected_revision(credential, credential_timestamp)
     try:
         witnesses = _load_witnesses(evidence)
     except OSError, ValueError, RecursionError:

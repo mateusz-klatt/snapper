@@ -1,10 +1,14 @@
 """Resolve a Kraken cash certificate from immutable database evidence."""
 
 import json
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
 from math import ceil
+from typing import Literal
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import func
@@ -15,11 +19,16 @@ from snapper.application.portfolio.account_status import ACCOUNT_FRESHNESS_CEILI
 from snapper.application.portfolio.margin_cash_lineage import MarginCashCertificateLineage
 from snapper.application.portfolio.margin_cash_lineage import MarginCashTerminalReceipt
 from snapper.application.portfolio.margin_cash_lineage import margin_cash_certificate_lineage
+from snapper.data.margin_cash_cut_loan_store import MarginCashCutLoanEvidence
+from snapper.data.margin_cash_cut_loan_store import append_margin_cash_cut_loan_evidence
+from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
 from snapper.data.margin_cash_native_authority import margin_cash_has_late_postings
+from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import advance_margin_cash_opening
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingDisposition
@@ -70,16 +79,16 @@ def _read_terminal_scope(
 
 async def load_recent_margin_loan_baseline_scope(
     session: AsyncSession, wallet_public_id: str, now: datetime
-) -> MarginCashLoanBaselineScope:
+) -> tuple[MarginCashLoanBaselineScope, datetime]:
     """Resolve the recent native account scope for an operator's loan witness record.
 
     Args:
-        session: Write transaction holding the wallet fence.
+        session: Caller-owned read or fenced write transaction.
         wallet_public_id: Exact live Spot wallet selected by the operator.
         now: Clock of the witness write attempt.
 
     Returns:
-        The account digest and exact loaded credential identity from durable evidence.
+        The account digest, loaded credential identity and time of the native receipt.
 
     Raises:
         RuntimeError: When the current wallet lacks a recent usable receipt.
@@ -101,9 +110,24 @@ async def load_recent_margin_loan_baseline_scope(
     if receipt is None:
         raise RuntimeError("No recent complete native Kraken ledger receipt for this wallet")
     account, credential, clock = _read_terminal_scope(receipt, require_pages=True)
-    return MarginCashLoanBaselineScope(
+    scope = MarginCashLoanBaselineScope(
         wallet_public_id, kraken_spot_loan_account_hash(account), credential, clock
     )
+    return scope, receipt.completed_at
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashVerdictVerification:
+    """Evidence reconstructed under the current wallet and native cursor fences."""
+
+    settled: SettledMarginCashCapture
+    loan_evidence: MarginCashCutLoanEvidence
+    native_manifest_ref: str
+
+
+type MarginCashVerdictVerifier = Callable[
+    [AsyncSession, MarginCashPendingCapture, datetime], Awaitable[MarginCashVerdictVerification]
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,14 +137,26 @@ class MarginCashVerdictWrite:
     closing: MarginCashCutRow
     certificate: MarginCashCertificateRow
     settled: SettledMarginCashCapture
+    loan_evidence: MarginCashCutLoanEvidence
+    reverify: MarginCashVerdictVerifier
+
+
+@dataclass(frozen=True, slots=True)
+class MarginCashOpeningWrite:
+    """A first or replacement opening cut and its verified local cash basis."""
+
+    opening: MarginCashCutRow
+    settled: SettledMarginCashCapture
+    loan_evidence: MarginCashCutLoanEvidence
+    expected_previous_opening_cut_public_id: str | None
+    reverify: MarginCashVerdictVerifier
 
 
 def _pending_scope_matches_cut(pending: MarginCashPendingCapture, cut: MarginCashCutRow) -> bool:
     """Require the closing cut to restate the exact retained observation and scope."""
     scope = pending.scope
     return (
-        not cut["is_opening"]
-        and cut["public_id"] == pending.public_id
+        cut["public_id"] == pending.public_id
         and cut["wallet_public_id"] == scope.wallet_public_id
         and cut["exchange"] == scope.exchange
         and cut["mode"] == scope.mode
@@ -135,10 +171,21 @@ def _pending_scope_matches_cut(pending: MarginCashPendingCapture, cut: MarginCas
     )
 
 
-async def _require_bound_account_state(
+async def require_margin_cash_bound_account_clock(
     session: AsyncSession, pending: MarginCashPendingCapture
 ) -> datetime:
-    """Load the historical attempt by physical ID, preserving its original authority."""
+    """Load the original account attempt without moving its clocks to the later capture.
+
+    Args:
+        session: Current transaction that loads the physical observation history.
+        pending: Retained raw capture bound to the exact earlier account attempt.
+
+    Returns:
+        The earlier of the original balance and positions observation timestamps.
+
+    Raises:
+        RuntimeError: When the account attempt's identity, authority, or timestamps differ.
+    """
     state = await session.get(VenueAccountState, pending.venue_account_state_id)
     if state is None or (
         state.wallet_public_id,
@@ -212,9 +259,8 @@ async def append_margin_cash_verdict_evidence(
     """
     cut, certificate = write.closing, write.certificate
     pending = await load_margin_cash_pending(session, cut["public_id"])
-    if pending is None or not _pending_scope_matches_cut(pending, cut):
+    if cut["is_opening"] or pending is None or not _pending_scope_matches_cut(pending, cut):
         raise RuntimeError("Margin cash verdict does not match its stored pending capture")
-    await _require_bound_account_state(session, pending)
     settled = write.settled
     if (
         cut["cutoff_text"] != settled.cutoff_text
@@ -227,8 +273,17 @@ async def append_margin_cash_verdict_evidence(
         or not now <= certificate["authoritative_until"] <= settled.authoritative_until
     ):
         raise RuntimeError("Margin cash evidence does not match its settled cut boundary")
+    verified = await write.reverify(session, pending, now)
+    if (
+        verified.settled != settled
+        or verified.loan_evidence != write.loan_evidence
+        or verified.loan_evidence.cut_public_id != cut["public_id"]
+        or verified.native_manifest_ref != certificate["native_manifest_ref"]
+    ):
+        raise RuntimeError("Stored margin cash evidence changed before publication")
     session.add(PortfolioMarginCashCut(**cut))
     await session.flush()
+    await append_margin_cash_cut_loan_evidence(session, verified.loan_evidence)
     session.add(PortfolioMarginCashCertificate(**certificate))
     await session.flush()
     await record_margin_cash_pending_disposition(
@@ -241,6 +296,79 @@ async def append_margin_cash_verdict_evidence(
             processed_at=now,
         ),
     )
+
+
+async def append_margin_cash_opening_evidence(
+    session: AsyncSession, write: MarginCashOpeningWrite, *, now: datetime
+) -> str:
+    """Write and activate a revalidated opening under the existing wallet fences.
+
+    Args:
+        session: Write transaction holding both wallet fences and the exact opening scope.
+        write: Immutable opening candidate and expected causal predecessor.
+        now: Clock of the proposed publication.
+
+    Returns:
+        The stored opening cut ID, including an exact replay.
+
+    Raises:
+        RuntimeError: When the opening source changed or the pending capture is unproven.
+    """
+    cut = write.opening
+    public_id = cut["public_id"]
+    prior = await session.get(PortfolioMarginCashCut, public_id)
+    if prior is not None:
+        loan = await get_margin_cash_cut_loan_evidence(session, public_id)
+        active = await get_margin_cash_opening_head(session, cut["wallet_public_id"])
+        if (
+            _cut_row(prior) != cut
+            or loan != write.loan_evidence
+            or active is None
+            or active.opening_cut_public_id != public_id
+            or active.previous_opening_cut_public_id
+            != write.expected_previous_opening_cut_public_id
+        ):
+            raise RuntimeError("Conflicting margin cash opening replay")
+        return public_id
+    pending = await load_margin_cash_pending(session, public_id)
+    if (
+        not cut["is_opening"]
+        or cut["opening_generation_public_id"] != public_id
+        or pending is None
+        or not _pending_scope_matches_cut(pending, cut)
+    ):
+        raise RuntimeError("Margin cash opening does not match its stored pending capture")
+    verified = await write.reverify(session, pending, now)
+    if (
+        verified.settled != write.settled
+        or verified.loan_evidence != write.loan_evidence
+        or verified.loan_evidence.cut_public_id != public_id
+        or cut["terminal_receipt_id"] != verified.settled.terminal_receipt_id
+        or cut["cutoff_text"] != verified.settled.cutoff_text
+        or cut["source_watermark"] != verified.settled.source_watermark
+        or verified.settled.authoritative_until != pending.authoritative_until
+        or now > verified.settled.authoritative_until
+    ):
+        raise RuntimeError("Stored margin cash opening changed before publication")
+    session.add(PortfolioMarginCashCut(**cut))
+    await session.flush()
+    await append_margin_cash_cut_loan_evidence(session, verified.loan_evidence)
+    await advance_margin_cash_opening(
+        session,
+        MarginCashOpeningScope(
+            cut["wallet_public_id"],
+            cut["method_config_public_id"],
+            cut["method_config_revision_id"],
+        ),
+        opening_cut_public_id=public_id,
+        expected_previous_opening_cut_public_id=write.expected_previous_opening_cut_public_id,
+    )
+    await record_margin_cash_pending_disposition(
+        session,
+        cut["wallet_public_id"],
+        MarginCashPendingDisposition(public_id, "settled", "margin_cash_opening_written", now),
+    )
+    return public_id
 
 
 def _cut_row(cut: PortfolioMarginCashCut) -> MarginCashCutRow:
@@ -278,7 +406,7 @@ def _certificate_row(certificate: PortfolioMarginCashCertificate) -> MarginCashC
         "closing_cut_public_id": certificate.closing_cut_public_id,
         "method_config_public_id": certificate.method_config_public_id,
         "native_manifest_ref": certificate.native_manifest_ref,
-        "evaluation_status": outcome,
+        "evaluation_status": cast(Literal["matched", "mismatched"], outcome),
         "authoritative_until": certificate.authoritative_until,
     }
 
@@ -292,11 +420,13 @@ async def require_exact_margin_cash_verdict_replay(
         PortfolioMarginCashCertificate, write.certificate["public_id"]
     )
     pending = await load_margin_cash_pending(session, write.closing["public_id"])
+    loan = await get_margin_cash_cut_loan_evidence(session, write.closing["public_id"])
     settled = write.settled
     if (
         stored_cut is None
         or stored_certificate is None
         or pending is None
+        or loan != write.loan_evidence
         or _cut_row(stored_cut) != write.closing
         or _certificate_row(stored_certificate) != write.certificate
         or settled.cutoff_text != stored_cut.cutoff_text
@@ -481,7 +611,10 @@ async def load_margin_cash_read_authority(
         ),
         credential_is_current=await _credential_is_current(session, lineage, lock=lock_credential),
         source_is_current=(
-            await _execution_source_is_current(session, lineage)
+            await get_margin_cash_cut_loan_evidence(session, lineage.opening.public_id) is not None
+            and await get_margin_cash_cut_loan_evidence(session, lineage.closing.public_id)
+            is not None
+            and await _execution_source_is_current(session, lineage)
             and await _native_source_is_current(session, lineage)
         ),
     )

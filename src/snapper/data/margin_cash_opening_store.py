@@ -306,6 +306,7 @@ async def _require_later_opening(
     if (
         cutoff <= _cutoff(previous)
         or cut.venue_account_observation_id <= previous.venue_account_observation_id
+        or cut.source_watermark < previous.source_watermark
     ):
         raise MarginCashOpeningConflictError("The selected opening cut must follow its predecessor")
 
