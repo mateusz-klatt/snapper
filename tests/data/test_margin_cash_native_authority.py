@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid7
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.ext.asyncio import create_async_engine
@@ -17,9 +18,12 @@ from sqlalchemy.ext.asyncio import create_async_engine
 from snapper.data.margin_cash_lineage_types import MarginCashCredentialRevision
 from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
 from snapper.data.margin_cash_lineage_types import MarginCashTerminalReceipt
+from snapper.data.margin_cash_native_authority import CertifiedNativeInterval
+from snapper.data.margin_cash_native_authority import CertifiedNativeScope
 from snapper.data.margin_cash_native_authority import _later_postings
 from snapper.data.margin_cash_native_authority import margin_cash_has_late_postings
 from snapper.data.margin_cash_native_authority import margin_cash_interval_has_late_postings
+from snapper.data.margin_cash_native_authority import margin_cash_intervals_have_late_postings
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
@@ -282,3 +286,79 @@ def test_postgres_query_extracts_native_format_from_json_text() -> None:
         "venue_ledger_entries.subtype, venue_ledger_entries.aclass" in sql
     )
     assert "CAST(venue_ledger_entries.ledger_time_text" not in sql
+
+
+@pytest.mark.asyncio
+async def test_batched_intervals_single_pass_and_empty_short_circuit(
+    session: AsyncSession,
+) -> None:
+    """Scan later native postings once across many certified intervals and handle empty inputs.
+
+    Given:
+        Ten certified native intervals with increasing receipt timestamps, harmless earlier
+        and subsequent legitimate postings, a derivatives posting, and an exact boundary row.
+    When:
+        ``margin_cash_intervals_have_late_postings`` runs for empty intervals, clean intervals,
+        and a late fractional witness boundary hit.
+    Then:
+        Empty intervals emit zero SQL, ten intervals emit one SQL statement, harmless and
+        derivatives rows pass, and the exact witness boundary hit returns True.
+    """
+    scope = CertifiedNativeScope(_WALLET, "kraken", "live")
+    statements: list[str] = []
+
+    def _record_sql(_conn: object, _cursor: object, statement: str, *_args: object) -> None:
+        """Count SQL queries emitted while scanning native postings."""
+        statements.append(statement)
+
+    sync_engine = session.get_bind()
+    event.listen(sync_engine, "before_cursor_execute", _record_sql)
+    try:
+        assert not await margin_cash_intervals_have_late_postings(session, scope, ())
+        assert not statements
+
+        intervals = tuple(
+            CertifiedNativeInterval(
+                terminal_started_at=_NOW + timedelta(seconds=index * 100),
+                start=(
+                    Decimal(f"{1000 + index * 100}.25")
+                    if index == 0
+                    else Decimal(1000 + index * 100)
+                ),
+                end=Decimal(1090 + index * 100),
+                include_start=index == 0,
+            )
+            for index in range(10)
+        )
+        later = _receipt(later=True)
+        later.started_at = _NOW + timedelta(seconds=1500)
+        later.completed_at = later.started_at + timedelta(milliseconds=100)
+        async with session.begin():
+            session.add(later)
+            await session.flush()
+            for idx, (stamp, shape) in enumerate(
+                (
+                    ("999.99", ("deposit", "", "currency")),
+                    ("2500.00", ("trade", "tradespot", "currency")),
+                    ("1250.00", ("derivativesfuturestrade", "", "currency")),
+                )
+            ):
+                await session.execute(
+                    ledger_entry_insert("sqlite", [_posting(later, stamp, f"ok-{idx}", shape)])
+                )
+
+            statements.clear()
+            assert not await margin_cash_intervals_have_late_postings(session, scope, intervals)
+            assert len(statements) == 1
+
+            await session.execute(
+                ledger_entry_insert(
+                    "sqlite",
+                    [_posting(later, "1000.25", "exact-witness", ("deposit", "", "currency"))],
+                )
+            )
+            statements.clear()
+            assert await margin_cash_intervals_have_late_postings(session, scope, intervals)
+            assert len(statements) == 1
+    finally:
+        event.remove(sync_engine, "before_cursor_execute", _record_sql)

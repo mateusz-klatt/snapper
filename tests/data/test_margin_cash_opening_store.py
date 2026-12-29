@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,7 @@ from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_opening_store import install_margin_cash_opening_transition_guards
 from snapper.data.margin_cash_opening_store import load_margin_cash_opening_promotion
 from snapper.data.margin_cash_opening_store import margin_cash_checkpoint_sources_are_current
+from snapper.data.margin_cash_opening_store import verified_margin_cash_checkpoint_sources
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingCapture
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import Base
@@ -570,9 +572,7 @@ async def test_checkpoint_cannot_rely_on_an_invalid_initial_cut(
             assert not await margin_cash_checkpoint_sources_are_current(session, opening)
             return
         if corruption == "receipt_bounds":
-            assert not await margin_cash_opening_store._checkpoint_interval_unchanged(
-                session, opening, closing
-            )
+            assert not await margin_cash_checkpoint_sources_are_current(session, opening)
         certificate = await _checkpoint_certificate(session, opening, closing)
         await _activate_match(session, certificate, closing)
         with pytest.raises(
@@ -1101,3 +1101,365 @@ async def test_opening_refuses_missing_predecessor_and_unsupported_dialect(
             opening_cut_public_id=public_id,
             expected_previous_opening_cut_public_id=None,
         )
+
+
+async def _build_checkpoint_chain(
+    session: AsyncSession, hops: int
+) -> tuple[MarginCashOpeningScope, list[PortfolioMarginCashCut], datetime]:
+    """Persist an opening and ``hops`` consecutive 6-hour promoted checkpoints."""
+    scope = await _method(session)
+    opening = await _cut(
+        session,
+        scope,
+        1,
+        str(_CHECKPOINT_START_SECOND),
+        wire_start=_CHECKPOINT_START_SECOND - 60,
+        watermark=1,
+    )
+    opening_receipt = await session.get(VenueLedgerWindowObservation, opening.terminal_receipt_id)
+    assert opening_receipt is not None
+    opening_receipt.started_at = _CHECKPOINT_START
+    opening_receipt.completed_at = _CHECKPOINT_START
+    await advance_margin_cash_opening(
+        session,
+        scope,
+        opening_cut_public_id=opening.public_id,
+        expected_previous_opening_cut_public_id=None,
+    )
+    witness_at = await _link_initial_witnesses(session, opening)
+    chain = [opening]
+    previous = opening
+    for index in range(1, hops + 1):
+        cutoff_second = _CHECKPOINT_START_SECOND + index * 21_600
+        wire_start = cutoff_second - 21_600
+        closing = await _cut(
+            session,
+            scope,
+            index + 1,
+            str(cutoff_second),
+            is_opening=False,
+            predecessor=previous,
+            wire_start=wire_start,
+            watermark=index + 1,
+        )
+        closing_receipt = await session.get(
+            VenueLedgerWindowObservation, closing.terminal_receipt_id
+        )
+        assert closing_receipt is not None
+        closing_receipt.started_at = _CHECKPOINT_START + timedelta(hours=6 * index)
+        closing_receipt.completed_at = closing_receipt.started_at
+        certificate = await _checkpoint_certificate(session, previous, closing)
+        existing_states = (
+            await session.scalars(
+                sa.select(PortfolioReconciliationState).where(
+                    PortfolioReconciliationState.wallet_public_id == scope.wallet_public_id,
+                    PortfolioReconciliationState.known_to == KNOWN_TO_MAX,
+                )
+            )
+        ).all()
+        for existing in existing_states:
+            existing.known_to = _CHECKPOINT_START + timedelta(hours=6 * index)
+        await session.flush()
+        await _activate_match(session, certificate, closing)
+        rolled = await advance_margin_cash_matched_checkpoint(
+            session, scope, certificate_public_id=certificate.public_id, now=_NOW
+        )
+        assert rolled is not None
+        chain.append(closing)
+        previous = closing
+    return scope, chain, witness_at
+
+
+async def _inject_ancestry_defect(
+    session: AsyncSession,
+    defect: str,
+    later_snapshot: VenueLedgerWindowObservation,
+    witness_at: datetime,
+    mid_start: int,
+) -> None:
+    """Insert one retroactive ledger, gap, or annulment defect into the active transaction."""
+    if defect == "witness-boundary":
+        witness_epoch = witness_at - datetime(1970, 1, 1, tzinfo=UTC)
+        exact_text = str(
+            Decimal(witness_epoch.days * 86_400 + witness_epoch.seconds)
+            + Decimal(witness_epoch.microseconds).scaleb(-6)
+        )
+        await session.execute(
+            ledger_entry_insert("sqlite", [_posting(later_snapshot, exact_text, f"late-{defect}")])
+        )
+    elif defect == "intermediate-gap":
+        session.add(
+            VenueLedgerWindowObservation(
+                observation_id=str(uuid7()),
+                wallet_public_id=later_snapshot.wallet_public_id,
+                exchange="kraken",
+                mode="live",
+                window_start=mid_start,
+                window_end=mid_start + 50,
+                first_offset=0,
+                next_offset=0,
+                received_count=0,
+                evidence_status="ledger_cursor_gap",
+                started_at=_CHECKPOINT_START + timedelta(hours=35),
+                completed_at=_CHECKPOINT_START + timedelta(hours=35),
+                pages_json="[]",
+            )
+        )
+    elif defect == "inherited-annulment":
+        session.add(
+            ExecutionAnnulment(
+                public_id=str(uuid7()),
+                wallet_public_id=later_snapshot.wallet_public_id,
+                exchange="kraken",
+                mode="live",
+                target_execution_public_id=str(uuid7()),
+                target_execution_digest="c" * 64,
+                scope_sequence=4,
+                annulled_by_user_public_id=str(uuid7()),
+                correction_time=_NOW,
+                reason="unwitnessed_phantom",
+                evidence_json='{"diagnosis":"fixture"}',
+                session_id=str(uuid7()),
+                sequence_id=1,
+                timestamp=_NOW,
+                known_to=KNOWN_TO_MAX,
+            )
+        )
+    else:
+        await session.execute(
+            ledger_entry_insert(
+                "sqlite",
+                [
+                    _posting(
+                        later_snapshot,
+                        "not-a-timestamp",
+                        f"late-{defect}",
+                        ("derivativesfuturestrade", "", "currency"),
+                    )
+                ],
+            )
+        )
+    await session.flush()
+
+
+@pytest.mark.asyncio
+async def test_batched_ancestry_bounds_sql_and_matches_fail_closed_invariants(
+    session: AsyncSession,
+) -> None:
+    """Keep ancestry SQL constant across hops while matching every fail-closed revocation rule.
+
+    Given:
+        A ten-hop promoted checkpoint chain with watermarks, dated witness evidence, harmless
+        earlier postings, and subsequent legitimate postings.
+    When:
+        ``margin_cash_checkpoint_sources_are_current`` runs on 2-hop and 10-hop checkpoints,
+        and then faces a late fractional witness-boundary posting, a late intermediate gap,
+        an inherited execution annulment, or a malformed late timestamp.
+    Then:
+        The SQL query count stays constant between 2 and 10 hops, harmless and post-checkpoint
+        postings stay valid, and each retroactive defect revokes checkpoint authority.
+    """
+    sql_counts: list[int] = []
+    current_count = 0
+
+    def _count_sql(*_args: object) -> None:
+        """Increment the SQL statement counter."""
+        nonlocal current_count
+        current_count += 1
+
+    sync_engine = session.get_bind()
+    async with session.begin():
+        scope, chain, witness_at = await _build_checkpoint_chain(session, hops=10)
+        head = chain[-1]
+        later_ok = _receipt(later=True, wallet_public_id=scope.wallet_public_id)
+        later_ok.started_at = _CHECKPOINT_START + timedelta(hours=70)
+        later_ok.completed_at = later_ok.started_at + timedelta(seconds=1)
+        session.add(later_ok)
+        await session.flush()
+        later_snapshot = VenueLedgerWindowObservation(
+            observation_id=later_ok.observation_id,
+            wallet_public_id=later_ok.wallet_public_id,
+            exchange=later_ok.exchange,
+            mode=later_ok.mode,
+            window_start=later_ok.window_start,
+            window_end=later_ok.window_end,
+            first_offset=0,
+            next_offset=0,
+            received_count=1,
+            started_at=later_ok.started_at,
+            completed_at=later_ok.completed_at,
+            pages_json=later_ok.pages_json,
+        )
+        earlier_second = str(int(witness_at.timestamp()) - 5)
+        subsequent_second = str(int(head.cutoff_text) + 120)
+        chain_two_id = chain[2].public_id
+        chain_ten_id = chain[10].public_id
+        mid_start = int(chain[4].cutoff_text) + 10
+        await session.execute(
+            ledger_entry_insert(
+                "sqlite",
+                [
+                    _posting(later_snapshot, earlier_second, "harmless-before-witness"),
+                    _posting(
+                        later_snapshot,
+                        subsequent_second,
+                        "legitimate-post-checkpoint",
+                        ("trade", "tradespot", "currency"),
+                    ),
+                ],
+            )
+        )
+
+    sa.event.listen(sync_engine, "before_cursor_execute", _count_sql)
+    try:
+        for cut_id in (chain_two_id, chain_ten_id):
+            async with session.begin():
+                cut = await session.get(PortfolioMarginCashCut, cut_id)
+                assert cut is not None
+                current_count = 0
+                assert await margin_cash_checkpoint_sources_are_current(session, cut)
+                sql_counts.append(current_count)
+    finally:
+        sa.event.remove(sync_engine, "before_cursor_execute", _count_sql)
+
+    assert sql_counts[0] == sql_counts[1] <= 9
+
+    for defect in ("witness-boundary", "intermediate-gap", "inherited-annulment", "malformed-time"):
+        async with session.begin(), session.begin_nested() as nested:
+            head_ten = await session.get(PortfolioMarginCashCut, chain_ten_id)
+            assert head_ten is not None
+            await _inject_ancestry_defect(session, defect, later_snapshot, witness_at, mid_start)
+            assert not await margin_cash_checkpoint_sources_are_current(session, head_ten)
+            await nested.rollback()
+
+
+@pytest.mark.asyncio
+async def test_verified_checkpoint_scoping_restores_nested_tokens(session: AsyncSession) -> None:
+    """Restore prior verified-opening tokens cleanly across nested context exits.
+
+    Given:
+        An async session with no verified checkpoint token set.
+    When:
+        ``verified_margin_cash_checkpoint_sources`` is entered with ``None`` and nested tokens.
+    Then:
+        ``None`` leaves ``session.info`` untouched and nested exits restore the outer token.
+    """
+    key = margin_cash_opening_store._VERIFIED_CHECKPOINT_SOURCES_KEY
+    with verified_margin_cash_checkpoint_sources(session, None):
+        assert key not in session.info
+    with verified_margin_cash_checkpoint_sources(session, "outer-cut"):
+        assert session.info[key] == "outer-cut"
+        with verified_margin_cash_checkpoint_sources(session, "inner-cut"):
+            assert session.info[key] == "inner-cut"
+        assert session.info[key] == "outer-cut"
+    assert key not in session.info
+
+
+@pytest.mark.asyncio
+async def test_batched_ancestry_rejects_corrupt_ancestry_and_witness_bounds(
+    session: AsyncSession,
+) -> None:
+    """Fail closed on missing transitions, certificates, receipts, short spans, or late witnesses.
+
+    Given:
+        A promoted checkpoint chain, tampered in-memory ancestry batches, and an opening
+        whose dated witness exceeds its cutoff.
+    When:
+        ``_collect_promoted_intervals`` and ``margin_cash_checkpoint_sources_are_current``
+        evaluate each defective state.
+    Then:
+        Missing ancestry rows or late witnesses return None or False, and short spans raise.
+    """
+    async with session.begin():
+        scope, chain, _ = await _build_checkpoint_chain(session, hops=1)
+        opening, closing = chain[0], chain[1]
+        session.expunge(opening)
+        opening.is_opening = False
+        assert not await margin_cash_checkpoint_sources_are_current(session, opening)
+        opening.is_opening = True
+        session.add(opening)
+
+        batch = await margin_cash_opening_store._load_ancestry_batch(session, closing)
+        assert batch is not None
+        assert (
+            margin_cash_opening_store._collect_promoted_intervals(
+                margin_cash_opening_store._AncestryBatch(
+                    {}, batch.cuts, batch.certificates, batch.receipts
+                ),
+                closing,
+            )
+            is None
+        )
+        assert (
+            margin_cash_opening_store._collect_promoted_intervals(
+                margin_cash_opening_store._AncestryBatch(
+                    batch.transitions, batch.cuts, {}, batch.receipts
+                ),
+                closing,
+            )
+            is None
+        )
+        assert (
+            margin_cash_opening_store._collect_promoted_intervals(
+                margin_cash_opening_store._AncestryBatch(
+                    batch.transitions, batch.cuts, batch.certificates, {}
+                ),
+                closing,
+            )
+            is None
+        )
+
+        short_opening = await _cut(
+            session,
+            scope,
+            90,
+            str(_CHECKPOINT_START_SECOND + 21_500),
+            wire_start=_CHECKPOINT_START_SECOND,
+        )
+        short_closing = await _cut(
+            session,
+            scope,
+            91,
+            str(_CHECKPOINT_START_SECOND + 21_550),
+            is_opening=False,
+            predecessor=short_opening,
+        )
+        short_cert = await _checkpoint_certificate(session, short_opening, short_closing)
+        short_trans = PortfolioMarginCashOpeningTransition(
+            opening_cut_public_id=short_closing.public_id,
+            wallet_public_id=short_closing.wallet_public_id,
+            exchange="kraken",
+            mode="live",
+            method_config_public_id=short_closing.method_config_public_id,
+            method_config_revision_id=short_closing.method_config_revision_id,
+            previous_opening_cut_public_id=short_opening.public_id,
+        )
+        short_batch = margin_cash_opening_store._AncestryBatch(
+            {short_closing.public_id: short_trans},
+            {short_opening.public_id: short_opening, short_closing.public_id: short_closing},
+            {(short_opening.public_id, short_closing.public_id): short_cert},
+            batch.receipts,
+        )
+        with pytest.raises(ValueError, match="roll-forward interval"):
+            margin_cash_opening_store._collect_promoted_intervals(short_batch, short_closing)
+
+        late_witness_cut = await _cut(
+            session,
+            scope,
+            95,
+            str(_CHECKPOINT_START_SECOND - 1000),
+            wire_start=_CHECKPOINT_START_SECOND - 1200,
+        )
+        await _link_initial_witnesses(session, late_witness_cut)
+        assert not await margin_cash_checkpoint_sources_are_current(session, late_witness_cut)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(margin_cash_opening_store, "_collect_promoted_intervals", lambda *_: None)
+            assert not await margin_cash_checkpoint_sources_are_current(session, closing)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                margin_cash_opening_store,
+                "_initial_opening_interval",
+                AsyncMock(return_value=None),
+            )
+            assert not await margin_cash_checkpoint_sources_are_current(session, closing)
