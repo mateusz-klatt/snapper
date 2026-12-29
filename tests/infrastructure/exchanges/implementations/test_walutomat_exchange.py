@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import math
+from collections.abc import AsyncIterator
 from datetime import UTC
 from datetime import datetime
 from decimal import Decimal
@@ -6794,6 +6795,7 @@ async def test_read_account_history_tip_returns_descending_page_and_tip() -> Non
             "result": [
                 {
                     "historyItemId": 99,
+                    "ts": "2026-11-01T09:59:00Z",
                     "operationType": "MARKET_FX",
                     "operationAmount": "-30 PLN",
                     "balanceAfter": "70 PLN",
@@ -6804,6 +6806,7 @@ async def test_read_account_history_tip_returns_descending_page_and_tip() -> Non
                 },
                 {
                     "historyItemId": 100,
+                    "ts": "2026-11-01T10:00:00Z",
                     "operationType": "MARKET_FX",
                     "operationAmount": "6",
                     "balanceAfter": "106",
@@ -7062,13 +7065,28 @@ def test_walutomat_operation_detail_non_list_returns_none() -> None:
     assert _walutomat_operation_detail("not-a-list", "orderId") is None
 
 
-def test_walutomat_operation_detail_non_string_value_returns_none() -> None:
+def test_walutomat_operation_detail_non_string_value_raises() -> None:
     """Given: An operationDetails entry whose value is not a string.
 
     When: The key is resolved,
-    Then: None is returned rather than a coerced value.
+    Then: The malformed detail is rejected.
     """
-    assert _walutomat_operation_detail([{"key": "orderId", "value": 123}], "orderId") is None
+    with pytest.raises(ValueError, match="non-string operationDetails orderId"):
+        _walutomat_operation_detail([{"key": "orderId", "value": 123}], "orderId")
+
+
+def test_walutomat_operation_detail_duplicate_key_raises() -> None:
+    """Given: An operationDetails array containing two ``orderId`` entries.
+
+    When: ``_walutomat_operation_detail`` resolves ``orderId``,
+    Then: ``ValueError`` is raised so conflicting duplicate identity keys cannot hide.
+    """
+    details = [
+        {"key": "orderId", "value": "ord-4"},
+        {"key": "orderId", "value": "foreign-ord"},
+    ]
+    with pytest.raises(ValueError, match="duplicate operationDetails key"):
+        _walutomat_operation_detail(details, "orderId")
 
 
 def test_parse_walutomat_history_item_full() -> None:
@@ -7245,6 +7263,7 @@ async def test_read_account_history_tip_full_page_is_not_genesis() -> None:
     rows = [
         {
             "historyItemId": item_id,
+            "ts": "2026-11-01T10:00:00Z",
             "operationType": "PAYIN",
             "operationAmount": "10",
             "balanceAfter": "10",
@@ -8632,3 +8651,714 @@ async def test_walutomat_polls_again_after_waiting_for_public_vpn(
     pool.earliest_release_in_seconds.assert_called_once_with(
         exchange="walutomat", traffic_class="public"
     )
+
+
+async def test_walutomat_read_active_orders_for_scan_parses_and_rejects_bad_submit_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Active-order scan reader extracts orderId, submitId, and UTC submitTs.
+
+    Given: A WalutomatExchangeClient yielding confirmed active-order dicts with
+        string and null ``submitId`` values, and then a non-string ``submitId``,
+    When: ``read_active_orders_for_scan`` runs on both streams,
+    Then: Valid entries return typed ``WalutomatActiveOrderEntry`` tuples and a
+        non-string ``submitId`` raises ``ValueError``.
+    """
+    client = WalutomatExchangeClient()
+
+    async def valid_rows() -> AsyncIterator[JsonObject]:
+        yield {
+            "orderId": "ord-active-1",
+            "submitId": "sub-1",
+            "submitTs": "2026-11-09T09:15:00Z",
+        }
+        yield {
+            "orderId": "ord-active-2",
+            "submitId": None,
+            "submitTs": "2026-11-09T08:00:00+01:00",
+        }
+
+    monkeypatch.setattr(client, "_confirmed_active_orders", valid_rows)
+    entries = await client.read_active_orders_for_scan()
+    assert len(entries) == 2
+    assert entries[0].order_id == "ord-active-1"
+    assert entries[0].submit_id == "sub-1"
+    assert entries[1].submit_id is None
+    assert entries[1].submit_ts == datetime(2026, 11, 9, 7, 0, tzinfo=UTC)
+
+    async def invalid_rows() -> AsyncIterator[JsonObject]:
+        yield {
+            "orderId": "ord-active-bad",
+            "submitId": 12345,
+            "submitTs": "2026-11-09T09:15:00Z",
+        }
+
+    monkeypatch.setattr(client, "_confirmed_active_orders", invalid_rows)
+    with pytest.raises(ValueError, match="non-string submitId"):
+        await client.read_active_orders_for_scan()
+
+
+async def test_walutomat_read_account_history_back_to_pages_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """History scan preserves descending ID order and checks full typed dateFrom rows.
+
+    Given: An authenticated WalutomatExchangeClient whose ``dateFrom`` walk
+        returns ``[510, 500]`` then ``[410]`` and whose unfiltered walk pages
+        ``[510, 500]``, ``[420 (old), 410 (in)]``, and ``[400 (old)]``, followed
+        by a second run where ``dateFrom`` returns a different ``submitId`` on ``500``,
+    When: ``read_account_history_back_to`` runs with ``end_item_id=500`` and ``item_limit=2``,
+    Then: The first run preserves ``[510, 500, 420, 410, 400]`` in true descending
+        ID order with ``date_from_complete=True``, while the content discrepancy
+        sets ``date_from_complete=False``.
+    """
+    client = WalutomatExchangeClient()
+    row_510: JsonObject = {
+        "historyItemId": 510,
+        "ts": "2026-11-10T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "5.00 EUR",
+        "balanceAfter": "105.00 EUR",
+        "currency": "EUR",
+    }
+    row_500: JsonObject = {
+        "historyItemId": 500,
+        "ts": "2026-11-09T10:00:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00",
+        "balanceAfter": "100.00",
+        "currency": "EUR",
+        "submitId": "sub-1",
+        "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+    }
+    row_420_old: JsonObject = {
+        "historyItemId": 420,
+        "ts": "2026-07-18T23:59:59Z",
+        "operationType": "PAYIN",
+        "operationAmount": "30.00",
+        "balanceAfter": "90.00",
+        "currency": "EUR",
+    }
+    row_410_in_window: JsonObject = {
+        "historyItemId": 410,
+        "ts": "2026-07-19T00:05:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "60.00",
+        "currency": "EUR",
+    }
+    row_400_old: JsonObject = {
+        "historyItemId": 400,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00",
+        "balanceAfter": "50.00",
+        "currency": "EUR",
+    }
+    pages: list[JsonObject] = [
+        {"success": True, "result": [row_510, row_500]},
+        {"success": True, "result": [row_410_in_window]},
+        {"success": True, "result": [row_510, row_500]},
+        {"success": True, "result": [row_420_old, row_410_in_window]},
+        {"success": True, "result": [row_400_old]},
+    ]
+    seen_urls: list[str] = []
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        seen_urls.append(url)
+        assert headers["X-API-Key"] == "key"
+        payload = pages.pop(0)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(
+        client,
+        "_get_auth_headers",
+        lambda endpoint, body: {"X-API-Key": "key", "endpoint": endpoint},
+    )
+
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    window = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=2, max_pages=5
+    )
+
+    assert len(seen_urls) == 5
+    assert "dateFrom=2026-07-19T00%3A00%3A00Z" in seen_urls[0]
+    assert [row.item.item_id for row in window.unfiltered_rows] == [510, 500, 420, 410, 400]
+    assert [row.item.item_id for row in window.newer_rows] == [510]
+    assert [row.item.item_id for row in window.in_window_rows(since)] == [500, 410]
+    assert [row.item.item_id for row in window.pre_since_rows(since)] == [420, 400]
+    assert window.date_from_complete is True
+    assert window.reached_before_since is True
+    assert window.reached_genesis is False
+    assert window.pages_read == 5
+
+    row_500_tampered = {**row_500, "submitId": "sub-refused"}
+    pages.extend(
+        [
+            {"success": True, "result": [row_500_tampered, row_410_in_window]},
+            {"success": True, "result": []},
+            {"success": True, "result": [row_500, row_410_in_window]},
+            {"success": True, "result": []},
+        ]
+    )
+    mismatch_tail = await client.read_account_history_back_to(since, item_limit=2, max_pages=5)
+    assert mismatch_tail.reached_genesis is True
+    assert mismatch_tail.reached_before_since is False
+    assert mismatch_tail.date_from_complete is False
+
+
+async def test_walutomat_read_account_history_back_to_handles_genesis_and_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descending history scan covers empty genesis, short-page genesis, and page exhaustion.
+
+    Given: Empty, short-page with pre-since rows, and single-page capped
+        responses on ``read_account_history_back_to``,
+    When: Each response sequence is read,
+    Then: Empty and short pages (even with pre-since rows) report
+        ``reached_genesis=True``, while hitting ``max_pages`` sets completion
+        flags ``False``.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    def set_payloads(items: list[Any]) -> None:
+        queue = list(items)
+
+        async def get_next(url: str, headers: dict[str, str]) -> Any:
+            current = queue.pop(0)
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: current)
+
+        monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=get_next))
+
+    set_payloads([{"success": True, "result": []}, {"success": True, "result": []}])
+    empty_window = await client.read_account_history_back_to(since)
+    assert empty_window.reached_genesis is True
+    assert empty_window.date_from_complete is True
+    assert empty_window.end_item_id is None
+
+    row_100 = {
+        "historyItemId": 100,
+        "ts": "2026-09-01T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "20.00",
+        "currency": "EUR",
+    }
+    row_50_old = {
+        "historyItemId": 50,
+        "ts": "2026-07-01T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "10.00",
+        "currency": "EUR",
+    }
+    set_payloads(
+        [
+            {"success": True, "result": [row_100]},
+            {"success": True, "result": [row_100, row_50_old]},
+        ]
+    )
+    short_with_old = await client.read_account_history_back_to(since, item_limit=3)
+    assert short_with_old.reached_genesis is False
+    assert short_with_old.reached_before_since is True
+    assert short_with_old.date_from_complete is True
+
+    set_payloads(
+        [
+            {"success": True, "result": [row_100]},
+            {"success": True, "result": [row_100]},
+        ]
+    )
+    true_short_genesis = await client.read_account_history_back_to(since, item_limit=3)
+    assert true_short_genesis.reached_genesis is True
+    assert true_short_genesis.reached_before_since is False
+    assert true_short_genesis.date_from_complete is True
+
+    set_payloads(
+        [
+            {"success": True, "result": [row_100]},
+            {"success": True, "result": [row_100]},
+        ]
+    )
+    exhausted = await client.read_account_history_back_to(since, item_limit=1, max_pages=1)
+    assert exhausted.reached_before_since is False
+    assert exhausted.reached_genesis is False
+    assert exhausted.date_from_complete is False
+
+
+async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and_payloads(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Descending history scan validates bounds and rejects malformed or NaN venue payloads.
+
+    Given: Invalid arguments and malformed JSON envelopes (including ``NaN``
+        amounts, bad currency codes, non-string optional IDs, bad details, and
+        out-of-range ``dateFrom`` rows),
+    When: Each invalid call executes,
+    Then: ``ValueError`` or ``RuntimeError`` is raised immediately.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await client.read_account_history_back_to(datetime(2026, 7, 19, 0, 0))
+    with pytest.raises(ValueError, match="page bounds"):
+        await client.read_account_history_back_to(since, item_limit=201)
+    with pytest.raises(ValueError, match="end_item_id must be positive"):
+        await client.read_account_history_back_to(since, end_item_id=0)
+
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    def set_payloads(items: list[Any]) -> None:
+        queue = list(items)
+
+        async def get_next(url: str, headers: dict[str, str]) -> Any:
+            current = queue.pop(0)
+            return SimpleNamespace(raise_for_status=lambda: None, json=lambda: current)
+
+        monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=get_next))
+
+    row_100 = {
+        "historyItemId": 100,
+        "ts": "2026-09-01T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00",
+        "balanceAfter": "10.00",
+        "currency": "EUR",
+    }
+    set_payloads([{"success": False}])
+    with pytest.raises(RuntimeError, match="did not report success"):
+        await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": "bad"}])
+    with pytest.raises(ValueError, match="result is invalid"):
+        await client.read_account_history_back_to(since)
+
+    for bad_row, pattern in [
+        ("not-a-dict", "not a dict"),
+        ({**row_100, "historyItemId": True}, "positive integer"),
+        ({**row_100, "currency": "eur"}, "invalid currency"),
+        ({**row_100, "operationType": " "}, "invalid operationType"),
+        ({**row_100, "operationAmount": 10}, "non-string amount"),
+        ({**row_100, "operationAmount": "10.00 PLN"}, "unit does not match row currency"),
+        ({**row_100, "balanceAfter": "10.00 PLN"}, "unit does not match row currency"),
+        ({**row_100, "submitId": 99}, "non-string submitId"),
+        ({**row_100, "correctingEntry": "no"}, "non-boolean correctingEntry"),
+        ({**row_100, "operationDetails": ["bad"]}, "malformed operationDetails"),
+        (
+            {
+                **row_100,
+                "operationDetails": [
+                    {"key": "orderId", "value": "ord-4"},
+                    {"key": "orderId", "value": "foreign-ord"},
+                ],
+            },
+            "duplicate operationDetails key",
+        ),
+        ({**row_100, "ts": None}, "missing ts"),
+        ({**row_100, "ts": "2026-09-01T10:00:00"}, "timezone-aware"),
+        ({**row_100, "operationAmount": "NaN"}, "invalid Walutomat amount"),
+        ({**row_100, "operationAmount": "1" + ("0" * 39)}, "non-finite or out-of-bounds"),
+        ({**row_100, "ts": "2026-07-18T00:00:00Z"}, "before dateFrom"),
+    ]:
+        set_payloads([{"success": True, "result": [bad_row]}])
+        with pytest.raises(ValueError, match=pattern):
+            await client.read_account_history_back_to(since)
+
+    set_payloads([{"success": True, "result": [row_100, row_100]}])
+    with pytest.raises(ValueError, match="ordering regressed"):
+        await client.read_account_history_back_to(since, item_limit=2)
+
+    set_payloads(
+        [
+            {"success": True, "result": [row_100]},
+            {"success": True, "result": [row_100, row_100]},
+        ]
+    )
+    with pytest.raises(ValueError, match="ordering regressed"):
+        await client.read_account_history_back_to(since, item_limit=2)
+
+
+async def test_read_account_history_tip_strictly_validates_limit_and_duplicate_details() -> None:
+    """Scan tip reader rejects invalid limits, extra rows, duplicate IDs, and duplicate keys.
+
+    Given: A connected authenticated WalutomatExchangeClient receiving non-positive
+        limits, extra tip rows above ``itemLimit=1``, duplicate ``historyItemId``s,
+        duplicate ``orderId`` entries in ``operationDetails``, and ``NaN`` amounts,
+    When: ``read_account_history_tip`` executes on each payload,
+    Then: Every invalid payload raises ``ValueError`` before returning a tip.
+    """
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    with pytest.raises(ValueError, match="limit must be positive"):
+        await client.read_account_history_tip(0)
+
+    valid_row = {
+        "historyItemId": 490,
+        "ts": "2026-11-09T09:15:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "139.90 EUR",
+        "currency": "EUR",
+        "transactionId": "tx-490",
+        "orderedBy": "API/key",
+        "submitId": "sub-filled-4",
+        "operationDetails": [{"key": "orderId", "value": "ord-4"}],
+    }
+    cases = [
+        ([valid_row, {**valid_row, "historyItemId": 489}], 1, "exceeded the requested limit"),
+        ([valid_row, valid_row], 2, "duplicate item ids"),
+        (
+            [
+                {
+                    **valid_row,
+                    "operationDetails": [
+                        {"key": "orderId", "value": "ord-4"},
+                        {"key": "orderId", "value": "foreign-ord"},
+                    ],
+                }
+            ],
+            1,
+            "duplicate operationDetails key",
+        ),
+        (["not-a-dict"], 1, "not a dict"),
+        ([{**valid_row, "operationAmount": "NaN"}], 1, "invalid Walutomat amount"),
+        ([{**valid_row, "operationAmount": "1" + ("0" * 39)}], 1, "non-finite or out-of-bounds"),
+        ([{**valid_row, "ts": None}], 1, "missing ts"),
+        ([{**valid_row, "ts": "2026-11-09T09:15:00"}], 1, "timezone-aware"),
+        ([{**valid_row, "ts": "2026-11-09T09:15:00.1234567Z"}], 1, "exceeds microsecond precision"),
+    ]
+    for rows, limit, pattern in cases:
+        resp = StubResponse({"success": True, "result": rows})
+        client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[resp]))
+        with pytest.raises(ValueError, match=pattern):
+            await client.read_account_history_tip(limit)
+
+
+async def test_read_account_history_back_to_reads_each_in_window_currency_pre_since_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unfiltered scan pages past unrelated pre-since rows until every in-window currency links.
+
+    Given: A history containing in-window ``EUR`` rows, an in-window ``PLN`` payout
+        ``475`` (``-100.00 PLN``, ``balanceAfter=0.00``), a pre-since ``EUR`` row
+        ``420``, and an older pre-since ``PLN`` payin ``400`` (``+90.00 PLN``,
+        ``balanceAfter=90.00``, contradicting implied ``100.00 PLN``), followed by an
+        older row with a malformed amount,
+    When: ``read_account_history_back_to`` runs at ``item_limit=10`` and ``item_limit=12``
+        (plus ``max_pages=1`` at ``item_limit=10``),
+    Then: Both ``item_limit=10`` and ``item_limit=12`` read row ``400`` so the chain
+        mismatch is exposed identically, and the irrelevant older amount is ignored.
+        Caps and malformed or repeated rows in the selected prefix are refused.
+        A visible in-window row omitted by ``dateFrom`` is also refused.
+    """
+    client = WalutomatExchangeClient()
+    since = datetime(2026, 7, 19, 0, 0, tzinfo=UTC)
+    in_window_eur = [
+        {
+            "historyItemId": 500 - idx,
+            "ts": "2026-11-01T10:00:00Z",
+            "operationType": "PAYIN",
+            "operationAmount": "10.00",
+            "balanceAfter": f"{130 - (idx * 10)}.00",
+            "currency": "EUR",
+        }
+        for idx in range(8)
+    ]
+    pln_payout_475 = {
+        "historyItemId": 475,
+        "ts": "2026-10-21T09:00:00Z",
+        "operationType": "PAYOUT",
+        "operationAmount": "-100.00",
+        "balanceAfter": "0.00",
+        "currency": "PLN",
+    }
+    eur_boundary_420 = {
+        "historyItemId": 420,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00",
+        "balanceAfter": "50.00",
+        "currency": "EUR",
+    }
+    pln_mismatch_400 = {
+        "historyItemId": 400,
+        "ts": "2026-07-18T22:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "90.00",
+        "balanceAfter": "90.00",
+        "currency": "PLN",
+    }
+    malformed_older_row = {**pln_mismatch_400, "historyItemId": 390, "operationAmount": "invalid"}
+    full_ledger = sorted(
+        [*in_window_eur, pln_payout_475, eur_boundary_420, pln_mismatch_400, malformed_older_row],
+        key=lambda row: int(str(row["historyItemId"])),
+        reverse=True,
+    )
+    in_window_ledger = [row for row in full_ledger if str(row["ts"]) >= "2026-07-19T00:00:00Z"]
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        assert headers["X-API-Key"] == "k"
+        source = in_window_ledger if "dateFrom=" in url else full_ledger
+        cursor: int | None = None
+        limit = 200
+        for part in url.split("?", 1)[1].split("&"):
+            key, val = part.split("=", 1)
+            if key == "continueFrom":
+                cursor = int(val)
+            elif key == "itemLimit":
+                limit = int(val)
+        sliced = [
+            row for row in source if cursor is None or int(str(row["historyItemId"])) < cursor
+        ][:limit]
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "result": sliced},
+        )
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    win_10 = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=10, max_pages=5
+    )
+    win_12 = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=12, max_pages=5
+    )
+    assert [row.item.item_id for row in win_10.unfiltered_rows] == [
+        row.item.item_id for row in win_12.unfiltered_rows
+    ]
+    assert win_10.unfiltered_rows[-1].item.item_id == 400
+
+    malformed_older_row["ts"] = "invalid"
+    unreadable_tail = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=12, max_pages=5
+    )
+    assert unreadable_tail == win_12
+
+    malformed_older_row["ts"] = "2026-07-19T00:00:00Z"
+    with pytest.raises(ValueError, match="dateFrom omitted an in-window history row"):
+        await client.read_account_history_back_to(
+            since, end_item_id=500, item_limit=12, max_pages=5
+        )
+    malformed_older_row["ts"] = "2026-07-18T22:00:00Z"
+
+    capped = await client.read_account_history_back_to(
+        since, end_item_id=500, item_limit=10, max_pages=1
+    )
+    assert capped.unfiltered_rows[-1].item.item_id == 420
+    assert capped.reached_before_since is False
+    assert capped.reached_genesis is False
+    assert capped.date_from_complete is False
+
+    pln_mismatch_400["operationAmount"] = "invalid"
+    with pytest.raises(ValueError, match="invalid Walutomat amount"):
+        await client.read_account_history_back_to(
+            since, end_item_id=500, item_limit=12, max_pages=5
+        )
+    pln_mismatch_400["operationAmount"] = "90.00"
+    malformed_older_row["historyItemId"] = 400
+    with pytest.raises(ValueError, match="ordering regressed"):
+        await client.read_account_history_back_to(
+            since, end_item_id=500, item_limit=12, max_pages=5
+        )
+
+
+def test_unretained_malformed_history_id_cannot_be_proven_older() -> None:
+    """Reject an unidentifiable ledger row even when its payload is beyond the cut.
+
+    Given: A complete prefix and a trailing row with no ledger ID.
+    When: The scan checks whether the unretained row is older than its boundary.
+    Then: The unidentifiable row blocks the proof of descending order.
+    """
+    with pytest.raises(ValueError, match="item id must be a positive integer"):
+        walutomat_mod._require_older_walutomat_rows([None], 400, datetime(2026, 7, 19, tzinfo=UTC))
+
+
+def test_history_row_with_conflicting_top_level_and_detail_order_or_submit_id_raises() -> None:
+    """Conflicting top-level and operationDetails orderId or submitId raises ValueError.
+
+    Given: Walutomat ``account/history`` rows carrying ``orderId`` or ``submitId``
+        in both the row top-level object and ``operationDetails``, once with
+        identical values, once in only one location, once with non-string top-level
+        values, and once with conflicting values,
+    When: ``_parse_walutomat_history_item`` parses each row,
+    Then: Matching or single-location identities resolve cleanly, while non-string
+        or conflicting values raise ``ValueError``.
+    """
+    base_row: JsonObject = {
+        "historyItemId": 500,
+        "ts": "2026-11-09T09:15:00+01:00",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "110.00 EUR",
+        "currency": "EUR",
+        "transactionId": "tx-500",
+        "orderedBy": "API/key",
+    }
+    matched = _parse_walutomat_history_item(
+        {
+            **base_row,
+            "orderId": "ord-1",
+            "submitId": "sub-1",
+            "operationDetails": [
+                {"key": "orderId", "value": "ord-1"},
+                {"key": "submitId", "value": "sub-1"},
+            ],
+        }
+    )
+    assert matched.order_id == "ord-1"
+    assert matched.submit_id == "sub-1"
+    assert matched.occurred_at == datetime(2026, 11, 9, 8, 15, tzinfo=UTC)
+
+    top_only = _parse_walutomat_history_item(
+        {**base_row, "orderId": "ord-top", "submitId": "sub-top"}
+    )
+    assert top_only.order_id == "ord-top"
+    assert top_only.submit_id == "sub-top"
+
+    detail_only = _parse_walutomat_history_item(
+        {
+            **base_row,
+            "operationDetails": [
+                {"key": "orderId", "value": "ord-detail"},
+                {"key": "submitId", "value": "sub-detail"},
+            ],
+        }
+    )
+    assert detail_only.order_id == "ord-detail"
+    assert detail_only.submit_id == "sub-detail"
+
+    with pytest.raises(ValueError, match="conflicting orderId"):
+        _parse_walutomat_history_item(
+            {
+                **base_row,
+                "orderId": "ord-top",
+                "operationDetails": [{"key": "orderId", "value": "ord-detail"}],
+            }
+        )
+
+    with pytest.raises(ValueError, match="conflicting submitId"):
+        _parse_walutomat_history_item(
+            {
+                **base_row,
+                "submitId": "sub-top",
+                "operationDetails": [{"key": "submitId", "value": "sub-detail"}],
+            }
+        )
+
+    with pytest.raises(ValueError, match="non-string orderId"):
+        _parse_walutomat_history_item({**base_row, "orderId": 123})
+
+    for key in ("orderId", "submitId"):
+        with pytest.raises(ValueError, match=f"non-string operationDetails {key}"):
+            _parse_walutomat_history_item(
+                {**base_row, key: "valid-top", "operationDetails": [{"key": key, "value": 123}]}
+            )
+
+    with pytest.raises(ValueError, match="non-string transactionId"):
+        walutomat_mod._parse_strict_walutomat_history_item({**base_row, "transactionId": 123})
+
+
+@pytest.mark.asyncio
+async def test_underscored_numbers_and_success_envelopes_with_errors_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Underscored or exponential numbers and success envelopes containing errors fail closed.
+
+    Given: Walutomat amount and balance payloads containing ``1_0 EUR``, ``1_0``,
+        ``1e2``, or booleans, and HTTP 200 envelopes containing
+        ``{"success": True, "errors": [{"key": "ERR"}], "result": ...}``,
+    When: ``_parse_walutomat_decimal``, ``read_native_balances``, and the authenticated
+        order/balance/history readers inspect them,
+    Then: Every malformed number raises ``ValueError`` and every ``errors``-bearing
+        envelope is rejected, whereas ``"errors": []`` is accepted.
+    """
+    for bad_amount in ("1_0", "1_0 EUR", "-1_0.50 PLN", "1e2", "1E-2 EUR", ".5", "5."):
+        with pytest.raises(ValueError, match="invalid Walutomat amount"):
+            _parse_walutomat_decimal(bad_amount)
+
+    client = WalutomatExchangeClient(api_key="k", private_key_data=_generate_private_key_pem())
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda *_args: {"X-API-Key": "k"})
+
+    for bad_balance in ("1_0", "1_0 EUR", "1e2", True, None):
+        resp = StubResponse(
+            {
+                "success": True,
+                "result": [
+                    {
+                        "currency": "EUR",
+                        "balanceTotal": bad_balance,
+                        "balanceAvailable": "1.00",
+                        "balanceReserved": "0.00",
+                    }
+                ],
+            }
+        )
+        client._http_client = cast(httpx.AsyncClient, StubAsyncClient(get_responses=[resp]))
+        with pytest.raises(ValueError, match="is not finite"):
+            await client.read_native_balances()
+
+    empty_errors_resp = StubResponse({"success": True, "errors": [], "result": []})
+    client._http_client = cast(
+        httpx.AsyncClient, StubAsyncClient(get_responses=[empty_errors_resp])
+    )
+    assert await client.read_native_balances() == []
+
+    err_list_env = {"success": True, "errors": [{"key": "PARTIAL_FAULT"}], "result": []}
+    for reader in (
+        lambda: client.read_active_orders_for_scan(),
+        lambda: client.get_balance(),
+        lambda: client.read_native_balances(),
+        lambda: client.read_account_history_tip(1),
+        lambda: client.read_account_history_range(0, 10),
+        lambda: client.read_account_history_back_to(datetime(2026, 7, 19, 0, 0, tzinfo=UTC)),
+        lambda: client.read_order_fill_legs("ord-1"),
+    ):
+        client._http_client = cast(
+            httpx.AsyncClient,
+            StubAsyncClient(get_responses=[StubResponse(err_list_env)]),
+        )
+        with pytest.raises(RuntimeError):
+            await reader()
+
+    client._http_client = cast(
+        httpx.AsyncClient,
+        StubAsyncClient(
+            get_responses=[
+                StubResponse(
+                    {
+                        "success": True,
+                        "errors": [{"key": "PARTIAL_FAULT"}],
+                        "result": [{"orderId": "ord-1"}],
+                    }
+                )
+            ]
+        ),
+    )
+    with pytest.raises(ValueError, match="not found"):
+        await client.get_order("ord-1")
+
+    client._http_client = cast(
+        httpx.AsyncClient,
+        StubAsyncClient(
+            post_responses=[
+                StubResponse(
+                    {
+                        "success": True,
+                        "errors": [{"key": "PARTIAL_FAULT"}],
+                        "result": {"orderId": "ord-1"},
+                    }
+                )
+            ]
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Order cancellation failed"):
+        await client.cancel_order("ord-1")

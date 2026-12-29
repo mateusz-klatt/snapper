@@ -412,6 +412,17 @@ and then refuses the first anchored certificate. That never yields a false
 `matched`, but the immutable anchor stays uncertified, with no automatic
 re-anchor.
 
+While a wallet has no anchor, the Walutomat executor runs a bounded opening
+scan after it captures the venue history tip. It reads balances, active orders,
+and both unfiltered and `dateFrom` history. The unfiltered walk follows each
+relevant currency through the pre-window row that links its history. The
+filtered walk independently checks which rows belong to the window. Two passes
+at the same current tip and credential revision must return the same evidence
+digest.
+The executor logs the scan verdict and any refusal reasons in `opening
+history scan result`. The scan is read-only. Recording the opening balance
+remains a separate step that requires execution and balance witnesses.
+
 Once an anchor exists, spot execution replay is live: the dispatch
 feeds the evaluator a transactionally consistent bundle — the anchor, the
 replay range `(W_anchor, W_boundary]` proven contiguous by count, instrument
