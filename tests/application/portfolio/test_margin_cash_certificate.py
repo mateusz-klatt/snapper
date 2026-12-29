@@ -729,3 +729,87 @@ def test_certificate_rejects_inconsistent_verdict_payloads() -> None:
         replace(matched, reason="unexpected")
     with pytest.raises(ValueError, match="incomplete cash certificate"):
         replace(matched, status="incomplete", reason="unexpected")
+
+
+def test_certificate_passes_reference_prices_to_leveraged_replay() -> None:
+    """Value an independently priced collateral debit through the certificate boundary.
+
+    Given a leveraged round trip with an opening fee in EURC and collateral in XRP,
+    When the request supplies proof of leverage and a price for the exact debit,
+    Then the certificate matches, while the same debit without its price is refused.
+    """
+    collateral = CashAsset("spot", "currency", "XXRP")
+    open_charge = replace(
+        _posting("open", "buy-ref", "110", _EURC, ("0", "0.02", "0")),
+        ledger_type="margin",
+        subtype="",
+    )
+    close_charge = replace(
+        _posting("close", "sell-ref", "120.125", _QUOTE, ("1", "0.03", "100.97")),
+        ledger_type="margin",
+        subtype="",
+    )
+    credit = replace(
+        _posting("credit", "buy-ref", "110.0", _EURC, ("0.02", "0", "0.02")),
+        ledger_type="collateralconversion",
+        subtype="",
+    )
+    debit = replace(
+        _posting("debit", "buy-ref", "110.00", collateral, ("-0.01", "0", "0.99")),
+        ledger_type="collateralconversion",
+        subtype="",
+    )
+    anchor = replace(
+        _ANCHOR,
+        balances=(
+            _ANCHOR.balances[0],
+            _ANCHOR.balances[1],
+            CashBalance(_EURC, "0"),
+            CashBalance(collateral, "1"),
+        ),
+    )
+    current = replace(
+        _CURRENT,
+        balances=(
+            _CURRENT.balances[0],
+            CashBalance(_QUOTE, "100.97"),
+            CashBalance(_EURC, "0"),
+            CashBalance(collateral, "0.99"),
+        ),
+    )
+    request = replace(
+        _REQUEST,
+        anchor=anchor,
+        current=current,
+        ledger_rows=(close_charge, open_charge, debit, credit),
+        execution_rows=(
+            replace(
+                _BUY,
+                leverage=2,
+                size_decimal="1",
+                counter_amount_decimal="10",
+                fee_decimal="0.02",
+                fee_asset="ZEUR",
+            ),
+            replace(_SELL, leverage=2, counter_amount_decimal="11", fee_decimal="0.03"),
+        ),
+        interval_margin_free_proven=False,
+        execution_leverage_proven=True,
+        posting_streams={
+            **_REQUEST.posting_streams,
+            ("currency", "EURC"): "spot",
+            ("currency", "XXRP"): "spot",
+        },
+        posting_rules=(
+            *_REQUEST.posting_rules,
+            CashHalfUpPolicy(_EURC, 6, 6),
+            CashHalfUpPolicy(collateral, 8, 8),
+        ),
+        reference_prices={"debit": "2"},
+    )
+    result = certify_cash_cut(request)
+    assert (result.status, result.reason) == ("matched", None)
+    total = Decimal("0.99")
+    assert CashComparison(collateral, total, total, total) in result.comparisons
+    _assert_incomplete(replace(request, reference_prices={}), "conversion_price_missing")
+    _assert_incomplete(replace(request, reference_prices={"debit": "2e0"}), "invalid_decimal")
