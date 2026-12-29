@@ -396,6 +396,7 @@ from snapper.data.order_locks import begin_serialised
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.order_locks import lock_orders
 from snapper.data.order_locks import lock_wallet_fence
+from snapper.data.order_plan_resolution import OrderInsertPlanLookup
 from snapper.data.order_plan_resolution import resolve_plan_public_id_for_order_insert
 from snapper.data.order_plan_resolution import resolve_plan_public_ids_for_rows
 from snapper.data.order_plan_resolution import resolved_order_plan_public_id
@@ -17444,6 +17445,37 @@ class SQLAlchemyRepository(Repository):
             await s.commit()
             return len(rows)
 
+    async def _best_effort_resolve_order_plan_public_id(
+        self,
+        lookup: OrderInsertPlanLookup,
+    ) -> str | None:
+        """Resolve an absent order plan link in an isolated best-effort session.
+
+        Runs outside the order-insert transaction under a short timeout so any
+        database error or timeout logs a warning and falls back to ``None``
+        without ever aborting or blocking persistence of an accepted order.
+
+        Args:
+            lookup: Scoped order identity fields for the pending insert.
+
+        Returns:
+            Verified ``ExecutionPlan.public_id``, or ``None`` on absence or failure.
+        """
+        if not lookup.client_order_id:
+            return None
+        try:
+            async with asyncio.timeout(1.0):
+                async with self.session() as lookup_session:
+                    return await resolve_plan_public_id_for_order_insert(lookup_session, lookup)
+        except Exception as exc:
+            logger.warning(
+                "Best-effort order plan_public_id lookup failed for client_order_id={}: {} — "
+                "saving order without plan_public_id",
+                lookup.client_order_id,
+                type(exc).__name__,
+            )
+            return None
+
     async def insert_order(
         self,
         row: OrderInsertRow | None = None,
@@ -17459,15 +17491,17 @@ class SQLAlchemyRepository(Repository):
         leverage = order_row.get("leverage")
         reduce_only = order_row.get("reduce_only", False)
         plan_public_id = order_row.get("plan_public_id")
-        async with self.session() as s:
-            if plan_public_id is None:
-                plan_public_id = await resolve_plan_public_id_for_order_insert(
-                    s,
+        if plan_public_id is None:
+            plan_public_id = await self._best_effort_resolve_order_plan_public_id(
+                OrderInsertPlanLookup(
                     client_order_id=order_row["client_order_id"],
+                    exchange_order_id=order_row["exchange_order_id"],
                     wallet_public_id=order_row["wallet_public_id"],
                     mode=mode,
                     instrument_public_id=order_row["instrument_public_id"],
                 )
+            )
+        async with self.session() as s:
             order = Order(
                 instrument_public_id=order_row["instrument_public_id"],
                 mode=mode,
@@ -19001,7 +19035,6 @@ class SQLAlchemyRepository(Repository):
             resolved_plans = await resolve_plan_public_ids_for_rows(
                 s,
                 [(order, inst) for order, inst, _sym in rows],
-                as_of,
             )
             return [
                 {
@@ -19190,7 +19223,7 @@ class SQLAlchemyRepository(Repository):
             if row is None:
                 return None
             order, inst, sym = row
-            resolved_plans = await resolve_plan_public_ids_for_rows(s, [(order, inst)], as_of)
+            resolved_plans = await resolve_plan_public_ids_for_rows(s, [(order, inst)])
             return {
                 "public_id": order.public_id,
                 "timestamp": order.timestamp,

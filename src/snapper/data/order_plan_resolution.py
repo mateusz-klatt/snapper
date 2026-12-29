@@ -3,28 +3,32 @@
 Shared executor order inserts and historical order rows can leave
 ``orders.plan_public_id`` null even though the originating ``create``
 ``TradeCommand`` carries ``plan_public_id``. This module resolves that link
-strictly from durable command and execution-plan evidence without touching the
-mutable plan JSON child pointer:
+strictly from durable current-revision command and execution-plan evidence
+without touching the mutable plan JSON child pointer:
 
-- Matches active ``TradeCommand`` rows with ``command_type == 'create'`` on
+- Matches current ``TradeCommand`` rows with ``command_type == 'create'`` on
   ``(client_order_id, wallet_public_id, exchange, mode)``.
 - Counts every matching ``create`` command toward ambiguity, including rows
   whose ``plan_public_id`` is null; zero or multiple matches return ``None``.
-- Verifies that the referenced active ``ExecutionPlan`` agrees on wallet,
+- Refuses to link when both the order and the matching ``create`` command carry
+  non-blank ``exchange_order_id`` values that disagree.
+- Verifies that the referenced current ``ExecutionPlan`` agrees on wallet,
   exchange, mode, and stable instrument identity (exact ``instrument_public_id``
   for live venues; stable ``symbol_public_id`` when routed to ``paper``).
+- Queries current open revisions via ``where_current_revision`` on
+  ``TradeCommand``, ``ExecutionPlan``, and ``Instrument`` so every lookup uses
+  ``ix_trade_commands_client_order_id``, ``ix_ep_public_id``, and
+  ``ix_instruments_public_id`` and stays consistent under venue clock skew.
 """
 
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from itertools import batched
 
 from sqlalchemy import and_
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
 
 from snapper.core.types import ExchangeEnum
 from snapper.data.models import ExecutionPlan
@@ -49,6 +53,7 @@ class OrderPlanLookupKey:
         mode: Execution mode (``live`` or ``paper``).
         instrument_public_id: Stable Instrument UUID of the persisted order.
         symbol_public_id: Stable Symbol UUID of the persisted order instrument.
+        exchange_order_id: Venue order ID on the order row, when known.
     """
 
     client_order_id: str
@@ -57,11 +62,39 @@ class OrderPlanLookupKey:
     mode: str
     instrument_public_id: str
     symbol_public_id: str
+    exchange_order_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrderInsertPlanLookup:
+    """Input fields for best-effort plan resolution prior to order insertion.
+
+    Attributes:
+        client_order_id: Client order ID echoed from the command, or ``None``.
+        exchange_order_id: Venue order ID reported on the order, or ``None``.
+        wallet_public_id: Owning wallet UUID.
+        mode: Execution mode (``live`` or ``paper``).
+        instrument_public_id: Stable Instrument UUID being written to ``orders``.
+    """
+
+    client_order_id: str | None
+    exchange_order_id: str | None
+    wallet_public_id: str
+    mode: str
+    instrument_public_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class _CreateCommandEvidence:
+    """Fields from one current CREATE command used for ambiguity and venue checks."""
+
+    plan_public_id: str | None
+    exchange_order_id: str | None
 
 
 @dataclass(frozen=True, slots=True)
 class _PlanEvidence:
-    """Active execution-plan scope and stable instrument identity."""
+    """Current execution-plan scope and stable instrument identity."""
 
     wallet_public_id: str
     exchange: str
@@ -70,22 +103,37 @@ class _PlanEvidence:
     symbol_public_id: str
 
 
-def _temporal_filters(
-    model: type[TradeCommand] | type[ExecutionPlan] | type[Instrument],
-    as_of: datetime | None,
-) -> tuple[ColumnElement[bool], ...]:
-    """Return active-revision SQL predicates for point-in-time or current lookup.
+def _normalized_exchange_order_id(value: str | None) -> str | None:
+    """Trim whitespace and normalize blank exchange order IDs to ``None``.
 
     Args:
-        model: Temporal SQLAlchemy model class with ``timestamp`` and ``known_to``.
-        as_of: Point-in-time anchor, or ``None`` for current open revisions.
+        value: Raw venue order ID string or ``None``.
 
     Returns:
-        Tuple of SQLAlchemy boolean predicates.
+        Stripped non-empty venue order ID, or ``None`` when absent or blank.
     """
-    if as_of is None:
-        return (where_current_revision(model.known_to),)
-    return (model.timestamp <= as_of, model.known_to > as_of)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _exchange_order_ids_conflict(
+    order_exchange_order_id: str | None,
+    command_exchange_order_id: str | None,
+) -> bool:
+    """Return ``True`` when both order and command carry differing venue order IDs.
+
+    Args:
+        order_exchange_order_id: Venue order ID recorded on the order row.
+        command_exchange_order_id: Venue order ID recorded on the CREATE command.
+
+    Returns:
+        ``True`` only when both IDs are non-blank and unequal.
+    """
+    order_id = _normalized_exchange_order_id(order_exchange_order_id)
+    command_id = _normalized_exchange_order_id(command_exchange_order_id)
+    return order_id is not None and command_id is not None and order_id != command_id
 
 
 def _plan_matches_order(key: OrderPlanLookupKey, plan: _PlanEvidence) -> bool:
@@ -93,7 +141,7 @@ def _plan_matches_order(key: OrderPlanLookupKey, plan: _PlanEvidence) -> bool:
 
     Args:
         key: Scoped order identity and persisted instrument metadata.
-        plan: Active execution plan scope and instrument metadata.
+        plan: Current execution plan scope and instrument metadata.
 
     Returns:
         ``True`` only when scope and stable instrument identity match.
@@ -129,6 +177,7 @@ def order_plan_lookup_key(order: Order, instrument: Instrument) -> OrderPlanLook
         mode=order.mode,
         instrument_public_id=order.instrument_public_id,
         symbol_public_id=instrument.symbol_public_id,
+        exchange_order_id=order.exchange_order_id,
     )
 
 
@@ -159,24 +208,22 @@ def resolved_order_plan_public_id(
 async def _load_matching_create_commands(
     session: AsyncSession,
     keys: Sequence[OrderPlanLookupKey],
-    as_of: datetime | None,
-) -> dict[_CommandScope, list[str | None]]:
-    """Fetch every active matching CREATE command so null plans count toward ambiguity.
+) -> dict[_CommandScope, list[_CreateCommandEvidence]]:
+    """Fetch every current matching CREATE command so null plans count toward ambiguity.
 
     Args:
         session: Open caller-owned SQLAlchemy async session.
         keys: Non-empty deduplicated order lookup keys.
-        as_of: Point-in-time anchor, or ``None`` for current revisions.
 
     Returns:
         Mapping from ``(client_order_id, wallet_public_id, exchange, mode)``
-        to every active CREATE command's ``plan_public_id`` (including ``None``).
+        to every current CREATE command's plan and venue order ID evidence.
     """
     cids = sorted({key.client_order_id for key in keys})
     wallets = sorted({key.wallet_public_id for key in keys})
     exchanges = sorted({key.exchange for key in keys})
     modes = sorted({key.mode for key in keys})
-    grouped: dict[_CommandScope, list[str | None]] = {}
+    grouped: dict[_CommandScope, list[_CreateCommandEvidence]] = {}
     for cid_chunk in batched(cids, _QUERY_BATCH_SIZE, strict=False):
         result = await session.execute(
             select(
@@ -185,34 +232,39 @@ async def _load_matching_create_commands(
                 TradeCommand.exchange,
                 TradeCommand.mode,
                 TradeCommand.plan_public_id,
+                TradeCommand.exchange_order_id,
             ).where(
                 TradeCommand.command_type == "create",
                 TradeCommand.client_order_id.in_(cid_chunk),
                 TradeCommand.wallet_public_id.in_(wallets),
                 TradeCommand.exchange.in_(exchanges),
                 TradeCommand.mode.in_(modes),
-                *_temporal_filters(TradeCommand, as_of),
+                where_current_revision(TradeCommand.known_to),
             )
         )
-        for cid, wallet_id, exchange, mode, plan_id in result.all():
-            grouped.setdefault((cid, wallet_id, exchange, mode), []).append(plan_id)
+        for cid, wallet_id, exchange, mode, plan_id, ex_order_id in result.all():
+            grouped.setdefault((cid, wallet_id, exchange, mode), []).append(
+                _CreateCommandEvidence(plan_public_id=plan_id, exchange_order_id=ex_order_id)
+            )
     return grouped
 
 
 async def _load_plan_evidence(
     session: AsyncSession,
     plan_public_ids: Sequence[str],
-    as_of: datetime | None,
 ) -> dict[str, _PlanEvidence]:
-    """Load active execution plans joined to their active instrument's stable symbol.
+    """Load current execution plans joined to their current instrument's stable symbol.
+
+    Uses ``where_current_revision`` on both tables so SQLite and PostgreSQL
+    resolve candidate IDs through ``ix_ep_public_id`` and
+    ``ix_instruments_public_id`` rather than scanning historical versions.
 
     Args:
         session: Open caller-owned SQLAlchemy async session.
         plan_public_ids: Deduplicated candidate execution plan public IDs.
-        as_of: Point-in-time anchor, or ``None`` for current revisions.
 
     Returns:
-        Mapping from active ``ExecutionPlan.public_id`` to its scope and
+        Mapping from current ``ExecutionPlan.public_id`` to its scope and
         stable instrument metadata.
     """
     plans: dict[str, _PlanEvidence] = {}
@@ -230,12 +282,12 @@ async def _load_plan_evidence(
                 Instrument,
                 and_(
                     Instrument.public_id == ExecutionPlan.instrument_public_id,
-                    *_temporal_filters(Instrument, as_of),
+                    where_current_revision(Instrument.known_to),
                 ),
             )
             .where(
                 ExecutionPlan.public_id.in_(plan_chunk),
-                *_temporal_filters(ExecutionPlan, as_of),
+                where_current_revision(ExecutionPlan.known_to),
             )
         )
         for plan_id, wallet_id, exchange, mode, inst_id, sym_id in result.all():
@@ -252,35 +304,35 @@ async def _load_plan_evidence(
 async def resolve_order_plan_public_ids(
     session: AsyncSession,
     keys: Sequence[OrderPlanLookupKey],
-    as_of: datetime | None,
 ) -> dict[OrderPlanLookupKey, str]:
     """Batch-resolve unambiguous ``plan_public_id`` values for orders lacking one.
 
     Args:
         session: Open caller-owned SQLAlchemy async session.
         keys: Scoped order lookup keys whose persisted ``plan_public_id`` is absent.
-        as_of: Point-in-time timestamp for temporal joins, or ``None`` for current
-            active revisions during live order insertion.
 
     Returns:
         Mapping from each unambiguously resolved :class:`OrderPlanLookupKey` to its
-        verified ``ExecutionPlan.public_id``. Absent or ambiguous entries are omitted.
+        verified ``ExecutionPlan.public_id``. Absent, conflicting, or ambiguous
+        entries are omitted.
     """
     unique_keys = list(dict.fromkeys(key for key in keys if key.client_order_id))
     if not unique_keys:
         return {}
-    grouped = await _load_matching_create_commands(session, unique_keys, as_of)
+    grouped = await _load_matching_create_commands(session, unique_keys)
     candidates: dict[OrderPlanLookupKey, str] = {}
     for key in unique_keys:
         matches = grouped.get((key.client_order_id, key.wallet_public_id, key.exchange, key.mode))
         if matches is None or len(matches) != 1:
             continue
-        plan_id = matches[0]
-        if plan_id is not None:
-            candidates[key] = plan_id
+        match = matches[0]
+        if match.plan_public_id is not None and not _exchange_order_ids_conflict(
+            key.exchange_order_id, match.exchange_order_id
+        ):
+            candidates[key] = match.plan_public_id
     if not candidates:
         return {}
-    plans = await _load_plan_evidence(session, sorted(set(candidates.values())), as_of)
+    plans = await _load_plan_evidence(session, sorted(set(candidates.values())))
     resolved: dict[OrderPlanLookupKey, str] = {}
     for key, plan_id in candidates.items():
         plan = plans.get(plan_id)
@@ -292,14 +344,12 @@ async def resolve_order_plan_public_ids(
 async def resolve_plan_public_ids_for_rows(
     session: AsyncSession,
     rows: Sequence[tuple[Order, Instrument]],
-    as_of: datetime | None,
 ) -> dict[OrderPlanLookupKey, str]:
     """Batch-resolve absent ``plan_public_id`` values for joined order rows.
 
     Args:
         session: Open caller-owned SQLAlchemy async session.
         rows: Sequence of ``(Order, Instrument)`` pairs from an order query.
-        as_of: Point-in-time anchor for temporal joins.
 
     Returns:
         Mapping of lookup keys to verified ``ExecutionPlan.public_id`` values.
@@ -307,39 +357,34 @@ async def resolve_plan_public_ids_for_rows(
     keys = [key for order, inst in rows if (key := order_plan_lookup_key(order, inst)) is not None]
     if not keys:
         return {}
-    return await resolve_order_plan_public_ids(session, keys, as_of)
+    return await resolve_order_plan_public_ids(session, keys)
 
 
 async def resolve_plan_public_id_for_order_insert(
     session: AsyncSession,
-    *,
-    client_order_id: str | None,
-    wallet_public_id: str,
-    mode: str,
-    instrument_public_id: str,
+    lookup: OrderInsertPlanLookup,
 ) -> str | None:
-    """Resolve an absent ``plan_public_id`` inside an order insert transaction.
+    """Resolve an absent ``plan_public_id`` before an order insert transaction.
 
-    Uses current active revisions so minor venue-vs-host clock skew on
-    ``order.timestamp`` cannot hide the just-committed ``create`` command or plan.
+    Uses current open revisions so minor venue-vs-host clock skew on
+    ``order.timestamp`` cannot hide the just-committed ``create`` command or
+    plan and matches read-time fallback resolution identically.
 
     Args:
-        session: Open async session inside :meth:`SQLAlchemyRepository.insert_order`.
-        client_order_id: Client order ID echoed from the command, or ``None``.
-        wallet_public_id: Owning wallet UUID.
-        mode: Execution mode (``live`` or ``paper``).
-        instrument_public_id: Stable Instrument UUID being written to ``orders``.
+        session: Dedicated read session opened outside the order-insert transaction.
+        lookup: Scoped order identity fields for the pending insert.
 
     Returns:
-        Verified ``ExecutionPlan.public_id``, or ``None`` when absent or ambiguous.
+        Verified ``ExecutionPlan.public_id``, or ``None`` when absent, conflicting,
+        or ambiguous.
     """
-    if not client_order_id:
+    if not lookup.client_order_id:
         return None
     inst_row = (
         await session.execute(
             select(Instrument.exchange, Instrument.symbol_public_id)
             .where(
-                Instrument.public_id == instrument_public_id,
+                Instrument.public_id == lookup.instrument_public_id,
                 where_current_revision(Instrument.known_to),
             )
             .limit(1)
@@ -349,12 +394,13 @@ async def resolve_plan_public_id_for_order_insert(
         return None
     exchange, symbol_public_id = inst_row
     key = OrderPlanLookupKey(
-        client_order_id=client_order_id,
-        wallet_public_id=wallet_public_id,
+        client_order_id=lookup.client_order_id,
+        wallet_public_id=lookup.wallet_public_id,
         exchange=exchange,
-        mode=mode,
-        instrument_public_id=instrument_public_id,
+        mode=lookup.mode,
+        instrument_public_id=lookup.instrument_public_id,
         symbol_public_id=symbol_public_id,
+        exchange_order_id=lookup.exchange_order_id,
     )
-    resolved = await resolve_order_plan_public_ids(session, [key], as_of=None)
+    resolved = await resolve_order_plan_public_ids(session, [key])
     return resolved.get(key)
