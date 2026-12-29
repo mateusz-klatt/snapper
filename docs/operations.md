@@ -686,12 +686,19 @@ an opening. The observer can check an individual closing window or the
 continuous ledger history since a dated loan observation, up to 24 hours.
 Only a separate verified writer may publish the comparison.
 
-A trade with leverage is part of the comparison if one fill opened the position
-and one fill closed all of it between the two readings. Everything else about
-leverage gives `incomplete` and needs a new opening:
+A trade with leverage is part of the comparison if its position starts flat and
+ends flat between the two readings (whether opened or closed in one fill or in
+several fills). Everything else about leverage gives `incomplete` and needs a
+new opening:
 
-- `margin_split_opening_unproven`: several fills opened one position.
-- `margin_partial_close_unproven`: a fill closed only a part of it, or more.
+- `margin_split_opening_unproven`: a position opened in several fills and closed
+    in one fill failed the result sum or opening-price bounds.
+- `margin_partial_close_unproven`: a closing fill was larger than what was open,
+    or a position closed in several fills failed the result sum or opening-price
+    bounds.
+- `margin_fill_order_unproven`: fills of one market at the same time mixed
+    purchases and sales, or ended a position while another fill of that market
+    shared the same time.
 - `margin_rollover_unproven`: Kraken charged for a position that was open for
     hours.
 - `margin_third_asset_conversion_unproven`: Kraken took an asset from outside of

@@ -1,5 +1,6 @@
 """Published Kraken examples and synthetic trades with leverage."""
 
+import random
 from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
@@ -7,6 +8,7 @@ from decimal import ROUND_HALF_UP
 from decimal import Decimal
 from decimal import Inexact
 from decimal import localcontext
+from typing import Literal
 
 import pytest
 
@@ -159,7 +161,11 @@ _HALF_OPEN = replace(_OPEN, size=Decimal(1), cost=Decimal(100))
                 replace(_HALF_OPEN, refid="second"),
                 replace(_CLOSE, size=Decimal(2), cost=Decimal(201)),
             ),
-            (_ENTRY, replace(_ENTRY, refid="second", ledger_time_text="2"), _EXIT),
+            (
+                _ENTRY,
+                replace(_ENTRY, refid="second", ledger_time_text="2"),
+                replace(_EXIT, amount_text="1.0001"),
+            ),
             "margin_split_opening_unproven",
         ),
         (
@@ -170,7 +176,7 @@ _HALF_OPEN = replace(_OPEN, size=Decimal(1), cost=Decimal(100))
         (
             (_OPEN, replace(_CLOSE, size=Decimal("2.99999"))),
             (_ENTRY, _EXIT),
-            "margin_partial_close_unproven",
+            "margin_position_open",
         ),
         ((_OPEN, _CLOSE), (_ENTRY, _ROLLOVER, _EXIT), "margin_rollover_unproven"),
         ((_OPEN,), (_ENTRY,), "margin_position_open"),
@@ -179,10 +185,11 @@ _HALF_OPEN = replace(_OPEN, size=Decimal(1), cost=Decimal(100))
 def test_shapes_without_a_recorded_example_are_refused(
     trades: tuple[LeveragedTrade, ...], rows: tuple[VenueLedgerEntryRecord, ...], reason: str
 ) -> None:
-    """Only one fill that opens a position and one that closes all of it are recorded.
+    """Refuse unsupported shapes, failed multi-fill bounds, over-closes, and open positions.
 
-    Given two closings whose wrong results cancel out in the sum, two openings, a closing
-        with another size, a charge for an open position, or a position without a closing,
+    Given two closings whose wrong results cancel out in the sum, a split opening with an
+        off-by-one result, an over-close, a partial close left open, a rollover charge, or
+        an unclosed opening,
     When the trades are compared with their rows,
     Then the comparison is refused under the name of that shape, without any movements.
     """
@@ -581,3 +588,422 @@ def test_the_calculation_does_not_depend_on_the_context_of_the_caller() -> None:
     assert result == RoundTripResult(
         None, True, {"ZEUR": Decimal("0.9700"), "EURC": Decimal(0), "XETH": Decimal("-0.0006")}
     )
+
+
+def _quant(value: Decimal, asset: str) -> Decimal:
+    """Round ``value`` half up to Kraken's posting unit for ``asset``."""
+    unit = Decimal(1).scaleb(-_DECIMALS[asset])
+    return value.quantize(unit, rounding=ROUND_HALF_UP)
+
+
+def _build_multi_request(
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]],
+    results: dict[str, Decimal],
+) -> RoundTripRequest:
+    """Build a multi-fill ``RoundTripRequest`` with valid fees and EURC conversions."""
+    trades: list[LeveragedTrade] = []
+    postings: list[VenueLedgerEntryRecord] = []
+    for idx, (time_text, side, size, cost, fee, asset) in enumerate(steps):
+        refid = f"f-{idx}"
+        trades.append(LeveragedTrade(refid, "XETH", "ZEUR", side, size, cost, fee))
+        posted_result = results.get(refid, Decimal(0))
+        posted_fee = _quant(fee, asset)
+        postings.append(
+            _posting(refid, time_text, "margin", asset, (f"{posted_result:f}", f"{posted_fee:f}"))
+        )
+        if asset == "EURC":
+            due = posted_fee - posted_result
+            if due > 0:
+                postings.append(
+                    _posting(refid, time_text, "collateralconversion", "EURC", (f"{due:f}", "0"))
+                )
+                euro_debit = _quant(due, "ZEUR")
+                postings.append(
+                    _posting(
+                        refid,
+                        time_text,
+                        "collateralconversion",
+                        "ZEUR",
+                        (f"{-euro_debit:f}", "0"),
+                    )
+                )
+    return RoundTripRequest(trades=trades, postings=postings, decimals=_DECIMALS)
+
+
+def _simulate_results(
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]],
+    *,
+    method: Literal["fifo", "average"],
+) -> dict[str, Decimal]:
+    """Compute exact per-closing posted results under FIFO or weighted average cost."""
+    open_side = steps[0][1]
+    lots: list[tuple[Decimal, Decimal]] = []
+    avg_size = Decimal(0)
+    avg_cost = Decimal(0)
+    results: dict[str, Decimal] = {}
+    for idx, (_, side, size, cost, _, asset) in enumerate(steps):
+        refid = f"f-{idx}"
+        if side == open_side:
+            lots.append((size, cost / size))
+            avg_size += size
+            avg_cost += cost
+            continue
+        if method == "average":
+            matched_cost = avg_cost * size / avg_size
+            avg_size -= size
+            avg_cost -= matched_cost
+        else:
+            remaining = size
+            matched_cost = Decimal(0)
+            while remaining > 0:
+                lot_size, lot_price = lots[0]
+                take = min(lot_size, remaining)
+                matched_cost += take * lot_price
+                remaining -= take
+                if take == lot_size:
+                    lots.pop(0)
+                else:
+                    lots[0] = (lot_size - take, lot_price)
+        raw = cost - matched_cost if open_side == "buy" else matched_cost - cost
+        results[refid] = _quant(raw, asset)
+    return results
+
+
+@pytest.mark.parametrize("open_side", ["buy", "sell"])
+@pytest.mark.parametrize("method", ["fifo", "average"])
+def test_fifo_and_average_cost_both_agree_on_interleaved_fills(
+    open_side: Literal["buy", "sell"], method: Literal["fifo", "average"]
+) -> None:
+    """Accept interleaved openings and partial closings under both FIFO and average cost.
+
+    Given: A long or short position opened in two legs at different prices, partly closed,
+        added to at a third price, and closed in two remaining legs (including a EURC loss
+        leg paid via collateral conversion).
+    When: Closing results are computed using either FIFO or weighted average cost.
+    Then: Both lot-matching methods agree and movements take the posted results directly.
+    """
+    close_side: Literal["buy", "sell"] = "sell" if open_side == "buy" else "buy"
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", open_side, Decimal(1), Decimal(100), Decimal("0.02"), "EURC"),
+        ("2", open_side, Decimal(1), Decimal(120), Decimal("0.02"), "ZEUR"),
+        ("3", close_side, Decimal("0.5"), Decimal(55), Decimal("0.01"), "ZEUR"),
+        ("4", open_side, Decimal(1), Decimal(150), Decimal("0.03"), "ZEUR"),
+        ("5", close_side, Decimal(1), Decimal(110), Decimal("0.02"), "ZEUR"),
+        ("6", close_side, Decimal("1.5"), Decimal(210), Decimal("0.03"), "ZEUR"),
+    ]
+    results = _simulate_results(steps, method=method)
+    request = _build_multi_request(steps, results)
+    outcome = evaluate_round_trips(request)
+    expected_result = sum(results.values(), Decimal(0))
+    expected_fees = Decimal("0.13")
+    assert outcome == RoundTripResult(
+        None,
+        True,
+        {"EURC": Decimal(0), "ZEUR": expected_result - expected_fees},
+    )
+
+
+def test_split_opening_single_closing_agrees() -> None:
+    """Accept a split opening closed by one fill when the result matches sales minus purchases.
+
+    Given: Two openings of 1 ETH each at 100 EUR and one closing of 2 ETH at 201 EUR.
+    When: The closing posts 1.0000 EUR.
+    Then: The round trip agrees with the exact expected net EUR movement.
+    """
+    trades = (
+        _HALF_OPEN,
+        replace(_HALF_OPEN, refid="second"),
+        replace(_CLOSE, size=Decimal(2), cost=Decimal(201)),
+    )
+    rows = (_ENTRY, replace(_ENTRY, refid="second", ledger_time_text="2"), _EXIT)
+    result = evaluate_round_trips(replace(_TRIP, trades=trades, postings=rows))
+    assert result == RoundTripResult(None, True, {"ZEUR": Decimal("0.9300")})
+
+
+def test_same_time_same_side_fills_are_order_independent() -> None:
+    """Allow same-time fills of one side and give the same result in any storage order.
+
+    Given: Two opening buys at t=1 (at different prices) and two closing sells at t=2
+        summing to the open size, stored in reversed orders.
+    When: Evaluated in forward and reversed trade/posting orders.
+    Then: Every storage order agrees with identical movements.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("1", "buy", Decimal(2), Decimal(220), Decimal("0.02"), "ZEUR"),
+        ("2", "sell", Decimal(1), Decimal(115), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal(2), Decimal(230), Decimal("0.02"), "ZEUR"),
+    ]
+    results = _simulate_results(steps, method="average")
+    base_req = _build_multi_request(steps, results)
+    expected = evaluate_round_trips(base_req)
+    assert expected == RoundTripResult(None, True, {"ZEUR": Decimal("24.9400")})
+
+    rev_req = RoundTripRequest(
+        trades=list(reversed(base_req.trades)),
+        postings=list(reversed(base_req.postings)),
+        decimals=_DECIMALS,
+    )
+    assert evaluate_round_trips(rev_req) == expected
+
+
+@pytest.mark.parametrize(
+    ("close_sizes", "expected_reason"),
+    [
+        ((Decimal(2), Decimal(1)), "margin_fill_order_unproven"),
+        ((Decimal(1), Decimal(2)), "margin_fill_order_unproven"),
+        ((Decimal(1), Decimal(1), Decimal(1)), "margin_fill_order_unproven"),
+        ((Decimal("1.5"), Decimal("1.5")), "margin_partial_close_unproven"),
+        (tuple(Decimal(2 * (2**i)) for i in range(9)), "margin_fill_order_unproven"),
+    ],
+    ids=[
+        "exact-plus-extra",
+        "extra-plus-exact",
+        "two-end-plus-third",
+        "no-subset-ends-overclose",
+        "state-limit-fail-closed",
+    ],
+)
+def test_same_time_closing_overclose_and_position_end_ambiguity(
+    close_sizes: tuple[Decimal, ...], expected_reason: str
+) -> None:
+    """Refuse same-time closing fills that exceed open size with the right reason.
+
+    Given: An open long position and multiple same-time closing sells whose total exceeds
+        what is open.
+    When: Some subset equals the open size (ending the position while another fill shares
+        the timestamp) versus no subset ending the position, or subset tracking hits its
+        state limit on an even-sized batch with an odd open size.
+    Then: Subset-ending and state-limit batches fail with ``margin_fill_order_unproven``
+        regardless of storage order, while non-ending over-closes fail with
+        ``margin_partial_close_unproven``.
+    """
+    open_size = Decimal(1001) if len(close_sizes) > 4 else Decimal(2)
+    trades: list[LeveragedTrade] = [
+        LeveragedTrade("open", "XETH", "ZEUR", "buy", open_size, open_size * 100, Decimal("0.01"))
+    ]
+    postings: list[VenueLedgerEntryRecord] = [
+        _posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))
+    ]
+    for idx, size in enumerate(close_sizes):
+        refid = f"c-{idx}"
+        trades.append(
+            LeveragedTrade(refid, "XETH", "ZEUR", "sell", size, size * 100, Decimal("0.01"))
+        )
+        postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    req = RoundTripRequest(trades=trades, postings=postings, decimals=_DECIMALS)
+    assert evaluate_round_trips(req) == RoundTripResult(expected_reason, False, {})
+
+
+def test_closing_cannot_use_later_opening_price_and_fee_diff_keeps_posted_results() -> None:
+    """Enforce chronological opening-price bounds and preserve fee-difference reporting.
+
+    Given: An interleaved long position where an early partial close posts a result that
+        would only fit a later opening price, and a valid multi-fill position whose opening
+        fee differs from the fill.
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: The premature-price result is refused with ``margin_partial_close_unproven``,
+        while the valid multi-fill position with a fee mismatch returns ``agrees=False``
+        and preserves the posted closing results in its movements.
+    """
+    bad_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("2", "sell", Decimal("0.5"), Decimal(60), Decimal("0.01"), "ZEUR"),
+        ("3", "buy", Decimal(1), Decimal(200), Decimal("0.01"), "ZEUR"),
+        ("4", "sell", Decimal("1.5"), Decimal(260), Decimal("0.01"), "ZEUR"),
+    ]
+    bad_req = _build_multi_request(
+        bad_steps, {"f-1": Decimal("-40.0000"), "f-3": Decimal("60.0000")}
+    )
+    assert evaluate_round_trips(bad_req) == RoundTripResult(
+        "margin_partial_close_unproven", False, {}
+    )
+
+    good_steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("2", "buy", Decimal(1), Decimal(110), Decimal("0.01"), "ZEUR"),
+        ("3", "sell", Decimal(2), Decimal(220), Decimal("0.02"), "ZEUR"),
+    ]
+    fee_diff_req = _build_multi_request(good_steps, {"f-2": Decimal("10.0000")})
+    altered = [
+        replace(row, fee_text="0.0150") if row.refid == "f-0" else row
+        for row in fee_diff_req.postings
+    ]
+    outcome = evaluate_round_trips(replace(fee_diff_req, postings=altered))
+    assert outcome == RoundTripResult(None, False, {"ZEUR": Decimal("9.9600")})
+
+
+def test_cancelling_wrong_closing_results_stay_refused() -> None:
+    """Refuse closing results whose sum matches overall P&L but whose legs are out of bounds.
+
+    Given: A long opened at 100 and 110 (1 ETH each) and closed at 110 and 130 (1 ETH each),
+        where exact FIFO results are 10 and 20 (sum 30).
+    When: The ledger posts 100 and -70 (also summing to 30).
+    Then: Evaluation refuses with ``margin_partial_close_unproven``.
+    """
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = [
+        ("1", "buy", Decimal(1), Decimal(100), Decimal("0.01"), "ZEUR"),
+        ("2", "buy", Decimal(1), Decimal(110), Decimal("0.01"), "ZEUR"),
+        ("3", "sell", Decimal(1), Decimal(110), Decimal("0.01"), "ZEUR"),
+        ("4", "sell", Decimal(1), Decimal(130), Decimal("0.01"), "ZEUR"),
+    ]
+    exact = _build_multi_request(steps, {"f-2": Decimal("10.0000"), "f-3": Decimal("20.0000")})
+    assert evaluate_round_trips(exact) == RoundTripResult(None, True, {"ZEUR": Decimal("29.9600")})
+    cancelling = _build_multi_request(
+        steps, {"f-2": Decimal("100.0000"), "f-3": Decimal("-70.0000")}
+    )
+    assert evaluate_round_trips(cancelling) == RoundTripResult(
+        "margin_partial_close_unproven", False, {}
+    )
+
+
+def _random_position_steps(
+    rng: random.Random,
+) -> list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]]:
+    """Generate one valid random multi-fill closed position with 2..6 fills."""
+    open_side: Literal["buy", "sell"] = rng.choice(["buy", "sell"])
+    close_side: Literal["buy", "sell"] = "sell" if open_side == "buy" else "buy"
+    n_opens = rng.randint(1, 3)
+    n_closes = rng.randint(1, 3)
+    if n_opens == 1 and n_closes == 1:
+        n_closes = 2
+    open_sizes = [Decimal(rng.randint(n_closes, 50)) / Decimal(10) for _ in range(n_opens)]
+    total_size = sum(open_sizes, Decimal(0))
+    close_sizes: list[Decimal] = []
+    remaining = total_size
+    for idx in range(n_closes - 1):
+        max_tenths = int(remaining * 10) - (n_closes - 1 - idx)
+        take = Decimal(rng.randint(1, max(1, max_tenths))) / Decimal(10)
+        close_sizes.append(take)
+        remaining -= take
+    close_sizes.append(remaining)
+
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]] = []
+    open_idx = 0
+    close_idx = 0
+    currently_open = Decimal(0)
+    t = 1
+    while open_idx < n_opens or close_idx < n_closes:
+        can_open = open_idx < n_opens
+        can_close = close_idx < n_closes and (
+            (close_idx < n_closes - 1 and currently_open > close_sizes[close_idx])
+            or (
+                close_idx == n_closes - 1
+                and not can_open
+                and currently_open == close_sizes[close_idx]
+            )
+        )
+        choose_open = can_open and (not can_close or rng.random() < 0.5)
+        if choose_open:
+            size = open_sizes[open_idx]
+            open_idx += 1
+            currently_open += size
+            side = open_side
+        else:
+            size = close_sizes[close_idx]
+            close_idx += 1
+            currently_open -= size
+            side = close_side
+        price = Decimal(rng.randint(9000, 12000)) / Decimal(100)
+        cost = (size * price).quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP)
+        fee = (cost * Decimal("0.0026")).quantize(Decimal("0.00001"), rounding=ROUND_HALF_UP)
+        asset = "ZEUR"
+        steps.append((str(t), side, size, cost, fee, asset))
+        t += 1
+    return steps
+
+
+def _assert_per_closing_bound_rejected(
+    steps: list[tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str]],
+    fifo_results: dict[str, Decimal],
+    closing_ids: list[str],
+    unit: Decimal,
+) -> None:
+    """Shift the first closing result 1 unit past its price bound with an offsetting shift."""
+    open_side = steps[0][1]
+    first_id, last_id = closing_ids[0], closing_ids[-1]
+    min_price: Decimal | None = None
+    max_price: Decimal | None = None
+    first_step: tuple[str, Literal["buy", "sell"], Decimal, Decimal, Decimal, str] | None = None
+    fills_before = 0
+    for idx, step in enumerate(steps):
+        fills_before += 1
+        if step[1] == open_side:
+            price = step[3] / step[2]
+            min_price = price if min_price is None else min(min_price, price)
+            max_price = price if max_price is None else max(max_price, price)
+        elif f"f-{idx}" == first_id:
+            first_step = step
+            break
+    assert first_step is not None and min_price is not None and max_price is not None
+    high = (
+        first_step[3] - min_price * first_step[2]
+        if open_side == "buy"
+        else max_price * first_step[2] - first_step[3]
+    )
+    per_limit = unit / 2 + fills_before * Decimal("0.00001")
+    shifted_first = (high + per_limit).quantize(unit, rounding=ROUND_HALF_UP) + unit
+    if shifted_first <= high + per_limit:
+        shifted_first += unit
+    delta = shifted_first - fifo_results[first_id]
+    bound_bad = {
+        **fifo_results,
+        first_id: shifted_first,
+        last_id: fifo_results[last_id] - delta,
+    }
+    assert evaluate_round_trips(_build_multi_request(steps, bound_bad)) == RoundTripResult(
+        "margin_partial_close_unproven", False, {}
+    )
+
+
+def test_three_hundred_random_positions_agree_and_reject_one_unit_beyond_limits() -> None:
+    """Verify FIFO and average cost agree across 300 random positions while excess never agrees.
+
+    Given: 300 seeded random multi-fill closed positions (long and short, split openings
+        and partial/interleaved closes).
+    When: Evaluated with exact FIFO and average-cost postings, and then perturbed by one
+        posting unit beyond the allowed sum tolerance (or one unit on any single-closing
+        position) as well as one unit beyond a closing row's price bound.
+    Then: Both FIFO and average cost agree on every position, and every over-limit
+        perturbation is refused (never ``agrees=True``).
+    """
+    rng = random.Random(1251)
+    unit = Decimal("0.0001")
+    for _ in range(300):
+        steps = _random_position_steps(rng)
+        for method in ("fifo", "average"):
+            results = _simulate_results(steps, method=method)
+            req = _build_multi_request(steps, results)
+            ok = evaluate_round_trips(req)
+            assert ok.reason is None and ok.agrees is True
+
+        fifo_results = _simulate_results(steps, method="fifo")
+        closing_ids = list(fifo_results)
+        open_side = steps[0][1]
+        open_cost = sum((s[3] for s in steps if s[1] == open_side), Decimal(0))
+        close_cost = sum((s[3] for s in steps if s[1] != open_side), Decimal(0))
+        total_expected = close_cost - open_cost if open_side == "buy" else open_cost - close_cost
+        sum_allowance = len(closing_ids) * (unit / 2)
+        target_id = closing_ids[-1]
+        other_sum = sum((v for k, v in fifo_results.items() if k != target_id), Decimal(0))
+        sign = Decimal(1) if rng.random() < 0.5 else Decimal(-1)
+        exact_boundary = total_expected + sign * sum_allowance - other_sum
+        over_by_one = exact_boundary.quantize(unit, rounding=ROUND_HALF_UP) + sign * unit
+        if abs((other_sum + over_by_one) - total_expected) <= sum_allowance:
+            over_by_one += sign * unit
+        perturbed = {**fifo_results, target_id: over_by_one}
+        bad = evaluate_round_trips(_build_multi_request(steps, perturbed))
+        expected_refusal = (
+            "margin_partial_close_unproven"
+            if len(closing_ids) > 1
+            else "margin_split_opening_unproven"
+        )
+        assert bad == RoundTripResult(expected_refusal, False, {})
+        if len(closing_ids) == 1:
+            away = Decimal(1) if fifo_results[target_id] >= total_expected else Decimal(-1)
+            one_unit = {target_id: fifo_results[target_id] + away * unit}
+            assert evaluate_round_trips(_build_multi_request(steps, one_unit)) == RoundTripResult(
+                "margin_split_opening_unproven", False, {}
+            )
+        else:
+            _assert_per_closing_bound_rejected(steps, fifo_results, closing_ids, unit)
