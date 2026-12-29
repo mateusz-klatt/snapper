@@ -84,6 +84,8 @@ _BITSET_TARGET_LIMIT: Final = 65_536
 """Maximum reduced integer target evaluated via bitset DP before iterative pruned search."""
 _SUBSET_MEMO_LIMIT: Final = 65_536
 """Maximum failed ``(group_index, remaining)`` states retained during subset search."""
+_MODULAR_PRECHECKS: Final = (64, 9, 25)
+"""Prime-power moduli checked before exact search to prune modular obstructions."""
 
 
 @dataclass(frozen=True)
@@ -222,7 +224,7 @@ def _event(trade: LeveragedTrade, rows: list[VenueLedgerEntryRecord], input_inde
 
 
 def _events(request: RoundTripRequest) -> list[_Event]:
-    """Put every fill beside its rows in canonical trade-ID order."""
+    """Put every fill beside its rows in request order (preserving #1290 validation order)."""
     _require(
         all(row.ledger_type != "rollover" for row in request.postings), "margin_rollover_unproven"
     )
@@ -230,12 +232,9 @@ def _events(request: RoundTripRequest) -> list[_Event]:
     for row in request.postings:
         rows.setdefault(row.refid, []).append(row)
     trades = {trade.refid: trade for trade in request.trades}
-    input_order = {trade.refid: idx for idx, trade in enumerate(request.trades)}
     _require(len(trades) == len(request.trades), "ambiguous_trade_legs")
     _require(trades.keys() == rows.keys(), "unattributed_trade_legs")
-    return [
-        _event(trade, rows[refid], input_order[refid]) for refid, trade in sorted(trades.items())
-    ]
+    return [_event(trade, rows[trade.refid], idx) for idx, trade in enumerate(request.trades)]
 
 
 def _decimal_scale(value: Decimal) -> int:
@@ -263,11 +262,26 @@ def _order_subset_groups(values: Sequence[int]) -> list[tuple[int, int]]:
     return [(value, mult) for _, _, value, mult in ranked]
 
 
-def _subset_search(
-    values: Sequence[int], target: int, *, memo_limit: int = _SUBSET_MEMO_LIMIT
-) -> bool:
-    """Return True iff some subset of ``values`` sums to ``target`` via iterative search."""
-    groups = _order_subset_groups(values)
+def _reachable_mod(groups: Sequence[tuple[int, int]], target: int, mod: int) -> bool:
+    """Return True iff some subset of ``groups`` matches ``target`` modulo ``mod``."""
+    goal = target % mod
+    if goal == 0:
+        return True
+    mask = (1 << mod) - 1
+    bits = 1
+    for value, mult in groups:
+        shift = value % mod
+        if shift == 0:
+            continue
+        for _ in range(min(mult, mod - 1)):
+            bits |= ((bits << shift) | (bits >> (mod - shift))) & mask
+            if (bits >> goal) & 1:
+                return True
+    return False
+
+
+def _subset_suffixes(groups: Sequence[tuple[int, int]]) -> tuple[list[int], list[int]]:
+    """Compute suffix sums and suffix GCDs for ordered ``(value, count)`` groups."""
     count = len(groups)
     suffix_sum = [0] * (count + 1)
     suffix_gcd = [0] * (count + 1)
@@ -275,6 +289,17 @@ def _subset_search(
         value, mult = groups[idx]
         suffix_sum[idx] = suffix_sum[idx + 1] + value * mult
         suffix_gcd[idx] = math.gcd(suffix_gcd[idx + 1], value)
+    return suffix_sum, suffix_gcd
+
+
+def _subset_search(
+    values: Sequence[int], target: int, *, memo_limit: int = _SUBSET_MEMO_LIMIT
+) -> bool:
+    """Return True iff some subset of ``values`` sums to ``target`` via iterative search."""
+    groups = _order_subset_groups(values)
+    if any(not _reachable_mod(groups, target, mod) for mod in _MODULAR_PRECHECKS):
+        return False
+    suffix_sum, suffix_gcd = _subset_suffixes(groups)
     dead: set[tuple[int, int]] = set()
     stack: list[tuple[int, int, int, int]] = []
 

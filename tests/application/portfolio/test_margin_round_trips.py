@@ -1309,3 +1309,52 @@ def test_single_fill_tied_cross_market_precedence_preserves_request_order() -> N
     assert evaluate_round_trips(eth_first) == RoundTripResult(
         "margin_conversion_unproven", False, {}
     )
+
+
+def test_two_odd_modular_obstruction_and_event_validation_order_match_1290() -> None:
+    """Reject 64-fill two-odd mod-4 obstruction quickly and keep #1290 ``_event`` order.
+
+    Given: (1) A 64-fill batch (30 x 4*(K+2^i), 32 x 4*K, 1_000_000_001, 1_200_000_001
+        in 1e-8 units) against 124*K + 3 where two odd fills mask each other's GCD yet
+        can only hit {0, 1, 2} mod 4, and (2) ``z-open`` (non-empty subtype) followed by
+        ``a-close`` (duplicate margin rows).
+    When: Evaluated by ``evaluate_round_trips``.
+    Then: Case (1) returns ``margin_partial_close_unproven`` via the modular precheck, and
+        case (2) validates ``z-open`` first (``unsupported_posting``), matching #1290.
+    """
+    unit8 = Decimal("0.00000001")
+    k_val = 2**30
+    open_size = Decimal(124 * k_val + 3) * unit8
+    close_sizes = [
+        *[Decimal(4 * (k_val + 2**i)) * unit8 for i in range(30)],
+        *[Decimal(4 * k_val) * unit8 for _ in range(32)],
+        Decimal(1_000_000_001) * unit8,
+        Decimal(1_200_000_001) * unit8,
+    ]
+    trades = [
+        LeveragedTrade("open", "XXRP", "ZEUR", "buy", open_size, Decimal(100), Decimal("0.01"))
+    ]
+    postings = [_posting("open", "1", "margin", "ZEUR", ("0.0000", "0.0100"))]
+    for idx, size in enumerate(close_sizes):
+        refid = f"o-{idx}"
+        trades.append(
+            LeveragedTrade(refid, "XXRP", "ZEUR", "sell", size, Decimal(10), Decimal("0.01"))
+        )
+        postings.append(_posting(refid, "2", "margin", "ZEUR", ("0.0000", "0.0100")))
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=trades, postings=postings, decimals=_DECIMALS)
+    ) == RoundTripResult("margin_partial_close_unproven", False, {})
+
+    z_open = replace(_OPEN, refid="z-open")
+    a_close = replace(_CLOSE, refid="a-close")
+    bad_rows = (
+        replace(_ENTRY, refid="z-open", subtype="margin"),
+        replace(_EXIT, refid="a-close", venue_ledger_id="a1"),
+        replace(_EXIT, refid="a-close", venue_ledger_id="a2"),
+    )
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(z_open, a_close), postings=bad_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("unsupported_posting", False, {})
+    assert evaluate_round_trips(
+        RoundTripRequest(trades=(a_close, z_open), postings=bad_rows, decimals=_DECIMALS)
+    ) == RoundTripResult("ambiguous_trade_legs", False, {})
