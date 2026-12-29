@@ -1,5 +1,10 @@
 """Exercise Kraken cash checkpoint read authority on persisted SQLite evidence."""
 
+import asyncio
+import json
+import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC
@@ -15,14 +20,18 @@ from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy import update
 
+from snapper.application.portfolio import margin_cash_processing
 from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data.margin_cash_cut_loan_store import get_margin_cash_cut_loan_evidence
 from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
 from snapper.data.margin_cash_opening_store import MarginCashOpeningScope
+from snapper.data.margin_cash_opening_store import MarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import PortfolioMarginCashOpeningTransition
 from snapper.data.margin_cash_opening_store import advance_margin_cash_matched_checkpoint
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.repository import SQLAlchemyRepository
+from tests.application.portfolio.test_margin_cash_processing_integration import _CATALOG
 from tests.application.portfolio.test_margin_cash_processing_integration import _baseline
 from tests.application.portfolio.test_margin_cash_processing_integration import _Cycle
 from tests.application.portfolio.test_margin_cash_processing_integration import _ledger_receipt
@@ -35,6 +44,33 @@ from tests.application.portfolio.test_margin_cash_processing_integration import 
 from tests.data.test_margin_cash_verdict_store import _seed_scope
 
 _SIX_HOURS = 21_600
+_ROLLBACK_READ = """
+import asyncio
+import json
+import sys
+from datetime import datetime
+
+from snapper.application.portfolio.reconciliation_view import build_portfolio_reconciliation_view
+from snapper.data.repository import SQLAlchemyRepository
+
+
+async def main():
+    db_url, wallet, evaluated_at = sys.argv[1:]
+    repo = SQLAlchemyRepository(db_url)
+    try:
+        (context,) = await repo.get_portfolio_reconciliation_read_contexts([wallet])
+        view = build_portfolio_reconciliation_view(context, datetime.fromisoformat(evaluated_at))
+        print(json.dumps({
+            "status": view.effective_status,
+            "error": view.error,
+            "authoritative": view.is_authoritative,
+        }))
+    finally:
+        await repo.engine.dispose()
+
+
+asyncio.run(main())
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +139,7 @@ async def checkpoint(tmp_path: Path) -> AsyncIterator[_Checkpoint]:
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'checkpoint-read.db'}")
     try:
         await repo.create_all()
-        origin = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=_SIX_HOURS + 300)
+        origin = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=_SIX_HOURS + 400)
         async with repo.session() as session, session.begin():
             scope = await _seed_scope(session, origin)
             baseline_id = await _baseline(session, scope, origin)
@@ -150,6 +186,151 @@ async def test_immediate_promotion_preserves_only_the_original_match_deadline(
     assert not after_deadline.is_authoritative
 
 
+async def test_base_release_withholds_promoted_authority_until_the_checkpoint_reader_returns(
+    checkpoint: _Checkpoint,
+) -> None:
+    """Compare the base and checkpoint readers over the same retained promoted match.
+
+    Given: The #1290 source and the shared scratch database with a fresh A-to-B promotion.
+    When: The base reader starts and the checkpoint release returns to compare the next capture.
+    Then: The base reader withholds authority and the next match uses the retained checkpoint.
+    """
+    rollback_src = os.environ.get("SNAPPER_CHECKPOINT_ROLLBACK_SOURCE")
+    if rollback_src is None:
+        pytest.skip("Set SNAPPER_CHECKPOINT_ROLLBACK_SOURCE to the #1290 src directory")
+    repo = checkpoint.run.repository
+    wallet = checkpoint.run.scope.wallet_public_id
+    view_clock = checkpoint.promoted.receipt.observed_at + timedelta(seconds=1)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [
+            sys.executable,
+            "-c",
+            _ROLLBACK_READ,
+            repo.engine.url.render_as_string(hide_password=False),
+            wallet,
+            view_clock.isoformat(),
+        ],
+        env=dict(os.environ, PYTHONPATH=rollback_src),
+        cwd=Path(rollback_src).parent,
+        capture_output=True,
+        check=True,
+        timeout=30,
+        text=True,
+    )
+    assert json.loads(result.stdout) == {
+        "status": "incomplete",
+        "error": "margin_cash_authority_unavailable",
+        "authoritative": False,
+    }
+    (context,) = await repo.get_portfolio_reconciliation_read_contexts([wallet])
+    resumed = build_portfolio_reconciliation_view(context, view_clock)
+    assert resumed.is_authoritative and resumed.effective_status == "matched"
+    assert resumed.authoritative_until == checkpoint.promoted.pending.authoritative_until
+
+    run = checkpoint.run
+    successor = await _record_cycle(
+        run,
+        _Cycle(3, _SIX_HOURS + 270, _SIX_HOURS + 195, _SIX_HOURS + 285),
+        checkpoint.promoted,
+    )
+    outcome = await _process(run, successor.receipt, successor.pending.public_id, 3)
+    assert outcome.status == "matched", outcome.reason
+    async with repo.session() as session, session.begin():
+        certificate = (
+            await session.scalars(
+                select(PortfolioMarginCashCertificate).where(
+                    PortfolioMarginCashCertificate.closing_cut_public_id
+                    == successor.pending.public_id
+                )
+            )
+        ).one()
+        assert certificate.opening_cut_public_id == checkpoint.promoted.pending.public_id
+        loan = await get_margin_cash_cut_loan_evidence(session, successor.pending.public_id)
+        assert loan is not None and loan.baseline_public_id == run.baseline_id
+
+
+async def test_cash_processing_refuses_a_promoted_cut_without_its_source_link(
+    checkpoint: _Checkpoint,
+) -> None:
+    """Reject an immutable closing cut when its matched promotion cannot be loaded.
+
+    Given: The head still references the closing cut but its promotion proof cannot be loaded.
+    When: Cash processing attempts to restore its opening.
+    Then: The stored closing role alone grants no basis for a new comparison.
+    """
+    run = checkpoint.run
+    async with run.repository.session() as session, session.begin():
+        head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+        assert (
+            head is not None and head.opening_cut_public_id == checkpoint.promoted.pending.public_id
+        )
+        with (
+            patch(
+                "snapper.application.portfolio.margin_cash_processing.load_margin_cash_opening_promotion",
+                return_value=None,
+            ),
+            pytest.raises(RuntimeError, match="^cash_checkpoint_provenance_unavailable$"),
+        ):
+            await margin_cash_processing._opening(session, head, run.scope)
+
+
+@pytest.mark.parametrize("missing_head", [True, False], ids=("missing", "previous"))
+async def test_cash_write_callback_refuses_a_changed_checkpoint(
+    checkpoint: _Checkpoint, missing_head: bool
+) -> None:
+    """Bind the actual write-time opening to the one already compared during preparation.
+
+    Given: A verified successor closing against the promoted cut.
+    When: Its exact opening changes or disappears at commit-time verification.
+    Then: The callback refuses with no publication of the comparison.
+    """
+    run = checkpoint.run
+    successor = await _record_cycle(
+        run,
+        _Cycle(3, _SIX_HOURS + 270, _SIX_HOURS + 195, _SIX_HOURS + 285),
+        checkpoint.promoted,
+    )
+    now = successor.receipt.observed_at + timedelta(seconds=1)
+    request = margin_cash_processing._Processing(
+        run.repository,
+        run.scope.wallet_public_id,
+        successor.receipt,
+        now,
+        {
+            "pending_capture_public_id": successor.pending.public_id,
+            "evaluated_at": successor.receipt.observed_at,
+            "evaluation_session_id": run.evaluation_session_id,
+            "evaluation_sequence_id": 3,
+        },
+        _CATALOG,
+    )
+    prepared = await margin_cash_processing._prepare(request)
+    assert isinstance(prepared, margin_cash_processing._PreparedVerdict)
+    async with run.repository.session() as session, session.begin():
+        original = await session.get(
+            PortfolioMarginCashOpeningTransition, checkpoint.original.pending.public_id
+        )
+        assert original is not None
+        previous = MarginCashOpeningTransition(
+            MarginCashOpeningScope(
+                run.scope.wallet_public_id,
+                run.scope.method_config_public_id,
+                run.scope.method_config_revision_id,
+            ),
+            original.opening_cut_public_id,
+            None,
+        )
+        with (
+            patch(
+                "snapper.application.portfolio.margin_cash_processing.get_margin_cash_opening_head",
+                return_value=None if missing_head else previous,
+            ),
+            pytest.raises(RuntimeError, match="^cash_checkpoint_opening_changed$"),
+        ):
+            await prepared.evidence.reverify(session, successor.pending, now)
+
+
 @pytest.mark.parametrize(
     ("ledger_second", "retains"), [(9, True), (20, False)], ids=("before-witness", "witness-prefix")
 )
@@ -178,6 +359,12 @@ async def test_promoted_match_detects_late_evidence_in_the_inherited_witness_int
     view = build_portfolio_reconciliation_view(context, datetime.now(UTC))
     assert view.is_authoritative is retains
     assert view.effective_status == ("matched" if retains else "incomplete")
+    if not retains:
+        async with run.repository.session() as session, session.begin():
+            head = await get_margin_cash_opening_head(session, run.scope.wallet_public_id)
+            assert head is not None
+            with pytest.raises(RuntimeError, match="^cash_checkpoint_source_revoked$"):
+                await margin_cash_processing._opening(session, head, run.scope)
 
 
 async def test_missing_opening_transitions_deny_read_authority(checkpoint: _Checkpoint) -> None:

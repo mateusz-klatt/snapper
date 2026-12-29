@@ -736,6 +736,38 @@ ORDER BY id DESC
 LIMIT 20;
 ```
 
+### Kraken Spot cash checkpoint rollback
+
+Keep the image from [#1290](https://github.com/mateusz-klatt/snapper/pull/1290)
+as the emergency rollback target for the checkpoint release
+[#1289](https://github.com/mateusz-klatt/snapper/issues/1289). Deploy the base
+image and verify it before deploying checkpoints. Record the first opening only
+after the checkpoint release passes its production checks.
+
+An exact `matched` comparison can move the opening after six hours. The
+durable transition keeps the original closing cut and its source certificate.
+After the first move, the #1290 image cannot use that closing cut as an
+opening. A still-fresh result reads as `incomplete` with
+`margin_cash_authority_unavailable` and loses authority on the accounts page.
+The emergency rollback drill must also verify current account reads, the live
+loss guard, Spot order handling and the Futures loop.
+
+Keep the database and checkpoint evidence during a rollback. When the
+checkpoint image returns, check that the next verified comparison starts from
+the retained opening and retains its dated loan observation. If a ledger gap
+or incompatible activity prevents a comparison, use its recorded reason to
+review recovery before creating another opening.
+
+Run the read-side check against the retained #1290 source and a scratch SQLite
+database with a promoted opening. The test starts the #1290 reader in a separate
+process, then reads the same persisted state with the checkpoint release.
+
+```bash
+SNAPPER_CHECKPOINT_ROLLBACK_SOURCE=/absolute/1290-checkout/src \
+  .venv/bin/python -m pytest -o addopts='' \
+  tests/data/test_margin_cash_checkpoint_read_authority.py -k base_release
+```
+
 ### Ambiguous submits — the UNKNOWN order state
 
 On every venue client, an otherwise-successful submit response whose
