@@ -2234,6 +2234,11 @@ class VenueAccountState(TemporalMixin, Base):
             sqlite_where=_KNOWN_TO_ACTIVE_SQLITE,
             postgresql_where=_KNOWN_TO_ACTIVE_PG,
         ),
+        Index(
+            "ix_venue_account_states_public_id_attempt",
+            "public_id",
+            "current_attempt_observation_id",
+        ),
         Index("ix_venue_account_states_wallet", "wallet_public_id"),
         CheckConstraint(_CK_EXCHANGE_LOWER, name="ck_venue_account_states_exchange_lower"),
         CheckConstraint(_CK_MODE_LIVE_PAPER, name="ck_venue_account_states_mode"),
