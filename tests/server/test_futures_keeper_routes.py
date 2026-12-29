@@ -425,13 +425,25 @@ def test_open_replay_and_active_slot_conflicts(harness: _Harness) -> None:
     harness.now += timedelta(seconds=30)
     replayed = harness.client.post(
         "/api/futures-keeper/live/open",
-        json=payload | {"identity_proof_public_id": str(uuid7())},
+        json=payload
+        | {
+            "identity_proof_public_id": str(uuid7()),
+            "reference_price": "3010",
+            "reference_price_at": harness.now.isoformat(),
+        },
         headers=harness.cookie_headers(),
     )
     assert replayed.status_code == 202
     assert replayed.json()["request"]["public_id"] == req_id
     assert replayed.json()["request"]["status"] == "queued"
     harness.now -= timedelta(seconds=30)
+
+    mismatch_ttl = harness.client.post(
+        "/api/futures-keeper/live/open",
+        json=payload | {"valid_for_seconds": 60},
+        headers=harness.cookie_headers(),
+    )
+    assert mismatch_ttl.status_code == 409
 
     mismatch = harness.client.post(
         "/api/futures-keeper/live/open",

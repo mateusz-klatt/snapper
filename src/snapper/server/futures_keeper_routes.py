@@ -438,10 +438,9 @@ def _match_open_replay(
     prior: LiveManualRequest,
     body: FuturesKeeperLiveOpenBody,
     size: Decimal,
-    ref_price: Decimal,
-    price_at: datetime,
 ) -> LiveManualRequest:
     """Return ``prior`` on exact open payload match or raise HTTP 409 idempotency conflict."""
+    expected_valid_for = timedelta(seconds=body.valid_for_seconds)
     if (
         prior.action == "open"
         and prior.mode == "live"
@@ -450,8 +449,8 @@ def _match_open_replay(
         and prior.side is not None
         and prior.side.value == body.side
         and prior.size == size
-        and prior.reference_price == ref_price
-        and prior.reference_price_at == price_at
+        and prior.expires_at is not None
+        and (prior.expires_at - prior.created_at) == expected_valid_for
     ):
         return prior
     raise _conflict(
@@ -596,7 +595,7 @@ async def submit_futures_keeper_live_open(
         raise _unavailable(exc) from exc
     if prior is not None:
         return FuturesKeeperRequestReceiptResponse(
-            request=_request_view(_match_open_replay(prior, body, size, ref_price, price_at))
+            request=_request_view(_match_open_replay(prior, body, size))
         )
     binding = await _verify_pinned_binding(
         tables,
