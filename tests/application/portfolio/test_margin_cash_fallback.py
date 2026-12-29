@@ -75,6 +75,14 @@ def test_fallback_only_declassifies_known_reason_codes() -> None:
         "missing_ledger_receipt",
         "cash_checkpoint_conflict",
         "cash_checkpoint_source_revoked",
+        "cash_history_gap",
+        "cash_opening_scope_changed",
+        "operator_review_required",
+        "receipt_history_limit_exceeded",
+        "receipt_posting_limit_exceeded",
+        "stored_posting_limit_exceeded",
+        "window_chain_gap",
+        "witness_outside_window",
     ):
         assert _incomplete(replace(request, reason=reason), now)["error"] == reason
     unsafe = replace(request, reason="ledger_cursor_gap: private upstream payload")

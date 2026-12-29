@@ -1426,6 +1426,16 @@ the 24-hour boundary. The comparison cannot attest to the current absence of
 external debt. A new credit liability, an unsupported posting, a gap in
 coverage or a revoked source prevents continuation.
 
+A lasting refusal can lead to a new independent opening once the newest stored
+result for the current opening is `incomplete` with a lasting reason. Two fresh
+loan observations must follow both the previous opening cutoff and any blocking
+postings, and every local fill since the first look must have its matching
+native Spot legs. The writer verifies continuous clean history from the first
+look, checks the current Kraken balances, and repeats those checks under the
+wallet fence. The refused interval stays incomplete. A retained mismatch against
+the opening or unresolved drift requires operator review. Transient refusals
+leave the current opening in place.
+
 Transfers and borrowing require evidence outside this comparison. A trade with
 leverage is compared if its position starts flat and ends flat in the interval
 (whether opened or closed in one fill or in several fills). Its fee and result

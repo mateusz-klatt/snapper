@@ -1788,6 +1788,10 @@ A lost race to publish a checkpoint can report `cash_checkpoint_conflict`.
 Invalidated evidence from an earlier interval can report
 `cash_checkpoint_source_revoked`. Neither case refreshes the deadline or
 the external loan observation.
+A lasting refusal can be followed by an independent opening after two fresh
+loan observations and a clean cash capture. The refused interval keeps its
+original outcome. An earlier mismatch or unresolved drift can report
+`operator_review_required`. A still-authoritative mismatch remains visible.
 The observer keeps an existing authoritative verdict during a skipped check.
 A new private balance conflict, a failed cash-only check or an unsupported
 posting produces `incomplete` even during the previous verdict's lifetime.

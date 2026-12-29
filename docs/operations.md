@@ -688,8 +688,8 @@ Only a separate verified writer may publish the comparison.
 
 A trade with leverage is part of the comparison if its position starts flat and
 ends flat between the two readings (whether opened or closed in one fill or in
-several fills). Everything else about leverage gives `incomplete` and needs a
-new opening:
+several fills). Other leverage conditions give `incomplete`. An open position
+interrupts comparison. Lasting refusals can require a new opening:
 
 - `margin_split_opening_unproven`: a position opened in several fills and closed
     in one fill failed the result sum or opening-price bounds.
@@ -768,7 +768,7 @@ to admit certified `margin_ledger_replay` verdicts.
 An exact `matched` comparison can move the opening after six hours. The
 durable transition keeps the original closing cut and its source certificate.
 The #1290 image cannot use a promoted closing cut as an opening. Rolling back
-from #1289 to #1290 after an opening has moved therefore makes the accounts
+from #1289 to #1290 while a promoted cut is current therefore makes the accounts
 page report `"not reconciled"` (`incomplete`) or `"corrupt"`, and never a false
 `matched` (including `"corrupt"` for a few seconds during a rolling container
 swap back to #1290 while an older reader sees promoted state before containers
@@ -791,9 +791,9 @@ live paths have been verified on the deployment images. Keep the database and
 checkpoint evidence untouched during a rollback: no database rollback or manual
 evidence edits are needed, and returning to the #1289 image restores
 authoritative `matched` comparisons from the retained opening with its original
-dated loan observation. If a ledger gap or incompatible activity prevents a
-comparison, use its recorded reason to review recovery before creating another
-opening.
+dated loan observation. A replacement created after a lasting refusal stores
+an independent opening with its own dated loan observations and current Kraken
+balances. It uses the independent opening format from #1290.
 
 Run the read-side check against the retained #1290 source and a scratch SQLite
 database with a promoted opening. The test starts the #1290 reader in a separate
