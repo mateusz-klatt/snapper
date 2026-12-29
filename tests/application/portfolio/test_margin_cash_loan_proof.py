@@ -22,6 +22,7 @@ from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaseline
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
 from snapper.data.margin_cash_loan_baseline import MarginCashLoanWitness
 from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
+from snapper.data.venue_ledger_store import VenueLedgerEntryRecord
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenTradeBalance
 
 _START = datetime(2026, 12, 29, 0, 0, tzinfo=UTC)
@@ -220,3 +221,63 @@ def test_native_history_must_cover_both_exact_boundaries(
     )
 
     assert check == MarginCashLoanObservationCheck(None, reason)
+
+
+@pytest.mark.parametrize(
+    ("offset_microseconds", "accepted"),
+    [
+        (-1, True),
+        (0, False),
+    ],
+)
+def test_borrow_posting_at_or_after_first_witness_refuses_loan_proof(
+    offset_microseconds: int, accepted: bool
+) -> None:
+    """Block borrow-class postings starting at the exact first witness timestamp.
+
+    Given: Certified native history carrying a credit-interest posting before or at the witness.
+    When: The liability check evaluates postings against the first witness instant.
+    Then: A prior posting stays permitted while one at the witness instant is refused.
+
+    Args:
+        offset_microseconds: Microsecond delta from the first witness timestamp.
+        accepted: Whether the loan proof should succeed at that timestamp.
+    """
+    witness_at = _BASELINE.first_witness.observed_at
+    posting_at = witness_at + timedelta(microseconds=offset_microseconds)
+    elapsed = posting_at - datetime(1970, 1, 1, tzinfo=UTC)
+    stamp = Decimal(elapsed.days * 86_400 + elapsed.seconds) + Decimal(elapsed.microseconds).scaleb(
+        -6
+    )
+    posting = VenueLedgerEntryRecord(
+        wallet_public_id=_WALLET,
+        exchange="kraken",
+        mode="live",
+        venue_ledger_id="L-CREDIT-1",
+        refid="REF-CREDIT-1",
+        ledger_time_text=str(stamp),
+        ledger_type="creditinterest",
+        subtype="",
+        aclass="currency",
+        asset="ZEUR",
+        amount_text="-0.0100",
+        fee_text="0.0000",
+        balance_text="41.9375",
+        observed_at=_END,
+        observation_id=_TERMINAL,
+    )
+    native = replace(_HISTORY, postings=(posting,))
+
+    check = verify_margin_cash_loan_observations(
+        _CAPTURE, _SETTLED, native, _BASELINE, credit_line_liability=Decimal("0")
+    )
+
+    if accepted:
+        assert check == MarginCashLoanObservationCheck(
+            proof=MarginCashLoanObservationProof(
+                _BASELINE_ID, (_FIRST, _TERMINAL), str(_END_SECOND), "zero"
+            ),
+            reason=None,
+        )
+    else:
+        assert check == MarginCashLoanObservationCheck(None, "cash_loan_posting_seen")
