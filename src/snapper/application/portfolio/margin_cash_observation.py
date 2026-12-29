@@ -62,12 +62,13 @@ class MarginCashObservation:
     repository: SQLAlchemyRepository
     client: KrakenExchangeClient
     identity: MarginCaptureIdentity
-    boundary: LedgerBoundaryMark
+    boundary: LedgerBoundaryMark | None
     order_changed: Callable[[], bool]
     append: Callable[[AsyncSession, PendingMarginRead], Awaitable[bool]]
     new_ledger_guard: Callable[[], Callable[[], bool]]
     clock: Callable[[], datetime] = _now
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    prepare_ledger: Callable[[], Awaitable[bool]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,15 +97,17 @@ async def _binding(request: MarginCashObservation) -> MarginCaptureBinding | Non
         return await load_margin_capture_binding(session, request.identity, request.clock())
 
 
-def _check_capture(request: MarginCashObservation, pending: PendingMarginRead) -> None:
+def _check_capture(
+    request: MarginCashObservation, pending: PendingMarginRead, mark: LedgerBoundaryMark
+) -> None:
     """Reject an unstable account or a read that cannot settle before expiry."""
     capture = pending.capture
-    if not capture.watermark_before == capture.watermark_after == request.boundary.source_watermark:
+    if not capture.watermark_before == capture.watermark_after == mark.source_watermark:
         raise _RefusedError("cut_local_prefix_moved")
     if not capture.flat_confirmed or not capture.open_orders_absent or not capture.credit_absent:
         raise _RefusedError("account_capture_checks_failed")
     if (
-        not request.boundary.as_of <= capture.started_at <= capture.completed_at <= request.clock()
+        not mark.as_of <= capture.started_at <= capture.completed_at <= request.clock()
         or earliest_margin_ledger_pass(capture.completed_at) >= pending.binding.authoritative_until
     ):
         raise _RefusedError("invalid_cut_clock")
@@ -133,6 +136,8 @@ async def _retain(request: MarginCashObservation, pending: PendingMarginRead) ->
 
 async def _capture(request: MarginCashObservation) -> PendingMarginRead:
     """Make at most one attempt against the original snapshot."""
+    if request.boundary is None:
+        raise _RefusedError("capture_unavailable")
     identity = request.identity
     binding = await _binding(request)
     if binding is None:
@@ -149,7 +154,7 @@ async def _capture(request: MarginCashObservation) -> PendingMarginRead:
     if outcome.capture is None:
         raise _RefusedError(outcome.reason)
     pending = PendingMarginRead(str(uuid7()), binding, outcome.capture)
-    _check_capture(request, pending)
+    _check_capture(request, pending, request.boundary)
     await _retain(request, pending)
     return pending
 
@@ -168,6 +173,8 @@ async def _wait(request: MarginCashObservation, pending: PendingMarginRead) -> N
 
 async def _ledger(request: MarginCashObservation) -> MarginLedgerPass | None:
     """Start a separate order watch for the one ordinary ingestion attempt."""
+    if request.prepare_ledger is not None and not await request.prepare_ledger():
+        return None
     interrupted = request.new_ledger_guard()
     if interrupted():
         return None
@@ -230,7 +237,10 @@ async def run_margin_cash_observation(
     """
     pending = None
     identity, mark = request.identity, request.boundary
-    if (identity.session_id, identity.sequence_id) != (mark.session_id, mark.sequence_id):
+    if mark is not None and (identity.session_id, identity.sequence_id) != (
+        mark.session_id,
+        mark.sequence_id,
+    ):
         return MarginCashObservationResult(None, None, "boundary_mismatch")
     reason = None
     try:
@@ -248,4 +258,4 @@ async def run_margin_cash_observation(
         return MarginCashObservationResult(pending, receipt, reason)
     except Exception as exc:
         logger.warning("Kraken ledger observation failed ({})", type(exc).__name__)
-        return MarginCashObservationResult(pending, None, "observation_failed")
+        return MarginCashObservationResult(pending, None, reason or "observation_failed")

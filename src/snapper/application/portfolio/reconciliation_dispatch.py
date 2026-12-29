@@ -8,9 +8,6 @@ from loguru import logger
 from snapper.application.portfolio import futures_reconciliation
 from snapper.application.portfolio import spot_reconciliation
 from snapper.application.portfolio.execution_chain import ExecutionChainError
-from snapper.application.portfolio.reconciliation_methods import (
-    MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED,
-)
 from snapper.application.portfolio.spot_reconciliation import SpotInstrumentIdentity
 from snapper.application.portfolio.spot_reconciliation import SpotReplayBoundary
 from snapper.application.portfolio.spot_reconciliation import SpotReplayExecutionRow
@@ -560,6 +557,10 @@ async def dispatch_portfolio_reconciliation(
 ) -> PortfolioReconciliationEvaluationRow:
     """Dispatch one account snapshot through its durable configured method.
 
+    The live Kraken cash observer owns its full evaluation and its fallback.
+    A standalone snapshot lacks the original private capture and settled ledger
+    receipt required to publish a cash comparison.
+
     Args:
         repository: Durable reads needed by the selected method.
         account: Exact immutable venue-account snapshot to evaluate.
@@ -605,8 +606,8 @@ async def dispatch_portfolio_reconciliation(
             account,
             evaluated_at,
             method,
-            "error",
-            MARGIN_LEDGER_REPLAY_NOT_IMPLEMENTED,
+            "incomplete",
+            "capture_unavailable",
         )
     context = _DispatchContext(
         repository=repository,

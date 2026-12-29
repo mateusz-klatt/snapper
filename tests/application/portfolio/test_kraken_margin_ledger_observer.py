@@ -1509,12 +1509,12 @@ async def test_empty_terminal_page_advances_the_cursor_to_the_frozen_end() -> No
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_still_returns_margin_ledger_replay_not_implemented() -> None:
-    """Observation does not change the margin-ledger reconciliation verdict.
+async def test_dispatcher_cannot_reconstruct_a_missing_margin_capture() -> None:
+    """Route replay without a private capture to a weak result.
 
     Given a live account configured for margin ledger replay,
     When the reconciliation dispatcher selects that method,
-    Then the result remains error / margin_ledger_replay_not_implemented.
+    Then it reports an incomplete poll without claiming a cash comparison.
     """
     repository, signal_read, bundle_read = _repository()
     result = await reconciliation_dispatch.dispatch_portfolio_reconciliation(
@@ -1526,8 +1526,8 @@ async def test_dispatcher_still_returns_margin_ledger_replay_not_implemented() -
     )
     assert result == _evaluation(
         "margin_ledger_replay",
-        "error",
-        "margin_ledger_replay_not_implemented",
+        "incomplete",
+        "capture_unavailable",
         exchange="kraken",
     )
     signal_read.assert_not_awaited()
