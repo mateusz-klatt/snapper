@@ -1,5 +1,7 @@
 """Synthetic tests for the 5m/1h/24h Kraken Spot listing paper outcome study."""
 
+import json
+import math
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -702,3 +704,157 @@ def test_causal_market_cap_provenance_and_absent_vs_confirmed_zero_volume() -> N
     assert report.broad_cohort.horizons[5].median_volume_usd == 0.0
     assert report.broad_cohort.horizons[60].observed_volume_count == 0
     assert report.broad_cohort.horizons[60].median_volume_usd is None
+
+
+def test_late_entry_pins_cumulative_volume_and_cohort_to_first_tradable_at() -> None:
+    """Keep cumulative volume monotonic from ``first_tradable_at`` and pin cohort causally.
+
+    Given: A listing tradable at 10:00 with heavy volume ($100,000) at 10:01, a market
+        cap observed only later at 10:03, late subscription ack and entry at 10:06:00 /
+        10:06:01, and a smaller trade ($1,000) at 10:30 under full 24h trade coverage.
+    When: ``evaluate_listing_paper_outcome`` evaluates all three horizons.
+    Then: Cumulative volume starts at ``first_tradable_at`` across every horizon
+        (5m = $100,000, 1h = $101,000, 24h = $101,000 — never decreasing after late
+        entry), and the 10:03 market cap is rejected because it postdates 10:00.
+    """
+    listing = ListingPaperInput(
+        canonical_base="LATEVOL",
+        pair="LATEVOL/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(6),
+        first_trade_at=_ts(1),
+        delisted_at=None,
+        market_cap=MarketCapEvidence(
+            status="matched",
+            circulating_market_cap_usd=15_000_000.0,
+            observed_at=_ts(3),
+            source="late_catalog",
+        ),
+        book_snapshots=(
+            BookSnapshot(
+                timestamp=_ts(6, offset_seconds=1),
+                bids=(BookLevel(price=1.00, quantity=500.0),),
+                asks=(BookLevel(price=1.01, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(60),
+                bids=(BookLevel(price=1.10, quantity=500.0),),
+                asks=(BookLevel(price=1.11, quantity=500.0),),
+            ),
+            BookSnapshot(
+                timestamp=_ts(1440),
+                bids=(BookLevel(price=1.20, quantity=500.0),),
+                asks=(BookLevel(price=1.21, quantity=500.0),),
+            ),
+        ),
+        trades=(
+            TradePrint(timestamp=_ts(1), price=1.00, size=100_000.0, side="buy"),
+            TradePrint(timestamp=_ts(30), price=1.00, size=1_000.0, side="buy"),
+        ),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(1440),
+    )
+
+    result = evaluate_listing_paper_outcome(listing)
+
+    assert result.entry_timestamp == _ts(6, offset_seconds=1)
+    assert result.cohort == "broad"
+    assert result.market_cap_status == "unknown"
+    assert result.market_cap_usd is None
+    assert result.horizons[5].status == "missing_feed"
+    assert result.horizons[5].trade_coverage_complete is True
+    assert result.horizons[5].cumulative_volume_usd == pytest.approx(100_000.0)
+    assert result.horizons[60].status == "measurable"
+    assert result.horizons[60].trade_coverage_complete is True
+    assert result.horizons[60].cumulative_volume_usd == pytest.approx(101_000.0)
+    assert result.horizons[1440].status == "measurable"
+    assert result.horizons[1440].trade_coverage_complete is True
+    assert result.horizons[1440].cumulative_volume_usd == pytest.approx(101_000.0)
+
+
+def test_non_finite_and_overflowing_trades_or_books_never_corrupt_strict_json() -> None:
+    """Treat non-finite or overflowing trade/book values as unavailable and keep JSON valid.
+
+    Given: Listings with infinite trade prices, finite trades whose product overflows
+        to infinity, and books containing non-finite, overflowing-product, and
+        overflowing-sum depth levels.
+    When: ``evaluate_listing_study`` evaluates all listings and exports strict JSON.
+    Then: Malformed volume evidence returns ``trade_coverage_complete=False`` with
+        ``None`` volume, overflowing book snapshots are rejected cleanly, and
+        ``json.dumps(..., allow_nan=False)`` succeeds without error.
+    """
+    valid_books = (
+        BookSnapshot(
+            timestamp=_ts(0, offset_seconds=2),
+            bids=(BookLevel(price=1.0, quantity=500.0),),
+            asks=(BookLevel(price=1.01, quantity=500.0),),
+        ),
+        BookSnapshot(
+            timestamp=_ts(5),
+            bids=(BookLevel(price=1.02, quantity=500.0),),
+            asks=(BookLevel(price=1.03, quantity=500.0),),
+        ),
+    )
+    inf_trade = ListingPaperInput(
+        canonical_base="INFTRADE",
+        pair="INFTRADE/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=_ts(1),
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=valid_books,
+        trades=(TradePrint(timestamp=_ts(1), price=math.inf, size=10.0, side="buy"),),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(5),
+    )
+    overflow_trade = ListingPaperInput(
+        canonical_base="OVFTRADE",
+        pair="OVFTRADE/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=_ts(1),
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=valid_books,
+        trades=(TradePrint(timestamp=_ts(1), price=1e200, size=1e200, side="buy"),),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(5),
+    )
+    overflow_book = ListingPaperInput(
+        canonical_base="OVFBOOK",
+        pair="OVFBOOK/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0, offset_seconds=1),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(status="unknown"),
+        book_snapshots=(
+            BookSnapshot(
+                timestamp=_ts(0, offset_seconds=2),
+                bids=(
+                    BookLevel(price=math.inf, quantity=1.0),
+                    BookLevel(price=1e200, quantity=1e200),
+                    BookLevel(price=1.0, quantity=1e308),
+                    BookLevel(price=0.9, quantity=1e308),
+                ),
+                asks=(BookLevel(price=1.1, quantity=10.0),),
+            ),
+        ),
+        trades=(),
+    )
+
+    report = evaluate_listing_study((inf_trade, overflow_trade, overflow_book))
+
+    assert report.results[0].horizons[5].trade_coverage_complete is False
+    assert report.results[0].horizons[5].cumulative_volume_usd is None
+    assert report.results[1].horizons[5].trade_coverage_complete is False
+    assert report.results[1].horizons[5].cumulative_volume_usd is None
+    assert report.results[2].entry_timestamp is None
+    assert report.results[2].horizons[5].status == "missing_feed"
+    strict_json = json.dumps(report.to_dict(), allow_nan=False)
+    assert '"listing_count": 3' in strict_json

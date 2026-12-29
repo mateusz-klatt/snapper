@@ -5328,11 +5328,22 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._instrument_envelope_queue.put_nowait(frame)
         except asyncio.QueueFull:
             self._instrument_envelope_overflows += 1
-            stamped = replace(frame, overflow_count_before=self._instrument_envelope_overflows)
+            retained: list[KrakenInstrumentFrame] = []
             with contextlib.suppress(asyncio.QueueEmpty):
                 self._instrument_envelope_queue.get_nowait()
-            with contextlib.suppress(asyncio.QueueFull):
-                self._instrument_envelope_queue.put_nowait(stamped)
+            while not self._instrument_envelope_queue.empty():
+                retained.append(
+                    replace(
+                        self._instrument_envelope_queue.get_nowait(),
+                        overflow_count_before=self._instrument_envelope_overflows,
+                    )
+                )
+            retained.append(
+                replace(frame, overflow_count_before=self._instrument_envelope_overflows)
+            )
+            for item in retained:
+                with contextlib.suppress(asyncio.QueueFull):
+                    self._instrument_envelope_queue.put_nowait(item)
 
     async def _process_instrument_pair(self, pair_dict: dict[str, Any]) -> None:
         """Validate and enqueue a single instrument pair.

@@ -333,15 +333,20 @@ def _valid_levels(
     descending: bool,
     usd_per_quote: float,
 ) -> list[BookLevel]:
-    """Keep strictly positive finite book levels converted into USD prices."""
-    cleaned = [
-        BookLevel(price=lvl.price * usd_per_quote, quantity=lvl.quantity)
-        for lvl in levels
-        if math.isfinite(lvl.price)
-        and math.isfinite(lvl.quantity)
-        and lvl.price > 0.0
-        and lvl.quantity > 0.0
-    ]
+    """Keep strictly positive finite book levels with finite USD prices and notionals."""
+    cleaned: list[BookLevel] = []
+    for lvl in levels:
+        if not (
+            math.isfinite(lvl.price)
+            and math.isfinite(lvl.quantity)
+            and lvl.price > 0.0
+            and lvl.quantity > 0.0
+        ):
+            continue
+        usd_price = lvl.price * usd_per_quote
+        if not (math.isfinite(usd_price) and math.isfinite(usd_price * lvl.quantity)):
+            continue
+        cleaned.append(BookLevel(price=usd_price, quantity=lvl.quantity))
     cleaned.sort(key=lambda lvl: lvl.price, reverse=descending)
     return cleaned
 
@@ -351,7 +356,7 @@ def _book_metrics_usd(
     *,
     usd_per_quote: float,
 ) -> tuple[float, float, float, float, float, float, list[BookLevel], list[BookLevel]] | None:
-    """Extract USD mid, spread, and depth from one non-crossed book snapshot."""
+    """Extract USD mid, spread, and depth from one non-crossed finite book snapshot."""
     bids = _valid_levels(snapshot.bids, descending=True, usd_per_quote=usd_per_quote)
     asks = _valid_levels(snapshot.asks, descending=False, usd_per_quote=usd_per_quote)
     if not bids or not asks:
@@ -366,6 +371,13 @@ def _book_metrics_usd(
     top_ask_usd = best_ask * asks[0].quantity
     total_bid_usd = sum(lvl.price * lvl.quantity for lvl in bids)
     total_ask_usd = sum(lvl.price * lvl.quantity for lvl in asks)
+    if not (
+        math.isfinite(mid)
+        and math.isfinite(spread_bps)
+        and math.isfinite(total_bid_usd)
+        and math.isfinite(total_ask_usd)
+    ):
+        return None
     return (
         mid,
         spread_bps,
@@ -482,7 +494,7 @@ def _window_volume(
     end_at: datetime,
     max_staleness_seconds: float,
 ) -> tuple[bool, float | None, float | None, int | None]:
-    """Compute observed trade volume or report unavailable when trade coverage is incomplete."""
+    """Compute observed trade volume or report unavailable on missing/non-finite tape."""
     cov_start = listing.trade_coverage_start
     cov_end = listing.trade_coverage_end
     if cov_start is None or cov_end is None or cov_start > start_at or cov_end < end_at:
@@ -491,8 +503,15 @@ def _window_volume(
     usd_vol = 0.0
     count = 0
     for trade in listing.trades:
-        if not (start_at < trade.timestamp <= end_at and trade.price > 0.0 and trade.size > 0.0):
+        if not (start_at < trade.timestamp <= end_at):
             continue
+        if not (
+            math.isfinite(trade.price)
+            and math.isfinite(trade.size)
+            and trade.price > 0.0
+            and trade.size > 0.0
+        ):
+            return False, None, None, None
         fx = _resolve_usd_per_quote(
             quote_currency=quote_currency,
             target_time=trade.timestamp,
@@ -501,8 +520,12 @@ def _window_volume(
         )
         if fx is None:
             return False, None, None, None
-        base_vol += trade.size
-        usd_vol += trade.price * trade.size * fx
+        next_base = base_vol + trade.size
+        next_usd = usd_vol + (trade.price * trade.size * fx)
+        if not (math.isfinite(next_base) and math.isfinite(next_usd)):
+            return False, None, None, None
+        base_vol = next_base
+        usd_vol = next_usd
         count += 1
     return True, base_vol, usd_vol, count
 
@@ -585,15 +608,10 @@ def _evaluate_horizon(
 ) -> HorizonOutcome:
     """Evaluate one horizon checkpoint enforcing causal entry-before-exit ordering."""
     checkpoint_at = listing.first_tradable_at + timedelta(minutes=horizon_minutes)
-    vol_start = (
-        entry_context[0]
-        if entry_context is not None and entry_context[0] < checkpoint_at
-        else listing.first_tradable_at
-    )
     volume = _window_volume(
         listing,
         quote_currency=quote_currency,
-        start_at=vol_start,
+        start_at=listing.first_tradable_at,
         end_at=checkpoint_at,
         max_staleness_seconds=config.max_quote_staleness_seconds,
     )
@@ -738,9 +756,7 @@ def evaluate_listing_paper_outcome(
             )
             entry_timestamp = entry_snap.timestamp
             entry_context = (entry_snap.timestamp, entry_mid, entry_fill)
-    classification_time = (
-        entry_timestamp if entry_timestamp is not None else listing.first_tradable_at
-    )
+    classification_time = listing.first_tradable_at
     effective_cap = _effective_market_cap(
         listing.market_cap,
         reference_at=classification_time,

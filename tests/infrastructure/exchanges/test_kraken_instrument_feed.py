@@ -152,7 +152,7 @@ async def test_kraken_client_tracks_envelope_overflow_and_fetches_scoped_catalog
         pair/asset through ``_dispatch_routed_rest``.
     """
     client = KrakenExchangeClient()
-    client._instrument_envelope_queue = asyncio.Queue(maxsize=1)
+    client._instrument_envelope_queue = asyncio.Queue(maxsize=2)
     client._instrument_reconnect_epoch = 3
 
     await client._handle_instrument_data(
@@ -169,6 +169,15 @@ async def test_kraken_client_tracks_envelope_overflow_and_fetches_scoped_catalog
             "channel": "instrument",
             "type": "update",
             "data": {
+                "pairs": [{"symbol": "ETH/USD", "base": "ETH", "quote": "USD", "status": "online"}]
+            },
+        }
+    )
+    await client._handle_instrument_data(
+        {
+            "channel": "instrument",
+            "type": "update",
+            "data": {
                 "pairs": [{"symbol": "NEW/USD", "base": "NEW", "quote": "USD", "status": "online"}]
             },
         }
@@ -176,6 +185,11 @@ async def test_kraken_client_tracks_envelope_overflow_and_fetches_scoped_catalog
     await client._handle_instrument_data({"channel": "instrument", "type": "unknown", "data": {}})
 
     assert client._instrument_envelope_overflows == 1
+    first_retained = client._instrument_envelope_queue.get_nowait()
+    assert first_retained.frame_type == "update"
+    assert first_retained.reconnect_epoch == 3
+    assert first_retained.overflow_count_before == 1
+    assert first_retained.pairs[0].symbol == "ETH/USD"
     latest = client._instrument_envelope_queue.get_nowait()
     assert latest.frame_type == "update"
     assert latest.reconnect_epoch == 3
