@@ -55,6 +55,7 @@ FUTURES_KEEPER_SWITCH: Final[str] = "futures_keeper_switch"
 FUTURES_KEEPER_TARGETS: Final[str] = "futures_keeper_targets"
 FUTURES_KEEPER_REQUEST: Final[str] = "futures_keeper_request"
 FUTURES_KEEPER_REHEARSAL: Final[str] = "futures_keeper_rehearsal"
+FUTURES_KEEPER_OWNER_WEB_ENABLED: Final[str] = "futures_keeper_owner_web_enabled"
 LONGEST_MANUAL_TEST: Final[timedelta] = TEST_PATIENCE + TEST_DURATION + ALARM_AFTER
 """Time from a manual open request until nothing of it can remain before a strategy window."""
 
@@ -246,6 +247,21 @@ class KeeperInstructions:
         if not self.allows(mode):
             return "the switch is off"
         return self.obstacle if mode == "live" else None
+
+
+def is_owner_web_enabled(raw: JsonValue) -> bool:
+    """Return True only when the owner browser futures keeper route flag is literally ``True``.
+
+    Fails closed on absent, false, string, or numeric settings so the owner browser
+    mutation surface remains disabled until explicitly enabled after a drill passes.
+
+    Args:
+        raw: Freshly read setting value for ``futures_keeper_owner_web_enabled``.
+
+    Returns:
+        Whether live manual open/close browser mutations are enabled.
+    """
+    return raw is True
 
 
 def read_switch(raw: JsonValue) -> KeeperSwitch:

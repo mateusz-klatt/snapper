@@ -50,6 +50,7 @@ from snapper.data.futures_keeper_request_store import bind_open_round
 from snapper.data.futures_keeper_request_store import claim_next_request
 from snapper.data.futures_keeper_request_store import enqueue_close_request
 from snapper.data.futures_keeper_request_store import enqueue_open_request
+from snapper.data.futures_keeper_request_store import find_request_by_idempotency_key
 from snapper.data.futures_keeper_request_store import get_request_by_id
 from snapper.data.futures_keeper_request_store import latest_request_for_mode
 from snapper.data.futures_keeper_request_store import list_active_wallet_requests
@@ -465,6 +466,24 @@ class KeeperTables:
         """
         async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
             row = await get_request_by_id(session, public_id)
+            return None if row is None else _snapshot(row)
+
+    async def find_live_request_by_idempotency_key(
+        self, requested_by_user_public_id: str, idempotency_key: str
+    ) -> LiveManualRequest | None:
+        """Look up an existing durable request by owner UUID and idempotency key.
+
+        Args:
+            requested_by_user_public_id: Requesting owner UUID.
+            idempotency_key: Caller idempotency key.
+
+        Returns:
+            Detached snapshot, or None when absent.
+        """
+        async with asyncio.timeout(DATABASE_PATIENCE), self._repository.session() as session:
+            row = await find_request_by_idempotency_key(
+                session, requested_by_user_public_id, idempotency_key
+            )
             return None if row is None else _snapshot(row)
 
     async def latest_live_request(self) -> LiveManualRequest | None:

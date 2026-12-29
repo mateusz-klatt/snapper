@@ -2217,6 +2217,7 @@ class TestCapabilityPermissionSets:
             Permission.INITIALIZE_PNL_ANCHORS,
             Permission.STOP_LIVE_TRADING,
             Permission.RESET_LIVE_HALT,
+            Permission.OPERATE_FUTURES_KEEPER_LIVE,
         }
         if role == UserRole.OPERATOR:
             version_three_additions.add(Permission.CONFIGURE_STRATEGIES)
@@ -2230,6 +2231,7 @@ class TestCapabilityPermissionSets:
         Then: Administrators alone hold them.
         """
         assert Permission.RESET_LIVE_HALT in HUMAN_OWNER_PERMISSIONS
+        assert Permission.OPERATE_FUTURES_KEEPER_LIVE in HUMAN_OWNER_PERMISSIONS
         for role in UserRole:
             holds = bool(HUMAN_OWNER_PERMISSIONS & ROLE_PERMISSIONS[role])
             assert holds is (role == UserRole.ADMIN)

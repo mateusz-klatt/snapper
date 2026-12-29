@@ -57,6 +57,7 @@ from snapper.api.schemas.settings import SettingRead
 from snapper.api.schemas.settings import SettingResponse
 from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
+from snapper.application.futures_keeper.settings import FUTURES_KEEPER_OWNER_WEB_ENABLED
 from snapper.application.futures_keeper.settings import FUTURES_KEEPER_REQUEST
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
 from snapper.application.notify.push_beta import PushBetaConfig
@@ -100,6 +101,14 @@ def _require_general_setting(key: str) -> None:
         raise HTTPException(
             status_code=409,
             detail="Live futures keeper requests use the durable request store",
+        )
+    if key == FUTURES_KEEPER_OWNER_WEB_ENABLED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Owner futures keeper web enablement requires operator provisioning "
+                "after the drill passes"
+            ),
         )
     if key.startswith(PROCESS_CONFIG_PREFIX):
         raise HTTPException(status_code=409, detail="Process settings require the process API")
