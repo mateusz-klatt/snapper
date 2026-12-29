@@ -17,6 +17,7 @@ from snapper.api.schemas.settings import SettingUpdate
 from snapper.api.schemas.settings import SettingUpdateBody
 from snapper.api.schemas.settings import UpdatePushBetaUsersCommand
 from snapper.application.notify.push_beta import PUSH_BETA_SETTING_KEY
+from snapper.application.process_manager.strategy_visibility import STRATEGIES_SHOW_BUILTIN_KEY
 from snapper.auth.domain.roles import UserRole
 from snapper.auth.schemas.principal import AuthPrincipal
 from snapper.config.android_push import CREDENTIALS_KEY
@@ -790,3 +791,67 @@ async def test_set_ai_principal_limit_rejects_invalid_values(value: str) -> None
             _csrf=None,
         )
     assert error.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_set_strategies_show_builtin_rejects_invalid_and_canonicalizes() -> None:
+    """Reject non-boolean tokens with 422 and store canonical lowercase booleans."""
+    user = AuthPrincipal(username="admin", role=UserRole.ADMIN)
+    invalid = SettingUpdate(
+        session_id="test-sid",
+        sequence_id=1,
+        public_id="test-pid",
+        timestamp=datetime.now(UTC),
+        payload=SettingUpdateBody(value="maybe"),
+    )
+    with pytest.raises(HTTPException) as error:
+        await set_setting(
+            http_request=TestSettingsRoutes()._make_rest_request(),
+            key=STRATEGIES_SHOW_BUILTIN_KEY,
+            body=invalid,
+            user=user,
+            _csrf=None,
+        )
+    assert error.value.status_code == 422
+
+    valid = SettingUpdate(
+        session_id="test-sid",
+        sequence_id=2,
+        public_id="test-pid-2",
+        timestamp=datetime.now(UTC),
+        payload=SettingUpdateBody(value=" FALSE ", category="strategies"),
+    )
+    mock_settings = MagicMock(db_url="sqlite+aiosqlite:///:memory:", zmq_broker_xsub="ipc://x")
+    mock_settings_service = MagicMock(update_setting=AsyncMock())
+    row = MagicMock(
+        public_id="p1",
+        timestamp=datetime.now(UTC),
+        session_id="s1",
+        sequence_id=1,
+        key=STRATEGIES_SHOW_BUILTIN_KEY,
+        value="false",
+        category="strategies",
+        description="desc",
+        updated_by="admin",
+    )
+    mock_session = MockSession()
+    mock_session.execute = AsyncMock(return_value=MockResult([row]))
+    mock_repo = MockRepository()
+    mock_repo.session = MagicMock(return_value=mock_session)
+    with (
+        patch("snapper.config.settings_routes.get_settings", return_value=mock_settings),
+        patch(
+            "snapper.config.settings_routes.get_settings_service",
+            AsyncMock(return_value=mock_settings_service),
+        ),
+        patch("snapper.config.settings_routes.get_repository", return_value=mock_repo),
+    ):
+        response = await set_setting(
+            http_request=TestSettingsRoutes()._make_rest_request(),
+            key=STRATEGIES_SHOW_BUILTIN_KEY,
+            body=valid,
+            user=user,
+            _csrf=None,
+        )
+    assert mock_settings_service.update_setting.await_args.kwargs["value"] == "false"
+    assert response.payload.value == "false"

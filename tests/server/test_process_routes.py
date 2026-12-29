@@ -38,6 +38,7 @@ from snapper.application.process_manager.models import ProcessConfigModel
 from snapper.application.process_manager.models import ProcessRegistryEntry
 from snapper.application.process_manager.models import ProcessStartResult
 from snapper.application.process_manager.models import ProcessStopResult
+from snapper.application.process_manager.models import RegisterableProcess
 from snapper.application.process_manager.run_recorder import list_running_strategy_inputs
 from snapper.application.process_manager.strategy_scope import StrategyOutputCoverageError
 from snapper.application.process_manager.strategy_scope import StrategyProcessClassification
@@ -5320,3 +5321,149 @@ class TestUpdateProcessScopeConfig:
             )
         merged = factory.update_process_config_parameters.await_args.kwargs["parameters"]
         assert merged["params"] == {"ai_review_user_public_id": "label:bob"}
+
+
+class TestBuiltinStrategyVisibilityRoutes:
+    """Tests for include_hidden filtering on /available and /configured."""
+
+    @pytest.mark.asyncio
+    async def test_list_available_and_configured_filter_idle_builtin_strategies(self) -> None:
+        """Only idle flat built-ins are omitted when strategies_show_builtin is false."""
+
+        class _StubProc(RegisterableProcess):
+            async def start(self) -> None:
+                """No-op."""
+
+        registry = {
+            "builtin_idle": ProcessRegistryEntry(
+                class_ref=_StubProc,
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                description="builtin",
+                priority=50,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=False,
+                mode="thread",
+                source_module="snapper.strategies.rsi",
+            ),
+            "mounted_strat": ProcessRegistryEntry(
+                class_ref=_StubProc,
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                description="mounted",
+                priority=50,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.STRATEGY,
+                tags=("strategy",),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=False,
+                mode="thread",
+                source_module="strategies.h11",
+            ),
+            "core_feed": ProcessRegistryEntry(
+                class_ref=_StubProc,
+                class_path="snapper.feeds.kraken.Feed",
+                method="start",
+                description="feed",
+                priority=10,
+                lifecycle=ProcessLifecycleEnum.LONG_RUNNING,
+                role=ProcessRoleEnum.CORE,
+                tags=(),
+                parameters_model=None,
+                parameters_schema=None,
+                enabled=True,
+                mode="thread",
+                source_module="snapper.feeds.kraken",
+            ),
+        }
+        configs = [
+            ProcessConfigModel(
+                name="builtin_idle",
+                enabled=False,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={},
+                role=ProcessRoleEnum.STRATEGY,
+            ),
+            ProcessConfigModel(
+                name="builtin_active",
+                enabled=True,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={},
+                role=ProcessRoleEnum.STRATEGY,
+                template="builtin_idle",
+            ),
+            ProcessConfigModel(
+                name="mounted_strat",
+                enabled=False,
+                mode="thread",
+                class_path="snapper.strategies.process_wrapper.X",
+                method="start",
+                parameters={},
+                role=ProcessRoleEnum.STRATEGY,
+            ),
+        ]
+        settings_svc = MagicMock()
+        settings_svc.get_setting.return_value = "false"
+        request = _make_rest_request()
+        request.app.state.settings_service = settings_svc
+        factory = MagicMock()
+        factory.get_process_configs = AsyncMock(return_value=configs)
+        factory.started_processes = {}
+        factory.instance_configs = {}
+        factory.active_runs = {}
+        factory.autostart_includes = MagicMock(return_value=True)
+        factory.coordinator_topic_slug = MagicMock(return_value="coord-0")
+        factory.coordinator_label = MagicMock(return_value="API")
+        with (
+            patch(
+                "snapper.server.process_routes.get_registered_processes",
+                return_value=registry,
+            ),
+            patch(
+                "snapper.server.process_routes.get_repository_for_processes",
+                return_value=MagicMock(),
+            ),
+            patch(
+                "snapper.application.process_manager.strategy_visibility.load_stored_process_configs_for_visibility",
+                AsyncMock(return_value={"builtin_idle": {}}),
+            ),
+            patch(
+                "snapper.application.process_manager.strategy_visibility.strategy_has_open_exposure",
+                AsyncMock(return_value=False),
+            ),
+        ):
+            avail_filtered = await list_available_processes(request=request, _user=MagicMock())
+            assert [p.name for p in avail_filtered.payload] == ["mounted_strat", "core_feed"]
+            avail_all = await list_available_processes(
+                request=request, _user=MagicMock(), include_hidden=True
+            )
+            assert [p.name for p in avail_all.payload] == [
+                "builtin_idle",
+                "mounted_strat",
+                "core_feed",
+            ]
+            cfg_filtered = await list_configured_processes(
+                request=request, factory=factory, cache=None, _user=MagicMock()
+            )
+            assert [p.name for p in cfg_filtered.payload] == ["builtin_active", "mounted_strat"]
+            cfg_all = await list_configured_processes(
+                request=request,
+                factory=factory,
+                cache=None,
+                _user=MagicMock(),
+                include_hidden=True,
+            )
+            assert [p.name for p in cfg_all.payload] == [
+                "builtin_idle",
+                "builtin_active",
+                "mounted_strat",
+            ]
