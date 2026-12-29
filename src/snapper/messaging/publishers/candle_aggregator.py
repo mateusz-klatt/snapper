@@ -266,6 +266,7 @@ class CandleAggregator:
         self._forward_fill = forward_fill
         self._flush_grace_s = flush_grace_seconds
         self._buckets: dict[tuple[str, str, int], _HtfBucket] = {}
+        self._buckets_by_symbol: dict[str, dict[tuple[str, str, int], _HtfBucket]] = {}
         self._earliest_ended: dict[tuple[str, str], int] = {}
         self._open_minutes: dict[str, dict[int, CandleUpdate]] = {}
         self._folded_minute: dict[str, int] = {}
@@ -733,7 +734,7 @@ class CandleAggregator:
         epoch = self._live_epoch_ts
         voided = {key for key in self._buckets if key[2] < epoch}
         for key in voided:
-            del self._buckets[key]
+            self._remove_bucket(key)
         voided |= self._open_windows_before_epoch()
         self._last_close.clear()
         self._last_close_author.clear()
@@ -924,26 +925,31 @@ class CandleAggregator:
             certified_at, late_created = self._creation_certification(
                 key, tf_seconds, seeded=seeded
             )
-            self._buckets[key] = _HtfBucket(
-                symbol=candle.symbol,
-                timeframe=tf,
-                open=candle.open,
-                high=candle.high,
-                low=candle.low,
-                close=candle.close,
-                volume=candle.volume,
-                trades=candle.trades,
-                vwap_sum=candle.vwap * candle.volume,
-                interval_begin=begin,
-                open_ts=candle.interval_begin,
-                close_ts=candle.interval_begin,
-                complete=self._is_complete_on_open(candle.interval_begin, begin_ts, seeded=seeded),
-                seeded=seeded,
-                expected_minute_count=len(counted_minutes),
-                counted_minutes=counted_minutes,
-                acquired_at=candle.acquired_at,
-                certified_at=certified_at,
-                late_created=late_created,
+            self._set_bucket(
+                key,
+                _HtfBucket(
+                    symbol=candle.symbol,
+                    timeframe=tf,
+                    open=candle.open,
+                    high=candle.high,
+                    low=candle.low,
+                    close=candle.close,
+                    volume=candle.volume,
+                    trades=candle.trades,
+                    vwap_sum=candle.vwap * candle.volume,
+                    interval_begin=begin,
+                    open_ts=candle.interval_begin,
+                    close_ts=candle.interval_begin,
+                    complete=self._is_complete_on_open(
+                        candle.interval_begin, begin_ts, seeded=seeded
+                    ),
+                    seeded=seeded,
+                    expected_minute_count=len(counted_minutes),
+                    counted_minutes=counted_minutes,
+                    acquired_at=candle.acquired_at,
+                    certified_at=certified_at,
+                    late_created=late_created,
+                ),
             )
             return
         bucket.acquired_at = _later(bucket.acquired_at, candle.acquired_at)
@@ -1129,6 +1135,44 @@ class CandleAggregator:
         voids, self._grid_voids = self._grid_voids, []
         return voids
 
+    def _set_bucket(self, key: tuple[str, str, int], bucket: _HtfBucket) -> None:
+        """Store a bucket in the per-symbol index first, rolling back on failure.
+
+        Args:
+            key: Natural bucket key ``(symbol, timeframe, window_begin_ts)``.
+            bucket: Running bucket state for the window.
+        """
+        symbol_buckets = self._buckets_by_symbol.get(bucket.symbol)
+        if symbol_buckets is None:
+            symbol_buckets = {}
+            self._buckets_by_symbol[bucket.symbol] = symbol_buckets
+        try:
+            symbol_buckets[key] = bucket
+            self._buckets[key] = bucket
+        except BaseException:
+            symbol_buckets.pop(key, None)
+            if not symbol_buckets:
+                self._buckets_by_symbol.pop(bucket.symbol, None)
+            raise
+
+    def _remove_bucket(self, key: tuple[str, str, int]) -> _HtfBucket | None:
+        """Remove a bucket from both the flat map and the per-symbol index.
+
+        Args:
+            key: Natural bucket key ``(symbol, timeframe, window_begin_ts)``.
+
+        Returns:
+            The removed bucket, or ``None`` if absent.
+        """
+        bucket = self._buckets.pop(key, None)
+        if bucket is None:
+            return None
+        sym_buckets = self._buckets_by_symbol[bucket.symbol]
+        sym_buckets.pop(key, None)
+        if not sym_buckets:
+            del self._buckets_by_symbol[bucket.symbol]
+        return bucket
+
     def _emit_closed(
         self, sym: str, ended_by: datetime | None = None
     ) -> list[tuple[str, CandleUpdate]]:
@@ -1153,14 +1197,15 @@ class CandleAggregator:
         Returns:
             Closed bars as ``(label, candle)`` pairs, ascending timeframe.
         """
+        sym_buckets = self._buckets_by_symbol.get(sym)
+        if sym_buckets is None:
+            return []
         cutoff = self._watermark[sym].timestamp() - self._grace_s
         if ended_by is not None:
             cutoff = max(cutoff, ended_by.timestamp())
         closed: list[_HtfBucket] = []
         to_remove: list[tuple[str, str, int]] = []
-        for key, bucket in self._buckets.items():
-            if bucket.symbol != sym:
-                continue
+        for key, bucket in sym_buckets.items():
             tf_seconds = self._tf_seconds[bucket.timeframe]
             end_ts = int(bucket.interval_begin.timestamp()) + tf_seconds
             if end_ts > cutoff:
@@ -1168,7 +1213,7 @@ class CandleAggregator:
             to_remove.append(key)
             closed.append(bucket)
         for key in to_remove:
-            del self._buckets[key]
+            self._remove_bucket(key)
         closed.sort(key=lambda bucket: int(bucket.interval_begin.timestamp()))
         emitted: list[tuple[int, str, CandleUpdate]] = []
         for bucket in closed:
@@ -1204,7 +1249,7 @@ class CandleAggregator:
         Returns:
             The set of symbols eligible for a forward-fill walk.
         """
-        symbols = {bucket.symbol for bucket in self._buckets.values()}
+        symbols = set(self._buckets_by_symbol)
         symbols.update(sym for sym, _tf in self._last_close)
         return symbols
 
@@ -1253,7 +1298,7 @@ class CandleAggregator:
             self._warn_fill_overflow(sym, tf)
         out: list[tuple[str, CandleUpdate]] = []
         while w < current_begin_ts:
-            bucket = self._buckets.pop((sym, tf, w), None)
+            bucket = self._remove_bucket((sym, tf, w))
             if bucket is not None and self._closes_complete(bucket):
                 last_author = self._bucket_author(bucket)
                 out.append((tf, self._to_candle_update(bucket, last_author)))
@@ -1287,11 +1332,12 @@ class CandleAggregator:
             begin_ts: New frontier window-start; buckets strictly below it are
                 removed.
         """
-        stale = [
-            key for key in self._buckets if key[0] == sym and key[1] == tf and key[2] < begin_ts
-        ]
+        sym_buckets = self._buckets_by_symbol.get(sym)
+        if sym_buckets is None:
+            return
+        stale = [key for key in sym_buckets if key[1] == tf and key[2] < begin_ts]
         for key in stale:
-            del self._buckets[key]
+            self._remove_bucket(key)
 
     def _flat_fill(
         self,
