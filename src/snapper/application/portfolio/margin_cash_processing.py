@@ -548,11 +548,12 @@ def _spot_legs_match(
         return False
     first_leg, second_leg = legs[0], legs[1]
     base_code, quote_code = pair
-    if {first_leg.asset, second_leg.asset} != {base_code, quote_code}:
+    if first_leg.asset == base_code and second_leg.asset == quote_code:
+        base_leg, quote_leg = first_leg, second_leg
+    elif first_leg.asset == quote_code and second_leg.asset == base_code:
+        base_leg, quote_leg = second_leg, first_leg
+    else:
         return False
-    base_leg, quote_leg = (
-        (first_leg, second_leg) if first_leg.asset == base_code else (second_leg, first_leg)
-    )
     base_amount, quote_amount = Decimal(base_leg.amount_text), Decimal(quote_leg.amount_text)
     if side == "buy":
         return base_amount > 0 and quote_amount < 0
