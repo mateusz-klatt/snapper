@@ -40,8 +40,10 @@ from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import PortfolioMarginCashCertificate
 from snapper.data.models import PortfolioMarginCashCut
 from snapper.data.models import PortfolioReconciliationState
+from snapper.data.models import VenueAccountObservation
 from snapper.data.models import VenueAccountState
 from snapper.data.repository import SQLAlchemyRepository
+from snapper.data.repository_types import VenueAccountAttemptRow
 from snapper.data.venue_ledger_store import VenueLedgerInsertRow
 from snapper.data.venue_ledger_store import VenueLedgerNativePageRead
 from snapper.data.venue_ledger_store import VenueLedgerNativeScope
@@ -217,8 +219,16 @@ async def _store_ordinary_account(
         old.known_to = read_at
         await session.flush()
     account = _account_state(attempt, read_at, read_at + _AUTHORITY, known_to=KNOWN_TO_MAX)
+    account.balances_json = _ordinary_balances(observed_total)
+    session.add_all([_account_observation(account), account])
+    await session.flush()
+    return account
+
+
+def _ordinary_balances(observed_total: str) -> str:
+    """Use the same normalized EUR payload before and after the raw cut."""
     total = float(observed_total)
-    account.balances_json = json.dumps(
+    return json.dumps(
         [
             {
                 "currency": "EUR",
@@ -229,9 +239,29 @@ async def _store_ordinary_account(
             }
         ]
     )
-    session.add_all([_account_observation(account), account])
-    await session.flush()
-    return account
+
+
+def _ordinary_attempt(
+    run: _Run, sequence: int, read_at: datetime, observed_total: str, positions: str = "[]"
+) -> VenueAccountAttemptRow:
+    """Submit a later balance and position observation through the normal account writer."""
+    return {
+        "wallet_public_id": run.scope.wallet_public_id,
+        "exchange": run.scope.exchange,
+        "mode": run.scope.mode,
+        "balance_status": "observed",
+        "position_status": "observed",
+        "valuation_status": "native_only",
+        "balances_json": _ordinary_balances(observed_total),
+        "open_positions_json": positions,
+        "balance_observed_at": read_at,
+        "position_observed_at": read_at,
+        "authoritative_until": read_at + _AUTHORITY,
+        "error": None,
+        "session_id": run.evaluation_session_id,
+        "sequence_id": sequence,
+        "bus_time": read_at,
+    }
 
 
 async def _ledger_receipt(
@@ -440,17 +470,19 @@ async def test_two_cycles_publish_an_authoritative_match_for_the_exact_pending_i
 
 
 @pytest.mark.parametrize(
-    ("observed_total", "agrees"),
-    [(_BALANCE_TOTAL, True), ("12.5000", False)],
+    ("observed_total", "opens_position", "agrees"),
+    [(_BALANCE_TOTAL, False, True), ("20.0000", False, False), (_BALANCE_TOTAL, True, False)],
+    ids=("equal-successor", "balance-history", "position-history"),
 )
-async def test_later_ordinary_observation_preserves_or_demotes_cash_authority(
-    run: _Run, observed_total: str, agrees: bool
+async def test_later_observations_preserve_or_demote_existing_cash_certificate(
+    run: _Run, observed_total: str, opens_position: bool, agrees: bool
 ) -> None:
     """Keep the matched verdict's original authority conditional on later account evidence.
 
     Given: A stored authoritative match with its original closing observation and deadline.
-    When: A later ordinary account observation reports an equal or contradictory EUR total.
-    Then: An equal observation preserves the earlier deadline and a contradiction demotes authority.
+    When: The next observation agrees, or contradicts the cut before the original balances return.
+    Then: Direct agreement preserves the deadline and an observed contradiction keeps the
+        original match non-authoritative even after a later observation agrees.
     """
     wallet = run.scope.wallet_public_id
     first = await _record_cycle(run, _Cycle(1, 90, 0, 105))
@@ -461,25 +493,59 @@ async def test_later_ordinary_observation_preserves_or_demotes_cash_authority(
     matched = await _process(run, last.receipt, last.pending.public_id, 2)
     assert matched.status == "matched", matched.reason
     (before,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
-    original_view = build_portfolio_reconciliation_view(before, datetime.now(UTC))
+    now = run.origin + timedelta(seconds=270)
+    original_view = build_portfolio_reconciliation_view(before, now)
     assert original_view.is_authoritative
     assert original_view.authoritative_until == last.pending.authoritative_until
+    assert before["state"] is not None and before["state"]["current_evaluation_status"] == "matched"
 
     read_at = run.origin + timedelta(seconds=262)
-    newer_deadline = read_at + _AUTHORITY
-    assert read_at > last.receipt.observed_at and newer_deadline > last.pending.authoritative_until
-    async with run.repository.session() as session, session.begin():
-        await _store_ordinary_account(session, 3, read_at, observed_total, last)
+    restored_at = read_at + timedelta(seconds=1)
+    assert last.receipt.observed_at < read_at < restored_at < now < last.pending.authoritative_until
+    assert read_at + _AUTHORITY > last.pending.authoritative_until
+    positions = "[]"
+    if opens_position:
+        positions = json.dumps(
+            [
+                {
+                    "symbol": "BTC-EUR",
+                    "side": "buy",
+                    "size": 0.001,
+                    "entry_price": 50000.0,
+                    "mark_price": 50000.0,
+                    "unrealized_pnl": 0.0,
+                    "unrealized_funding": 0.0,
+                    "timestamp": read_at.isoformat(),
+                }
+            ]
+        )
+    attempts = [_ordinary_attempt(run, 3, read_at, observed_total, positions)]
+    if not agrees:
+        attempts.append(_ordinary_attempt(run, 4, restored_at, _BALANCE_TOTAL))
 
-    (after,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
-    view = build_portfolio_reconciliation_view(after, datetime.now(UTC))
-    assert view.is_authoritative is agrees
-    assert after["state"] is not None
-    assert after["state"]["current_evaluation_status"] == "matched"
-    if agrees:
-        assert view.effective_status == "matched"
-        assert view.venue_account_observation_id == last.pending.venue_account_observation_id
-        assert view.authoritative_until == last.pending.authoritative_until
-    else:
-        assert view.evaluation_status == view.effective_status == "incomplete"
-        assert view.error == "margin_cash_authority_unavailable"
+    for attempt in attempts:
+        await run.repository.record_venue_account_snapshot(attempt)
+        (after,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
+        account = after["account_state"]
+        assert account["timestamp"] == attempt["bus_time"]
+        async with run.repository.session() as session:
+            observation = await session.get(
+                VenueAccountObservation, account["current_attempt_observation_id"]
+            )
+            assert observation is not None and observation.timestamp == attempt["bus_time"]
+            assert observation.balances_json == account["balances_json"] == attempt["balances_json"]
+            assert (
+                observation.open_positions_json
+                == account["open_positions_json"]
+                == attempt["open_positions_json"]
+            )
+        assert after["state"] == before["state"]
+        view = build_portfolio_reconciliation_view(after, now)
+        assert view.is_authoritative is agrees
+        if agrees:
+            assert view.effective_status == "matched"
+            assert view.venue_account_observation_id == last.pending.venue_account_observation_id
+            assert view.authoritative_until == last.pending.authoritative_until
+        else:
+            assert view.evaluation_status == view.effective_status == "incomplete"
+            assert view.error == "margin_cash_authority_unavailable"

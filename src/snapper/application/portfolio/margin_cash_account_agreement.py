@@ -19,15 +19,19 @@ class _ObservedTotal:
     exact: bool
 
 
-def _read_observed_total(row: dict[str, object]) -> _ObservedTotal:
-    """Require a finite, nonnegative amount and consistent numeric representations."""
-    total = row.get("total")
+class _OrdinaryHoldConflictError(ValueError):
+    """The ordinary observation contradicts the capture's zero working-order holds."""
+
+
+def _read_observed_amount(row: dict[str, object], field: str) -> _ObservedTotal:
+    """Read a nonnegative amount with consistent exact and legacy representations."""
+    total = row.get(field)
     if type(total) is not int and not isinstance(total, Decimal):
         raise ValueError("Invalid ordinary account balance")
     projected = Decimal(total)
     if not projected.is_finite() or projected < 0 or not isfinite(float(projected)):
         raise ValueError("Invalid ordinary account balance")
-    exact = row.get("total_decimal")
+    exact = row.get(f"{field}_decimal")
     if exact is None:
         return _ObservedTotal(projected, False)
     if not isinstance(exact, str):
@@ -36,6 +40,21 @@ def _read_observed_total(row: dict[str, object]) -> _ObservedTotal:
     if not amount.is_finite() or amount < 0 or float(amount) != float(projected):
         raise ValueError("Contradictory ordinary account balances")
     return _ObservedTotal(amount, True)
+
+
+def _read_observed_total(row: dict[str, object]) -> _ObservedTotal:
+    """Require zero used funds and all the observed balance to be available."""
+    total = _read_observed_amount(row, "total")
+    free = _read_observed_amount(row, "free")
+    used = _read_observed_amount(row, "used")
+    same = (
+        free.amount == total.amount
+        if free.exact and total.exact
+        else float(free.amount) == float(total.amount)
+    )
+    if used.amount != 0 or not same:
+        raise _OrdinaryHoldConflictError("Ordinary account funds contradict the zero-hold cash cut")
+    return total
 
 
 def _read_observed_inventory(payload: str) -> dict[str, _ObservedTotal]:
@@ -88,6 +107,8 @@ def check_margin_cash_account_agreement(
     try:
         ordinary = _read_observed_inventory(observed_balances_json)
         native = _raw_inventory(native_balances, currency_codes)
+    except _OrdinaryHoldConflictError:
+        return "cash_account_holds_disagree"
     except (ValueError, InvalidOperation):
         return "cash_account_balance_not_comparable"
     if native is None:
