@@ -1,6 +1,6 @@
 """Shared physical table constraints and indexes for ``futures_keeper_requests``.
 
-Both the ORM model (:mod:`snapper.data.futures_keeper_request_model`) and
+Both the ORM model (:class:`snapper.data.models.FuturesKeeperRequest`) and
 Alembic migration ``0095_futures_keeper_requests`` consume these exact
 definitions so database guards cannot drift from the model.
 """
@@ -19,6 +19,7 @@ from snapper.core.futures_keeper_requests import CK_FKR_IDEMPOTENCY_KEY
 from snapper.core.futures_keeper_requests import CK_FKR_INSTRUMENT
 from snapper.core.futures_keeper_requests import CK_FKR_MODE
 from snapper.core.futures_keeper_requests import CK_FKR_OPEN_SHAPE
+from snapper.core.futures_keeper_requests import CK_FKR_OPENED_AT
 from snapper.core.futures_keeper_requests import CK_FKR_PROOF_DIGEST
 from snapper.core.futures_keeper_requests import CK_FKR_REFUSAL_CODE
 from snapper.core.futures_keeper_requests import CK_FKR_RESOLVED_AT
@@ -34,6 +35,7 @@ ACTIVE_OPEN_WHERE_SQL: Final[str] = (
 ACTIVE_CLOSE_WHERE_SQL: Final[str] = (
     "action = 'close' AND status IN ('queued', 'claimed', 'venue_unknown', 'closing')"
 )
+OPEN_FIRST_SENT_WHERE_SQL: Final[str] = "action = 'open' AND first_sent_client_order_id IS NOT NULL"
 
 FUTURES_KEEPER_REQUEST_CHECKS: Final[dict[str, str]] = {
     "environment": CK_FKR_ENVIRONMENT,
@@ -47,6 +49,7 @@ FUTURES_KEEPER_REQUEST_CHECKS: Final[dict[str, str]] = {
     "round_tuple": CK_FKR_ROUND_TUPLE,
     "round_required": CK_FKR_ROUND_REQUIRED,
     "claimed_at": CK_FKR_CLAIMED_AT,
+    "opened_at": CK_FKR_OPENED_AT,
     "resolved_at": CK_FKR_RESOLVED_AT,
     "refusal_code": CK_FKR_REFUSAL_CODE,
     "expiry": CK_FKR_EXPIRY,
@@ -95,6 +98,13 @@ def futures_keeper_request_indexes() -> tuple[sa.Index, ...]:
             unique=True,
             postgresql_where=sa.text(ACTIVE_CLOSE_WHERE_SQL),
             sqlite_where=sa.text(ACTIVE_CLOSE_WHERE_SQL),
+        ),
+        sa.Index(
+            f"uq_{FUTURES_KEEPER_REQUESTS_TABLE}_open_first_sent",
+            "first_sent_client_order_id",
+            unique=True,
+            postgresql_where=sa.text(OPEN_FIRST_SENT_WHERE_SQL),
+            sqlite_where=sa.text(OPEN_FIRST_SENT_WHERE_SQL),
         ),
         sa.Index(
             f"ix_{FUTURES_KEEPER_REQUESTS_TABLE}_account_status",

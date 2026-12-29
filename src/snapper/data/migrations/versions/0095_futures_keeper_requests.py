@@ -16,6 +16,7 @@ from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
 from snapper.data.futures_keeper_request_schema import ACTIVE_CLOSE_WHERE_SQL
 from snapper.data.futures_keeper_request_schema import ACTIVE_OPEN_WHERE_SQL
 from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUESTS_TABLE
+from snapper.data.futures_keeper_request_schema import OPEN_FIRST_SENT_WHERE_SQL
 from snapper.data.futures_keeper_request_schema import futures_keeper_request_checks
 
 revision: str = "0095"
@@ -67,6 +68,7 @@ def upgrade() -> None:
         sa.Column("created_at", _TIMESTAMP, nullable=False),
         sa.Column("expires_at", _TIMESTAMP, nullable=True),
         sa.Column("claimed_at", _TIMESTAMP, nullable=True),
+        sa.Column("opened_at", _TIMESTAMP, nullable=True),
         sa.Column("resolved_at", _TIMESTAMP, nullable=True),
         *futures_keeper_request_checks(),
         if_not_exists=True,
@@ -97,6 +99,15 @@ def upgrade() -> None:
         if_not_exists=True,
     )
     op.create_index(
+        f"uq_{_TABLE}_open_first_sent",
+        _TABLE,
+        ["first_sent_client_order_id"],
+        unique=True,
+        postgresql_where=sa.text(OPEN_FIRST_SENT_WHERE_SQL),
+        sqlite_where=sa.text(OPEN_FIRST_SENT_WHERE_SQL),
+        if_not_exists=True,
+    )
+    op.create_index(
         f"ix_{_TABLE}_account_status",
         _TABLE,
         ["native_account_id", "environment", "mode", "status"],
@@ -123,11 +134,17 @@ def downgrade() -> None:
     """Drop the table, but only while it holds no requests.
 
     Raises:
-        RuntimeError: Any manual keeper request has been recorded.
+        RuntimeError: Any manual keeper request has been recorded or isolation is unsafe.
     """
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
+        if bind.get_isolation_level() != "READ COMMITTED":
+            raise RuntimeError("Futures keeper requests downgrade requires READ COMMITTED")
         bind.execute(sa.text(f"LOCK TABLE {_TABLE} IN ACCESS EXCLUSIVE MODE"))
+    else:
+        bind.exec_driver_sql(f"UPDATE {_TABLE} SET public_id = public_id WHERE 0")
+        if getattr(bind.connection.driver_connection, "in_transaction", None) is not True:
+            raise RuntimeError("Futures keeper requests downgrade requires a write transaction")
     requests = sa.table(_TABLE, sa.column("public_id"))
     if bind.scalar(sa.select(requests.c.public_id).limit(1)) is not None:
         raise RuntimeError(f"Cannot downgrade while {_TABLE} has rows")

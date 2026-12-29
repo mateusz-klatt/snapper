@@ -14,6 +14,8 @@ import pytest
 from snapper.core.execution_route_authority import ExecutionClientSelection
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_IDENTITY
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionKind
 from snapper.core.futures_keeper_requests import KeeperAccountBinding
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
@@ -21,6 +23,7 @@ from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_keeper_requests import canonical_decimal_text
 from snapper.core.futures_keeper_requests import canonical_uuid
 from snapper.core.futures_keeper_requests import normalize_idempotency_key
 from snapper.core.futures_keeper_requests import require_aware_datetime
@@ -269,6 +272,58 @@ def test_round_binding_and_open_close_request_validation() -> None:
         ("BTC-USD-PERP", Decimal("0.00015"), Decimal("90000")),
         ("BTC-USD-PERP", Decimal("0.0009"), Decimal("10000")),
         ("BTC-USD-PERP", Decimal("0.0004"), Decimal("90000")),
+        ("BTC-USD-PERP", Decimal("0.0001"), Decimal("50000." + "1" * 80)),
     ):
         with pytest.raises(KeeperRequestValidationError):
             validate_open_sizing(*bad_args)
+
+
+def test_canonical_decimal_text_and_conclusive_no_execution_evidence() -> None:
+    """Canonicalize bounded decimals and enforce conclusive negative evidence invariants.
+
+    Given: Decimals with trailing zeros or excessive precision, and valid/invalid
+        ``ConclusiveNoExecutionEvidence`` values.
+    When: ``canonical_decimal_text`` and ``ConclusiveNoExecutionEvidence`` validate them.
+    Then: Trailing zeros normalize within VARCHAR(80), excessive precision or non-positive
+        decimals fail closed, and only conclusive negative kinds are accepted.
+    """
+    assert canonical_decimal_text(Decimal("50000." + "0" * 90), "reference_price") == "50000"
+    assert canonical_decimal_text(Decimal("0.0001000"), "size") == "0.0001"
+    with pytest.raises(KeeperRequestValidationError):
+        canonical_decimal_text(Decimal("0"), "size")
+    with pytest.raises(KeeperRequestValidationError):
+        canonical_decimal_text(Decimal("NaN"), "size")
+    with pytest.raises(KeeperRequestValidationError):
+        canonical_decimal_text(Decimal("1." + "1" * 80), "reference_price")
+
+    for kind in ("send_never_invoked", "venue_expired", "venue_refused"):
+        evidence = ConclusiveNoExecutionEvidence(
+            kind=kind,
+            client_order_id=_PROOF_A.upper(),
+            reason="  live_halt_latched  ",
+            observed_at=_NOW,
+        )
+        assert evidence.client_order_id == _PROOF_A
+        assert evidence.reason == "live_halt_latched"
+
+    with pytest.raises(KeeperRequestValidationError):
+        ConclusiveNoExecutionEvidence(
+            kind=cast(ConclusiveNoExecutionKind, "transport_timeout"),
+            client_order_id=_PROOF_A,
+            reason="timeout",
+            observed_at=_NOW,
+        )
+    with pytest.raises(KeeperRequestValidationError):
+        ConclusiveNoExecutionEvidence(
+            kind="venue_refused",
+            client_order_id=_PROOF_A,
+            reason="   ",
+            observed_at=_NOW,
+        )
+    with pytest.raises(KeeperRequestValidationError):
+        ConclusiveNoExecutionEvidence(
+            kind="venue_refused",
+            client_order_id=_PROOF_A,
+            reason="refused",
+            observed_at=datetime(2026, 12, 29, 1, 0),
+        )
