@@ -147,11 +147,33 @@ another installation claiming an active FID receives a conflict without takeover
 or owner disclosure. Mutations are not automatically replayed by the client.
 
 FCM HTTP v1 sends `message.fid` and data-only opaque registration, binding,
-configuration and alert IDs with a fixed 24-hour expiry. No account or financial
-content is sent to the provider. Every attempt revalidates current user,
-registration, configuration, captured scope, preferences and authority. Retry
-and terminal transitions compare the charged attempt count. Provider acceptance
-is recorded separately from APNs IDs and is not proof of device delivery.
+configuration and alert IDs with a fixed 24-hour expiry. Every attempt revalidates
+current user, registration, configuration, captured scope, preferences and
+authority. Retry and terminal transitions compare the charged attempt count.
+Provider acceptance is recorded separately from APNs IDs and is not proof of
+device delivery.
+
+Configured servers advertise preview schema 2 with the
+`X-Snapper-Android-Preview: 2` response header on the authenticated configuration
+endpoint. An upgraded Android app opts in over HTTPS by providing a new
+`X-Snapper-Android-Preview-Key` registration header with a random 32-byte key in
+canonical unpadded base64url. The server stores it encrypted with that exact
+binding. Changing the preview key or choice requires replacing the binding.
+That replacement carries forward current alert preferences only for the same
+active account, Firebase project, installation and FID.
+Preview registration requires the caller's `read:notifications` permission.
+Android delivery rechecks the recipient's current role for that permission
+before it includes any preview.
+
+Schema 2 adds an encrypted `preview` field to the existing data map and sets
+`schema_version` to `2`. AES-256-GCM protects compact UTF-8 JSON with the same
+localized `title` and `body` as APNs. The field contains a fresh 12-byte nonce
+followed by ciphertext and its authentication tag, encoded in unpadded base64url.
+Associated data is UTF-8 with newline separators and no trailing newline. Its
+seven fields are `snapper_alert_hint`, `2`, `configuration_id`, `binding_id`,
+`registration_public_id`, `alert_public_id`, and the transmitted `expires_at`.
+Private alert contents are never sent in plaintext to FCM. Missing, invalid or
+oversize previews fall back to the original seven-field schema 1 packet.
 
 Only explicit FCM `UNREGISTERED` invalidates a binding. Other permanent 4xx errors
 do not; 429/5xx retry within the original expiry and three-attempt budget.
@@ -162,11 +184,12 @@ Admission checks cannot recall a provider request already in flight and do not
 guarantee exactly-once delivery.
 
 Native handling requires explicit consent, notification permission and the current
-accepted durable binding. It may show only a generic invitation to open Snapper.
-Private content and navigation wait for current foreground authentication and
-permission checks. A background service must not read protected session cookies
-or construct an authenticated repository. One Firebase project per process remains
-the conservative lifecycle boundary.
+accepted durable binding. A generic invitation appears on a secure lock screen,
+and the opted-in device can show the private preview when unlocked. Opening the
+exact alert requires current foreground authentication and permission checks.
+A background service must not read protected session cookies or construct an
+authenticated repository. One Firebase project per process remains the
+conservative lifecycle boundary.
 
 ## Validation boundary
 

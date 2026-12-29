@@ -1,9 +1,14 @@
 """FCM HTTP v1 FID transport with data-only payloads and bounded typed results."""
 
 import asyncio
+import json
+import os
+from base64 import urlsafe_b64encode
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import field
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -14,6 +19,7 @@ import httpx
 import jwt
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from pydantic import BaseModel
 from pydantic import ConfigDict
@@ -25,6 +31,12 @@ from snapper.api.schemas.android_devices import AndroidPushConfiguration
 
 _TOKEN_URL = "https://oauth2.googleapis.com/token"
 _SCOPE = "https://www.googleapis.com/auth/firebase.messaging"
+_DATA_LIMIT = 4096
+
+
+def _json_bytes(data: dict[str, str]) -> bytes:
+    """Use compact UTF-8 both for preview plaintext and the FCM size check."""
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 class FcmServiceAccount(BaseModel):
@@ -97,6 +109,42 @@ class FcmSendResult:
 
 
 @dataclass(frozen=True, slots=True)
+class FcmPreview:
+    """Private text and its device key, used only while composing the outgoing message."""
+
+    key: bytes = field(repr=False)
+    title: str = field(repr=False)
+    body: str = field(repr=False)
+    admitted: Callable[[], Awaitable[bool]] | None = field(default=None, repr=False)
+
+    def protect(self, data: dict[str, str]) -> dict[str, str]:
+        """Encrypt and bind a v2 preview, or send the complete unchanged v1 hint."""
+        if len(self.key) != 32:
+            return data
+        try:
+            plaintext = _json_bytes({"title": self.title, "body": self.body})
+        except UnicodeEncodeError:
+            return data
+        versioned = {**data, "schema_version": "2"}
+        aad = "\n".join(
+            versioned[key]
+            for key in (
+                "type",
+                "schema_version",
+                "configuration_id",
+                "binding_id",
+                "registration_public_id",
+                "alert_public_id",
+                "expires_at",
+            )
+        ).encode("utf-8")
+        nonce = os.urandom(12)
+        ciphertext = AESGCM(self.key).encrypt(nonce, plaintext, aad)
+        versioned["preview"] = urlsafe_b64encode(nonce + ciphertext).decode("ascii").rstrip("=")
+        return versioned if len(_json_bytes(versioned)) <= _DATA_LIMIT else data
+
+
+@dataclass(frozen=True, slots=True)
 class FcmHint:
     """Immutable opaque references captured in the durable outbox."""
 
@@ -104,6 +152,14 @@ class FcmHint:
     binding_id: str
     alert_public_id: str
     expires_at: datetime
+    preview: FcmPreview | None = field(default=None, repr=False)
+
+    async def with_admitted_preview(self) -> FcmHint:
+        """Keep the generic hint available when preview read authority is absent."""
+        preview = self.preview
+        if preview is None or (preview.admitted is not None and await preview.admitted()):
+            return self
+        return replace(self, preview=None)
 
 
 class FcmClient:
@@ -183,6 +239,7 @@ class FcmClient:
             token = await self._access_token()
             if not await admitted():
                 return FcmSendResult("cancelled", "binding_or_scope_changed")
+            hint = await hint.with_admitted_preview()
             now = self._clock()
             if hint.expires_at <= now:
                 return FcmSendResult("expired", "expired")
@@ -202,22 +259,21 @@ class FcmClient:
         return classify_fcm_response(response, now)
 
     def _payload(self, fid: str, hint: FcmHint, now: datetime) -> dict[str, object]:
-        """Keep private account and alert content out of Google's message payload."""
+        """Prepare data-only FCM delivery and keep private content out of plaintext."""
         seconds = min(86400, max(0, int((hint.expires_at - now).total_seconds())))
+        data = {
+            "type": "snapper_alert_hint",
+            "schema_version": "1",
+            "configuration_id": self.configuration.configuration_id,
+            "binding_id": hint.binding_id,
+            "registration_public_id": hint.registration_public_id,
+            "alert_public_id": hint.alert_public_id,
+            "expires_at": hint.expires_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        }
         return {
             "message": {
                 "fid": fid,
-                "data": {
-                    "type": "snapper_alert_hint",
-                    "schema_version": "1",
-                    "configuration_id": self.configuration.configuration_id,
-                    "binding_id": hint.binding_id,
-                    "registration_public_id": hint.registration_public_id,
-                    "alert_public_id": hint.alert_public_id,
-                    "expires_at": hint.expires_at.astimezone(UTC)
-                    .isoformat()
-                    .replace("+00:00", "Z"),
-                },
+                "data": hint.preview.protect(data) if hint.preview is not None else data,
                 "android": {
                     "ttl": f"{seconds}s",
                     "priority": "normal",

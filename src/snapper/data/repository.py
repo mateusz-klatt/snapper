@@ -267,9 +267,11 @@ from snapper.core.wallet_short import compute_wallet_short
 from snapper.data.android_devices import AndroidConfigurationError
 from snapper.data.android_devices import AndroidConfigurationRevision
 from snapper.data.android_devices import AndroidDeliveryResult
+from snapper.data.android_devices import AndroidPreviewRegistration
 from snapper.data.android_devices import AndroidRegistrationError
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.android_devices import android_device_info
+from snapper.data.android_devices import matches_preview_registration
 from snapper.data.android_devices import registration_revision
 from snapper.data.archive_symbols import resolve_archive_symbols
 from snapper.data.candle_fence_timing import FenceHold
@@ -49673,12 +49675,16 @@ class AndroidDeviceStore:
             )
 
     async def register(
-        self, body: RegisterAndroidDeviceBody, write: RegistrationWrite
+        self,
+        body: RegisterAndroidDeviceBody,
+        write: RegistrationWrite,
+        *,
+        preview: AndroidPreviewRegistration | None = None,
     ) -> AndroidDeviceInfo:
         """Compare and replace atomically; first-insert races fail closed on uniqueness."""
         try:
             async with self.repo.session() as session:
-                result = await self._register(session, body, write)
+                result = await self._register(session, body, write, preview)
                 await session.commit()
                 return result
         except IntegrityError:
@@ -49720,7 +49726,11 @@ class AndroidDeviceStore:
         )
 
     async def _register(
-        self, session: AsyncSession, body: RegisterAndroidDeviceBody, write: RegistrationWrite
+        self,
+        session: AsyncSession,
+        body: RegisterAndroidDeviceBody,
+        write: RegistrationWrite,
+        preview: AndroidPreviewRegistration | None,
     ) -> AndroidDeviceInfo:
         """Reject retired/reused bindings before changing the installation head."""
         active = await session.scalar(
@@ -49745,7 +49755,7 @@ class AndroidDeviceStore:
             .limit(1)
         )
         if previous is not None:
-            return self._existing(previous, current, body, write)
+            return self._existing(previous, current, body, write, preview)
         if body.expected_revision != registration_revision(current):
             raise AndroidRegistrationError("android_push_revision_changed")
         if current is not None:
@@ -49760,10 +49770,67 @@ class AndroidDeviceStore:
             )
             if result.scalar_one_or_none() is None:
                 raise AndroidRegistrationError("android_push_revision_changed")
-        row = self._new(body, write)
+        row = self._new(body, write, preview)
         session.add(row)
+        await self._copy_preview_rotation_preferences(session, current, row, write)
         await session.flush()
         return android_device_info(row)
+
+    @staticmethod
+    async def _copy_preview_rotation_preferences(
+        session: AsyncSession,
+        previous: NotificationDevice | None,
+        current: NotificationDevice,
+        write: RegistrationWrite,
+    ) -> None:
+        """Keep active preference values only across preview rotations of the same device."""
+        if previous is None or previous.token_status != "active":
+            return
+        if (
+            previous.android_preview_key_encrypted is None
+            and current.android_preview_key_encrypted is None
+        ):
+            return
+        previous_identity = (
+            previous.user_public_id,
+            previous.configuration_id,
+            previous.installation_id,
+            previous.firebase_installation_id,
+        )
+        current_identity = (
+            current.user_public_id,
+            current.configuration_id,
+            current.installation_id,
+            current.firebase_installation_id,
+        )
+        if previous_identity != current_identity:
+            return
+        preferences = await session.scalars(
+            select(DeviceAlertPref).where(
+                DeviceAlertPref.device_public_id == previous.public_id,
+                DeviceAlertPref.known_to == KNOWN_TO_MAX,
+            )
+        )
+        session.add_all(
+            DeviceAlertPref(
+                public_id=str(uuid7()),
+                session_id=write.session_id,
+                sequence_id=write.sequence_id,
+                timestamp=write.timestamp,
+                known_to=KNOWN_TO_MAX,
+                device_public_id=current.public_id,
+                alert_type=pref.alert_type,
+                operator_public_id=pref.operator_public_id,
+                wallet_public_id=pref.wallet_public_id,
+                enabled=pref.enabled,
+                min_priority=pref.min_priority,
+                quiet_hours_start_min=pref.quiet_hours_start_min,
+                quiet_hours_end_min=pref.quiet_hours_end_min,
+                mute_until=pref.mute_until,
+                timezone=pref.timezone,
+            )
+            for pref in preferences
+        )
 
     @staticmethod
     def _existing(
@@ -49771,6 +49838,7 @@ class AndroidDeviceStore:
         current: NotificationDevice | None,
         body: RegisterAndroidDeviceBody,
         write: RegistrationWrite,
+        preview: AndroidPreviewRegistration | None,
     ) -> AndroidDeviceInfo:
         """Only an unchanged active binding can return its original receipt."""
         actual = (
@@ -49789,14 +49857,20 @@ class AndroidDeviceStore:
             body.package_name,
             body.app_version,
         )
-        if actual != expected:
+        if actual != expected or not matches_preview_registration(
+            previous.android_preview_key_encrypted, preview
+        ):
             raise AndroidRegistrationError("android_push_binding_conflict")
         if current is None or previous.id != current.id or previous.token_status != "active":
             raise AndroidRegistrationError("android_push_binding_retired")
         return android_device_info(previous)
 
     @staticmethod
-    def _new(body: RegisterAndroidDeviceBody, write: RegistrationWrite) -> NotificationDevice:
+    def _new(
+        body: RegisterAndroidDeviceBody,
+        write: RegistrationWrite,
+        preview: AndroidPreviewRegistration | None,
+    ) -> NotificationDevice:
         """Allocate a new public identity so preferences never follow another owner."""
         return NotificationDevice(
             public_id=str(uuid7()),
@@ -49814,6 +49888,7 @@ class AndroidDeviceStore:
             binding_id=body.binding_id,
             configuration_id=body.configuration_id,
             firebase_installation_id=body.firebase_installation_id,
+            android_preview_key_encrypted=preview.ciphertext if preview is not None else None,
             package_name=body.package_name,
             app_version=body.app_version,
             registered_at=write.timestamp,

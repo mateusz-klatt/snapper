@@ -1,6 +1,7 @@
 """Synthetic OAuth and FID transport tests; no credential file or network is used."""
 
 import json
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -18,6 +19,7 @@ from pydantic import SecretStr
 from snapper.api.schemas.android_devices import AndroidPushConfiguration
 from snapper.application.notify.fcm_client import FcmClient
 from snapper.application.notify.fcm_client import FcmHint
+from snapper.application.notify.fcm_client import FcmPreview
 from snapper.application.notify.fcm_client import FcmServiceAccount
 from snapper.application.notify.fcm_client import _retry_after
 from snapper.application.notify.fcm_client import classify_fcm_response
@@ -138,6 +140,114 @@ async def test_actual_oauth_assertion_and_data_only_fid_wire(
         assert result.receipt == "projects/synthetic/messages/receipt"
     assert len(requests) == 3
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_preview_matches_android_known_answer(
+    configuration: AndroidPushConfiguration,
+    credentials: FcmServiceAccount,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Use the Android wire fixture to pin text, key, nonce, identities and expiry."""
+    prefix = "00000000-0000-4000-8000-00000000000"
+    configured = configuration.model_copy(update={"configuration_id": prefix + "1"})
+    expires = datetime(1970, 1, 1, 0, 0, 2, tzinfo=UTC)
+    hint = FcmHint(prefix + "3", prefix + "5", prefix + "4", expires)
+    now = expires - timedelta(seconds=1)
+    async with httpx.AsyncClient() as http:
+        client = FcmClient(configured, credentials, http, lambda: _NOW)
+        original = client._payload("synthetic-fid", hint, now)
+        with monkeypatch.context() as context:
+            context.setattr(
+                "snapper.application.notify.fcm_client.os.urandom", lambda size: bytes(range(size))
+            )
+            preview = FcmPreview(bytes(range(32)), "Zlecenie zrealizowane", "Próba: 2 EUR")
+            actual = client._payload("synthetic-fid", replace(hint, preview=preview), now)
+    expected_preview = (
+        "AAECAwQFBgcICQoLPCCicrGJpzm3Y83n1IodA-qzp06CHj4QUR2K8nwHZZAtMsyTy7gwolb0DS475"
+        "UkCzmtAyA-EgafGR49H2a5g6tf5ae1Iu6KO"
+    )
+    message = original["message"]
+    assert isinstance(message, dict)
+    assert actual == {
+        "message": {
+            **message,
+            "data": {**message["data"], "schema_version": "2", "preview": expected_preview},
+        }
+    }
+    assert "Zlecenie" not in str(actual)
+    assert "Próba" not in str(actual)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("key", "title", "body"),
+    [
+        pytest.param(b"invalid", "Title", "Body", id="invalid-key"),
+        pytest.param(bytes(32), "Title", "ą" * 2400, id="oversized"),
+        pytest.param(bytes(32), "\ud800", "Body", id="invalid-utf8"),
+    ],
+)
+async def test_invalid_or_oversized_preview_keeps_exact_v1(
+    configuration: AndroidPushConfiguration,
+    credentials: FcmServiceAccount,
+    key: bytes,
+    title: str,
+    body: str,
+) -> None:
+    """An unusable private preview cannot make an otherwise valid hint undeliverable."""
+    hint = _hint()
+    candidate = replace(hint, preview=FcmPreview(key, title, body))
+    async with httpx.AsyncClient() as http:
+        client = FcmClient(configuration, credentials, http, lambda: _NOW)
+        expected = client._payload("synthetic-fid", hint, _NOW)
+        assert client._payload("synthetic-fid", candidate, _NOW) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "role_allows_preview", [True, False, None], ids=["read", "revoked", "unknown"]
+)
+async def test_preview_permission_is_checked_after_oauth(
+    configuration: AndroidPushConfiguration,
+    credentials: FcmServiceAccount,
+    role_allows_preview: bool | None,
+) -> None:
+    """After OAuth, fall back to a generic hint if current read access is not proven."""
+    oauth_finished = False
+    messages: list[dict[str, str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        """Simulate a permission decision made after the provider issues its OAuth token."""
+        nonlocal oauth_finished
+        if request.url.host == "oauth2.googleapis.com":
+            oauth_finished = True
+            return httpx.Response(
+                200,
+                json={"access_token": "synthetic", "token_type": "Bearer", "expires_in": 3600},
+            )
+        messages.append(json.loads(request.content)["message"]["data"])
+        return httpx.Response(200, json={"name": "receipt"})
+
+    async def has_permission() -> bool:
+        """Observe the current policy only after the OAuth round trip."""
+        assert oauth_finished
+        return role_allows_preview is True
+
+    preview = FcmPreview(
+        bytes(range(32)),
+        "Title",
+        "Body",
+        has_permission if role_allows_preview is not None else None,
+    )
+    hint = replace(_hint(), preview=preview)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        client = FcmClient(configuration, credentials, http, lambda: _NOW)
+        result = await client.send("synthetic-fid", hint, _admitted)
+    assert result.outcome == "accepted"
+    assert len(messages) == 1
+    assert ("preview" in messages[0]) is (role_allows_preview is True)
+    assert messages[0]["schema_version"] == ("2" if role_allows_preview is True else "1")
 
 
 @pytest.mark.asyncio

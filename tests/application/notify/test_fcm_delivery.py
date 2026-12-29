@@ -25,11 +25,14 @@ from snapper.application.notify.fcm_delivery import FcmDeliveryService
 from snapper.application.notify.push_beta import PushBetaConfig
 from snapper.application.notify.scope_revalidation import ScopeRevalidator
 from snapper.application.notify.sidecar import NotifySidecar
+from snapper.application.notify.sidecar import _build_apns_payload
+from snapper.core.json_types import JsonObject
 from snapper.data.android_devices import AndroidDeliveryResult
 from snapper.data.android_devices import RegistrationWrite
 from snapper.data.android_devices import registration_revision
 from snapper.data.models import KNOWN_TO_MAX
 from snapper.data.models import AlertDelivery
+from snapper.data.models import NotificationDevice
 from snapper.data.models import User
 from snapper.data.repository import AndroidConfigurationStore
 from snapper.data.repository import AndroidDeviceStore
@@ -39,6 +42,7 @@ from snapper.data.repository_types import AlertEventInsertRow
 from snapper.data.repository_types import AlertEventRow
 from snapper.data.repository_types import NotificationDeviceUpsertRow
 from snapper.data.repository_types import UserAlertDefaultUpsertRow
+from snapper.infrastructure.security.android_push_preview import prepare_preview_registration
 from snapper.messaging.infrastructure.publisher import SequenceTracker
 
 _NOW = datetime(2026, 10, 16, tzinfo=UTC)
@@ -72,7 +76,9 @@ async def repo(tmp_path: Path) -> AsyncGenerator[SQLAlchemyRepository]:
         await repository.engine.dispose()
 
 
-async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, MagicMock]:
+async def _service(
+    repo: SQLAlchemyRepository, *, preview_key: bytes | None = None
+) -> tuple[FcmDeliveryService, MagicMock]:
     """Activate a project and register a synthetic SDK FID before constructing the sender."""
     configuration = AndroidPushConfiguration(
         configuration_id=str(uuid4()),
@@ -96,6 +102,7 @@ async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, Magi
             expected_user_public_id=_OWNER,
         ),
         write,
+        preview=prepare_preview_registration(preview_key),
     )
     sender = MagicMock(spec=FcmClient)
     sender.configuration = configuration
@@ -106,7 +113,7 @@ async def _service(repo: SQLAlchemyRepository) -> tuple[FcmDeliveryService, Magi
     return service, sender
 
 
-async def _event(repo: SQLAlchemyRepository) -> AlertEventRow:
+async def _event(repo: SQLAlchemyRepository, *, payload: JsonObject | None = None) -> AlertEventRow:
     """Create a high-priority event while keeping its private text out of provider calls."""
     public_id = await repo.insert_alert_event(
         AlertEventInsertRow(
@@ -118,6 +125,7 @@ async def _event(repo: SQLAlchemyRepository) -> AlertEventRow:
             priority="high",
             title="Private synthetic title",
             body="Private synthetic account details",
+            payload=payload,
         )
     )
     event = await repo.get_alert_event_by_public_id(public_id)
@@ -167,6 +175,66 @@ async def test_accepted_hint_retains_exact_bound_history_and_provider_receipt(
     assert len(versions) == 3
     assert {version.binding_id for version in versions} == {row.binding_id}
     assert {version.expires_at for version in versions} == {row.expires_at}
+
+
+@pytest.mark.asyncio
+async def test_opted_in_binding_renders_the_same_localized_text_as_apns(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Use the recipient locale and render the same event for both push providers."""
+    async with repo.session() as session:
+        owner = await session.scalar(select(User).where(User.public_id == _OWNER))
+        assert owner is not None
+        owner.default_language = "pl"
+        await session.commit()
+    key = bytes(range(32))
+    service, sender = await _service(repo, preview_key=key)
+    event = await _event(
+        repo,
+        payload={
+            "title_loc_key": "alerts.title.order_fill_full",
+            "body_loc_key": "alerts.body.order_fill_full",
+            "body_loc_args": ["BUY", "100", "BTCUSD", "50000.00", "Kraken"],
+        },
+    )
+    await service.fanout(event, _NOW, None)
+    args = sender.send.await_args
+    assert args is not None
+    hint = args.args[1]
+    assert isinstance(hint, FcmHint)
+    preview = hint.preview
+    assert preview is not None and preview.key == key
+    apns = _build_apns_payload(event, user_language="pl")["aps"]
+    assert isinstance(apns, dict)
+    assert {"title": preview.title, "body": preview.body} == apns["alert"]
+    assert preview.title == "Zlecenie zrealizowane"
+    assert preview.title not in repr(hint)
+    assert preview.admitted is not None and await preview.admitted()
+    async with repo.session() as session:
+        owner = await session.scalar(select(User).where(User.public_id == _OWNER))
+        assert owner is not None
+        owner.role = "ai_researcher"
+        await session.commit()
+    assert not await preview.admitted()
+
+
+@pytest.mark.asyncio
+async def test_unreadable_preview_key_falls_back_to_generic_delivery(
+    repo: SQLAlchemyRepository,
+) -> None:
+    """Keep generic delivery available when a binding's encrypted key cannot be opened."""
+    service, sender = await _service(repo, preview_key=bytes(range(32)))
+    async with repo.session() as session:
+        device = await session.scalar(select(NotificationDevice))
+        assert device is not None
+        device.android_preview_key_encrypted = "unreadable"
+        await session.commit()
+    await service.fanout(await _event(repo), _NOW, None)
+    args = sender.send.await_args
+    assert args is not None
+    hint = args.args[1]
+    assert isinstance(hint, FcmHint) and hint.preview is None
+    assert (await _delivery(repo)).status == "sent"
 
 
 @pytest.mark.asyncio
