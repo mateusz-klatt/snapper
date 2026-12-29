@@ -90,6 +90,9 @@ async def test_two_postgresql_cycles_match_then_demote_on_contradiction(
     When: Both captures are processed and an ordinary account observation disagrees before its
         original balances return.
     Then: PostgreSQL retains the matched certificate and its current authority stays revoked.
+
+    The first two cycles use explicit fixture IDs, so both ID sequences are moved behind them
+    before the ordinary account writer inserts its own rows.
     """
     run = postgres_run
     wallet = run.scope.wallet_public_id
@@ -107,7 +110,6 @@ async def test_two_postgresql_cycles_match_then_demote_on_contradiction(
     (before,) = await run.repository.get_portfolio_reconciliation_read_contexts([wallet])
     assert build_portfolio_reconciliation_view(before, datetime.now(UTC)).is_authoritative
 
-    # The first two cycles use explicit fixture IDs. Start live-style account inserts after them.
     async with run.repository.session() as session, session.begin():
         for model in (VenueAccountObservation, VenueAccountState):
             maximum_id = select(func.max(model.id)).scalar_subquery()
