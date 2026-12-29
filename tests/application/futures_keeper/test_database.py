@@ -4,9 +4,15 @@ import asyncio
 from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.schema import CreateSchema
+from sqlalchemy.schema import DropSchema
 
 from snapper.application.futures_keeper import database
 from snapper.application.futures_keeper.database import KeeperTables
@@ -20,7 +26,10 @@ from snapper.application.futures_keeper.settings import KeeperTarget
 from snapper.application.futures_keeper.settings import read_request
 from snapper.application.futures_keeper.settings import read_target
 from snapper.application.trade.live_halt import LiveHaltActor
+from snapper.application.trade.live_halt import LiveHaltState
 from snapper.application.trade.live_halt import latch_live_halt
+from snapper.application.trade.live_halt import read_fenced_live_halt
+from snapper.core.futures_target_keeper import EXPIRED
 from snapper.core.futures_target_keeper import SENT
 from snapper.core.futures_target_keeper import KeeperOrder
 from snapper.core.futures_target_keeper import KeeperRecord
@@ -29,6 +38,10 @@ from snapper.core.json_types import JsonValue
 from snapper.core.live_order_risk import LIVE_TRADING_MODE
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import TradeSideEnum
+from snapper.data.models import Base
+from snapper.data.models import Control
+from snapper.data.models import FuturesKeeperRecord
+from snapper.data.models import LiveHaltLatch
 from snapper.data.models import Signal
 from snapper.data.models import Symbol
 from snapper.data.repository import SQLAlchemyRepository
@@ -40,6 +53,9 @@ from tests.application.futures_keeper.fakes import TARGET
 from tests.application.futures_keeper.fakes import FakeSettings
 from tests.application.futures_keeper.fakes import at
 from tests.application.futures_keeper.fakes import scope_of
+from tests.data.test_apns_admission_pg_witness import _SKIP_REASON
+from tests.data.test_apns_admission_pg_witness import _WITNESS_URL
+from tests.helpers.live_admission import live_halt_row
 
 BUY, SELL = TradeSideEnum.BUY, TradeSideEnum.SELL
 SESSION = "01975a8b-3c7d-7000-8000-bbbbbbbbbbbb"
@@ -248,6 +264,12 @@ async def test_foreign_signals_are_not_heard(
     assert wish.reason == "9:00"
 
 
+def _opening() -> KeeperRecord:
+    """Return the sent record of a live opening."""
+    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 0, "open", 1)
+    return KeeperRecord(order, SENT, BUY, LOT, at("9:03"), ends_at=at("15:00"))
+
+
 async def test_records_are_stored_once(tables: KeeperTables) -> None:
     """Tell a new record from one that is known.
 
@@ -255,12 +277,105 @@ async def test_records_are_stored_once(tables: KeeperTables) -> None:
     When: It is saved twice and loaded.
     Then: Only the first time it is new, and only its own mode has it.
     """
-    order = KeeperOrder(scope_of(), MIDNIGHT.date(), 0, "open", 1)
-    record = KeeperRecord(order, SENT, BUY, LOT, at("9:03"), ends_at=at("15:00"))
+    record = _opening()
     assert await tables.save([record]) == 1
     assert await tables.save([record]) == 0
     assert await tables.load("live") == {scope_of(): [record]}
     assert await tables.load("dry_run") == {}
+
+
+async def test_live_opening_claim_is_committed_once(tables: KeeperTables) -> None:
+    """Only a new live opening record may claim the right to send."""
+    record = _opening()
+    assert await tables.claim_live_opening(record)
+    assert not await tables.claim_live_opening(record)
+    assert await tables.load("live") == {scope_of(): [record]}
+
+
+async def test_live_opening_claim_refuses_another_event(tables: KeeperTables) -> None:
+    """Keep later events out of the send-claim interface."""
+    with pytest.raises(ValueError, match="needs its sent record"):
+        await tables.claim_live_opening(replace(_opening(), event=EXPIRED))
+
+
+async def test_live_opening_claim_refuses_a_latched_stop(
+    tables: KeeperTables, repository: SQLAlchemyRepository
+) -> None:
+    """Leave the journal untouched if a stop already committed."""
+    async with repository.session() as session:
+        await latch_live_halt(session, "stop", LiveHaltActor("system", "test", "system"))
+        await session.commit()
+    assert not await tables.claim_live_opening(_opening())
+    assert await tables.load("live") == {}
+
+
+@pytest.fixture
+async def postgres_repository() -> AsyncIterator[SQLAlchemyRepository]:
+    """Put the synthetic latch and journal in a private PostgreSQL schema."""
+    assert _WITNESS_URL is not None
+    repository = SQLAlchemyRepository(_WITNESS_URL.render_as_string(hide_password=False))
+    schema = f"keeper_halt_{uuid4().hex}"
+    repository.engine.update_execution_options(schema_translate_map={None: schema})
+    try:
+        async with repository.engine.begin() as connection:
+            await connection.execute(CreateSchema(schema))
+            await connection.run_sync(
+                Base.metadata.create_all,
+                tables=[
+                    Base.metadata.tables[model.__tablename__]
+                    for model in (Control, FuturesKeeperRecord, LiveHaltLatch)
+                ],
+            )
+        async with repository.session() as session:
+            session.add(live_halt_row(latched=False))
+            await session.commit()
+        yield repository
+    finally:
+        try:
+            async with repository.engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True, if_exists=True))
+        finally:
+            await repository.engine.dispose()
+
+
+@pytest.mark.skipif(_WITNESS_URL is None, reason=_SKIP_REASON)
+async def test_postgres_stop_commits_before_the_waiting_live_claim(
+    postgres_repository: SQLAlchemyRepository,
+    settings: FakeSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A claim waiting for the actual stop transaction sees the committed latch.
+
+    Given: The writer has taken the latch lock and has yet to commit.
+    When: PostgreSQL reports that the claim is waiting for that writer, and the writer commits.
+    Then: The later claim refuses without inserting a sent record.
+    """
+    tables = KeeperTables(postgres_repository, settings)
+    claim_pid: asyncio.Future[int] = asyncio.get_running_loop().create_future()
+
+    async def identify_claim(session: AsyncSession) -> LiveHaltState:
+        """Report the backend holding the claim session before taking the shared lock."""
+        pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        assert isinstance(pid, int)
+        claim_pid.set_result(pid)
+        return await read_fenced_live_halt(session)
+
+    monkeypatch.setattr(database, "read_fenced_live_halt", identify_claim)
+    blocking = text("SELECT pg_backend_pid() = ANY(pg_blocking_pids(:claim_pid))")
+    async with (
+        asyncio.timeout(4),
+        asyncio.TaskGroup() as tasks,
+        postgres_repository.session() as writer,
+    ):
+        await latch_live_halt(writer, "stop", LiveHaltActor("system", "test", "system"))
+        claim = tasks.create_task(tables.claim_live_opening(_opening()))
+        pid = await claim_pid
+        while not await writer.scalar(blocking, {"claim_pid": pid}):
+            assert not claim.done()
+            await asyncio.sleep(0.01)
+        await writer.commit()
+    assert not claim.result()
+    assert await tables.load("live") == {}
 
 
 async def test_keeper_can_only_turn_itself_off(

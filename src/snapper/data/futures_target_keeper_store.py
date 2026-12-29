@@ -44,11 +44,6 @@ class KeeperRepository(Protocol):
         """Open a session."""
         ...
 
-    @property
-    def dialect_name(self) -> str:
-        """Return the database dialect name."""
-        ...
-
 
 class _Row(TypedDict):
     """The columns of one record."""
@@ -125,9 +120,6 @@ def _by_scope(rows: Iterable[FuturesKeeperRecord]) -> dict[KeeperScope, list[Kee
 async def store_records(repository: KeeperRepository, records: Sequence[KeeperRecord]) -> int:
     """Store the records that are not stored yet, and commit.
 
-    An opening order may leave only after this has returned 1 for its ``sent`` record alone.
-    After an error nobody knows whether the record is stored, so the order must not leave.
-
     Args:
         repository: Database of the records.
         records: Records to store, at least one.
@@ -135,18 +127,31 @@ async def store_records(repository: KeeperRepository, records: Sequence[KeeperRe
     Returns:
         How many of them were new.
     """
+    async with repository.session() as session:
+        new = await insert_keeper_records(session, records)
+        await session.commit()
+    return new
+
+
+async def insert_keeper_records(session: AsyncSession, records: Sequence[KeeperRecord]) -> int:
+    """Insert new keeper records in the caller's transaction.
+
+    Args:
+        session: Session that owns the transaction.
+        records: Records to store, at least one.
+
+    Returns:
+        How many of them were new.
+    """
     recorded_at = datetime.now(UTC)
-    insert = pg_insert if repository.dialect_name == "postgresql" else sqlite_insert
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
     statement = (
         insert(FuturesKeeperRecord)
         .values([_to_row(record, recorded_at) for record in records])
         .on_conflict_do_nothing(index_elements=["client_order_id", "event"])
         .returning(FuturesKeeperRecord.event)
     )
-    async with repository.session() as session:
-        new = (await session.scalars(statement)).all()
-        await session.commit()
-    return len(new)
+    return len((await session.scalars(statement)).all())
 
 
 async def load_records(

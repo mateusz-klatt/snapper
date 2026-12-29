@@ -120,6 +120,7 @@ class FakeTables(KeeperTables):
         signal: What the strategy has decided.
         records: The table.
         failures: Names of the methods that fail right now.
+        stop_latched: The stop at the live send claim, independent of the earlier instructions.
     """
 
     def __init__(self) -> None:
@@ -128,6 +129,7 @@ class FakeTables(KeeperTables):
         self.signal: KeeperWish | None = None
         self.records: list[KeeperRecord] = []
         self.failures: set[str] = set()
+        self.stop_latched = False
         self.is_turned_off = False
 
     def answer(self, method: str) -> None:
@@ -162,6 +164,11 @@ class FakeTables(KeeperTables):
         news = [record for record in records if (record.order, record.event) not in known]
         self.records.extend(news)
         return len(news)
+
+    @override
+    async def claim_live_opening(self, record: KeeperRecord) -> bool:
+        """Store the opening record only if the stop lets it through."""
+        return not self.stop_latched and await self.save([record]) == 1
 
     async def save_request(self, request: KeeperRequest) -> None:
         """Store the request of an operator in the instructions."""
