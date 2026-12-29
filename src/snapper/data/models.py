@@ -38,6 +38,9 @@ from sqlalchemy.orm import Mapped
 from sqlalchemy.orm import mapped_column
 from sqlalchemy.types import TypeDecorator
 
+from snapper.core.futures_keeper_requests import MAX_AMOUNT_TEXT_LENGTH
+from snapper.core.futures_keeper_requests import MAX_REFUSAL_CODE_LENGTH
+from snapper.core.futures_keeper_requests import MAX_REQUEST_KEY_LENGTH
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_ATTEMPT
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_END
 from snapper.core.futures_target_keeper import CK_FUTURES_KEEPER_EVENT
@@ -83,6 +86,9 @@ from snapper.data.financial_publication_triggers import install_financial_public
 from snapper.data.futures_inventory_read_schema import futures_inventory_read_attempt_constraints
 from snapper.data.futures_inventory_read_schema import futures_inventory_read_outcome_constraints
 from snapper.data.futures_inventory_read_triggers import install_futures_inventory_read_triggers
+from snapper.data.futures_keeper_request_schema import FUTURES_KEEPER_REQUESTS_TABLE
+from snapper.data.futures_keeper_request_schema import futures_keeper_request_checks
+from snapper.data.futures_keeper_request_schema import futures_keeper_request_indexes
 from snapper.data.futures_product_read_schema import futures_product_read_attempt_constraints
 from snapper.data.futures_product_read_schema import futures_product_read_outcome_constraints
 from snapper.data.futures_product_read_triggers import install_futures_product_read_triggers
@@ -4649,6 +4655,58 @@ class FuturesKeeperRecord(Base):
     ends_at: Mapped[datetime | None] = mapped_column(TZDateTime())
     happened_at: Mapped[datetime] = mapped_column(TZDateTime())
     recorded_at: Mapped[datetime] = mapped_column(TZDateTime())
+
+
+class FuturesKeeperRequest(Base):
+    """One durable manual open or child close request for the futures target keeper.
+
+    The bound account, credential, identity proof, actor, contract, and order
+    terms are immutable once stored; only lifecycle progression, ``opened_at``,
+    and the opening round binding update under transactional account and wallet
+    advisory locks.
+    """
+
+    __tablename__ = FUTURES_KEEPER_REQUESTS_TABLE
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["parent_open_public_id"],
+            [f"{FUTURES_KEEPER_REQUESTS_TABLE}.public_id"],
+            name=f"fk_{FUTURES_KEEPER_REQUESTS_TABLE}_parent_open",
+        ),
+        *futures_keeper_request_checks(),
+        *futures_keeper_request_indexes(),
+    )
+
+    public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
+    parent_open_public_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    wallet_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    native_account_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    credential_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    credential_timestamp: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    identity_proof_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    identity_proof_digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by_user_public_id: Mapped[str] = mapped_column(UUIDColumn(), nullable=False)
+    mode: Mapped[str] = mapped_column(String(8), nullable=False)
+    instrument: Mapped[str] = mapped_column(String(64), nullable=False)
+    action: Mapped[str] = mapped_column(String(8), nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(MAX_REQUEST_KEY_LENGTH), nullable=False)
+    side: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    size: Mapped[str | None] = mapped_column(String(MAX_AMOUNT_TEXT_LENGTH), nullable=True)
+    reference_price: Mapped[str | None] = mapped_column(
+        String(MAX_AMOUNT_TEXT_LENGTH), nullable=True
+    )
+    reference_price_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    trading_day: Mapped[date | None] = mapped_column(Date, nullable=True)
+    round_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    first_sent_client_order_id: Mapped[str | None] = mapped_column(UUIDColumn(), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    refusal_code: Mapped[str | None] = mapped_column(String(MAX_REFUSAL_CODE_LENGTH), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
+    expires_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    opened_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
+    resolved_at: Mapped[datetime | None] = mapped_column(TZDateTime(), nullable=True)
 
 
 class OrderProposal(Base):

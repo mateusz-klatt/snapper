@@ -39,6 +39,7 @@ from snapper.core.types import TradeSideEnum
 
 type KeeperRequestAction = Literal["open", "close"]
 type KeeperRequestEnvironment = Literal["production", "demo"]
+type ConclusiveNoExecutionKind = Literal["send_never_invoked", "venue_expired", "venue_refused"]
 type KeeperRequestStatus = Literal[
     "queued",
     "claimed",
@@ -74,6 +75,7 @@ TERMINAL_REQUEST_STATUSES: Final[frozenset[KeeperRequestStatus]] = frozenset(
 
 MAX_REQUEST_KEY_LENGTH: Final[int] = 128
 MAX_REFUSAL_CODE_LENGTH: Final[int] = 64
+MAX_AMOUNT_TEXT_LENGTH: Final[int] = 80
 DEFAULT_OPEN_EXPIRY: Final[timedelta] = TEST_PATIENCE
 
 STRATEGY_CONFLICT_REASON: Final[str] = "strategy_conflict"
@@ -84,6 +86,7 @@ REQUEST_CLOSE_TARGET_NOT_FOUND: Final[str] = "request_close_target_not_found"
 REQUEST_CLOSE_TARGET_NOT_OPEN: Final[str] = "request_close_target_not_open"
 REQUEST_CLOSE_TARGET_MISMATCH: Final[str] = "request_close_target_mismatch"
 REQUEST_INVALID_STATE_TRANSITION: Final[str] = "request_invalid_state_transition"
+REQUEST_EXPIRED: Final[str] = "request_expired"
 REQUEST_INVALID_IDENTITY: Final[str] = "request_invalid_identity"
 REQUEST_INVALID_PAYLOAD: Final[str] = "request_invalid_payload"
 
@@ -96,8 +99,9 @@ CK_FKR_STATUS: Final[str] = (
     "'closed', 'expired', 'refused')"
 )
 CK_FKR_OPEN_SHAPE: Final[str] = (
-    "(action = 'open') = ("
+    "(action <> 'open') OR ("
     "parent_open_public_id IS NULL "
+    "AND side IS NOT NULL "
     "AND side IN ('buy', 'sell') "
     "AND size IS NOT NULL "
     "AND reference_price IS NOT NULL "
@@ -105,7 +109,7 @@ CK_FKR_OPEN_SHAPE: Final[str] = (
     "AND expires_at IS NOT NULL)"
 )
 CK_FKR_CLOSE_SHAPE: Final[str] = (
-    "(action = 'close') = ("
+    "(action <> 'close') OR ("
     "parent_open_public_id IS NOT NULL "
     "AND side IS NULL "
     "AND size IS NULL "
@@ -116,19 +120,38 @@ CK_FKR_CLOSE_SHAPE: Final[str] = (
 CK_FKR_CLOSE_NOT_OPEN: Final[str] = "action <> 'close' OR status <> 'open'"
 CK_FKR_ROUND_TUPLE: Final[str] = (
     "(trading_day IS NULL AND round_number IS NULL AND first_sent_client_order_id IS NULL) "
-    "OR (trading_day IS NOT NULL AND round_number >= 1 AND first_sent_client_order_id IS NOT NULL)"
+    "OR ("
+    "trading_day IS NOT NULL "
+    "AND round_number IS NOT NULL "
+    "AND round_number >= 1 "
+    "AND first_sent_client_order_id IS NOT NULL)"
 )
 CK_FKR_ROUND_REQUIRED: Final[str] = (
     "(action <> 'close' AND status NOT IN ('open', 'closing', 'closed')) "
-    "OR (trading_day IS NOT NULL AND round_number >= 1 AND first_sent_client_order_id IS NOT NULL)"
+    "OR ("
+    "trading_day IS NOT NULL "
+    "AND round_number IS NOT NULL "
+    "AND round_number >= 1 "
+    "AND first_sent_client_order_id IS NOT NULL)"
 )
 CK_FKR_CLAIMED_AT: Final[str] = (
     "status IN ('queued', 'expired', 'refused') OR claimed_at IS NOT NULL"
 )
-CK_FKR_RESOLVED_AT: Final[str] = (
-    "(status IN ('closed', 'expired', 'refused')) = (resolved_at IS NOT NULL)"
+CK_FKR_OPENED_AT: Final[str] = (
+    "(action = 'close' AND opened_at IS NULL) OR ("
+    "action = 'open' AND ("
+    "(opened_at IS NULL AND status IN ('queued', 'claimed', 'venue_unknown', 'expired', 'refused')) "
+    "OR (opened_at IS NOT NULL AND status IN ('open', 'closing', 'venue_unknown', 'closed'))"
+    "))"
 )
-CK_FKR_REFUSAL_CODE: Final[str] = "(status = 'refused') = (refusal_code IS NOT NULL)"
+CK_FKR_RESOLVED_AT: Final[str] = (
+    "(status IN ('closed', 'expired', 'refused') AND resolved_at IS NOT NULL) "
+    "OR (status NOT IN ('closed', 'expired', 'refused') AND resolved_at IS NULL)"
+)
+CK_FKR_REFUSAL_CODE: Final[str] = (
+    "(status = 'refused' AND refusal_code IS NOT NULL AND length(trim(refusal_code)) > 0) "
+    "OR (status <> 'refused' AND refusal_code IS NULL)"
+)
 CK_FKR_EXPIRY: Final[str] = "expires_at IS NULL OR expires_at > created_at"
 CK_FKR_PROOF_DIGEST: Final[str] = "length(identity_proof_digest) = 64"
 CK_FKR_IDEMPOTENCY_KEY: Final[str] = "length(trim(idempotency_key)) > 0"
@@ -235,6 +258,34 @@ def validate_hex_digest(raw: str, label: str) -> str:
             REQUEST_INVALID_IDENTITY, f"{label} must be a 64-character lowercase SHA-256 hex digest"
         )
     return raw
+
+
+def canonical_decimal_text(value: Decimal, label: str) -> str:
+    """Serialize a positive finite Decimal without trailing zeroes within VARCHAR(80).
+
+    Args:
+        value: Positive finite decimal amount or price.
+        label: Field name included in validation errors.
+
+    Returns:
+        Fixed-point decimal text guaranteed to fit in ``VARCHAR(80)`` on PostgreSQL.
+
+    Raises:
+        KeeperRequestValidationError: When non-finite, non-positive, or longer than 80 chars.
+    """
+    if not value.is_finite() or value <= 0:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD, f"{label} must be positive and finite"
+        )
+    text = format(value, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if len(text) > MAX_AMOUNT_TEXT_LENGTH:
+        raise KeeperRequestValidationError(
+            REQUEST_INVALID_PAYLOAD,
+            f"{label} canonical text exceeds {MAX_AMOUNT_TEXT_LENGTH} characters",
+        )
+    return text
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +459,46 @@ class KeeperRoundBinding:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class ConclusiveNoExecutionEvidence:
+    """Fenced conclusive proof that a bound ``SENT`` request produced zero execution.
+
+    Transport timeouts, missing replies, or unknown venue outcomes are explicitly
+    forbidden here and must keep the request in ``venue_unknown``.
+
+    Attributes:
+        kind: Conclusive source of zero execution (``send_never_invoked``,
+            ``venue_expired``, or ``venue_refused``).
+        client_order_id: Exact bound ``first_sent_client_order_id`` being settled.
+        reason: Non-blank machine-readable reason (<= 64 chars).
+        observed_at: Aware UTC instant when the conclusive negative outcome was proven.
+    """
+
+    kind: ConclusiveNoExecutionKind
+    client_order_id: str
+    reason: str
+    observed_at: datetime
+
+    def __post_init__(self) -> None:
+        """Validate conclusive evidence kind, client order UUID, reason, and timestamp."""
+        if self.kind not in ("send_never_invoked", "venue_expired", "venue_refused"):
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD,
+                "Conclusive no-execution kind must be send_never_invoked, venue_expired, or venue_refused",
+            )
+        object.__setattr__(
+            self, "client_order_id", canonical_uuid(self.client_order_id, "client_order_id")
+        )
+        cleaned = self.reason.strip()
+        if not cleaned or len(cleaned) > MAX_REFUSAL_CODE_LENGTH:
+            raise KeeperRequestValidationError(
+                REQUEST_INVALID_PAYLOAD,
+                f"reason must be 1..{MAX_REFUSAL_CODE_LENGTH} non-blank characters",
+            )
+        object.__setattr__(self, "reason", cleaned)
+        require_aware_datetime(self.observed_at, "observed_at")
+
+
 def validate_open_sizing(instrument: str, size: Decimal, reference_price: Decimal) -> None:
     """Validate contract membership, step alignment, contract cap, and 25 USD ceiling.
 
@@ -445,6 +536,8 @@ def validate_open_sizing(instrument: str, size: Decimal, reference_price: Decima
         raise KeeperRequestValidationError(
             REQUEST_INVALID_PAYLOAD, f"notional exceeds {MAX_VALUE_USD} USD cap"
         )
+    canonical_decimal_text(size, "size")
+    canonical_decimal_text(reference_price, "reference_price")
 
 
 @dataclass(frozen=True, slots=True)
@@ -518,6 +611,7 @@ class NewKeeperCloseRequest:
     mode: KeeperMode
     parent_open_public_id: str
     idempotency_key: str
+    allow_operator_override: bool = False
 
     def __post_init__(self) -> None:
         """Canonicalize UUIDs and validate mode and idempotency key."""

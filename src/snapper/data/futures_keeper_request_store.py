@@ -42,9 +42,11 @@ from snapper.core.futures_keeper_requests import REQUEST_CLOSE_ALREADY_ACTIVE
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_MISMATCH
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_FOUND
 from snapper.core.futures_keeper_requests import REQUEST_CLOSE_TARGET_NOT_OPEN
+from snapper.core.futures_keeper_requests import REQUEST_EXPIRED
 from snapper.core.futures_keeper_requests import REQUEST_IDEMPOTENCY_CONFLICT
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_PAYLOAD
 from snapper.core.futures_keeper_requests import REQUEST_INVALID_STATE_TRANSITION
+from snapper.core.futures_keeper_requests import ConclusiveNoExecutionEvidence
 from snapper.core.futures_keeper_requests import KeeperAccountSlot
 from snapper.core.futures_keeper_requests import KeeperRequestConflictError
 from snapper.core.futures_keeper_requests import KeeperRequestEnvironment
@@ -52,10 +54,11 @@ from snapper.core.futures_keeper_requests import KeeperRequestValidationError
 from snapper.core.futures_keeper_requests import KeeperRoundBinding
 from snapper.core.futures_keeper_requests import NewKeeperCloseRequest
 from snapper.core.futures_keeper_requests import NewKeeperOpenRequest
+from snapper.core.futures_keeper_requests import canonical_decimal_text
 from snapper.core.futures_keeper_requests import canonical_uuid
 from snapper.core.futures_keeper_requests import require_aware_datetime
 from snapper.core.futures_target_keeper import KeeperMode
-from snapper.data.futures_keeper_request_model import FuturesKeeperRequest
+from snapper.data.models import FuturesKeeperRequest
 from snapper.data.order_locks import canonical_wallet
 from snapper.data.repository import begin_scd2_write
 
@@ -158,51 +161,64 @@ async def _find_by_idempotency_key(
     return await session.scalar(statement)
 
 
-def _same_binding(
+def _same_stable_scope(
     row: FuturesKeeperRequest, request: NewKeeperOpenRequest | NewKeeperCloseRequest
 ) -> bool:
-    """Compare the immutable wallet, native account, environment, credential, and proof."""
+    """Compare actor-chosen wallet, native account, environment, and mode without volatile quotes."""
     binding = request.binding
     return (
         row.wallet_public_id == binding.wallet_public_id
         and row.native_account_id == binding.native_account_id
         and row.environment == binding.environment
         and row.mode == request.mode
-        and row.credential_public_id == binding.credential_public_id
-        and row.credential_timestamp.astimezone(UTC) == binding.credential_timestamp.astimezone(UTC)
-        and row.identity_proof_public_id == binding.identity_proof_public_id
-        and row.identity_proof_digest == binding.identity_proof_digest
     )
 
 
 def _matches_open_payload(row: FuturesKeeperRequest, request: NewKeeperOpenRequest) -> bool:
-    """Return True only when ``row`` carries the exact same manual open payload."""
+    """Return True when ``row`` matches the actor-chosen open terms (ignoring refreshed quote/proof)."""
     if (
         row.action != "open"
-        or not _same_binding(row, request)
+        or not _same_stable_scope(row, request)
         or row.instrument != request.instrument
         or row.side != request.side.value
         or row.size is None
-        or row.reference_price is None
-        or row.reference_price_at is None
         or row.expires_at is None
     ):
         return False
     return (
         Decimal(row.size) == request.size
-        and Decimal(row.reference_price) == request.reference_price
-        and row.reference_price_at.astimezone(UTC) == request.reference_price_at.astimezone(UTC)
         and (row.expires_at.astimezone(UTC) - row.created_at.astimezone(UTC)) == request.valid_for
     )
 
 
 def _matches_close_payload(row: FuturesKeeperRequest, request: NewKeeperCloseRequest) -> bool:
-    """Return True only when ``row`` carries the exact same manual close payload."""
+    """Return True when ``row`` matches the actor-chosen close handle and stable account scope."""
     return (
         row.action == "close"
         and row.parent_open_public_id == request.parent_open_public_id
-        and _same_binding(row, request)
+        and _same_stable_scope(row, request)
     )
+
+
+async def find_request_by_idempotency_key(
+    session: AsyncSession, actor_user_public_id: str, idempotency_key: str
+) -> FuturesKeeperRequest | None:
+    """Look up an existing request for ``(actor, idempotency_key)`` before regenerating quote/proof.
+
+    Args:
+        session: Caller-owned database session.
+        actor_user_public_id: Requesting owner or operator UUID.
+        idempotency_key: Caller idempotency key.
+
+    Returns:
+        Existing :class:`FuturesKeeperRequest` if present, else None.
+    """
+    if not _is_uuid(actor_user_public_id):
+        return None
+    cleaned = idempotency_key.strip()
+    if not cleaned:
+        return None
+    return await _find_by_idempotency_key(session, str(UUID(actor_user_public_id)), cleaned)
 
 
 def _resolve_open_replay(
@@ -295,8 +311,8 @@ async def enqueue_open_request(
         action="open",
         idempotency_key=request.idempotency_key,
         side=request.side.value,
-        size=str(request.size),
-        reference_price=str(request.reference_price),
+        size=canonical_decimal_text(request.size, "size"),
+        reference_price=canonical_decimal_text(request.reference_price, "reference_price"),
         reference_price_at=request.reference_price_at.astimezone(UTC),
         trading_day=None,
         round_number=None,
@@ -306,6 +322,7 @@ async def enqueue_open_request(
         created_at=current,
         expires_at=current + request.valid_for,
         claimed_at=None,
+        opened_at=None,
         resolved_at=None,
     )
     try:
@@ -331,8 +348,12 @@ def _validate_close_parent(
             REQUEST_CLOSE_TARGET_NOT_FOUND, "originating open request does not exist"
         )
     binding = request.binding
+    actor_mismatch = (
+        not request.allow_operator_override
+        and parent.requested_by_user_public_id != request.requested_by_user_public_id
+    )
     if (
-        parent.requested_by_user_public_id != request.requested_by_user_public_id
+        actor_mismatch
         or parent.wallet_public_id != binding.wallet_public_id
         or parent.native_account_id != binding.native_account_id
         or parent.environment != binding.environment
@@ -437,6 +458,7 @@ async def enqueue_close_request(
         created_at=current,
         expires_at=None,
         claimed_at=None,
+        opened_at=None,
         resolved_at=None,
     )
     try:
@@ -478,10 +500,6 @@ async def _load_locked_request(session: AsyncSession, public_id: str) -> Futures
 
 def _apply_round_binding(row: FuturesKeeperRequest, round_binding: KeeperRoundBinding) -> None:
     """Bind or idempotently verify an open request's manual round tuple."""
-    if row.action != "open":
-        raise KeeperRequestConflictError(
-            REQUEST_INVALID_STATE_TRANSITION, "only open requests accept a round binding"
-        )
     if row.first_sent_client_order_id is not None:
         same = (
             row.trading_day == round_binding.trading_day
@@ -544,20 +562,28 @@ async def bind_open_round(
     session: AsyncSession,
     public_id: str,
     round_binding: KeeperRoundBinding,
+    *,
+    now: datetime | None = None,
 ) -> FuturesKeeperRequest:
     """Attach the exact manual round and first ``SENT`` client ID onto a claimed open request.
+
+    Rechecks the request's ``expires_at`` deadline under the account and wallet locks
+    before committing a fresh ``SENT`` binding, so a restart or lock wait past the
+    opening window cannot emit a stale opening order.
 
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the claimed ``open`` request.
         round_binding: Exact trading day, positive round number, and first ``SENT`` UUID.
+        now: Optional explicit aware UTC timestamp for expiry recheck.
 
     Returns:
         Updated ``FuturesKeeperRequest`` row.
 
     Raises:
         KeeperRequestConflictError: When not an ``open`` request in ``claimed`` or
-            ``venue_unknown`` state, or when already bound to another round.
+            ``venue_unknown`` state, when already bound to another round, or when
+            the opening expiry deadline has passed before first binding.
     """
     row = await _load_locked_request(session, public_id)
     if row.action != "open" or row.status not in ("claimed", "venue_unknown"):
@@ -565,6 +591,13 @@ async def bind_open_round(
             REQUEST_INVALID_STATE_TRANSITION,
             "round binding requires an open request in claimed or venue_unknown status",
         )
+    if row.first_sent_client_order_id is None and row.expires_at is not None:
+        current = await _clock(session, now)
+        if current >= row.expires_at.astimezone(UTC):
+            raise KeeperRequestConflictError(
+                REQUEST_EXPIRED,
+                "manual open request expired before its opening SENT record could be bound",
+            )
     _apply_round_binding(row, round_binding)
     await session.flush()
     return row
@@ -575,13 +608,18 @@ async def mark_request_open(
     public_id: str,
     *,
     round_binding: KeeperRoundBinding | None = None,
+    now: datetime | None = None,
 ) -> FuturesKeeperRequest:
-    """Transition a claimed or unknown ``open`` request to ``open``.
+    """Transition a claimed or unknown ``open`` request to ``open`` and stamp ``opened_at``.
+
+    Once ``opened_at`` is stamped, the request represents an opened position and
+    can terminate only as ``closed``.
 
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the ``open`` request.
         round_binding: Optional round binding if not attached yet.
+        now: Optional explicit aware UTC timestamp for ``opened_at``.
 
     Returns:
         Updated ``open`` row.
@@ -600,6 +638,8 @@ async def mark_request_open(
             "open request requires a bound round and first_sent_client_order_id before opening",
         )
     row.status = "open"
+    if row.opened_at is None:
+        row.opened_at = await _clock(session, now)
     await session.flush()
     return row
 
@@ -624,6 +664,10 @@ async def _require_closable_parent(
 async def mark_request_closing(session: AsyncSession, public_id: str) -> FuturesKeeperRequest:
     """Transition an active close child (and its parent open) or an open parent to ``closing``.
 
+    Child-initiated closing and keeper auto-closing are mutually exclusive on the
+    originating open row, so a later refusal of a waiting close child can never
+    revert an independent keeper auto-close back to ``open``.
+
     Args:
         session: Caller-owned transaction session.
         public_id: UUID of the ``close`` child or ``open`` parent request.
@@ -639,13 +683,36 @@ async def mark_request_closing(session: AsyncSession, public_id: str) -> Futures
                 "close request must be claimed or venue_unknown before closing",
             )
         parent = await _require_closable_parent(session, row.parent_open_public_id)
+        if parent.status != "open":
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "originating open request is already closing or not in open state",
+            )
         parent.status = "closing"
         row.status = "closing"
     else:
-        if row.status not in ("open", "venue_unknown") or row.first_sent_client_order_id is None:
+        if (
+            row.status not in ("open", "venue_unknown")
+            or row.opened_at is None
+            or row.first_sent_client_order_id is None
+        ):
             raise KeeperRequestConflictError(
                 REQUEST_INVALID_STATE_TRANSITION,
-                "open request must have a bound open round before closing",
+                "open request must have an opened bound round before closing",
+            )
+        active_child_closing = await session.scalar(
+            select(FuturesKeeperRequest.public_id)
+            .where(
+                FuturesKeeperRequest.parent_open_public_id == row.public_id,
+                FuturesKeeperRequest.action == "close",
+                FuturesKeeperRequest.status.in_(("closing", "venue_unknown")),
+            )
+            .limit(1)
+        )
+        if active_child_closing is not None:
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "child close request is already closing or venue_unknown for this round",
             )
         row.status = "closing"
     await session.flush()
@@ -662,20 +729,33 @@ async def mark_request_venue_unknown(
 
     Args:
         session: Caller-owned transaction session.
-        public_id: UUID of the ``claimed`` or ``closing`` request.
+        public_id: UUID of the in-flight request (bound ``claimed`` or ``closing``
+            open, or ``closing`` close child).
         round_binding: Optional round binding for an ``open`` whose ``SENT`` committed.
 
     Returns:
         Updated row in ``venue_unknown`` status.
     """
     row = await _load_locked_request(session, public_id)
-    if row.status not in ("claimed", "closing"):
-        raise KeeperRequestConflictError(
-            REQUEST_INVALID_STATE_TRANSITION,
-            "only claimed or closing requests may enter venue_unknown",
-        )
-    if round_binding is not None:
-        _apply_round_binding(row, round_binding)
+    if row.action == "close":
+        if row.status != "closing" or round_binding is not None:
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "close requests may only enter venue_unknown from closing without round binding",
+            )
+    else:
+        if row.status not in ("claimed", "closing"):
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "only claimed or closing open requests may enter venue_unknown",
+            )
+        if round_binding is not None:
+            _apply_round_binding(row, round_binding)
+        if row.first_sent_client_order_id is None:
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "open request requires a bound SENT order before entering venue_unknown",
+            )
     row.status = "venue_unknown"
     await session.flush()
     return row
@@ -713,11 +793,12 @@ async def mark_request_closed(
     else:
         if (
             row.status not in ("open", "closing", "venue_unknown")
+            or row.opened_at is None
             or row.first_sent_client_order_id is None
         ):
             raise KeeperRequestConflictError(
                 REQUEST_INVALID_STATE_TRANSITION,
-                "open request must be open, closing, or venue_unknown with a round to close",
+                "open request must be opened with a bound round before closing",
             )
         row.status = "closed"
         row.resolved_at = current
@@ -746,11 +827,16 @@ async def mark_request_refused(
     *,
     now: datetime | None = None,
 ) -> FuturesKeeperRequest:
-    """Terminally refuse a waiting, claimed, or unknown request (including ``strategy_conflict``).
+    """Terminally refuse a pre-send request (including ``strategy_conflict``).
+
+    Refuses only requests that have not yet committed a venue send: ``queued`` or
+    unbound ``claimed`` opens (``first_sent_client_order_id IS NULL``), and
+    ``queued`` or pre-send ``claimed`` closes. Bound ``SENT`` or ``venue_unknown``
+    requests must settle via :func:`settle_sent_request_no_execution`.
 
     Args:
         session: Caller-owned transaction session.
-        public_id: UUID of the request to refuse.
+        public_id: UUID of the pre-send request to refuse.
         refusal_code: Non-blank machine-readable refusal reason (<= 64 chars).
         now: Optional explicit aware UTC resolution timestamp.
 
@@ -764,22 +850,19 @@ async def mark_request_refused(
             f"refusal_code must be 1..{MAX_REFUSAL_CODE_LENGTH} non-blank characters",
         )
     row = await _load_locked_request(session, public_id)
-    if row.status not in ("queued", "claimed", "venue_unknown"):
+    if row.status not in ("queued", "claimed"):
         raise KeeperRequestConflictError(
             REQUEST_INVALID_STATE_TRANSITION,
-            "only queued, claimed, or venue_unknown requests may be refused",
+            "only pre-send queued or claimed requests may be refused directly",
+        )
+    if row.action == "open" and row.first_sent_client_order_id is not None:
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "open request with bound SENT order requires conclusive no-execution settlement",
         )
     row.status = "refused"
     row.refusal_code = cleaned
     row.resolved_at = await _clock(session, now)
-    if row.action == "close" and row.parent_open_public_id is not None:
-        parent = await session.scalar(
-            select(FuturesKeeperRequest)
-            .where(FuturesKeeperRequest.public_id == row.parent_open_public_id)
-            .execution_options(populate_existing=True)
-        )
-        if parent is not None and parent.status == "closing":
-            parent.status = "open"
     await session.flush()
     return row
 
@@ -790,24 +873,102 @@ async def mark_request_expired(
     *,
     now: datetime | None = None,
 ) -> FuturesKeeperRequest:
-    """Terminally expire an un-opened ``open`` request.
+    """Terminally expire an overdue unbound ``open`` request whose deadline has passed.
+
+    Never expires a request before ``expires_at`` and never expires an open that
+    already bound a ``SENT`` order or entered ``venue_unknown``.
 
     Args:
         session: Caller-owned transaction session.
-        public_id: UUID of the ``open`` request.
+        public_id: UUID of the unbound ``open`` request.
         now: Optional explicit aware UTC resolution timestamp.
 
     Returns:
         Updated row in ``expired`` status.
     """
     row = await _load_locked_request(session, public_id)
-    if row.action != "open" or row.status not in ("queued", "claimed", "venue_unknown"):
+    if (
+        row.action != "open"
+        or row.status not in ("queued", "claimed")
+        or row.first_sent_client_order_id is not None
+        or row.expires_at is None
+    ):
         raise KeeperRequestConflictError(
             REQUEST_INVALID_STATE_TRANSITION,
-            "only queued, claimed, or venue_unknown open requests may expire",
+            "only unbound queued or claimed open requests may expire by deadline",
+        )
+    current = await _clock(session, now)
+    if current < row.expires_at.astimezone(UTC):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "open request has not reached its expires_at deadline yet",
         )
     row.status = "expired"
-    row.resolved_at = await _clock(session, now)
+    row.resolved_at = current
+    await session.flush()
+    return row
+
+
+async def settle_sent_request_no_execution(
+    session: AsyncSession,
+    public_id: str,
+    evidence: ConclusiveNoExecutionEvidence,
+    *,
+    now: datetime | None = None,
+) -> FuturesKeeperRequest:
+    """Settle a bound ``SENT`` or ``venue_unknown`` request using conclusive negative evidence.
+
+    Accepts only fenced proof that either the send was never invoked or Kraken
+    authoritatively reported expiry/refusal with zero execution. Transport timeouts
+    and missing answers are never accepted here and keep the slot occupied.
+
+    Args:
+        session: Caller-owned transaction session.
+        public_id: UUID of the bound ``claimed``, ``closing``, or ``venue_unknown`` request.
+        evidence: Verified :class:`ConclusiveNoExecutionEvidence` matching the bound order.
+        now: Optional explicit aware UTC resolution timestamp.
+
+    Returns:
+        Terminally ``expired`` or ``refused`` request row.
+    """
+    row = await _load_locked_request(session, public_id)
+    if (
+        row.first_sent_client_order_id is None
+        or row.first_sent_client_order_id != evidence.client_order_id
+    ):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "conclusive no-execution evidence must match the request's bound SENT client order ID",
+        )
+    current = await _clock(session, now)
+    if row.action == "open":
+        if row.status not in ("claimed", "venue_unknown") or row.opened_at is not None:
+            raise KeeperRequestConflictError(
+                REQUEST_INVALID_STATE_TRANSITION,
+                "only un-opened claimed or venue_unknown opens accept no-execution settlement",
+            )
+        if evidence.kind == "venue_expired":
+            row.status = "expired"
+            row.refusal_code = None
+        else:
+            row.status = "refused"
+            row.refusal_code = evidence.reason
+        row.resolved_at = current
+        await session.flush()
+        return row
+
+    if row.status not in ("claimed", "closing", "venue_unknown"):
+        raise KeeperRequestConflictError(
+            REQUEST_INVALID_STATE_TRANSITION,
+            "only claimed, closing, or venue_unknown closes accept no-execution settlement",
+        )
+    owned_parent_closing = row.status in ("closing", "venue_unknown")
+    row.status = "refused"
+    row.refusal_code = evidence.reason
+    row.resolved_at = current
+    parent = await _require_closable_parent(session, row.parent_open_public_id)
+    if owned_parent_closing and parent.status == "closing":
+        parent.status = "open"
     await session.flush()
     return row
 
