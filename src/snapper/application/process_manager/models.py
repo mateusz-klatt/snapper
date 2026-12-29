@@ -332,6 +332,9 @@ class ProcessRegistryEntry:
             resolved from ``label:`` at launch. Empty for non-scoped processes.
         seeded_identity_params: Scoped-strategy nested ``params`` keys minted
             once as fresh UUID7s at persistence. Empty for non-scoped processes.
+        source_module: Originating Python module recorded before wrapping
+            (for strategies, the strategy class module rather than
+            ``snapper.strategies.process_wrapper``).
     """
 
     class_ref: type[RegisterableProcess]
@@ -349,6 +352,7 @@ class ProcessRegistryEntry:
     restart_policy: ProcessRestartPolicyEnum = ProcessRestartPolicyEnum.ON_FAILURE
     reference_identity_params: Mapping[str, str] = field(default_factory=dict)
     seeded_identity_params: tuple[str, ...] = ()
+    source_module: str | None = None
 
 
 @dataclass
