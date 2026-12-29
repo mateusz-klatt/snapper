@@ -11586,7 +11586,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if not self._native_order_fill_source_is_implemented():
             return None
         venue_fills = await self._fetch_native_order_fills_safe(
-            exchange_name, exchange_oid, pending.request.instrument
+            exchange_name, exchange_oid, pending.request
         )
         order_exchange = cast(OrderExchange, exchange_name)
         cid = pending.request.client_order_id
@@ -11624,12 +11624,22 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         )
 
     async def _fetch_native_order_fills_safe(
-        self, exchange_name: str, exchange_oid: str, instrument: str
+        self, exchange_name: str, exchange_oid: str, request: OrderRequestData
     ) -> list[VenueOrderFill] | None:
         """Fetch native per-fill records outside ``fill_lock``, returning None on failure."""
         client = self._require_exchange_client()
         try:
-            return await client.get_native_order_fills(exchange_oid, instrument)
+            if (
+                isinstance(client, KrakenExchangeClient)
+                and exchange_name == ExchangeEnum.KRAKEN
+                and request.reduce_only
+                and request.leverage is not None
+                and request.leverage > 1
+            ):
+                return await client.get_native_order_fills(
+                    exchange_oid, request.instrument, confirmed_margin_close=True
+                )
+            return await client.get_native_order_fills(exchange_oid, request.instrument)
         except Exception as exc:
             logger.warning(
                 f"[{exchange_name}] Recon: native order-fills lookup failed for "

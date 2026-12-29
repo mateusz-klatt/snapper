@@ -3453,23 +3453,31 @@ class KrakenExchangeClient(ExchangeClientBase):
     supports_native_order_fills: bool = True
 
     async def get_native_order_fills(
-        self, order_id: str, symbol: str | None = None
+        self, order_id: str, symbol: str | None = None, *, confirmed_margin_close: bool = False
     ) -> list[VenueOrderFill] | None:
         """Read complete per-fill records and native ledger fees for ``order_id``.
 
         Args:
             order_id: Exact Kraken order identifier (``txid``).
-            symbol: Optional native instrument symbol (unused by ``QueryOrders``).
+            symbol: Optional native symbol for matching Kraken's trade pair.
+            confirmed_margin_close: The tracked request was leveraged and reduce-only.
 
         Returns:
             Chronologically ordered :class:`VenueOrderFill` records, or ``None``
             while Kraken's order, trade, or ledger books are incomplete.
         """
-        _ = symbol
+
+        def _resolve_fill_pair(pair: str) -> str | None:
+            """Match the trade's native pair to the instrument on the tracked order."""
+            native = self._resolve_oneshot_open_order_pair(pair)
+            return native if symbol is None or native == symbol else None
+
         return await read_kraken_order_fills(
             self._read_oneshot_private_result,
             order_id,
             self._oneshot_currency_code,
+            resolve_pair=_resolve_fill_pair,
+            confirmed_margin_close=confirmed_margin_close,
         )
 
     async def verify_oneshot_quote_fees(
