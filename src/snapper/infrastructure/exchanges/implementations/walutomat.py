@@ -59,6 +59,8 @@ from loguru import logger
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
+from snapper.application.portfolio.walutomat_venue_scan import history_walks_agree
+from snapper.application.portfolio.walutomat_venue_scan import is_supported_walutomat_decimal
 from snapper.core.json_types import JsonObject
 from snapper.core.json_types import JsonValue
 from snapper.core.numeric import is_positive_finite
@@ -739,31 +741,38 @@ def _parse_native_balance(balance_data: dict[str, Any]) -> NativeBalanceEntry:
     )
 
 
-def _parse_walutomat_decimal(raw: str) -> Decimal:
+def _parse_walutomat_decimal(
+    raw: str,
+    expected_currency: str | None = None,
+) -> Decimal:
     """Parse a Walutomat amount string into an exact Decimal.
 
     Walutomat renders amounts either bare (``"-999.00"``) or suffixed with the
     currency code (``"-432.43 PLN"``); both forms appear in the v2.0.0 spec
     examples. Exactly one numeric token with an optional ALPHABETIC suffix is
-    accepted — any other shape (for example a digit-grouped ``"1 234.56"``)
-    raises rather than silently truncating to the first group, because a wrong
-    parsed amount would feed the anchor composition.
+    accepted — any other shape (for example a digit-grouped ``"1 234.56"``) or
+    an explicit currency suffix contradicting ``expected_currency`` raises
+    rather than silently accepting contradictory units.
 
     Args:
         raw: The venue amount string.
+        expected_currency: Optional uppercase row currency that any suffix must match.
 
     Returns:
         The exact signed amount.
 
     Raises:
         ValueError: If the amount is empty, its numeric token is not a decimal,
-            or the string has extra non-currency tokens.
+            the string has extra non-currency tokens, or its unit contradicts
+            ``expected_currency``.
     """
     tokens = raw.split()
     if not tokens:
         raise ValueError(f"empty Walutomat amount: {raw!r}")
     if len(tokens) > 2 or (len(tokens) == 2 and not tokens[1].isalpha()):
         raise ValueError(f"ambiguous Walutomat amount: {raw!r}")
+    if len(tokens) == 2 and expected_currency is not None and tokens[1] != expected_currency:
+        raise ValueError("Walutomat amount unit does not match row currency")
     try:
         return Decimal(tokens[0])
     except InvalidOperation as exc:
@@ -811,15 +820,18 @@ def _parse_walutomat_history_item(row: dict[str, Any]) -> VenueAccountHistoryIte
     Raises:
         ValueError: If a required field is missing or an amount is malformed.
     """
+    currency = str(row["currency"])
     transaction_id = row.get("transactionId")
     ordered_by = row.get("orderedBy")
     submit_id = row.get("submitId")
     return VenueAccountHistoryItem(
         item_id=int(row["historyItemId"]),
         operation_type=str(row["operationType"]),
-        operation_amount=_parse_walutomat_decimal(row["operationAmount"]),
-        balance_after=_parse_walutomat_decimal(row["balanceAfter"]),
-        currency=str(row["currency"]),
+        operation_amount=_parse_walutomat_decimal(
+            row["operationAmount"], expected_currency=currency
+        ),
+        balance_after=_parse_walutomat_decimal(row["balanceAfter"], expected_currency=currency),
+        currency=currency,
         transaction_id=transaction_id if isinstance(transaction_id, str) else None,
         ordered_by=ordered_by if isinstance(ordered_by, str) else "",
         order_id=_walutomat_operation_detail(row.get("operationDetails"), "orderId"),
@@ -849,6 +861,10 @@ def _validate_raw_walutomat_history_fields(row: dict[str, Any]) -> None:
     raw_op = row.get("operationType")
     if not isinstance(raw_op, str) or not raw_op.strip():
         raise ValueError("Walutomat account history row has invalid operationType")
+    if not isinstance(row.get("operationAmount"), str) or not isinstance(
+        row.get("balanceAfter"), str
+    ):
+        raise ValueError("Walutomat account history row has non-string amount")
     for optional_str_key in ("transactionId", "orderedBy", "submitId"):
         value = row.get(optional_str_key)
         if value is not None and not isinstance(value, str):
@@ -883,46 +899,34 @@ def _parse_timestamped_walutomat_history_item(
     if occurred_at.tzinfo is None:
         raise ValueError("Walutomat account history ts must be timezone-aware")
     item = _parse_walutomat_history_item(row)
-    if not item.operation_amount.is_finite() or not item.balance_after.is_finite():
-        raise ValueError("Walutomat account history row has non-finite decimal amount")
+    if not is_supported_walutomat_decimal(
+        item.operation_amount
+    ) or not is_supported_walutomat_decimal(item.balance_after):
+        raise ValueError("Walutomat account history row has non-finite or out-of-bounds decimal")
     return WalutomatTimestampedHistoryItem(
         item=item,
         occurred_at=occurred_at.astimezone(UTC),
     )
 
 
-def _classify_descending_history_page(
+def _append_descending_history_page(
+    unfiltered_rows: list[WalutomatTimestampedHistoryItem],
     page: list[WalutomatTimestampedHistoryItem],
     previous_item_id: int | None,
-    target_end_item_id: int | None,
-    since_utc: datetime,
-) -> tuple[
-    list[WalutomatTimestampedHistoryItem],
-    list[WalutomatTimestampedHistoryItem],
-    list[WalutomatTimestampedHistoryItem],
-    int | None,
-    bool,
-]:
-    """Validate strictly descending ids and split a page around ``end_item_id`` and ``since``."""
-    newer: list[WalutomatTimestampedHistoryItem] = []
-    in_window: list[WalutomatTimestampedHistoryItem] = []
-    pre_since: list[WalutomatTimestampedHistoryItem] = []
+    target_end_item_id: int,
+) -> tuple[int, bool]:
+    """Validate strictly descending IDs and append one unfiltered page in ledger order."""
     last_id = previous_item_id
     saw_end = False
     for entry in page:
         if last_id is not None and entry.item.item_id >= last_id:
             raise ValueError("Walutomat account history ordering regressed")
         last_id = entry.item.item_id
-        if target_end_item_id is not None and entry.item.item_id > target_end_item_id:
-            newer.append(entry)
-            continue
-        if target_end_item_id is None or entry.item.item_id == target_end_item_id:
+        if entry.item.item_id == target_end_item_id:
             saw_end = True
-        if entry.occurred_at >= since_utc:
-            in_window.append(entry)
-        else:
-            pre_since.append(entry)
-    return newer, in_window, pre_since, last_id, saw_end
+        unfiltered_rows.append(entry)
+    assert last_id is not None
+    return last_id, saw_end
 
 
 def _filled_order_from_history(
@@ -3476,16 +3480,16 @@ class WalutomatExchangeClient(ExchangeClientBase):
             raise ValueError("Walutomat account history result is invalid")
         return [_parse_timestamped_walutomat_history_item(row) for row in payload]
 
-    async def _read_date_from_history_ids(
+    async def _read_date_from_history_rows(
         self,
         client: httpx.AsyncClient,
         since_utc: datetime,
         item_limit: int,
         max_pages: int,
-    ) -> tuple[frozenset[int], bool, int]:
-        """Page inclusive ``dateFrom`` descending history to cover all ``ts >= since_utc`` rows."""
+    ) -> tuple[tuple[WalutomatTimestampedHistoryItem, ...], bool, int]:
+        """Page inclusive ``dateFrom`` descending history retaining full typed rows."""
         wire_since = _format_walutomat_utc(since_utc)
-        seen_ids: set[int] = set()
+        collected: list[WalutomatTimestampedHistoryItem] = []
         cursor: int | None = None
         pages_read = 0
         for _page in range(max_pages):
@@ -3499,10 +3503,10 @@ class WalutomatExchangeClient(ExchangeClientBase):
                 if entry.occurred_at < since_utc:
                     raise ValueError("Walutomat dateFrom history returned a row before dateFrom")
                 cursor = entry.item.item_id
-                seen_ids.add(entry.item.item_id)
+                collected.append(entry)
             if len(page) < item_limit:
-                return frozenset(seen_ids), True, pages_read
-        return frozenset(seen_ids), False, pages_read
+                return tuple(collected), True, pages_read
+        return tuple(collected), False, pages_read
 
     async def read_account_history_back_to(
         self,
@@ -3521,7 +3525,7 @@ class WalutomatExchangeClient(ExchangeClientBase):
             max_pages: Hard page cap per walk bounding REST load (1..250).
 
         Returns:
-            Segmented descending history window read with boundary metadata.
+            Descending history window read preserving exact ledger order and full rows.
         """
         if since.tzinfo is None:
             raise ValueError("Walutomat history scan requires a timezone-aware since bound")
@@ -3531,12 +3535,11 @@ class WalutomatExchangeClient(ExchangeClientBase):
             raise ValueError("Walutomat history scan end_item_id must be positive")
         client = self._require_authenticated()
         since_utc = since.astimezone(UTC)
-        date_from_ids, date_from_exhausted, df_pages = await self._read_date_from_history_ids(
+        date_from_rows, date_from_exhausted, df_pages = await self._read_date_from_history_rows(
             client, since_utc, item_limit, max_pages
         )
-        newer_rows: list[WalutomatTimestampedHistoryItem] = []
-        in_window_rows: list[WalutomatTimestampedHistoryItem] = []
-        pre_since_rows: list[WalutomatTimestampedHistoryItem] = []
+        min_df_id = date_from_rows[-1].item.item_id if date_from_rows else None
+        unfiltered_rows: list[WalutomatTimestampedHistoryItem] = []
         effective_end = end_item_id
         end_found = False
         cursor: int | None = None
@@ -3545,49 +3548,42 @@ class WalutomatExchangeClient(ExchangeClientBase):
             page = await self._read_descending_history_page(client, cursor, item_limit)
             unfiltered_pages += 1
             if not page:
-                target_df_ids = frozenset(
-                    item_id
-                    for item_id in date_from_ids
-                    if effective_end is not None and item_id <= effective_end
-                )
-                df_ok = date_from_exhausted and target_df_ids == frozenset(
-                    row.item.item_id for row in in_window_rows
+                at_or_below = [
+                    row
+                    for row in unfiltered_rows
+                    if effective_end is not None and row.item.item_id <= effective_end
+                ]
+                df_ok = date_from_exhausted and history_walks_agree(
+                    unfiltered_rows, date_from_rows, since_utc
                 )
                 return WalutomatHistoryWindowRead(
-                    rows=tuple(in_window_rows),
-                    newer_rows=tuple(newer_rows),
-                    pre_since_rows=tuple(pre_since_rows),
+                    unfiltered_rows=tuple(unfiltered_rows),
+                    date_from_rows=date_from_rows,
                     end_item_id=effective_end,
                     end_item_found=end_found or effective_end is None,
-                    reached_before_since=bool(pre_since_rows),
+                    reached_before_since=any(row.occurred_at < since_utc for row in at_or_below),
                     reached_genesis=True,
                     pages_read=df_pages + unfiltered_pages,
                     date_from_complete=df_ok,
                 )
             if effective_end is None:
                 effective_end = page[0].item.item_id
-            newer, window, older, cursor, saw_end = _classify_descending_history_page(
-                page, cursor, effective_end, since_utc
+            cursor, saw_end = _append_descending_history_page(
+                unfiltered_rows, page, cursor, effective_end
             )
-            newer_rows.extend(newer)
-            in_window_rows.extend(window)
-            pre_since_rows.extend(older)
             end_found = end_found or saw_end
-            target_df_ids = frozenset(
-                item_id for item_id in date_from_ids if item_id <= effective_end
-            )
-            min_df_id = min(target_df_ids) if target_df_ids else None
+            at_or_below = [row for row in unfiltered_rows if row.item.item_id <= effective_end]
             reached_genesis = len(page) < item_limit
-            reached_before_since = bool(pre_since_rows)
-            covered_df_bound = min_df_id is None or (cursor is not None and cursor <= min_df_id)
-            if reached_genesis or (reached_before_since and covered_df_bound):
-                df_ok = date_from_exhausted and target_df_ids == frozenset(
-                    row.item.item_id for row in in_window_rows
+            reached_before_since = any(row.occurred_at < since_utc for row in at_or_below)
+            tail_below_since = bool(at_or_below) and at_or_below[-1].occurred_at < since_utc
+            covered_df_bound = min_df_id is None or cursor < min_df_id
+            if reached_genesis or (tail_below_since and covered_df_bound):
+                df_ok = date_from_exhausted and history_walks_agree(
+                    unfiltered_rows, date_from_rows, since_utc
                 )
                 return WalutomatHistoryWindowRead(
-                    rows=tuple(in_window_rows),
-                    newer_rows=tuple(newer_rows),
-                    pre_since_rows=tuple(pre_since_rows),
+                    unfiltered_rows=tuple(unfiltered_rows),
+                    date_from_rows=date_from_rows,
                     end_item_id=effective_end,
                     end_item_found=end_found,
                     reached_before_since=reached_before_since,
@@ -3596,9 +3592,8 @@ class WalutomatExchangeClient(ExchangeClientBase):
                     date_from_complete=df_ok,
                 )
         return WalutomatHistoryWindowRead(
-            rows=tuple(in_window_rows),
-            newer_rows=tuple(newer_rows),
-            pre_since_rows=tuple(pre_since_rows),
+            unfiltered_rows=tuple(unfiltered_rows),
+            date_from_rows=date_from_rows,
             end_item_id=effective_end,
             end_item_found=end_found,
             reached_before_since=False,

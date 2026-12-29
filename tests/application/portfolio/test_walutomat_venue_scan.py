@@ -7,12 +7,17 @@ from datetime import timedelta
 from decimal import Context
 from decimal import Decimal
 from decimal import localcontext
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
 
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_CLEAN_VERDICT
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_REFUSED_VERDICT
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SCHEMA
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_SCAN_SINCE
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatActiveOrderEntry
+from snapper.application.portfolio.walutomat_venue_scan import WalutomatBalanceEntry
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestampedHistoryItem
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
@@ -24,6 +29,44 @@ from snapper.data.repository_types import SpotOwnedOrderPopulation
 from snapper.data.repository_types import SpotOwnedOrderRow
 from snapper.data.repository_types import SpotOwnedSubmitCommandRow
 from snapper.infrastructure.exchanges.contracts import VenueAccountHistoryItem
+from snapper.infrastructure.exchanges.implementations.walutomat import WalutomatExchangeClient
+
+
+def _bal(total: str, available: str | None = None, reserved: str = "0.00") -> WalutomatBalanceEntry:
+    """Build a WalutomatBalanceEntry with exact Decimal components."""
+    avail = total if available is None else available
+    return WalutomatBalanceEntry(
+        total=Decimal(total),
+        available=Decimal(avail),
+        reserved=Decimal(reserved),
+    )
+
+
+def _window(
+    unfiltered_rows: tuple[WalutomatTimestampedHistoryItem, ...],
+    *,
+    end_item_id: int | None = 500,
+    end_item_found: bool = True,
+    reached_before_since: bool = True,
+    reached_genesis: bool = False,
+) -> WalutomatHistoryWindowRead:
+    """Build a consistent WalutomatHistoryWindowRead deriving matching date_from_rows."""
+    df_rows = tuple(
+        row
+        for row in unfiltered_rows
+        if row.occurred_at.tzinfo is not None
+        and row.occurred_at.astimezone(UTC) >= WALUTOMAT_SCAN_SINCE
+    )
+    return WalutomatHistoryWindowRead(
+        unfiltered_rows=unfiltered_rows,
+        date_from_rows=df_rows,
+        end_item_id=end_item_id,
+        end_item_found=end_item_found,
+        reached_before_since=reached_before_since,
+        reached_genesis=reached_genesis,
+        pages_read=2,
+        date_from_complete=True,
+    )
 
 
 def _candidate(
@@ -228,7 +271,7 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
         "excluded_client_order_ids": frozenset(),
         "retired_command_public_ids": (),
     }
-    rows = (
+    unfiltered = (
         _with_item(
             _fx_entry(
                 500, datetime(2026, 11, 9, 9, 15, tzinfo=UTC), ("-0.10", "139.80"), "ord-4", None
@@ -280,25 +323,12 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
             _fx_entry(430, datetime(2026, 7, 20, 8, 0, tzinfo=UTC), ("40.00", "90.00"), None, None),
             operation_type="PAYIN",
         ),
-    )
-    pre_since = (
         _with_item(
             _fx_entry(
                 420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("50.00", "50.00"), None, None
             ),
             operation_type="PAYIN",
         ),
-    )
-    history = WalutomatHistoryWindowRead(
-        rows=rows,
-        newer_rows=(),
-        pre_since_rows=pre_since,
-        end_item_id=500,
-        end_item_found=True,
-        reached_before_since=True,
-        reached_genesis=False,
-        pages_read=2,
-        date_from_complete=True,
     )
     return WalutomatVenueScanInput(
         wallet_public_id="wallet-test-1",
@@ -309,23 +339,23 @@ def _clean_four_order_scan_input() -> WalutomatVenueScanInput:
         population=population,
         tip_before_item_id=500,
         tip_after_item_id=500,
-        venue_balances={"EUR": Decimal("139.80"), "PLN": Decimal("0.00")},
+        venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00")},
         active_orders=(),
-        history=history,
+        history=_window(unfiltered),
     )
 
 
-def test_clean_scan_calibrates_all_four_filled_orders_and_matches_repeat_digest() -> None:
-    """Verify two clean runs at the same end item produce identical digests and clean verdict.
+def test_clean_scan_calibrates_all_four_filled_orders_and_records_external_fx_times() -> None:
+    """Verify two clean runs match digests and emit external trade UTC times without IDs.
 
     Given: A bracketed Walutomat scan covering 4 filled API orders, 1 pre-venue
-        interlock-failed command, 2 venue-refused commands, and 1 website trade
-        without a submitId,
+        interlock-failed command, 2 venue-refused commands, and 1 external website
+        MARKET_FX row at ``2026-10-20T12:00:00Z`` without a submitId,
     When: ``evaluate_walutomat_venue_scan`` runs twice and ``verify_two_walutomat_venue_scans``
         compares them,
-    Then: All 4 owned orders calibrate, website trades report no submitId, the
-        verdict states ``these_orders_had_no_effect_on_the_balance`` scoped to
-        ``valid_through_item_id=500``, and both digests match without leaking IDs.
+    Then: All 4 owned orders calibrate, ``external_market_fx_timestamps_utc`` records
+        ``('2026-10-20T12:00:00Z',)`` next to ``external_market_fx_row_count=1``,
+        and both digests match without leaking order IDs, wallet IDs, or amounts.
     """
     scan_input = _clean_four_order_scan_input()
     first = evaluate_walutomat_venue_scan(scan_input)
@@ -342,6 +372,7 @@ def test_clean_scan_calibrates_all_four_filled_orders_and_matches_repeat_digest(
     assert first.pre_venue_failed_command_count == 1
     assert first.scanned_refused_command_count == 2
     assert first.external_market_fx_row_count == 1
+    assert first.external_market_fx_timestamps_utc == ("2026-10-20T12:00:00Z",)
     assert first.external_rows_with_submit_id_count == 0
     assert first.website_or_external_trades_carry_submit_id is False
     assert first.boundary_before_since_item_id == 420
@@ -349,15 +380,485 @@ def test_clean_scan_calibrates_all_four_filled_orders_and_matches_repeat_digest(
     assert verified.both_passes_complete is True
     assert verified.verified_clean is True
     summary = verified.to_public_log_summary()
-    assert summary["verified_clean"] is True
-    assert summary["first_scan"] == first.to_public_log_summary()
-    assert first.to_public_log_summary()["schema"] == WALUTOMAT_SCAN_SCHEMA
-    assert "wallet-test-1" not in str(summary)
-    assert "sub-refused-30" not in str(summary)
+    first_summary = first.to_public_log_summary()
+    assert summary["first_scan"] == first_summary
+    assert first_summary["schema"] == WALUTOMAT_SCAN_SCHEMA
+    assert first_summary["external_market_fx_timestamps_utc"] == ["2026-10-20T12:00:00Z"]
+    rendered = str(summary)
+    assert "wallet-test-1" not in rendered
+    assert "ext-web-1" not in rendered
+    assert "139.80" not in rendered
+
+
+def test_date_from_and_unfiltered_row_content_mismatch_is_refused() -> None:
+    """Verify Finding 1: row field differences or extra dateFrom rows above end refuse.
+
+    Given: A scan where row ``470`` carries ``sub-refused-30`` in ``date_from_rows``
+        while omitting it in ``unfiltered_rows`` (same item IDs), and a second
+        case where ``date_from_rows`` carries an extra row ``520`` above ``end_item_id``,
+    When: ``evaluate_walutomat_venue_scan`` evaluates each history read,
+    Then: The content discrepancy refuses both ``history_gap_or_incomplete`` and
+        ``refused_or_unsettled_submit_id_on_venue``, and the extra row above end
+        refuses ``history_gap_or_incomplete``.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    tampered_df_rows = tuple(
+        (
+            replace(row, item=replace(row.item, submit_id="sub-refused-30"))
+            if row.item.item_id == 470
+            else row
+        )
+        for row in base_input.history.date_from_rows
+    )
+    tampered = replace(
+        base_input,
+        history=replace(base_input.history, date_from_rows=tampered_df_rows),
+    )
+    report = evaluate_walutomat_venue_scan(tampered)
+    assert report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "history_gap_or_incomplete" in report.refusals
+    assert "refused_or_unsettled_submit_id_on_venue" in report.refusals
+    assert report.reads_complete is False
+
+    unexpected_above_end = _fx_entry(
+        520,
+        datetime(2026, 11, 10, 12, 0, tzinfo=UTC),
+        ("1.00", "140.80"),
+        "ext-520",
+        None,
+    )
+    extra_df = replace(
+        base_input,
+        history=replace(
+            base_input.history,
+            date_from_rows=(unexpected_above_end, *base_input.history.date_from_rows),
+        ),
+    )
+    extra_report = evaluate_walutomat_venue_scan(extra_df)
+    assert "history_gap_or_incomplete" in extra_report.refusals
+
+
+def test_genesis_with_old_refused_command_and_pre_since_submit_id_echo_is_refused() -> None:
+    """Verify Findings 2 & 7: pre-since refused commands and pre-since submitId echoes refuse.
+
+    Given: A genesis-complete scan (preserving zero opening balance) with a local
+        rejected command predating ``since`` whose ``submitId`` is echoed on a
+        ``pre_since`` ``MARKET_FX`` row, plus a second case where an in-window
+        refused command's ``submitId`` appears on a ``pre_since`` row,
+    When: ``evaluate_walutomat_venue_scan`` evaluates both cases,
+    Then: The first refuses both ``refused_command_older_than_scan_window`` and
+        ``refused_or_unsettled_submit_id_on_venue``, and the second refuses
+        ``refused_or_unsettled_submit_id_on_venue``.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    old_refused = _refused_command(
+        95,
+        "rejected",
+        "order_rejected",
+        datetime(2026, 7, 18, 22, 0, tzinfo=UTC),
+    )
+    pre_since_echo = _fx_entry(
+        420,
+        datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
+        ("50.00", "50.00"),
+        "ext-old-fx",
+        "sub-refused-95",
+    )
+    unfiltered_with_old_fx = (*base_input.history.unfiltered_rows[:-1], pre_since_echo)
+    false_clean_attempt = replace(
+        base_input,
+        population={
+            **base_input.population,
+            "commands": (*base_input.population["commands"], old_refused),
+        },
+        history=_window(unfiltered_with_old_fx, reached_genesis=True),
+    )
+    report = evaluate_walutomat_venue_scan(false_clean_attempt)
+    assert report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "refused_command_older_than_scan_window" in report.refusals
+    assert "refused_or_unsettled_submit_id_on_venue" in report.refusals
+
+    in_window_cmd_on_old_row = _fx_entry(
+        420,
+        datetime(2026, 7, 18, 23, 0, tzinfo=UTC),
+        ("50.00", "50.00"),
+        "ext-old-fx-2",
+        "sub-refused-30",
+    )
+    second_attempt = replace(
+        base_input,
+        history=_window(
+            (*base_input.history.unfiltered_rows[:-1], in_window_cmd_on_old_row),
+            reached_genesis=True,
+        ),
+    )
+    second_report = evaluate_walutomat_venue_scan(second_attempt)
+    assert second_report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "refused_or_unsettled_submit_id_on_venue" in second_report.refusals
+
+
+async def test_non_monotone_timestamp_adapter_read_passes_clean_in_true_descending_id_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Finding 3: adapter output with non-monotone (item_id, ts) folds cleanly at tip.
+
+    Given: ``WalutomatExchangeClient.read_account_history_back_to`` paging a current
+        tip ``500`` where ID ``420`` has ``ts < since`` between in-window IDs
+        ``500`` and ``410``, followed by pre-since ID ``400`` (whose running
+        ``balanceAfter`` chain ``100 -> 90 -> 60 -> 50`` holds only in true
+        descending ID order ``500, 420, 410, 400``),
+    When: The adapter output is evaluated twice through ``evaluate_walutomat_venue_scan``,
+    Then: Both passes preserve ``500, 420, 410, 400``, fold the balance chain cleanly,
+        and produce ``verified_clean=True``.
+    """
+    client = WalutomatExchangeClient()
+    row_500 = {
+        "historyItemId": 500,
+        "ts": "2026-11-09T10:00:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "100.00 EUR",
+        "currency": "EUR",
+        "submitId": "sub-filled-1",
+        "orderedBy": "API/key",
+        "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+    }
+    row_420_old = {
+        "historyItemId": 420,
+        "ts": "2026-07-18T23:59:59Z",
+        "operationType": "PAYIN",
+        "operationAmount": "30.00 EUR",
+        "balanceAfter": "90.00 EUR",
+        "currency": "EUR",
+    }
+    row_410_in_window = {
+        "historyItemId": 410,
+        "ts": "2026-07-19T00:05:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "60.00 EUR",
+        "currency": "EUR",
+    }
+    row_400_old = {
+        "historyItemId": 400,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00 EUR",
+        "balanceAfter": "50.00 EUR",
+        "currency": "EUR",
+    }
+    queue = [
+        {"success": True, "result": [row_500, row_410_in_window]},
+        {"success": True, "result": []},
+        {"success": True, "result": [row_500, row_420_old]},
+        {"success": True, "result": [row_410_in_window, row_400_old]},
+    ]
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        assert url and headers["X-API-Key"] == "k"
+        payload = queue.pop(0)
+        return SimpleNamespace(raise_for_status=lambda: None, json=lambda: payload)
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda endpoint, body: {"X-API-Key": "k"})
+
+    window = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, end_item_id=500, item_limit=2, max_pages=5
+    )
+    assert [row.item.item_id for row in window.unfiltered_rows] == [500, 420, 410, 400]
+    population: SpotOwnedOrderPopulation = {
+        "owned_order_ids": frozenset({"ord-1"}),
+        "resolved_orders": ({"order_public_id": "order-pub-1", "exchange_order_id": "ord-1"},),
+        "unresolved_lineage": (),
+        "blocked_order_ids": frozenset(),
+        "other_exchange_unidentified_orders": (),
+        "commands": (_settled_command(1),),
+        "excluded_command_public_ids": frozenset(),
+        "excluded_client_order_ids": frozenset(),
+        "retired_command_public_ids": (),
+    }
+    scan_input = WalutomatVenueScanInput(
+        wallet_public_id="wallet-test-1",
+        credential_public_id="cred-test-1",
+        credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+        credential_type="rsa_pem",
+        mode="live",
+        population=population,
+        tip_before_item_id=500,
+        tip_after_item_id=500,
+        venue_balances={"EUR": _bal("100.00")},
+        active_orders=(),
+        history=window,
+    )
+    first = evaluate_walutomat_venue_scan(scan_input)
+    second = evaluate_walutomat_venue_scan(scan_input)
+    verified = verify_two_walutomat_venue_scans(first, second)
+    assert first.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert verified.verified_clean is True
+
+
+def test_missing_touched_currency_balance_and_reserved_funds_without_orders_refuse() -> None:
+    """Verify Finding 4: omitted currency balance, negative prior, and reserved funds refuse.
+
+    Given: Scans where (a) ``PLN`` is absent from ``venue_balances`` while a ``PLN``
+        payout ends at ``balanceAfter=0``, (b) a row implies a negative prior cash
+        balance, (c) ``EUR`` has ``total=10, available=6, reserved=4`` with no active
+        orders, and (d) ``available + reserved != total``,
+    When: ``evaluate_walutomat_venue_scan`` runs on each case,
+    Then: Missing ``PLN`` and negative prior refuse ``history_balance_chain_mismatch``,
+        unexplained reservation refuses ``reserved_funds_present``, and mismatched
+        split refuses ``balance_split_inconsistent``.
+    """
+    base_input = _clean_four_order_scan_input()
+    assert base_input.history is not None
+    pln_payout = _with_item(
+        _fx_entry(
+            475,
+            datetime(2026, 10, 21, 9, 0, tzinfo=UTC),
+            ("-100.00", "0.00"),
+            None,
+            None,
+        ),
+        operation_type="PAYOUT",
+        currency="PLN",
+    )
+    rows_with_pln = (
+        *base_input.history.unfiltered_rows[:3],
+        pln_payout,
+        *base_input.history.unfiltered_rows[3:],
+    )
+    missing_pln_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80")},
+            history=_window(rows_with_pln),
+        )
+    )
+    assert missing_pln_report.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "history_balance_chain_mismatch" in missing_pln_report.refusals
+
+    explicit_pln_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80"), "PLN": _bal("0.00")},
+            history=_window(rows_with_pln),
+        )
+    )
+    assert explicit_pln_report.verdict == WALUTOMAT_CLEAN_VERDICT
+
+    negative_prior_row = _with_item(
+        _fx_entry(420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("80.00", "50.00"), None, None),
+        operation_type="PAYIN",
+    )
+    neg_prior_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            history=_window((*base_input.history.unfiltered_rows[:-1], negative_prior_row)),
+        )
+    )
+    assert "history_balance_chain_mismatch" in neg_prior_report.refusals
+
+    reserved_no_orders = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={
+                "EUR": _bal("139.80"),
+                "CHF": _bal("10.00", available="6.00", reserved="4.00"),
+            },
+            active_orders=(),
+        )
+    )
+    assert reserved_no_orders.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "reserved_funds_present" in reserved_no_orders.refusals
+
+    bad_split = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80", available="100.00", reserved="10.00")},
+        )
+    )
+    assert "balance_split_inconsistent" in bad_split.refusals
+    assert bad_split.reads_complete is False
+
+
+def test_pre_since_boundary_row_mutation_changes_scan_digest() -> None:
+    """Verify Finding 5: mutating a pre-since boundary row changes ``scan_digest``.
+
+    Given: Two non-genesis clean scans differing only in ``operation_amount`` on
+        pre-since boundary row ``420`` (``50.00`` vs ``30.00``, both keeping
+        ``balance_after=50.00``),
+    When: Both scans are evaluated and compared via ``verify_two_walutomat_venue_scans``,
+    Then: Both scans are individually valid, their ``scan_digest`` values differ,
+        and ``repeat_digest_matched`` / ``verified_clean`` are ``False``.
+    """
+    first_input = _clean_four_order_scan_input()
+    assert first_input.history is not None
+    altered_boundary = _with_item(
+        _fx_entry(420, datetime(2026, 7, 18, 23, 0, tzinfo=UTC), ("30.00", "50.00"), None, None),
+        operation_type="PAYIN",
+    )
+    second_input = replace(
+        first_input,
+        history=_window((*first_input.history.unfiltered_rows[:-1], altered_boundary)),
+    )
+    first = evaluate_walutomat_venue_scan(first_input)
+    second = evaluate_walutomat_venue_scan(second_input)
+    verified = verify_two_walutomat_venue_scans(first, second)
+
+    assert first.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert second.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert first.scan_digest != second.scan_digest
+    assert verified.repeat_digest_matched is False
+    assert verified.verified_clean is False
+
+
+def test_high_precision_balances_do_not_collide_under_narrow_ambient_context() -> None:
+    """Verify Finding 9: 29-digit balances keep distinct digests and out-of-range decimals refuse.
+
+    Given: Untouched ``CHF`` balances ``10000000000000000000000000000`` and
+        ``10000000000000000000000000001`` evaluated under an ambient 5-digit
+        ``decimal`` context, plus an out-of-bounds 40-digit balance,
+    When: ``evaluate_walutomat_venue_scan`` evaluates each scan,
+    Then: The 29-digit balances both pass cleanly with distinct digests, while
+        the 40-digit balance refuses ``malformed_venue_payload``.
+    """
+    base_input = _clean_four_order_scan_input()
+    with localcontext(Context(prec=5)):
+        chf_low = evaluate_walutomat_venue_scan(
+            replace(
+                base_input,
+                venue_balances={
+                    "EUR": _bal("139.80"),
+                    "CHF": _bal("10000000000000000000000000000"),
+                },
+            )
+        )
+        chf_high = evaluate_walutomat_venue_scan(
+            replace(
+                base_input,
+                venue_balances={
+                    "EUR": _bal("139.80"),
+                    "CHF": _bal("10000000000000000000000000001"),
+                },
+            )
+        )
+        scientific_hundred = evaluate_walutomat_venue_scan(
+            replace(
+                base_input,
+                venue_balances={"EUR": _bal("139.80"), "CHF": _bal("1E+2")},
+            )
+        )
+        fixed_hundred = evaluate_walutomat_venue_scan(
+            replace(
+                base_input,
+                venue_balances={"EUR": _bal("139.80"), "CHF": _bal("100.00")},
+            )
+        )
+    assert chf_low.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert chf_high.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert chf_low.scan_digest != chf_high.scan_digest
+    assert verify_two_walutomat_venue_scans(chf_low, chf_high).repeat_digest_matched is False
+    assert scientific_hundred.scan_digest == fixed_hundred.scan_digest
+
+    forty_digits = "1" + ("0" * 39)
+    oversized = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            venue_balances={"EUR": _bal("139.80"), "CHF": _bal(forty_digits)},
+        )
+    )
+    assert oversized.verdict == WALUTOMAT_REFUSED_VERDICT
+    assert "malformed_venue_payload" in oversized.refusals
+
+
+def test_candidate_versions_events_audit_and_scope_bind_into_digest() -> None:
+    """Verify Finding 10: candidate event/version/audit mutations change digest and bad scope fails.
+
+    Given: Two clean scans differing only in a refused command's ``audit.last_error``
+        or ``venue_events[0].received_at``, plus variants with off-wallet command
+        scope and naive candidate timestamps,
+    When: ``evaluate_walutomat_venue_scan`` evaluates each variant,
+    Then: Every candidate fact mutation changes ``scan_digest``, off-scope commands
+        refuse ``order_lineage_incomplete``, and naive candidate timestamps refuse
+        ``malformed_venue_payload``.
+    """
+    base_input = _clean_four_order_scan_input()
+    baseline = evaluate_walutomat_venue_scan(base_input)
+
+    cmd_30 = base_input.population["commands"][5]
+    assert cmd_30["candidate"] is not None
+    altered_cand: SpotNeverSubmittedCandidate = {
+        **cmd_30["candidate"],
+        "audit": {**cmd_30["candidate"]["audit"], "last_error": "order_rejected_v2"},
+    }
+    altered_cmd: SpotOwnedSubmitCommandRow = {**cmd_30, "candidate": altered_cand}
+    altered_pop: SpotOwnedOrderPopulation = {
+        **base_input.population,
+        "commands": (
+            *base_input.population["commands"][:5],
+            altered_cmd,
+            base_input.population["commands"][6],
+        ),
+    }
+    mutated = evaluate_walutomat_venue_scan(replace(base_input, population=altered_pop))
+    assert mutated.verdict == WALUTOMAT_CLEAN_VERDICT
+    assert mutated.scan_digest != baseline.scan_digest
+
+    off_wallet_cmd: SpotOwnedSubmitCommandRow = {
+        **base_input.population["commands"][0],
+        "wallet_public_id": "other-wallet",
+    }
+    off_scope_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            population={
+                **base_input.population,
+                "commands": (off_wallet_cmd, *base_input.population["commands"][1:]),
+            },
+        )
+    )
+    assert "order_lineage_incomplete" in off_scope_report.refusals
+
+    naive_acked_cmd: SpotOwnedSubmitCommandRow = {
+        **base_input.population["commands"][0],
+        "acked_at": datetime(2026, 9, 1, 10, 0),
+    }
+    naive_acked_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            population={
+                **base_input.population,
+                "commands": (naive_acked_cmd, *base_input.population["commands"][1:]),
+            },
+        )
+    )
+    assert "malformed_venue_payload" in naive_acked_report.refusals
+
+    naive_cand: SpotNeverSubmittedCandidate = {
+        **cmd_30["candidate"],
+        "audit": {**cmd_30["candidate"]["audit"], "created_at": datetime(2026, 7, 26, 15, 1)},
+    }
+    naive_cand_report = evaluate_walutomat_venue_scan(
+        replace(
+            base_input,
+            population={
+                **base_input.population,
+                "commands": (
+                    *base_input.population["commands"][:5],
+                    {**cmd_30, "candidate": naive_cand},
+                    base_input.population["commands"][6],
+                ),
+            },
+        )
+    )
+    assert "malformed_venue_payload" in naive_cand_report.refusals
 
 
 def test_foreign_order_reusing_known_settled_submit_id_is_refused() -> None:
-    """Verify Point 1: a foreign order carrying one of our settled submitIds refuses.
+    """Verify a foreign order carrying one of our settled submitIds refuses.
 
     Given: The clean 4-order fixture modified so ``ext-web-1`` echoes
         ``sub-filled-1`` (which belongs exclusively to ``ord-1``),
@@ -373,12 +874,9 @@ def test_foreign_order_reusing_known_settled_submit_id_is_refused() -> None:
             if row.item.item_id == 470
             else row
         )
-        for row in base_input.history.rows
+        for row in base_input.history.unfiltered_rows
     )
-    hijacked = replace(
-        base_input,
-        history=replace(base_input.history, rows=hijacked_rows),
-    )
+    hijacked = replace(base_input, history=_window(hijacked_rows))
     report = evaluate_walutomat_venue_scan(hijacked)
 
     assert report.verdict == WALUTOMAT_REFUSED_VERDICT
@@ -387,22 +885,20 @@ def test_foreign_order_reusing_known_settled_submit_id_is_refused() -> None:
 
 
 def test_untouched_currency_balance_and_credential_revision_bind_into_digest() -> None:
-    """Verify Points 2 & 4: untouched CHF 10 vs 20, key revision, or order list changes digest.
+    """Verify untouched CHF 10 vs 20, key revision, or missing key binds/refuses.
 
-    Given: Two clean scans at the same ``end_item_id=500`` differing only in an
-        untouched ``CHF`` balance (``10`` vs ``20``), credential revision
-        timestamp, or missing credential revision,
+    Given: Two clean scans differing only in an untouched ``CHF`` balance
+        (``10`` vs ``20``), a rotated credential timestamp, and a missing revision,
     When: Both scans are evaluated and compared,
     Then: Untouched balance or key-revision differences produce distinct
-        ``scan_digest`` values (``repeat_digest_matched=False``), and missing
-        credential revision refuses ``credential_revision_unavailable``.
+        ``scan_digest`` values, and missing revision refuses.
     """
     base_input = _clean_four_order_scan_input()
     chf_ten = evaluate_walutomat_venue_scan(
-        replace(base_input, venue_balances={"EUR": Decimal("139.80"), "CHF": Decimal("10.00")})
+        replace(base_input, venue_balances={"EUR": _bal("139.80"), "CHF": _bal("10.00")})
     )
     chf_twenty = evaluate_walutomat_venue_scan(
-        replace(base_input, venue_balances={"EUR": Decimal("139.80"), "CHF": Decimal("20.00")})
+        replace(base_input, venue_balances={"EUR": _bal("139.80"), "CHF": _bal("20.00")})
     )
     verified = verify_two_walutomat_venue_scans(chf_ten, chf_twenty)
 
@@ -428,27 +924,22 @@ def test_untouched_currency_balance_and_credential_revision_bind_into_digest() -
 
 
 def test_nan_in_oldest_row_and_malformed_payloads_fail_closed() -> None:
-    """Verify Point 3: NaN in the oldest boundary row and malformed fields refuse.
+    """Verify NaN, oversized exponents, and malformed fields fail closed.
 
-    Given: Scans with ``Decimal('NaN')`` on the oldest ``pre_since_rows`` entry,
-        invalid balance currencies, blank wallet IDs, naive ``since``, and
-        duplicate active order IDs,
+    Given: Scans with ``Decimal('NaN')`` on the oldest pre-since row, oversized
+        exponents, invalid balance currencies, blank wallet IDs, naive timestamps,
+        and duplicate active order IDs,
     When: ``evaluate_walutomat_venue_scan`` and ``_step_balances_backwards`` run,
     Then: Every malformed input refuses ``malformed_venue_payload`` and
         ``_step_balances_backwards`` returns ``False``.
     """
     base_input = _clean_four_order_scan_input()
     assert base_input.history is not None
-    nan_oldest = replace(
-        base_input.history.pre_since_rows[0],
-        item=replace(
-            base_input.history.pre_since_rows[0].item,
-            operation_amount=Decimal("NaN"),
-        ),
-    )
+    oldest = base_input.history.unfiltered_rows[-1]
+    nan_oldest = replace(oldest, item=replace(oldest.item, operation_amount=Decimal("NaN")))
     nan_input = replace(
         base_input,
-        history=replace(base_input.history, pre_since_rows=(nan_oldest,)),
+        history=_window((*base_input.history.unfiltered_rows[:-1], nan_oldest)),
     )
     nan_report = evaluate_walutomat_venue_scan(nan_input)
     assert nan_report.verdict == WALUTOMAT_REFUSED_VERDICT
@@ -457,24 +948,26 @@ def test_nan_in_oldest_row_and_malformed_payloads_fail_closed() -> None:
 
     _, step_ok = _step_balances_backwards((nan_oldest,), {"EUR": Decimal("50.00")})
     assert step_ok is False
+    _, bad_start_ok = _step_balances_backwards((oldest,), {"EUR": Decimal("-1.00")})
+    assert bad_start_ok is False
 
-    overflow_item = replace(
-        base_input.history.pre_since_rows[0],
+    max_supported = Decimal("9" * 38)
+    overflow_prior_row = replace(
+        oldest,
         item=replace(
-            base_input.history.pre_since_rows[0].item,
-            balance_after=Decimal("1E+1000000"),
-            operation_amount=Decimal("-9E+999999"),
+            oldest.item,
+            balance_after=max_supported,
+            operation_amount=Decimal("-1"),
         ),
     )
-    with localcontext(Context(prec=5, Emax=10, Emin=-10, traps=[])):
-        _, prior_ok = _step_balances_backwards((overflow_item,), {"EUR": Decimal("1E+1000000")})
+    _, prior_ok = _step_balances_backwards((overflow_prior_row,), {"EUR": max_supported})
     assert prior_ok is False
 
     bad_wallet = evaluate_walutomat_venue_scan(replace(base_input, wallet_public_id=" "))
     assert "malformed_venue_payload" in bad_wallet.refusals
 
     bad_balance_ccy = evaluate_walutomat_venue_scan(
-        replace(base_input, venue_balances={"eur": Decimal("139.80")})
+        replace(base_input, venue_balances={"eur": _bal("139.80")})
     )
     assert "malformed_venue_payload" in bad_balance_ccy.refusals
 
@@ -497,7 +990,7 @@ def test_nan_in_oldest_row_and_malformed_payloads_fail_closed() -> None:
 
 
 def test_pinned_end_behind_tip_refuses_clean_and_detects_refused_submit_id_in_newer_rows() -> None:
-    """Verify Point 7: historical cutoffs behind tip refuse clean and inspect newer rows.
+    """Verify historical cutoffs behind tip refuse clean and inspect newer rows.
 
     Given: A scan pinned to ``end_item_id=500`` after item ``510`` arrived, first
         as an external PAYIN and second echoing ``sub-refused-30``, plus a broken
@@ -518,8 +1011,8 @@ def test_pinned_end_behind_tip_refuses_clean_and_detects_refused_submit_id_in_ne
         base_input,
         tip_before_item_id=510,
         tip_after_item_id=510,
-        venue_balances={"EUR": Decimal("144.80")},
-        history=replace(base_input.history, newer_rows=(newer_payin,)),
+        venue_balances={"EUR": _bal("144.80")},
+        history=_window((newer_payin, *base_input.history.unfiltered_rows), end_item_id=500),
     )
     report = evaluate_walutomat_venue_scan(behind_tip)
     assert report.verdict == WALUTOMAT_REFUSED_VERDICT
@@ -538,21 +1031,21 @@ def test_pinned_end_behind_tip_refuses_clean_and_detects_refused_submit_id_in_ne
     late_refused_report = evaluate_walutomat_venue_scan(
         replace(
             behind_tip,
-            history=replace(base_input.history, newer_rows=(newer_refused,)),
+            history=_window((newer_refused, *base_input.history.unfiltered_rows), end_item_id=500),
         )
     )
     assert "refused_or_unsettled_submit_id_on_venue" in late_refused_report.refusals
 
     broken_newer = evaluate_walutomat_venue_scan(
-        replace(behind_tip, venue_balances={"EUR": Decimal("999.00")})
+        replace(behind_tip, venue_balances={"EUR": _bal("999.00")})
     )
     assert "history_balance_chain_mismatch" in broken_newer.refusals
 
 
 def test_genesis_window_including_short_page_with_pre_since_rows_enforces_zero_seed() -> None:
-    """Verify Point 6: genesis-reaching scans (with or without pre-since rows) fold to zero.
+    """Verify genesis-reaching scans (with or without pre-since rows) fold to zero.
 
-    Given: A scan with ``reached_genesis=True`` and ``pre_since_rows`` present,
+    Given: A scan with ``reached_genesis=True`` and ``pre_since`` rows present,
     When: Evaluated once with exact zero-seed balances and once where the oldest
         pre-since row leaves a non-zero prior balance,
     Then: Zero-seed genesis passes while a non-zero prior balance refuses
@@ -560,10 +1053,9 @@ def test_genesis_window_including_short_page_with_pre_since_rows_enforces_zero_s
     """
     base_input = _clean_four_order_scan_input()
     assert base_input.history is not None
-    genesis_history = replace(base_input.history, reached_genesis=True)
     genesis_with_pre_since = replace(
         base_input,
-        history=genesis_history,
+        history=_window(base_input.history.unfiltered_rows, reached_genesis=True),
     )
     assert evaluate_walutomat_venue_scan(genesis_with_pre_since).verdict == WALUTOMAT_CLEAN_VERDICT
 
@@ -573,9 +1065,9 @@ def test_genesis_window_including_short_page_with_pre_since_rows_enforces_zero_s
     )
     bad_short_genesis = replace(
         genesis_with_pre_since,
-        history=replace(
-            genesis_history,
-            pre_since_rows=(nonzero_prior_pre_since,),
+        history=_window(
+            (*base_input.history.unfiltered_rows[:-1], nonzero_prior_pre_since),
+            reached_genesis=True,
         ),
     )
     bad_report = evaluate_walutomat_venue_scan(bad_short_genesis)
@@ -584,7 +1076,7 @@ def test_genesis_window_including_short_page_with_pre_since_rows_enforces_zero_s
 
 
 def test_control_calibration_refuses_missing_duplicate_or_mismatched_submit_id() -> None:
-    """Verify Point 2 control refuses missing, duplicate, blank, or mismatched submitId echoes.
+    """Verify control refuses missing, duplicate, blank, or mismatched submitId echoes.
 
     Given: Variants breaking owned-order calibration (empty owned set, two
         commands on one order, two orders sharing one submitId, blank settled
@@ -655,16 +1147,15 @@ def test_control_calibration_refuses_missing_duplicate_or_mismatched_submit_id()
     uncalibrated_ord1 = evaluate_walutomat_venue_scan(
         replace(
             blank_cid_input,
-            history=replace(
-                base_input.history,
-                rows=tuple(
+            history=_window(
+                tuple(
                     (
                         replace(row, item=replace(row.item, submit_id=None))
                         if row.item.order_id == "ord-1"
                         else row
                     )
-                    for row in base_input.history.rows
-                ),
+                    for row in base_input.history.unfiltered_rows
+                )
             ),
         )
     )
@@ -672,27 +1163,21 @@ def test_control_calibration_refuses_missing_duplicate_or_mismatched_submit_id()
 
     wrong_echo_rows = (
         replace(
-            base_input.history.rows[0],
-            item=replace(base_input.history.rows[0].item, submit_id="sub-filled-1"),
+            base_input.history.unfiltered_rows[0],
+            item=replace(base_input.history.unfiltered_rows[0].item, submit_id="sub-filled-1"),
         ),
-        *base_input.history.rows[1:],
+        *base_input.history.unfiltered_rows[1:],
     )
-    wrong_echo_input = replace(
-        base_input,
-        history=replace(base_input.history, rows=wrong_echo_rows),
-    )
+    wrong_echo_input = replace(base_input, history=_window(wrong_echo_rows))
     assert (
         "control_submit_id_echo_unproven"
         in evaluate_walutomat_venue_scan(wrong_echo_input).refusals
     )
 
     missing_order_rows = tuple(
-        row for row in base_input.history.rows if row.item.order_id != "ord-3"
+        row for row in base_input.history.unfiltered_rows if row.item.order_id != "ord-3"
     )
-    missing_order_input = replace(
-        base_input,
-        history=replace(base_input.history, rows=missing_order_rows),
-    )
+    missing_order_input = replace(base_input, history=_window(missing_order_rows))
     assert (
         "control_submit_id_echo_unproven"
         in evaluate_walutomat_venue_scan(missing_order_input).refusals
@@ -704,9 +1189,8 @@ def test_submit_id_and_order_id_refusals_on_history_rows_and_active_orders() -> 
 
     Given: A scan containing a website trade with an unexpected submitId, a row
         echoing a refused submitId, missing orderIds on MARKET_FX and COMMISSION,
-        an orphan COMMISSION orderId, an API-attributed unknown orderId, a
-        blocked orderId, a correcting entry, PAYIN rows with orderIds, an OTHER
-        operation, and active orders,
+        an orphan COMMISSION orderId, a truncated pre-since COMMISSION, blocked
+        and owned PAYIN orderIds, an OTHER operation, and active orders,
     When: ``evaluate_walutomat_venue_scan`` runs,
     Then: Every corresponding named refusal is reported and
         ``website_or_external_trades_carry_submit_id`` is True.
@@ -714,6 +1198,7 @@ def test_submit_id_and_order_id_refusals_on_history_rows_and_active_orders() -> 
     base_input = _clean_four_order_scan_input()
     assert base_input.history is not None
     ts = datetime(2026, 11, 1, 12, 0, tzinfo=UTC)
+    old_ts = datetime(2026, 7, 18, 22, 0, tzinfo=UTC)
     extra_rows = (
         _with_item(
             _fx_entry(600, ts, ("0.00", "139.80"), "ext-web-submit", "web-generated-submit-id"),
@@ -745,6 +1230,10 @@ def test_submit_id_and_order_id_refusals_on_history_rows_and_active_orders() -> 
             _fx_entry(593, ts, ("0.00", "139.80"), None, None),
             operation_type="OTHER",
         ),
+    )
+    tail_old_commission = _with_item(
+        _fx_entry(410, old_ts, ("0.00", "0.00"), "pre-since-split-order", None),
+        operation_type="COMMISSION",
     )
     active_orders = (
         WalutomatActiveOrderEntry(
@@ -780,10 +1269,9 @@ def test_submit_id_and_order_id_refusals_on_history_rows_and_active_orders() -> 
             ),
         },
         active_orders=active_orders,
-        history=replace(
-            base_input.history,
+        history=_window(
+            (*extra_rows, *base_input.history.unfiltered_rows, tail_old_commission),
             end_item_id=600,
-            rows=(*extra_rows, *base_input.history.rows),
         ),
     )
     report = evaluate_walutomat_venue_scan(noisy_input)
@@ -880,8 +1368,8 @@ def test_refused_command_age_and_missing_evidence_refusals() -> None:
     )
     aged_report = evaluate_walutomat_venue_scan(aged_input)
     assert {
-        "history_gap_or_incomplete",
         "refused_command_newer_than_history_tip",
+        "refused_command_older_than_scan_window",
         "unexplained_command_present",
         "unsettled_command_missing_submit_id",
     }.issubset(set(aged_report.refusals))
@@ -891,9 +1379,8 @@ def test_refused_command_age_and_missing_evidence_refusals() -> None:
         tip_before_item_id=None,
         tip_after_item_id=None,
         history=WalutomatHistoryWindowRead(
-            rows=(),
-            newer_rows=(),
-            pre_since_rows=(),
+            unfiltered_rows=(),
+            date_from_rows=(),
             end_item_id=None,
             end_item_found=True,
             reached_before_since=False,
@@ -911,7 +1398,8 @@ def test_history_structure_and_balance_chain_edge_cases() -> None:
 
     Given: History windows with incomplete dateFrom, unreached bounds, non-empty
         rows when tip_after is None, tip mismatch, non-decreasing item IDs, None
-        end_item_id, misplaced segment timestamps, and mid-chain balance mismatch,
+        end_item_id, missing end row, wrong reached_before_since flag, and mid-chain
+        balance mismatch,
     When: ``evaluate_walutomat_venue_scan`` runs on each case,
     Then: Malformed structures refuse ``history_gap_or_incomplete`` and broken
         balances refuse ``history_balance_chain_mismatch``.
@@ -938,15 +1426,15 @@ def test_history_structure_and_balance_chain_edge_cases() -> None:
     assert "history_gap_or_incomplete" in evaluate_walutomat_venue_scan(tip_mismatch).refusals
 
     regressed_rows = (
-        base_input.history.rows[1],
-        base_input.history.rows[0],
-        *base_input.history.rows[2:],
+        base_input.history.unfiltered_rows[1],
+        base_input.history.unfiltered_rows[0],
+        *base_input.history.unfiltered_rows[2:],
     )
     regressed = replace(
         base_input,
         tip_before_item_id=490,
         tip_after_item_id=490,
-        history=replace(base_input.history, end_item_id=490, rows=regressed_rows),
+        history=_window(regressed_rows, end_item_id=490),
     )
     assert "history_gap_or_incomplete" in evaluate_walutomat_venue_scan(regressed).refusals
 
@@ -956,17 +1444,19 @@ def test_history_structure_and_balance_chain_edge_cases() -> None:
     )
     assert "history_gap_or_incomplete" in evaluate_walutomat_venue_scan(end_none).refusals
 
-    misplaced_pre_since = replace(
+    missing_pinned_end = replace(
         base_input,
-        history=replace(
-            base_input.history,
-            pre_since_rows=(
-                replace(base_input.history.pre_since_rows[0], occurred_at=WALUTOMAT_SCAN_SINCE),
-            ),
-        ),
+        history=replace(base_input.history, end_item_id=495),
+    )
+    assert "history_gap_or_incomplete" in evaluate_walutomat_venue_scan(missing_pinned_end).refusals
+
+    wrong_before_since_flag = replace(
+        base_input,
+        history=replace(base_input.history, reached_before_since=False, reached_genesis=True),
     )
     assert (
-        "history_gap_or_incomplete" in evaluate_walutomat_venue_scan(misplaced_pre_since).refusals
+        "history_gap_or_incomplete"
+        in evaluate_walutomat_venue_scan(wrong_before_since_flag).refusals
     )
 
     tip_advanced_but_structure_ok = replace(base_input, tip_before_item_id=499)
@@ -975,7 +1465,7 @@ def test_history_structure_and_balance_chain_edge_cases() -> None:
         in evaluate_walutomat_venue_scan(tip_advanced_but_structure_ok).refusals
     )
 
-    broken_balance = replace(base_input, venue_balances={"EUR": Decimal("999.99")})
+    broken_balance = replace(base_input, venue_balances={"EUR": _bal("999.99")})
     broken_report = evaluate_walutomat_venue_scan(broken_balance)
     assert "history_balance_chain_mismatch" in broken_report.refusals
     verified_refused = verify_two_walutomat_venue_scans(broken_report, broken_report)

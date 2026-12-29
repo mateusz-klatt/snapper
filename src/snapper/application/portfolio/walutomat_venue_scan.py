@@ -1,28 +1,38 @@
 """Pure read-only Walutomat history and open-order scan evaluator for #1146.
 
 Evaluates one bracketed read of a Walutomat account's descending history back
-to ``2026-07-19T00:00:00Z`` (combining inclusive ``dateFrom`` coverage with an
-unfiltered contiguous balance-chain walk), its open orders, its native
-per-currency balances, its loaded credential revision, and one atomic
-``SpotOwnedOrderPopulation`` database snapshot. This module performs no I/O,
-holds no clock, and mutates no input.
+to ``2026-07-19T00:00:00Z`` (combining inclusive ``dateFrom`` full-row coverage
+with an unfiltered contiguous descending balance-chain walk), its open orders,
+its native per-currency ``available`` / ``reserved`` / ``total`` balances, its
+loaded credential revision, and one atomic ``SpotOwnedOrderPopulation``
+database snapshot. This module performs no I/O, holds no clock, and mutates no
+input.
 
 Every statement carried by a clean report names its exact source and is scoped
 strictly to the inspected wallet, credential revision, and window through
 ``valid_through_item_id``. The 4/4 filled-order control proves ``submitId``
 echo on ``MARKET_FX`` rows only; balance completeness rests separately on the
-unfiltered per-currency ``balanceAfter`` chain and whole-account balance reads.
+unfiltered descending per-currency ``balanceAfter`` chain and explicit
+per-currency balance splits.
 """
 
 import hashlib
 import json
+import math
 from collections import Counter
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from decimal import Context
 from decimal import Decimal
+from decimal import DivisionByZero
+from decimal import Inexact
+from decimal import InvalidOperation
+from decimal import Overflow
+from decimal import Underflow
+from decimal import localcontext
 from typing import Final
 from typing import Literal
 
@@ -69,6 +79,7 @@ type WalutomatScanVerdict = Literal["these_orders_had_no_effect_on_the_balance",
 type WalutomatScanRefusal = Literal[
     "active_orders_incomplete",
     "api_attributed_unknown_order_id",
+    "balance_split_inconsistent",
     "blocked_order_id_on_venue",
     "commission_missing_order_id",
     "commission_unknown_order_id",
@@ -85,7 +96,9 @@ type WalutomatScanRefusal = Literal[
     "order_lineage_incomplete",
     "pinned_end_behind_history_tip",
     "refused_command_newer_than_history_tip",
+    "refused_command_older_than_scan_window",
     "refused_or_unsettled_submit_id_on_venue",
+    "reserved_funds_present",
     "unexplained_command_present",
     "unknown_active_order_id",
     "unsettled_command_missing_submit_id",
@@ -96,6 +109,14 @@ type WalutomatScanRefusal = Literal[
 
 _MARKET_FX: Final = "MARKET_FX"
 _COMMISSION: Final = "COMMISSION"
+_WALUTOMAT_EXCHANGE: Final = "walutomat"
+_MAX_DECIMAL_DIGITS: Final = 38
+_MIN_DECIMAL_EXPONENT: Final = -18
+_MAX_DECIMAL_EXPONENT: Final = 38
+_EXACT_ARITHMETIC_CONTEXT: Final = Context(
+    prec=80,
+    traps=[Inexact, Overflow, Underflow, InvalidOperation, DivisionByZero],
+)
 _EXTERNAL_NON_ORDER_OPERATIONS: Final[frozenset[str]] = frozenset(
     {"PAYIN", "PAYOUT", "TRANSFER", "DIRECT_FX"}
 )
@@ -112,6 +133,7 @@ _ZERO: Final = Decimal(0)
 _INCOMPLETE_READ_REFUSALS: Final[frozenset[WalutomatScanRefusal]] = frozenset(
     {
         "active_orders_incomplete",
+        "balance_split_inconsistent",
         "credential_revision_unavailable",
         "history_gap_or_incomplete",
         "malformed_venue_payload",
@@ -120,6 +142,15 @@ _INCOMPLETE_READ_REFUSALS: Final[frozenset[WalutomatScanRefusal]] = frozenset(
         "venue_history_advanced",
     }
 )
+
+
+@dataclass(frozen=True)
+class WalutomatBalanceEntry:
+    """Exact per-currency Walutomat cash balance split at scan time."""
+
+    total: Decimal
+    available: Decimal
+    reserved: Decimal
 
 
 @dataclass(frozen=True)
@@ -143,24 +174,79 @@ class WalutomatTimestampedHistoryItem:
 class WalutomatHistoryWindowRead:
     """Descending Walutomat account-history read covering ``[since .. end_item_id]``.
 
-    ``rows`` holds the in-window rows (``item_id <= end_item_id`` and
-    ``occurred_at >= since``) in strictly descending ``item_id`` order.
-    ``newer_rows`` holds rows strictly above ``end_item_id`` when the account
-    advanced past a pinned ``end_item_id``. ``pre_since_rows`` holds trailing
-    unfiltered rows with ``occurred_at < since`` bridging the balance chain.
-    ``date_from_complete`` records whether an independent ``dateFrom=since``
-    query exhausted cleanly and matched the exact ``rows`` item-ID set.
+    ``unfiltered_rows`` holds the contiguous descending ``account/history``
+    prefix from the current tip down to genesis or the pre-``since`` boundary,
+    preserving exact descending ``historyItemId`` order even when timestamps
+    are non-monotone across adjacent IDs. ``date_from_rows`` holds the
+    independent descending ``dateFrom=since`` walk for full-row comparison.
     """
 
-    rows: tuple[WalutomatTimestampedHistoryItem, ...]
-    newer_rows: tuple[WalutomatTimestampedHistoryItem, ...]
-    pre_since_rows: tuple[WalutomatTimestampedHistoryItem, ...]
+    unfiltered_rows: tuple[WalutomatTimestampedHistoryItem, ...]
+    date_from_rows: tuple[WalutomatTimestampedHistoryItem, ...]
     end_item_id: int | None
     end_item_found: bool
     reached_before_since: bool
     reached_genesis: bool
     pages_read: int
     date_from_complete: bool = True
+
+    @property
+    def newer_rows(self) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+        """Return rows strictly above ``end_item_id`` in descending ID order.
+
+        Returns:
+            Leading history rows newer than ``end_item_id``.
+        """
+        if self.end_item_id is None:
+            return ()
+        return tuple(row for row in self.unfiltered_rows if row.item.item_id > self.end_item_id)
+
+    @property
+    def at_or_below_end_rows(self) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+        """Return rows at or below ``end_item_id`` in descending ID order.
+
+        Returns:
+            Trailing history rows at or below ``end_item_id``.
+        """
+        if self.end_item_id is None:
+            return ()
+        return tuple(row for row in self.unfiltered_rows if row.item.item_id <= self.end_item_id)
+
+    def in_window_rows(
+        self,
+        since_utc: datetime,
+    ) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+        """Return rows at or below ``end_item_id`` with ``occurred_at >= since_utc``.
+
+        Args:
+            since_utc: Inclusive UTC lower timestamp bound.
+
+        Returns:
+            In-window rows preserving descending ``item_id`` order.
+        """
+        return tuple(
+            row
+            for row in self.at_or_below_end_rows
+            if row.occurred_at.tzinfo is not None and row.occurred_at.astimezone(UTC) >= since_utc
+        )
+
+    def pre_since_rows(
+        self,
+        since_utc: datetime,
+    ) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+        """Return rows at or below ``end_item_id`` with ``occurred_at < since_utc``.
+
+        Args:
+            since_utc: Inclusive UTC lower timestamp bound.
+
+        Returns:
+            Pre-window rows preserving descending ``item_id`` order.
+        """
+        return tuple(
+            row
+            for row in self.at_or_below_end_rows
+            if row.occurred_at.tzinfo is not None and row.occurred_at.astimezone(UTC) < since_utc
+        )
 
 
 @dataclass(frozen=True)
@@ -173,7 +259,7 @@ class WalutomatVenueScanInput:
     population: SpotOwnedOrderPopulation
     tip_before_item_id: int | None
     tip_after_item_id: int | None
-    venue_balances: Mapping[str, Decimal] | None
+    venue_balances: Mapping[str, WalutomatBalanceEntry] | None
     active_orders: tuple[WalutomatActiveOrderEntry, ...] | None
     history: WalutomatHistoryWindowRead | None
     since: datetime = WALUTOMAT_SCAN_SINCE
@@ -199,6 +285,7 @@ class _RowInspection:
 
     calibrated_owned_order_count: int
     external_market_fx_row_count: int
+    external_market_fx_timestamps_utc: tuple[str, ...]
     external_rows_with_submit_id_count: int
     refusals: frozenset[WalutomatScanRefusal]
 
@@ -211,6 +298,7 @@ class _DigestContext:
     refusals: tuple[WalutomatScanRefusal, ...]
     boundary_before_since_item_id: int | None
     target_balances_at_end: Mapping[str, Decimal] | None
+    seed_balances_at_lower_boundary: Mapping[str, Decimal] | None
     inspection: _RowInspection
 
 
@@ -237,6 +325,7 @@ class WalutomatVenueScanReport:
     pre_venue_failed_command_count: int
     scanned_refused_command_count: int
     external_market_fx_row_count: int
+    external_market_fx_timestamps_utc: tuple[str, ...]
     external_rows_with_submit_id_count: int
     website_or_external_trades_carry_submit_id: bool
     statement_sources: Mapping[str, str]
@@ -268,6 +357,9 @@ class WalutomatVenueScanReport:
             "pre_venue_failed_command_count": self.pre_venue_failed_command_count,
             "scanned_refused_command_count": self.scanned_refused_command_count,
             "external_market_fx_row_count": self.external_market_fx_row_count,
+            "external_market_fx_timestamps_utc": list[JsonValue](
+                self.external_market_fx_timestamps_utc
+            ),
             "external_rows_with_submit_id_count": self.external_rows_with_submit_id_count,
             "website_or_external_trades_carry_submit_id": (
                 self.website_or_external_trades_carry_submit_id
@@ -303,10 +395,52 @@ class WalutomatVerifiedVenueScanReport:
         }
 
 
+def is_supported_walutomat_decimal(value: Decimal) -> bool:
+    """Return whether ``value`` is finite and within supported fixed-point bounds.
+
+    Args:
+        value: Exact decimal value parsed from venue history or balances.
+
+    Returns:
+        Whether ``value`` is finite and fits within 38 digits and ``[-18, 38]`` exponent.
+    """
+    _, digits, exponent = value.as_tuple()
+    if not isinstance(exponent, int):
+        return False
+    return (
+        len(digits) <= _MAX_DECIMAL_DIGITS
+        and _MIN_DECIMAL_EXPONENT <= exponent <= _MAX_DECIMAL_EXPONENT
+        and len(digits) + max(0, exponent) <= _MAX_DECIMAL_DIGITS
+    )
+
+
 def _canonical_decimal(value: Decimal) -> str:
-    """Format a finite Decimal deterministically without signed-zero ambiguity."""
-    normalized = _ZERO if value == _ZERO else value.normalize()
-    return format(normalized, "f")
+    """Render a Decimal in exact canonical fixed-point without ambient-context rounding."""
+    if not is_supported_walutomat_decimal(value):
+        return f"unsupported:{value}"
+    sign, digits, exponent = value.as_tuple()
+    assert isinstance(exponent, int)
+    if not any(digits):
+        return "0"
+    coeff = "".join(str(digit) for digit in digits)
+    if exponent >= 0:
+        rendered = (coeff + ("0" * exponent)).lstrip("0")
+    else:
+        scale = -exponent
+        padded = coeff.rjust(scale + 1, "0")
+        whole = padded[:-scale].lstrip("0") or "0"
+        frac = padded[-scale:].rstrip("0")
+        rendered = f"{whole}.{frac}" if frac else whole
+    return f"-{rendered}" if sign == 1 else rendered
+
+
+def _canonical_dt(value: datetime | None) -> str | None:
+    """Format an optional datetime canonically in UTC (or tag naive timestamps)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return f"naive:{value.isoformat()}"
+    return value.astimezone(UTC).isoformat()
 
 
 def _is_canonical_currency(code: str) -> bool:
@@ -314,17 +448,94 @@ def _is_canonical_currency(code: str) -> bool:
     return bool(code) and code.isascii() and code == code.strip().upper() and code.isalpha()
 
 
+def _exact_history_entry_key(
+    entry: WalutomatTimestampedHistoryItem,
+) -> tuple[object, ...]:
+    """Build an exact context-free comparison key across all fields of one row."""
+    item = entry.item
+    return (
+        item.item_id,
+        _canonical_dt(entry.occurred_at),
+        item.operation_type,
+        item.currency,
+        _canonical_decimal(item.operation_amount),
+        _canonical_decimal(item.balance_after),
+        item.transaction_id,
+        item.ordered_by,
+        item.order_id,
+        item.submit_id,
+        item.correcting_entry,
+    )
+
+
+def history_walks_agree(
+    unfiltered_rows: Sequence[WalutomatTimestampedHistoryItem],
+    date_from_rows: Sequence[WalutomatTimestampedHistoryItem],
+    since_utc: datetime,
+) -> bool:
+    """Return whether ``date_from_rows`` matches every ``>= since_utc`` unfiltered row.
+
+    Args:
+        unfiltered_rows: Contiguous descending unfiltered history rows.
+        date_from_rows: Descending ``dateFrom=since_utc`` history rows.
+        since_utc: Inclusive UTC lower timestamp bound.
+
+    Returns:
+        Whether both walks contain the exact same typed rows in descending order.
+    """
+    expected = tuple(
+        _exact_history_entry_key(row)
+        for row in unfiltered_rows
+        if row.occurred_at.tzinfo is not None and row.occurred_at.astimezone(UTC) >= since_utc
+    )
+    actual = tuple(_exact_history_entry_key(row) for row in date_from_rows)
+    return actual == expected
+
+
+def _candidate_is_well_formed(candidate: SpotNeverSubmittedCandidate) -> bool:
+    """Validate timezone-aware timestamps and finite numbers on one candidate."""
+    audit = candidate["audit"]
+    price = audit["price"]
+    return (
+        audit["created_at"].tzinfo is not None
+        and (audit["dispatched_at"] is None or audit["dispatched_at"].tzinfo is not None)
+        and (audit["terminal_at"] is None or audit["terminal_at"].tzinfo is not None)
+        and math.isfinite(audit["quantity"])
+        and (price is None or math.isfinite(price))
+        and all(
+            ver["acked_at"] is None or ver["acked_at"].tzinfo is not None
+            for ver in candidate["versions"]
+        )
+        and all(event["received_at"].tzinfo is not None for event in candidate["venue_events"])
+    )
+
+
+def _population_is_well_formed(population: SpotOwnedOrderPopulation) -> bool:
+    """Validate command and candidate timestamp/float invariants on one snapshot."""
+    for command in population["commands"]:
+        if command["acked_at"] is not None and command["acked_at"].tzinfo is None:
+            return False
+        candidate = command["candidate"]
+        if candidate is not None and not _candidate_is_well_formed(candidate):
+            return False
+    return True
+
+
 def _payload_is_well_formed(scan_input: WalutomatVenueScanInput) -> bool:
-    """Validate identity, timestamp, currency, and finite-Decimal invariants."""
+    """Validate identity, timestamp, currency, and supported-Decimal invariants."""
     if (
         not is_venue_order_id(scan_input.wallet_public_id)
         or not is_venue_order_id(scan_input.mode)
         or scan_input.since.tzinfo is None
+        or not _population_is_well_formed(scan_input.population)
     ):
         return False
     if scan_input.venue_balances is not None and any(
-        not _is_canonical_currency(currency) or not amount.is_finite()
-        for currency, amount in scan_input.venue_balances.items()
+        not _is_canonical_currency(currency)
+        or not is_supported_walutomat_decimal(balance.total)
+        or not is_supported_walutomat_decimal(balance.available)
+        or not is_supported_walutomat_decimal(balance.reserved)
+        for currency, balance in scan_input.venue_balances.items()
     ):
         return False
     if scan_input.active_orders is not None:
@@ -337,16 +548,43 @@ def _payload_is_well_formed(scan_input: WalutomatVenueScanInput) -> bool:
     history = scan_input.history
     if history is None:
         return True
-    all_rows = (*history.newer_rows, *history.rows, *history.pre_since_rows)
+    all_rows = (*history.unfiltered_rows, *history.date_from_rows)
     return all(
         entry.occurred_at.tzinfo is not None
         and entry.item.item_id > 0
         and _is_canonical_currency(entry.item.currency)
         and is_venue_order_id(entry.item.operation_type)
-        and entry.item.operation_amount.is_finite()
-        and entry.item.balance_after.is_finite()
+        and is_supported_walutomat_decimal(entry.item.operation_amount)
+        and is_supported_walutomat_decimal(entry.item.balance_after)
         for entry in all_rows
     )
+
+
+def _evaluate_balance_splits(
+    venue_balances: Mapping[str, WalutomatBalanceEntry] | None,
+) -> set[WalutomatScanRefusal]:
+    """Validate per-currency ``available + reserved == total`` and reservation state."""
+    if venue_balances is None:
+        return {"venue_balances_unavailable"}
+    refusals: set[WalutomatScanRefusal] = set()
+    with localcontext(_EXACT_ARITHMETIC_CONTEXT):
+        for entry in venue_balances.values():
+            if not (
+                is_supported_walutomat_decimal(entry.total)
+                and is_supported_walutomat_decimal(entry.available)
+                and is_supported_walutomat_decimal(entry.reserved)
+            ):
+                continue
+            if (
+                entry.total < _ZERO
+                or entry.available < _ZERO
+                or entry.reserved < _ZERO
+                or entry.available + entry.reserved != entry.total
+            ):
+                refusals.add("balance_split_inconsistent")
+            if entry.reserved > _ZERO:
+                refusals.add("reserved_funds_present")
+    return refusals
 
 
 def _is_settled_command(
@@ -384,7 +622,7 @@ def _build_expected_submit_pairing(
             conflict = True
             continue
         submit_id = commands[0]["client_order_id"]
-        if not is_venue_order_id(submit_id):
+        if not is_venue_order_id(submit_id) or commands[0]["venue_client_id"] != submit_id:
             conflict = True
             continue
         existing = expected.get(submit_id)
@@ -397,13 +635,24 @@ def _build_expected_submit_pairing(
     return expected, conflict
 
 
-def _classify_population(population: SpotOwnedOrderPopulation) -> _CommandClassification:
+def _classify_population(
+    population: SpotOwnedOrderPopulation,
+    wallet_public_id: str,
+    mode: str,
+) -> _CommandClassification:
     """Classify local Order lineage and in-scope commands from one snapshot."""
     refusals: set[WalutomatScanRefusal] = set()
     resolved = population["resolved_orders"]
     carriers = Counter(order["exchange_order_id"] for order in resolved)
+    scope_mismatch = any(
+        cmd["wallet_public_id"] != wallet_public_id
+        or cmd["exchange"] != _WALUTOMAT_EXCHANGE
+        or cmd["mode"] != mode
+        for cmd in population["commands"]
+    )
     if (
-        population["unresolved_lineage"]
+        scope_mismatch
+        or population["unresolved_lineage"]
         or population["other_exchange_unidentified_orders"]
         or population["retired_command_public_ids"]
         or any(not is_venue_order_id(order["exchange_order_id"]) for order in resolved)
@@ -459,25 +708,28 @@ def _candidate_timestamps(candidate: SpotNeverSubmittedCandidate) -> tuple[datet
 
 def _check_refused_command_ages(
     scan_required_commands: Sequence[SpotOwnedSubmitCommandRow],
-    history: WalutomatHistoryWindowRead,
+    in_window_rows: Sequence[WalutomatTimestampedHistoryItem],
     since_utc: datetime,
 ) -> set[WalutomatScanRefusal]:
-    """Check that every venue-refused command falls inside the scanned history window."""
+    """Require every venue-refused command to sit within ``[since_utc .. newest_row_ts]``."""
     refusals: set[WalutomatScanRefusal] = set()
     if not scan_required_commands:
         return refusals
-    if not history.rows:
+    newest_row_ts = (
+        max(entry.occurred_at.astimezone(UTC) for entry in in_window_rows)
+        if in_window_rows
+        else None
+    )
+    if newest_row_ts is None:
         refusals.add("refused_command_newer_than_history_tip")
-        return refusals
-    newest_row_ts = max(entry.occurred_at.astimezone(UTC) for entry in history.rows)
     for command in scan_required_commands:
         candidate = command["candidate"]
         if candidate is None:
             continue
         earliest_ts, latest_ts = _candidate_timestamps(candidate)
-        if earliest_ts < since_utc and not history.reached_genesis:
-            refusals.add("history_gap_or_incomplete")
-        if latest_ts > newest_row_ts:
+        if earliest_ts < since_utc:
+            refusals.add("refused_command_older_than_scan_window")
+        if newest_row_ts is not None and latest_ts > newest_row_ts:
             refusals.add("refused_command_newer_than_history_tip")
     return refusals
 
@@ -487,76 +739,80 @@ def _history_structure_valid(
     tip_after_item_id: int | None,
     since_utc: datetime,
 ) -> bool:
-    """Return whether the history segments form a complete contiguous descending prefix."""
+    """Return whether the unfiltered and ``dateFrom`` walks form a valid descending prefix."""
     if (
         not history.date_from_complete
         or not history.end_item_found
         or not (history.reached_before_since or history.reached_genesis)
+        or not history_walks_agree(history.unfiltered_rows, history.date_from_rows, since_utc)
     ):
         return False
-    all_rows = (*history.newer_rows, *history.rows, *history.pre_since_rows)
+    rows = history.unfiltered_rows
     if tip_after_item_id is None:
-        return len(all_rows) == 0 and history.end_item_id is None
-    if not all_rows or all_rows[0].item.item_id != tip_after_item_id:
+        return len(rows) == 0 and history.end_item_id is None and not history.reached_before_since
+    end_id = history.end_item_id
+    if end_id is None or not rows or rows[0].item.item_id != tip_after_item_id:
         return False
     if any(
-        all_rows[index].item.item_id <= all_rows[index + 1].item.item_id
-        for index in range(len(all_rows) - 1)
+        rows[index].item.item_id <= rows[index + 1].item.item_id for index in range(len(rows) - 1)
     ):
         return False
-    end_id = history.end_item_id
-    if end_id is None:
+    at_or_below = history.at_or_below_end_rows
+    if not at_or_below or at_or_below[0].item.item_id != end_id:
         return False
-    return (
-        all(row.item.item_id > end_id for row in history.newer_rows)
-        and all(
-            row.item.item_id <= end_id and row.occurred_at.astimezone(UTC) >= since_utc
-            for row in history.rows
-        )
-        and all(
-            row.item.item_id <= end_id and row.occurred_at.astimezone(UTC) < since_utc
-            for row in history.pre_since_rows
-        )
-    )
+    has_pre_since = any(row.occurred_at.astimezone(UTC) < since_utc for row in at_or_below)
+    if history.reached_before_since != has_pre_since:
+        return False
+    return history.reached_genesis or at_or_below[-1].occurred_at.astimezone(UTC) < since_utc
 
 
 def _step_balances_backwards(
     rows: Sequence[WalutomatTimestampedHistoryItem],
     starting_balances: Mapping[str, Decimal],
 ) -> tuple[dict[str, Decimal], bool]:
-    """Fold ``rows`` backwards in exact Decimal and report whether every link matched."""
+    """Fold ``rows`` backwards in exact fixed-point without assuming missing currencies."""
     running = dict(starting_balances)
-    for entry in rows:
-        item = entry.item
-        if not item.operation_amount.is_finite() or not item.balance_after.is_finite():
-            return running, False
-        target = running.get(item.currency, _ZERO)
-        if item.balance_after != target:
-            return running, False
-        prior = item.balance_after - item.operation_amount
-        if not prior.is_finite():
-            return running, False
-        running[item.currency] = prior
+    if any(
+        not is_supported_walutomat_decimal(amount) or amount < _ZERO for amount in running.values()
+    ):
+        return running, False
+    with localcontext(_EXACT_ARITHMETIC_CONTEXT):
+        for entry in rows:
+            item = entry.item
+            if (
+                not is_supported_walutomat_decimal(item.operation_amount)
+                or not is_supported_walutomat_decimal(item.balance_after)
+                or item.balance_after < _ZERO
+                or item.currency not in running
+            ):
+                return running, False
+            if item.balance_after != running[item.currency]:
+                return running, False
+            prior = item.balance_after - item.operation_amount
+            if not is_supported_walutomat_decimal(prior) or prior < _ZERO:
+                return running, False
+            running[item.currency] = prior
     return running, True
 
 
 def _derive_target_balances_and_verify_chain(
     history: WalutomatHistoryWindowRead,
-    venue_balances: Mapping[str, Decimal],
-) -> tuple[dict[str, Decimal] | None, bool]:
-    """Derive whole-account balances at ``end_item_id`` and verify the entire chain."""
-    target_at_end, newer_ok = _step_balances_backwards(history.newer_rows, venue_balances)
+    venue_balances: Mapping[str, WalutomatBalanceEntry],
+) -> tuple[dict[str, Decimal] | None, dict[str, Decimal] | None, bool]:
+    """Derive whole-account balances at ``end_item_id`` and lower boundary, verifying chain."""
+    totals = {currency: entry.total for currency, entry in venue_balances.items()}
+    target_at_end, newer_ok = _step_balances_backwards(history.newer_rows, totals)
     if not newer_ok:
-        return None, False
+        return None, None, False
     seed_balances, window_ok = _step_balances_backwards(
-        (*history.rows, *history.pre_since_rows),
+        history.at_or_below_end_rows,
         target_at_end,
     )
     if not window_ok:
-        return target_at_end, False
+        return target_at_end, None, False
     if history.reached_genesis and any(amount != _ZERO for amount in seed_balances.values()):
-        return target_at_end, False
-    return target_at_end, True
+        return target_at_end, seed_balances, False
+    return target_at_end, seed_balances, True
 
 
 def _calibrate_owned_orders(
@@ -621,6 +877,7 @@ def _inspect_operation_order_id(
     item: VenueAccountHistoryItem,
     owned_order_ids: frozenset[str],
     external_market_fx_order_ids: frozenset[str],
+    require_known_commission: bool,
 ) -> set[WalutomatScanRefusal]:
     """Check operation taxonomy and ``orderId`` presence on one history row."""
     refusals: set[WalutomatScanRefusal] = set()
@@ -631,7 +888,8 @@ def _inspect_operation_order_id(
         if not is_venue_order_id(item.order_id):
             refusals.add("commission_missing_order_id")
         elif (
-            item.order_id not in owned_order_ids
+            require_known_commission
+            and item.order_id not in owned_order_ids
             and item.order_id not in external_market_fx_order_ids
         ):
             refusals.add("commission_unknown_order_id")
@@ -648,9 +906,10 @@ def _inspect_single_history_row(
     owned_order_ids: frozenset[str],
     blocked_order_ids: frozenset[str],
     external_market_fx_order_ids: frozenset[str],
-    classification: _CommandClassification,
+    classification_and_commission_scope: tuple[_CommandClassification, bool],
 ) -> tuple[set[WalutomatScanRefusal], bool]:
     """Check one history row for submit-ID, order-ID, and taxonomy refusals."""
+    classification, require_known_commission = classification_and_commission_scope
     refusals, external_has_submit_id = _inspect_submit_id(
         item.submit_id, item.order_id, owned_order_ids, classification
     )
@@ -664,7 +923,9 @@ def _inspect_single_history_row(
         or item.order_id not in owned_order_ids
     ):
         refusals.add("api_attributed_unknown_order_id")
-    refusals |= _inspect_operation_order_id(item, owned_order_ids, external_market_fx_order_ids)
+    refusals |= _inspect_operation_order_id(
+        item, owned_order_ids, external_market_fx_order_ids, require_known_commission
+    )
     return refusals, external_has_submit_id
 
 
@@ -695,23 +956,41 @@ def _inspect_active_orders(
     return refusals, external_with_submit_id
 
 
+def _deduplicated_observed_rows(
+    history: WalutomatHistoryWindowRead | None,
+) -> tuple[WalutomatTimestampedHistoryItem, ...]:
+    """Collect every unique observed row across both ``unfiltered_rows`` and ``date_from_rows``."""
+    if history is None:
+        return ()
+    seen_keys: set[tuple[object, ...]] = set()
+    collected: list[WalutomatTimestampedHistoryItem] = []
+    for entry in (*history.unfiltered_rows, *history.date_from_rows):
+        key = _exact_history_entry_key(entry)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            collected.append(entry)
+    return tuple(collected)
+
+
 def _inspect_rows_and_active_orders(
-    in_window_rows: Sequence[WalutomatTimestampedHistoryItem],
-    newer_rows: Sequence[WalutomatTimestampedHistoryItem],
+    history: WalutomatHistoryWindowRead | None,
+    since_utc: datetime,
     active_orders: Sequence[WalutomatActiveOrderEntry] | None,
     population: SpotOwnedOrderPopulation,
     classification: _CommandClassification,
 ) -> _RowInspection:
-    """Inspect in-window rows, leading rows above a pinned end, and active orders."""
+    """Inspect all observed rows (newer, in-window, pre-since, dateFrom) and active orders."""
     owned_order_ids = population["owned_order_ids"]
     blocked_order_ids = population["blocked_order_ids"]
+    in_window_rows = () if history is None else history.in_window_rows(since_utc)
+    reached_genesis = False if history is None else history.reached_genesis
     refusals: set[WalutomatScanRefusal] = set()
     calibrated, control_ok = _calibrate_owned_orders(
         in_window_rows, owned_order_ids, classification.settled_by_order_id
     )
     if not control_ok:
         refusals.add("control_submit_id_echo_unproven")
-    inspected_rows = (*newer_rows, *in_window_rows)
+    inspected_rows = _deduplicated_observed_rows(history)
     external_market_fx_order_ids = frozenset(
         entry.item.order_id
         for entry in inspected_rows
@@ -719,19 +998,22 @@ def _inspect_rows_and_active_orders(
         and is_venue_order_id(entry.item.order_id)
         and entry.item.order_id not in owned_order_ids
     )
-    external_market_fx_row_count = sum(
-        1
+    external_market_fx_timestamps_utc = tuple(
+        entry.occurred_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
         for entry in in_window_rows
         if entry.item.operation_type == _MARKET_FX and entry.item.order_id not in owned_order_ids
     )
     external_with_submit_id = 0
     for entry in inspected_rows:
+        in_or_above_since = (
+            entry.occurred_at.tzinfo is not None and entry.occurred_at.astimezone(UTC) >= since_utc
+        )
         row_refusals, ext_submit = _inspect_single_history_row(
             entry.item,
             owned_order_ids,
             blocked_order_ids,
             external_market_fx_order_ids,
-            classification,
+            (classification, reached_genesis or in_or_above_since),
         )
         refusals |= row_refusals
         if ext_submit:
@@ -743,14 +1025,62 @@ def _inspect_rows_and_active_orders(
     external_with_submit_id += active_ext_submit
     return _RowInspection(
         calibrated_owned_order_count=calibrated,
-        external_market_fx_row_count=external_market_fx_row_count,
+        external_market_fx_row_count=len(external_market_fx_timestamps_utc),
+        external_market_fx_timestamps_utc=external_market_fx_timestamps_utc,
         external_rows_with_submit_id_count=external_with_submit_id,
         refusals=frozenset(refusals),
     )
 
 
+def _canonical_candidate_evidence(
+    candidate: SpotNeverSubmittedCandidate | None,
+) -> JsonObject | None:
+    """Serialize all candidate versions, events, order counts, and audit timestamps."""
+    if candidate is None:
+        return None
+    audit = candidate["audit"]
+    return {
+        "audit": {
+            "attempt_count": audit["attempt_count"],
+            "created_at": _canonical_dt(audit["created_at"]),
+            "dispatched_at": _canonical_dt(audit["dispatched_at"]),
+            "instrument": audit["instrument"],
+            "last_error": audit["last_error"],
+            "order_type": audit["order_type"],
+            "price": None if audit["price"] is None else repr(audit["price"]),
+            "quantity": repr(audit["quantity"]),
+            "side": audit["side"],
+            "terminal_at": _canonical_dt(audit["terminal_at"]),
+        },
+        "order_row_count": candidate["order_row_count"],
+        "venue_events": [
+            [
+                event["id"],
+                event["event_type"],
+                event["command_public_id"],
+                event["client_order_id"],
+                event["exchange_order_id"],
+                event["status"],
+                event["error"],
+                _canonical_dt(event["received_at"]),
+            ]
+            for event in candidate["venue_events"]
+        ],
+        "versions": [
+            [
+                version["row_id"],
+                version["status"],
+                version["exchange_order_id"],
+                _canonical_dt(version["acked_at"]),
+                version["open_ended"],
+            ]
+            for version in candidate["versions"]
+        ],
+    }
+
+
 def _canonical_population_evidence(population: SpotOwnedOrderPopulation) -> JsonObject:
-    """Serialize stable local Order and TradeCommand ownership evidence for digest binding."""
+    """Serialize complete Order, lineage, exclusion, and TradeCommand snapshot evidence."""
     return {
         "blocked_order_ids": list[JsonValue](sorted(population["blocked_order_ids"])),
         "commands": [
@@ -762,12 +1092,26 @@ def _canonical_population_evidence(population: SpotOwnedOrderPopulation) -> Json
                 cmd["exchange_order_id"],
                 cmd["client_order_id"],
                 cmd["venue_client_id"],
+                cmd["wallet_public_id"],
+                cmd["mode"],
+                cmd["exchange"],
+                _canonical_dt(cmd["acked_at"]),
+                _canonical_candidate_evidence(cmd["candidate"]),
             ]
             for cmd in sorted(
                 population["commands"],
                 key=lambda item: (item["public_id"], item["row_id"]),
             )
         ],
+        "excluded_client_order_ids": list[JsonValue](
+            sorted(population["excluded_client_order_ids"])
+        ),
+        "excluded_command_public_ids": list[JsonValue](
+            sorted(population["excluded_command_public_ids"])
+        ),
+        "other_exchange_unidentified_orders": list[JsonValue](
+            sorted(population["other_exchange_unidentified_orders"])
+        ),
         "owned_order_ids": list[JsonValue](sorted(population["owned_order_ids"])),
         "resolved_orders": [
             [row["order_public_id"], row["exchange_order_id"]]
@@ -779,82 +1123,122 @@ def _canonical_population_evidence(population: SpotOwnedOrderPopulation) -> Json
         "retired_command_public_ids": list[JsonValue](
             sorted(population["retired_command_public_ids"])
         ),
+        "unresolved_lineage": [
+            [
+                fact["order_public_id"],
+                fact["instrument_public_id"],
+                fact["exchange_order_id"],
+                fact["fact"],
+            ]
+            for fact in sorted(
+                population["unresolved_lineage"],
+                key=lambda item: (
+                    item["order_public_id"],
+                    item["instrument_public_id"],
+                    item["exchange_order_id"] or "",
+                    item["fact"],
+                ),
+            )
+        ],
     }
+
+
+def _canonical_history_row(entry: WalutomatTimestampedHistoryItem) -> list[JsonValue]:
+    """Serialize one timestamped history row deterministically for digest hashing."""
+    item = entry.item
+    return [
+        item.item_id,
+        _canonical_dt(entry.occurred_at),
+        item.operation_type,
+        item.currency,
+        _canonical_decimal(item.operation_amount),
+        _canonical_decimal(item.balance_after),
+        item.transaction_id,
+        item.ordered_by,
+        item.order_id,
+        item.submit_id,
+        item.correcting_entry,
+    ]
+
+
+def _canonical_decimal_map(values: Mapping[str, Decimal] | None) -> JsonObject | None:
+    """Serialize an optional currency-to-Decimal mapping in canonical fixed-point."""
+    if values is None:
+        return None
+    return {currency: _canonical_decimal(amount) for currency, amount in sorted(values.items())}
 
 
 def _canonical_scan_digest(
     scan_input: WalutomatVenueScanInput,
     context: _DigestContext,
 ) -> str:
-    """Compute the deterministic SHA-256 digest binding history, balances, key, and population."""
+    """Compute the deterministic SHA-256 digest binding all proof rows, balances, and population."""
     history = scan_input.history
-    canonical_rows: list[JsonValue] = []
-    if history is not None:
-        for entry in history.rows:
-            item = entry.item
-            canonical_rows.append(
-                [
-                    item.item_id,
-                    entry.occurred_at.astimezone(UTC).isoformat(),
-                    item.operation_type,
-                    item.currency,
-                    str(item.operation_amount),
-                    str(item.balance_after),
-                    item.transaction_id,
-                    item.ordered_by,
-                    item.order_id,
-                    item.submit_id,
-                    item.correcting_entry,
-                ]
-            )
+    proof_rows: list[JsonValue] = (
+        []
+        if history is None
+        else [_canonical_history_row(entry) for entry in history.at_or_below_end_rows]
+    )
+    date_from_rows: list[JsonValue] = (
+        []
+        if history is None
+        else [
+            _canonical_history_row(entry)
+            for entry in history.date_from_rows
+            if history.end_item_id is not None and entry.item.item_id <= history.end_item_id
+        ]
+    )
     canonical_active: list[JsonValue] | None = None
     if scan_input.active_orders is not None:
         canonical_active = [
             [
                 order.order_id,
                 order.submit_id,
-                order.submit_ts.astimezone(UTC).isoformat(),
+                _canonical_dt(order.submit_ts),
             ]
             for order in sorted(scan_input.active_orders, key=lambda item: item.order_id)
         ]
-    target_balances: JsonObject | None = None
-    if context.target_balances_at_end is not None:
-        target_balances = {
-            currency: _canonical_decimal(amount)
-            for currency, amount in sorted(context.target_balances_at_end.items())
-            if amount.is_finite()
-        }
-    observed_currencies: list[JsonValue] | None = None
+    observed_balances: JsonObject | None = None
     if scan_input.venue_balances is not None:
-        observed_currencies = list[JsonValue](sorted(scan_input.venue_balances))
-    cred_ts = (
-        None
-        if scan_input.credential_revision_timestamp is None
-        else scan_input.credential_revision_timestamp.astimezone(UTC).isoformat()
-    )
+        observed_balances = {
+            currency: [
+                _canonical_decimal(entry.total),
+                _canonical_decimal(entry.available),
+                _canonical_decimal(entry.reserved),
+            ]
+            for currency, entry in sorted(scan_input.venue_balances.items())
+        }
     payload: JsonObject = {
         "active_orders": canonical_active,
         "boundary_before_since_item_id": context.boundary_before_since_item_id,
         "calibrated_owned_order_count": context.inspection.calibrated_owned_order_count,
         "credential_public_id": scan_input.credential_public_id,
-        "credential_revision_timestamp": cred_ts,
+        "credential_revision_timestamp": _canonical_dt(scan_input.credential_revision_timestamp),
         "credential_type": scan_input.credential_type,
+        "date_from_complete": False if history is None else history.date_from_complete,
+        "date_from_rows_at_or_below_end": date_from_rows,
         "end_item_id": None if history is None else history.end_item_id,
         "external_market_fx_row_count": context.inspection.external_market_fx_row_count,
+        "external_market_fx_timestamps_utc": list[JsonValue](
+            context.inspection.external_market_fx_timestamps_utc
+        ),
         "external_rows_with_submit_id_count": (
             context.inspection.external_rows_with_submit_id_count
         ),
-        "history_rows": canonical_rows,
+        "history_rows_at_or_below_end": proof_rows,
         "mode": scan_input.mode,
-        "observed_balance_currencies": observed_currencies,
+        "observed_venue_balances": observed_balances,
         "population": _canonical_population_evidence(scan_input.population),
         "reached_before_since": False if history is None else history.reached_before_since,
         "reached_genesis": False if history is None else history.reached_genesis,
         "refusals": list[JsonValue](context.refusals),
         "schema": WALUTOMAT_SCAN_SCHEMA,
-        "since": scan_input.since.astimezone(UTC).isoformat(),
+        "seed_balances_at_lower_boundary": _canonical_decimal_map(
+            context.seed_balances_at_lower_boundary
+        ),
+        "since": _canonical_dt(scan_input.since),
         "statement_sources": dict[str, JsonValue](WALUTOMAT_STATEMENT_SOURCES),
-        "target_balances_at_end_item_id": target_balances,
+        "target_balances_at_end_item_id": _canonical_decimal_map(context.target_balances_at_end),
         "verdict": context.verdict,
         "wallet_public_id": scan_input.wallet_public_id,
     }
@@ -872,8 +1256,8 @@ def _evaluate_history_and_balances(
 ) -> tuple[
     set[WalutomatScanRefusal],
     tuple[WalutomatTimestampedHistoryItem, ...],
-    tuple[WalutomatTimestampedHistoryItem, ...],
     int | None,
+    dict[str, Decimal] | None,
     dict[str, Decimal] | None,
     bool,
 ]:
@@ -882,10 +1266,13 @@ def _evaluate_history_and_balances(
     history = scan_input.history
     if history is None:
         refusals.add("history_gap_or_incomplete")
-        if classification.scan_required_commands:
-            refusals.add("refused_command_newer_than_history_tip")
-        return refusals, (), (), None, None, False
-    boundary_id = history.pre_since_rows[0].item.item_id if history.pre_since_rows else None
+        refusals |= _check_refused_command_ages(
+            classification.scan_required_commands, (), since_utc
+        )
+        return refusals, (), None, None, None, False
+    in_window_rows = history.in_window_rows(since_utc)
+    pre_since_rows = history.pre_since_rows(since_utc)
+    boundary_id = pre_since_rows[0].item.item_id if pre_since_rows else None
     is_current_tip = (
         scan_input.tip_before_item_id == scan_input.tip_after_item_id == history.end_item_id
         and not history.newer_rows
@@ -893,6 +1280,7 @@ def _evaluate_history_and_balances(
     if bool(history.newer_rows) or scan_input.tip_after_item_id != history.end_item_id:
         refusals.add("pinned_end_behind_history_tip")
     target_balances: dict[str, Decimal] | None = None
+    seed_balances: dict[str, Decimal] | None = None
     structure_ok = well_formed and _history_structure_valid(
         history, scan_input.tip_after_item_id, since_utc
     )
@@ -902,20 +1290,20 @@ def _evaluate_history_and_balances(
         scan_input.tip_before_item_id == scan_input.tip_after_item_id
         and scan_input.venue_balances is not None
     ):
-        target_balances, chain_ok = _derive_target_balances_and_verify_chain(
+        target_balances, seed_balances, chain_ok = _derive_target_balances_and_verify_chain(
             history, scan_input.venue_balances
         )
         if not chain_ok:
             refusals.add("history_balance_chain_mismatch")
     refusals |= _check_refused_command_ages(
-        classification.scan_required_commands, history, since_utc
+        classification.scan_required_commands, in_window_rows, since_utc
     )
     return (
         refusals,
-        history.rows,
-        history.newer_rows,
+        in_window_rows,
         boundary_id,
         target_balances,
+        seed_balances,
         is_current_tip,
     )
 
@@ -937,7 +1325,11 @@ def evaluate_walutomat_venue_scan(
         if scan_input.since.tzinfo is not None
         else WALUTOMAT_SCAN_SINCE
     )
-    classification = _classify_population(scan_input.population)
+    classification = _classify_population(
+        scan_input.population,
+        scan_input.wallet_public_id,
+        scan_input.mode,
+    )
     refusals: set[WalutomatScanRefusal] = set(classification.refusals)
     if not well_formed:
         refusals.add("malformed_venue_payload")
@@ -949,20 +1341,19 @@ def evaluate_walutomat_venue_scan(
         refusals.add("credential_revision_unavailable")
     if scan_input.tip_before_item_id != scan_input.tip_after_item_id:
         refusals.add("venue_history_advanced")
-    if scan_input.venue_balances is None:
-        refusals.add("venue_balances_unavailable")
+    refusals |= _evaluate_balance_splits(scan_input.venue_balances)
     (
         history_refusals,
         in_window_rows,
-        newer_rows,
         boundary_item_id,
         target_balances,
+        seed_balances,
         is_current_tip,
     ) = _evaluate_history_and_balances(scan_input, classification, since_utc, well_formed)
     refusals |= history_refusals
     inspection = _inspect_rows_and_active_orders(
-        in_window_rows,
-        newer_rows,
+        scan_input.history,
+        since_utc,
         scan_input.active_orders,
         scan_input.population,
         classification,
@@ -982,6 +1373,7 @@ def evaluate_walutomat_venue_scan(
             refusals=ordered_refusals,
             boundary_before_since_item_id=boundary_item_id,
             target_balances_at_end=target_balances,
+            seed_balances_at_lower_boundary=seed_balances,
             inspection=inspection,
         ),
     )
@@ -1005,6 +1397,7 @@ def evaluate_walutomat_venue_scan(
         pre_venue_failed_command_count=classification.pre_venue_failed_count,
         scanned_refused_command_count=len(classification.scan_required_commands),
         external_market_fx_row_count=inspection.external_market_fx_row_count,
+        external_market_fx_timestamps_utc=inspection.external_market_fx_timestamps_utc,
         external_rows_with_submit_id_count=inspection.external_rows_with_submit_id_count,
         website_or_external_trades_carry_submit_id=(
             inspection.external_rows_with_submit_id_count > 0

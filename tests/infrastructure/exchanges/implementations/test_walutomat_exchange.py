@@ -8679,27 +8679,27 @@ async def test_walutomat_read_active_orders_for_scan_parses_and_rejects_bad_subm
         await client.read_active_orders_for_scan()
 
 
-async def test_walutomat_read_account_history_back_to_pages_and_splits_segments(
+async def test_walutomat_read_account_history_back_to_pages_and_preserves_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """History scan combines ``dateFrom`` coverage with unfiltered balance-chain paging.
+    """History scan preserves descending ID order and checks full typed dateFrom rows.
 
     Given: An authenticated WalutomatExchangeClient whose ``dateFrom`` walk
-        returns ``[510, 500]`` then ``[410]`` (where ``410`` has ``ts >= since``
-        below ``420`` with ``ts < since``) and whose unfiltered walk pages
-        ``[510, 500]``, ``[420, 410]``, and ``[400]``,
+        returns ``[510, 500]`` then ``[410]`` and whose unfiltered walk pages
+        ``[510, 500]``, ``[420 (old), 410 (in)]``, and ``[400 (old)]``, followed
+        by a second run where ``dateFrom`` returns a different ``submitId`` on ``500``,
     When: ``read_account_history_back_to`` runs with ``end_item_id=500`` and ``item_limit=2``,
-    Then: The unfiltered walk continues past ``420`` down through ``410``,
-        matching ``date_from_complete=True`` and ``reached_genesis=True`` even
-        with ``pre_since_rows`` present.
+    Then: The first run preserves ``[510, 500, 420, 410, 400]`` in true descending
+        ID order with ``date_from_complete=True``, while the content discrepancy
+        sets ``date_from_complete=False``.
     """
     client = WalutomatExchangeClient()
     row_510 = {
         "historyItemId": 510,
         "ts": "2026-11-10T10:00:00Z",
         "operationType": "PAYIN",
-        "operationAmount": "5.00",
-        "balanceAfter": "105.00",
+        "operationAmount": "5.00 EUR",
+        "balanceAfter": "105.00 EUR",
         "currency": "EUR",
     }
     row_500 = {
@@ -8728,11 +8728,20 @@ async def test_walutomat_read_account_history_back_to_pages_and_splits_segments(
         "balanceAfter": "60.00",
         "currency": "EUR",
     }
+    row_400_old = {
+        "historyItemId": 400,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00",
+        "balanceAfter": "50.00",
+        "currency": "EUR",
+    }
     pages: list[dict[str, Any]] = [
         {"success": True, "result": [row_510, row_500]},
         {"success": True, "result": [row_410_in_window]},
         {"success": True, "result": [row_510, row_500]},
         {"success": True, "result": [row_420_old, row_410_in_window]},
+        {"success": True, "result": [row_400_old]},
     ]
     seen_urls: list[str] = []
 
@@ -8755,28 +8764,30 @@ async def test_walutomat_read_account_history_back_to_pages_and_splits_segments(
         since, end_item_id=500, item_limit=2, max_pages=5
     )
 
-    assert len(seen_urls) == 4
+    assert len(seen_urls) == 5
     assert "dateFrom=2026-07-19T00%3A00%3A00Z" in seen_urls[0]
+    assert [row.item.item_id for row in window.unfiltered_rows] == [510, 500, 420, 410, 400]
     assert [row.item.item_id for row in window.newer_rows] == [510]
-    assert [row.item.item_id for row in window.rows] == [500, 410]
-    assert [row.item.item_id for row in window.pre_since_rows] == [420]
+    assert [row.item.item_id for row in window.in_window_rows(since)] == [500, 410]
+    assert [row.item.item_id for row in window.pre_since_rows(since)] == [420, 400]
     assert window.date_from_complete is True
     assert window.reached_before_since is True
-    assert window.reached_genesis is False
-    assert window.pages_read == 4
+    assert window.reached_genesis is True
+    assert window.pages_read == 5
 
+    row_500_tampered = {**row_500, "submitId": "sub-refused"}
     pages.extend(
         [
-            {"success": True, "result": [row_500, row_410_in_window]},
+            {"success": True, "result": [row_500_tampered, row_410_in_window]},
             {"success": True, "result": []},
             {"success": True, "result": [row_500, row_410_in_window]},
             {"success": True, "result": []},
         ]
     )
-    short_tail = await client.read_account_history_back_to(since, item_limit=2, max_pages=5)
-    assert short_tail.reached_genesis is True
-    assert short_tail.reached_before_since is False
-    assert short_tail.date_from_complete is True
+    mismatch_tail = await client.read_account_history_back_to(since, item_limit=2, max_pages=5)
+    assert mismatch_tail.reached_genesis is True
+    assert mismatch_tail.reached_before_since is False
+    assert mismatch_tail.date_from_complete is False
 
 
 async def test_walutomat_read_account_history_back_to_handles_genesis_and_exhaustion(
@@ -8904,12 +8915,16 @@ async def test_walutomat_read_account_history_back_to_rejects_invalid_bounds_and
         ({**row_100, "historyItemId": True}, "positive integer"),
         ({**row_100, "currency": "eur"}, "invalid currency"),
         ({**row_100, "operationType": " "}, "invalid operationType"),
+        ({**row_100, "operationAmount": 10}, "non-string amount"),
+        ({**row_100, "operationAmount": "10.00 PLN"}, "unit does not match row currency"),
+        ({**row_100, "balanceAfter": "10.00 PLN"}, "unit does not match row currency"),
         ({**row_100, "submitId": 99}, "non-string submitId"),
         ({**row_100, "correctingEntry": "no"}, "non-boolean correctingEntry"),
         ({**row_100, "operationDetails": ["bad"]}, "malformed operationDetails"),
         ({**row_100, "ts": None}, "missing ts"),
         ({**row_100, "ts": "2026-09-01T10:00:00"}, "timezone-aware"),
-        ({**row_100, "operationAmount": "NaN"}, "non-finite"),
+        ({**row_100, "operationAmount": "NaN"}, "non-finite or out-of-bounds"),
+        ({**row_100, "operationAmount": "1" + ("0" * 39)}, "non-finite or out-of-bounds"),
         ({**row_100, "ts": "2026-07-18T00:00:00Z"}, "before dateFrom"),
     ]:
         set_payloads([{"success": True, "result": [bad_row]}])

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
 
 import pytest
+from loguru import logger
 
 from snapper.application.portfolio.walutomat_venue_scan import WALUTOMAT_CLEAN_VERDICT
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatHistoryWindowRead
@@ -27,7 +28,7 @@ from snapper.infrastructure.exchanges.implementations.walutomat import Walutomat
 from snapper.messaging.executors.base import _PortfolioReconciliationWork
 from snapper.messaging.executors.base import _SpotAnchorCursorCapture
 from snapper.messaging.executors.walutomat import WalutomatOrderExecutor
-from snapper.messaging.executors.walutomat import _native_balance_totals
+from snapper.messaging.executors.walutomat import _native_balance_snapshots
 
 
 @pytest.fixture
@@ -52,6 +53,26 @@ def wallet_credential_envelope() -> SimpleNamespace:
     return SimpleNamespace(
         api_key_value="wallet-walu-public-id",
         private_key_pem_value="-----BEGIN WALLET PEM-----...",
+    )
+
+
+def _native_balance_row(
+    currency: str,
+    total: str = "10.00",
+    free: str | None = None,
+    used: str = "0.00",
+) -> NativeBalanceEntry:
+    """Build a venue-raw NativeBalanceEntry with exact decimal strings."""
+    avail = total if free is None else free
+    return NativeBalanceEntry(
+        currency=currency,
+        total=10.0,
+        free=10.0,
+        used=0.0,
+        total_decimal=total,
+        free_decimal=avail,
+        used_decimal=used,
+        numeric_provenance="venue_raw",
     )
 
 
@@ -110,16 +131,14 @@ def _sample_history_window() -> tuple[VenueAccountHistoryTip, WalutomatHistoryWi
         submit_id="sub-1",
         correcting_entry=False,
     )
+    entry = WalutomatTimestampedHistoryItem(
+        item=item,
+        occurred_at=datetime(2026, 9, 1, 10, 0, tzinfo=UTC),
+    )
     tip = VenueAccountHistoryTip(item_id=500, items=(item,), reached_genesis=True)
     window = WalutomatHistoryWindowRead(
-        rows=(
-            WalutomatTimestampedHistoryItem(
-                item=item,
-                occurred_at=datetime(2026, 9, 1, 10, 0, tzinfo=UTC),
-            ),
-        ),
-        newer_rows=(),
-        pre_since_rows=(),
+        unfiltered_rows=(entry,),
+        date_from_rows=(entry,),
         end_item_id=500,
         end_item_found=True,
         reached_before_since=False,
@@ -130,33 +149,46 @@ def _sample_history_window() -> tuple[VenueAccountHistoryTip, WalutomatHistoryWi
     return tip, window
 
 
-def test_native_balance_totals_rejects_invalid_duplicate_or_nonfinite_entries() -> None:
-    """Native balance converter rejects bad currency codes, duplicates, and NaN amounts.
+def test_native_balance_snapshots_validates_currency_raw_decimals_and_bounds() -> None:
+    """Balance snapshot converter rejects bad currencies, missing raw text, units, and NaN.
 
     Given: Native balance lists containing a lowercase currency, duplicate ``EUR``
-        rows, and a ``NaN`` decimal amount,
-    When: ``_native_balance_totals`` converts each list,
-    Then: Each malformed list raises ``ValueError``.
+        rows, missing exact decimal strings, wrong unit suffixes, ``NaN``, and
+        oversized 40-digit amounts,
+    When: ``_native_balance_snapshots`` converts each list,
+    Then: Each malformed list raises ``ValueError``, and valid split entries convert.
     """
+    snapshots = _native_balance_snapshots([_native_balance_row("EUR", "10.00", "6.00", "4.00")])
+    assert snapshots["EUR"].total == Decimal("10.00")
+    assert snapshots["EUR"].available == Decimal("6.00")
+    assert snapshots["EUR"].reserved == Decimal("4.00")
+
     with pytest.raises(ValueError, match="invalid currency"):
-        _native_balance_totals(
-            [NativeBalanceEntry(currency="eur", total=1.0, free=1.0, used=0.0, total_decimal="1")]
-        )
+        _native_balance_snapshots([_native_balance_row("eur")])
     with pytest.raises(ValueError, match="duplicate currency"):
-        _native_balance_totals(
+        _native_balance_snapshots([_native_balance_row("EUR"), _native_balance_row("EUR")])
+    with pytest.raises(ValueError, match="missing exact decimal"):
+        _native_balance_snapshots(
+            [NativeBalanceEntry(currency="EUR", total=1.0, free=1.0, used=0.0, total_decimal="1")]
+        )
+    with pytest.raises(ValueError, match="unit does not match"):
+        _native_balance_snapshots([_native_balance_row("EUR", total="10.00 PLN")])
+    with pytest.raises(ValueError, match="non-finite or out of bounds"):
+        _native_balance_snapshots(
             [
                 NativeBalanceEntry(
-                    currency="EUR", total=1.0, free=1.0, used=0.0, total_decimal="1"
-                ),
-                NativeBalanceEntry(
-                    currency="EUR", total=2.0, free=2.0, used=0.0, total_decimal="2"
-                ),
+                    currency="EUR",
+                    total=1.0,
+                    free=1.0,
+                    used=0.0,
+                    total_decimal="NaN",
+                    free_decimal="1",
+                    used_decimal="0",
+                )
             ]
         )
-    with pytest.raises(ValueError, match="non-finite"):
-        _native_balance_totals(
-            [NativeBalanceEntry(currency="EUR", total=1.0, free=1.0, used=0.0, total_decimal="NaN")]
-        )
+    with pytest.raises(ValueError, match="non-finite or out of bounds"):
+        _native_balance_snapshots([_native_balance_row("EUR", total="1" + ("0" * 39))])
 
 
 def test_create_exchange_client_uses_injected_credentials(
@@ -305,16 +337,17 @@ def test_executor_client_supports_websocket_executions(
     assert client.supports_websocket_executions is True
 
 
-async def test_run_verified_opening_history_scan_validates_preconditions_and_matches_digests(
+async def test_run_verified_opening_history_scan_validates_preconditions_and_identity_guards(
     mocked_settings: SimpleNamespace,
 ) -> None:
-    """Verified executor scan checks preconditions and matches two identical runs.
+    """Verified executor scan checks preconditions, matches digests, and guards mid-scan swaps.
 
-    Given: A WalutomatOrderExecutor without wallet/client, and then wired with a
-        stubbed SQLAlchemyRepository, CredentialVersion, and WalutomatExchangeClient,
+    Given: A WalutomatOrderExecutor without wallet/client, then wired cleanly,
+        then given an off-scope CredentialVersion, and finally experiencing a
+        mid-scan client swap between Pass 1 and Pass 2,
     When: ``run_opening_history_scan`` and ``run_verified_opening_history_scan`` run,
-    Then: Missing preconditions raise ``RuntimeError``, and the wired two-pass
-        scan produces matching digests and ``verified_clean=True``.
+    Then: Missing preconditions raise ``RuntimeError``, the clean run verifies,
+        and off-scope or mid-scan swapped identity invalidates ``verified_clean``.
     """
     no_wallet = WalutomatOrderExecutor()
     with pytest.raises(RuntimeError, match="requires wallet_public_id"):
@@ -328,22 +361,7 @@ async def test_run_verified_opening_history_scan_validates_preconditions_and_mat
     client = MagicMock(spec=WalutomatExchangeClient)
     client.read_account_history_tip = AsyncMock(return_value=tip)
     client.read_native_balances = AsyncMock(
-        return_value=[
-            NativeBalanceEntry(
-                currency="EUR",
-                total=10.0,
-                free=10.0,
-                used=0.0,
-                total_decimal="10.00",
-            ),
-            NativeBalanceEntry(
-                currency="PLN",
-                total=0.0,
-                free=0.0,
-                used=0.0,
-                total_decimal=None,
-            ),
-        ]
+        return_value=[_native_balance_row("EUR", "10.00"), _native_balance_row("PLN", "0.00")]
     )
     client.read_active_orders_for_scan = AsyncMock(return_value=())
     client.read_account_history_back_to = AsyncMock(return_value=window)
@@ -360,34 +378,86 @@ async def test_run_verified_opening_history_scan_validates_preconditions_and_mat
     assert verified.verified_clean is True
     assert verified.first.verdict == WALUTOMAT_CLEAN_VERDICT
 
+    executor._credential_version = CredentialVersion(
+        public_id="cred-off-scope",
+        wallet_public_id="another-wallet",
+        exchange="walutomat",
+        credential_type="rsa_pem",
+        timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+    )
+    off_scope = await executor.run_verified_opening_history_scan()
+    assert off_scope.verified_clean is False
+    assert off_scope.both_passes_complete is False
+    assert "credential_revision_unavailable" in off_scope.first.refusals
 
-async def test_run_opening_history_scan_degrades_individual_read_errors_into_refusals(
+    executor._credential_version = _sample_credential_version()
+    base_calls = client.read_account_history_back_to.await_count
+
+    async def swap_client_between_passes(limit: int) -> VenueAccountHistoryTip:
+        assert limit == 1
+        if client.read_account_history_back_to.await_count == base_calls + 1:
+            replacement = MagicMock(spec=WalutomatExchangeClient)
+            replacement.read_account_history_tip = AsyncMock(return_value=tip)
+            replacement.read_native_balances = client.read_native_balances
+            replacement.read_active_orders_for_scan = client.read_active_orders_for_scan
+            replacement.read_account_history_back_to = client.read_account_history_back_to
+            executor.exchange_client = replacement
+        return tip
+
+    client.read_account_history_tip = swap_client_between_passes
+    swapped = await executor.run_verified_opening_history_scan()
+    assert swapped.verified_clean is False
+    assert swapped.repeat_digest_matched is False
+
+
+async def test_run_opening_history_scan_degrades_errors_without_leaking_exception_messages(
     mocked_settings: SimpleNamespace,
 ) -> None:
-    """Sub-read exceptions degrade cleanly into structured incomplete-read refusals.
+    """Verify Finding 10 log safety: degraded reads log only reason and error_type, never raw text.
 
     Given: A WalutomatOrderExecutor whose balance, active-order, and history
-        reads raise transport errors while tip reads return ``None``,
-    When: ``run_opening_history_scan`` executes,
-    Then: The exceptions are caught and ``reads_complete`` is ``False``.
+        reads raise exceptions containing sensitive URLs and SQL fragments,
+    When: ``run_opening_history_scan`` executes while loguru warnings are captured,
+    Then: The exceptions degrade into incomplete-read refusals, each warning logs
+        only ``reason=... error_type=...``, and no URL or query text is logged.
     """
     executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
     client = MagicMock(spec=WalutomatExchangeClient)
     client.read_account_history_tip = AsyncMock(return_value=None)
-    client.read_native_balances = AsyncMock(side_effect=RuntimeError("balances down"))
-    client.read_active_orders_for_scan = AsyncMock(side_effect=RuntimeError("active down"))
-    client.read_account_history_back_to = AsyncMock(side_effect=RuntimeError("history down"))
+    client.read_native_balances = AsyncMock(
+        side_effect=RuntimeError("https://api.walutomat.pl/v2/balances?secret=LEAK_BAL_1")
+    )
+    client.read_active_orders_for_scan = AsyncMock(
+        side_effect=ValueError("https://api.walutomat.pl/v2/orders?secret=LEAK_ORD_2")
+    )
+    client.read_account_history_back_to = AsyncMock(
+        side_effect=RuntimeError("SELECT * FROM trade_commands WHERE key='LEAK_DB_3'")
+    )
     repo = MagicMock(spec=SQLAlchemyRepository)
     repo.get_spot_anchor_owned_order_population = AsyncMock(return_value=_sample_clean_population())
     executor.exchange_client = client
     executor.repository = repo
 
-    report = await executor.run_opening_history_scan(end_item_id=500)
+    captured_logs: list[str] = []
+    sink_id = logger.add(lambda message: captured_logs.append(str(message)), level="WARNING")
+    try:
+        report = await executor.run_opening_history_scan(end_item_id=500)
+    finally:
+        logger.remove(sink_id)
+
     assert report.reads_complete is False
     assert "credential_revision_unavailable" in report.refusals
     assert "venue_balances_unavailable" in report.refusals
     assert "active_orders_incomplete" in report.refusals
     assert "history_gap_or_incomplete" in report.refusals
+    combined = "\n".join(captured_logs)
+    assert "reason=balances_read_failed error_type=RuntimeError" in combined
+    assert "reason=active_orders_read_failed error_type=ValueError" in combined
+    assert "reason=history_read_failed error_type=RuntimeError" in combined
+    assert "LEAK_BAL_1" not in combined
+    assert "LEAK_ORD_2" not in combined
+    assert "LEAK_DB_3" not in combined
+    assert "https://" not in combined
 
 
 async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_succeeds(
@@ -448,17 +518,7 @@ async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_
     assert client.read_account_history_back_to.await_count == 2
 
     clock["mono"] = 700.0
-    client.read_native_balances = AsyncMock(
-        return_value=[
-            NativeBalanceEntry(
-                currency="EUR",
-                total=10.0,
-                free=10.0,
-                used=0.0,
-                total_decimal="10.00",
-            )
-        ]
-    )
+    client.read_native_balances = AsyncMock(return_value=[_native_balance_row("EUR", "10.00")])
     await executor._maybe_bootstrap_spot_anchor(work, now)
     assert executor._last_verified_scan_key == (
         500,
@@ -472,18 +532,17 @@ async def test_identical_double_failure_retries_after_ten_minute_pause_and_then_
     assert client.read_account_history_back_to.await_count == 4
 
 
-async def test_maybe_bootstrap_spot_anchor_single_flight_and_timeout_backoff(
+async def test_maybe_bootstrap_spot_anchor_enforces_single_flight(
     monkeypatch: pytest.MonkeyPatch,
     mocked_settings: SimpleNamespace,
 ) -> None:
-    """Single-flight guard prevents overlapping scans and frees the slot after errors.
+    """Single-flight guard prevents overlapping scans across concurrent ticks.
 
-    Given: A WalutomatOrderExecutor handling missing captures, concurrent
-        observations while a scan is in flight, already-anchored accounts, and a
-        per-pass timeout error,
-    When: ``_maybe_bootstrap_spot_anchor`` runs across each case,
-    Then: Concurrent calls skip while ``_opening_scan_in_flight`` is True, the
-        slot always clears in ``finally``, and timeouts schedule a 10-minute pause.
+    Given: A WalutomatOrderExecutor handling missing captures and concurrent
+        observations while a scan is already in flight,
+    When: ``_maybe_bootstrap_spot_anchor`` runs concurrently,
+    Then: Missing captures exit early, concurrent calls skip while
+        ``_opening_scan_in_flight`` is True, and the slot clears on finish.
     """
     monkeypatch.setattr(
         "snapper.messaging.executors.base.ExchangeExecutorService._maybe_bootstrap_spot_anchor",
@@ -524,13 +583,7 @@ async def test_maybe_bootstrap_spot_anchor_single_flight_and_timeout_backoff(
         return tip
 
     client.read_account_history_tip = gated_tip
-    client.read_native_balances = AsyncMock(
-        return_value=[
-            NativeBalanceEntry(
-                currency="EUR", total=10.0, free=10.0, used=0.0, total_decimal="10.00"
-            )
-        ]
-    )
+    client.read_native_balances = AsyncMock(return_value=[_native_balance_row("EUR", "10.00")])
     client.read_active_orders_for_scan = AsyncMock(return_value=())
     client.read_account_history_back_to = AsyncMock(return_value=window)
     repo = MagicMock(spec=SQLAlchemyRepository)
@@ -548,24 +601,74 @@ async def test_maybe_bootstrap_spot_anchor_single_flight_and_timeout_backoff(
     assert executor._opening_scan_in_flight is False
     assert client.read_account_history_back_to.await_count == 2
 
-    executor._last_verified_scan_key = None
+
+async def test_maybe_bootstrap_spot_anchor_caches_anchor_and_redacts_outer_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_settings: SimpleNamespace,
+) -> None:
+    """Existing anchors cache without scanning, and timeouts/DB errors log redacted reasons.
+
+    Given: A WalutomatOrderExecutor seeing an existing anchor, a database error
+        carrying SQL query text, and a per-pass timeout,
+    When: ``_maybe_bootstrap_spot_anchor`` runs across each case,
+    Then: Existing anchors cache the key, outer exceptions schedule a 10-minute
+        pause, and warnings log only ``reason=... error_type=...`` without SQL text.
+    """
+    monkeypatch.setattr(
+        "snapper.messaging.executors.base.ExchangeExecutorService._maybe_bootstrap_spot_anchor",
+        AsyncMock(),
+    )
+    tip, window = _sample_history_window()
+    now = datetime(2026, 12, 29, 1, 0, tzinfo=UTC)
+    work = _PortfolioReconciliationWork(
+        state_id=1,
+        identity=("019d5a8b3c7d4e5f", "walutomat", "live", "sess-1", 1),
+        position_capability=CapabilityStatus.NOT_APPLICABLE,
+        boundary=None,
+        cursor_capture=_SpotAnchorCursorCapture(tip=tip, requested_at=now, observed_at=now),
+        history_capture=None,
+    )
+    executor = WalutomatOrderExecutor(wallet_public_id="019d5a8b3c7d4e5f")
+    executor._credential_version = _sample_credential_version()
+    client = MagicMock(spec=WalutomatExchangeClient)
+    client.read_native_balances = AsyncMock(return_value=[_native_balance_row("EUR", "10.00")])
+    client.read_active_orders_for_scan = AsyncMock(return_value=())
+    client.read_account_history_back_to = AsyncMock(return_value=window)
+    repo = MagicMock(spec=SQLAlchemyRepository)
     repo.get_spot_reconciliation_anchor = AsyncMock(return_value={"id": 1})
+    executor.exchange_client = client
+    executor.repository = repo
+
     await executor._maybe_bootstrap_spot_anchor(work, now)
     assert executor._last_verified_scan_key is not None
 
     executor._last_verified_scan_key = None
-    monkeypatch.setattr("snapper.messaging.executors.walutomat._OPENING_SCAN_PASS_TIMEOUT_S", 0.001)
+    repo.get_spot_reconciliation_anchor = AsyncMock(
+        side_effect=RuntimeError("SELECT * FROM anchors WHERE wallet='LEAK_OUTER_4'")
+    )
+    captured_logs: list[str] = []
+    sink_id = logger.add(lambda message: captured_logs.append(str(message)), level="WARNING")
+    try:
+        await executor._maybe_bootstrap_spot_anchor(work, now)
+        executor._next_opening_scan_retry_at = None
+        monkeypatch.setattr(
+            "snapper.messaging.executors.walutomat._OPENING_SCAN_PASS_TIMEOUT_S", 0.001
+        )
+        repo.get_spot_reconciliation_anchor = AsyncMock(return_value=None)
 
-    async def slow_anchor(*args: object) -> None:
-        return None
+        async def slow_tip(limit: int) -> VenueAccountHistoryTip:
+            assert limit == 1
+            await asyncio.sleep(0.05)
+            return tip
 
-    async def slow_tip(limit: int) -> VenueAccountHistoryTip:
-        assert limit == 1
-        await asyncio.sleep(0.05)
-        return tip
+        client.read_account_history_tip = slow_tip
+        await executor._maybe_bootstrap_spot_anchor(work, now)
+    finally:
+        logger.remove(sink_id)
 
-    repo.get_spot_reconciliation_anchor = slow_anchor
-    client.read_account_history_tip = slow_tip
-    await executor._maybe_bootstrap_spot_anchor(work, now)
+    combined = "\n".join(captured_logs)
     assert executor._opening_scan_in_flight is False
     assert executor._next_opening_scan_retry_at is not None
+    assert "reason=opening_scan_failed error_type=RuntimeError" in combined
+    assert "reason=scan_timeout error_type=TimeoutError" in combined
+    assert "LEAK_OUTER_4" not in combined
