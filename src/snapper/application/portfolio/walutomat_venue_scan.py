@@ -525,7 +525,7 @@ def trim_history_to_pre_since_edge(
         if min_post_id is not None and item_id >= min_post_id:
             kept.append(entry)
         elif (min_post_id is not None and currency not in seen_pre_since) or (
-            not min_post_id_by_ccy and item_id == end_item_id
+            min_post_id is None and item_id == end_item_id
         ):
             kept.append(entry)
             seen_pre_since.add(currency)

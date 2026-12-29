@@ -23,6 +23,7 @@ from snapper.application.portfolio.walutomat_venue_scan import WalutomatTimestam
 from snapper.application.portfolio.walutomat_venue_scan import WalutomatVenueScanInput
 from snapper.application.portfolio.walutomat_venue_scan import _step_balances_backwards
 from snapper.application.portfolio.walutomat_venue_scan import evaluate_walutomat_venue_scan
+from snapper.application.portfolio.walutomat_venue_scan import trim_history_to_pre_since_edge
 from snapper.application.portfolio.walutomat_venue_scan import verify_two_walutomat_venue_scans
 from snapper.data.repository_types import SpotNeverSubmittedCandidate
 from snapper.data.repository_types import SpotOwnedOrderPopulation
@@ -2057,6 +2058,197 @@ async def test_history_oldest_edge_and_scan_digest_are_invariant_across_page_siz
     assert [r.item.item_id for r in idle_win_1.unfiltered_rows] == [450]
     assert [r.item.item_id for r in idle_win_3.unfiltered_rows] == [450]
     assert idle_win_3.reached_genesis is False
+
+
+@pytest.mark.asyncio
+async def test_trim_history_preserves_pre_since_end_item_id_next_to_active_currency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Preserving pre-since end_item_id works when another currency is active or newer.
+
+    Given: Two multi-currency ledgers where ``end_item_id=505`` is a ``< since``
+        ``USD`` row — first above a non-monotone in-window two-leg ``EUR``/``PLN``
+        fill (``500``/``499``) with older ``< since`` rows below, and second below
+        a concurrent ``> end_item_id`` ``EUR`` payin (``510``),
+    When: ``read_account_history_back_to`` runs at ``item_limit`` 1 and 4 and
+        ``evaluate_walutomat_venue_scan`` evaluates both cases,
+    Then: Row ``505`` is retained across page sizes, the non-monotone head passes
+        cleanly without ``history_gap_or_incomplete``, and the pinned cutoff
+        reports ``pinned_end_behind_history_tip`` without ``history_gap_or_incomplete``.
+    """
+    row_505_usd_old: dict[str, object] = {
+        "historyItemId": 505,
+        "ts": "2026-07-18T23:59:59Z",
+        "operationType": "PAYIN",
+        "operationAmount": "15.00 USD",
+        "balanceAfter": "25.00 USD",
+        "currency": "USD",
+    }
+    row_500_eur: dict[str, object] = {
+        "historyItemId": 500,
+        "ts": "2026-11-09T10:00:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "60.00 EUR",
+        "currency": "EUR",
+        "transactionId": "tx-500",
+        "submitId": "sub-filled-1",
+        "orderedBy": "API/key",
+        "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+    }
+    row_499_pln: dict[str, object] = {
+        "historyItemId": 499,
+        "ts": "2026-11-09T10:00:00Z",
+        "operationType": "MARKET_FX",
+        "operationAmount": "-43.00 PLN",
+        "balanceAfter": "57.00 PLN",
+        "currency": "PLN",
+        "transactionId": "tx-500",
+        "submitId": "sub-filled-1",
+        "orderedBy": "API/key",
+        "operationDetails": [{"key": "orderId", "value": "ord-1"}],
+    }
+    row_450_eur_old: dict[str, object] = {
+        "historyItemId": 450,
+        "ts": "2026-07-18T23:30:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "50.00 EUR",
+        "balanceAfter": "50.00 EUR",
+        "currency": "EUR",
+    }
+    row_440_pln_old: dict[str, object] = {
+        "historyItemId": 440,
+        "ts": "2026-07-18T23:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "100.00 PLN",
+        "balanceAfter": "100.00 PLN",
+        "currency": "PLN",
+    }
+    row_410_usd_older: dict[str, object] = {
+        "historyItemId": 410,
+        "ts": "2026-07-17T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00 USD",
+        "balanceAfter": "10.00 USD",
+        "currency": "USD",
+    }
+    full_ledger = [
+        row_505_usd_old,
+        row_500_eur,
+        row_499_pln,
+        row_450_eur_old,
+        row_440_pln_old,
+        row_410_usd_older,
+    ]
+    in_window_ledger = [row_500_eur, row_499_pln]
+    client = WalutomatExchangeClient()
+
+    async def fake_get(url: str, headers: dict[str, str]) -> SimpleNamespace:
+        assert headers["X-API-Key"] == "k"
+        source = in_window_ledger if "dateFrom=" in url else full_ledger
+        cursor: int | None = None
+        limit = 200
+        for part in url.split("?", 1)[1].split("&"):
+            key, val = part.split("=", 1)
+            if key == "continueFrom":
+                cursor = int(val)
+            elif key == "itemLimit":
+                limit = int(val)
+        sliced = [
+            row for row in source if cursor is None or int(str(row["historyItemId"])) < cursor
+        ][:limit]
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {"success": True, "result": sliced},
+        )
+
+    monkeypatch.setattr(client, "_require_authenticated", lambda: SimpleNamespace(get=fake_get))
+    monkeypatch.setattr(client, "_acquire_rest_slot", AsyncMock())
+    monkeypatch.setattr(client, "_get_auth_headers", lambda *_args: {"X-API-Key": "k"})
+
+    win_1 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, end_item_id=505, item_limit=1, max_pages=10
+    )
+    win_4 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, end_item_id=505, item_limit=4, max_pages=10
+    )
+    assert [r.item.item_id for r in win_1.unfiltered_rows] == [505, 500, 499, 450, 440]
+    assert [r.item.item_id for r in win_4.unfiltered_rows] == [505, 500, 499, 450, 440]
+    population: SpotOwnedOrderPopulation = {
+        "owned_order_ids": frozenset({"ord-1"}),
+        "resolved_orders": ({"order_public_id": "order-pub-1", "exchange_order_id": "ord-1"},),
+        "unresolved_lineage": (),
+        "blocked_order_ids": frozenset(),
+        "other_exchange_unidentified_orders": (),
+        "commands": (_settled_command(1),),
+        "excluded_command_public_ids": frozenset(),
+        "excluded_client_order_ids": frozenset(),
+        "retired_command_public_ids": (),
+    }
+    tip_505 = _tip(win_1.unfiltered_rows[0].item)
+    non_monotone_report = evaluate_walutomat_venue_scan(
+        WalutomatVenueScanInput(
+            wallet_public_id="wallet-test-1",
+            credential_public_id="cred-test-1",
+            credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+            credential_type="rsa_pem",
+            mode="live",
+            population=population,
+            tip_before=tip_505,
+            tip_after=tip_505,
+            venue_balances={
+                "EUR": _bal("60.00"),
+                "PLN": _bal("57.00"),
+                "USD": _bal("25.00"),
+            },
+            active_orders=(),
+            history=win_1,
+        )
+    )
+    assert non_monotone_report.verdict == WALUTOMAT_CLEAN_VERDICT
+
+    row_510_eur_newer: dict[str, object] = {
+        "historyItemId": 510,
+        "ts": "2026-11-10T10:00:00Z",
+        "operationType": "PAYIN",
+        "operationAmount": "10.00 EUR",
+        "balanceAfter": "60.00 EUR",
+        "currency": "EUR",
+    }
+    full_ledger[:] = [row_510_eur_newer, row_505_usd_old, row_450_eur_old, row_410_usd_older]
+    in_window_ledger[:] = [row_510_eur_newer]
+    pinned_1 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, end_item_id=505, item_limit=1, max_pages=10
+    )
+    pinned_4 = await client.read_account_history_back_to(
+        WALUTOMAT_SCAN_SINCE, end_item_id=505, item_limit=4, max_pages=10
+    )
+    assert [r.item.item_id for r in pinned_1.unfiltered_rows] == [510, 505, 450]
+    assert [r.item.item_id for r in pinned_4.unfiltered_rows] == [510, 505, 450]
+    tip_510 = _tip(pinned_1.unfiltered_rows[0].item)
+    pinned_report = evaluate_walutomat_venue_scan(
+        WalutomatVenueScanInput(
+            wallet_public_id="wallet-test-1",
+            credential_public_id="cred-test-1",
+            credential_revision_timestamp=datetime(2026, 7, 19, 0, 0, tzinfo=UTC),
+            credential_type="rsa_pem",
+            mode="live",
+            population={
+                **population,
+                "owned_order_ids": frozenset(),
+                "resolved_orders": (),
+                "commands": (),
+            },
+            tip_before=tip_510,
+            tip_after=tip_510,
+            venue_balances={"EUR": _bal("60.00"), "USD": _bal("25.00")},
+            active_orders=(),
+            history=pinned_1,
+        )
+    )
+    assert "pinned_end_behind_history_tip" in pinned_report.refusals
+    assert "history_gap_or_incomplete" not in pinned_report.refusals
+    assert trim_history_to_pre_since_edge((), None, WALUTOMAT_SCAN_SINCE) == ((), frozenset())
 
 
 def test_in_window_market_fx_exchange_with_mismatched_transaction_ids_refuses() -> None:

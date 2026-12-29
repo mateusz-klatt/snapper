@@ -142,7 +142,11 @@ _WALUTOMAT_SCAN_READ: ContextVar[bool] = ContextVar("walutomat_scan_read", defau
 
 @contextlib.contextmanager
 def walutomat_scan_reads() -> Iterator[None]:
-    """Reserve ``_WALUTOMAT_SCAN_MIN_FREE_SLOTS`` REST slots during opening history scans."""
+    """Reserve ``_WALUTOMAT_SCAN_MIN_FREE_SLOTS`` REST slots during opening history scans.
+
+    Yields:
+        None while opening scan REST headroom is active.
+    """
     token = _WALUTOMAT_SCAN_READ.set(True)
     try:
         yield
