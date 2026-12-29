@@ -1,5 +1,6 @@
 """Test bounded historical proofs from committed Kraken ledger windows."""
 
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import replace
@@ -54,6 +55,10 @@ class _Window:
     status: str | None = None
     continuation: str | None = None
     resume: str | None = None
+    no_pages: bool = False
+
+
+_EMPTY_ATTEMPT = _Window(0, 60, status="ledger_backlog", no_pages=True)
 
 
 @pytest.fixture
@@ -89,7 +94,7 @@ async def _append(
     *,
     wallet: str = _WALLET,
 ) -> MarginLedgerPass:
-    """Append one scoped native page, preserving the distinction between links and cursors."""
+    """Append a scoped native attempt, preserving the distinction between links and cursors."""
     identifier = str(uuid7())
     prior_id = previous.observation_id if previous else None
     end = _SECOND + window.end
@@ -122,7 +127,7 @@ async def _append(
         next_token=window.continuation,
         previous_observation_id=prior_id if window.resume else None,
         expected_previous_observation_id=prior_id,
-        pages=(page,),
+        pages=() if window.no_pages else (page,),
         seen_tokens=tuple(token for token in (window.resume, window.continuation) if token),
     )
     cursor = replace(
@@ -574,3 +579,259 @@ async def test_witness_cannot_skip_a_gap_after_a_prior_loan(history: AsyncSessio
     last = await _append(history, _Window(61, 120), first)
     proof = await _history(history, last, _WITNESS)
     assert not proof.certified and proof.reason == "window_chain_gap"
+
+
+@pytest.mark.parametrize("attempts", [1, 2])
+async def test_empty_backlog_needs_a_complete_fresh_root(
+    history: AsyncSession, attempts: int
+) -> None:
+    """Only an independent complete retry can prove a window after an empty read.
+
+    Given: One or two consecutive backlog attempts without pages, tokens or postings.
+    When: A fresh root covers the exact same bounds before a subsequent window.
+    Then: Only the successful roots contribute evidence and the posting survives.
+    """
+    prior = None
+    for _ in range(attempts):
+        prior = await _append(history, _EMPTY_ATTEMPT, prior)
+        assert not (await _history(history, prior)).certified
+    root = await _append(history, _Window(0, 60, (_trade("retry", 12),)), prior)
+    proof = await _history(history, root)
+    assert proof.certified and proof.chain_terminal_ids == (root.observation_id,)
+    assert [row.venue_ledger_id for row in proof.postings] == ["retry"]
+    last = await _append(history, _Window(60, 120), root)
+    proof = await _history(history, last)
+    assert proof.certified and proof.chain_terminal_ids == (
+        root.observation_id,
+        last.observation_id,
+    )
+    assert [row.observation_id for row in proof.postings] == [root.observation_id]
+
+
+@pytest.mark.parametrize("unsupported", [False, True])
+async def test_empty_backlog_allows_a_complete_resumed_retry(
+    history: AsyncSession, unsupported: bool
+) -> None:
+    """Keep all pages of the genuine retry including duplicate unsupported postings.
+
+    Given: A zero-page attempt and a new root with a continuation cursor.
+    When: The resumed terminal repeats a trade or loan from the new root.
+    Then: The posting survives once and the loan still prevents certification.
+    """
+    repeated = _trade("repeated", 12)
+    if unsupported:
+        repeated["ledger_type"] = "flexlineinterest"
+        repeated["subtype"] = ""
+    prior = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(
+        history, _Window(0, 60, (repeated,), status="ledger_backlog", continuation="more"), prior
+    )
+    terminal = await _append(
+        history, _Window(0, 60, (repeated, _trade("late", 30)), resume="more"), root
+    )
+    proof = await _history(history, terminal)
+    assert proof.certified is not unsupported
+    assert proof.chain_terminal_ids == (terminal.observation_id,)
+    assert [row.venue_ledger_id for row in proof.postings] == ["repeated", "late"]
+    assert proof.postings[0].observation_id == root.observation_id
+    assert proof.duplicate_ids == ("repeated",)
+    assert proof.unsupported_ids == proof.flexline_ids == (("repeated",) if unsupported else ())
+
+
+async def test_empty_backlog_cannot_hide_duplicate_terminals(history: AsyncSession) -> None:
+    """Only the empty prefix can be superseded.
+
+    Given: A zero-page backlog followed by a successful retry.
+    When: Another independent root also completes the same window.
+    Then: The history still has two competing terminals and cannot certify.
+    """
+    prior = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(history, _Window(0, 60), prior)
+    duplicate = await _append(history, _Window(0, 60), root)
+    assert not (await _history(history, duplicate)).certified
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        replace(_EMPTY_ATTEMPT, status="ledger_cursor_gap"),
+        replace(_EMPTY_ATTEMPT, status="ledger_permission_missing"),
+        replace(_EMPTY_ATTEMPT, no_pages=False),
+        replace(_EMPTY_ATTEMPT, no_pages=False, entries=(_trade("orphan", 12),)),
+        replace(_EMPTY_ATTEMPT, scope=replace(_NATIVE_SCOPE, account_id="another-account")),
+        replace(_EMPTY_ATTEMPT, scope=replace(_NATIVE_SCOPE, credential_public_id=_WALLET)),
+        replace(_EMPTY_ATTEMPT, end=59),
+    ],
+    ids=["gap", "permission", "page", "posting", "account", "credential", "different-end"],
+)
+async def test_fresh_root_cannot_hide_a_distinct_attempt(
+    history: AsyncSession, attempt: _Window
+) -> None:
+    """Retain refusals for other independent attempts even if a recovery looks complete.
+
+    Given: A failed, nonempty or incompatible attempt followed by a fresh successful root.
+    When: Both attempts fall in the requested history.
+    Then: The later root cannot discard conflicting evidence.
+    """
+    prior = await _append(history, attempt)
+    root = await _append(history, _Window(0, 60), prior)
+    assert not (await _history(history, root)).certified
+
+
+async def test_empty_attempt_clock_must_follow_previous_window(history: AsyncSession) -> None:
+    """Enforce ordering before removing any no-progress attempt.
+
+    Given: A complete earlier window, a stopped pass and a fresh successful read.
+    When: The stopped pass overlaps the completion of the earlier window.
+    Then: The complete retry cannot erase this clock conflict.
+    """
+    first = await _append(history, _Window(0, 60))
+    empty = await _append(history, replace(_EMPTY_ATTEMPT, start=60, end=120), first)
+    last = await _append(history, _Window(60, 120), empty)
+    await history.execute(
+        update(VenueLedgerWindowObservation)
+        .where(VenueLedgerWindowObservation.observation_id == empty.observation_id)
+        .values(started_at=first.observed_at - timedelta(microseconds=1))
+    )
+    await history.commit()
+    assert not (await _history(history, last)).certified
+
+
+async def test_retry_cannot_link_a_child_to_the_dropped_attempt(history: AsyncSession) -> None:
+    """Refuse a child of a stopped pass in place of a genuine continuation.
+
+    Given: A stopped attempt, a fresh root with a continuation and a terminal.
+    When: The terminal refers to the stopped attempt instead of the fresh root.
+    Then: The child cannot be spliced onto the independent replacement proof.
+    """
+    empty = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(
+        history, _Window(0, 60, status="ledger_backlog", continuation="more"), empty
+    )
+    last = await _append(history, _Window(0, 60, resume="more"), root)
+    await history.execute(
+        update(VenueLedgerWindowObservation)
+        .where(VenueLedgerWindowObservation.observation_id == last.observation_id)
+        .values(previous_observation_id=empty.observation_id)
+    )
+    await history.commit()
+    assert not (await _history(history, last)).certified
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("previous_observation_id", _WALLET),
+        ("received_count", 1),
+        ("reported_count", 0),
+        ("reported_count", 1),
+        ("first_offset", 1),
+        ("next_offset", 1),
+        ("window_start", _SECOND - 2),
+        ("pages_json", "{"),
+        ("pages_json", "[]"),
+    ],
+)
+async def test_empty_backlog_requires_native_zero_read_metadata(
+    history: AsyncSession, field: str, value: str | int
+) -> None:
+    """Check receipt metadata independently of the parsed page envelope.
+
+    Given: An empty backlog followed by an otherwise valid retry.
+    When: The stored receipt has a link, count, offset, different start or malformed envelope.
+    Then: The proof cannot treat the first attempt as an empty read.
+    """
+    prior = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(history, _Window(0, 60), prior)
+    await history.execute(
+        update(VenueLedgerWindowObservation)
+        .where(VenueLedgerWindowObservation.observation_id == prior.observation_id)
+        .values({field: value})
+    )
+    await history.commit()
+    assert not (await _history(history, root)).certified
+
+
+@pytest.mark.parametrize(
+    "restart",
+    [
+        _Window(0, 60, resume="orphaned-cursor"),
+        _Window(0, 60, status="ledger_backlog", continuation="more"),
+        _Window(0, 60, status="ledger_cursor_gap"),
+    ],
+    ids=["resumed", "pending", "failed"],
+)
+async def test_empty_backlog_cannot_replace_the_retry_proof(
+    history: AsyncSession, restart: _Window
+) -> None:
+    """Keep the replacement subject to all terminal checks.
+
+    Given: A zero-page attempt whose native metadata is valid.
+    When: Its successor resumes a nonexistent cursor, fails or lacks a complete page.
+    Then: The later receipt has no authority over the window.
+    """
+    prior = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(history, restart, prior)
+    assert not (await _history(history, root)).certified
+
+
+@pytest.mark.parametrize(
+    ("target", "field", "value"),
+    [
+        ("attempt", "resume_token", "prior-token"),
+        ("attempt", "next_token", "continuation"),
+        ("attempt", "seen_tokens", ["seen"]),
+        ("attempt", "seen_tokens", None),
+        ("attempt", "pages", None),
+        ("attempt", "logical_start_second", _SECOND + 1),
+        ("attempt", "format", "unknown"),
+        ("retry", "pages", []),
+        ("retry", "next_token", "unfinished"),
+        ("retry", "resume_token", "foreign"),
+    ],
+)
+async def test_empty_backlog_requires_an_unambiguous_payload(
+    history: AsyncSession, target: str, field: str, value: object
+) -> None:
+    """Validate each cursor and logical bound independently of wire metadata.
+
+    Given: A genuine empty native attempt with a matching fresh complete retry.
+    When: One payload field contradicts the zero-page attempt or the independent retry.
+    Then: No recovery is inferred from that envelope.
+    """
+    prior = await _append(history, _EMPTY_ATTEMPT)
+    root = await _append(history, _Window(0, 60), prior)
+    receipt = prior if target == "attempt" else root
+    row = await history.get(VenueLedgerWindowObservation, receipt.observation_id)
+    assert row is not None
+    payload: dict[str, object] = json.loads(row.pages_json)
+    payload[field] = value
+    row.pages_json = json.dumps(payload)
+    await history.commit()
+    assert not (await _history(history, root)).certified
+
+
+@pytest.mark.parametrize("clock", ["backwards", "between-attempts", "before-root"])
+async def test_empty_attempts_must_finish_before_a_retry(history: AsyncSession, clock: str) -> None:
+    """Ensure every discarded attempt has a coherent and disjoint lifetime.
+
+    Given: Two zero-page reads and a fresh complete retry for the same bounds.
+    When: A read ends before it starts or overlaps the next empty or successful attempt.
+    Then: A valid terminal cannot erase the clock conflict.
+    """
+    first = await _append(history, _EMPTY_ATTEMPT)
+    second = await _append(history, _EMPTY_ATTEMPT, first)
+    root = await _append(history, _Window(0, 60), second)
+    change = second if clock == "before-root" else first
+    following = root if clock == "before-root" else second
+    if clock == "backwards":
+        end = change.pass_started_at - timedelta(microseconds=1)
+    else:
+        end = following.pass_started_at + timedelta(microseconds=1)
+    await history.execute(
+        update(VenueLedgerWindowObservation)
+        .where(VenueLedgerWindowObservation.observation_id == change.observation_id)
+        .values(completed_at=end)
+    )
+    await history.commit()
+    assert not (await _history(history, root)).certified

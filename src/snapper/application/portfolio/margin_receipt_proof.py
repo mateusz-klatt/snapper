@@ -13,6 +13,7 @@ from datetime import datetime
 from datetime import timedelta
 from decimal import Decimal
 from itertools import groupby
+from itertools import pairwise
 from typing import TypedDict
 from typing import Unpack
 from uuid import UUID
@@ -32,6 +33,7 @@ from snapper.application.portfolio.margin_native_window import NativeWindowChain
 from snapper.application.portfolio.margin_native_window import NativeWindowProof
 from snapper.application.portfolio.margin_native_window import NativeWindowReceipt
 from snapper.application.portfolio.margin_native_window import certify_native_window
+from snapper.application.portfolio.margin_native_window import superseded_empty_ledger_attempt
 from snapper.data.models import VenueLedgerCursor
 from snapper.data.models import VenueLedgerEntry
 from snapper.data.models import VenueLedgerWindowObservation
@@ -72,6 +74,11 @@ def _receipt(row: VenueLedgerWindowObservation) -> NativeWindowReceipt:
         started_at=row.started_at,
         completed_at=row.completed_at,
         pages_json=row.pages_json,
+        received_count=(
+            row.received_count
+            if (row.first_offset, row.next_offset, row.reported_count) == (0, 0, None)
+            else None
+        ),
     )
 
 
@@ -130,6 +137,18 @@ def _history_start(since: datetime, end: int) -> int:
     return ledger_unix_second(since) + int(bool(since.microsecond))
 
 
+def _started_chain(group: tuple[NativeWindowReceipt, ...]) -> tuple[NativeWindowReceipt, ...]:
+    """Use a fresh root only after a leading run with no pages or progress."""
+    if len(group) > _MAX_RECEIPTS:
+        raise _ReceiptError("observation_chain_too_long")
+    offset = 0
+    while offset + 1 < len(group) and superseded_empty_ledger_attempt(
+        group[offset], group[offset + 1]
+    ):
+        offset += 1
+    return group[offset:]
+
+
 def _history_chains(
     rows: tuple[NativeWindowReceipt, ...], receipt: MarginLedgerPass
 ) -> tuple[NativeWindowChain, ...]:
@@ -137,28 +156,24 @@ def _history_chains(
 
     Only continuations link to their predecessors in storage. Separate
     complete windows must overlap, as checked by certify_native_window.
-    No orphaned pass, competing terminal or hidden failure is discarded.
+    Count every attempt and check chronology before skipping any empty prefix.
+    A fresh root must prove the whole interval independently of that prefix.
     """
+    if not rows:
+        raise _ReceiptError("missing_terminal_observation")
+    for earlier, later in pairwise(rows):
+        if earlier.completed_at > later.started_at or earlier.started_at >= later.started_at:
+            raise _ReceiptError("window_chain_order_invalid")
     chains: list[NativeWindowChain] = []
-    previous: NativeWindowReceipt | None = None
     for _, group in groupby(rows, key=lambda row: row.window_end):
-        linked = tuple(group)
-        if len(linked) > _MAX_RECEIPTS:
-            raise _ReceiptError("observation_chain_too_long")
+        linked = _started_chain(tuple(group))
         predecessor = None
         for row in linked:
             if row.previous_observation_id != predecessor:
                 raise _ReceiptError("ambiguous_window_history")
-            if previous is not None and (
-                row.started_at < previous.started_at or row.completed_at < previous.completed_at
-            ):
-                raise _ReceiptError("window_chain_order_invalid")
             predecessor = row.observation_id
-            previous = row
         chains.append(NativeWindowChain(linked, linked[-1].observation_id))
-    if previous is None:
-        raise _ReceiptError("missing_terminal_observation")
-    _check_terminal(previous, receipt)
+    _check_terminal(rows[-1], receipt)
     return tuple(chains)
 
 
