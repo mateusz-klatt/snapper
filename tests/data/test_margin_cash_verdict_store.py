@@ -187,14 +187,18 @@ def _cut(
         "terminal_receipt_id": receipt.observation_id,
         "cutoff_text": str(int(pending.completed_at.timestamp())),
         "source_watermark": pending.watermark_after,
-        "source_chain_tip": _GENESIS,
+        "source_chain_tip": _GENESIS if pending.watermark_after == 0 else "b" * 64,
         "balances_json": _BALANCES,
         "is_opening": opening,
     }
 
 
 def _candidate(
-    scope: MarginCashPendingScope, state: VenueAccountState, completed_at: datetime
+    scope: MarginCashPendingScope,
+    state: VenueAccountState,
+    completed_at: datetime,
+    *,
+    watermark: int = 0,
 ) -> MarginCashPendingCapture:
     """Bind the candidate to its exact historical physical account state."""
     assert state.authoritative_until is not None
@@ -207,8 +211,8 @@ def _candidate(
         started_at=completed_at - timedelta(seconds=4),
         completed_at=completed_at,
         authoritative_until=state.authoritative_until,
-        watermark_before=0,
-        watermark_after=0,
+        watermark_before=watermark,
+        watermark_after=watermark,
         raw_evidence={"balances_json": _BALANCES},
     )
 
@@ -238,7 +242,11 @@ async def _record_opening(
 
 
 async def _seed_candidates(
-    session: AsyncSession, scope: MarginCashPendingScope, now: datetime
+    session: AsyncSession,
+    scope: MarginCashPendingScope,
+    now: datetime,
+    *,
+    closing_watermark: int,
 ) -> tuple[MarginCashCutRow, MarginCashCutRow, MarginCashPendingCapture]:
     """Commit a valid opening and a newly superseded physical closing capture."""
     opened_at = now - timedelta(minutes=2)
@@ -267,7 +275,7 @@ async def _seed_candidates(
     session.add_all([opening_receipt, closing_receipt])
     await session.flush()
     opening_candidate = _candidate(scope, opening_state, opened_at)
-    pending = _candidate(scope, closing_state, closed_at)
+    pending = _candidate(scope, closing_state, closed_at, watermark=closing_watermark)
     generation = opening_candidate.public_id
     opening = _cut(opening_candidate, opening_receipt, generation, opening=True)
     closing = _cut(pending, closing_receipt, generation, opening=False)
@@ -279,7 +287,7 @@ async def _seed_candidates(
 def _evaluation(
     now: datetime, closing: MarginCashCutRow, certificate: MarginCashCertificateRow
 ) -> PortfolioReconciliationEvaluationRow:
-    """Produce a typed full evaluation for a zero-execution certified cash comparison."""
+    """Produce a typed full evaluation for a candidate cash comparison."""
     return {
         "wallet_public_id": _WALLET,
         "exchange": "kraken",
@@ -306,22 +314,29 @@ def _evaluation(
 
 
 @pytest.fixture
-async def verdict(tmp_path: Path) -> AsyncIterator[_PreparedVerdict]:
+async def verdict(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> AsyncIterator[_PreparedVerdict]:
     """Prepare a fresh SQLite repository at actual clock time with isolated evidence.
 
     Args:
         tmp_path: Scratch directory owned by this test.
+        request: Optional indirect parameter for the candidate's claimed execution watermark.
 
     Yields:
         A repository and one prepared certified margin cash verdict.
     """
     repo = SQLAlchemyRepository(f"sqlite+aiosqlite:///{tmp_path / 'margin-verdict.db'}")
     now = datetime.now(UTC).replace(microsecond=0)
+    closing_watermark = getattr(request, "param", 0)
+    assert type(closing_watermark) is int
     try:
         await repo.create_all()
         async with repo.session() as session:
             scope = await _seed_scope(session, now)
-            opening, closing, pending = await _seed_candidates(session, scope, now)
+            opening, closing, pending = await _seed_candidates(
+                session, scope, now, closing_watermark=closing_watermark
+            )
             await session.commit()
         certificate: MarginCashCertificateRow = {
             "public_id": str(uuid7()),
@@ -333,7 +348,10 @@ async def verdict(tmp_path: Path) -> AsyncIterator[_PreparedVerdict]:
             "authoritative_until": pending.authoritative_until,
         }
         settled = SettledMarginCashCapture(
-            closing["terminal_receipt_id"], closing["cutoff_text"], 0, pending.authoritative_until
+            closing["terminal_receipt_id"],
+            closing["cutoff_text"],
+            closing_watermark,
+            pending.authoritative_until,
         )
         yield _PreparedVerdict(
             repo,
@@ -491,6 +509,11 @@ async def test_certified_margin_writer_rolls_back_after_source_changes(
         await verdict.repository.record_certified_margin_cash_verdict(
             verdict.evaluation, verdict.evidence
         )
+    await _assert_verdict_rolled_back(verdict)
+
+
+async def _assert_verdict_rolled_back(verdict: _PreparedVerdict) -> None:
+    """Witness absence of all closing evidence after the rejected writer transaction."""
     async with verdict.repository.session() as session:
         assert await session.get(PortfolioMarginCashCut, verdict.pending.public_id) is None
         assert (
@@ -502,3 +525,24 @@ async def test_certified_margin_writer_rolls_back_after_source_changes(
         assert await session.scalar(select(PortfolioMarginCashPendingDisposition)) is None
         assert await session.scalar(select(PortfolioReconciliationObservation)) is None
         assert await session.scalar(select(PortfolioReconciliationState)) is None
+
+
+@pytest.mark.parametrize("verdict", [1], indirect=True)
+async def test_certified_margin_writer_rejects_an_ahead_of_ledger_boundary(
+    verdict: _PreparedVerdict,
+) -> None:
+    """Reject an apparently settled boundary ahead of the committed execution ledger.
+
+    Given: A matching pending capture, closing cut and certificate claiming execution one on an
+        empty local execution ledger.
+    When: The certified margin writer revalidates the current source.
+    Then: The invented boundary is refused and all attempted closing evidence rolls back.
+    """
+    assert verdict.evaluation["source_watermark"] == 1
+    async with verdict.repository.session() as session:
+        assert await session.scalar(select(Execution.id)) is None
+    with pytest.raises(RuntimeError, match="no longer has current certificate authority"):
+        await verdict.repository.record_certified_margin_cash_verdict(
+            verdict.evaluation, verdict.evidence
+        )
+    await _assert_verdict_rolled_back(verdict)

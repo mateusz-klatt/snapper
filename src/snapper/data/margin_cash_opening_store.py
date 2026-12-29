@@ -119,6 +119,7 @@ class PortfolioMarginCashOpeningTransition(Base):
             sqlite_where=text("previous_opening_cut_public_id IS NULL"),
         ),
         Index("ix_margin_cash_opening_transitions_wallet", "wallet_public_id", "exchange", "mode"),
+        {"sqlite_with_rowid": False},
     )
 
     opening_cut_public_id: Mapped[str] = mapped_column(

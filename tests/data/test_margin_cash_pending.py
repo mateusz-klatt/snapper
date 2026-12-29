@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Literal
 from typing import cast
 from unittest.mock import AsyncMock
+from unittest.mock import MagicMock
 from uuid import uuid7
 
 import pytest
@@ -32,9 +33,12 @@ from snapper.data.margin_cash_pending import MarginCashPendingDispositionConflic
 from snapper.data.margin_cash_pending import MarginCashPendingScope
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingCapture
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
+from snapper.data.margin_cash_pending import _values
 from snapper.data.margin_cash_pending import append_margin_cash_pending
+from snapper.data.margin_cash_pending import install_margin_cash_pending_capture_guards
 from snapper.data.margin_cash_pending import list_eligible_margin_cash_pending
 from snapper.data.margin_cash_pending import list_expired_margin_cash_pending
+from snapper.data.margin_cash_pending import load_margin_cash_pending
 from snapper.data.margin_cash_pending import record_margin_cash_pending_disposition
 from snapper.data.margin_cash_verdict_schema import MARGIN_CASH_OBSERVATION_CERTIFICATE_FK
 from snapper.data.margin_cash_verdict_schema import downgrade_margin_cash_verdict_schema
@@ -312,9 +316,10 @@ async def test_pending_capture_rejects_non_object_and_nonfinite_evidence(
             await append_margin_cash_pending(
                 session, replace(capture, raw_evidence={"total": float("inf")})
             )
-        assert await append_margin_cash_pending(session, capture)
         await session.execute(
-            sa.update(PortfolioMarginCashPendingCapture).values(raw_evidence_json="[]")
+            sa.insert(PortfolioMarginCashPendingCapture).values(
+                {**_values(capture), "raw_evidence_json": "[]"}
+            )
         )
         with pytest.raises(RuntimeError, match="Stored margin cash pending evidence"):
             await list_eligible_margin_cash_pending(
@@ -372,6 +377,7 @@ def test_pending_migration_roundtrip_matches_model() -> None:
         migration.upgrade()
         table = PortfolioMarginCashPendingCapture.__table__
         inspector = sa.inspect(conn)
+        assert inspector.has_table("portfolio_margin_cash_loan_baselines")
         assert {column["name"] for column in inspector.get_columns(table.name)} == set(
             table.columns.keys()
         )
@@ -383,11 +389,30 @@ def test_pending_migration_roundtrip_matches_model() -> None:
             for constraint in table.constraints
             if isinstance(constraint, sa.CheckConstraint)
         }
+        assert set(
+            conn.scalars(
+                sa.text(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = :name"
+                ),
+                {"name": table.name},
+            )
+        ) == {
+            "margin_pending_capture_update_guard",
+            "margin_pending_capture_delete_guard",
+            "margin_pending_capture_insert_guard",
+        }
+        for name in (table.name, PortfolioMarginCashPendingDisposition.__tablename__):
+            sqlite_ddl = conn.scalar(
+                sa.text("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"),
+                {"name": name},
+            )
+            assert "WITHOUT ROWID" in sqlite_ddl
         assert MARGIN_CASH_OBSERVATION_CERTIFICATE_FK in {
             key["name"] for key in inspector.get_foreign_keys(observation_name)
         }
         migration.downgrade()
         assert not sa.inspect(conn).has_table(table.name)
+        assert not sa.inspect(conn).has_table("portfolio_margin_cash_loan_baselines")
         assert not sa.inspect(conn).get_foreign_keys(observation_name)
         restored = sa.Table(observation_name, sa.MetaData(), autoload_with=conn)
         assert conn.scalar(sa.select(restored.c.evaluation_status)) == "error"
@@ -522,6 +547,85 @@ def test_disposition_requires_a_terminal_status_and_nonempty_reason() -> None:
         MarginCashPendingDisposition(public_id, "expired", "   ", _DEADLINE)
     with pytest.raises(ValueError, match="Invalid margin cash pending disposition status"):
         MarginCashPendingDisposition(public_id, "pending", "no evidence", _DEADLINE)
+
+
+def test_capture_guard_ddl_protects_postgresql_evidence_in_replica_mode() -> None:
+    """Install the shared PostgreSQL mutation guard for both mutation paths.
+
+    Given: The PostgreSQL dialect on the pending capture table.
+    When: The pending capture triggers are installed.
+    Then: Row changes and truncations are blocked even in replica mode.
+    """
+    connection = MagicMock(spec=Connection)
+    connection.dialect = postgresql.dialect()
+    install_margin_cash_pending_capture_guards(connection)
+    table = PortfolioMarginCashPendingCapture.__tablename__
+    function = "margin_cash_reject_evidence_mutation"
+    assert [str(call.args[0]) for call in connection.execute.call_args_list[1:]] == [
+        (
+            f"CREATE TRIGGER margin_pending_capture_row_guard BEFORE UPDATE OR DELETE ON {table} "
+            f"FOR EACH ROW EXECUTE FUNCTION {function}()"
+        ),
+        f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER margin_pending_capture_row_guard",
+        (
+            f"CREATE TRIGGER margin_pending_capture_statement_guard BEFORE TRUNCATE ON {table} "
+            f"FOR EACH STATEMENT EXECUTE FUNCTION {function}()"
+        ),
+        f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER margin_pending_capture_statement_guard",
+    ]
+    assert f"CREATE OR REPLACE FUNCTION {function}()" in str(
+        connection.execute.call_args_list[0].args[0]
+    )
+
+
+def test_capture_guard_ddl_rejects_an_unsupported_dialect() -> None:
+    """Refuse to install pending capture storage without mutation protection.
+
+    Given: A dialect with no capture mutation guards.
+    When: The pending capture trigger installation is requested.
+    Then: Installation fails before issuing any DDL.
+    """
+    connection = MagicMock(spec=Connection)
+    connection.dialect = SimpleNamespace(name="unsupported")
+    with pytest.raises(NotImplementedError, match="guards are unsupported"):
+        install_margin_cash_pending_capture_guards(connection)
+    connection.execute.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_capture_sqlite_triggers_preserve_original_evidence(session: AsyncSession) -> None:
+    """Block direct changes and replacements of a stored pending capture.
+
+    Given: A durable capture and SQLite with implicit replacement deletes unguarded.
+    When: Direct writes try to overwrite, delete or replace the capture.
+    Then: Each write fails and the exact original evidence remains available.
+    """
+    candidate = _capture(_scope())
+    model = PortfolioMarginCashPendingCapture
+    async with session.begin():
+        await session.execute(sa.text("PRAGMA recursive_triggers = OFF"))
+        assert await append_margin_cash_pending(session, candidate)
+        changed = _values(replace(candidate, raw_evidence={"tampered": True}))
+        mutations = (
+            sa.update(model).values(raw_evidence_json=changed["raw_evidence_json"]),
+            sa.delete(model),
+            sa.insert(model).prefix_with("OR REPLACE").values(changed),
+        )
+        for operation in mutations:
+            with pytest.raises(sa.exc.IntegrityError, match="append-only"):
+                await session.execute(operation)
+        table = model.__tablename__
+        columns = ", ".join(changed)
+        values = ", ".join(":replacement_id" if name == "public_id" else name for name in changed)
+        with pytest.raises(sa.exc.OperationalError, match="no column named rowid"):
+            await session.execute(
+                sa.text(
+                    f"INSERT OR REPLACE INTO {table} (rowid, {columns}) "
+                    f"SELECT rowid, {values} FROM {table}"
+                ),
+                {"replacement_id": str(uuid7())},
+            )
+        assert await load_margin_cash_pending(session, candidate.public_id) == candidate
 
 
 @pytest.mark.asyncio

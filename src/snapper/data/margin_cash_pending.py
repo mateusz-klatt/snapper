@@ -24,6 +24,7 @@ from sqlalchemy import String
 from sqlalchemy import Text
 from sqlalchemy import event
 from sqlalchemy import exists
+from sqlalchemy import literal
 from sqlalchemy import select
 from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -155,6 +156,7 @@ class PortfolioMarginCashPendingCapture(Base):
             "completed_at",
             "public_id",
         ),
+        {"sqlite_with_rowid": False},
     )
 
     public_id: Mapped[str] = mapped_column(UUIDColumn(), primary_key=True)
@@ -215,6 +217,7 @@ class PortfolioMarginCashPendingDisposition(Base):
             "length(trim(reason)) > 0 AND reason = trim(reason)",
             name="ck_margin_cash_pending_disposition_reason",
         ),
+        {"sqlite_with_rowid": False},
     )
     pending_capture_public_id: Mapped[str] = mapped_column(
         UUIDColumn(),
@@ -228,6 +231,76 @@ class PortfolioMarginCashPendingDisposition(Base):
     processed_at: Mapped[datetime] = mapped_column(TZDateTime(), nullable=False)
 
 
+def _install_pending_guards(
+    connection: Connection,
+    *,
+    table: str,
+    identity: str,
+    trigger_prefix: str,
+    evidence: str,
+) -> None:
+    """Keep stored candidates and terminal decisions append-only on both backends.
+
+    SQLite tables have no implicit row ID that could bypass the replacement guard.
+    """
+    dialect = connection.dialect.name
+    if dialect == "postgresql":
+        function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
+        connection.execute(
+            text(
+                f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE EXCEPTION USING "
+                "MESSAGE = 'margin cash evidence is append-only: ' || TG_OP || ' forbidden', "
+                "ERRCODE = 'raise_exception', TABLE = TG_TABLE_NAME; RETURN NULL; END; $$"
+            )
+        )
+        for operation, action in (("UPDATE OR DELETE", "ROW"), ("TRUNCATE", "STATEMENT")):
+            name = f"{trigger_prefix}_{action.lower()}_guard"
+            connection.execute(
+                text(
+                    f"CREATE TRIGGER {name} BEFORE {operation} ON {table} "
+                    f"FOR EACH {action} EXECUTE FUNCTION {function}()"
+                )
+            )
+            connection.execute(text(f"ALTER TABLE {table} ENABLE ALWAYS TRIGGER {name}"))
+        return
+    if dialect != "sqlite":
+        raise NotImplementedError(
+            f"Margin cash pending {evidence} guards are unsupported on {dialect}"
+        )
+    for operation in ("UPDATE", "DELETE", "INSERT"):
+        when = (
+            f"WHEN EXISTS (SELECT 1 FROM {table} WHERE {identity} = NEW.{identity}) "
+            if operation == "INSERT"
+            else ""
+        )
+        connection.execute(
+            text(
+                f"CREATE TRIGGER {trigger_prefix}_{operation.lower()}_guard "
+                f"BEFORE {operation} ON {table} {when}BEGIN "
+                f"SELECT RAISE(ABORT, 'Margin cash pending {evidence} are append-only'); END"
+            )
+        )
+
+
+def install_margin_cash_pending_capture_guards(connection: Connection) -> None:
+    """Prevent destructive rewriting of original account captures.
+
+    Args:
+        connection: Active SQLite or PostgreSQL DDL connection.
+
+    Raises:
+        NotImplementedError: When the database cannot enforce append-only captures.
+    """
+    _install_pending_guards(
+        connection,
+        table=_TABLE,
+        identity="public_id",
+        trigger_prefix="margin_pending_capture",
+        evidence="captures",
+    )
+
+
 def install_margin_cash_pending_disposition_guards(connection: Connection) -> None:
     """Prevent destructive rewriting of terminal decisions.
 
@@ -235,39 +308,21 @@ def install_margin_cash_pending_disposition_guards(connection: Connection) -> No
         connection: Active SQLite or PostgreSQL DDL connection.
 
     Raises:
-        NotImplementedError: When the current database cannot enforce append-only dispositions.
+        NotImplementedError: When the database cannot enforce append-only dispositions.
     """
-    dialect = connection.dialect.name
-    if dialect == "postgresql":
-        function = MARGIN_CASH_REJECT_MUTATION_FUNCTION
-        for operation, action in (("UPDATE OR DELETE", "ROW"), ("TRUNCATE", "STATEMENT")):
-            name = f"margin_pending_disposition_{action.lower()}_guard"
-            connection.execute(
-                text(
-                    f"CREATE TRIGGER {name} BEFORE {operation} ON {_DISPOSITIONS} "
-                    f"FOR EACH {action} EXECUTE FUNCTION {function}()"
-                )
-            )
-            connection.execute(text(f"ALTER TABLE {_DISPOSITIONS} ENABLE ALWAYS TRIGGER {name}"))
-    elif dialect == "sqlite":
-        for operation in ("UPDATE", "DELETE", "INSERT"):
-            when = (
-                f"WHEN EXISTS (SELECT 1 FROM {_DISPOSITIONS} "
-                "WHERE pending_capture_public_id = NEW.pending_capture_public_id) "
-                if operation == "INSERT"
-                else ""
-            )
-            connection.execute(
-                text(
-                    f"CREATE TRIGGER margin_pending_disposition_{operation.lower()}_guard "
-                    f"BEFORE {operation} ON {_DISPOSITIONS} {when}BEGIN "
-                    "SELECT RAISE(ABORT, 'Margin cash pending dispositions are append-only'); END"
-                )
-            )
-    else:
-        raise NotImplementedError(
-            f"Margin cash pending disposition guards are unsupported on {dialect}"
-        )
+    _install_pending_guards(
+        connection,
+        table=_DISPOSITIONS,
+        identity="pending_capture_public_id",
+        trigger_prefix="margin_pending_disposition",
+        evidence="dispositions",
+    )
+
+
+@event.listens_for(PortfolioMarginCashPendingCapture.__table__, "after_create")
+def _install_capture_guards(target: object, connection: Connection, **_: object) -> None:
+    """Install physical immutability on model-created capture tables."""
+    install_margin_cash_pending_capture_guards(connection)
 
 
 @event.listens_for(PortfolioMarginCashPendingDisposition.__table__, "after_create")
@@ -349,7 +404,15 @@ def _require_transaction(session: AsyncSession) -> None:
 async def load_margin_cash_pending(
     session: AsyncSession, public_id: str
 ) -> MarginCashPendingCapture | None:
-    """Resolve the immutable capture by its stable identifier under the caller's fence."""
+    """Resolve the immutable capture by its stable identifier under the caller's fence.
+
+    Args:
+        session: Caller-owned read or write transaction.
+        public_id: Stable capture identifier.
+
+    Returns:
+        Original pending capture if the identifier is present.
+    """
     _require_transaction(session)
     row = await session.get(PortfolioMarginCashPendingCapture, str(UUID(public_id)))
     return None if row is None else _decode(row)
@@ -359,6 +422,9 @@ async def append_margin_cash_pending(
     session: AsyncSession, capture: MarginCashPendingCapture
 ) -> bool:
     """Append a candidate or verify a replay of the exact same capture.
+
+    SQLite submits no insert when the ID exists so its replacement guard
+    never fires on a supported replay.
 
     Args:
         session: Open transaction holding the caller's wallet fence.
@@ -375,16 +441,23 @@ async def append_margin_cash_pending(
     dialect = session.get_bind().dialect.name
     if dialect not in ("sqlite", "postgresql"):
         raise NotImplementedError(f"Margin cash pending storage is unsupported on {dialect}")
-    insert = pg_insert if dialect == "postgresql" else sqlite_insert
     values = _values(capture)
     model = PortfolioMarginCashPendingCapture
-    statement = (
-        insert(model)
-        .values(**values)
-        .on_conflict_do_nothing(index_elements=["public_id"])
-        .returning(model.public_id)
-    )
-    if await session.scalar(statement) is not None:
+    if dialect == "sqlite":
+        candidates = select(
+            *(literal(value, model.__table__.c[name].type) for name, value in values.items())
+        ).where(~exists().where(model.public_id == capture.public_id))
+        inserted = await session.scalar(
+            sqlite_insert(model).from_select(tuple(values), candidates).returning(model.public_id)
+        )
+    else:
+        inserted = await session.scalar(
+            pg_insert(model)
+            .values(**values)
+            .on_conflict_do_nothing(index_elements=["public_id"])
+            .returning(model.public_id)
+        )
+    if inserted is not None:
         return True
     existing = (
         await session.scalars(select(model).where(model.public_id == capture.public_id))

@@ -1,0 +1,86 @@
+"""Detect newly discovered native ledger postings inside a certified cash interval."""
+
+import re
+from decimal import Decimal
+
+from sqlalchemy import JSON
+from sqlalchemy import Select
+from sqlalchemy import and_
+from sqlalchemy import cast
+from sqlalchemy import select
+from sqlalchemy import type_coerce
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from snapper.data.margin_cash_lineage_types import MarginCashCutLineage
+from snapper.data.models import VenueLedgerEntry
+from snapper.data.models import VenueLedgerWindowObservation
+
+_NATIVE_FORMAT = "kraken_native_cursor_v1"
+_TIME_LEXEME = re.compile(r"-?[0-9]+(?:\.[0-9]+)?")
+
+
+def _later_posting_times(
+    closing: MarginCashCutLineage, terminal: VenueLedgerWindowObservation, dialect: str
+) -> Select[tuple[str]]:
+    """Select only first observations from later native passes of the same ledger."""
+    entry = VenueLedgerEntry
+    receipt = VenueLedgerWindowObservation
+    document = (
+        cast(receipt.pages_json, JSON)
+        if dialect == "postgresql"
+        else type_coerce(receipt.pages_json, JSON)
+    )
+    return (
+        select(entry.ledger_time_text)
+        .join(
+            receipt,
+            and_(
+                receipt.observation_id == entry.observation_id,
+                receipt.wallet_public_id == entry.wallet_public_id,
+                receipt.exchange == entry.exchange,
+                receipt.mode == entry.mode,
+            ),
+        )
+        .where(
+            entry.wallet_public_id == closing.wallet_public_id,
+            entry.exchange == closing.terminal_receipt.exchange,
+            entry.mode == closing.terminal_receipt.mode,
+            receipt.started_at > terminal.started_at,
+            document["format"].as_string() == _NATIVE_FORMAT,
+        )
+    )
+
+
+async def margin_cash_has_late_postings(
+    session: AsyncSession,
+    opening: MarginCashCutLineage,
+    closing: MarginCashCutLineage,
+    terminal: VenueLedgerWindowObservation,
+) -> bool:
+    """Check whether a later native pass first observed a posting in the cash interval.
+
+    Use the original stored observation rather than the newest receipt's page
+    membership. Compare ledger timestamps as decimals, and fail closed when a
+    later in-scope posting has a malformed timestamp.
+
+    Args:
+        session: Caller-owned snapshot or fenced write transaction.
+        opening: Validated opening cut supplying the exclusive native wire start.
+        closing: Validated closing cut supplying the inclusive cutoff.
+        terminal: Exact stored terminal receipt of the closing cut.
+
+    Returns:
+        True if a new posting or malformed timestamp invalidates the interval.
+    """
+    start = opening.terminal_receipt.window_start
+    statement = _later_posting_times(closing, terminal, session.get_bind().dialect.name)
+    timestamps = await session.stream_scalars(statement.execution_options(yield_per=128))
+    try:
+        async for text in timestamps:
+            if len(text) > 64 or _TIME_LEXEME.fullmatch(text) is None:
+                return True
+            if start < Decimal(text) <= closing.cutoff:
+                return True
+        return False
+    finally:
+        await timestamps.close()

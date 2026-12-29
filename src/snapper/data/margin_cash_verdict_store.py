@@ -3,9 +3,11 @@
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from datetime import timedelta
 from math import ceil
 from uuid import UUID
 
+from sqlalchemy import func
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +16,9 @@ from snapper.application.portfolio.margin_cash_lineage import MarginCashTerminal
 from snapper.application.portfolio.margin_cash_lineage import margin_cash_certificate_lineage
 from snapper.data.margin_cash_lineage_types import MarginCashReadAuthority
 from snapper.data.margin_cash_lineage_types import SettledMarginCashCapture
+from snapper.data.margin_cash_loan_baseline import MarginCashLoanBaselineScope
+from snapper.data.margin_cash_loan_baseline import kraken_spot_loan_account_hash
+from snapper.data.margin_cash_native_authority import margin_cash_has_late_postings
 from snapper.data.margin_cash_opening_store import get_margin_cash_opening_head
 from snapper.data.margin_cash_pending import MarginCashPendingCapture
 from snapper.data.margin_cash_pending import MarginCashPendingDisposition
@@ -30,6 +35,73 @@ from snapper.data.models import VenueLedgerWindowObservation
 from snapper.data.models import WalletCredential
 from snapper.data.repository_types import MarginCashCertificateRow
 from snapper.data.repository_types import MarginCashCutRow
+
+
+def _read_terminal_scope(
+    receipt: VenueLedgerWindowObservation, *, require_pages: bool = False
+) -> tuple[str, str, datetime]:
+    """Decode the account and credential of a completed native receipt."""
+    payload = json.loads(receipt.pages_json)
+    if not isinstance(payload, dict) or payload.get("format") != "kraken_native_cursor_v1":
+        raise ValueError("Invalid native margin receipt format")
+    if "next_token" not in payload or payload["next_token"] is not None:
+        raise ValueError("Native margin receipt is missing its terminal marker")
+    pages = payload.get("pages")
+    if require_pages and (not isinstance(pages, list) or not pages):
+        raise ValueError("Native margin receipt contains no retained page")
+    scope = payload.get("scope")
+    if not isinstance(scope, dict):
+        raise ValueError("Native margin receipt has no account scope")
+    account, credential, clock = (
+        scope.get("account_id"),
+        scope.get("credential_public_id"),
+        scope.get("credential_timestamp"),
+    )
+    if (
+        not isinstance(account, str)
+        or not isinstance(credential, str)
+        or not isinstance(clock, str)
+    ):
+        raise ValueError("Native margin receipt contains invalid account scope")
+    return account, str(UUID(credential)), datetime.fromisoformat(clock)
+
+
+async def load_recent_margin_loan_baseline_scope(
+    session: AsyncSession, wallet_public_id: str, now: datetime
+) -> MarginCashLoanBaselineScope:
+    """Resolve the recent native account scope for an operator's loan witness record.
+
+    Args:
+        session: Write transaction holding the wallet fence.
+        wallet_public_id: Exact live Spot wallet selected by the operator.
+        now: Clock of the witness write attempt.
+
+    Returns:
+        The account digest and exact loaded credential identity from durable evidence.
+
+    Raises:
+        RuntimeError: When the current wallet lacks a recent usable receipt.
+        ValueError: When the receipt has invalid scope.
+    """
+    receipt = await session.scalar(
+        select(VenueLedgerWindowObservation)
+        .where(
+            VenueLedgerWindowObservation.wallet_public_id == wallet_public_id,
+            VenueLedgerWindowObservation.exchange == "kraken",
+            VenueLedgerWindowObservation.mode == "live",
+            VenueLedgerWindowObservation.evidence_status.is_(None),
+            VenueLedgerWindowObservation.completed_at <= now,
+            VenueLedgerWindowObservation.completed_at >= now - timedelta(minutes=15),
+        )
+        .order_by(VenueLedgerWindowObservation.completed_at.desc())
+        .limit(1)
+    )
+    if receipt is None:
+        raise RuntimeError("No recent complete native Kraken ledger receipt for this wallet")
+    account, credential, clock = _read_terminal_scope(receipt, require_pages=True)
+    return MarginCashLoanBaselineScope(
+        wallet_public_id, kraken_spot_loan_account_hash(account), credential, clock
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,21 +284,10 @@ def _native_receipt_scope_matches(
 ) -> bool:
     """Check that the receipt names the cut's exact Kraken account and credential revision."""
     try:
-        payload = json.loads(receipt.pages_json)
-        if not isinstance(payload, dict) or payload.get("format") != "kraken_native_cursor_v1":
-            return False
-        if "next_token" not in payload or payload["next_token"] is not None:
-            return False
-        scope = payload.get("scope")
-        if not isinstance(scope, dict):
-            return False
-        credential_timestamp = scope.get("credential_timestamp")
-        return (
-            scope.get("account_id") == cut.account_scope
-            and isinstance(scope.get("credential_public_id"), str)
-            and UUID(scope["credential_public_id"]) == UUID(cut.credential_public_id)
-            and isinstance(credential_timestamp, str)
-            and datetime.fromisoformat(credential_timestamp) == cut.credential_timestamp
+        return _read_terminal_scope(receipt) == (
+            cut.account_scope,
+            str(UUID(cut.credential_public_id)),
+            cut.credential_timestamp,
         )
     except ValueError:
         return False
@@ -309,13 +370,12 @@ async def _credential_is_current(
 async def _execution_source_is_current(
     session: AsyncSession, lineage: MarginCashCertificateLineage
 ) -> bool:
-    """Withhold current authority after a later fill or a correction within the interval."""
+    """Require the exact committed watermark and no correction within the interval."""
     opening, closing = lineage.opening, lineage.closing
-    later_execution = select(Execution.id).where(
+    watermark = select(func.max(Execution.scope_sequence)).where(
         Execution.wallet_public_id == closing.wallet_public_id,
         Execution.exchange == "kraken",
         Execution.mode == "live",
-        Execution.scope_sequence > closing.source_watermark,
     )
     annulment = select(ExecutionAnnulment.id).where(
         ExecutionAnnulment.wallet_public_id == closing.wallet_public_id,
@@ -325,9 +385,8 @@ async def _execution_source_is_current(
         ExecutionAnnulment.scope_sequence <= closing.source_watermark,
     )
     return (
-        await session.scalar(later_execution.limit(1)) is None
-        and await session.scalar(annulment.limit(1)) is None
-    )
+        await session.scalar(watermark) or 0
+    ) == closing.source_watermark and await session.scalar(annulment.limit(1)) is None
 
 
 async def _native_source_is_current(
@@ -349,7 +408,9 @@ async def _native_source_is_current(
         VenueLedgerWindowObservation.window_end >= ceil(opening.cutoff),
         VenueLedgerWindowObservation.evidence_status.is_not(None),
     )
-    return await session.scalar(gap.limit(1)) is None
+    return await session.scalar(gap.limit(1)) is None and not await margin_cash_has_late_postings(
+        session, opening, closing, terminal
+    )
 
 
 async def load_margin_cash_read_authority(

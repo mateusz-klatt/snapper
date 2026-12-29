@@ -8,7 +8,11 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
+from snapper.data.margin_cash_loan_baseline import PortfolioMarginCashLoanBaseline
+from snapper.data.margin_cash_loan_baseline import create_margin_cash_loan_baseline_schema
+from snapper.data.margin_cash_loan_baseline import drop_margin_cash_loan_baseline_schema
 from snapper.data.margin_cash_opening_store import install_margin_cash_opening_transition_guards
+from snapper.data.margin_cash_pending import install_margin_cash_pending_capture_guards
 from snapper.data.margin_cash_pending import install_margin_cash_pending_disposition_guards
 from snapper.data.margin_cash_verdict_schema import downgrade_margin_cash_verdict_schema
 from snapper.data.margin_cash_verdict_schema import upgrade_margin_cash_verdict_schema
@@ -23,10 +27,25 @@ depends_on: str | Sequence[str] | None = None
 _TABLE = "portfolio_margin_cash_pending_captures"
 _OPENINGS = "portfolio_margin_cash_opening_transitions"
 _DISPOSITIONS = "portfolio_margin_cash_pending_dispositions"
+_BASELINES = PortfolioMarginCashLoanBaseline.__tablename__
+
+
+def _begin_sqlite_evidence_transaction(bind: sa.Connection) -> None:
+    """Place SQLite DDL and the Alembic revision update in the same transaction."""
+    driver = bind.connection.driver_connection
+    if getattr(driver, "autocommit", None) is True:
+        raise RuntimeError("Cash writer migration requires caller-controlled transactions")
+    if getattr(driver, "in_transaction", None) is False:
+        bind.exec_driver_sql("BEGIN IMMEDIATE")
+    if getattr(driver, "in_transaction", None) is not True:
+        raise RuntimeError("Cash writer migration requires a physical SQLite transaction")
 
 
 def upgrade() -> None:
     """Create pending capture evidence and its separate opening transition history."""
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite" and not op.get_context().as_sql:
+        _begin_sqlite_evidence_transaction(bind)
     op.create_table(
         _TABLE,
         sa.Column("public_id", UUIDColumn(), primary_key=True),
@@ -64,6 +83,7 @@ def upgrade() -> None:
             "watermark_before >= 0 AND watermark_after >= watermark_before",
             name="ck_margin_cash_pending_watermarks",
         ),
+        sqlite_with_rowid=False,
     )
     op.create_index(
         "ix_margin_cash_pending_scope_completed",
@@ -82,8 +102,10 @@ def upgrade() -> None:
         _TABLE,
         ["wallet_public_id", "authoritative_until", "public_id"],
     )
+    install_margin_cash_pending_capture_guards(bind)
     _create_pending_dispositions()
     _create_opening_transitions()
+    create_margin_cash_loan_baseline_schema(bind)
     upgrade_margin_cash_verdict_schema()
 
 
@@ -108,6 +130,7 @@ def _create_pending_dispositions() -> None:
             "length(trim(reason)) > 0 AND reason = trim(reason)",
             name="ck_margin_cash_pending_disposition_reason",
         ),
+        sqlite_with_rowid=False,
     )
     install_margin_cash_pending_disposition_guards(op.get_bind())
 
@@ -159,6 +182,7 @@ def _create_opening_transitions() -> None:
             "OR previous_opening_cut_public_id <> opening_cut_public_id",
             name="ck_margin_cash_opening_distinct_predecessor",
         ),
+        sqlite_with_rowid=False,
     )
     root = sa.text("previous_opening_cut_public_id IS NULL")
     op.create_index(
@@ -188,14 +212,18 @@ def downgrade() -> None:
     bind = op.get_bind()
     if bind.dialect.name == "postgresql":
         bind.execute(
-            sa.text(f"LOCK TABLE {_TABLE}, {_DISPOSITIONS}, {_OPENINGS} IN ACCESS EXCLUSIVE MODE")
+            sa.text(
+                f"LOCK TABLE {_TABLE}, {_DISPOSITIONS}, {_OPENINGS}, {_BASELINES} "
+                "IN ACCESS EXCLUSIVE MODE"
+            )
         )
-    elif bind.dialect.name == "sqlite" and not bind.connection.driver_connection.in_transaction:
-        bind.exec_driver_sql("BEGIN IMMEDIATE")
-    for table_name in (_TABLE, _DISPOSITIONS, _OPENINGS):
+    elif bind.dialect.name == "sqlite":
+        _begin_sqlite_evidence_transaction(bind)
+    for table_name in (_TABLE, _DISPOSITIONS, _OPENINGS, _BASELINES):
         if bind.scalar(sa.text(f"SELECT 1 FROM {table_name} LIMIT 1")) is not None:
             raise RuntimeError("Cannot downgrade while recorded cash writer evidence exists")
     downgrade_margin_cash_verdict_schema()
+    drop_margin_cash_loan_baseline_schema(bind)
     op.drop_table(_OPENINGS)
     op.drop_table(_DISPOSITIONS)
     op.drop_table(_TABLE)
