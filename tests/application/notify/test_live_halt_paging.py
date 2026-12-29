@@ -396,9 +396,10 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     Given: Two released episodes and one active episode whose detail queries all
         hang indefinitely, with the pass budget narrowed to 0.25 s for speed.
     When: ``LiveHaltPagingScanner.run_once`` executes one pass.
-    Then: The active episode runs first with concurrent detail reads, remaining
-        episodes skip once the pass budget expires, and total pass duration stays
-        near one budget instead of multiplying per query and per episode.
+    Then: The active episode runs first, each episode gets a bounded slice of the
+        single pass budget so released episodes are not starved, and total pass
+        duration stays near one budget instead of multiplying per query and per
+        episode.
     """
     now = datetime.now(UTC)
     episodes = [
@@ -448,7 +449,7 @@ async def test_multiple_episodes_with_hanging_reads_stay_within_one_pass_budget(
     await scanner.run_once(now)
     elapsed = time.monotonic() - started
 
-    assert seen_episodes == ["ep-active"]
+    assert seen_episodes == ["ep-active", "ep-rel-1", "ep-rel-2"]
     assert elapsed < 0.75
     assert emit.await_count == 6
     assert contradicted_reader.await_count == 1
