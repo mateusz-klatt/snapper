@@ -1398,7 +1398,23 @@ Conflicting private totals, a failed no-credit or flat-account check, and
 unsupported postings instead replace it with an incomplete evaluation.
 This write uses the same one-second wallet lock budget as a certified result.
 Replaying a committed observation generates no new publication or drift event.
-The current implementation bounds history and loan observations to 24 hours.
+
+The initial opening needs two independent loan observations within the previous
+24 hours. Once a verified interval reaches six hours, a new `matched` result
+can promote its closing cut to the next opening. The wallet writer stores the
+result and the opening transition in one transaction. It locks the execution
+and correction scopes before pinning the native ledger cursor. A concurrent
+correction therefore cannot pass between validating the source and publishing
+the checkpoint. An incomplete result, mismatch or replay never advances it.
+
+The transition reuses the original cut and links it to the preceding opening
+and its matched certificate. Each new comparison verifies the inherited
+intervals and continues from that exact receipt, with the same credential and
+dated loan observation. The original observation time stays fixed across
+the 24-hour boundary. The comparison cannot attest to the current absence of
+external debt. A new credit liability, an unsupported posting, a gap in
+coverage or a revoked source prevents continuation.
+
 Transfers and borrowing require evidence outside this comparison. A trade with
 leverage is compared if one fill opened the position and one fill closed all of
 it in the interval. Its fee and result have to agree with Kraken's rows, and

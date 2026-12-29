@@ -230,8 +230,10 @@ from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import OrderLimitPriceUnconfirmedError
 from snapper.infrastructure.exchanges.errors import OrderNotFoundError
 from snapper.infrastructure.exchanges.errors import OrderNotionalWireBoundError
+from snapper.infrastructure.exchanges.errors import PaperStopOrderUnsupportedError
 from snapper.infrastructure.exchanges.implementations.kraken import KrakenExchangeClient
 from snapper.infrastructure.exchanges.implementations.kraken import background_ledger_reads
+from snapper.infrastructure.exchanges.implementations.kraken import background_private_reads
 from snapper.infrastructure.exchanges.implementations.kraken_futures import (
     KrakenFuturesExchangeClient,
 )
@@ -4777,7 +4779,9 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         except Exception as e:
             logger.error(f"[{exchange_name}] Error processing order {order.client_order_id}: {e}")
             self._forget_pending_order(order.client_order_id)
-            published = await self._publish_order_status(order, OrderEventEnum.REJECTED)
+            published = await self._publish_order_status(
+                order, OrderEventEnum.REJECTED, reason=self._public_rejection_reason(e)
+            )
             if not published and isinstance(e, OrderLimitPriceUnconfirmedError):
                 return
             await self._record_venue_event(
@@ -4793,6 +4797,24 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             )
             return
         await self._finalize_accepted_submit(order, exchange_order_id)
+
+    @staticmethod
+    def _public_rejection_reason(error: Exception) -> str | None:
+        """Return fixed public rejection text for safe client-facing refusals.
+
+        Arbitrary exception messages stay out of ZMQ order events and push
+        notifications so internal details never leak; only explicitly public
+        refusal exceptions forward their fixed text into ``OrderData.reason``.
+
+        Args:
+            error: Exception caught while submitting an order.
+
+        Returns:
+            Fixed public refusal text, or ``None`` for non-public exceptions.
+        """
+        if isinstance(error, PaperStopOrderUnsupportedError):
+            return error.public_reason
+        return None
 
     async def _handle_breaker_open_submit(self, order: OrderRequestData) -> None:
         """Give a breaker-open submit its distinct, redispatch-safe disposition.
@@ -9467,7 +9489,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         await self._retry_pending_reconciliation_work()
 
         pending_at_snapshot = set(self.pending_orders)
-        exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
+        with background_private_reads():
+            exchange_orders = await client.get_orders(status=ExchangeOrderStatusEnum.OPEN)
         exchange_by_id = {o.id: o for o in exchange_orders}
 
         await self._resolve_ambiguous_reconciliation_batch(exchange_name)
@@ -10058,7 +10081,8 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
     async def _warn_on_balance_mismatches(self, exchange_name: OrderExchange) -> None:
         """Log reconciliation balance mismatches beyond the configured threshold."""
         exchange_client = self._require_exchange_client()
-        balances = await exchange_client.get_balance()
+        with background_private_reads():
+            balances = await exchange_client.get_balance()
         threshold = self.settings.recon_balance_threshold
         for currency, bal in balances.items():
             if abs(bal.free + bal.used - bal.total) > threshold:
