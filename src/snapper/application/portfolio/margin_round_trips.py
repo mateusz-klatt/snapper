@@ -706,7 +706,7 @@ def _record_prior_events(
     position: _Position, steps: list[_TimelineStep], *, include_closings: bool
 ) -> None:
     """Enqueue prior opening/closing checks so earlier settlement precedes a later refusal."""
-    if len(position.openings) == 1:
+    if len(position.openings) == 1 and position.closing_count <= 1:
         opening = position.openings[0]
         steps.append(_TimelineStep(_singleton_key(opening), opening))
         if include_closings:

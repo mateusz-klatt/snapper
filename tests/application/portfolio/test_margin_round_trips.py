@@ -1898,6 +1898,46 @@ def test_exhausted_search_validation_order_and_chronological_scaling(
         )
     ) == RoundTripResult("margin_conversion_unproven", False, {})
 
+    xrp_open4 = LeveragedTrade(
+        "xo", "XXRP", "ZEUR", "buy", Decimal(4), Decimal(40), Decimal("0.01")
+    )
+    xrp_c1 = LeveragedTrade("xc1", "XXRP", "ZEUR", "sell", Decimal(1), Decimal(10), Decimal("0.01"))
+    xrp_c2 = LeveragedTrade("xc2", "XXRP", "ZEUR", "sell", Decimal(1), Decimal(10), Decimal("0.01"))
+    xrp_over = LeveragedTrade(
+        "xc3", "XXRP", "ZEUR", "sell", Decimal(3), Decimal(30), Decimal("0.01")
+    )
+    eth_open1 = LeveragedTrade(
+        "eo", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01")
+    )
+    eth_close1 = LeveragedTrade(
+        "ec", "XETH", "ZEUR", "sell", Decimal(1), Decimal(51), Decimal("0.01")
+    )
+    tie_postings = (
+        _posting("xo", "1", "margin", "XXRP", ("0.00000000", "0.01000000")),
+        _posting("eo", "1", "margin", "EURC", ("0.000000", "0.010000")),
+        _posting("xc1", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("xc2", "2", "margin", "ZEUR", ("0.0000", "0.0100")),
+        _posting("ec", "4", "margin", "ZEUR", ("1.0000", "0.0100")),
+    )
+    for perm in (
+        (xrp_open4, eth_open1, xrp_c1, xrp_c2, eth_close1),
+        (eth_open1, xrp_open4, xrp_c1, xrp_c2, eth_close1),
+    ):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=tie_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("margin_conversion_unproven", False, {})
+    over_tie_postings = (
+        *tie_postings,
+        _posting("xc3", "3", "margin", "ZEUR", ("0.0000", "0.0100")),
+    )
+    for perm in (
+        (xrp_open4, eth_open1, xrp_c1, xrp_c2, xrp_over, eth_close1),
+        (eth_open1, xrp_open4, xrp_c1, xrp_c2, xrp_over, eth_close1),
+    ):
+        assert evaluate_round_trips(
+            RoundTripRequest(trades=perm, postings=over_tie_postings, decimals=_DECIMALS)
+        ) == RoundTripResult("margin_conversion_unproven", False, {})
+
     eth_e1 = LeveragedTrade("e1", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
     eth_e2 = LeveragedTrade("e2", "XETH", "ZEUR", "buy", Decimal(1), Decimal(50), Decimal("0.01"))
     xrp_x = LeveragedTrade("x1", "XXRP", "ZEUR", "buy", Decimal(1), Decimal(10), Decimal("0.01"))
