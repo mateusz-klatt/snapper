@@ -20466,12 +20466,21 @@ class SQLAlchemyRepository(Repository):
             raise NotImplementedError(
                 f"execution annulment fence is not implemented for dialect={dialect}"
             )
-        scope = "|".join((command.wallet_public_id, command.exchange, command.mode))
+        await self._lock_execution_annulment_scope(
+            s, command.wallet_public_id, command.exchange, command.mode
+        )
+        await s.execute(text("LOCK TABLE venue_events IN SHARE MODE"))
+
+    @staticmethod
+    async def _lock_execution_annulment_scope(
+        s: AsyncSession, wallet: str, exchange: str, mode: str
+    ) -> None:
+        """Serialize corrections and their dependent proofs on the same PostgreSQL key."""
+        scope = "|".join((wallet, exchange, mode))
         await s.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('execution_annulment'), hashtext(:scope))"),
             {"scope": scope},
         )
-        await s.execute(text("LOCK TABLE venue_events IN SHARE MODE"))
 
     @staticmethod
     def _execution_annulment_scope_matches(
@@ -39066,8 +39075,16 @@ class SQLAlchemyRepository(Repository):
     async def _require_margin_cash_execution_prefix(
         self, s: AsyncSession, cut: MarginCashCutRow, previous_public_id: str | None
     ) -> None:
-        """Bind the prepared cut to the exact committed sequence and chain tip."""
+        """Pin the execution prefix and its corrections before checking native history.
+
+        A correction need not advance the fill watermark. On PostgreSQL take its
+        scope lock after the wallet fence and before rechecking the ledger cursor.
+        No venue-events table lock is needed here. SQLite already holds the
+        transaction's immediate write reservation.
+        """
         wallet = cut["wallet_public_id"]
+        if self.dialect_name == "postgresql":
+            await self._lock_execution_annulment_scope(s, wallet, "kraken", "live")
         committed = select(func.max(Execution.scope_sequence)).where(
             Execution.wallet_public_id == wallet,
             Execution.exchange == "kraken",
