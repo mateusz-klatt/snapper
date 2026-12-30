@@ -168,6 +168,7 @@ class AssetListingState:
     was_in_baseline: bool = False
     was_ever_tradable: bool = False
     alert_pending: bool = False
+    awaiting_catalog_confirmation: bool = False
     alert_emitted_at: datetime | None = None
     alert_dedup_key: str | None = None
     market_cap: MarketCapEvidence = field(default_factory=MarketCapEvidence)
@@ -384,6 +385,7 @@ def _asset_to_dict(asset: AssetListingState) -> JsonObject:
         "was_in_baseline": asset.was_in_baseline,
         "was_ever_tradable": asset.was_ever_tradable,
         "alert_pending": asset.alert_pending,
+        "awaiting_catalog_confirmation": asset.awaiting_catalog_confirmation,
         "alert_emitted_at": _iso_or_none(asset.alert_emitted_at),
         "alert_dedup_key": asset.alert_dedup_key,
         "market_cap": {
@@ -432,6 +434,7 @@ def _asset_from_dict(raw: Mapping[str, object]) -> AssetListingState:
         was_in_baseline=bool(raw.get("was_in_baseline", False)),
         was_ever_tradable=bool(raw.get("was_ever_tradable", False)),
         alert_pending=bool(raw.get("alert_pending", False)),
+        awaiting_catalog_confirmation=raw.get("awaiting_catalog_confirmation") is True,
         alert_emitted_at=_parse_dt(raw.get("alert_emitted_at")),
         alert_dedup_key=(
             str(raw["alert_dedup_key"]) if raw.get("alert_dedup_key") is not None else None
@@ -562,7 +565,6 @@ class KrakenSpotListingObserver:
         }
         self._state = self._store.load()
         self._awaiting_first_process_frame = self._state.baseline_established
-        self._recovery_queried_pairs: set[str] = set()
         self._sync_rename_aliases()
 
     @property
@@ -669,7 +671,6 @@ class KrakenSpotListingObserver:
         from_discontinuity: bool,
     ) -> list[ListingObservationEvent]:
         """Seed cold baseline or reconcile a reconnect/recovery snapshot without alert waves."""
-        self._recovery_queried_pairs.clear()
         if not self._state.baseline_established:
             return self._seed_baseline(frame, asset_index=asset_index)
         was_recovery = from_discontinuity or self._state.awaiting_recovery_snapshot
@@ -784,27 +785,26 @@ class KrakenSpotListingObserver:
         """Reconcile a subsequent snapshot with wave suppression and scoped catalog verification."""
         crypto_pairs = [p for p in frame.pairs if is_crypto_spot_pair(p, asset_index)]
         events: list[ListingObservationEvent] = []
-        seen_pair_symbols = {p.symbol for p in crypto_pairs}
+        seen_pair_symbols = {p.symbol for p in frame.pairs}
         alertable_bases = self._collect_alertable_tradable_bases(crypto_pairs, asset_index)
         suppress_wave = (
             len(alertable_bases) > self._config.max_recovery_new_assets_before_wave_suppression
         )
-        scoped_verified_pairs: set[str] | None = None
-        if alertable_bases and not suppress_wave and self._catalog_fetcher is not None:
-            scoped_verified_pairs = await self._verify_candidates_via_scoped_catalog(
-                alertable_bases
-            )
-            if scoped_verified_pairs is None:
-                suppress_wave = True
+        deferred = (
+            await self._defer_unconfirmed_candidates(alertable_bases)
+            if not suppress_wave
+            else set()
+        )
         for pair in crypto_pairs:
-            pair_events = await self._process_crypto_pair(
-                pair,
-                asset_meta=asset_index.get(pair.base.strip().upper()),
-                observed_at=frame.observed_at,
-                allow_new_alert=not suppress_wave
-                and (scoped_verified_pairs is None or pair.symbol in scoped_verified_pairs),
+            events.extend(
+                await self._process_recovery_pair(
+                    pair,
+                    frame=frame,
+                    asset_index=asset_index,
+                    deferred=deferred,
+                    suppress_wave=suppress_wave,
+                )
             )
-            events.extend(pair_events)
         events.extend(
             await self._detect_snapshot_removals(seen_pair_symbols, observed_at=frame.observed_at)
         )
@@ -842,12 +842,27 @@ class KrakenSpotListingObserver:
             existing = self._state.assets.get(canonical)
             if existing is not None and (
                 existing.was_in_baseline
-                or existing.was_ever_tradable
+                or (existing.was_ever_tradable and not existing.awaiting_catalog_confirmation)
                 or existing.alert_emitted_at is not None
             ):
                 continue
             candidates.setdefault(canonical, []).append(pair)
         return candidates
+
+    async def _defer_unconfirmed_candidates(
+        self, candidates: Mapping[str, Sequence[KrakenInstrumentPairRecord]]
+    ) -> set[str]:
+        """Keep candidate bases eligible until a scoped read confirms tradability."""
+        if not candidates or self._catalog_fetcher is None:
+            return set(candidates)
+        verified = await self._verify_candidates_via_scoped_catalog(candidates)
+        if verified is None:
+            return set(candidates)
+        return {
+            base
+            for base, pairs in candidates.items()
+            if verified.isdisjoint(pair.symbol for pair in pairs)
+        }
 
     async def _verify_candidates_via_scoped_catalog(
         self,
@@ -892,25 +907,9 @@ class KrakenSpotListingObserver:
                 missing_pairs_by_asset[canonical] = sorted(asset.pairs)
         if not missing_pairs_by_asset:
             return events
-        confirmed_active: set[str] = set()
-        if self._catalog_fetcher is not None:
-            all_missing = [sym for syms in missing_pairs_by_asset.values() for sym in syms]
-            try:
-                scoped = await self._catalog_fetcher.fetch_scoped_catalog(
-                    pairs=all_missing,
-                    assets=sorted(missing_pairs_by_asset),
-                )
-                confirmed_active = {
-                    pair.symbol
-                    for pair in scoped.pairs
-                    if (pair.status or "").strip().lower() not in _DELISTED_STATUSES
-                }
-            except Exception as exc:
-                logger.warning(
-                    "Scoped delist confirmation failed ({err}); keeping assets active",
-                    err=type(exc).__name__,
-                )
-                return events
+        confirmed_active = await self._confirm_active_pairs(missing_pairs_by_asset)
+        if confirmed_active is None:
+            return events
         for canonical, symbols in missing_pairs_by_asset.items():
             if any(sym in confirmed_active for sym in symbols):
                 continue
@@ -930,6 +929,29 @@ class KrakenSpotListingObserver:
             )
         return events
 
+    async def _confirm_active_pairs(self, missing: Mapping[str, list[str]]) -> set[str] | None:
+        """Check apparent removals, preserving state on failed or unmatched REST replies."""
+        if self._catalog_fetcher is None:
+            return set()
+        all_missing = {symbol for symbols in missing.values() for symbol in symbols}
+        try:
+            scoped = await self._catalog_fetcher.fetch_scoped_catalog(
+                pairs=sorted(all_missing), assets=sorted(missing)
+            )
+        except Exception as exc:
+            logger.warning(
+                "Scoped delist confirmation failed ({err}); keeping assets active",
+                err=type(exc).__name__,
+            )
+            return None
+        if any(pair.symbol not in all_missing for pair in scoped.pairs):
+            return None
+        return {
+            pair.symbol
+            for pair in scoped.pairs
+            if (pair.status or "").strip().lower() not in _DELISTED_STATUSES
+        }
+
     async def _handle_update(
         self,
         frame: KrakenInstrumentFrame,
@@ -941,7 +963,8 @@ class KrakenSpotListingObserver:
         if discontinuity:
             self._state.awaiting_recovery_snapshot = True
         if not self._state.baseline_established or self._state.awaiting_recovery_snapshot:
-            return await self._handle_unbaselined_update(frame, asset_index=asset_index)
+            return self._handle_unbaselined_update(frame)
+        deferred = await self._retry_deferred_candidates(frame, asset_index)
         events: list[ListingObservationEvent] = []
         for pair in frame.pairs:
             if not is_crypto_spot_pair(pair, asset_index):
@@ -956,39 +979,74 @@ class KrakenSpotListingObserver:
                 )
                 continue
             events.extend(
-                await self._process_crypto_pair(
-                    pair,
-                    asset_meta=asset_index.get(pair.base.strip().upper()),
-                    observed_at=frame.observed_at,
-                    allow_new_alert=True,
+                await self._process_recovery_pair(
+                    pair, frame=frame, asset_index=asset_index, deferred=deferred
                 )
             )
         return events
 
-    async def _handle_unbaselined_update(
+    async def _retry_deferred_candidates(
+        self, frame: KrakenInstrumentFrame, asset_index: Mapping[str, KrakenInstrumentAssetRecord]
+    ) -> set[str]:
+        """Retry scoped confirmation when a deferred candidate appears in an update."""
+        crypto_pairs = [pair for pair in frame.pairs if is_crypto_spot_pair(pair, asset_index)]
+        candidates = {
+            base: pairs
+            for base, pairs in self._collect_alertable_tradable_bases(
+                crypto_pairs, asset_index
+            ).items()
+            if base in self._state.assets and self._state.assets[base].awaiting_catalog_confirmation
+        }
+        return await self._defer_unconfirmed_candidates(candidates)
+
+    async def _process_recovery_pair(
         self,
-        frame: KrakenInstrumentFrame,
+        pair: KrakenInstrumentPairRecord,
         *,
+        frame: KrakenInstrumentFrame,
         asset_index: Mapping[str, KrakenInstrumentAssetRecord],
+        deferred: set[str],
+        suppress_wave: bool = False,
     ) -> list[ListingObservationEvent]:
-        """Defer alert emission and deduplicate scoped REST checks while awaiting snapshot."""
+        """Record original observation times even while a recovery alert is unconfirmed."""
+        asset_meta = asset_index.get(pair.base.strip().upper())
+        canonical, is_alias = self._resolve_canonical_base(pair.base, asset_meta)
+        events = await self._process_crypto_pair(
+            pair,
+            asset_meta=asset_meta,
+            observed_at=frame.observed_at,
+            allow_new_alert=canonical not in deferred and not suppress_wave,
+        )
+        if is_alias or (pair.status or "").strip().lower() not in _TRADABLE_STATUSES:
+            return events
+        asset = self._state.assets[canonical]
+        if canonical in deferred:
+            asset.awaiting_catalog_confirmation = True
+        elif asset.awaiting_catalog_confirmation:
+            asset.awaiting_catalog_confirmation = False
+            emitted = await self._maybe_emit_listing_alert(
+                asset,
+                exchange_base=pair.base,
+                observed_at=frame.observed_at,
+                allow_emit=not suppress_wave,
+            )
+            events.append(
+                ListingObservationEvent(
+                    kind=ListingEventKind.RECOVERY_RECONCILED,
+                    canonical_base=canonical,
+                    pair=pair.symbol,
+                    observed_at=frame.observed_at,
+                    detail="resolved deferred listing alert eligibility",
+                    alert_emitted=emitted,
+                )
+            )
+        return events
+
+    def _handle_unbaselined_update(
+        self, frame: KrakenInstrumentFrame
+    ) -> list[ListingObservationEvent]:
+        """Defer all changes until the isolated stream supplies a complete snapshot."""
         self._state.awaiting_recovery_snapshot = True
-        crypto_pairs = [p for p in frame.pairs if is_crypto_spot_pair(p, asset_index)]
-        unchecked = [p for p in crypto_pairs if p.symbol not in self._recovery_queried_pairs]
-        if unchecked and self._catalog_fetcher is not None:
-            queried_pairs = sorted({p.symbol for p in unchecked})
-            queried_assets = sorted({p.base for p in unchecked})
-            self._recovery_queried_pairs.update(queried_pairs)
-            try:
-                await self._catalog_fetcher.fetch_scoped_catalog(
-                    pairs=queried_pairs,
-                    assets=queried_assets,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Scoped catalog check during missing-snapshot update failed ({err})",
-                    err=type(exc).__name__,
-                )
         return [
             ListingObservationEvent(
                 kind=ListingEventKind.RECOVERY_RECONCILED,

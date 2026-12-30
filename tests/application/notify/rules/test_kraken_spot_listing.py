@@ -3,6 +3,7 @@
 import json
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -270,6 +271,9 @@ def test_config_parser_fails_closed_and_dedup_key_clamps_long_asset_names() -> N
         is False
     )
 
+    assert not parse_kraken_spot_listing_alerts_config(
+        '{"enabled": true, "recipient_user_ids": ["unknown-key"]}'
+    ).enabled
     enabled_all = parse_kraken_spot_listing_alerts_config('{"enabled": true}')
     assert enabled_all.enabled is True
     assert enabled_all.recipient_user_public_ids == ()
@@ -347,6 +351,17 @@ async def test_rule_emits_low_priority_owner_alert_and_deduplicates_after_restar
     unknown_page = _sample_page(canonical_base="MYSTERY", market_cap_status="unknown")
     repo.list_users_with_permission = AsyncMock(return_value=["owner-1"])
     repo.list_alert_events_with_dedup_key = AsyncMock(return_value=[])
+    for _ in range(12):
+        assert (
+            await rule.evaluate(
+                KRAKEN_SPOT_NEW_LISTING_TOPIC,
+                unknown_page.model_dump_json().encode("utf-8"),
+                repo,
+                now + timedelta(minutes=4),
+            )
+            == []
+        )
+    now += timedelta(minutes=5)
     unknown_rows = await rule.evaluate(
         KRAKEN_SPOT_NEW_LISTING_TOPIC,
         unknown_page.model_dump_json().encode("utf-8"),
@@ -358,6 +373,7 @@ async def test_rule_emits_low_priority_owner_alert_and_deduplicates_after_restar
     assert unknown_rows[0]["payload"] is not None
     assert unknown_rows[0]["payload"]["market_cap_usd"] is None
 
+    now += timedelta(minutes=5)
     assert await rule.evaluate("bus.other_topic", b"{}", repo, now) == []
     assert await rule.evaluate(KRAKEN_SPOT_NEW_LISTING_TOPIC, b"not-json", repo, now) == []
 

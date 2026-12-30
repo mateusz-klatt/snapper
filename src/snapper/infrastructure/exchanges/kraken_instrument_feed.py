@@ -7,6 +7,9 @@ counters, and defines a scoped REST catalog recovery interface that queries only
 specific candidate pairs or assets through existing routed exchange clients.
 """
 
+import asyncio
+from collections.abc import AsyncGenerator
+from collections.abc import Callable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -14,9 +17,12 @@ from datetime import UTC
 from datetime import datetime
 from typing import Literal
 from typing import Protocol
+from typing import cast
 
 from pydantic import ValidationError
 
+from snapper.infrastructure.exchanges._ws_queue import iter_ws_queue
+from snapper.infrastructure.exchanges._ws_queue import wake_ws_queue
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenInstrumentAssetSchema
 from snapper.infrastructure.exchanges.schemas.kraken import KrakenInstrumentPairSchema
 
@@ -217,30 +223,151 @@ def parse_kraken_instrument_frame(
     data = message_dict.get("data")
     if not isinstance(data, Mapping):
         return None
-    raw_assets = data.get("assets")
-    raw_pairs = data.get("pairs")
-    assets: list[KrakenInstrumentAssetRecord] = []
-    if isinstance(raw_assets, list):
-        for entry in raw_assets:
-            decoded_asset = _decode_asset_record(entry)
-            if decoded_asset is not None:
-                assets.append(decoded_asset)
-    pairs: list[KrakenInstrumentPairRecord] = []
-    if isinstance(raw_pairs, list):
-        for entry in raw_pairs:
-            decoded_pair = _decode_pair_record(entry)
-            if decoded_pair is not None:
-                pairs.append(decoded_pair)
+    assets = _decode_records(data.get("assets", []), _decode_asset_record)
+    pairs = _decode_records(data.get("pairs", []), _decode_pair_record)
+    if assets is None or pairs is None:
+        return None
+    if raw_type == "snapshot" and (not assets or not pairs):
+        return None
     frame_type: InstrumentFrameType = "snapshot" if raw_type == "snapshot" else "update"
     timestamp = observed_at if observed_at is not None else datetime.now(UTC)
     return KrakenInstrumentFrame(
         frame_type=frame_type,
-        assets=tuple(assets),
-        pairs=tuple(pairs),
+        assets=assets,
+        pairs=pairs,
         observed_at=timestamp,
         reconnect_epoch=reconnect_epoch,
         overflow_count_before=overflow_count_before,
     )
+
+
+def _decode_records[T](raw: object, decode: Callable[[object], T | None]) -> tuple[T, ...] | None:
+    """Decode one complete array or reject the envelope if any entry is malformed."""
+    if not isinstance(raw, list):
+        return None
+    records: list[T] = []
+    for entry in raw:
+        record = decode(entry)
+        if record is None:
+            return None
+        records.append(record)
+    return tuple(records)
+
+
+class KrakenInstrumentInbox:
+    """Bound one active observer socket's backlog and invalidate it on discontinuity."""
+
+    def __init__(self, epoch: int, overflow_count: int, *, capacity: int = 64) -> None:
+        """Create a fresh, initially unbaselined socket inbox."""
+        self._queue: asyncio.Queue[tuple[Mapping[str, object], datetime]] = asyncio.Queue(capacity)
+        self._epoch = epoch
+        self._connected = False
+        self._interrupted = False
+        self.overflow_count = overflow_count
+
+    def wake(self) -> None:
+        """Wake the consumer when the connector terminates."""
+        wake_ws_queue(self._queue)
+
+    async def receive(self, message: object) -> None:
+        """Accept instrument data from this socket until the first lost frame.
+
+        Args:
+            message: Decoded message delivered by the public Kraken SDK connection.
+        """
+        if self._interrupted or not isinstance(message, dict):
+            return
+        channel = message.get("channel")
+        if channel == "status":
+            if self._connected:
+                self._interrupted = True
+                self.wake()
+            self._connected = True
+        if channel != "instrument":
+            return
+        try:
+            self._queue.put_nowait((message, datetime.now(UTC)))
+        except asyncio.QueueFull:
+            self.overflow_count += 1
+            self._interrupted = True
+
+    async def frames(self, stopped: Callable[[], bool]) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Yield complete frames starting with a snapshot, ending on any gap.
+
+        Args:
+            stopped: Predicate reporting a terminal connection failure.
+
+        Yields:
+            Complete instrument frames from the current socket generation.
+        """
+        baselined = False
+        async for message, received_at in iter_ws_queue(
+            self._queue, lambda: self._interrupted or stopped()
+        ):
+            frame = await asyncio.to_thread(
+                parse_kraken_instrument_frame,
+                message,
+                observed_at=received_at,
+                reconnect_epoch=self._epoch,
+                overflow_count_before=self.overflow_count,
+            )
+            if self._interrupted or stopped() or frame is None:
+                return
+            if not baselined and frame.frame_type != "snapshot":
+                return
+            baselined = True
+            yield frame
+
+
+class ScopedCatalogDecodeError(ValueError):
+    """A scoped venue response cannot establish catalog presence or absence."""
+
+
+def scoped_catalog_result(response: object) -> dict[str, object]:
+    """Require a successful REST result before treating an empty catalog as evidence.
+
+    Args:
+        response: Decoded response from the routed public Kraken REST call.
+
+    Returns:
+        The validated result object, including an empty successful result.
+
+    Raises:
+        ScopedCatalogDecodeError: The response reports an error or lacks a result object.
+    """
+    if not isinstance(response, dict) or response.get("error"):
+        raise ScopedCatalogDecodeError("Kraken returned an unsuccessful scoped catalog reply")
+    result = response.get("result")
+    if not isinstance(result, dict):
+        raise ScopedCatalogDecodeError("Kraken scoped catalog result is missing or malformed")
+    return cast(dict[str, object], result)
+
+
+def _decode_rest_asset(asset_code: str, entry: object) -> KrakenInstrumentAssetRecord:
+    """Project only listing metadata from the REST asset format."""
+    if not isinstance(entry, Mapping):
+        raise ScopedCatalogDecodeError("Malformed Kraken REST asset")
+    projected = {key: entry.get(key) for key in ("aclass", "altname", "decimals", "status")}
+    projected["id"] = asset_code
+    asset = _decode_asset_record(projected)
+    if asset is None:
+        raise ScopedCatalogDecodeError("Malformed Kraken REST asset metadata")
+    return asset
+
+
+def _decode_rest_pair(pair_code: str, entry: object) -> KrakenInstrumentPairRecord:
+    """Project pair identity and status without imposing the WS trading constraint types."""
+    if not isinstance(entry, Mapping):
+        raise ScopedCatalogDecodeError("Malformed Kraken REST pair")
+    projected = {
+        key: entry.get(key)
+        for key in ("base", "quote", "wsname", "altname", "aclass_base", "aclass_quote", "status")
+    }
+    projected["symbol"] = entry.get("wsname") or pair_code
+    pair = _decode_pair_record(projected)
+    if pair is None or pair.status is None:
+        raise ScopedCatalogDecodeError("Malformed Kraken REST pair metadata")
+    return pair
 
 
 def parse_scoped_rest_catalog(
@@ -264,29 +391,10 @@ def parse_scoped_rest_catalog(
         A :class:`ScopedKrakenCatalogSnapshot` containing decoded asset and pair
         records.
     """
-    assets: list[KrakenInstrumentAssetRecord] = []
-    for asset_code, entry in assets_result.items():
-        if not isinstance(entry, Mapping):
-            continue
-        merged: dict[str, object] = dict(entry)
-        merged.setdefault("id", asset_code)
-        decoded_asset = _decode_asset_record(merged)
-        if decoded_asset is not None:
-            assets.append(decoded_asset)
-    pairs: list[KrakenInstrumentPairRecord] = []
-    for pair_code, entry in pairs_result.items():
-        if not isinstance(entry, Mapping):
-            continue
-        merged_pair: dict[str, object] = dict(entry)
-        wsname = entry.get("wsname")
-        merged_pair["symbol"] = wsname if isinstance(wsname, str) and wsname.strip() else pair_code
-        decoded_pair = _decode_pair_record(merged_pair)
-        if decoded_pair is not None:
-            pairs.append(decoded_pair)
     return ScopedKrakenCatalogSnapshot(
         observed_at=observed_at,
-        assets=tuple(assets),
-        pairs=tuple(pairs),
+        assets=tuple(_decode_rest_asset(code, entry) for code, entry in assets_result.items()),
+        pairs=tuple(_decode_rest_pair(code, entry) for code, entry in pairs_result.items()),
         queried_pairs=tuple(queried_pairs),
         queried_assets=tuple(queried_assets),
     )

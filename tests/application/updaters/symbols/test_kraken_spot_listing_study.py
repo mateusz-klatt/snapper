@@ -5,6 +5,7 @@ import math
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -564,11 +565,11 @@ def test_quote_currency_validation_and_timestamped_fx_conversion() -> None:
     )
     h5 = converted.horizons[5]
     assert h5.status == "measurable"
-    assert h5.total_bid_depth_usd == pytest.approx(1210.0)
+    assert h5.total_bid_depth_usd == pytest.approx(Decimal("1210.0"))
     assert h5.trade_coverage_complete is True
-    assert h5.cumulative_volume_usd == pytest.approx(55.0)
-    assert h5.gross_return_bps == pytest.approx(1000.0)
-    assert h5.net_return_bps == pytest.approx(1000.0)
+    assert h5.cumulative_volume_usd == pytest.approx(Decimal("55.0"))
+    assert h5.gross_return_bps == pytest.approx(Decimal("1000.0"))
+    assert h5.net_return_bps == pytest.approx(Decimal("1000.0"))
 
 
 def test_causal_market_cap_provenance_and_absent_vs_confirmed_zero_volume() -> None:
@@ -764,13 +765,13 @@ def test_late_entry_pins_cumulative_volume_and_cohort_to_first_tradable_at() -> 
     assert result.market_cap_usd is None
     assert result.horizons[5].status == "missing_feed"
     assert result.horizons[5].trade_coverage_complete is True
-    assert result.horizons[5].cumulative_volume_usd == pytest.approx(100_000.0)
+    assert result.horizons[5].cumulative_volume_usd == pytest.approx(Decimal("100_000.0"))
     assert result.horizons[60].status == "measurable"
     assert result.horizons[60].trade_coverage_complete is True
-    assert result.horizons[60].cumulative_volume_usd == pytest.approx(101_000.0)
+    assert result.horizons[60].cumulative_volume_usd == pytest.approx(Decimal("101_000.0"))
     assert result.horizons[1440].status == "measurable"
     assert result.horizons[1440].trade_coverage_complete is True
-    assert result.horizons[1440].cumulative_volume_usd == pytest.approx(101_000.0)
+    assert result.horizons[1440].cumulative_volume_usd == pytest.approx(Decimal("101_000.0"))
 
 
 def test_non_finite_and_overflowing_trades_or_books_never_corrupt_strict_json() -> None:
@@ -858,3 +859,67 @@ def test_non_finite_and_overflowing_trades_or_books_never_corrupt_strict_json() 
     assert report.results[2].horizons[5].status == "missing_feed"
     strict_json = json.dumps(report.to_dict(), allow_nan=False)
     assert '"listing_count": 3' in strict_json
+
+
+def test_paper_outcome_retains_decimal_prices_and_refuses_future_evidence() -> None:
+    """Preserve decimal execution evidence and keep a missing 5m book missing.
+
+    Given: A book just after 5 minutes, absent checkpoint tape, and a 1h bid one
+        exact decimal tick above entry at a quantity of one coin.
+    When: The evaluator simulates the listing.
+    Then: The later book cannot fill the 5m checkpoint and the exact 1h return
+        survives even when both USD prices would round to the same float.
+    """
+    entry = Decimal("1.000000000000000001")
+    exit_price = Decimal("1.000000000000000002")
+    listing = ListingPaperInput(
+        canonical_base="EXACT",
+        pair="EXACT/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(0),
+        first_trade_at=None,
+        delisted_at=None,
+        market_cap=MarketCapEvidence(),
+        book_snapshots=(
+            BookSnapshot(_ts(0), (BookLevel(entry, 1),), (BookLevel(entry, 1),)),
+            BookSnapshot(_ts(5, offset_seconds=1), (BookLevel(100, 1),), (BookLevel(100, 1),)),
+            BookSnapshot(_ts(60), (BookLevel(exit_price, 1),), (BookLevel(exit_price, 1),)),
+        ),
+        trades=(TradePrint(_ts(5, offset_seconds=1), exit_price, 1),),
+        trade_coverage_start=_ts(0),
+        trade_coverage_end=_ts(60),
+    )
+    report = evaluate_listing_study(
+        (listing,), PaperStudyConfig(notional_usd=entry, taker_fee_bps=0)
+    )
+    outcomes = report.results[0].horizons
+    assert outcomes[5].status == "missing_feed"
+    assert outcomes[5].net_return_bps is None
+    assert outcomes[5].cumulative_volume_usd == 0
+    assert outcomes[60].top_bid_depth_usd == exit_price
+    assert outcomes[60].gross_return_bps == Decimal("9.999999999999999990000000000000000E-15")
+    assert outcomes[60].net_return_bps == outcomes[60].gross_return_bps
+    assert outcomes[60].cumulative_volume_usd == exit_price
+    assert "9.999999999999999990000000000000000E-15" in json.dumps(report.to_dict())
+
+
+@pytest.mark.parametrize(
+    ("notional", "fee", "error"),
+    [
+        (Decimal(0), Decimal(0), "notional"),
+        (Decimal(1), Decimal("NaN"), "fee"),
+        (Decimal(1), Decimal("-0.01"), "fee"),
+    ],
+)
+def test_paper_study_rejects_invalid_sizing_or_fees(
+    notional: Decimal, fee: Decimal, error: str
+) -> None:
+    """Keep invalid fill assumptions out of the paper evaluator.
+
+    Given: An invalid position size or fee.
+    When: A paper configuration is constructed.
+    Then: The invalid input is rejected before costing any fills.
+    """
+    with pytest.raises(ValueError, match=error):
+        PaperStudyConfig(notional_usd=notional, taker_fee_bps=fee)

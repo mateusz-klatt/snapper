@@ -540,7 +540,7 @@ async def test_missing_snapshots_queue_overflow_reconnect_and_wave_suppression(
         then a queue-overflow update, then a recovery snapshot with a single scoped-catalog
         verified new asset, and finally a reconnect wave exceeding the wave cap.
     When: All frames are processed with scoped catalog recovery.
-    Then: Missing-snapshot and overflow updates emit 0 alerts and trigger scoped checks,
+    Then: Missing-snapshot and overflow updates wait for the snapshot without REST calls,
         a single verified post-overflow listing emits 1 alert (leaving market cap unknown
         if lookup fails), and a reconnect wave above threshold suppresses alerts cleanly.
     """
@@ -574,7 +574,7 @@ async def test_missing_snapshots_queue_overflow_reconnect_and_wave_suppression(
         )
     )
     assert [e.kind for e in unbaselined] == [ListingEventKind.RECOVERY_RECONCILED]
-    assert len(fetcher.calls) == 1
+    assert fetcher.calls == []
     assert published == []
 
     await observer.process_frame(
@@ -660,6 +660,43 @@ async def test_missing_snapshots_queue_overflow_reconnect_and_wave_suppression(
         )
     )
     assert len(published) == 1
+    assert observer_fail.state.assets["UNVERIFIED"].awaiting_catalog_confirmation
+    assert observer_fail.state.assets["UNVERIFIED"].first_tradable_at == _ts(7)
+
+    recovered_fetcher = _StubCatalogFetcher(
+        pairs=(_pair("UNVERIFIED/USD", "UNVERIFIED", "USD", "online"),)
+    )
+    reopened = KrakenSpotListingObserver(
+        state_store=KrakenSpotListingStateStore(tmp_path / "state.json"),
+        alert_publisher=capture_alert,
+        catalog_fetcher=recovered_fetcher,
+    )
+    await reopened.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="snapshot",
+            assets=(),
+            pairs=(_pair("BTC/USD", "BTC", "USD", "online"),),
+            observed_at=_ts(8),
+            reconnect_epoch=4,
+        )
+    )
+    await reopened.process_frame(
+        KrakenInstrumentFrame(
+            frame_type="update",
+            assets=(),
+            pairs=(
+                _pair("UNVERIFIED/USD", "UNVERIFIED", "USD", "online"),
+                _pair("FRESH/USD", "FRESH", "USD", "online"),
+            ),
+            observed_at=_ts(9),
+            reconnect_epoch=4,
+        )
+    )
+    assert recovered_fetcher.calls[-1] == (("UNVERIFIED/USD",), ("UNVERIFIED",))
+    assert published[1][1].canonical_base == "UNVERIFIED"
+    assert published[1][1].first_tradable_at == _ts(7)
+    assert published[2][1].canonical_base == "FRESH"
+    assert len(published) == 3
 
 
 @pytest.mark.asyncio
@@ -1062,18 +1099,17 @@ async def test_recovery_wave_cap_counts_known_post_only_assets_becoming_online(
 
 
 @pytest.mark.asyncio
-async def test_warm_start_resets_overflow_bookkeeping_and_deduplicates_recovery_rest(
+async def test_warm_start_resets_overflow_bookkeeping_and_waits_for_snapshot(
     tmp_path: Path,
 ) -> None:
-    """Reset overflow counters across warm restarts and deduplicate recovery REST calls.
+    """Reset overflow counters across warm restarts and await a fresh snapshot.
 
     Given: A persisted observer state saved after ``overflow_count_before=3`` at
         ``reconnect_epoch=1``.
     When: A restarted observer starts a fresh stream epoch at ``reconnect_epoch=1``
         and ``overflow_count_before=0``, receives repeated updates before the recovery
         snapshot, reconciles the snapshot, and then sees ``overflow_count_before=1``.
-    Then: The warm-start update defers alerts and queries scoped REST once for the
-        repeated pair, snapshot recovery resets ``last_overflow_count`` to ``0``,
+    Then: Warm-start updates defer alerts and REST until snapshot recovery resets ``last_overflow_count`` to ``0``,
         and the subsequent ``overflow_count_before=1`` frame triggers recovery mode.
     """
     store = KrakenSpotListingStateStore(tmp_path / "warm_state.json")
@@ -1123,7 +1159,7 @@ async def test_warm_start_resets_overflow_bookkeeping_and_deduplicates_recovery_
             )
         )
         assert [e.kind for e in deferred] == [ListingEventKind.RECOVERY_RECONCILED]
-    assert len(fetcher.calls) == 1
+    assert fetcher.calls == []
     assert restarted.state.last_overflow_count == 0
     assert published == []
 

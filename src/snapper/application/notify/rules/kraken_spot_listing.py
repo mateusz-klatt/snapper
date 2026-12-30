@@ -18,6 +18,7 @@ import math
 from dataclasses import dataclass
 from datetime import UTC
 from datetime import datetime
+from datetime import timedelta
 from typing import Final
 from typing import Literal
 
@@ -84,7 +85,7 @@ def parse_kraken_spot_listing_alerts_config(raw: str | None) -> KrakenSpotListin
     except json.JSONDecodeError:
         logger.warning("kraken_spot_listing_alerts_config: malformed JSON; staying disabled")
         return _DISABLED_ALERTS_CONFIG
-    if not isinstance(decoded, dict):
+    if not isinstance(decoded, dict) or decoded.keys() - {"enabled", "recipient_user_public_ids"}:
         return _DISABLED_ALERTS_CONFIG
     enabled = decoded.get("enabled")
     if not isinstance(enabled, bool) or not enabled:
@@ -288,6 +289,10 @@ class KrakenSpotListingRule(AlertRule):
     thread_key_prefix = "snapper.kraken_spot_listing"
     suppression_window_seconds = 0
 
+    def __init__(self) -> None:
+        """Set up the listing-specific burst limit for this sidecar instance."""
+        self._next_notice_at = _DEDUP_EPOCH
+
     async def evaluate(
         self,
         topic: str,
@@ -316,7 +321,7 @@ class KrakenSpotListingRule(AlertRule):
         setting = await repo.get_active_setting_value(KRAKEN_SPOT_LISTING_ALERTS_SETTING_KEY)
         raw_config = setting[0] if setting is not None and not setting[1] else None
         config = parse_kraken_spot_listing_alerts_config(raw_config)
-        if not config.enabled:
+        if not config.enabled or now < self._next_notice_at:
             return []
         recipients = await _resolve_active_human_owners(repo, config)
         if not recipients:
@@ -355,4 +360,6 @@ class KrakenSpotListingRule(AlertRule):
                     source_topic=topic,
                 )
             )
+        if rows:
+            self._next_notice_at = now + timedelta(minutes=5)
         return rows
