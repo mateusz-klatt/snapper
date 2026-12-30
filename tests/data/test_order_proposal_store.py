@@ -337,13 +337,14 @@ async def test_find_outcome_matches_terms_and_refuses_mismatched_key_collision(
     now = datetime.now(UTC)
     plan_pid = str(uuid7())
     cmd_cid = str(uuid7())
+    session_id = str(uuid7())
     async with desk.repository.session() as session:
         claimed = await claim_proposal(session, public_id, desk.new.owner_user_public_id)
         assert claimed is not None
         session.add(
             ExecutionPlan(
                 public_id=plan_pid,
-                session_id="s-prop",
+                session_id=session_id,
                 sequence_id=1,
                 timestamp=now,
                 known_to=KNOWN_TO_MAX,
@@ -388,7 +389,7 @@ async def test_find_outcome_matches_terms_and_refuses_mismatched_key_collision(
                 status="created",
                 created_at=now,
                 correlation_id=plan_pid,
-                session_id="s-prop",
+                session_id=session_id,
                 sequence_id=2,
                 timestamp=now,
                 wallet_public_id=claimed.wallet_public_id,
@@ -462,13 +463,14 @@ async def test_find_outcome_accepts_paper_venue_remapping_and_market_reference_p
     now = datetime.now(UTC)
     plan_pid = str(uuid7())
     cmd_cid = str(uuid7())
+    session_id = str(uuid7())
     async with desk.repository.session() as session:
         claimed = await claim_proposal(session, public_id, desk.new.owner_user_public_id)
         assert claimed is not None
         session.add(
             ExecutionPlan(
                 public_id=plan_pid,
-                session_id="s-pm",
+                session_id=session_id,
                 sequence_id=1,
                 timestamp=now,
                 known_to=KNOWN_TO_MAX,
@@ -509,7 +511,7 @@ async def test_find_outcome_accepts_paper_venue_remapping_and_market_reference_p
                 status="created",
                 created_at=now,
                 correlation_id=plan_pid,
-                session_id="s-pm",
+                session_id=session_id,
                 sequence_id=2,
                 timestamp=now,
                 wallet_public_id=claimed.wallet_public_id,

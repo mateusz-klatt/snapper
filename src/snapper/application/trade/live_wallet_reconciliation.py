@@ -24,16 +24,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import LiveWalletSubmitAlreadyStartedError
+from snapper.application.trade.live_wallet_admission import WalletSendClaim
 from snapper.application.trade.live_wallet_admission import WalletSendRequest
 from snapper.application.trade.live_wallet_admission import _require_current_protective_replacement
-from snapper.application.trade.live_wallet_admission import claim_wallet_send
+from snapper.application.trade.live_wallet_admission import claim_wallet_send_with_plan
 from snapper.application.trade.live_wallet_admission import reserve_wallet_order
+from snapper.application.trade.margin_residual_close import MarginResidualIncident
+from snapper.application.trade.margin_residual_close import persist_margin_residual_incident
+from snapper.application.trade.margin_residual_close import record_margin_residual_incident
 from snapper.config.credentials import CredentialVersion
 from snapper.core.json_types import JsonObject
 from snapper.core.live_halt_risk import OrderExecution
+from snapper.core.live_margin_residual import LIVE_MARGIN_RESIDUAL_REFUSAL_CODES
+from snapper.core.live_margin_residual import LIVE_MARGIN_RESIDUAL_VENUE_REJECTED
+from snapper.core.live_margin_residual import MarginOpenPosition
 from snapper.core.live_wallet_risk import LIVE_WALLET_EXPOSURE_UNVERIFIABLE
 from snapper.core.live_wallet_risk import SNAPSHOT_PAIR_GAP
 from snapper.core.live_wallet_risk import WalletEvidence
+from snapper.core.live_wallet_risk import WalletMarginSize
 from snapper.core.live_wallet_risk import WalletOrderReport
 from snapper.core.live_wallet_risk import WalletOrderTerms
 from snapper.core.live_wallet_risk import WalletReservation
@@ -212,6 +220,7 @@ class KrakenWalletAdmission:
     client: KrakenExchangeClient
     credential: CredentialVersion
     on_safety_issue: Callable[[WalletSafetyIssue], None] | None = None
+    on_margin_residual_incident: Callable[[MarginResidualIncident], None] | None = None
     pending_order_ids: dict[str, str] = field(
         default_factory=dict, kw_only=True, repr=False, compare=False
     )
@@ -255,17 +264,23 @@ class KrakenWalletAdmission:
                     wallet_limit_price(request.type.value, request.price),
                     request.leverage,
                     request.reduce_only,
+                    request.post_only,
                 )
             except ValueError as exc:
                 raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE) from exc
             send = WalletSendRequest(request.client_order_id, terms)
-            deadline = await self._claim(send, request.signaled_at, probe=probe, timing=timing)
+            claim = await self._claim(send, request.signaled_at, probe=probe, timing=timing)
             try:
                 timing.outcome = "unclear"
                 timing.mark("client_order_call_started")
                 try:
                     placed = await self.client.create_order(
-                        replace(request, amount=float(quantity), venue_deadline=deadline)
+                        replace(
+                            request,
+                            amount=float(quantity),
+                            venue_deadline=claim.deadline,
+                            close_remaining_margin=claim.close_remaining_margin,
+                        )
                     )
                 finally:
                     timing.mark("client_order_call_finished")
@@ -279,9 +294,25 @@ class KrakenWalletAdmission:
                 KrakenOrderNotSentError,
                 OrderLimitPriceUnconfirmedError,
                 OrderNotionalWireBoundError,
-            ):
+            ) as exc:
                 timing.outcome = "refused"
                 await self._close_rejected(request.client_order_id)
+                if self._is_below_min_venue_rejection(request, claim, exc):
+                    incident = MarginResidualIncident(
+                        wallet_public_id=self._wallet_id,
+                        exchange="kraken",
+                        instrument=request.symbol,
+                        side="buy" if request.side.value == "buy" else "sell",
+                        requested_quantity=str(quantity),
+                        reason=LIVE_MARGIN_RESIDUAL_VENUE_REJECTED,
+                        detail=str(exc)[:256] or LIVE_MARGIN_RESIDUAL_VENUE_REJECTED,
+                        outcome="venue_rejected",
+                        client_order_id=request.client_order_id,
+                    )
+                    control_id = await persist_margin_residual_incident(self.repository, incident)
+                    self._signal_margin_residual_incident(
+                        replace(incident, control_public_id=control_id)
+                    )
                 raise
             if placed.id:
                 timing.mark("response_recording_started")
@@ -492,6 +523,29 @@ class KrakenWalletAdmission:
             except Exception:
                 logger.exception("Could not schedule live wallet safety alert")
 
+    def _signal_margin_residual_incident(self, incident: MarginResidualIncident) -> None:
+        """Hand off a below-minimum margin close incident page without altering execution."""
+        if self.on_margin_residual_incident is not None:
+            try:
+                self.on_margin_residual_incident(incident)
+            except Exception:
+                logger.exception("Could not schedule below-minimum margin close incident alert")
+
+    @staticmethod
+    def _is_below_min_venue_rejection(
+        request: ExchangeOrderRequest,
+        claim: WalletSendClaim,
+        error: Exception,
+    ) -> bool:
+        """Identify venue rejections that leave a below-minimum margin position unclosed."""
+        if claim.close_remaining_margin:
+            return True
+        return (
+            request.reduce_only
+            and request.leverage is not None
+            and "order minimum not met" in str(error).lower()
+        )
+
     async def _claim(
         self,
         send: WalletSendRequest,
@@ -499,8 +553,9 @@ class KrakenWalletAdmission:
         *,
         probe: bool,
         timing: _SubmitTiming,
-    ) -> datetime:
+    ) -> WalletSendClaim:
         """Commit a fresh snapshot and, when the order fits, its once-only send claim."""
+        incident_to_signal: MarginResidualIncident | None = None
         try:
             timing.mark("wallet_fence_started")
             async with self.repository.live_wallet_writer(self._wallet_id) as session:
@@ -513,23 +568,44 @@ class KrakenWalletAdmission:
                 try:
                     timing.mark("claim_started")
                     self._require_in_time(send.client_id, signaled_at)
-                    async with session.begin_nested():
-                        if probe:
-                            await reserve_wallet_order(self.repository, store, send, snapshot)
-                            await session.flush()
-                        deadline = await self._claim_observed(store, send, snapshot)
-                    timing.mark("claim_staged")
+                    try:
+                        async with session.begin_nested():
+                            if probe:
+                                await reserve_wallet_order(self.repository, store, send, snapshot)
+                                await session.flush()
+                            claim = await self._claim_observed(store, send, snapshot)
+                        timing.mark("claim_staged")
+                    except LiveSubmitRefusalError as exc:
+                        if exc.refusal_reason in LIVE_MARGIN_RESIDUAL_REFUSAL_CODES:
+                            raw_incident = MarginResidualIncident(
+                                wallet_public_id=self._wallet_id,
+                                exchange="kraken",
+                                instrument=send.terms.instrument,
+                                side="buy" if send.terms.side == "buy" else "sell",
+                                requested_quantity=str(send.terms.quantity),
+                                reason=exc.refusal_reason,
+                                detail=exc.detail or exc.refusal_reason,
+                                outcome="refused",
+                                client_order_id=send.client_id,
+                            )
+                            control_row = record_margin_residual_incident(session, raw_incident)
+                            incident_to_signal = replace(
+                                raw_incident, control_public_id=control_row.public_id
+                            )
+                        raise
                 finally:
                     timing.mark("commit_started")
                     await session.commit()
                 timing.mark("claim_committed")
-                return deadline
+                return claim
         except (
             DispatchGuardUnavailableError,
             DispatchRejectedError,
             LiveSubmitRefusalError,
             LiveWalletSubmitAlreadyStartedError,
         ):
+            if incident_to_signal is not None:
+                self._signal_margin_residual_incident(incident_to_signal)
             raise
         except WalletCredentialChangedError as exc:
             raise LiveSubmitRefusalError(str(exc)) from exc
@@ -573,17 +649,30 @@ class KrakenWalletAdmission:
             await store.session.commit()
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
 
+    def _supports_below_min_margin_close(self) -> bool:
+        """Require inseparable OpenPositions reader and volume=0 wire capability before claim."""
+        return (
+            callable(getattr(self.client, "read_wallet_margin_positions", None))
+            and getattr(self.client, "supports_below_min_margin_volume_zero", False) is True
+        )
+
     async def _claim_observed(
         self, store: LiveWalletStore, send: WalletSendRequest, snapshot: WalletSnapshot
-    ) -> datetime:
+    ) -> WalletSendClaim:
         """Stage the claim under a live trading mode read in the same transaction."""
-        deadline = await claim_wallet_send(self.repository, store, send, snapshot)
+        claim = await claim_wallet_send_with_plan(
+            self.repository,
+            store,
+            send,
+            snapshot,
+            venue_volume_zero_supported=self._supports_below_min_margin_close(),
+        )
         mode = await store.setting("live_trading_mode")
         if mode not in {"enabled", "halted", "reduce_only"}:
             raise LiveSubmitRefusalError(LIVE_WALLET_EXPOSURE_UNVERIFIABLE)
         if mode != "enabled":
             raise LiveSubmitRefusalError("live_trading_mode_blocks_submit")
-        return deadline
+        return claim
 
     async def _observe(
         self, store: LiveWalletStore, *, timing: _SubmitTiming | None = None
@@ -637,12 +726,27 @@ class KrakenWalletAdmission:
             orders = await self.client.read_wallet_working_orders()
             await self._store_venue_orders(store, orders)
             spot = await self.client.read_wallet_spot_totals()
-            margin = await self.client.read_wallet_margin_sizes()
+            margin, margin_positions = await self._read_margin_exposure()
         evidence = WalletEvidence(
-            spot.held, margin, orders.readable, spot.unresolved, orders.unreadable
+            spot.held,
+            margin,
+            orders.readable,
+            spot.unresolved,
+            orders.unreadable,
+            margin_positions,
         )
         answered_at = max(requested_at, datetime.now(UTC))
         return WalletSnapshot(requested_at, account_id, evidence, answered_at=answered_at)
+
+    async def _read_margin_exposure(
+        self,
+    ) -> tuple[dict[str, WalletMarginSize], tuple[MarginOpenPosition, ...] | None]:
+        """Read gross margin sizes and per-position provenance when supported by the client."""
+        read_positions = getattr(self.client, "read_wallet_margin_positions", None)
+        if callable(read_positions):
+            positions: tuple[MarginOpenPosition, ...] = await read_positions()
+            return _aggregate_margin_sizes(positions), positions
+        return await self.client.read_wallet_margin_sizes(), None
 
     @staticmethod
     async def _store_venue_orders(store: LiveWalletStore, orders: WalletWorkingOrders) -> None:
@@ -924,6 +1028,21 @@ def _oldest_report_first(
         reservations.items(),
         key=lambda item: latest if item[1].terminal is None else item[1].terminal.received_at,
     )
+
+
+def _aggregate_margin_sizes(
+    positions: tuple[MarginOpenPosition, ...],
+) -> dict[str, WalletMarginSize]:
+    """Sum remaining long and short base units per pair from per-position records."""
+    sizes: dict[str, WalletMarginSize] = {}
+    for pos in positions:
+        size = sizes.get(pos.instrument, WalletMarginSize())
+        sizes[pos.instrument] = (
+            replace(size, long=size.long + pos.remaining)
+            if pos.side == "buy"
+            else replace(size, short=size.short + pos.remaining)
+        )
+    return sizes
 
 
 def _doubtful_sends(

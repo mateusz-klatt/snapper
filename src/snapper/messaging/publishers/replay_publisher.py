@@ -20,12 +20,10 @@ Echo-ack handshake
 Streaming + drain
     Iterates ``iter_sorted_candle_chunks`` and publishes each candle on
     the feed's replay topic in the paper namespace. Each publish
-    bumps ``DrainCoordinator.on_publish``. After the last candle the
-    publisher calls ``mark_done_publishing()`` and awaits ``drained.wait()``
-    bounded by ``DRAIN_TIMEOUT_S``. Drain failure raises
-    ``BacktestDrainTimeoutError`` with the published / processed counters
-    in the message so an operator can tell publisher-stall from
-    strategy-death.
+    bumps ``DrainCoordinator.on_publish``. The publisher waits when the
+    backlog reaches ``MAX_IN_FLIGHT_CANDLES``, then waits for it to clear
+    after the last candle. Both waits fail after ``DRAIN_TIMEOUT_S``
+    without strategy progress.
 The publisher always closes the socket and terminates the context in a
 ``finally`` block, regardless of which step raised.
 """
@@ -44,13 +42,13 @@ from loguru import logger
 from snapper.application.backtest.batch_processor import candle_row_to_data
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.direct_engine import iter_sorted_candle_chunks
-from snapper.application.backtest.drain import BacktestDrainTimeoutError
 from snapper.application.backtest.drain import BacktestReadinessTimeoutError
 from snapper.application.backtest.drain import DrainCoordinator
 from snapper.core.types import ExchangeEnum
 from snapper.core.types import MarketDataExchange
 from snapper.core.types import MarketDataTypeEnum
 from snapper.data.repository import Repository
+from snapper.messaging.infrastructure.validated_socket import HWM_MARKET_DATA
 from snapper.messaging.schemas.data import CandleData
 from snapper.messaging.topics.builders import market_topic
 from snapper.messaging.topics.builders import parse_market_topic
@@ -59,6 +57,7 @@ WARMUP_PUBLIC_ID: Final[str] = "00000000-0000-7000-8000-000000000000"
 WARMUP_READY_TIMEOUT_S: Final[float] = 1.0
 WARMUP_MAX_RETRIES: Final[int] = 5
 DRAIN_TIMEOUT_S: Final[float] = 10.0
+MAX_IN_FLIGHT_CANDLES: Final[int] = 1000
 
 
 def replay_candle_topic(exchange: str, instrument: str, timeframe: str) -> str:
@@ -205,19 +204,17 @@ class ReplayPublisher:
     async def _stream_candles(self, socket: zmq.asyncio.Socket) -> None:
         """Stream every historical candle in time-sorted order.
 
-        Each publish bumps ``drain.on_publish`` so the strategy knows how
-        many candles to wait for. After the last candle, signals
-        ``mark_done_publishing`` and waits on ``drained.wait()`` bounded
-        by ``DRAIN_TIMEOUT_S``.
+        Wait for capacity before each send and for full acknowledgment
+        at end of stream.
 
         Raises:
-            BacktestDrainTimeoutError: If the strategy fails to catch up
-                to the published count within the drain budget.
+            BacktestDrainTimeoutError: If the strategy stalls during either wait.
         """
         async for chunk in iter_sorted_candle_chunks(
             self._config, self._repository, self._snapshot_as_of
         ):
             for event in chunk:
+                await self._drain.wait_for_backlog(MAX_IN_FLIGHT_CANDLES - 1, DRAIN_TIMEOUT_S)
                 data = candle_row_to_data(event, self._config.timeframe)
                 topic = replay_candle_topic(
                     event.exchange, event.instrument, self._config.timeframe
@@ -225,14 +222,7 @@ class ReplayPublisher:
                 await socket.send_multipart([topic.encode(), data.publish_to(topic)])
                 self._drain.on_publish()
         self._drain.mark_done_publishing()
-        try:
-            await asyncio.wait_for(self._drain.drained.wait(), timeout=DRAIN_TIMEOUT_S)
-        except TimeoutError as e:
-            raise BacktestDrainTimeoutError(
-                f"drain timeout after {DRAIN_TIMEOUT_S}s: "
-                f"published={self._drain.published_count} "
-                f"processed={self._drain.processed_count}"
-            ) from e
+        await self._drain.wait_for_backlog(0, DRAIN_TIMEOUT_S)
 
     async def start(self) -> None:
         """Run the publisher: handshake, stream, drain. Always cleans up.
@@ -245,6 +235,7 @@ class ReplayPublisher:
         socket: zmq.asyncio.Socket | None = None
         try:
             socket = ctx.socket(zmq.PUB)
+            socket.setsockopt(zmq.SNDHWM, HWM_MARKET_DATA)
             socket.connect(self._local_xsub)
             await self._handshake(socket)
             await self._stream_candles(socket)

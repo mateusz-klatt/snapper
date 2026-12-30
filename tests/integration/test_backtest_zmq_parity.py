@@ -18,10 +18,15 @@ from unittest.mock import patch
 
 import pytest
 
+from snapper.application.backtest.cancel import CancelProbe
 from snapper.application.backtest.config import BacktestConfig
 from snapper.application.backtest.direct_engine import DirectDbEngine
+from snapper.application.backtest.drain import BacktestDrainTimeoutError
+from snapper.application.backtest.drain import DrainCoordinator
 from snapper.application.backtest.result_collector import ResultCollector
 from snapper.application.backtest.zmq_engine import ZmqReplayEngine
+from snapper.core.types import BacktestRunStatusEnum
+from snapper.messaging.publishers import replay_publisher
 from snapper.strategies.base import BaseStrategy
 from snapper.strategies.models import StrategyConfig
 from snapper.strategies.models import StrategySignal
@@ -121,6 +126,160 @@ def _summarise(collector: ResultCollector) -> dict[str, Any]:
             for s, t in zip(collector.signals, collector.trades, strict=False)
         ],
     }
+
+
+@pytest.fixture
+def replay_window_full(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """Expose the first full replay window and enforce the cap on every send."""
+    full = asyncio.Event()
+    limit = 2
+    on_publish = DrainCoordinator.on_publish
+    monkeypatch.setattr(replay_publisher, "MAX_IN_FLIGHT_CANDLES", limit)
+
+    def publish(drain: DrainCoordinator) -> None:
+        on_publish(drain)
+        backlog = drain.published_count - drain.processed_count
+        assert backlog <= limit
+        if backlog == limit:
+            full.set()
+
+    monkeypatch.setattr(DrainCoordinator, "on_publish", publish)
+    return full
+
+
+class _StalledStrategy(_DeterministicStrategy):
+    """Stop processing at the first strategy candle."""
+
+    entered: asyncio.Event
+
+    async def _handle_candle_data(self, instrument: str, payload: str) -> list[StrategySignal]:
+        self.entered.set()
+        await asyncio.Event().wait()
+        return []
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.asyncio
+async def test_slow_strategy_completes_with_bounded_replay(
+    replay_window_full: asyncio.Event,
+) -> None:
+    """Finish with a slower strategy and a limited replay window.
+
+    Given: The strategy waits for the publisher to fill the window.
+    When: The publisher reaches capacity and strategy processing continues.
+    Then: Every candle is evaluated without exceeding the window.
+    """
+
+    class SlowStrategy(_DeterministicStrategy):
+        async def _handle_candle_data(self, instrument: str, payload: str) -> list[StrategySignal]:
+            await replay_window_full.wait()
+            return await super()._handle_candle_data(instrument, payload)
+
+    repo = AsyncMock()
+    repo.get_run.return_value = None
+    engine = ZmqReplayEngine(_make_repo(), NOW, cancel_probe=CancelProbe(repo, "run-slow"))
+    collector = ResultCollector()
+    with patch.dict(
+        "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES", {"parity_stub": SlowStrategy}
+    ):
+        await engine.run("run-slow", _make_config(), collector)
+    assert replay_window_full.is_set()
+    assert len(collector.equity_points) == 12
+    assert len(collector.signals) == len(collector.trades) == 2
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("num_candles", [1, 12])
+async def test_stalled_strategy_fails_during_publish_or_final_flush(
+    replay_window_full: asyncio.Event, monkeypatch: pytest.MonkeyPatch, num_candles: int
+) -> None:
+    """Bound a stalled strategy call during publishing and at end of stream.
+
+    Given: A strategy awaiting a candle operation that never returns.
+    When: Replay exceeds the injected inactivity limit.
+    Then: The engine raises a drain error and leaves no result artifacts.
+    """
+    entered = asyncio.Event()
+    monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
+    monkeypatch.setattr(replay_publisher, "DRAIN_TIMEOUT_S", 0.25)
+    engine = ZmqReplayEngine(_make_repo(num_candles), NOW)
+    collector = ResultCollector()
+    with (
+        patch.dict(
+            "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+            {"parity_stub": _StalledStrategy},
+        ),
+        pytest.raises(BacktestDrainTimeoutError, match="after 0.25s without strategy progress"),
+    ):
+        await engine.run("run-stalled", _make_config(), collector)
+    assert entered.is_set()
+    assert replay_window_full.is_set() == (num_candles > 1)
+    assert not collector.equity_points
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.asyncio
+async def test_stored_cancel_interrupts_full_replay_window(
+    replay_window_full: asyncio.Event, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Observe a stored cancellation while backpressure suspends publishing.
+
+    Given: A full window and a strategy stalled in a candle operation.
+    When: A cancel request becomes visible to the run's probe.
+    Then: The engine propagates cancellation before the inactivity timeout.
+    """
+    entered = asyncio.Event()
+    monkeypatch.setattr(_StalledStrategy, "entered", entered, raising=False)
+    repo = AsyncMock()
+
+    async def get_run(_run_id: str, *, as_of: datetime) -> dict[str, BacktestRunStatusEnum] | None:
+        if entered.is_set() and replay_window_full.is_set():
+            return {"status": BacktestRunStatusEnum.CANCEL_REQUESTED}
+        return None
+
+    repo.get_run.side_effect = get_run
+    probe = CancelProbe(repo, "run-cancel", cancel_poll_ms=5)
+    engine = ZmqReplayEngine(_make_repo(), NOW, cancel_probe=probe)
+    with (
+        patch.dict(
+            "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+            {"parity_stub": _StalledStrategy},
+        ),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        await engine.run("run-cancel", _make_config(), ResultCollector())
+    assert entered.is_set()
+    assert replay_window_full.is_set()
+
+
+@pytest.mark.timeout(8)
+@pytest.mark.asyncio
+async def test_strategy_can_end_while_publisher_is_waiting(
+    replay_window_full: asyncio.Event,
+) -> None:
+    """Keep normal early completion when the publisher is backpressured.
+
+    Given: A strategy that exits after its first candle operation.
+    When: The replay window fills before that operation finishes.
+    Then: The engine flushes the buffered candle and returns promptly.
+    """
+
+    class EarlyStopStrategy(_DeterministicStrategy):
+        async def _handle_candle_data(self, instrument: str, payload: str) -> list[StrategySignal]:
+            await replay_window_full.wait()
+            self._running = False
+            return []
+
+    engine = ZmqReplayEngine(_make_repo(), NOW)
+    collector = ResultCollector()
+    with patch.dict(
+        "snapper.strategies.factory.StrategyFactory.STRATEGY_CLASSES",
+        {"parity_stub": EarlyStopStrategy},
+    ):
+        await engine.run("run-early", _make_config(), collector)
+    assert replay_window_full.is_set()
+    assert len(collector.equity_points) == 2
 
 
 @pytest.mark.asyncio

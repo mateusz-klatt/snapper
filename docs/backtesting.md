@@ -284,12 +284,12 @@ The replay path adds a few primitives the live system does not need:
   set equals `state.expected_topics`. Up to `WARMUP_MAX_RETRIES=5`
   rounds of `WARMUP_READY_TIMEOUT_S=1.0 s` each; failure raises
   `BacktestReadinessTimeoutError`.
-- **Drain coordinator**: counts published vs processed candles. After
-  the publisher streams the last candle it calls
-  `mark_done_publishing()` and waits on `drained.wait()` bounded by
-  `DRAIN_TIMEOUT_S=10.0 s`. Failure raises `BacktestDrainTimeoutError`
-  with both counters in the message so an operator can tell publisher-
-  stall from strategy-death.
+- **Drain coordinator**: counts published and acknowledged candles. The
+  publisher pauses at 1,000 outstanding candles and drains the remaining
+  backlog at end of stream. Both waits raise `BacktestDrainTimeoutError`
+  with the two counters after 10 seconds without strategy progress.
+  The publisher checks for cancellation while waiting for progress.
+  The same timeout bounds each candle evaluation in the final batch.
 - **Bounded cleanup**: the engine cancels publisher and listen tasks
   then `asyncio.wait(timeout=2.0)` — tasks that refuse to terminate are
   logged as leaks rather than silently kept alive.

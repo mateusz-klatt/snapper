@@ -239,9 +239,19 @@ class TestReplayPublisher:
         finally:
             await asyncio.wait_for(broker.stop(), timeout=2.0)
 
-    @pytest.mark.timeout(20)
-    async def test_drain_timeout_when_processed_lags(self) -> None:
-        """If the strategy stops processing mid-stream, drain raises with counters."""
+    @pytest.mark.timeout(8)
+    @pytest.mark.parametrize(("window", "published"), [(1, 1), (2, 2)])
+    async def test_drain_timeout_when_processed_lags(
+        self, monkeypatch: pytest.MonkeyPatch, window: int, published: int
+    ) -> None:
+        """Report missing acknowledgments at capacity or at end of stream.
+
+        Given: A subscriber that acknowledges warmup and ignores every real candle.
+        When: The publisher hits its window or sends the final candle.
+        Then: The inactivity timeout reports the outstanding candles.
+        """
+        monkeypatch.setattr(rp, "MAX_IN_FLIGHT_CANDLES", window)
+        monkeypatch.setattr(rp, "DRAIN_TIMEOUT_S", 0.05)
         broker, endpoints = await allocate_replay_endpoints()
         try:
             t1 = NOW
@@ -260,31 +270,24 @@ class TestReplayPublisher:
                 subscriber_ready=ready,
             )
 
-            from snapper.messaging.publishers import replay_publisher as rp
-
-            original_drain_timeout = rp.DRAIN_TIMEOUT_S
-            rp.DRAIN_TIMEOUT_S = 0.5
-            try:
-                harness = asyncio.create_task(
-                    _strategy_harness(
-                        broker,
-                        topics=["market.paper.kraken.BTC-USD.candles.1h"],
-                        drain=drain,
-                        subscriber_ready=ready,
-                        expected_real_candles=2,
-                        process_real=False,
-                    )
+            harness = asyncio.create_task(
+                _strategy_harness(
+                    broker,
+                    topics=["market.paper.kraken.BTC-USD.candles.1h"],
+                    drain=drain,
+                    subscriber_ready=ready,
+                    expected_real_candles=2,
+                    process_real=False,
                 )
-                stream_attempt = publisher.start()
+            )
+            try:
                 with pytest.raises(BacktestDrainTimeoutError) as exc_info:
-                    await asyncio.wait_for(stream_attempt, timeout=10.0)
-                assert "published=2" in str(exc_info.value)
-                assert "processed=" in str(exc_info.value)
-                harness.cancel()
-                with pytest.raises((asyncio.CancelledError, TimeoutError, BaseException)):
-                    await asyncio.wait_for(harness, timeout=2.0)
+                    await publisher.start()
+                assert f"published={published} processed=0" in str(exc_info.value)
             finally:
-                rp.DRAIN_TIMEOUT_S = original_drain_timeout
+                harness.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await harness
         finally:
             await asyncio.wait_for(broker.stop(), timeout=2.0)
 

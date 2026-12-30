@@ -38,6 +38,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
+from collections.abc import Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
@@ -149,6 +151,11 @@ from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_
 from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
 from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentInbox
+from snapper.infrastructure.exchanges.kraken_instrument_feed import ScopedKrakenCatalogSnapshot
+from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_scoped_rest_catalog
+from snapper.infrastructure.exchanges.kraken_instrument_feed import scoped_catalog_result
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
@@ -187,6 +194,7 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBrea
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBreakReason
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleItem
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
+from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
@@ -4995,6 +5003,117 @@ class KrakenExchangeClient(ExchangeClientBase):
         except Exception as e:
             logger.error(f"WebSocket instrument subscription error: {e}")
             raise
+
+    async def subscribe_instrument_envelopes(
+        self,
+        *,
+        req_id: int | None = None,
+        include_tokenized_assets: bool = False,
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Yield intact Kraken WS v2 ``instrument`` frames preserving snapshot boundaries.
+
+        Args:
+            req_id: Optional Kraken request identifier for subscription ack correlation.
+            include_tokenized_assets: Whether to request tokenized assets on the stream.
+
+        Yields:
+            Decoded :class:`KrakenInstrumentFrame` envelopes with explicit frame type,
+            assets, pairs, reconnect epoch, and prior overflow count.
+        """
+        params = KrakenInstrumentSubscribeParamsSchema(
+            snapshot=True,
+            include_tokenized_assets=include_tokenized_assets,
+        ).as_params()
+        epoch = time.monotonic_ns()
+        overflows = 0
+        while True:
+            inbox = KrakenInstrumentInbox(epoch, overflows)
+            async with aclosing(self._instrument_envelope_session(inbox, params, req_id)) as frames:
+                async for frame in frames:
+                    yield frame
+            epoch += 1
+            overflows = inbox.overflow_count
+            await asyncio.sleep(1)
+
+    async def _instrument_envelope_session(
+        self, inbox: KrakenInstrumentInbox, params: dict[str, object], req_id: int | None
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Use a separate public socket and discard its backlog on any stream break."""
+        ws = SpotWSClient(callback=inbox.receive)
+        try:
+            with egress_identity(
+                exchange=self.exchange_name,
+                traffic_class="public",
+                owner="kraken_spot_listing_observer",
+                operation="instrument_subscription",
+            ):
+                await start_kraken_ws(
+                    ws.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
+                )
+            attach_connector_wake_hooks(ws, inbox.wake)
+            async with asyncio.timeout(_SDK_SEND_TIMEOUT_S):
+                await ws.subscribe(params=params, req_id=req_id)
+            async with aclosing(inbox.frames(lambda: self._ws_exception_occurred(ws))) as frames:
+                snapshot = await asyncio.wait_for(anext(frames, None), _WS_CONNECT_TIMEOUT_S)
+                if snapshot is not None:
+                    yield snapshot
+                    async for frame in frames:
+                        yield frame
+            if self._ws_exception_occurred(ws):
+                raise ConnectionError("Kraken instrument observation connection lost")
+        finally:
+            try:
+                async with asyncio.timeout(self._WS_CLOSE_TIMEOUT_SECONDS):
+                    await ws.close()
+            except Exception:
+                await force_close_ws_client(ws)
+
+    async def fetch_scoped_catalog(
+        self,
+        *,
+        pairs: Sequence[str],
+        assets: Sequence[str],
+    ) -> ScopedKrakenCatalogSnapshot:
+        """Query only specified Spot pairs and assets via existing routed REST egress.
+
+        Args:
+            pairs: Candidate Kraken Spot pair identifiers to verify.
+            assets: Candidate Kraken Spot asset codes to verify.
+
+        Returns:
+            Decoded :class:`ScopedKrakenCatalogSnapshot` without polling full tickers.
+        """
+        observed_at = datetime.now(UTC)
+        clean_pairs = tuple(dict.fromkeys(p.strip() for p in pairs if p.strip()))
+        clean_assets = tuple(dict.fromkeys(a.strip() for a in assets if a.strip()))
+        pairs_result: dict[str, object] = {}
+        assets_result: dict[str, object] = {}
+        target = ccxt_proxy_target(self._ccxt_client)
+        if clean_pairs:
+            pair_param = ",".join(clean_pairs)
+            pair_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_asset_pairs",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssetPairs({"pair": pair_param}),
+            )
+            pairs_result = scoped_catalog_result(pair_response)
+        if clean_assets:
+            asset_param = ",".join(clean_assets)
+            asset_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_assets",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssets({"asset": asset_param}),
+            )
+            assets_result = scoped_catalog_result(asset_response)
+        return parse_scoped_rest_catalog(
+            assets_result=assets_result,
+            pairs_result=pairs_result,
+            observed_at=observed_at,
+            queried_pairs=clean_pairs,
+            queried_assets=clean_assets,
+        )
 
     async def _on_message(self, message: dict[str, Any] | list[Any]) -> None:
         """Route incoming WebSocket messages to appropriate handlers.

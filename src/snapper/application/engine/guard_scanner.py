@@ -57,6 +57,9 @@ from snapper.application.trade.live_halt_admission import require_live_halt_admi
 from snapper.application.trade.live_notional import LiveOrderTerms
 from snapper.application.trade.live_notional import LiveSubmitRefusalError
 from snapper.application.trade.live_wallet_admission import wallet_command_admission
+from snapper.application.trade.margin_residual_close import (
+    persist_margin_residual_refusal_if_applicable,
+)
 from snapper.application.trade.outbox import OutboxDispatcher
 from snapper.application.trade.trade_service import TradeService
 from snapper.core.live_halt_risk import LIVE_HALT_RETRYABLE_CODES
@@ -780,6 +783,8 @@ class PairedExecutionGuardScanner:
                 wallet_admission=admission,
             )
         except (LiveSubmitRefusalError, OrderResolutionRefusalError) as exc:
+            if isinstance(exc, LiveSubmitRefusalError):
+                await persist_margin_residual_refusal_if_applicable(self._repo, command, exc)
             await self._refuse_flatten(group, leg, now, exc.refusal_reason)
             return
         if inserted is not None and self._outbox is not None:
