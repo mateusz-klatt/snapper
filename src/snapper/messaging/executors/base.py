@@ -29,6 +29,7 @@ from datetime import timedelta
 from decimal import Decimal
 from decimal import InvalidOperation
 from functools import cached_property
+from functools import partial
 from typing import Any
 from typing import ClassVar
 from typing import Literal
@@ -62,6 +63,7 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.reconciliation_dispatch import dispatch_portfolio_reconciliation
+from snapper.application.portfolio.spot_account_reread import SpotAccountReread
 from snapper.application.portfolio.spot_anchor_assembly import build_owned_witnesses_from_reads
 from snapper.application.portfolio.spot_anchor_assembly import owned_page_order_ids
 from snapper.application.portfolio.spot_anchor_assembly import parse_observed_balances
@@ -168,6 +170,7 @@ from snapper.core.types import StreamTerminalEventType
 from snapper.core.types import TradeCommandStatusEnum
 from snapper.core.types import TradeSideEnum
 from snapper.core.wallet_short import compute_wallet_short
+from snapper.data.margin_capture_binding import spot_reservation_clear_after_fill
 from snapper.data.missing_order_rows import CheckpointFillWatermark
 from snapper.data.missing_order_rows import MissingOrderCommand
 from snapper.data.missing_order_rows import get_checkpoint_fill_watermark
@@ -1770,6 +1773,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     def _initialize_account_reconciliation_state(self) -> None:
         """Initialize owned account observation, precision and reconciliation task state."""
+        self._spot_account_reread = SpotAccountReread()
         self._order_generation = 0
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
@@ -7406,6 +7410,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if credential is None or credential.wallet_public_id != self.wallet_public_id:
             self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
+
         return KrakenWalletAdmission(
             repository,
             client,
@@ -8810,6 +8815,36 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
         return MarginCashWatch(client, credential, watch(), watch, next_evaluation)
 
+    def _arm_spot_account_reread(
+        self, repository: SQLAlchemyRepository, watch: MarginCashWatch, blockers: frozenset[str]
+    ) -> None:
+        """Tie the next account read to committed facts for the original credential."""
+        wallet = self.wallet_public_id
+
+        def scope_current() -> bool:
+            """Exclude an executor that has been stopped or has switched account scope."""
+            return (
+                self._portfolio_reconciliation_dispatch_open
+                and self.wallet_public_id == wallet
+                and self.exchange_client is watch.client
+                and self.loaded_credential_revision() == watch.credential
+                and self.repository is repository
+            )
+
+        async def reservation_proof() -> bool | None:
+            """Read only committed reservation facts outside the wallet writer."""
+            if not scope_current():
+                return None
+            try:
+                async with repository.session() as session:
+                    clear = await spot_reservation_clear_after_fill(session, wallet, blockers)
+            except Exception as exc:
+                logger.warning("Kraken Spot reservation reread deferred ({})", type(exc).__name__)
+                return None
+            return clear if scope_current() else None
+
+        self._spot_account_reread.blocked_on_reservation(reservation_proof)
+
     async def _reconcile_margin_cash(
         self,
         repository: SQLAlchemyRepository,
@@ -8821,10 +8856,13 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """Avoid competing for the same evaluation identity after a cash decision."""
         if watch is None:
             return False
+        scoped_watch = replace(
+            watch, on_reservation_blocked=partial(self._arm_spot_account_reread, repository, watch)
+        )
         try:
             async with asyncio.timeout(180):
                 publication = await run_margin_cash_poll(
-                    repository, watch, attempt, state_id, boundary
+                    repository, scoped_watch, attempt, state_id, boundary
                 )
             if publication is None:
                 return False
@@ -8857,6 +8895,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         while self.running:
+            self._spot_account_reread.begin_poll()
             started = time.monotonic()
             delay = _ACCOUNT_OBSERVE_INTERVAL_S
             try:
@@ -8868,7 +8907,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             except Exception as exc:
                 self._account_observer_failure_count += 1
                 logger.exception(f"[{exchange_name}] account observation cycle failed: {exc}")
-            await asyncio.sleep(delay)
+            await self._spot_account_reread.wait(delay)
 
     async def _observe_account_once(self) -> bool:
         """Observe balances + positions once and persist the account snapshot.
