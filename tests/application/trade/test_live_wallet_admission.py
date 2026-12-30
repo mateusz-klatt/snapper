@@ -480,6 +480,31 @@ def _wallet_executor(wallet_case: WalletCase) -> KrakenOrderExecutor:
     return executor
 
 
+@pytest.mark.parametrize("changed", [None, "client", "credential"])
+async def test_reservation_wake_keeps_the_same_executor_account(
+    wallet_case: WalletCase, monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    """Keep a wallet's observer signal bound to the provisioned client and key.
+
+    Given: The executor created an admission gate for its selected account.
+    When: That gate reports a closure, with or without a subsequent credential or client change.
+    Then: Only a still-current gate wakes the observer.
+    """
+    executor = _wallet_executor(wallet_case)
+    gate = executor._kraken_wallet_admission(wallet_case.client)
+    assert gate is not None
+    notify = gate.on_last_filled_reservation_closed
+    assert notify is not None
+    wake = MagicMock()
+    monkeypatch.setattr(type(executor._spot_account_reread), "last_reservation_committed", wake)
+    if changed == "client":
+        executor.exchange_client = None
+    if changed == "credential":
+        executor._credential_version = replace(wallet_case.credential, timestamp=datetime.now(UTC))
+    notify()
+    assert wake.call_count == (1 if changed is None else 0)
+
+
 def _margin(request: ExchangeOrderRequest, leverage: int | None) -> ExchangeOrderRequest:
     """Turn an order into a reduce-only margin order when a leverage is given."""
     return replace(request, leverage=leverage, reduce_only=leverage is not None)
@@ -1249,13 +1274,17 @@ async def test_raised_delay_applies_to_both_agreeing_snapshots(wallet_case: Wall
     assert "closed" in await wallet_case.facts(client_id)
 
 
-async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase) -> None:
+@pytest.mark.parametrize("callback_fails", [False, True])
+async def test_one_snapshot_pair_closes_one_filled_order(
+    wallet_case: WalletCase, callback_fails: bool
+) -> None:
     """Limit what two stale reads can release to one order.
 
     Given: Three buys Kraken reports as filled and one as cancelled, while its balance stays stale.
     When: Snapshot after snapshot misses the same fills.
     Then: The cancelled order needs a pair, and each filled one needs a pair of its own.
         The oldest filled report goes first and no snapshot serves two filled orders.
+        Only the last closure wakes the observer, with all four commits visible.
     """
     await wallet_case.observation("0")
     orders = [await wallet_case.place(wallet_case.request(0.2))]
@@ -1271,12 +1300,62 @@ async def test_one_snapshot_pair_closes_one_filled_order(wallet_case: WalletCase
         """List the closed orders by position."""
         return [i for i, key in enumerate(ids) if "closed" in await wallet_case.facts(key)]
 
-    await wallet_case.refresh_after(70)
-    seen = [await closed()]
-    for _ in range(6):
-        await wallet_case.refresh_after(30)
-        seen.append(await closed())
+    observed_commits: list[set[str]] = []
+    engine = create_engine(wallet_case.primary.engine.url.set(drivername="sqlite"))
+
+    def wake() -> None:
+        """Verify the facts are visible through a second connection before waking the observer."""
+        with Session(engine) as session:
+            observed_commits.append(
+                set(
+                    session.scalars(
+                        select(LiveWalletReservationFact.client_id).where(
+                            LiveWalletReservationFact.fact == "closed"
+                        )
+                    )
+                )
+            )
+        if callback_fails:
+            raise RuntimeError("observer callback failed")
+
+    gate = replace(wallet_case.gate(), on_last_filled_reservation_closed=wake)
+    seen = []
+    try:
+        for seconds in (70, 30, 30, 30, 30, 30, 30):
+            _Clock.offset += timedelta(seconds=seconds)
+            await gate.refresh()
+            seen.append(await closed())
+    finally:
+        engine.dispose()
     assert seen == [[], [2, 3], [2, 3], [0, 2, 3], [0, 2, 3], [0, 1, 2, 3], [0, 1, 2, 3]]
+    assert observed_commits == [set(ids)]
+
+
+async def test_expired_probe_wakes_after_committing_the_last_fill(wallet_case: WalletCase) -> None:
+    """Keep the observation when a probe expires before obtaining a claim.
+
+    Given: Only one filled order remains reserved, and its first clean snapshot is stored.
+    When: An expired probe obtains the agreeing snapshot and leaves no reservation of its own.
+    Then: The stored final closure wakes the observer and the expired order stays local.
+    """
+    await wallet_case.observation("0")
+    original = wallet_case.request(0.2)
+    txid = await wallet_case.place(original)
+    wallet_case.venue.finish(txid, "0.2")
+    wallet_case.venue.balances["XXBT"] = "0.2"
+    await wallet_case.refresh_after(11)
+    await wallet_case.refresh_after(61)
+    assert "closed" not in await wallet_case.facts(original.client_order_id)
+    _Clock.offset += timedelta(seconds=15)
+
+    wake = MagicMock()
+    gate = replace(wallet_case.gate(), dispatch_ttl_s=1.0, on_last_filled_reservation_closed=wake)
+    probe = replace(wallet_case.request(0.1), signaled_at=datetime.now(UTC))
+    with pytest.raises(LiveSubmitRefusalError, match=LIVE_WALLET_EXPOSURE_UNVERIFIABLE):
+        await gate.submit(probe, probe=True)
+    assert "closed" in await wallet_case.facts(original.client_order_id)
+    assert await wallet_case.facts(probe.client_order_id) == set()
+    wake.assert_called_once_with()
 
 
 async def test_filled_order_that_does_not_close_is_paged_once(

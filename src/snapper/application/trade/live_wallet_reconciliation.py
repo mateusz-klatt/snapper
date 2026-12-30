@@ -218,6 +218,7 @@ class KrakenWalletAdmission:
     """Venue IDs awaiting a successful ledger write, shared across executor refreshes."""
     dispatch_ttl_s: float = field(default=0.0, kw_only=True)
     """Highest age of a signaled order at its send claim. Zero sets no limit."""
+    on_last_filled_reservation_closed: Callable[[], None] | None = field(default=None, kw_only=True)
 
     @property
     def _wallet_id(self) -> str:
@@ -335,9 +336,20 @@ class KrakenWalletAdmission:
             store = await self._open_current(session)
             snapshot = await self._observe(store)
             late = await store.never_accepted_since(await self._late_orders_since(store))
-            doubtful = _doubtful_sends(late | await store.reservations(), snapshot)
-            await session.commit()
-            return doubtful
+            reservations = await store.reservations()
+            doubtful = _doubtful_sends(late | reservations, snapshot)
+            await self._commit_observation(store, last_fill=snapshot.spent and not reservations)
+        return doubtful
+
+    async def _commit_observation(self, store: LiveWalletStore, *, last_fill: bool) -> None:
+        """Wake the account observer only after the closure of the final reservation commits."""
+        await store.session.commit()
+        callback = self.on_last_filled_reservation_closed
+        if last_fill and callback is not None:
+            try:
+                callback()
+            except Exception:
+                logger.exception("Could not schedule Kraken Spot account reread")
 
     @staticmethod
     async def _late_orders_since(store: LiveWalletStore) -> datetime:
@@ -521,7 +533,13 @@ class KrakenWalletAdmission:
                     timing.mark("claim_staged")
                 finally:
                     timing.mark("commit_started")
-                    await session.commit()
+                    last_fill = (
+                        probe
+                        and snapshot.spent
+                        and self.on_last_filled_reservation_closed is not None
+                        and not await store.reservations()
+                    )
+                    await self._commit_observation(store, last_fill=last_fill)
                 timing.mark("claim_committed")
                 return deadline
         except (

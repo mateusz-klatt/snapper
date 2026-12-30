@@ -8,6 +8,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
@@ -22,6 +23,7 @@ from snapper.application.portfolio.margin_cash_observation import MarginCashObse
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.data.margin_cash_pending import PortfolioMarginCashPendingDisposition
+from snapper.data.models import LiveWalletReservation
 from snapper.data.repository_types import VenueAccountAttemptRow
 from tests.application.portfolio.test_margin_cash_observation import _Cycle
 from tests.data.test_margin_capture_binding import _attempt
@@ -129,10 +131,42 @@ async def test_missing_credential_does_not_read_a_private_account(item: _Cycle) 
     When: Its active method is margin replay.
     Then: The stored weak result describes missing capture and no private read runs.
     """
-    result = await _run(item, watch=replace(_watch(item), credential=None))
+    blocked = Mock()
+    watch = replace(_watch(item), credential=None, on_reservation_blocked=blocked)
+    result = await _run(item, watch=watch)
     assert result is not None and result.changed and result.evaluation is not None
     assert result.evaluation["error"] == "capture_unavailable"
     assert not item.passes
+    item.client.read_cut_account_id.assert_not_awaited()
+    blocked.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["current", "missing_boundary", "old_key"])
+async def test_reservation_block_is_reported_only_for_a_new_eligible_poll(
+    item: _Cycle, scope: str
+) -> None:
+    """Keep the internal wake-up reason tied to a new cash attempt.
+
+    Given: A committed open reservation and an otherwise current account observation.
+    When: The current poll, a boundary-free poll, or a stale-key poll is run and repeated.
+    Then: Only the first eligible poll reports the reservation and its public refusal stays intact.
+    """
+    async with item.repo.live_wallet_writer(WALLET) as session:
+        session.add(
+            LiveWalletReservation(wallet_id=WALLET, client_id="a", intent={}, upper_eur="1")
+        )
+        await session.commit()
+    blocked = Mock()
+    watch = replace(_watch(item), on_reservation_blocked=blocked)
+    if scope == "old_key":
+        key = item.request.identity.credential
+        watch = replace(watch, credential=replace(key, public_id=SESSION))
+    boundary = None if scope == "missing_boundary" else _BOUNDARY
+    result = await _run(item, watch=watch, boundary=boundary)
+    assert result is not None and result.changed and result.evaluation is not None
+    assert result.evaluation["error"] == "capture_unavailable"
+    assert await _run(item, watch=watch, boundary=boundary) == poll.MarginCashPublication(False)
+    assert blocked.call_count == int(scope == "current")
     item.client.read_cut_account_id.assert_not_awaited()
 
 

@@ -62,6 +62,7 @@ from snapper.application.portfolio.margin_cash_cycle import MarginCashWatch
 from snapper.application.portfolio.margin_cash_poll import run_margin_cash_poll
 from snapper.application.portfolio.reconciliation_dispatch import SpotReplayBoundaryCapture
 from snapper.application.portfolio.reconciliation_dispatch import dispatch_portfolio_reconciliation
+from snapper.application.portfolio.spot_account_reread import SpotAccountReread
 from snapper.application.portfolio.spot_anchor_assembly import build_owned_witnesses_from_reads
 from snapper.application.portfolio.spot_anchor_assembly import owned_page_order_ids
 from snapper.application.portfolio.spot_anchor_assembly import parse_observed_balances
@@ -1770,6 +1771,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
 
     def _initialize_account_reconciliation_state(self) -> None:
         """Initialize owned account observation, precision and reconciliation task state."""
+        self._spot_account_reread = SpotAccountReread()
         self._order_generation = 0
         self._portfolio_reconciliation_tasks: dict[
             _PortfolioReconciliationKey, asyncio.Task[None]
@@ -7406,6 +7408,12 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         if credential is None or credential.wallet_public_id != self.wallet_public_id:
             self._schedule_wallet_safety_page(WalletSafetyIssue())
             return None
+
+        def wake_account_observer() -> None:
+            """Ignore a closure reported by a client or credential the executor has replaced."""
+            if self.exchange_client is client and self.loaded_credential_revision() == credential:
+                self._spot_account_reread.last_reservation_committed()
+
         return KrakenWalletAdmission(
             repository,
             client,
@@ -7413,6 +7421,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             self._schedule_wallet_safety_page,
             pending_order_ids=self._pending_kraken_order_ids,
             dispatch_ttl_s=self._resolve_dispatch_ttl(),
+            on_last_filled_reservation_closed=wake_account_observer,
         )
 
     def _schedule_wallet_safety_page(self, issue: WalletSafetyIssue) -> None:
@@ -8800,7 +8809,14 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             """Allocate the actual settlement event separately from the account attempt."""
             return self._tracker.session_id, self._tracker.next_sequence(f"account.kraken.{wallet}")
 
-        return MarginCashWatch(client, credential, watch(), watch, next_evaluation)
+        return MarginCashWatch(
+            client,
+            credential,
+            watch(),
+            watch,
+            next_evaluation,
+            on_reservation_blocked=self._spot_account_reread.blocked_on_reservation,
+        )
 
     async def _reconcile_margin_cash(
         self,
@@ -8849,6 +8865,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
         """
         exchange_name = self._get_exchange_name()
         while self.running:
+            self._spot_account_reread.begin_poll()
             started = time.monotonic()
             delay = _ACCOUNT_OBSERVE_INTERVAL_S
             try:
@@ -8860,7 +8877,7 @@ class ExchangeExecutorService[T: ExchangeClientBase](RegisterableProcess, ABC):
             except Exception as exc:
                 self._account_observer_failure_count += 1
                 logger.exception(f"[{exchange_name}] account observation cycle failed: {exc}")
-            await asyncio.sleep(delay)
+            await self._spot_account_reread.wait(delay)
 
     async def _observe_account_once(self) -> bool:
         """Observe balances + positions once and persist the account snapshot.

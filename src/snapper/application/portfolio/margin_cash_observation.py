@@ -78,6 +78,7 @@ class MarginCashObservation:
     clock: Callable[[], datetime] = _now
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     prepare_ledger: Callable[[], Awaitable[bool]] | None = None
+    on_reservation_blocked: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,10 +101,17 @@ def _busy(request: MarginCashObservation) -> bool:
     return request.client.private_rest_busy()
 
 
-async def _binding(request: MarginCashObservation) -> MarginCaptureBinding | None:
+async def _binding(
+    request: MarginCashObservation, *, on_reservation_blocked: Callable[[], None] | None = None
+) -> MarginCaptureBinding | None:
     """Release the session before any network call or settlement wait."""
     async with request.repository.session() as session:
-        return await load_margin_capture_binding(session, request.identity, request.clock())
+        return await load_margin_capture_binding(
+            session,
+            request.identity,
+            request.clock(),
+            on_reservation_blocked=on_reservation_blocked,
+        )
 
 
 def _check_capture(
@@ -148,7 +156,7 @@ async def _capture(request: MarginCashObservation) -> PendingMarginRead:
     if request.boundary is None:
         raise _RefusedError("capture_unavailable")
     identity = request.identity
-    binding = await _binding(request)
+    binding = await _binding(request, on_reservation_blocked=request.on_reservation_blocked)
     if binding is None:
         raise _RefusedError("capture_unavailable")
     cut = MarginCutRequest(

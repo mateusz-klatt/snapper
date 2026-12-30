@@ -2008,6 +2008,44 @@ class TestAccountObserverHandler:
         assert "account_observer" not in ex._task_last_pass
         sleep_mock.assert_awaited_once_with(_ACCOUNT_OBSERVE_INTERVAL_S)
 
+    @pytest.mark.asyncio
+    async def test_reservation_close_wakes_one_new_account_observation(self) -> None:
+        """Keep the next observation in the same serialized loop.
+
+        Given: A cash poll that cannot finish its proof while a reservation is open.
+        When: Two closure signals arrive before the first poll finishes.
+        Then: Exactly one fresh poll starts after the original one returns.
+        """
+        ex = _make_executor()
+        holding = asyncio.Event()
+        finish = asyncio.Event()
+        events: list[str] = []
+
+        async def observe_once() -> bool:
+            """Record each entry so the test can see if polls overlap."""
+            if events:
+                assert events == ["blocked", "returned"]
+                events.append("fresh")
+                ex.running = False
+                return True
+            ex._spot_account_reread.blocked_on_reservation()
+            events.append("blocked")
+            holding.set()
+            await finish.wait()
+            events.append("returned")
+            return True
+
+        ex._observe_account_once = AsyncMock(side_effect=observe_once)
+        with patch("snapper.messaging.executors.base.asyncio.sleep", new_callable=AsyncMock):
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                group.create_task(ex._account_observer_handler())
+                await holding.wait()
+                ex._spot_account_reread.last_reservation_committed()
+                ex._spot_account_reread.last_reservation_committed()
+                assert events == ["blocked"]
+                finish.set()
+        assert events == ["blocked", "returned", "fresh"]
+
 
 class TestPortfolioReconciliationOrchestration:
     """Owned observer-side reconciliation scheduling and lifecycle behavior."""

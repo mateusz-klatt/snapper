@@ -5,6 +5,7 @@ reads again with pins and compares the entire binding before keeping evidence.
 Neither read makes the capture a certified cut.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from datetime import timedelta
@@ -88,7 +89,7 @@ def _eligible(identity: MarginCaptureIdentity, now: datetime) -> bool:
     )
 
 
-async def _unresolved(session: AsyncSession, wallet: str) -> bool:
+async def _unresolved(session: AsyncSession, wallet: str) -> bool | None:
     """Check for any unclosed reservation without loading or decoding order details."""
     closed = exists().where(
         LiveWalletReservationFact.wallet_id == LiveWalletReservation.wallet_id,
@@ -96,7 +97,7 @@ async def _unresolved(session: AsyncSession, wallet: str) -> bool:
         LiveWalletReservationFact.fact == "closed",
     )
     query = select(exists().where(LiveWalletReservation.wallet_id == wallet, ~closed))
-    return await session.scalar(query) is not False
+    return await session.scalar(query)
 
 
 async def _configuration(
@@ -238,6 +239,7 @@ async def load_margin_capture_binding(
     now: datetime,
     *,
     pin: bool = False,
+    on_reservation_blocked: Callable[[], None] | None = None,
 ) -> MarginCaptureBinding | None:
     """Verify one current Kraken account observation without writing or calling the venue.
 
@@ -246,6 +248,8 @@ async def load_margin_capture_binding(
         identity: Public credential and exact account poll from this executor cycle.
         now: Aware check time, sampled after acquiring any wallet fence.
         pin: Hold the credential, configuration and state until the caller finishes.
+        on_reservation_blocked: Record when a reservation vetoes an otherwise valid,
+            unpinned account observation.
 
     Returns:
         Evidence to compare across the capture, or None when it cannot be trusted.
@@ -259,8 +263,6 @@ async def load_margin_capture_binding(
             )
         except ValueError:
             return None
-    if await _unresolved(session, identity.wallet_public_id):
-        return None
     config = await _configuration(session, identity, pin)
     if config is None:
         return None
@@ -269,6 +271,11 @@ async def load_margin_capture_binding(
         return None
     deadline = _deadline(identity, config, state, now)
     if deadline is None or not await _same_attempt(session, state):
+        return None
+    unresolved = await _unresolved(session, identity.wallet_public_id)
+    if unresolved is not False:
+        if unresolved is True and not pin and on_reservation_blocked is not None:
+            on_reservation_blocked()
         return None
     return MarginCaptureBinding(
         identity,

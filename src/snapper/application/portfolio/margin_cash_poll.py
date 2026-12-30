@@ -7,6 +7,7 @@ wallet transactions. A skipped cycle never promotes an abandoned candidate.
 
 import asyncio
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 
@@ -99,6 +100,7 @@ async def _observe(
         clock=cycle.clock,
         sleep=asyncio.sleep,
         prepare_ledger=lambda: _prepare_ledger(cycle, mark),
+        on_reservation_blocked=watch.on_reservation_blocked,
     )
     return await run_margin_cash_observation(request)
 
@@ -198,10 +200,21 @@ async def run_margin_cash_poll(
         wallet, state_id, attempt["session_id"], attempt["sequence_id"], watch.credential
     )
     cycle = MarginCashCycle(repository, identity, method, attempt["bus_time"], _now)
-    outcome = await _run_cycle(cycle, watch, boundary)
+    reservation_blocked = False
+
+    def remember_reservation_block() -> None:
+        """Record the initial refusal without notifying for an already evaluated poll."""
+        nonlocal reservation_blocked
+        reservation_blocked = True
+
+    observed_watch = replace(watch, on_reservation_blocked=remember_reservation_block)
+    outcome = await _run_cycle(cycle, observed_watch, boundary)
     if outcome.replayed:
         return MarginCashPublication(False)
     if outcome.reconciliation_state_id is not None:
         return MarginCashPublication(True, outcome.evaluation)
     reason = outcome.reason or "awaiting_closing_capture"
-    return await _fallback(repository, attempt, state_id, method, reason)
+    publication = await _fallback(repository, attempt, state_id, method, reason)
+    if reservation_blocked and publication.changed and watch.on_reservation_blocked is not None:
+        watch.on_reservation_blocked()
+    return publication

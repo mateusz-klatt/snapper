@@ -44,6 +44,7 @@ class MarginCashWatch:
     order_changed: Callable[[], bool]
     new_ledger_guard: Callable[[], Callable[[], bool]]
     next_evaluation: Callable[[], tuple[str, int]]
+    on_reservation_blocked: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
