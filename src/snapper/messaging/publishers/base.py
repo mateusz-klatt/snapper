@@ -615,6 +615,7 @@ class _PendingCandleRepair:
     waiting_for_source: bool = False
     first_missing_source_at: float | None = None
     last_repair_round: int = -1
+    source_version: int = 0
     historical_grid_ready: bool | None = None
     historical_window_end: datetime | None = None
     historical_checked_minutes: frozenset[datetime] | None = None
@@ -642,6 +643,7 @@ class _CandleRepairResult:
     lock_sqlstate: str | None = None
     missing_sources: bool = False
     source_version: int = 0
+    slow_retry_fired: bool = False
 
 
 class _RepairMissingSources:
@@ -1066,6 +1068,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_repair_keys_by_sequence: dict[int, set[_CandleRepairKey]] = {}
         self._candle_repair_output_keys: dict[int, _CandleRepairKey] = {}
         self._candle_source_version_by_symbol: dict[str, int] = {}
+        self._pending_candle_repairs_by_symbol: dict[str, set[_CandleRepairKey]] = {}
         self._waiting_candle_repairs_by_symbol: dict[str, set[_CandleRepairKey]] = {}
         self._catchup_clean_windows: dict[str, dict[tuple[str, datetime], float]] = {}
         self._catchup_clean_timeframes: dict[str, set[str]] = {}
@@ -3853,7 +3856,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if symbol is not None:
             return symbol
         if (
-            instrument_public_id in self._waiting_candle_repairs_by_symbol
+            instrument_public_id in self._pending_candle_repairs_by_symbol
             or instrument_public_id in self._catchup_clean_windows
         ):
             return instrument_public_id
@@ -3888,8 +3891,25 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_source_version_by_symbol[symbol] = (
             self._candle_source_version_by_symbol.get(symbol, 0) + 1
         )
+        self._bump_pending_repair_source_versions(symbol, minute_set)
         self._invalidate_catchup_clean_windows(symbol, minute_set)
         self._wake_waiting_candle_repairs(symbol, minute_set)
+
+    @staticmethod
+    def _minutes_intersect_window(key: _CandleRepairKey, minutes: set[datetime]) -> bool:
+        """Return whether any 1m open timestamp falls within ``key``'s window."""
+        window_end = key.window_begin + timedelta(seconds=window_seconds(key.timeframe))
+        return any(key.window_begin <= minute < window_end for minute in minutes)
+
+    def _bump_pending_repair_source_versions(self, symbol: str, minutes: set[datetime]) -> None:
+        """Advance per-key source versions for repairs intersecting ``minutes``."""
+        pending_keys = self._pending_candle_repairs_by_symbol.get(symbol)
+        if not pending_keys:
+            return
+        for key in pending_keys:
+            pending = self._pending_candle_repairs.get(key)
+            if pending is not None and self._minutes_intersect_window(key, minutes):
+                pending.source_version += 1
 
     def _wake_waiting_candle_repairs(self, symbol: str, minutes: set[datetime]) -> None:
         """Unpark repairs waiting for 1m inputs within windows intersecting ``minutes``.
@@ -3903,8 +3923,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return
         woke = False
         for key in list(waiting):
-            window_end = key.window_begin + timedelta(seconds=window_seconds(key.timeframe))
-            if not any(key.window_begin <= minute < window_end for minute in minutes):
+            if not self._minutes_intersect_window(key, minutes):
                 continue
             woke = self._resume_parked_candle_repair(key) or woke
         if woke:
@@ -4332,6 +4351,9 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 pending.last_observed_minute_count = None
                 pending.attempts = 0
                 pending.missing_source_attempts = 0
+                pending.first_missing_source_at = None
+                pending.retry_at = -math.inf
+                pending.last_repair_round = -1
                 self._unpark_candle_repair(key, pending)
                 pending.historical_grid_ready = None
                 pending.historical_window_end = None
@@ -4407,6 +4429,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 self._forget_candle_repair_output(pending)
                 pending.attempts = 0
                 pending.missing_source_attempts = 0
+                pending.first_missing_source_at = None
+                pending.retry_at = -math.inf
                 self._unpark_candle_repair(key, pending)
                 pending.last_repair_round = -1
                 self._link_repair_to_late_drop(key, late_key)
@@ -4587,6 +4611,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._replace_candle_write_sequence_reference(previous_sequence, pending.required_sequence)
         self._update_repair_sequence_index(key, previous_sequence, pending.required_sequence)
         self._pending_candle_repairs[key] = pending
+        self._pending_candle_repairs_by_symbol.setdefault(key.symbol, set()).add(key)
         if previous is None and not self._candle_repair_key_protected(key):
             self._unprotected_candle_repairs[key] = None
         self._track_repair_plan_update(key, pending)
@@ -4599,6 +4624,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         if pending is not None:
             self._replace_candle_write_sequence_reference(pending.required_sequence, None)
             self._update_repair_sequence_index(key, pending.required_sequence, None)
+            symbol_repairs = self._pending_candle_repairs_by_symbol[key.symbol]
+            symbol_repairs.discard(key)
+            if not symbol_repairs:
+                del self._pending_candle_repairs_by_symbol[key.symbol]
         return pending
 
     def _set_pending_late_candle_drop(
@@ -5114,6 +5143,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                             result.required_sequence,
                             missing_sources=result.missing_sources,
                             source_version=result.source_version,
+                            slow_retry_fired=result.slow_retry_fired,
                         )
                         or retry
                     )
@@ -5158,6 +5188,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         *,
         missing_sources: bool = False,
         source_version: int = 0,
+        slow_retry_fired: bool = False,
     ) -> bool:
         """Record a failed repair attempt and decide whether it may retry.
 
@@ -5172,7 +5203,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 or ``None`` for count-only seeded repairs.
             missing_sources: True only when the database read succeeded and
                 reported incomplete or missing 1m source minutes.
-            source_version: Per-symbol 1m commit counter captured before the read.
+            source_version: Window-scoped 1m commit counter captured before the read.
+            slow_retry_fired: Whether the in-flight read began as a due slow retry.
 
         Returns:
             True when the repair should retry immediately, False when parked,
@@ -5183,7 +5215,11 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             return False
         if missing_sources:
             return self._record_missing_source_repair_failure(
-                key, pending, required_sequence, source_version
+                key,
+                pending,
+                required_sequence,
+                source_version,
+                slow_retry_fired=slow_retry_fired,
             )
         if self._voided_candle_window_is_current(key):
             pending.recovery_retry_at = monotonic() + _RECOVERED_CANDLE_RETRY_S
@@ -5211,6 +5247,8 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         pending: _PendingCandleRepair,
         required_sequence: int | None,
         source_version: int,
+        *,
+        slow_retry_fired: bool = False,
     ) -> bool:
         """Park missing-source repairs until 1m sources arrive, or retry if sources raced.
 
@@ -5218,15 +5256,17 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             key: Repair key whose database read lacked complete 1m sources.
             pending: Pending repair entry for ``key``.
             required_sequence: Exact writer sequence gate, or ``None``.
-            source_version: Symbol 1m commit counter before the failed DB read.
+            source_version: Window-scoped 1m commit counter before the failed DB read.
+            slow_retry_fired: Whether this attempt entered as a due parked slow retry.
 
         Returns:
-            True if a newer 1m commit raced with the read and requires an immediate retry,
-            False once parked or abandoned.
+            True if an in-window 1m commit raced with the read and requires an
+            immediate retry, False once parked or abandoned.
         """
         now_mono = monotonic()
-        slow_retry_fired = pending.waiting_for_source and now_mono >= pending.recovery_retry_at
-        if not slow_retry_fired:
+        announceable = self._voided_candle_window_is_current(key)
+        source_changed = pending.source_version != source_version
+        if not announceable and not slow_retry_fired and not source_changed:
             pending.attempts += 1
             pending.missing_source_attempts += 1
         total_max_attempts = (
@@ -5234,14 +5274,15 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
             if pending.expected_source_minutes is not None
             else _CANDLE_REPAIR_MAX_ATTEMPTS
         )
-        if (
-            self._candle_source_version_by_symbol.get(key.symbol, 0) != source_version
-            and pending.attempts < total_max_attempts
-        ):
+        if source_changed:
             self._unpark_candle_repair(key, pending)
             pending.missing_source_attempts = 0
             pending.last_repair_round = -1
+            self._track_repair_plan_update(key, pending)
             return True
+        if announceable:
+            self._park_candle_repair_for_source(key, pending)
+            return False
         age_expired = (
             pending.first_missing_source_at is not None
             and now_mono - pending.first_missing_source_at >= _PARKED_REPAIR_MAX_AGE_S
@@ -5329,6 +5370,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
         self._candle_write_sequence_references.clear()
         self._candle_repair_keys_by_sequence.clear()
         self._candle_repair_output_keys.clear()
+        self._pending_candle_repairs_by_symbol.clear()
         self._waiting_candle_repairs_by_symbol.clear()
         self._catchup_clean_windows.clear()
         self._catchup_clean_timeframes.clear()
@@ -5451,7 +5493,10 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                 queued = self._pending_candle_repairs.get(key)
                 if queued is None or queued.required_sequence != required_sequence:
                     continue
-                source_version = self._candle_source_version_by_symbol.get(key.symbol, 0)
+                source_version = queued.source_version
+                slow_retry_fired = (
+                    queued.waiting_for_source and monotonic() >= queued.recovery_retry_at
+                )
                 outcome = await self._repair_candle_key(key, exchange, expected_source_minutes)
                 pending = self._pending_candle_repairs.get(key)
                 output_sequence = None if pending is None else pending.output_sequence
@@ -5465,6 +5510,7 @@ class MarketDataPublisherService[T: ExchangeClientBase](RegisterableProcess, ABC
                         lock_sqlstate=outcome if isinstance(outcome, str) else None,
                         missing_sources=outcome is _REPAIR_MISSING_SOURCES,
                         source_version=source_version,
+                        slow_retry_fired=slow_retry_fired,
                     )
                 )
             return results
