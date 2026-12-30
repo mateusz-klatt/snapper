@@ -73,6 +73,7 @@ _ROUTES = [
     ("GET", "/.well-known/oauth-authorization-server/api/mcp"),
     ("GET", "/api/mcp/.well-known/oauth-authorization-server"),
     ("GET", "/api/mcp/authorize"),
+    ("HEAD", "/api/mcp/authorize"),
     ("POST", "/api/mcp/token"),
     ("POST", "/api/mcp/revoke"),
     ("GET", "/api/mcp-oauth/consent"),
@@ -1315,6 +1316,23 @@ async def _pending_rows(case: HttpCase) -> int:
     """Count persisted pending authorization requests."""
     async with case.harness.repository.session() as session:
         return len((await session.execute(select(OAuthAuthorizationRequest))).scalars().all())
+
+
+async def test_authorize_head_leaves_no_pending_consent(case: HttpCase) -> None:
+    """Keep HEAD from creating a pending authorization or returning a consent URL.
+
+    Given: An enabled OAuth server and a valid authorization request.
+    When: The client sends HEAD to the authorization endpoint.
+    Then: It receives an empty 405 and no pending authorization is stored.
+    """
+    response = case.client.head("/api/mcp/authorize", params=_authorize_params())
+
+    assert response.status_code == 405
+    assert response.headers["allow"] == "GET"
+    assert response.content == b""
+    assert "location" not in response.headers
+    _assert_no_store_headers(response)
+    assert await _pending_rows(case) == 0
 
 
 def _refresh_form(refresh_token: str, **extra: str) -> dict[str, str]:
