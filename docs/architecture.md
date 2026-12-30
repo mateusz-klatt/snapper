@@ -1392,9 +1392,10 @@ Live `margin_ledger_replay` accepts proven four-hour charges in ZEUR or in EURC
 with a conversion that allows up to 10% deviation from the opening price for
 the traded coin. Earlier closes consume openings in FIFO order. Each charge
 requires positive remaining quantity on the opening named by its reference at
-the ledger timestamp. Replay checks a charge before a close at the same
-timestamp. A close that consumes only part of a group of simultaneous openings
-leaves the FIFO order unproven. The cap remains 0.04% of the original opening
+the ledger timestamp in every possible order of simultaneous openings. Replay
+checks a charge before a close at the same timestamp. A simultaneous opening
+survives in every order if earlier closes consumed less from its group than
+the opening's size. The cap remains 0.04% of the original opening
 cost plus one posting unit. Kraken describes the margin extended as the fee
 basis and leaves the calculation after a partial close unspecified. [Kraken margin fee guide](https://support.kraken.com/articles/206161568-what-are-the-fees-opening-and-rollover-for-trading-using-margin-)
 

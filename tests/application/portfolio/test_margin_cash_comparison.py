@@ -572,20 +572,23 @@ def test_a_multi_fill_leveraged_trade_matches_through_certified_cash_replay() ->
 
 
 @pytest.mark.parametrize(
-    ("refid", "rollover_time", "status", "reason"),
+    ("refid", "rollover_time", "second_buy_time", "status", "reason"),
     [
-        ("o1", "14510.5", "incomplete", "margin_rollover_unproven"),
-        ("o2", "14512.5", "matched", None),
+        ("o1", "14510.5", "112.5", "incomplete", "margin_rollover_unproven"),
+        ("o2", "14512.5", "112.5", "matched", None),
+        ("o2", "14510.5", "110.5", "incomplete", "margin_fill_order_unproven"),
+        ("o2", "14520.5", "112.5", "matched", None),
     ],
 )
 def test_certified_rollover_requires_remaining_quantity_on_its_opening(
-    refid: str, rollover_time: str, status: str, reason: str | None
+    refid: str, rollover_time: str, second_buy_time: str, status: str, reason: str | None
 ) -> None:
-    """Require the identified opening to survive the first FIFO close.
+    """Require the identified opening to survive all prior FIFO closes.
 
-    Given: Two opening buys, a sell that consumes the first buy, and balanced cash evidence.
-    When: A rollover arrives four hours after either buy and before the second sell.
-    Then: Only a rollover on the remaining buy can certify a match.
+    Given: Two opening buys, sequential or simultaneous, and two sells.
+    When: A rollover arrives after the first sell and at or before the second sell.
+    Then: A consumed or ambiguous opening prevents certification. An opening that
+        is still positive certifies a match, including at the timestamp of its final close.
     """
     request = _multi_fill_comparison()
     first_buy, second_buy, first_sell, second_sell = request.executions
@@ -615,7 +618,7 @@ def test_certified_rollover_requires_remaining_quantity_on_its_opening(
             wire_end_second=15000,
             postings=(
                 entry,
-                additional,
+                replace(additional, ledger_time_text=second_buy_time),
                 replace(partial, amount_text="0.0000", balance_text="98.5000"),
                 rollover,
                 replace(
@@ -630,6 +633,74 @@ def test_certified_rollover_requires_remaining_quantity_on_its_opening(
     )
     result = compare_margin_cash(comparison)
     assert (result.status, result.reason) == (status, reason)
+
+
+def test_certified_rollover_matches_after_an_unrelated_split_opening() -> None:
+    """Certify a later rollover after an uncharged position in the same market.
+
+    Given: Simultaneous buys of 3 and 2, followed by sells of 2 and 3, then a later
+        flat-to-flat position with a four-hour rollover on its own opening.
+    When: The complete interval is compared through certified cash replay.
+    Then: The later charge settles and the exact closing cash is EUR 94.4800.
+    """
+    request = _multi_fill_comparison()
+    entry, additional, partial, final = request.native_window.postings
+    new_buy = replace(
+        request.executions[0],
+        scope_sequence=9,
+        refid="o3",
+        size_decimal="5",
+        counter_amount_decimal="100",
+    )
+    new_sell = replace(new_buy, scope_sequence=10, refid="c3", side="sell")
+    new_entry = replace(
+        entry,
+        venue_ledger_id="o3",
+        refid="o3",
+        ledger_time_text="200.5",
+        balance_text="95.0000",
+        observed_at=_EPOCH + timedelta(seconds=15010),
+    )
+    rollover = replace(
+        new_entry,
+        venue_ledger_id="rollover-o3",
+        ledger_type="rollover",
+        ledger_time_text="14600.5",
+        fee_text="0.0200",
+        balance_text="94.9800",
+    )
+    new_exit = replace(
+        new_entry,
+        venue_ledger_id="c3",
+        refid="c3",
+        ledger_time_text="14620.5",
+        balance_text="94.4800",
+    )
+    window = replace(
+        request.native_window,
+        wire_end_second=15000,
+        postings=(
+            entry,
+            replace(additional, ledger_time_text=entry.ledger_time_text),
+            partial,
+            final,
+            new_entry,
+            rollover,
+            new_exit,
+        ),
+    )
+    result = compare_margin_cash(
+        replace(
+            request,
+            closing=_cut(15000, 10, _CLOSING_RECEIPT, _balances("94.4800", "0.00000000")),
+            executions=(*request.executions, new_buy, new_sell),
+            native_window=window,
+        )
+    )
+    assert (result.status, result.reason) == ("matched", None)
+    assert result.venue_ledger_ids == ("o1", "o2", "c1", "c2", "o3", "rollover-o3", "c3")
+    euros = next(row for row in result.comparisons if row.asset.asset == "ZEUR")
+    assert (euros.expected, euros.ledger, euros.actual) == (Decimal("94.4800"),) * 3
 
 
 def test_a_supported_rollover_matches_through_certified_cash_replay() -> None:
