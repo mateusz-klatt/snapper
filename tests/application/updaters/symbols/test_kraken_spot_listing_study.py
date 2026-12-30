@@ -923,3 +923,28 @@ def test_paper_study_rejects_invalid_sizing_or_fees(
     """
     with pytest.raises(ValueError, match=error):
         PaperStudyConfig(notional_usd=notional, taker_fee_bps=fee)
+
+
+def test_delisted_checkpoint_cannot_use_an_entry_after_delisting() -> None:
+    """Keep delisted horizons free of fills from later evidence.
+
+    Given: Feed acknowledgement after delisting and a valid book six minutes into the study.
+    When: The evaluator simulates the five-minute and later checkpoints.
+    Then: Every checkpoint reports delisting and carries zero entry fills.
+    """
+    listing = ListingPaperInput(
+        canonical_base="ENDED",
+        pair="ENDED/USD",
+        first_observed_at=_ts(0),
+        first_tradable_at=_ts(0),
+        feed_subscribed_at=_ts(6),
+        first_trade_at=None,
+        delisted_at=_ts(4),
+        market_cap=MarketCapEvidence(),
+        book_snapshots=(BookSnapshot(_ts(6), (BookLevel(1, 200),), (BookLevel(1, 200),)),),
+        trades=(),
+    )
+    result = evaluate_listing_paper_outcome(listing)
+    assert result.entry_timestamp is None
+    assert {outcome.status for outcome in result.horizons.values()} == {"delisted"}
+    assert all(outcome.entry_fill_ratio == 0 for outcome in result.horizons.values())

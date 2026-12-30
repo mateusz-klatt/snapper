@@ -335,7 +335,7 @@ def scoped_catalog_result(response: object) -> dict[str, object]:
     Raises:
         ScopedCatalogDecodeError: The response reports an error or lacks a result object.
     """
-    if not isinstance(response, dict) or response.get("error"):
+    if not isinstance(response, dict) or response.get("error", []) != []:
         raise ScopedCatalogDecodeError("Kraken returned an unsuccessful scoped catalog reply")
     result = response.get("result")
     if not isinstance(result, dict):

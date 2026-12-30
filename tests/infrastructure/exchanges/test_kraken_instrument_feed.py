@@ -277,7 +277,12 @@ def test_unsuccessful_rest_response_cannot_prove_absence() -> None:
     Then: Only the successful empty object returns an empty catalog.
     """
     assert scoped_catalog_result({"error": [], "result": {}}) == {}
-    for response in (None, {}, {"error": ["unknown pair"], "result": {}}):
+    for response in (
+        None,
+        {},
+        {"error": ["unknown pair"], "result": {}},
+        {"error": False, "result": {}},
+    ):
         with pytest.raises(ScopedCatalogDecodeError):
             scoped_catalog_result(response)
 

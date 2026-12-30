@@ -492,7 +492,12 @@ def _first_entry_snapshot(
 ) -> tuple[BookSnapshot, Decimal] | None:
     """Return the earliest valid USD-convertible entry snapshot within the wait budget."""
     ceiling = entry_floor + timedelta(seconds=config.max_quote_staleness_seconds)
-    candidates = [s for s in listing.book_snapshots if entry_floor <= s.timestamp <= ceiling]
+    candidates = [
+        snap
+        for snap in listing.book_snapshots
+        if entry_floor <= snap.timestamp <= ceiling
+        and (listing.delisted_at is None or snap.timestamp < listing.delisted_at)
+    ]
     if not candidates:
         return None
     for snap in sorted(candidates, key=lambda item: item.timestamp):
