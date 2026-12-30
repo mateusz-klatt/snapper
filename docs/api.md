@@ -1606,6 +1606,13 @@ GET /api/positions
 The `position_cycle_public_id` field is `null` when no open position cycle exists
 for the position (e.g. flat positions or positions without cycle tracking).
 
+`realized_pnl` is cumulative for the `(instrument, mode, wallet)` position
+projection across its entire history (including prior closed cycles, booked
+quote and applicable base execution fees, and funding accruals; unpriced
+third-currency fees are excluded). It is not reset when a position returns to
+flat and is not scoped to `position_cycle_public_id`, which identifies only
+the currently open cycle.
+
 Truthful-valuation semantics: economic rows are written by the trader's
 position projection and NULLs are honest, never zero-coerced. Current reads
 overlay the stored event-time mark with the newest durable tick for the exact
@@ -1671,6 +1678,10 @@ GET /api/portfolio/accounts
 | --------- | ---- | -------- | ----------- |
 | `operator_public_id` | string | no | Scope to a single operator (403 if foreign) |
 | `wallet_public_id` | string | no | Scope to a single wallet (403 if inaccessible) |
+| `include_optional_position_marks` | boolean | no | Defaults to `false` and preserves the legacy response |
+
+Set `include_optional_position_marks=true` to receive nullable Futures marks and funding alongside available mark provenance.
+Before rolling back to a release older than #1358, verify Futures positions are flat, then check balances, positions, and reconciliation after a fresh account observation on the old release.
 
 **Response (200):**
 

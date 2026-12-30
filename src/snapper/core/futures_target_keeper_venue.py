@@ -23,6 +23,7 @@ from typing import runtime_checkable
 
 from loguru import logger
 
+from snapper.core.futures_target_keeper import MAX_PRICE_AGE
 from snapper.core.futures_target_keeper import SEND_WINDOW
 from snapper.core.futures_target_keeper import KeeperAccount
 from snapper.core.futures_target_keeper import KeeperOrder
@@ -72,6 +73,7 @@ class OpeningEvidence:
     mark_at: datetime | None
     account_at: datetime | None
     ticker_at: datetime | None
+    price_at: datetime | None = None
 
     @property
     def valid_until(self) -> datetime:
@@ -81,9 +83,13 @@ class OpeningEvidence:
             The absolute time after which no POST may leave.
         """
         reads = (self.position_at, self.mark_at, self.account_at, self.ticker_at)
-        return (
+        observation_limit = (
             min((at for at in reads if at is not None), default=self.pass_started_at) + SEND_WINDOW
         )
+        price_limits = (
+            at + MAX_PRICE_AGE for at in (self.price_at, self.mark_at) if at is not None
+        )
+        return min((observation_limit, *price_limits))
 
     def log(self, now: datetime, action: str) -> None:
         """Log ages in seconds without quoting venue values or account information.

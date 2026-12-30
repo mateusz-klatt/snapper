@@ -3015,6 +3015,12 @@ def _create_orders_executions_router() -> APIRouter:
     ) -> PositionListResponse:
         """Fetch current portfolio positions.
 
+        ``realized_pnl`` on each returned position is cumulative for the
+        ``(instrument, mode, wallet)`` projection across all closed and open
+        cycles (net of booked quote and applicable base execution fees and
+        funding accruals; unpriced third-currency fees are excluded), whereas
+        ``position_cycle_public_id`` identifies only the currently open cycle.
+
         Args:
             request: FastAPI request (provides REST tracker for provenance).
             _auth: Authenticated user with READ_POSITIONS permission.

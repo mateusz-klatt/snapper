@@ -38,6 +38,8 @@ from collections.abc import Awaitable
 from collections.abc import Callable
 from collections.abc import Iterator
 from collections.abc import Mapping
+from collections.abc import Sequence
+from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import replace
@@ -125,6 +127,7 @@ from snapper.infrastructure.exchanges.contracts import TickerUpdate
 from snapper.infrastructure.exchanges.contracts import TradeUpdate
 from snapper.infrastructure.exchanges.contracts import VenueOrderFill
 from snapper.infrastructure.exchanges.contracts import is_usable_venue_order_id
+from snapper.infrastructure.exchanges.contracts import observed_quote_size
 from snapper.infrastructure.exchanges.errors import AmbiguousOrderSubmitError
 from snapper.infrastructure.exchanges.errors import CircuitBreakerOpenError
 from snapper.infrastructure.exchanges.errors import KrakenOrderCredentialsError
@@ -148,6 +151,11 @@ from snapper.infrastructure.exchanges.kraken_closed_candles import parse_closed_
 from snapper.infrastructure.exchanges.kraken_cut_transport import CutEndpoint
 from snapper.infrastructure.exchanges.kraken_cut_transport import read_cut_payload
 from snapper.infrastructure.exchanges.kraken_execution_routes import spot_execution_route
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentFrame
+from snapper.infrastructure.exchanges.kraken_instrument_feed import KrakenInstrumentInbox
+from snapper.infrastructure.exchanges.kraken_instrument_feed import ScopedKrakenCatalogSnapshot
+from snapper.infrastructure.exchanges.kraken_instrument_feed import parse_scoped_rest_catalog
+from snapper.infrastructure.exchanges.kraken_instrument_feed import scoped_catalog_result
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenAccountReply
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerCursorPage
 from snapper.infrastructure.exchanges.kraken_ledger import KrakenLedgerPage
@@ -186,6 +194,7 @@ from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBrea
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleBreakReason
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleItem
 from snapper.infrastructure.exchanges.trade_candle_stream import TradeCandleMark
+from snapper.infrastructure.network.egress_context import egress_identity
 from snapper.infrastructure.symbols.functions import ccxt_to_native
 from snapper.infrastructure.symbols.functions import get_available_kraken_symbols
 from snapper.infrastructure.symbols.functions import is_kraken_bitnomial_product
@@ -1240,6 +1249,7 @@ class KrakenExchangeClient(ExchangeClientBase):
 
     _last_trade_retry_id = _TRADE_RETRY_ID_BASE
     _trade_candle_stream_owner: object | None = None
+    _quote_funding_capture_enabled: bool = False
     balance_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     position_observation_capability: CapabilityStatus = CapabilityStatus.SUPPORTED
     """Observe unambiguous Kraken margin positions and fail closed otherwise."""
@@ -4994,6 +5004,117 @@ class KrakenExchangeClient(ExchangeClientBase):
             logger.error(f"WebSocket instrument subscription error: {e}")
             raise
 
+    async def subscribe_instrument_envelopes(
+        self,
+        *,
+        req_id: int | None = None,
+        include_tokenized_assets: bool = False,
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Yield intact Kraken WS v2 ``instrument`` frames preserving snapshot boundaries.
+
+        Args:
+            req_id: Optional Kraken request identifier for subscription ack correlation.
+            include_tokenized_assets: Whether to request tokenized assets on the stream.
+
+        Yields:
+            Decoded :class:`KrakenInstrumentFrame` envelopes with explicit frame type,
+            assets, pairs, reconnect epoch, and prior overflow count.
+        """
+        params = KrakenInstrumentSubscribeParamsSchema(
+            snapshot=True,
+            include_tokenized_assets=include_tokenized_assets,
+        ).as_params()
+        epoch = time.monotonic_ns()
+        overflows = 0
+        while True:
+            inbox = KrakenInstrumentInbox(epoch, overflows)
+            async with aclosing(self._instrument_envelope_session(inbox, params, req_id)) as frames:
+                async for frame in frames:
+                    yield frame
+            epoch += 1
+            overflows = inbox.overflow_count
+            await asyncio.sleep(1)
+
+    async def _instrument_envelope_session(
+        self, inbox: KrakenInstrumentInbox, params: dict[str, object], req_id: int | None
+    ) -> AsyncGenerator[KrakenInstrumentFrame]:
+        """Use a separate public socket and discard its backlog on any stream break."""
+        ws = SpotWSClient(callback=inbox.receive)
+        try:
+            with egress_identity(
+                exchange=self.exchange_name,
+                traffic_class="public",
+                owner="kraken_spot_listing_observer",
+                operation="instrument_subscription",
+            ):
+                await start_kraken_ws(
+                    ws.start, exchange=self.exchange_name, timeout_s=_WS_CONNECT_TIMEOUT_S
+                )
+            attach_connector_wake_hooks(ws, inbox.wake)
+            async with asyncio.timeout(_SDK_SEND_TIMEOUT_S):
+                await ws.subscribe(params=params, req_id=req_id)
+            async with aclosing(inbox.frames(lambda: self._ws_exception_occurred(ws))) as frames:
+                snapshot = await asyncio.wait_for(anext(frames, None), _WS_CONNECT_TIMEOUT_S)
+                if snapshot is not None:
+                    yield snapshot
+                    async for frame in frames:
+                        yield frame
+            if self._ws_exception_occurred(ws):
+                raise ConnectionError("Kraken instrument observation connection lost")
+        finally:
+            try:
+                async with asyncio.timeout(self._WS_CLOSE_TIMEOUT_SECONDS):
+                    await ws.close()
+            except Exception:
+                await force_close_ws_client(ws)
+
+    async def fetch_scoped_catalog(
+        self,
+        *,
+        pairs: Sequence[str],
+        assets: Sequence[str],
+    ) -> ScopedKrakenCatalogSnapshot:
+        """Query only specified Spot pairs and assets via existing routed REST egress.
+
+        Args:
+            pairs: Candidate Kraken Spot pair identifiers to verify.
+            assets: Candidate Kraken Spot asset codes to verify.
+
+        Returns:
+            Decoded :class:`ScopedKrakenCatalogSnapshot` without polling full tickers.
+        """
+        observed_at = datetime.now(UTC)
+        clean_pairs = tuple(dict.fromkeys(p.strip() for p in pairs if p.strip()))
+        clean_assets = tuple(dict.fromkeys(a.strip() for a in assets if a.strip()))
+        pairs_result: dict[str, object] = {}
+        assets_result: dict[str, object] = {}
+        target = ccxt_proxy_target(self._ccxt_client)
+        if clean_pairs:
+            pair_param = ",".join(clean_pairs)
+            pair_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_asset_pairs",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssetPairs({"pair": pair_param}),
+            )
+            pairs_result = scoped_catalog_result(pair_response)
+        if clean_assets:
+            asset_param = ",".join(clean_assets)
+            asset_response = await self._dispatch_routed_rest(
+                operation="scoped_spot_assets",
+                kind="public_read",
+                target=target,
+                sync_call=lambda: self._ccxt_client.publicGetAssets({"asset": asset_param}),
+            )
+            assets_result = scoped_catalog_result(asset_response)
+        return parse_scoped_rest_catalog(
+            assets_result=assets_result,
+            pairs_result=pairs_result,
+            observed_at=observed_at,
+            queried_pairs=clean_pairs,
+            queried_assets=clean_assets,
+        )
+
     async def _on_message(self, message: dict[str, Any] | list[Any]) -> None:
         """Route incoming WebSocket messages to appropriate handlers.
 
@@ -5281,7 +5402,10 @@ class KrakenExchangeClient(ExchangeClientBase):
             "trade": self._handle_trade_data,
         }
         if channel == "ticker":
-            self._handle_ticker_data(data, message_dict.get("time"))
+            if self._quote_funding_capture_enabled and "time" in message_dict:
+                self._handle_ticker_data(data, message_dict["time"], venue_time_present=True)
+            else:
+                self._handle_ticker_data(data, message_dict.get("time"))
             return
         handler = data_handlers.get(channel)
         if handler:
@@ -5349,7 +5473,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         for fallback_queue in self._candle_queues.values():
             _enqueue_or_drop_oldest(fallback_queue, candle_data, "candle")
 
-    def _handle_ticker_data(self, data: Any, venue_time: object = None) -> None:
+    def _handle_ticker_data(
+        self, data: Any, venue_time: object = None, *, venue_time_present: bool = False
+    ) -> None:
         """Parse and enqueue ticker data.
 
         When ``_raw_ticker_capture`` is set (by
@@ -5379,7 +5505,9 @@ class KrakenExchangeClient(ExchangeClientBase):
         Args:
             data: Raw ticker data from WebSocket.
             venue_time: Envelope time for the batch, when Kraken sent one.
+            venue_time_present: Whether the envelope sent the time field during capture.
         """
+        received_at = datetime.now(UTC) if self._quote_funding_capture_enabled else None
         if not isinstance(data, list):
             return
         capture = self._raw_ticker_capture
@@ -5387,6 +5515,7 @@ class KrakenExchangeClient(ExchangeClientBase):
             self._capture_raw_ticker_frames(data, capture)
             return
         stamp = kraken_venue_time(venue_time)
+        invalid_envelope_time = stamp is None and (venue_time_present or venue_time is not None)
         for frame in data:
             if not isinstance(frame, dict):
                 continue
@@ -5397,9 +5526,38 @@ class KrakenExchangeClient(ExchangeClientBase):
             if isinstance(wire_symbol, str) and wire_symbol:
                 self._health_tracker.mark_data_seen("ticker", wire_symbol)
             for ticker_data in ticker_list:
+                if received_at is not None:
+                    self._capture_ticker_quote(
+                        ticker_data, frame, received_at, invalid_envelope_time
+                    )
                 if ticker_data.venue_timestamp is None:
                     ticker_data.venue_timestamp = stamp
                 _enqueue_or_drop_oldest(self._tick_queue, ticker_data, "tick")
+
+    @staticmethod
+    def _capture_ticker_quote(
+        ticker: TickerUpdate,
+        frame: Mapping[str, object],
+        received_at: datetime,
+        invalid_envelope_time: bool,
+    ) -> None:
+        """Keep the batch receipt time and distinguish a reported zero size from absence."""
+        if ticker.symbol not in ("BTC-USD", "ETH-USD"):
+            return
+        ticker.quote_received_at = received_at
+        ticker.quote_invalid_venue_time = ticker.venue_timestamp is None and (
+            "timestamp" in frame or invalid_envelope_time
+        )
+        ticker.quote_bid_size = observed_quote_size(
+            ticker.bid_qty if frame.get("bid_qty") is not None else None
+        )
+        ticker.quote_ask_size = observed_quote_size(
+            ticker.ask_qty if frame.get("ask_qty") is not None else None
+        )
+
+    def enable_quote_funding_capture(self) -> None:
+        """Record quote receipt for the selected spot pairs on the existing ticker stream."""
+        self._quote_funding_capture_enabled = True
 
     @staticmethod
     def _capture_raw_ticker_frames(data: list[Any], capture: dict[str, dict[str, Any]]) -> None:
