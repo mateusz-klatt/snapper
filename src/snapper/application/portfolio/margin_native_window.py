@@ -887,6 +887,25 @@ def _decimal_seconds(elapsed: timedelta, origin_second: int = 0) -> Decimal:
     return Decimal((micros.sign, micros.digits, -6))
 
 
+def covers_quiet_band_start(
+    wire_start_second: int, balance_started_at: datetime, settle_margin_seconds: Decimal
+) -> bool:
+    """Require the quiet band's first instant to be inside the exclusive wire bound.
+
+    Args:
+        wire_start_second: Exclusive Kraken wire start.
+        balance_started_at: Earliest observation bound to the balance comparison.
+        settle_margin_seconds: Exact nonnegative margin before the balance.
+
+    Returns:
+        Whether the window can prove the start of the quiet band.
+    """
+    balance = _decimal_seconds(balance_started_at - _UNIX_EPOCH)
+    return Context(prec=_MAX_TIME_TEXT_LENGTH + 18).subtract(
+        balance, settle_margin_seconds
+    ) > Decimal(wire_start_second)
+
+
 def check_cut_timing(timing: CutTimingInput) -> str | None:
     """Return the first refusal reason or confirm that the closing cut is safe.
 
@@ -919,7 +938,7 @@ def check_cut_timing(timing: CutTimingInput) -> str | None:
 
     balance = _decimal_seconds(timing.balance_started_at - _UNIX_EPOCH)
     context = Context(prec=_MAX_TIME_TEXT_LENGTH + 18)
-    if context.subtract(balance, margin) <= Decimal(timing.wire_start_second):
+    if not covers_quiet_band_start(timing.wire_start_second, timing.balance_started_at, margin):
         return "cut_band_outside_window"
     for text in timing.posting_times_text:
         stamp = _posting_time(text)

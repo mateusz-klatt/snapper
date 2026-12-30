@@ -673,11 +673,22 @@ refuse:
 - **The account observer's ledger pass** uses the same deadline for each
     identity, trade balance and ledger request. It can wait for an idle key
     within the 30-second pass budget. An intervening order ends the attempt,
-    even if it already finished while the observer waited. The observer never
-    repeats a request sent to Kraken. The loss sampler retains its own policy.
+    even if it already finished while the observer waited. One timed-out
+    page can be retried under the same capture deadline and request budget.
+    The loss sampler retains its own policy.
     Compare `Kraken Ledgers HTTP duration_ms` in the executor log with the
     full page duration in the receipt. The latter includes pacing before
     lock acquisition. A missing page cannot prove an empty interval.
+
+`KRAKEN_SPOT_LEDGER_CONTINUATION_ENABLED` defaults to `false`. When enabled,
+the Spot cash observer can follow a terminal frozen window with one current
+window in the same capture. It spends the unused points of the six-point pass
+budget and keeps the original pass and capture deadlines. Identity and
+TradeBalance each reserve one point. Every dispatched Ledgers attempt costs
+two points, including a timeout. A queued or intervening order takes priority.
+The current window must cover the entire quiet band on its own and agree
+with the old window over their shared wire second. An unproven continuation
+leaves the completed frozen receipt and cursor available for the next poll.
 
 If a Kraken Spot closing verdict write times out, the executor first looks
 for an exact committed result. A committed result produces no second event.

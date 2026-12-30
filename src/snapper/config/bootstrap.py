@@ -144,6 +144,8 @@ class BootstrapSettingsLoader(BaseSettings):
             packages. Empty default imports nothing extra.
         kraken_quote_funding_capture_enabled: Enable minute quote and funding
             snapshots from the existing Kraken Spot and Futures publishers.
+        kraken_spot_ledger_continuation_enabled: Allow a completed frozen ledger window
+            to be followed by one current window within the same Spot cash capture.
         telemetry_recording_enabled: When True, data-plane messages
             (ping/pong, heartbeat, GET reads) are persisted to the
             telemetry table. Default is False (counters still increment).
@@ -279,6 +281,9 @@ class BootstrapSettingsLoader(BaseSettings):
     strategy_extra_packages: str = Field(default="", alias="STRATEGY_EXTRA_PACKAGES")
     kraken_quote_funding_capture_enabled: bool = Field(
         default=False, alias="KRAKEN_QUOTE_FUNDING_CAPTURE_ENABLED"
+    )
+    kraken_spot_ledger_continuation_enabled: bool = Field(
+        default=False, alias="KRAKEN_SPOT_LEDGER_CONTINUATION_ENABLED"
     )
     telemetry_recording_enabled: bool = Field(default=False, alias="TELEMETRY_RECORDING_ENABLED")
     coordinator_instance_id: int = Field(default=0, alias="SNAPPER_COORDINATOR_INSTANCE_ID")
